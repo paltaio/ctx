@@ -1,4 +1,6 @@
 //! ctx runs coding-agent CLIs as engines inside sandboxes and exposes them
 //! behind one normalized session and event API.
 
+#[doc(hidden)]
+pub mod store;
 pub mod wire;

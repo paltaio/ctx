@@ -1,0 +1,491 @@
+//! The session store: directory layout, the `meta.json` projection, and the
+//! append-only event log that backfill and post-mortem read from.
+
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use serde::{Deserialize, Serialize};
+
+use crate::wire::{AgentStatus, Event, EventFrame, SessionCreate, SessionState};
+
+const META_FILE: &str = "meta.json";
+const META_TMP: &str = "meta.json.tmp";
+const EVENTS_FILE: &str = "events.jsonl";
+const RAW_DIR: &str = "raw";
+const RUN_DIR: &str = "run";
+const WORKSPACE_DIR: &str = "workspace";
+const ENGINE_DIR: &str = "engine";
+
+/// A store-level failure, carrying the path it happened at.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("session {sid} not found")]
+    NotFound { sid: String },
+    #[error("session {sid} already exists")]
+    Exists { sid: String },
+    #[error("invalid name {name:?}")]
+    InvalidName { name: String },
+    #[error("io error at {}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("invalid json in {}", path.display())]
+    Json {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("corrupt record in {}: {detail}", path.display())]
+    Corrupt { path: PathBuf, detail: String },
+}
+
+fn io_err(path: &Path, source: io::Error) -> StoreError {
+    StoreError::Io {
+        path: path.to_owned(),
+        source,
+    }
+}
+
+fn json_err(path: &Path, source: serde_json::Error) -> StoreError {
+    StoreError::Json {
+        path: path.to_owned(),
+        source,
+    }
+}
+
+/// The `meta.json` projection: the `session.create` snapshot, the current
+/// state, and the agent table. Updated on state transitions; the event log,
+/// not this file, is the source of truth.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionMeta {
+    pub config: SessionCreate,
+    pub state: SessionState,
+    #[serde(default)]
+    pub agents: BTreeMap<String, AgentMeta>,
+}
+
+/// One agent's row in the meta projection, keyed by agent id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    pub engine: String,
+    pub model: String,
+    pub depth: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<AgentStatus>,
+    /// The engine-native session id (claude session id, codex thread id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_session: Option<String>,
+}
+
+/// The result of enumerating the store: readable sessions, plus entries
+/// that could not be read as sessions.
+#[derive(Debug, Default)]
+pub struct SessionListing {
+    /// Sessions with readable meta, ordered by id.
+    pub sessions: Vec<(String, SessionMeta)>,
+    /// Entries under `sessions/` that are not readable sessions.
+    pub errors: Vec<(String, StoreError)>,
+}
+
+/// A verbatim engine-stream log for one turn under `raw/`.
+#[derive(Debug)]
+pub struct RawTurn {
+    path: PathBuf,
+    file: File,
+}
+
+impl RawTurn {
+    /// Appends one verbatim line.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the write fails.
+    pub fn append_line(&mut self, line: &str) -> Result<(), StoreError> {
+        let mut buf = Vec::with_capacity(line.len() + 1);
+        buf.extend_from_slice(line.as_bytes());
+        buf.push(b'\n');
+        self.file.write_all(&buf).map_err(|e| io_err(&self.path, e))
+    }
+}
+
+/// Fronts the filesystem store so an alternative backend can exist later.
+/// Not public API in v1.
+pub trait Store: Send + Sync {
+    /// Materializes a new session's directory layout and writes its meta.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Exists`] when the session already exists.
+    fn create_session(&self, sid: &str, meta: &SessionMeta) -> Result<(), StoreError>;
+
+    /// Reads a session's meta projection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the session does not exist.
+    fn read_meta(&self, sid: &str) -> Result<SessionMeta, StoreError>;
+
+    /// Rewrites a session's meta projection atomically: a crash never
+    /// leaves a torn `meta.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the session does not exist.
+    fn write_meta(&self, sid: &str, meta: &SessionMeta) -> Result<(), StoreError>;
+
+    /// Appends one event to the session log, allocating the next seq
+    /// (gapless, starting at 1). The line is on disk when this returns, so
+    /// the caller may then emit the event live.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the append did not reach the file; the event
+    /// must not be emitted.
+    fn append_event(&self, sid: &str, event: &Event) -> Result<EventFrame, StoreError>;
+
+    /// Reads persisted events with `seq > after_seq`, in order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the session does not exist,
+    /// or [`StoreError::Corrupt`] when the log is damaged before its final
+    /// record.
+    fn events_after(&self, sid: &str, after_seq: u64) -> Result<Vec<EventFrame>, StoreError>;
+
+    /// Enumerates sessions; unreadable entries are reported in the listing
+    /// instead of failing it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only when the store root itself is unreadable.
+    fn list_sessions(&self) -> Result<SessionListing, StoreError>;
+
+    /// Removes a session's directory tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the session does not exist.
+    fn delete_session(&self, sid: &str) -> Result<(), StoreError>;
+
+    /// Opens the raw log for one turn, creating it if needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the session does not exist.
+    fn create_raw_turn(&self, sid: &str, turn: &str) -> Result<RawTurn, StoreError>;
+}
+
+/// The filesystem store under a state directory.
+#[derive(Debug)]
+pub struct FsStore {
+    sessions_dir: PathBuf,
+    logs: Mutex<HashMap<String, EventLog>>,
+}
+
+impl FsStore {
+    /// Opens a store rooted at the given state directory, creating its
+    /// `sessions/` root if needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the root cannot be created.
+    pub fn open(state_dir: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let sessions_dir = state_dir.as_ref().join("sessions");
+        fs::create_dir_all(&sessions_dir).map_err(|e| io_err(&sessions_dir, e))?;
+        Ok(Self {
+            sessions_dir,
+            logs: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn session_dir(&self, sid: &str) -> Result<PathBuf, StoreError> {
+        check_name(sid)?;
+        Ok(self.sessions_dir.join(sid))
+    }
+
+    fn existing_session_dir(&self, sid: &str) -> Result<PathBuf, StoreError> {
+        let dir = self.session_dir(sid)?;
+        if dir.is_dir() {
+            Ok(dir)
+        } else {
+            Err(StoreError::NotFound {
+                sid: sid.to_owned(),
+            })
+        }
+    }
+
+    fn logs(&self) -> MutexGuard<'_, HashMap<String, EventLog>> {
+        self.logs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `f` against the session's open log, opening (and recovering)
+    /// it first if needed. Appends and backfill reads for one session
+    /// serialize here, so a reader never observes a half-written line.
+    fn with_log<T>(
+        &self,
+        sid: &str,
+        f: impl FnOnce(&mut EventLog, &Path) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let dir = self.existing_session_dir(sid)?;
+        let mut logs = self.logs();
+        let log = match logs.entry(sid.to_owned()) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(EventLog::open(&dir, sid)?),
+        };
+        let result = f(log, &dir);
+        // A failed operation leaves the handle's file position and seq
+        // counter untrustworthy; drop it so the next use re-opens and
+        // re-runs recovery.
+        if result.is_err() {
+            logs.remove(sid);
+        }
+        result
+    }
+}
+
+impl Store for FsStore {
+    fn create_session(&self, sid: &str, meta: &SessionMeta) -> Result<(), StoreError> {
+        let dir = self.session_dir(sid)?;
+        let mut engines: BTreeSet<&str> = meta.config.profiles.keys().map(String::as_str).collect();
+        engines.insert(&meta.config.engine);
+        for engine in &engines {
+            check_name(engine)?;
+        }
+        match fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(StoreError::Exists {
+                    sid: sid.to_owned(),
+                });
+            }
+            Err(e) => return Err(io_err(&dir, e)),
+        }
+        for sub in [RAW_DIR, RUN_DIR, WORKSPACE_DIR, ENGINE_DIR] {
+            let path = dir.join(sub);
+            fs::create_dir(&path).map_err(|e| io_err(&path, e))?;
+        }
+        for engine in &engines {
+            let path = dir.join(ENGINE_DIR).join(engine);
+            fs::create_dir(&path).map_err(|e| io_err(&path, e))?;
+        }
+        let events = dir.join(EVENTS_FILE);
+        File::create(&events).map_err(|e| io_err(&events, e))?;
+        write_meta_at(&dir, meta)
+    }
+
+    fn read_meta(&self, sid: &str) -> Result<SessionMeta, StoreError> {
+        let path = self.existing_session_dir(sid)?.join(META_FILE);
+        let data = fs::read(&path).map_err(|e| io_err(&path, e))?;
+        serde_json::from_slice(&data).map_err(|e| json_err(&path, e))
+    }
+
+    fn write_meta(&self, sid: &str, meta: &SessionMeta) -> Result<(), StoreError> {
+        let dir = self.existing_session_dir(sid)?;
+        write_meta_at(&dir, meta)
+    }
+
+    fn append_event(&self, sid: &str, event: &Event) -> Result<EventFrame, StoreError> {
+        self.with_log(sid, |log, dir| {
+            let path = dir.join(EVENTS_FILE);
+            let frame =
+                EventFrame::new(sid, log.next_seq, event).map_err(|e| json_err(&path, e))?;
+            let mut line = serde_json::to_vec(&frame).map_err(|e| json_err(&path, e))?;
+            line.push(b'\n');
+            log.file.write_all(&line).map_err(|e| io_err(&path, e))?;
+            // sync_data persists the line's bytes and the size change needed
+            // to read them back, so once this returns the record survives a
+            // crash and the event may be emitted live.
+            log.file.sync_data().map_err(|e| io_err(&path, e))?;
+            log.next_seq += 1;
+            Ok(frame)
+        })
+    }
+
+    fn events_after(&self, sid: &str, after_seq: u64) -> Result<Vec<EventFrame>, StoreError> {
+        self.with_log(sid, |_log, dir| {
+            let path = dir.join(EVENTS_FILE);
+            let data = fs::read(&path).map_err(|e| io_err(&path, e))?;
+            let mut events = Vec::new();
+            for line in data.split(|&b| b == b'\n') {
+                if line.is_empty() {
+                    continue;
+                }
+                let frame: EventFrame =
+                    serde_json::from_slice(line).map_err(|e| json_err(&path, e))?;
+                if frame.seq > after_seq {
+                    events.push(frame);
+                }
+            }
+            Ok(events)
+        })
+    }
+
+    fn list_sessions(&self) -> Result<SessionListing, StoreError> {
+        let mut listing = SessionListing::default();
+        let entries =
+            fs::read_dir(&self.sessions_dir).map_err(|e| io_err(&self.sessions_dir, e))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| io_err(&self.sessions_dir, e))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            if !path.is_dir() {
+                listing.errors.push((
+                    name,
+                    StoreError::Corrupt {
+                        path,
+                        detail: "not a session directory".to_owned(),
+                    },
+                ));
+                continue;
+            }
+            let meta_path = path.join(META_FILE);
+            let meta = fs::read(&meta_path)
+                .map_err(|e| io_err(&meta_path, e))
+                .and_then(|data| {
+                    serde_json::from_slice(&data).map_err(|e| json_err(&meta_path, e))
+                });
+            match meta {
+                Ok(meta) => listing.sessions.push((name, meta)),
+                Err(e) => listing.errors.push((name, e)),
+            }
+        }
+        listing.sessions.sort_by(|a, b| a.0.cmp(&b.0));
+        listing.errors.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(listing)
+    }
+
+    fn delete_session(&self, sid: &str) -> Result<(), StoreError> {
+        let dir = self.session_dir(sid)?;
+        self.logs().remove(sid);
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(StoreError::NotFound {
+                sid: sid.to_owned(),
+            }),
+            Err(e) => Err(io_err(&dir, e)),
+        }
+    }
+
+    fn create_raw_turn(&self, sid: &str, turn: &str) -> Result<RawTurn, StoreError> {
+        check_name(turn)?;
+        let path = self.existing_session_dir(sid)?.join(RAW_DIR).join(turn);
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| io_err(&path, e))?;
+        Ok(RawTurn { path, file })
+    }
+}
+
+fn check_name(name: &str) -> Result<(), StoreError> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+        return Err(StoreError::InvalidName {
+            name: name.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn write_meta_at(dir: &Path, meta: &SessionMeta) -> Result<(), StoreError> {
+    let path = dir.join(META_FILE);
+    let tmp = dir.join(META_TMP);
+    let mut data = serde_json::to_vec_pretty(meta).map_err(|e| json_err(&path, e))?;
+    data.push(b'\n');
+    let mut file = File::create(&tmp).map_err(|e| io_err(&tmp, e))?;
+    file.write_all(&data).map_err(|e| io_err(&tmp, e))?;
+    // Synced before the rename so the rename can never publish a partial
+    // file under the meta name.
+    file.sync_data().map_err(|e| io_err(&tmp, e))?;
+    drop(file);
+    fs::rename(&tmp, &path).map_err(|e| io_err(&path, e))
+}
+
+/// A session's open event log: an append handle and the next seq to
+/// allocate.
+#[derive(Debug)]
+struct EventLog {
+    file: File,
+    next_seq: u64,
+}
+
+impl EventLog {
+    /// Opens (creating if absent) and recovers a session's log: a torn
+    /// final record is physically truncated, and seq resumes from the last
+    /// complete one.
+    fn open(dir: &Path, sid: &str) -> Result<Self, StoreError> {
+        let path = dir.join(EVENTS_FILE);
+        let data = match fs::read(&path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(io_err(&path, e)),
+        };
+        let (valid_len, last_seq) = scan(&path, sid, &data)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| io_err(&path, e))?;
+        if valid_len < data.len() as u64 {
+            file.set_len(valid_len).map_err(|e| io_err(&path, e))?;
+            file.sync_data().map_err(|e| io_err(&path, e))?;
+        }
+        Ok(Self {
+            file,
+            next_seq: last_seq + 1,
+        })
+    }
+}
+
+/// Walks the log and returns the byte length of its valid prefix and the
+/// seq of its last valid record. Only the final record can have been torn
+/// by a crashed append, so only it may be dropped - whether it lost its
+/// newline or is a newline-terminated fragment that no longer parses. Any
+/// earlier damage, a parseable record with the wrong sid, or a seq gap is
+/// corruption and errors.
+fn scan(path: &Path, sid: &str, data: &[u8]) -> Result<(u64, u64), StoreError> {
+    let mut offset = 0usize;
+    let mut line_no = 0usize;
+    let mut last_seq = 0u64;
+    while offset < data.len() {
+        line_no += 1;
+        let rest = &data[offset..];
+        let Some(nl) = rest.iter().position(|&b| b == b'\n') else {
+            return Ok((offset as u64, last_seq));
+        };
+        let end = offset + nl + 1;
+        let frame: EventFrame = match serde_json::from_slice(&rest[..nl]) {
+            Ok(frame) => frame,
+            Err(_) if end == data.len() => return Ok((offset as u64, last_seq)),
+            Err(e) => {
+                return Err(StoreError::Corrupt {
+                    path: path.to_owned(),
+                    detail: format!("line {line_no}: {e}"),
+                });
+            }
+        };
+        if frame.sid != sid {
+            return Err(StoreError::Corrupt {
+                path: path.to_owned(),
+                detail: format!("line {line_no}: sid {:?} in session {sid}", frame.sid),
+            });
+        }
+        if frame.seq != last_seq + 1 {
+            return Err(StoreError::Corrupt {
+                path: path.to_owned(),
+                detail: format!("line {line_no}: seq {} after seq {last_seq}", frame.seq),
+            });
+        }
+        last_seq = frame.seq;
+        offset = end;
+    }
+    Ok((offset as u64, last_seq))
+}
