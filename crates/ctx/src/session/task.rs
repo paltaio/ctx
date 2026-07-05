@@ -1,0 +1,1168 @@
+//! The per-session task: one owner for a session's agent tree, queues,
+//! pending waits, caps accounting, and state, fed by manager commands and
+//! turn-task messages.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+use super::runner::ProcessRunner;
+use super::{ManagerConfig, PendingKind, PendingResolution, SessionError, SpawnSpec};
+use crate::engine::{Engine, ExecSpec, TurnEnd, TurnOutcome, TurnParser, TurnSpec};
+use crate::server::EventHub;
+use crate::store::{AgentMeta, RawTurn, SessionMeta, Store, StoreError};
+use crate::wire::{
+    AgentFinished, AgentStarted, AgentStatus, EngineAttempt, Event, SessionCreate, SessionResult,
+    SessionState, SessionStateChange, Usage,
+};
+
+/// The root agent's id; agents are numbered in spawn order.
+const ROOT_AGENT: &str = "a1";
+
+/// The follow-up a dead engine session is resumed with.
+const CONTINUATION_NUDGE: &str =
+    "Your previous turn ended unexpectedly. Continue the task from where it stopped.";
+
+/// The separator between messages batched into one follow-up turn.
+const BATCH_SEPARATOR: &str = "\n\n";
+
+type Reply<T> = oneshot::Sender<Result<T, SessionError>>;
+
+/// A manager command routed to one session's task.
+pub(super) enum Cmd {
+    Send {
+        agent: Option<String>,
+        text: String,
+        reply: Reply<()>,
+    },
+    Spawn {
+        parent: String,
+        spec: SpawnSpec,
+        engine: Option<Arc<dyn Engine>>,
+        model: Option<String>,
+        reply: Reply<String>,
+    },
+    Kill {
+        reply: Reply<()>,
+    },
+    Arm {
+        structured: Option<Value>,
+        reply: Reply<()>,
+    },
+    RegisterPending {
+        agent: String,
+        kind: PendingKind,
+        id: String,
+        reply: Reply<()>,
+    },
+    DetachPending {
+        id: String,
+        reply: Reply<()>,
+    },
+    ResolvePending {
+        id: String,
+        answer: String,
+        reply: Reply<PendingResolution>,
+    },
+}
+
+/// Everything a new session task starts from.
+pub(super) struct SessionSeed {
+    pub sid: String,
+    pub config: SessionCreate,
+    pub engine: Arc<dyn Engine>,
+    pub model: String,
+    pub store: Arc<dyn Store>,
+    pub hub: Arc<EventHub>,
+    pub runner: Arc<dyn ProcessRunner>,
+    pub manager: ManagerConfig,
+    pub commands: mpsc::Receiver<Cmd>,
+}
+
+/// A message from a turn task back to its session.
+enum TurnMsg {
+    /// One stdout line's normalized events; the raw line is already
+    /// persisted.
+    Line { agent: String, events: Vec<Event> },
+    /// The turn's process ended.
+    Ended { agent: String, ended: TurnEnded },
+}
+
+/// How a turn's process run concluded.
+enum TurnEnded {
+    /// The stream reached EOF and the process exited.
+    Finished { outcome: TurnOutcome, exit_ok: bool },
+    /// No output arrived within the stall timeout; the process was
+    /// terminated.
+    Stalled { outcome: TurnOutcome },
+    /// The turn was cancelled (kill or armed completion) and the process
+    /// terminated.
+    Cancelled,
+    /// The process could not be run at all.
+    NotRun { detail: String },
+}
+
+/// One agent's slot in the session tree.
+struct Agent {
+    parent: Option<String>,
+    depth: u32,
+    engine: Arc<dyn Engine>,
+    engine_name: String,
+    model: String,
+    effort: Option<String>,
+    engine_session: Option<String>,
+    /// Messages waiting for the next turn boundary.
+    queue: VecDeque<String>,
+    /// The cancel handle of the running turn, when one executes.
+    running: Option<CancellationToken>,
+    /// Engine invocations used, counted against `max_turns_per_agent`.
+    turns_used: u32,
+    /// Cost accumulated across turns, counted against `max_budget_usd`.
+    spent_usd: f64,
+    /// Consecutive engine deaths; reset by a completed turn.
+    deaths: u32,
+    /// The agent's last final message.
+    last_text: Option<String>,
+    finished: Option<AgentStatus>,
+}
+
+impl Agent {
+    fn live(&self) -> bool {
+        self.finished.is_none()
+    }
+}
+
+/// One outstanding question, approval, or callback.
+struct Pending {
+    agent: String,
+    kind: PendingKind,
+    /// Whether the blocking window has lapsed.
+    detached: bool,
+}
+
+struct SessionTask {
+    sid: String,
+    store: Arc<dyn Store>,
+    hub: Arc<EventHub>,
+    runner: Arc<dyn ProcessRunner>,
+    manager: ManagerConfig,
+    meta: SessionMeta,
+    state: SessionState,
+    agents: HashMap<String, Agent>,
+    pendings: HashMap<String, Pending>,
+    /// Completion armed by a validated result; carries the structured
+    /// payload for `session.result`.
+    armed: Option<Option<Value>>,
+    total_spawns: u32,
+    next_agent: u32,
+    next_turn: u32,
+    /// Agents to consider for a new turn; drained by [`Self::pump`].
+    kick: Vec<String>,
+    /// Set when an append fails: the log is no longer trustworthy, so no
+    /// further events are emitted.
+    broken: bool,
+    turns: JoinSet<()>,
+    turn_tx: mpsc::Sender<TurnMsg>,
+}
+
+/// Runs one session to the end of its task's life: until the manager
+/// drops it.
+pub(super) async fn run(seed: SessionSeed) {
+    let SessionSeed {
+        sid,
+        config,
+        engine,
+        model,
+        store,
+        hub,
+        runner,
+        manager,
+        mut commands,
+    } = seed;
+    let (turn_tx, mut turn_rx) = mpsc::channel(64);
+    let meta = SessionMeta {
+        config,
+        state: SessionState::Created,
+        agents: BTreeMap::new(),
+    };
+    let mut task = SessionTask {
+        sid,
+        store,
+        hub,
+        runner,
+        manager,
+        meta,
+        state: SessionState::Created,
+        agents: HashMap::new(),
+        pendings: HashMap::new(),
+        armed: None,
+        total_spawns: 0,
+        next_agent: 1,
+        next_turn: 0,
+        kick: Vec::new(),
+        broken: false,
+        turns: JoinSet::new(),
+        turn_tx,
+    };
+    task.start_root(engine, model).await;
+    loop {
+        tokio::select! {
+            cmd = commands.recv() => match cmd {
+                Some(cmd) => task.handle_cmd(cmd).await,
+                None => break,
+            },
+            Some(msg) = turn_rx.recv() => task.handle_turn_msg(msg).await,
+        }
+        while task.turns.try_join_next().is_some() {}
+    }
+    // The manager is gone; stop any still-running turn processes,
+    // draining their messages so none blocks on a full channel.
+    task.cancel_all_turns();
+    loop {
+        tokio::select! {
+            Some(_) = turn_rx.recv() => {}
+            joined = task.turns.join_next() => {
+                if joined.is_none() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Stamps the turn's real agent id onto events parsed from its stream:
+/// engines report their own ids, and attribution belongs to the manager.
+fn attribute(event: Event, agent: &str) -> Event {
+    let mut event = event;
+    match &mut event {
+        Event::AgentText(e) => e.agent_id = agent.to_owned(),
+        Event::AgentReasoning(e) => e.agent_id = agent.to_owned(),
+        Event::ToolStarted(e) => e.agent_id = agent.to_owned(),
+        Event::ToolCallback(e) => e.agent_id = agent.to_owned(),
+        Event::ApprovalRequested(e) => e.agent_id = agent.to_owned(),
+        Event::QuestionAsked(e) => e.agent_id = agent.to_owned(),
+        Event::Notify(e) => e.agent_id = agent.to_owned(),
+        Event::Usage(e) => e.agent_id = agent.to_owned(),
+        Event::LockConflict(e) => e.agent_id = agent.to_owned(),
+        _ => {}
+    }
+    event
+}
+
+/// Everything one turn task needs.
+struct TurnJob {
+    agent: String,
+    exec: ExecSpec,
+    runner: Arc<dyn ProcessRunner>,
+    parser: Box<dyn TurnParser>,
+    raw: RawTurn,
+    stall: Duration,
+    token: CancellationToken,
+    tx: mpsc::Sender<TurnMsg>,
+}
+
+/// Drives one engine process: streams stdout lines, persists each raw
+/// line before parsing it, forwards normalized events, and reports how
+/// the turn ended. Cancellation and stalls terminate the process.
+async fn run_turn(job: TurnJob) {
+    let TurnJob {
+        agent,
+        exec,
+        runner,
+        mut parser,
+        mut raw,
+        stall,
+        token,
+        tx,
+    } = job;
+    let ended = |e: TurnEnded| TurnMsg::Ended {
+        agent: agent.clone(),
+        ended: e,
+    };
+    let mut process = match runner.spawn(&exec).await {
+        Ok(process) => process,
+        Err(e) => {
+            let _ = tx
+                .send(ended(TurnEnded::NotRun {
+                    detail: e.to_string(),
+                }))
+                .await;
+            return;
+        }
+    };
+    loop {
+        let next = tokio::select! {
+            biased;
+            () = token.cancelled() => {
+                process.terminate().await;
+                let _ = tx.send(ended(TurnEnded::Cancelled)).await;
+                return;
+            }
+            next = tokio::time::timeout(stall, process.next_line()) => next,
+        };
+        let line = match next {
+            Err(_elapsed) => {
+                process.terminate().await;
+                let outcome = parser.finish();
+                let _ = tx.send(ended(TurnEnded::Stalled { outcome })).await;
+                return;
+            }
+            Ok(Ok(Some(line))) => line,
+            // EOF and stream errors both end the stream; the exit status
+            // and the parsed outcome classify what happened.
+            Ok(Ok(None)) | Ok(Err(_)) => {
+                let exit_ok = process.wait().await.unwrap_or(false);
+                let outcome = parser.finish();
+                let _ = tx
+                    .send(ended(TurnEnded::Finished { outcome, exit_ok }))
+                    .await;
+                return;
+            }
+        };
+        // The raw log gets the line before the parser does, so the
+        // verbatim stream is complete whatever normalization drops.
+        let appended = tokio::task::spawn_blocking(move || {
+            let result = raw.append_line(&line);
+            (raw, line, result)
+        })
+        .await;
+        let Ok((returned, line, _)) = appended else {
+            process.terminate().await;
+            let _ = tx
+                .send(ended(TurnEnded::NotRun {
+                    detail: "raw log task failed".to_owned(),
+                }))
+                .await;
+            return;
+        };
+        raw = returned;
+        let events = parser.feed_line(&line);
+        if !events.is_empty()
+            && tx
+                .send(TurnMsg::Line {
+                    agent: agent.clone(),
+                    events,
+                })
+                .await
+                .is_err()
+        {
+            // The session task is gone; stop the process and bail.
+            process.terminate().await;
+            return;
+        }
+    }
+}
+
+impl SessionTask {
+    /// Announces the session and its root agent and starts the first
+    /// turn.
+    async fn start_root(&mut self, engine: Arc<dyn Engine>, model: String) {
+        self.emit(Event::SessionState(SessionStateChange {
+            state: SessionState::Created,
+            reason: Some("session created".to_owned()),
+        }))
+        .await;
+        let engine_name = engine.id().as_str().to_owned();
+        let prompt = self.meta.config.prompt.clone();
+        let agent = Agent {
+            parent: None,
+            depth: 0,
+            engine,
+            engine_name: engine_name.clone(),
+            model: model.clone(),
+            effort: None,
+            engine_session: None,
+            queue: VecDeque::from([prompt]),
+            running: None,
+            turns_used: 0,
+            spent_usd: 0.0,
+            deaths: 0,
+            last_text: None,
+            finished: None,
+        };
+        self.agents.insert(ROOT_AGENT.to_owned(), agent);
+        self.emit(Event::AgentStarted(AgentStarted {
+            agent_id: ROOT_AGENT.to_owned(),
+            parent_id: None,
+            engine: engine_name,
+            model,
+            depth: 0,
+        }))
+        .await;
+        self.kick.push(ROOT_AGENT.to_owned());
+        self.pump().await;
+        self.recompute("root agent started").await;
+    }
+
+    async fn handle_cmd(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Send { agent, text, reply } => {
+                let result = self.handle_send(agent.as_deref(), text).await;
+                let _ = reply.send(result);
+            }
+            Cmd::Spawn {
+                parent,
+                spec,
+                engine,
+                model,
+                reply,
+            } => {
+                let result = self.handle_spawn(&parent, spec, engine, model).await;
+                let _ = reply.send(result);
+            }
+            Cmd::Kill { reply } => {
+                let result = self.handle_kill().await;
+                let _ = reply.send(result);
+            }
+            Cmd::Arm { structured, reply } => {
+                let result = self.handle_arm(structured);
+                let _ = reply.send(result);
+            }
+            Cmd::RegisterPending {
+                agent,
+                kind,
+                id,
+                reply,
+            } => {
+                let result = self.handle_register_pending(agent, kind, id).await;
+                let _ = reply.send(result);
+            }
+            Cmd::DetachPending { id, reply } => {
+                let result = self.handle_detach_pending(&id).await;
+                let _ = reply.send(result);
+            }
+            Cmd::ResolvePending { id, answer, reply } => {
+                let result = self.handle_resolve_pending(&id, &answer).await;
+                let _ = reply.send(result);
+            }
+        }
+    }
+
+    async fn handle_send(&mut self, agent: Option<&str>, text: String) -> Result<(), SessionError> {
+        self.guard_killed()?;
+        let target = agent.unwrap_or(ROOT_AGENT);
+        if !self.agents.contains_key(target) {
+            return Err(SessionError::AgentNotFound {
+                agent: target.to_owned(),
+            });
+        }
+        let finished_session = matches!(self.state, SessionState::Completed | SessionState::Failed);
+        if finished_session && target == ROOT_AGENT {
+            // Reopen: the root agent comes back to life, completion
+            // re-arms, and a later result supersedes the previous one.
+            self.armed = None;
+            if let Some(root) = self.agents.get_mut(ROOT_AGENT) {
+                root.finished = None;
+            }
+            self.set_state(SessionState::Running, "reopened by send")
+                .await;
+        }
+        let entry = self
+            .agents
+            .get_mut(target)
+            .ok_or_else(|| SessionError::AgentNotFound {
+                agent: target.to_owned(),
+            })?;
+        if !entry.live() {
+            return Err(SessionError::AgentFinished {
+                agent: target.to_owned(),
+            });
+        }
+        entry.queue.push_back(text);
+        self.kick.push(target.to_owned());
+        self.pump().await;
+        self.recompute("message queued").await;
+        Ok(())
+    }
+
+    async fn handle_spawn(
+        &mut self,
+        parent: &str,
+        spec: SpawnSpec,
+        engine: Option<Arc<dyn Engine>>,
+        model: Option<String>,
+    ) -> Result<String, SessionError> {
+        self.guard_killed()?;
+        let Some(parent_agent) = self.agents.get(parent) else {
+            return Err(SessionError::AgentNotFound {
+                agent: parent.to_owned(),
+            });
+        };
+        if !parent_agent.live() {
+            return Err(SessionError::AgentFinished {
+                agent: parent.to_owned(),
+            });
+        }
+        let depth = parent_agent.depth + 1;
+        let caps = self.meta.config.caps.clone().unwrap_or_default();
+        if depth > caps.max_depth {
+            return Err(SessionError::DepthExceeded {
+                max: caps.max_depth,
+            });
+        }
+        let live = self.agents.values().filter(|a| a.live()).count();
+        if live >= caps.max_live_agents as usize {
+            return Err(SessionError::LiveAgentsExceeded {
+                max: caps.max_live_agents,
+            });
+        }
+        if self.total_spawns >= caps.max_total_spawns {
+            return Err(SessionError::TotalSpawnsExceeded {
+                max: caps.max_total_spawns,
+            });
+        }
+        let Some(engine) = engine else {
+            return Err(SessionError::UnknownEngine {
+                engine: spec.engine,
+            });
+        };
+        if !self.meta.config.profiles.contains_key(&spec.engine) {
+            return Err(SessionError::NoProfile {
+                engine: spec.engine,
+            });
+        }
+        let Some(model) = model else {
+            return Err(SessionError::NoModel {
+                engine: spec.engine,
+            });
+        };
+        self.total_spawns += 1;
+        self.next_agent += 1;
+        let id = format!("a{}", self.next_agent);
+        let agent = Agent {
+            parent: Some(parent.to_owned()),
+            depth,
+            engine,
+            engine_name: spec.engine.clone(),
+            model: model.clone(),
+            effort: spec.effort,
+            engine_session: None,
+            queue: VecDeque::from([spec.prompt]),
+            running: None,
+            turns_used: 0,
+            spent_usd: 0.0,
+            deaths: 0,
+            last_text: None,
+            finished: None,
+        };
+        self.agents.insert(id.clone(), agent);
+        self.emit(Event::AgentStarted(AgentStarted {
+            agent_id: id.clone(),
+            parent_id: Some(parent.to_owned()),
+            engine: spec.engine,
+            model,
+            depth,
+        }))
+        .await;
+        self.kick.push(id.clone());
+        self.pump().await;
+        self.recompute("agent spawned").await;
+        Ok(id)
+    }
+
+    async fn handle_kill(&mut self) -> Result<(), SessionError> {
+        if self.state == SessionState::Killed {
+            return Ok(());
+        }
+        self.cancel_all_turns();
+        self.pendings.clear();
+        let live: Vec<String> = self
+            .agents
+            .iter()
+            .filter(|(_, a)| a.live())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in live {
+            self.finish_agent(&id, AgentStatus::Killed, Some("session killed".to_owned()))
+                .await;
+        }
+        self.set_state(SessionState::Killed, "killed by caller")
+            .await;
+        Ok(())
+    }
+
+    fn handle_arm(&mut self, structured: Option<Value>) -> Result<(), SessionError> {
+        self.guard_killed()?;
+        self.armed = Some(structured);
+        Ok(())
+    }
+
+    async fn handle_register_pending(
+        &mut self,
+        agent: String,
+        kind: PendingKind,
+        id: String,
+    ) -> Result<(), SessionError> {
+        self.guard_killed()?;
+        let Some(entry) = self.agents.get(&agent) else {
+            return Err(SessionError::AgentNotFound { agent });
+        };
+        if !entry.live() {
+            return Err(SessionError::AgentFinished { agent });
+        }
+        if self.pendings.contains_key(&id) {
+            return Err(SessionError::PendingExists { id });
+        }
+        self.pendings.insert(
+            id,
+            Pending {
+                agent,
+                kind,
+                detached: false,
+            },
+        );
+        self.recompute("wait registered").await;
+        Ok(())
+    }
+
+    async fn handle_detach_pending(&mut self, id: &str) -> Result<(), SessionError> {
+        self.guard_killed()?;
+        let Some(pending) = self.pendings.get_mut(id) else {
+            return Err(SessionError::PendingNotFound { id: id.to_owned() });
+        };
+        pending.detached = true;
+        self.recompute("blocking window lapsed").await;
+        Ok(())
+    }
+
+    async fn handle_resolve_pending(
+        &mut self,
+        id: &str,
+        answer: &str,
+    ) -> Result<PendingResolution, SessionError> {
+        self.guard_killed()?;
+        let Some(pending) = self.pendings.remove(id) else {
+            return Err(SessionError::PendingNotFound { id: id.to_owned() });
+        };
+        if !pending.detached {
+            self.recompute("wait resolved").await;
+            return Ok(PendingResolution::Blocking);
+        }
+        let message = match pending.kind {
+            PendingKind::Question => format!("Answer to question {id}: {answer}"),
+            PendingKind::Approval => format!("Answer to approval {id}: {answer}"),
+            PendingKind::Callback => format!("Result of call {id}: {answer}"),
+        };
+        self.inject(&pending.agent, message);
+        self.pump().await;
+        self.recompute("late answer injected").await;
+        Ok(PendingResolution::Injected)
+    }
+
+    fn guard_killed(&self) -> Result<(), SessionError> {
+        if self.state == SessionState::Killed {
+            return Err(SessionError::Killed {
+                sid: self.sid.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn handle_turn_msg(&mut self, msg: TurnMsg) {
+        match msg {
+            TurnMsg::Line { agent, events } => {
+                if !self.agents.get(&agent).is_some_and(Agent::live) {
+                    return;
+                }
+                for event in events {
+                    self.emit(attribute(event, &agent)).await;
+                }
+            }
+            TurnMsg::Ended { agent, ended } => {
+                self.on_turn_ended(&agent, ended).await;
+            }
+        }
+    }
+
+    async fn on_turn_ended(&mut self, id: &str, ended: TurnEnded) {
+        {
+            let Some(agent) = self.agents.get_mut(id) else {
+                return;
+            };
+            agent.running = None;
+            if agent.finished.is_some() {
+                // A straggler from a turn cancelled by kill or armed
+                // completion; the agent's story is already told.
+                return;
+            }
+        }
+        match ended {
+            TurnEnded::Cancelled => {
+                self.recompute("turn cancelled").await;
+            }
+            TurnEnded::NotRun { detail } => {
+                self.on_turn_death(id, detail).await;
+            }
+            TurnEnded::Stalled { outcome } => {
+                self.harvest(id, &outcome).await;
+                let detail = format!(
+                    "no output for {}s",
+                    self.manager.stall_timeout.as_secs_f64()
+                );
+                self.on_turn_death(id, detail).await;
+            }
+            TurnEnded::Finished { outcome, exit_ok } => {
+                self.harvest(id, &outcome).await;
+                match (exit_ok, outcome.end) {
+                    (false, _) => {
+                        self.on_turn_death(id, "engine process exited with failure".to_owned())
+                            .await;
+                    }
+                    (true, None) => {
+                        self.on_turn_death(id, "engine stream ended mid-turn".to_owned())
+                            .await;
+                    }
+                    (true, Some(TurnEnd::Failed)) => {
+                        self.on_turn_death(id, "engine reported a failed turn".to_owned())
+                            .await;
+                    }
+                    (true, Some(TurnEnd::Interrupted)) => {
+                        self.kick.push(id.to_owned());
+                        self.pump().await;
+                        self.recompute("turn interrupted").await;
+                    }
+                    (true, Some(TurnEnd::Completed)) => {
+                        if let Some(agent) = self.agents.get_mut(id) {
+                            agent.deaths = 0;
+                        }
+                        self.on_turn_completed(id).await;
+                    }
+                }
+            }
+        }
+        self.sync_meta().await;
+    }
+
+    /// Records what a turn's stream reported: the engine session id, the
+    /// final text, and usage (emitted and counted against the budget).
+    async fn harvest(&mut self, id: &str, outcome: &TurnOutcome) {
+        let usage = {
+            let Some(agent) = self.agents.get_mut(id) else {
+                return;
+            };
+            if let Some(session) = &outcome.engine_session {
+                agent.engine_session = Some(session.clone());
+            }
+            if let Some(text) = &outcome.final_text {
+                agent.last_text = Some(text.clone());
+            }
+            if let Some(usage) = &outcome.usage {
+                agent.spent_usd += usage.cost_usd.unwrap_or(0.0);
+            }
+            outcome.usage.clone()
+        };
+        if let Some(usage) = usage {
+            self.emit(Event::Usage(Usage {
+                agent_id: id.to_owned(),
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                cost_usd: usage.cost_usd,
+            }))
+            .await;
+        }
+    }
+
+    /// A turn ended cleanly. For the root agent this is where completion
+    /// is decided; a child either continues on queued work, waits on a
+    /// pending answer, or finishes and reports to its parent.
+    async fn on_turn_completed(&mut self, id: &str) {
+        if id == ROOT_AGENT {
+            if let Some(structured) = self.armed.take() {
+                self.complete(structured, "result submitted and root turn ended")
+                    .await;
+            } else if self.quiet() {
+                self.complete(None, "root turn ended with the session quiet")
+                    .await;
+            } else {
+                self.kick.push(id.to_owned());
+                self.pump().await;
+                self.recompute("root turn ended").await;
+            }
+            return;
+        }
+        let (has_queue, has_pending) = {
+            let Some(agent) = self.agents.get(id) else {
+                return;
+            };
+            (
+                !agent.queue.is_empty(),
+                self.pendings.values().any(|p| p.agent == id),
+            )
+        };
+        if has_queue {
+            self.kick.push(id.to_owned());
+            self.pump().await;
+            self.recompute("turn ended with queued work").await;
+        } else if has_pending {
+            // The child stays live: its answer will arrive as an
+            // injection and resume it.
+            self.recompute("turn ended awaiting an answer").await;
+        } else {
+            let summary = {
+                let text = self
+                    .agents
+                    .get(id)
+                    .and_then(|a| a.last_text.clone())
+                    .unwrap_or_else(|| "(no output)".to_owned());
+                format!("Agent {id} completed: {text}")
+            };
+            let parent = self.agents.get(id).and_then(|a| a.parent.clone());
+            self.finish_agent(id, AgentStatus::Completed, None).await;
+            if let Some(parent) = parent {
+                self.inject(&parent, summary);
+                self.pump().await;
+            }
+            self.recompute("agent finished").await;
+        }
+    }
+
+    /// A turn died: nonzero exit, EOF mid-turn, a stall, or a process
+    /// that could not run. Resumes with a continuation nudge until the
+    /// attempts are spent, then fails the agent (and the session, for the
+    /// root agent).
+    async fn on_turn_death(&mut self, id: &str, detail: String) {
+        let attempt = {
+            let Some(agent) = self.agents.get_mut(id) else {
+                return;
+            };
+            agent.deaths += 1;
+            agent.deaths
+        };
+        self.emit(Event::EngineDied(EngineAttempt {
+            agent_id: id.to_owned(),
+            attempt,
+            detail: detail.clone(),
+        }))
+        .await;
+        let resume_attempts = self
+            .meta
+            .config
+            .policies
+            .as_ref()
+            .and_then(|p| p.engine_death.clone())
+            .unwrap_or_default()
+            .resume_attempts;
+        if attempt <= resume_attempts {
+            if let Some(what) = self.exhausted_cap(id) {
+                self.finish_cap(id, what).await;
+            } else {
+                self.emit(Event::EngineResumed(EngineAttempt {
+                    agent_id: id.to_owned(),
+                    attempt,
+                    detail: "resuming with a continuation nudge".to_owned(),
+                }))
+                .await;
+                self.start_turn(id, CONTINUATION_NUDGE.to_owned()).await;
+            }
+        } else {
+            let parent = self.agents.get(id).and_then(|a| a.parent.clone());
+            self.finish_agent(id, AgentStatus::Failed, Some(detail.clone()))
+                .await;
+            if id == ROOT_AGENT {
+                self.set_state(SessionState::Failed, &format!("root engine died: {detail}"))
+                    .await;
+            } else if let Some(parent) = parent {
+                self.inject(&parent, format!("Agent {id} failed: {detail}"));
+                self.pump().await;
+            }
+        }
+        self.recompute("engine died").await;
+    }
+
+    /// Starts turns for every kicked agent until nothing more can start.
+    /// Iterative on purpose: a cap-finished child kicks its parent, which
+    /// may cap-finish in turn, all the way up the tree.
+    async fn pump(&mut self) {
+        while let Some(id) = self.kick.pop() {
+            self.try_start(&id).await;
+        }
+    }
+
+    /// Starts a turn for an idle agent with queued work, or finishes it as
+    /// cap-exceeded when its allowance is spent.
+    async fn try_start(&mut self, id: &str) {
+        let startable = {
+            let Some(agent) = self.agents.get(id) else {
+                return;
+            };
+            agent.live() && agent.running.is_none() && !agent.queue.is_empty()
+        };
+        if !startable {
+            return;
+        }
+        if let Some(what) = self.exhausted_cap(id) {
+            self.finish_cap(id, what).await;
+            return;
+        }
+        let prompt = {
+            let Some(agent) = self.agents.get_mut(id) else {
+                return;
+            };
+            let batch: Vec<String> = agent.queue.drain(..).collect();
+            batch.join(BATCH_SEPARATOR)
+        };
+        self.start_turn(id, prompt).await;
+    }
+
+    /// Which cap the agent has exhausted, if any.
+    fn exhausted_cap(&self, id: &str) -> Option<&'static str> {
+        let agent = self.agents.get(id)?;
+        let caps = self.meta.config.caps.clone().unwrap_or_default();
+        if let Some(cap) = caps.max_turns_per_agent
+            && agent.turns_used >= cap
+        {
+            return Some("turn cap exhausted");
+        }
+        if let Some(budget) = caps.max_budget_usd
+            && agent.spent_usd >= budget
+        {
+            return Some("budget cap exhausted");
+        }
+        None
+    }
+
+    async fn finish_cap(&mut self, id: &str, what: &str) {
+        let parent = self.agents.get(id).and_then(|a| a.parent.clone());
+        self.finish_agent(id, AgentStatus::CapExceeded, Some(what.to_owned()))
+            .await;
+        if id == ROOT_AGENT {
+            self.set_state(SessionState::Failed, &format!("root agent: {what}"))
+                .await;
+        } else if let Some(parent) = parent {
+            self.inject(&parent, format!("Agent {id} exceeded its cap: {what}"));
+            self.kick.push(parent);
+        }
+    }
+
+    /// Runs one engine invocation for an agent: builds the spec with the
+    /// remaining allowances, opens the raw log, and spawns the turn task.
+    async fn start_turn(&mut self, id: &str, prompt: String) {
+        let caps = self.meta.config.caps.clone().unwrap_or_default();
+        let (engine, exec) = {
+            let Some(agent) = self.agents.get_mut(id) else {
+                return;
+            };
+            let spec = TurnSpec {
+                engine_session: agent.engine_session.clone(),
+                prompt,
+                model: agent.model.clone(),
+                effort: agent.effort.clone(),
+                max_turns: caps
+                    .max_turns_per_agent
+                    .map(|cap| cap.saturating_sub(agent.turns_used)),
+                max_budget_usd: caps
+                    .max_budget_usd
+                    .map(|budget| (budget - agent.spent_usd).max(0.0)),
+            };
+            agent.turns_used += 1;
+            (Arc::clone(&agent.engine), agent.engine.turn_command(&spec))
+        };
+        self.next_turn += 1;
+        let turn_name = format!("t{:04}-{id}", self.next_turn);
+        let store = Arc::clone(&self.store);
+        let sid = self.sid.clone();
+        let raw = tokio::task::spawn_blocking(move || store.create_raw_turn(&sid, &turn_name))
+            .await
+            .map_err(|_| StoreError::Corrupt {
+                path: std::path::PathBuf::new(),
+                detail: "raw log task failed".to_owned(),
+            })
+            .and_then(|r| r);
+        let raw = match raw {
+            Ok(raw) => raw,
+            Err(_) => {
+                // The store cannot even open a raw log; nothing durable
+                // can be recorded, so stop emitting rather than run blind.
+                self.broken = true;
+                return;
+            }
+        };
+        let token = CancellationToken::new();
+        if let Some(agent) = self.agents.get_mut(id) {
+            agent.running = Some(token.clone());
+        }
+        let job = TurnJob {
+            agent: id.to_owned(),
+            exec,
+            runner: Arc::clone(&self.runner),
+            parser: engine.parser(),
+            raw,
+            stall: self.manager.stall_timeout,
+            token,
+            tx: self.turn_tx.clone(),
+        };
+        self.turns.spawn(run_turn(job));
+        self.recompute("turn started").await;
+    }
+
+    /// Whether nothing keeps the session open: no live descendants, no
+    /// pending waits for any agent, no queued injections anywhere.
+    fn quiet(&self) -> bool {
+        let descendants_done = self
+            .agents
+            .iter()
+            .all(|(id, a)| id == ROOT_AGENT || !a.live());
+        let queues_empty = self.agents.values().all(|a| a.queue.is_empty());
+        descendants_done && queues_empty && self.pendings.is_empty()
+    }
+
+    /// Completes the session: live descendants are terminated, the root
+    /// agent finishes, and the root's last message becomes the result.
+    async fn complete(&mut self, structured: Option<Value>, reason: &str) {
+        let descendants: Vec<String> = self
+            .agents
+            .iter()
+            .filter(|(id, a)| id.as_str() != ROOT_AGENT && a.live())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in descendants {
+            self.finish_agent(
+                &id,
+                AgentStatus::Killed,
+                Some("session completed".to_owned()),
+            )
+            .await;
+        }
+        self.pendings.clear();
+        let text = self
+            .agents
+            .get(ROOT_AGENT)
+            .and_then(|a| a.last_text.clone())
+            .unwrap_or_default();
+        self.finish_agent(ROOT_AGENT, AgentStatus::Completed, None)
+            .await;
+        self.emit(Event::SessionResult(SessionResult { text, structured }))
+            .await;
+        self.set_state(SessionState::Completed, reason).await;
+    }
+
+    /// Ends an agent: cancels its running turn, drops its queue and
+    /// pending waits, and announces the finish.
+    async fn finish_agent(&mut self, id: &str, status: AgentStatus, message: Option<String>) {
+        {
+            let Some(agent) = self.agents.get_mut(id) else {
+                return;
+            };
+            if agent.finished.is_some() {
+                return;
+            }
+            agent.finished = Some(status);
+            agent.queue.clear();
+            if let Some(token) = agent.running.take() {
+                token.cancel();
+            }
+        }
+        self.pendings.retain(|_, p| p.agent != id);
+        self.emit(Event::AgentFinished(AgentFinished {
+            agent_id: id.to_owned(),
+            status,
+            message,
+        }))
+        .await;
+        self.sync_meta().await;
+    }
+
+    /// Queues a message for an agent's next turn boundary and kicks it.
+    fn inject(&mut self, id: &str, message: String) {
+        let Some(agent) = self.agents.get_mut(id) else {
+            return;
+        };
+        if !agent.live() {
+            return;
+        }
+        agent.queue.push_back(message);
+        self.kick.push(id.to_owned());
+    }
+
+    fn cancel_all_turns(&mut self) {
+        for agent in self.agents.values_mut() {
+            if let Some(token) = agent.running.take() {
+                token.cancel();
+            }
+        }
+    }
+
+    /// Re-derives the fluid state (running, waiting_input, suspended)
+    /// from what is outstanding, and emits the transition if it changed.
+    /// Terminal-ish states (completed, failed, killed) move only through
+    /// explicit transitions.
+    async fn recompute(&mut self, reason: &str) {
+        let next = match self.state {
+            SessionState::Killed | SessionState::Completed | SessionState::Failed => None,
+            _ => {
+                if self.pendings.values().any(|p| !p.detached) {
+                    Some(SessionState::WaitingInput)
+                } else if self.agents.values().any(|a| a.running.is_some()) {
+                    Some(SessionState::Running)
+                } else if self.pendings.is_empty() {
+                    None
+                } else {
+                    Some(SessionState::Suspended)
+                }
+            }
+        };
+        if let Some(state) = next {
+            self.set_state(state, reason).await;
+        }
+    }
+
+    async fn set_state(&mut self, state: SessionState, reason: &str) {
+        if self.state == state {
+            return;
+        }
+        self.state = state;
+        self.meta.state = state;
+        self.emit(Event::SessionState(SessionStateChange {
+            state,
+            reason: Some(reason.to_owned()),
+        }))
+        .await;
+        self.sync_meta().await;
+    }
+
+    /// Appends an event to the session log, then publishes it live. The
+    /// append is the durability point: publish never precedes it, and an
+    /// append failure stops all further emission.
+    async fn emit(&mut self, event: Event) {
+        if self.broken {
+            return;
+        }
+        let store = Arc::clone(&self.store);
+        let sid = self.sid.clone();
+        match tokio::task::spawn_blocking(move || store.append_event(&sid, &event)).await {
+            Ok(Ok(frame)) => self.hub.publish(&frame),
+            Ok(Err(_)) | Err(_) => self.broken = true,
+        }
+    }
+
+    /// Rewrites the meta projection from the live agent table.
+    async fn sync_meta(&mut self) {
+        self.meta.agents = self
+            .agents
+            .iter()
+            .map(|(id, a)| {
+                (
+                    id.clone(),
+                    AgentMeta {
+                        parent_id: a.parent.clone(),
+                        engine: a.engine_name.clone(),
+                        model: a.model.clone(),
+                        depth: a.depth,
+                        status: a.finished,
+                        engine_session: a.engine_session.clone(),
+                    },
+                )
+            })
+            .collect();
+        let store = Arc::clone(&self.store);
+        let sid = self.sid.clone();
+        let meta = self.meta.clone();
+        // The projection is best-effort: the event log stays the truth.
+        let _ = tokio::task::spawn_blocking(move || store.write_meta(&sid, &meta)).await;
+    }
+}

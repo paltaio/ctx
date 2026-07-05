@@ -1,0 +1,152 @@
+//! The process seam turns execute through: a trait over "spawn this exec
+//! and stream its stdout lines", with a local child-process implementation
+//! for turns that run on the host.
+
+use std::io;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio::io::{AsyncBufReadExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdout, Command};
+
+use crate::engine::ExecSpec;
+
+/// The grace a terminated process gets between SIGTERM and SIGKILL.
+const TERM_GRACE: Duration = Duration::from_secs(2);
+
+/// A failure to start or drive a turn process.
+#[derive(Debug, thiserror::Error)]
+pub enum ProcessError {
+    #[error("exec spec has no process to run")]
+    NoProcess,
+    #[error("cannot spawn {argv0}")]
+    Spawn {
+        argv0: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("process io failed")]
+    Io(#[from] io::Error),
+}
+
+/// Spawns turn processes. The session manager drives every turn through
+/// this seam, so tests and future sandbox drivers substitute the execution
+/// environment without touching turn logic.
+#[async_trait]
+pub trait ProcessRunner: Send + Sync {
+    /// Starts the process an [`ExecSpec`] describes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the spec carries no process or the spawn
+    /// fails.
+    async fn spawn(&self, spec: &ExecSpec) -> Result<Box<dyn RunningProcess>, ProcessError>;
+}
+
+/// One live turn process: a line-by-line stdout stream, an exit status,
+/// and escalating termination.
+#[async_trait]
+pub trait RunningProcess: Send {
+    /// The next stdout line, or `None` at EOF. Cancel-safe.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when reading the stream fails.
+    async fn next_line(&mut self) -> io::Result<Option<String>>;
+
+    /// Waits for the process to exit and reports whether it succeeded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the wait fails.
+    async fn wait(&mut self) -> io::Result<bool>;
+
+    /// Terminates the process: SIGTERM, then SIGKILL after a grace period.
+    async fn terminate(&mut self);
+}
+
+/// Runs turns as local child processes.
+#[derive(Debug, Default)]
+pub struct LocalProcessRunner {
+    /// Resolves bare program names against this directory when set.
+    bin_dir: Option<PathBuf>,
+}
+
+impl LocalProcessRunner {
+    /// A runner resolving programs through `PATH`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A runner resolving bare program names against a directory.
+    pub fn with_bin_dir(bin_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            bin_dir: Some(bin_dir.into()),
+        }
+    }
+}
+
+#[async_trait]
+impl ProcessRunner for LocalProcessRunner {
+    async fn spawn(&self, spec: &ExecSpec) -> Result<Box<dyn RunningProcess>, ProcessError> {
+        let ExecSpec::Sandbox { argv, env } = spec else {
+            return Err(ProcessError::NoProcess);
+        };
+        let Some(argv0) = argv.first() else {
+            return Err(ProcessError::NoProcess);
+        };
+        let program = match &self.bin_dir {
+            Some(dir) if !argv0.contains('/') => dir.join(argv0),
+            _ => PathBuf::from(argv0),
+        };
+        let mut child = Command::new(program)
+            .args(&argv[1..])
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|source| ProcessError::Spawn {
+                argv0: argv0.clone(),
+                source,
+            })?;
+        let stdout = child.stdout.take().ok_or(ProcessError::NoProcess)?;
+        let lines = BufReader::new(stdout).lines();
+        Ok(Box::new(LocalProcess { child, lines }))
+    }
+}
+
+/// A local child process and its stdout line stream.
+struct LocalProcess {
+    child: Child,
+    lines: Lines<BufReader<ChildStdout>>,
+}
+
+#[async_trait]
+impl RunningProcess for LocalProcess {
+    async fn next_line(&mut self) -> io::Result<Option<String>> {
+        self.lines.next_line().await
+    }
+
+    async fn wait(&mut self) -> io::Result<bool> {
+        Ok(self.child.wait().await?.success())
+    }
+
+    async fn terminate(&mut self) {
+        if let Some(pid) = self.child.id() {
+            let pid = nix::unistd::Pid::from_raw(pid.cast_signed());
+            let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
+            if tokio::time::timeout(TERM_GRACE, self.child.wait())
+                .await
+                .is_ok()
+            {
+                return;
+            }
+        }
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+    }
+}

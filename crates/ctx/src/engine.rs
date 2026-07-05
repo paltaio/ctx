@@ -103,7 +103,7 @@ pub trait Engine: Send + Sync {
 pub trait Sandbox: Send + Sync {}
 
 /// What one turn needs from an adapter.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TurnSpec {
     /// The engine-native session to resume; a first turn has none.
     pub engine_session: Option<String>,
@@ -112,6 +112,10 @@ pub struct TurnSpec {
     pub model: String,
     /// The engine's reasoning-effort knob, where it has one.
     pub effort: Option<String>,
+    /// The agent's remaining turn allowance, when capped.
+    pub max_turns: Option<u32>,
+    /// The agent's remaining budget allowance in USD, when capped.
+    pub max_budget_usd: Option<f64>,
 }
 
 /// How a turn executes.

@@ -12,6 +12,8 @@ fn turn(engine_session: Option<&str>) -> TurnSpec {
         prompt: "do the thing".to_owned(),
         model: "fake-1".to_owned(),
         effort: None,
+        max_turns: None,
+        max_budget_usd: None,
     }
 }
 
