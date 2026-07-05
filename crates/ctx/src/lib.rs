@@ -7,6 +7,8 @@ pub mod engine;
 #[doc(hidden)]
 pub mod harness;
 #[doc(hidden)]
+pub mod image;
+#[doc(hidden)]
 pub mod sandbox;
 pub mod server;
 #[doc(hidden)]
