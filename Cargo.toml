@@ -1,0 +1,10 @@
+[workspace]
+resolver = "3"
+members = ["crates/ctx", "crates/ctx-shim"]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
