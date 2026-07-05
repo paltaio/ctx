@@ -5,24 +5,26 @@
 
 use std::collections::HashSet;
 
+pub mod proxy;
+
 /// An allowlist of hosts. Matching is exact on the host and
 /// case-insensitive; ports never participate, so a `host:port` authority
 /// matches on its host alone.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct EgressPolicy {
+pub struct EgressPolicy {
     hosts: HashSet<String>,
 }
 
 impl EgressPolicy {
     /// Builds a policy allowing exactly the given hosts.
-    pub(crate) fn new(hosts: impl IntoIterator<Item = String>) -> Self {
+    pub fn new(hosts: impl IntoIterator<Item = String>) -> Self {
         Self {
             hosts: hosts.into_iter().map(|host| normalize(&host)).collect(),
         }
     }
 
     /// Whether the host (or `host:port` authority) is allowlisted.
-    pub(crate) fn allows(&self, host: &str) -> bool {
+    pub fn allows(&self, host: &str) -> bool {
         self.hosts.contains(&normalize(host))
     }
 }

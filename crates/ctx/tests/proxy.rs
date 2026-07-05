@@ -1,0 +1,143 @@
+//! The egress proxy driven by raw HTTP proxy clients over a temp unix
+//! socket: allowlisted forwarding, denials naming the domain, the
+//! CONNECT port pin, and target-failure 502s.
+
+#![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use ctx::egress::EgressPolicy;
+use ctx::egress::proxy::EgressProxy;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UnixStream};
+
+#[path = "common/http.rs"]
+mod common_http;
+use common_http::origin;
+
+struct Proxy {
+    server: Arc<EgressProxy>,
+    socket: PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+async fn start(hosts: &[&str]) -> Proxy {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Arc::new(EgressProxy::new());
+    let policy = EgressPolicy::new(hosts.iter().map(ToString::to_string));
+    let socket = server
+        .serve_session("s1", dir.path(), policy)
+        .await
+        .unwrap();
+    Proxy {
+        server,
+        socket,
+        _dir: dir,
+    }
+}
+
+/// Sends one proxy request and reads the response until the proxy
+/// closes; every request carries `Connection: close` so it does.
+async fn roundtrip(socket: &Path, request: &str) -> String {
+    let mut conn = UnixStream::connect(socket).await.unwrap();
+    conn.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    conn.read_to_end(&mut response).await.unwrap();
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+#[tokio::test]
+async fn an_allowlisted_plain_request_is_forwarded_end_to_end() {
+    let port = origin("hello").await;
+    let proxy = start(&["127.0.0.1"]).await;
+    let response = roundtrip(
+        &proxy.socket,
+        &format!(
+            "GET http://127.0.0.1:{port}/hello HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.ends_with("hello"), "{response}");
+}
+
+#[tokio::test]
+async fn a_plain_request_off_the_allowlist_is_a_403_naming_the_domain() {
+    let proxy = start(&["allowed.example"]).await;
+    let response = roundtrip(
+        &proxy.socket,
+        "GET http://denied.example/ HTTP/1.1\r\nHost: denied.example\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    assert!(response.contains("denied.example"), "{response}");
+}
+
+#[tokio::test]
+async fn connect_off_port_443_is_refused_even_for_an_allowlisted_host() {
+    // A live listener stands in for a real target: the pin must reject
+    // its port before any tunnel opens.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let proxy = start(&["127.0.0.1"]).await;
+    let response = roundtrip(
+        &proxy.socket,
+        &format!(
+            "CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    assert!(response.contains("443"), "{response}");
+}
+
+#[tokio::test]
+async fn connect_off_the_allowlist_is_a_403_naming_the_domain() {
+    let proxy = start(&["allowed.example"]).await;
+    let response = roundtrip(
+        &proxy.socket,
+        "CONNECT denied.example:443 HTTP/1.1\r\nHost: denied.example:443\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    assert!(response.contains("denied.example"), "{response}");
+}
+
+#[tokio::test]
+async fn an_unreachable_target_is_a_502_not_a_hang() {
+    // Bind a port and free it, so the dial is refused.
+    let port = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let proxy = start(&["127.0.0.1"]).await;
+    let response = roundtrip(
+        &proxy.socket,
+        &format!(
+            "GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+}
+
+#[tokio::test]
+async fn the_socket_is_world_connectable() {
+    let proxy = start(&[]).await;
+    let mode = std::fs::metadata(&proxy.socket)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o666);
+}
+
+#[tokio::test]
+async fn stop_session_tears_the_socket_down() {
+    let proxy = start(&["127.0.0.1"]).await;
+    proxy.server.stop_session("s1").await;
+    assert!(UnixStream::connect(&proxy.socket).await.is_err());
+}

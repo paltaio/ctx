@@ -12,31 +12,20 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::time::{Duration, Instant};
 
-use bollard::Docker;
-use bollard::query_parameters::CreateImageOptionsBuilder;
 use ctx::engine::ExecSpec;
 use ctx::sandbox::{
     DockerDriver, ExecHandle, ExecStream, SESSION_LABEL, SandboxDriver, SandboxId, SandboxSpec,
 };
-use futures_util::{FutureExt, TryStreamExt};
+use futures_util::FutureExt;
 
-const IMAGE: &str = "busybox:latest";
+#[path = "common/sandbox.rs"]
+mod common_sandbox;
+use common_sandbox::{IMAGE, ensure_image, test_sid};
+
 const TEST_LABEL: (&str, &str) = ("ctx.test", "1");
 
 /// The tests only need a long-lived pid 1, so busybox sleep suffices.
 const PID1: [&str; 2] = ["sleep", "300"];
-
-fn test_sid() -> String {
-    use std::fmt::Write as _;
-
-    let mut bytes = [0u8; 8];
-    getrandom::fill(&mut bytes).expect("the OS randomness source should be available");
-    let mut sid = String::from("test-");
-    for b in bytes {
-        let _ = write!(sid, "{b:02x}");
-    }
-    sid
-}
 
 fn test_spec(sid: &str) -> SandboxSpec {
     let mut spec = SandboxSpec::new(IMAGE, sid, "test-state");
@@ -52,23 +41,6 @@ fn sh(script: &str) -> ExecSpec {
         env: vec![],
         cwd: None,
     }
-}
-
-async fn ensure_image() {
-    let docker = Docker::connect_with_defaults().expect("the daemon endpoint should parse");
-    docker
-        .create_image(
-            Some(
-                CreateImageOptionsBuilder::default()
-                    .from_image(IMAGE)
-                    .build(),
-            ),
-            None,
-            None,
-        )
-        .try_collect::<Vec<_>>()
-        .await
-        .expect("the test image should pull");
 }
 
 /// Creates a sandbox, runs the test body, and destroys the sandbox even

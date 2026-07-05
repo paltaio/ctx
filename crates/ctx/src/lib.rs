@@ -1,7 +1,8 @@
 //! ctx runs coding-agent CLIs as engines inside sandboxes and exposes them
 //! behind one normalized session and event API.
 
-pub(crate) mod egress;
+#[doc(hidden)]
+pub mod egress;
 pub mod engine;
 #[doc(hidden)]
 pub mod harness;
