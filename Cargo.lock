@@ -184,6 +184,12 @@ dependencies = [
 [[package]]
 name = "ctx-shim"
 version = "0.1.0"
+dependencies = [
+ "nix",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
 
 [[package]]
 name = "data-encoding"

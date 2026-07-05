@@ -1,0 +1,698 @@
+//! The `ctx` helper CLI: one harness-protocol request per invocation.
+//!
+//! Each run connects to the harness socket, authenticates with the
+//! `CTX_AGENT` token from the exec env (which is how calls are attributed
+//! to agents), writes one request line, and reads the one response line.
+//! Success prints the payload to stdout - raw text where the payload is
+//! text, compact JSON for structured data - and exits 0. A lapsed blocking
+//! window prints a detach notice with the pollable id and exits 0. Errors
+//! are one line on stderr with a nonzero exit.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+
+/// The env var carrying the caller's agent token.
+const AGENT_TOKEN_ENV: &str = "CTX_AGENT";
+/// The env var overriding the harness socket path.
+const HARNESS_SOCK_ENV: &str = "CTX_HARNESS_SOCK";
+/// Where the harness socket is mounted in the sandbox.
+const DEFAULT_HARNESS_SOCK: &str = "/ctx/sock/harness.sock";
+
+pub(crate) const USAGE: &str = "\
+usage: ctx ask <prompt> [--option TEXT]... [--multi] [--allow-other] [--block S]
+       ctx notify [--level LEVEL] <message>
+       ctx spawn --engine ENGINE --prompt TEXT [--model MODEL] [--effort EFFORT]
+       ctx send <agent> <text>
+       ctx agents
+       ctx stop <agent>
+       ctx fetch <url> [--method M] [--header NAME:VALUE]... [--data @FILE|TEXT] [--proxy URL]
+       ctx result [--file PATH]
+       ctx tool <name> [--json JSON]
+       ctx wait <id> [--timeout S]";
+
+pub(crate) fn run(op: &str, args: &[String]) -> ExitCode {
+    let call = match build_call(op, args) {
+        Ok(call) => call,
+        Err(message) => {
+            eprintln!("ctx: {message}");
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let token = std::env::var(AGENT_TOKEN_ENV)
+        .ok()
+        .filter(|token| !token.is_empty());
+    let Some(token) = token else {
+        eprintln!("ctx: {AGENT_TOKEN_ENV} is not set; helper calls need the agent token");
+        return ExitCode::FAILURE;
+    };
+    let socket = std::env::var(HARNESS_SOCK_ENV)
+        .map_or_else(|_| PathBuf::from(DEFAULT_HARNESS_SOCK), PathBuf::from);
+    let response = match invoke(&socket, &token, &call) {
+        Ok(response) => response,
+        Err(message) => {
+            eprintln!("ctx: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match classify(response) {
+        Outcome::Data(data) => {
+            if let Some(text) = render(call.op, data) {
+                println!("{text}");
+            }
+            ExitCode::SUCCESS
+        }
+        Outcome::Detached(id) => {
+            println!("detached: {id} (poll with ctx wait {id})");
+            ExitCode::SUCCESS
+        }
+        Outcome::Error(reason) => {
+            eprintln!("ctx: {reason}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// One harness request: the op and its args, ready for the wire.
+#[derive(Debug)]
+struct Call {
+    op: &'static str,
+    args: Value,
+}
+
+fn build_call(op: &str, args: &[String]) -> Result<Call, String> {
+    match op {
+        "ask" => ask_call(args),
+        "notify" => notify_call(args),
+        "spawn" => spawn_call(args),
+        "send" => send_call(args),
+        "agents" => agents_call(args),
+        "stop" => stop_call(args),
+        "fetch" => fetch_call(args),
+        "result" => result_call(args),
+        "tool" => tool_call(args),
+        "wait" => wait_call(args),
+        other => Err(format!("unknown command {other:?}")),
+    }
+}
+
+fn ask_call(args: &[String]) -> Result<Call, String> {
+    let parsed = scan(
+        args,
+        &["--multi", "--allow-other"],
+        &["--option", "--block"],
+    )?;
+    let mut body = json!({});
+    let options = parsed.values("--option");
+    if !options.is_empty() {
+        body["options"] = json!(options);
+    }
+    if parsed.on("--multi") {
+        body["multi"] = json!(true);
+    }
+    if parsed.on("--allow-other") {
+        body["allow_other"] = json!(true);
+    }
+    if let Some(block) = parsed.one("--block")? {
+        body["block_s"] = json!(seconds("--block", block)?);
+    }
+    let [prompt] = exact(parsed.positionals, ["<prompt>"])?;
+    body["prompt"] = json!(prompt);
+    Ok(Call {
+        op: "ask",
+        args: body,
+    })
+}
+
+fn notify_call(args: &[String]) -> Result<Call, String> {
+    let parsed = scan(args, &[], &["--level"])?;
+    let mut body = json!({});
+    if let Some(level) = parsed.one("--level")? {
+        body["level"] = json!(level);
+    }
+    let [message] = exact(parsed.positionals, ["<message>"])?;
+    body["message"] = json!(message);
+    Ok(Call {
+        op: "notify",
+        args: body,
+    })
+}
+
+fn spawn_call(args: &[String]) -> Result<Call, String> {
+    let parsed = scan(args, &[], &["--engine", "--model", "--effort", "--prompt"])?;
+    let engine = parsed.one("--engine")?.ok_or("spawn needs --engine")?;
+    let prompt = parsed.one("--prompt")?.ok_or("spawn needs --prompt")?;
+    let mut body = json!({ "engine": engine, "prompt": prompt });
+    if let Some(model) = parsed.one("--model")? {
+        body["model"] = json!(model);
+    }
+    if let Some(effort) = parsed.one("--effort")? {
+        body["effort"] = json!(effort);
+    }
+    exact(parsed.positionals, [])?;
+    Ok(Call {
+        op: "spawn",
+        args: body,
+    })
+}
+
+fn send_call(args: &[String]) -> Result<Call, String> {
+    let parsed = scan(args, &[], &[])?;
+    let [agent, text] = exact(parsed.positionals, ["<agent>", "<text>"])?;
+    Ok(Call {
+        op: "send",
+        args: json!({ "agent": agent, "text": text }),
+    })
+}
+
+fn agents_call(args: &[String]) -> Result<Call, String> {
+    let parsed = scan(args, &[], &[])?;
+    exact(parsed.positionals, [])?;
+    Ok(Call {
+        op: "agents",
+        args: json!({}),
+    })
+}
+
+fn stop_call(args: &[String]) -> Result<Call, String> {
+    let parsed = scan(args, &[], &[])?;
+    let [agent] = exact(parsed.positionals, ["<agent>"])?;
+    Ok(Call {
+        op: "stop",
+        args: json!({ "agent": agent }),
+    })
+}
+
+fn fetch_call(args: &[String]) -> Result<Call, String> {
+    let parsed = scan(args, &[], &["--method", "--header", "--data", "--proxy"])?;
+    let mut body = json!({});
+    if let Some(method) = parsed.one("--method")? {
+        body["method"] = json!(method);
+    }
+    let headers = parsed.values("--header");
+    if !headers.is_empty() {
+        body["headers"] = json!(headers);
+    }
+    if let Some(data) = parsed.one("--data")? {
+        let data = match data.strip_prefix('@') {
+            Some(path) => {
+                std::fs::read_to_string(path).map_err(|e| format!("cannot read {path:?}: {e}"))?
+            }
+            None => data.to_owned(),
+        };
+        body["data"] = json!(data);
+    }
+    if let Some(proxy) = parsed.one("--proxy")? {
+        body["proxy"] = json!(proxy);
+    }
+    let [url] = exact(parsed.positionals, ["<url>"])?;
+    body["url"] = json!(url);
+    Ok(Call {
+        op: "fetch",
+        args: body,
+    })
+}
+
+fn result_call(args: &[String]) -> Result<Call, String> {
+    let parsed = scan(args, &[], &["--file"])?;
+    let content = if let Some(path) = parsed.one("--file")? {
+        std::fs::read_to_string(path).map_err(|e| format!("cannot read {path:?}: {e}"))?
+    } else {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("cannot read stdin: {e}"))?;
+        buf
+    };
+    exact(parsed.positionals, [])?;
+    Ok(Call {
+        op: "result",
+        args: json!({ "payload": payload(&content) }),
+    })
+}
+
+fn tool_call(args: &[String]) -> Result<Call, String> {
+    let parsed = scan(args, &[], &["--json"])?;
+    let mut body = json!({});
+    if let Some(raw) = parsed.one("--json")? {
+        let value: Value =
+            serde_json::from_str(raw).map_err(|e| format!("--json is not valid JSON: {e}"))?;
+        body["args"] = value;
+    }
+    let [name] = exact(parsed.positionals, ["<name>"])?;
+    body["name"] = json!(name);
+    Ok(Call {
+        op: "tool",
+        args: body,
+    })
+}
+
+fn wait_call(args: &[String]) -> Result<Call, String> {
+    let parsed = scan(args, &[], &["--timeout"])?;
+    let mut body = json!({});
+    if let Some(timeout) = parsed.one("--timeout")? {
+        body["timeout_s"] = json!(seconds("--timeout", timeout)?);
+    }
+    let [id] = exact(parsed.positionals, ["<id>"])?;
+    body["id"] = json!(id);
+    Ok(Call {
+        op: "wait",
+        args: body,
+    })
+}
+
+/// A result payload: JSON when the text parses as JSON, raw text
+/// otherwise. One trailing newline is shell-pipe residue, not payload.
+fn payload(content: &str) -> Value {
+    let content = content.strip_suffix('\n').unwrap_or(content);
+    serde_json::from_str(content).unwrap_or_else(|_| Value::String(content.to_owned()))
+}
+
+/// An op's arguments, split by the flags it accepts: switches take no
+/// value, options take one (`--flag value` or `--flag=value`), anything
+/// else is positional.
+struct Parsed {
+    positionals: Vec<String>,
+    switches: Vec<String>,
+    options: Vec<(String, String)>,
+}
+
+impl Parsed {
+    fn on(&self, flag: &str) -> bool {
+        self.switches.iter().any(|s| s == flag)
+    }
+
+    fn values(&self, flag: &str) -> Vec<&str> {
+        self.options
+            .iter()
+            .filter(|(name, _)| name == flag)
+            .map(|(_, value)| value.as_str())
+            .collect()
+    }
+
+    /// The flag's single value; repeating a non-repeatable flag is an
+    /// error.
+    fn one(&self, flag: &str) -> Result<Option<&str>, String> {
+        let values = self.values(flag);
+        if values.len() > 1 {
+            return Err(format!("{flag} given twice"));
+        }
+        Ok(values.first().copied())
+    }
+}
+
+fn scan(args: &[String], switches: &[&str], options: &[&str]) -> Result<Parsed, String> {
+    let mut parsed = Parsed {
+        positionals: Vec::new(),
+        switches: Vec::new(),
+        options: Vec::new(),
+    };
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if !arg.starts_with("--") {
+            parsed.positionals.push(arg.clone());
+            continue;
+        }
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value.to_owned())),
+            None => (arg.as_str(), None),
+        };
+        if switches.contains(&flag) {
+            if inline.is_some() {
+                return Err(format!("{flag} takes no value"));
+            }
+            parsed.switches.push(flag.to_owned());
+        } else if options.contains(&flag) {
+            let value = match inline {
+                Some(value) => value,
+                None => rest.next().ok_or(format!("{flag} needs a value"))?.clone(),
+            };
+            parsed.options.push((flag.to_owned(), value));
+        } else {
+            return Err(format!("unknown flag {arg:?}"));
+        }
+    }
+    Ok(parsed)
+}
+
+/// Takes an op's exact positional arguments; `names` label the missing
+/// one in the error.
+fn exact<const N: usize>(found: Vec<String>, names: [&str; N]) -> Result<[String; N], String> {
+    if found.len() < N {
+        return Err(format!("missing {}", names[found.len()]));
+    }
+    <[String; N]>::try_from(found).map_err(|extra| format!("unexpected argument {:?}", extra[N]))
+}
+
+/// Parses a whole-seconds flag value.
+fn seconds(flag: &str, value: &str) -> Result<u64, String> {
+    value
+        .parse()
+        .map_err(|_| format!("{flag} needs a whole number of seconds"))
+}
+
+/// The three shapes a response line can take.
+enum Outcome {
+    /// `{"ok": true}`, with data when the op returns any.
+    Data(Option<Value>),
+    /// `{"ok": true, "detached": id}`: the blocking window lapsed.
+    Detached(String),
+    /// `{"ok": false, "error": {...}}`, reduced to its readable reason.
+    Error(String),
+}
+
+fn classify(mut response: Value) -> Outcome {
+    if response["ok"].as_bool() == Some(true) {
+        if let Some(id) = response["detached"].as_str() {
+            return Outcome::Detached(id.to_owned());
+        }
+        let data = match response.get_mut("data") {
+            Some(data) if !data.is_null() => Some(data.take()),
+            _ => None,
+        };
+        return Outcome::Data(data);
+    }
+    let error = &response["error"];
+    let reason = match (error["code"].as_str(), error["message"].as_str()) {
+        (_, Some(message)) if !message.is_empty() => message.to_owned(),
+        (Some(code), _) => code.to_owned(),
+        _ => "request failed".to_owned(),
+    };
+    Outcome::Error(reason)
+}
+
+/// Shapes an op's response data for stdout; `None` prints nothing.
+fn render(op: &str, data: Option<Value>) -> Option<String> {
+    let data = data?;
+    match op {
+        "ask" | "wait" | "tool" => Some(render_answer(&data)),
+        "spawn" => Some(match data.get("agent").and_then(Value::as_str) {
+            Some(agent) => agent.to_owned(),
+            None => data.to_string(),
+        }),
+        "agents" => match data.get("agents").and_then(Value::as_array) {
+            Some(rows) if rows.is_empty() => None,
+            // One compact JSON object per line, so agents can grep and
+            // loop over the list in shell.
+            Some(rows) => Some(
+                rows.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            None => Some(data.to_string()),
+        },
+        _ => Some(data.to_string()),
+    }
+}
+
+/// An answer or tool result: raw text when it is text, compact JSON
+/// otherwise.
+fn render_answer(data: &Value) -> String {
+    if let Some(answer) = data.get("answer").and_then(Value::as_str) {
+        return answer.to_owned();
+    }
+    match data.get("result") {
+        Some(Value::String(text)) => text.clone(),
+        Some(value) => value.to_string(),
+        None => data.to_string(),
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn invoke(socket: &Path, token: &str, call: &Call) -> Result<Value, String> {
+    request(socket, token, call).await
+}
+
+/// Writes the one request line and reads the one response line.
+async fn request(socket: &Path, token: &str, call: &Call) -> Result<Value, String> {
+    let mut stream = UnixStream::connect(socket)
+        .await
+        .map_err(|e| format!("cannot connect to harness socket {}: {e}", socket.display()))?;
+    let mut line = json!({ "op": call.op, "token": token, "args": call.args }).to_string();
+    line.push('\n');
+    stream
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|e| format!("cannot send request: {e}"))?;
+    let mut response = String::new();
+    let read = BufReader::new(stream)
+        .read_line(&mut response)
+        .await
+        .map_err(|e| format!("cannot read response: {e}"))?;
+    if read == 0 {
+        return Err("harness closed the connection without a response".to_owned());
+    }
+    serde_json::from_str(&response).map_err(|e| format!("unparseable response: {e}"))
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "tests unwrap and panic on failure"
+)]
+mod tests {
+    use super::*;
+
+    use std::path::PathBuf;
+
+    use tokio::net::UnixListener;
+    use tokio::task::JoinHandle;
+
+    /// A one-shot harness stand-in: accepts one connection, reads one
+    /// request line, replies with the scripted line, and hands the parsed
+    /// request back through its join handle.
+    fn scripted_server(dir: &Path, reply: &'static str) -> (PathBuf, JoinHandle<Value>) {
+        let path = dir.join("harness.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let handle = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut line = String::new();
+            BufReader::new(read).read_line(&mut line).await.unwrap();
+            write.write_all(reply.as_bytes()).await.unwrap();
+            write.shutdown().await.unwrap();
+            serde_json::from_str(&line).unwrap()
+        });
+        (path, handle)
+    }
+
+    #[tokio::test]
+    async fn a_request_carries_op_token_and_args() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sock, server) = scripted_server(dir.path(), "{\"ok\":true}\n");
+        let call = Call {
+            op: "notify",
+            args: json!({ "message": "done" }),
+        };
+        request(&sock, "tok-1", &call).await.unwrap();
+        let seen = server.await.unwrap();
+        assert_eq!(seen["op"], "notify");
+        assert_eq!(seen["token"], "tok-1");
+        assert_eq!(seen["args"], json!({ "message": "done" }));
+    }
+
+    #[tokio::test]
+    async fn an_ok_response_returns_its_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sock, _server) =
+            scripted_server(dir.path(), "{\"ok\":true,\"data\":{\"answer\":\"yes\"}}\n");
+        let call = Call {
+            op: "ask",
+            args: json!({ "prompt": "deploy?" }),
+        };
+        let response = request(&sock, "tok", &call).await.unwrap();
+        let Outcome::Data(data) = classify(response) else {
+            panic!("expected data");
+        };
+        assert_eq!(render("ask", data).unwrap(), "yes");
+    }
+
+    #[tokio::test]
+    async fn a_detached_response_reports_the_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sock, _server) = scripted_server(dir.path(), "{\"ok\":true,\"detached\":\"q7\"}\n");
+        let call = Call {
+            op: "ask",
+            args: json!({ "prompt": "deploy?" }),
+        };
+        let response = request(&sock, "tok", &call).await.unwrap();
+        let Outcome::Detached(id) = classify(response) else {
+            panic!("expected a detach notice");
+        };
+        assert_eq!(id, "q7");
+    }
+
+    #[tokio::test]
+    async fn an_error_response_surfaces_its_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sock, _server) = scripted_server(
+            dir.path(),
+            "{\"ok\":false,\"error\":{\"code\":\"denied\",\"message\":\"unknown agent token\"}}\n",
+        );
+        let call = Call {
+            op: "agents",
+            args: json!({}),
+        };
+        let response = request(&sock, "bad", &call).await.unwrap();
+        let Outcome::Error(reason) = classify(response) else {
+            panic!("expected an error");
+        };
+        assert_eq!(reason, "unknown agent token");
+    }
+
+    #[tokio::test]
+    async fn a_missing_socket_is_a_clear_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let call = Call {
+            op: "agents",
+            args: json!({}),
+        };
+        let err = request(&dir.path().join("gone.sock"), "tok", &call)
+            .await
+            .unwrap_err();
+        assert!(err.contains("cannot connect"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn a_response_less_close_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("harness.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).await.unwrap();
+        });
+        let call = Call {
+            op: "agents",
+            args: json!({}),
+        };
+        let err = request(&path, "tok", &call).await.unwrap_err();
+        assert!(
+            err.contains("without a response"),
+            "unexpected error: {err}"
+        );
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn ask_flags_build_the_ask_args() {
+        let args: Vec<String> = [
+            "deploy?",
+            "--option",
+            "yes",
+            "--option",
+            "no",
+            "--multi",
+            "--allow-other",
+            "--block",
+            "30",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let call = build_call("ask", &args).unwrap();
+        assert_eq!(call.op, "ask");
+        assert_eq!(
+            call.args,
+            json!({
+                "prompt": "deploy?",
+                "options": ["yes", "no"],
+                "multi": true,
+                "allow_other": true,
+                "block_s": 30,
+            })
+        );
+    }
+
+    #[test]
+    fn a_bare_ask_sends_only_the_prompt() {
+        let call = build_call("ask", &["deploy?".to_owned()]).unwrap();
+        assert_eq!(call.args, json!({ "prompt": "deploy?" }));
+    }
+
+    #[test]
+    fn spawn_requires_engine_and_prompt() {
+        let err = build_call("spawn", &["--engine".to_owned(), "claude".to_owned()]).unwrap_err();
+        assert!(err.contains("--prompt"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn fetch_reads_data_from_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("body.json");
+        std::fs::write(&file, "{\"a\":1}").unwrap();
+        let args = vec![
+            "https://example.com".to_owned(),
+            "--method".to_owned(),
+            "POST".to_owned(),
+            "--header".to_owned(),
+            "content-type: application/json".to_owned(),
+            "--data".to_owned(),
+            format!("@{}", file.display()),
+        ];
+        let call = build_call("fetch", &args).unwrap();
+        assert_eq!(
+            call.args,
+            json!({
+                "url": "https://example.com",
+                "method": "POST",
+                "headers": ["content-type: application/json"],
+                "data": "{\"a\":1}",
+            })
+        );
+    }
+
+    #[test]
+    fn result_parses_json_and_keeps_raw_text() {
+        assert_eq!(payload("{\"a\":1}\n"), json!({ "a": 1 }));
+        assert_eq!(payload("plain text\n"), json!("plain text"));
+    }
+
+    #[test]
+    fn tool_rejects_invalid_json() {
+        let args = vec!["lint".to_owned(), "--json".to_owned(), "{oops".to_owned()];
+        let err = build_call("tool", &args).unwrap_err();
+        assert!(err.contains("not valid JSON"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn an_unknown_command_is_rejected() {
+        let err = build_call("frob", &[]).unwrap_err();
+        assert!(err.contains("unknown command"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn extra_positionals_are_rejected() {
+        let err = build_call("stop", &["a1".to_owned(), "a2".to_owned()]).unwrap_err();
+        assert!(
+            err.contains("unexpected argument"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn agents_rows_render_one_per_line() {
+        let data = json!({ "agents": [
+            { "id": "a1", "state": "running" },
+            { "id": "a2", "state": "finished" },
+        ]});
+        let text = render("agents", Some(data)).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("\"a1\""));
+        assert!(lines[1].contains("\"finished\""));
+    }
+
+    #[test]
+    fn empty_data_renders_nothing() {
+        assert_eq!(render("notify", None), None);
+    }
+}
