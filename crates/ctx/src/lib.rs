@@ -2,6 +2,7 @@
 //! behind one normalized session and event API.
 
 pub mod engine;
+pub mod harness;
 pub mod server;
 pub mod session;
 #[doc(hidden)]

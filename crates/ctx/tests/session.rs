@@ -448,7 +448,7 @@ async fn send_reopens_a_completed_session_and_the_latest_result_wins() {
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
     rig.manager
-        .send(&sid, None, "one more thing")
+        .send(&sid, None, "one more thing", true)
         .await
         .unwrap();
     let events = wait_until(&rig.store, &sid, |e| results(e).len() == 2).await;
@@ -503,7 +503,10 @@ async fn send_reopens_a_failed_session_through_the_stored_engine_session() {
         )]
     );
 
-    rig.manager.send(&sid, None, "try again").await.unwrap();
+    rig.manager
+        .send(&sid, None, "try again", true)
+        .await
+        .unwrap();
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
     assert_eq!(results(&events), vec![("recovered".to_owned(), None)]);
     let specs = rig.engine.specs();
@@ -535,7 +538,11 @@ async fn kill_terminates_a_running_turn_and_later_sends_error() {
         Some("killed by caller")
     );
 
-    let err = rig.manager.send(&sid, None, "hello?").await.unwrap_err();
+    let err = rig
+        .manager
+        .send(&sid, None, "hello?", true)
+        .await
+        .unwrap_err();
     assert!(matches!(err, SessionError::Killed { .. }), "got {err:?}");
     // Killed is terminal: no reopen, no further transitions.
     let after = decode(&rig.store.events_after(&sid, 0).unwrap());
@@ -555,8 +562,8 @@ async fn sends_during_a_turn_batch_into_one_follow_up() {
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Running).await;
 
-    rig.manager.send(&sid, None, "alpha").await.unwrap();
-    rig.manager.send(&sid, None, "beta").await.unwrap();
+    rig.manager.send(&sid, None, "alpha", true).await.unwrap();
+    rig.manager.send(&sid, None, "beta", true).await.unwrap();
 
     wait_state(&rig.store, &sid, SessionState::Completed).await;
     let specs = rig.engine.specs();
@@ -722,9 +729,12 @@ async fn turn_allowance_passes_through_and_exhaustion_finishes_the_agent() {
     ]);
     let sid = rig.manager.create_session(spec).await.unwrap();
     wait_state(&rig.store, &sid, SessionState::Running).await;
-    rig.manager.send(&sid, None, "more").await.unwrap();
+    rig.manager.send(&sid, None, "more", true).await.unwrap();
     wait_until(&rig.store, &sid, |_| rig.engine.specs().len() == 2).await;
-    rig.manager.send(&sid, None, "even more").await.unwrap();
+    rig.manager
+        .send(&sid, None, "even more", true)
+        .await
+        .unwrap();
 
     let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
     let specs = rig.engine.specs();
@@ -765,9 +775,12 @@ async fn budget_allowance_passes_through_and_exhaustion_finishes_the_agent() {
     ]);
     let sid = rig.manager.create_session(spec).await.unwrap();
     wait_state(&rig.store, &sid, SessionState::Running).await;
-    rig.manager.send(&sid, None, "more").await.unwrap();
+    rig.manager.send(&sid, None, "more", true).await.unwrap();
     wait_until(&rig.store, &sid, |_| rig.engine.specs().len() == 2).await;
-    rig.manager.send(&sid, None, "even more").await.unwrap();
+    rig.manager
+        .send(&sid, None, "even more", true)
+        .await
+        .unwrap();
 
     let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
     let specs = rig.engine.specs();

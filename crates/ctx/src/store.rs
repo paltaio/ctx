@@ -188,6 +188,13 @@ pub trait Store: Send + Sync {
     ///
     /// Returns [`StoreError::NotFound`] when the session does not exist.
     fn create_raw_turn(&self, sid: &str, turn: &str) -> Result<RawTurn, StoreError>;
+
+    /// The session's runtime directory, where its sockets live.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the session does not exist.
+    fn run_dir(&self, sid: &str) -> Result<PathBuf, StoreError>;
 }
 
 /// The filesystem store under a state directory.
@@ -394,6 +401,10 @@ impl Store for FsStore {
             .open(&path)
             .map_err(|e| io_err(&path, e))?;
         Ok(RawTurn { path, file })
+    }
+
+    fn run_dir(&self, sid: &str) -> Result<PathBuf, StoreError> {
+        Ok(self.existing_session_dir(sid)?.join(RUN_DIR))
     }
 }
 

@@ -36,6 +36,8 @@ pub enum SessionError {
     NotFound { sid: String },
     #[error("session {sid} is killed")]
     Killed { sid: String },
+    #[error("session {sid} is finished")]
+    Finished { sid: String },
     #[error("no engine {engine}")]
     UnknownEngine { engine: String },
     #[error("no profile mounted for engine {engine}")]
@@ -46,6 +48,8 @@ pub enum SessionError {
     AgentNotFound { agent: String },
     #[error("agent {agent} is finished")]
     AgentFinished { agent: String },
+    #[error("agent {agent} is not a descendant of the caller")]
+    NotDescendant { agent: String },
     #[error("spawn would exceed max depth {max}")]
     DepthExceeded { max: u32 },
     #[error("spawn would exceed max live agents {max}")]
@@ -91,6 +95,75 @@ pub struct SpawnSpec {
     pub prompt: String,
 }
 
+/// The environment variable carrying an agent's harness token into its
+/// engine execs.
+pub const AGENT_TOKEN_ENV: &str = "CTX_AGENT";
+
+/// What one question asks, minus its id and asker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskSpec {
+    pub prompt: String,
+    pub options: Option<Vec<String>>,
+    pub multi: Option<bool>,
+    pub allow_other: bool,
+}
+
+/// One agent's row in an agents listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentInfo {
+    pub id: String,
+    pub engine: String,
+    pub model: String,
+    /// `running` or `idle` while live, the finished status otherwise.
+    pub state: String,
+    pub parent: Option<String>,
+}
+
+/// Opaque per-agent tokens: minted when an agent starts, carried in the
+/// agent's exec env as [`AGENT_TOKEN_ENV`], and resolved by the harness to
+/// attribute helper calls.
+#[derive(Debug, Default)]
+pub(crate) struct AgentTokens {
+    map: Mutex<HashMap<String, (String, String)>>,
+}
+
+impl AgentTokens {
+    /// Mints and registers a fresh token for one agent.
+    pub(crate) fn mint(&self, sid: &str, agent: &str) -> String {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).expect("the OS randomness source should be available");
+        use std::fmt::Write as _;
+        let mut token = String::with_capacity(32);
+        for b in bytes {
+            let _ = write!(token, "{b:02x}");
+        }
+        self.lock()
+            .insert(token.clone(), (sid.to_owned(), agent.to_owned()));
+        token
+    }
+
+    fn resolve(&self, token: &str) -> Option<(String, String)> {
+        self.lock().get(token).cloned()
+    }
+
+    /// Drops an agent's token, so it no longer authenticates.
+    pub(crate) fn remove(&self, sid: &str, agent: &str) {
+        self.lock()
+            .retain(|_, owner| !(owner.0 == sid && owner.1 == agent));
+    }
+
+    fn find(&self, sid: &str, agent: &str) -> Option<String> {
+        self.lock()
+            .iter()
+            .find(|(_, owner)| owner.0 == sid && owner.1 == agent)
+            .map(|(token, _)| token.clone())
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, (String, String)>> {
+        self.map.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// The kinds of wait an agent can have outstanding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingKind {
@@ -119,6 +192,7 @@ pub struct SessionManager {
     config: ManagerConfig,
     engines: Mutex<HashMap<String, Arc<dyn Engine>>>,
     sessions: Mutex<HashMap<String, mpsc::Sender<Cmd>>>,
+    tokens: Arc<AgentTokens>,
     tasks: TaskTracker,
     next_sid: AtomicU64,
 }
@@ -138,6 +212,7 @@ impl SessionManager {
             config,
             engines: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            tokens: Arc::new(AgentTokens::default()),
             tasks: TaskTracker::new(),
             next_sid: AtomicU64::new(1),
         }
@@ -185,6 +260,7 @@ impl SessionManager {
             hub: Arc::clone(&self.hub),
             runner: Arc::clone(&self.runner),
             manager: self.config.clone(),
+            tokens: Arc::clone(&self.tokens),
             commands: rx,
         };
         self.sessions_lock().insert(sid.clone(), tx);
@@ -193,22 +269,27 @@ impl SessionManager {
     }
 
     /// Queues a user message for an agent (the root agent by default),
-    /// delivered at the agent's next turn boundary. Reopens a completed or
-    /// failed session.
+    /// delivered at the agent's next turn boundary. With `reopen`, a send
+    /// to the root agent reopens a completed or failed session; reopening
+    /// belongs to wire callers, so harness sends pass false and are
+    /// refused on a finished session.
     ///
     /// # Errors
     ///
     /// Returns an error for a missing session or agent, a finished
-    /// non-root agent, or a killed session.
+    /// non-root agent, a killed session, or a finished session without
+    /// `reopen`.
     pub async fn send(
         &self,
         sid: &str,
         agent: Option<&str>,
         text: &str,
+        reopen: bool,
     ) -> Result<(), SessionError> {
         self.command(sid, |reply| Cmd::Send {
             agent: agent.map(str::to_owned),
             text: text.to_owned(),
+            reopen,
             reply,
         })
         .await
@@ -328,6 +409,102 @@ impl SessionManager {
             reply,
         })
         .await
+    }
+
+    /// Registers a question for an agent and emits `question.asked`, both
+    /// in one step so the event and the pending wait can never diverge.
+    /// Returns the session's question blocking window in policy seconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session or agent, a finished agent,
+    /// or a duplicate question id.
+    pub async fn ask_question(
+        &self,
+        sid: &str,
+        agent: &str,
+        id: &str,
+        spec: AskSpec,
+    ) -> Result<u64, SessionError> {
+        self.command(sid, |reply| Cmd::Ask {
+            agent: agent.to_owned(),
+            id: id.to_owned(),
+            spec,
+            reply,
+        })
+        .await
+    }
+
+    /// The session's question blocking window, in policy seconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session.
+    pub async fn question_block_s(&self, sid: &str) -> Result<u64, SessionError> {
+        self.command(sid, |reply| Cmd::QuestionBlock { reply })
+            .await
+    }
+
+    /// Emits a `notify` event attributed to an agent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session or agent or a finished
+    /// agent.
+    pub async fn notify(
+        &self,
+        sid: &str,
+        agent: &str,
+        level: &str,
+        message: &str,
+    ) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::Notify {
+            agent: agent.to_owned(),
+            level: level.to_owned(),
+            message: message.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    /// Lists the session's agents, in spawn order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session.
+    pub async fn list_agents(&self, sid: &str) -> Result<Vec<AgentInfo>, SessionError> {
+        self.command(sid, |reply| Cmd::ListAgents { reply }).await
+    }
+
+    /// Stops one of the caller's descendant agents: its running turn is
+    /// terminated and it finishes as killed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session or target, a target that is
+    /// not a descendant of the caller, or an already finished target.
+    pub async fn stop_agent(
+        &self,
+        sid: &str,
+        caller: &str,
+        target: &str,
+    ) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::Stop {
+            caller: caller.to_owned(),
+            target: target.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    /// Resolves an agent token to its session and agent ids.
+    pub fn resolve_agent_token(&self, token: &str) -> Option<(String, String)> {
+        self.tokens.resolve(token)
+    }
+
+    /// The token carried in an agent's exec env, once the agent exists.
+    pub fn agent_token(&self, sid: &str, agent: &str) -> Option<String> {
+        self.tokens.find(sid, agent)
     }
 
     fn resolve_engine(

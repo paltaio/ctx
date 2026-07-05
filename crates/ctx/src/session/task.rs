@@ -12,13 +12,16 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::runner::ProcessRunner;
-use super::{ManagerConfig, PendingKind, PendingResolution, SessionError, SpawnSpec};
+use super::{
+    AGENT_TOKEN_ENV, AgentInfo, AgentTokens, AskSpec, ManagerConfig, PendingKind,
+    PendingResolution, SessionError, SpawnSpec,
+};
 use crate::engine::{Engine, ExecSpec, TurnEnd, TurnOutcome, TurnParser, TurnSpec};
 use crate::server::EventHub;
 use crate::store::{AgentMeta, RawTurn, SessionMeta, Store, StoreError};
 use crate::wire::{
-    AgentFinished, AgentStarted, AgentStatus, EngineAttempt, Event, SessionCreate, SessionResult,
-    SessionState, SessionStateChange, Usage,
+    AgentFinished, AgentStarted, AgentStatus, EngineAttempt, Event, Notify, QuestionAsked,
+    SessionCreate, SessionResult, SessionState, SessionStateChange, Usage,
 };
 
 /// The root agent's id; agents are numbered in spawn order.
@@ -38,6 +41,9 @@ pub(super) enum Cmd {
     Send {
         agent: Option<String>,
         text: String,
+        /// Whether a root send may reopen a completed or failed session;
+        /// only the wire path passes true.
+        reopen: bool,
         reply: Reply<()>,
     },
     Spawn {
@@ -52,6 +58,29 @@ pub(super) enum Cmd {
     },
     Arm {
         structured: Option<Value>,
+        reply: Reply<()>,
+    },
+    Ask {
+        agent: String,
+        id: String,
+        spec: AskSpec,
+        reply: Reply<u64>,
+    },
+    Notify {
+        agent: String,
+        level: String,
+        message: String,
+        reply: Reply<()>,
+    },
+    ListAgents {
+        reply: Reply<Vec<AgentInfo>>,
+    },
+    QuestionBlock {
+        reply: Reply<u64>,
+    },
+    Stop {
+        caller: String,
+        target: String,
         reply: Reply<()>,
     },
     RegisterPending {
@@ -81,6 +110,7 @@ pub(super) struct SessionSeed {
     pub hub: Arc<EventHub>,
     pub runner: Arc<dyn ProcessRunner>,
     pub manager: ManagerConfig,
+    pub tokens: Arc<AgentTokens>,
     pub commands: mpsc::Receiver<Cmd>,
 }
 
@@ -115,6 +145,8 @@ struct Agent {
     engine_name: String,
     model: String,
     effort: Option<String>,
+    /// The harness token carried in this agent's exec env.
+    token: String,
     engine_session: Option<String>,
     /// Messages waiting for the next turn boundary.
     queue: VecDeque<String>,
@@ -151,6 +183,7 @@ struct SessionTask {
     hub: Arc<EventHub>,
     runner: Arc<dyn ProcessRunner>,
     manager: ManagerConfig,
+    tokens: Arc<AgentTokens>,
     meta: SessionMeta,
     state: SessionState,
     agents: HashMap<String, Agent>,
@@ -182,6 +215,7 @@ pub(super) async fn run(seed: SessionSeed) {
         hub,
         runner,
         manager,
+        tokens,
         mut commands,
     } = seed;
     let (turn_tx, mut turn_rx) = mpsc::channel(64);
@@ -196,6 +230,7 @@ pub(super) async fn run(seed: SessionSeed) {
         hub,
         runner,
         manager,
+        tokens,
         meta,
         state: SessionState::Created,
         agents: HashMap::new(),
@@ -376,6 +411,7 @@ impl SessionTask {
             engine_name: engine_name.clone(),
             model: model.clone(),
             effort: None,
+            token: self.tokens.mint(&self.sid, ROOT_AGENT),
             engine_session: None,
             queue: VecDeque::from([prompt]),
             running: None,
@@ -401,8 +437,13 @@ impl SessionTask {
 
     async fn handle_cmd(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::Send { agent, text, reply } => {
-                let result = self.handle_send(agent.as_deref(), text).await;
+            Cmd::Send {
+                agent,
+                text,
+                reopen,
+                reply,
+            } => {
+                let result = self.handle_send(agent.as_deref(), text, reopen).await;
                 let _ = reply.send(result);
             }
             Cmd::Spawn {
@@ -421,6 +462,38 @@ impl SessionTask {
             }
             Cmd::Arm { structured, reply } => {
                 let result = self.handle_arm(structured);
+                let _ = reply.send(result);
+            }
+            Cmd::Ask {
+                agent,
+                id,
+                spec,
+                reply,
+            } => {
+                let result = self.handle_ask(agent, id, spec).await;
+                let _ = reply.send(result);
+            }
+            Cmd::Notify {
+                agent,
+                level,
+                message,
+                reply,
+            } => {
+                let result = self.handle_notify(agent, level, message).await;
+                let _ = reply.send(result);
+            }
+            Cmd::ListAgents { reply } => {
+                let _ = reply.send(Ok(self.list_agents()));
+            }
+            Cmd::QuestionBlock { reply } => {
+                let _ = reply.send(Ok(self.question_block_s()));
+            }
+            Cmd::Stop {
+                caller,
+                target,
+                reply,
+            } => {
+                let result = self.handle_stop(&caller, &target).await;
                 let _ = reply.send(result);
             }
             Cmd::RegisterPending {
@@ -443,7 +516,12 @@ impl SessionTask {
         }
     }
 
-    async fn handle_send(&mut self, agent: Option<&str>, text: String) -> Result<(), SessionError> {
+    async fn handle_send(
+        &mut self,
+        agent: Option<&str>,
+        text: String,
+        reopen: bool,
+    ) -> Result<(), SessionError> {
         self.guard_killed()?;
         let target = agent.unwrap_or(ROOT_AGENT);
         if !self.agents.contains_key(target) {
@@ -452,12 +530,21 @@ impl SessionTask {
             });
         }
         let finished_session = matches!(self.state, SessionState::Completed | SessionState::Failed);
+        if finished_session && !reopen {
+            return Err(SessionError::Finished {
+                sid: self.sid.clone(),
+            });
+        }
         if finished_session && target == ROOT_AGENT {
-            // Reopen: the root agent comes back to life, completion
-            // re-arms, and a later result supersedes the previous one.
+            // Reopen: the root agent comes back to life with a fresh
+            // token (its old one was dropped when it finished),
+            // completion re-arms, and a later result supersedes the
+            // previous one.
             self.armed = None;
+            let token = self.tokens.mint(&self.sid, ROOT_AGENT);
             if let Some(root) = self.agents.get_mut(ROOT_AGENT) {
                 root.finished = None;
+                root.token = token;
             }
             self.set_state(SessionState::Running, "reopened by send")
                 .await;
@@ -541,6 +628,7 @@ impl SessionTask {
             engine_name: spec.engine.clone(),
             model: model.clone(),
             effort: spec.effort,
+            token: self.tokens.mint(&self.sid, &id),
             engine_session: None,
             queue: VecDeque::from([spec.prompt]),
             running: None,
@@ -652,6 +740,143 @@ impl SessionTask {
         self.pump().await;
         self.recompute("late answer injected").await;
         Ok(PendingResolution::Injected)
+    }
+
+    /// Registers a question's pending wait and emits `question.asked` in
+    /// one step, so the event and the wait can never diverge. Returns the
+    /// session's question blocking window in policy seconds.
+    async fn handle_ask(
+        &mut self,
+        agent: String,
+        id: String,
+        spec: AskSpec,
+    ) -> Result<u64, SessionError> {
+        self.guard_killed()?;
+        let Some(entry) = self.agents.get(&agent) else {
+            return Err(SessionError::AgentNotFound { agent });
+        };
+        if !entry.live() {
+            return Err(SessionError::AgentFinished { agent });
+        }
+        if self.pendings.contains_key(&id) {
+            return Err(SessionError::PendingExists { id });
+        }
+        self.pendings.insert(
+            id.clone(),
+            Pending {
+                agent: agent.clone(),
+                kind: PendingKind::Question,
+                detached: false,
+            },
+        );
+        self.emit(Event::QuestionAsked(QuestionAsked {
+            question_id: id,
+            agent_id: agent,
+            prompt: spec.prompt,
+            options: spec.options,
+            multi: spec.multi,
+            allow_other: spec.allow_other,
+        }))
+        .await;
+        self.recompute("question asked").await;
+        Ok(self.question_block_s())
+    }
+
+    /// The session's question blocking window, in policy seconds.
+    fn question_block_s(&self) -> u64 {
+        self.meta
+            .config
+            .policies
+            .as_ref()
+            .and_then(|p| p.question.clone())
+            .unwrap_or_default()
+            .block_s
+    }
+
+    async fn handle_notify(
+        &mut self,
+        agent: String,
+        level: String,
+        message: String,
+    ) -> Result<(), SessionError> {
+        self.guard_killed()?;
+        let Some(entry) = self.agents.get(&agent) else {
+            return Err(SessionError::AgentNotFound { agent });
+        };
+        if !entry.live() {
+            return Err(SessionError::AgentFinished { agent });
+        }
+        self.emit(Event::Notify(Notify {
+            agent_id: agent,
+            level,
+            message,
+        }))
+        .await;
+        Ok(())
+    }
+
+    fn list_agents(&self) -> Vec<AgentInfo> {
+        let mut agents: Vec<AgentInfo> = self
+            .agents
+            .iter()
+            .map(|(id, a)| AgentInfo {
+                id: id.clone(),
+                engine: a.engine_name.clone(),
+                model: a.model.clone(),
+                state: match a.finished {
+                    Some(AgentStatus::Completed) => "completed",
+                    Some(AgentStatus::Failed) => "failed",
+                    Some(AgentStatus::Killed) => "killed",
+                    Some(AgentStatus::CapExceeded) => "cap-exceeded",
+                    None if a.running.is_some() => "running",
+                    None => "idle",
+                }
+                .to_owned(),
+                parent: a.parent.clone(),
+            })
+            .collect();
+        // Spawn order: ids are "a<n>", so numeric order is creation order.
+        agents.sort_by_key(|a| a.id[1..].parse::<u64>().unwrap_or(u64::MAX));
+        agents
+    }
+
+    async fn handle_stop(&mut self, caller: &str, target: &str) -> Result<(), SessionError> {
+        self.guard_killed()?;
+        if !self.agents.contains_key(target) {
+            return Err(SessionError::AgentNotFound {
+                agent: target.to_owned(),
+            });
+        }
+        if !self.is_descendant(target, caller) {
+            return Err(SessionError::NotDescendant {
+                agent: target.to_owned(),
+            });
+        }
+        if !self.agents.get(target).is_some_and(Agent::live) {
+            return Err(SessionError::AgentFinished {
+                agent: target.to_owned(),
+            });
+        }
+        self.finish_agent(
+            target,
+            AgentStatus::Killed,
+            Some(format!("stopped by agent {caller}")),
+        )
+        .await;
+        self.recompute("agent stopped").await;
+        Ok(())
+    }
+
+    /// Whether `target` sits strictly below `ancestor` in the agent tree.
+    fn is_descendant(&self, target: &str, ancestor: &str) -> bool {
+        let mut current = self.agents.get(target).and_then(|a| a.parent.as_deref());
+        while let Some(parent) = current {
+            if parent == ancestor {
+                return true;
+            }
+            current = self.agents.get(parent).and_then(|a| a.parent.as_deref());
+        }
+        false
     }
 
     fn guard_killed(&self) -> Result<(), SessionError> {
@@ -960,7 +1185,11 @@ impl SessionTask {
                     .map(|budget| (budget - agent.spent_usd).max(0.0)),
             };
             agent.turns_used += 1;
-            (Arc::clone(&agent.engine), agent.engine.turn_command(&spec))
+            let mut exec = agent.engine.turn_command(&spec);
+            if let ExecSpec::Sandbox { env, .. } = &mut exec {
+                env.push((AGENT_TOKEN_ENV.to_owned(), agent.token.clone()));
+            }
+            (Arc::clone(&agent.engine), exec)
         };
         self.next_turn += 1;
         let turn_name = format!("t{:04}-{id}", self.next_turn);
@@ -1057,6 +1286,8 @@ impl SessionTask {
                 token.cancel();
             }
         }
+        // A finished agent's helper token no longer authenticates.
+        self.tokens.remove(&self.sid, id);
         self.pendings.retain(|_, p| p.agent != id);
         self.emit(Event::AgentFinished(AgentFinished {
             agent_id: id.to_owned(),
