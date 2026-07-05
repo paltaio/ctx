@@ -1,3 +1,9 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "tests unwrap and panic on failure"
+)]
+
 use std::collections::BTreeMap;
 
 use ctx::wire::{
@@ -456,7 +462,12 @@ async fn writer_reader_round_trip() {
         writer.send(frame).await.unwrap();
     }
     let bytes = writer.into_inner();
-    assert_eq!(bytes.iter().filter(|b| **b == b'\n').count(), frames.len());
+    #[expect(
+        clippy::naive_bytecount,
+        reason = "a few bytes; not worth a bytecount dependency"
+    )]
+    let newlines = bytes.iter().filter(|b| **b == b'\n').count();
+    assert_eq!(newlines, frames.len());
     let mut reader: FrameReader<&[u8]> = FrameReader::new(bytes.as_slice(), FrameCodec);
     let mut seen = Vec::new();
     while let Some(item) = reader.next().await {

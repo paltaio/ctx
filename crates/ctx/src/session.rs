@@ -93,7 +93,7 @@ pub struct ManagerConfig {
 impl Default for ManagerConfig {
     fn default() -> Self {
         Self {
-            stall_timeout: Duration::from_secs(300),
+            stall_timeout: Duration::from_mins(5),
             default_models: HashMap::new(),
         }
     }
@@ -143,9 +143,10 @@ pub(crate) struct AgentTokens {
 impl AgentTokens {
     /// Mints and registers a fresh token for one agent.
     pub(crate) fn mint(&self, sid: &str, agent: &str) -> String {
+        use std::fmt::Write as _;
+
         let mut bytes = [0u8; 16];
         getrandom::fill(&mut bytes).expect("the OS randomness source should be available");
-        use std::fmt::Write as _;
         let mut token = String::with_capacity(32);
         for b in bytes {
             let _ = write!(token, "{b:02x}");
@@ -425,7 +426,7 @@ impl SessionManager {
     /// # Errors
     ///
     /// Returns an error for a missing session.
-    pub async fn egress_policy(&self, sid: &str) -> Result<EgressPolicy, SessionError> {
+    pub(crate) async fn egress_policy(&self, sid: &str) -> Result<EgressPolicy, SessionError> {
         let extra = self
             .command(sid, |reply| Cmd::EgressExtra { reply })
             .await?;

@@ -1,3 +1,5 @@
+#![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -155,7 +157,12 @@ fn torn_tail_without_newline_is_truncated() {
 
     let content = fs::read(&path).unwrap();
     assert!(content.starts_with(&intact));
-    assert_eq!(content.iter().filter(|&&b| b == b'\n').count(), 3);
+    #[expect(
+        clippy::naive_bytecount,
+        reason = "a few bytes; not worth a bytecount dependency"
+    )]
+    let newlines = content.iter().filter(|&&b| b == b'\n').count();
+    assert_eq!(newlines, 3);
     let backfill = store.events_after("s1", 0).unwrap();
     assert_eq!(
         backfill.iter().map(|f| f.seq).collect::<Vec<_>>(),

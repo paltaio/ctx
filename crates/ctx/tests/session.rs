@@ -2,6 +2,8 @@
 //! transition sequences from the persisted event log. Turns run the
 //! `ctx-fake-engine` binary as real child processes.
 
+#![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
+
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -159,12 +161,20 @@ fn create_spec(prompt: &str) -> SessionCreate {
     }
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "builds the Option-typed caps field"
+)]
 fn caps(f: impl FnOnce(&mut Caps)) -> Option<Caps> {
     let mut caps = Caps::default();
     f(&mut caps);
     Some(caps)
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "builds the Option-typed policies field"
+)]
 fn death_policy(resume_attempts: u32) -> Option<Policies> {
     Some(Policies {
         engine_death: Some(EngineDeathPolicy { resume_attempts }),

@@ -541,6 +541,11 @@ where
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "tests unwrap and panic on failure"
+)]
 mod tests {
     use std::collections::BTreeMap;
 

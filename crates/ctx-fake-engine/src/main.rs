@@ -8,6 +8,8 @@
 //! `--resume <id>` argument is accepted and ignored, so resume invocations
 //! play their script the same way first turns do.
 
+#![expect(clippy::print_stderr, reason = "CLI diagnostics go to stderr")]
+
 use std::io::{self, Write};
 use std::process::ExitCode;
 use std::time::Duration;

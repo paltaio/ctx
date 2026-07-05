@@ -1,6 +1,8 @@
 //! The engine adapter seam: the scripted parser's normalization and
 //! metadata collection, and the fake engine's turn execs.
 
+#![expect(clippy::panic, reason = "tests panic on failure")]
+
 use ctx::engine::fake::{FakeEngine, FakeParser, SCRIPT_ENV};
 use ctx::engine::{Engine, ExecSpec, TurnEnd, TurnParser, TurnSpec, TurnUsage};
 use ctx::wire::{AgentReasoning, AgentText, Event, ToolFinished, ToolStarted};

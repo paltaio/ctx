@@ -2,6 +2,41 @@
 resolver = "3"
 members = ["crates/ctx", "crates/ctx-fake-engine", "crates/ctx-shim"]
 
+[workspace.dependencies]
+async-trait = "0.1.89"
+futures-util = { version = "0.3.32", default-features = false, features = ["sink"] }
+getrandom = "0.4.3"
+jsonschema = { version = "0.46.9", default-features = false }
+nix = { version = "0.30.1", default-features = false, features = ["signal"] }
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+tempfile = "3.27.0"
+thiserror = "2.0.18"
+tokio = "1.52.3"
+tokio-util = { version = "0.7.18", features = ["codec", "rt"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+exit = "warn"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+must_use_candidate = "allow"
+
 [profile.release]
 opt-level = "z"
 lto = "fat"

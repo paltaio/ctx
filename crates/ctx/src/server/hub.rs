@@ -107,6 +107,7 @@ impl Drop for Subscription {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 mod tests {
     use serde_json::json;
 

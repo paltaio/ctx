@@ -9,20 +9,20 @@ use std::collections::HashSet;
 /// case-insensitive; ports never participate, so a `host:port` authority
 /// matches on its host alone.
 #[derive(Debug, Clone, Default)]
-pub struct EgressPolicy {
+pub(crate) struct EgressPolicy {
     hosts: HashSet<String>,
 }
 
 impl EgressPolicy {
     /// Builds a policy allowing exactly the given hosts.
-    pub fn new(hosts: impl IntoIterator<Item = String>) -> Self {
+    pub(crate) fn new(hosts: impl IntoIterator<Item = String>) -> Self {
         Self {
             hosts: hosts.into_iter().map(|host| normalize(&host)).collect(),
         }
     }
 
     /// Whether the host (or `host:port` authority) is allowlisted.
-    pub fn allows(&self, host: &str) -> bool {
+    pub(crate) fn allows(&self, host: &str) -> bool {
         self.hosts.contains(&normalize(host))
     }
 }
@@ -30,7 +30,7 @@ impl EgressPolicy {
 /// Checks that an allowlist entry is a bare host. A port would be
 /// stripped by [`normalize`] and silently widen the entry to every port;
 /// a scheme or path would never match a host lookup.
-pub fn validate_host(entry: &str) -> Result<(), String> {
+pub(crate) fn validate_host(entry: &str) -> Result<(), String> {
     let entry = entry.trim();
     if entry.is_empty() {
         return Err("empty egress entry".to_owned());

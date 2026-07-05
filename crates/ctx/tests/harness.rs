@@ -2,6 +2,8 @@
 //! fake-engine sessions: token auth, blocking and detaching asks, the
 //! answer path, and the agent-management ops.
 
+#![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
+
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -211,6 +213,10 @@ fn create_spec(prompt: &str) -> SessionCreate {
     }
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "builds the Option-typed policies field"
+)]
 fn question_policy(block_s: u64) -> Option<Policies> {
     Some(Policies {
         question: Some(QuestionPolicy { block_s }),
@@ -218,6 +224,10 @@ fn question_policy(block_s: u64) -> Option<Policies> {
     })
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "builds the Option-typed policies field"
+)]
 fn policies(f: impl FnOnce(&mut Policies)) -> Option<Policies> {
     let mut policies = Policies::default();
     f(&mut policies);
@@ -275,6 +285,10 @@ fn long_turn() -> String {
 
 // Raw JSONL clients.
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "call sites hand over fresh json! values"
+)]
 fn request(op: &str, token: &str, args: Value) -> String {
     json!({"op": op, "token": token, "args": args}).to_string()
 }

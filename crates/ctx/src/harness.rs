@@ -51,7 +51,7 @@ pub const FETCH_BODY_CAP: usize = 2 * 1024 * 1024;
 pub const FETCH_INJECT_CAP: usize = 64 * 1024;
 
 /// A fetch's end-to-end deadline.
-pub const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
+pub const FETCH_TIMEOUT: Duration = Duration::from_mins(2);
 
 /// A fetch's connect deadline.
 pub const FETCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -444,22 +444,21 @@ impl HarnessServer {
                 };
                 self.settle_approval(sid, &id, &verdict).await
             }
-            ApprovalTimeout::Wait => match self.manager.detach_pending(sid, &id).await {
-                Ok(()) => {
+            ApprovalTimeout::Wait => {
+                if self.manager.detach_pending(sid, &id).await.is_ok() {
                     self.spawn_approval_waiter(sid, &id, rx, action);
                     Gate::Detached { id }
-                }
-                // The pending is already gone: an answer raced the
-                // window's end (settle on it), or the agent was
-                // finished (detach notice; nothing will run).
-                Err(_) => {
+                } else {
+                    // The pending is already gone: an answer raced the
+                    // window's end (settle on it), or the agent was
+                    // finished (detach notice; nothing will run).
                     let verdict = rx.borrow().clone();
                     match verdict {
                         Some(verdict) => self.settle_approval(sid, &id, &verdict).await,
                         None => Gate::Detached { id },
                     }
                 }
-            },
+            }
         }
     }
 

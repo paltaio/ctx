@@ -3,21 +3,24 @@ name = "ctx"
 version = "0.1.0"
 edition = "2024"
 
+[lints]
+workspace = true
+
 [dependencies]
-async-trait = "0.1.89"
-futures-util = { version = "0.3.32", default-features = false, features = ["sink"] }
-getrandom = "0.4.3"
-jsonschema = { version = "0.46.9", default-features = false }
-nix = { version = "0.30.1", default-features = false, features = ["signal"] }
-reqwest = { version = "0.13.4", default-features = false, features = ["rustls-no-provider"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.150"
-thiserror = "2.0.18"
-tokio = { version = "1.52.3", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
-tokio-util = { version = "0.7.18", features = ["codec", "rt"] }
+async-trait.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+jsonschema.workspace = true
+nix.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio-util.workspace = true
 
 [dev-dependencies]
-futures-util = { version = "0.3.32", features = ["sink"] }
-tempfile = "3.27.0"
-tokio = { version = "1.52.3", features = ["io-util", "macros", "rt", "time"] }
+futures-util = { workspace = true, default-features = true }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "time"] }

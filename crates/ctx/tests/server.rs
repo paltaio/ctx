@@ -1,3 +1,9 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "tests unwrap and panic on failure"
+)]
+
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -340,7 +346,7 @@ async fn reattach_does_not_duplicate_events() {
         match next_frame(&mut client).await {
             Frame::Event(event) => assert!(event.seq >= 4 && event.seq <= 6),
             Frame::Res(res) => break res,
-            other => panic!("unexpected frame {other:?}"),
+            other @ Frame::Req(_) => panic!("unexpected frame {other:?}"),
         }
     };
     assert_eq!(res.id, "c2");

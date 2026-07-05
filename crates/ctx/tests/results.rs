@@ -2,6 +2,8 @@
 //! validation and its retry budget, completion arming, the nudge turn,
 //! the egress allowlist, the body cap, and proxy approval gating.
 
+#![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
+
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -227,6 +229,10 @@ fn slow_turn(text: &str) -> String {
 
 // Raw JSONL clients.
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "call sites hand over fresh json! values"
+)]
 fn request(op: &str, token: &str, args: Value) -> String {
     json!({"op": op, "token": token, "args": args}).to_string()
 }

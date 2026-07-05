@@ -2,6 +2,12 @@
 //! stream is normalized line by line while the caller preserves every
 //! line verbatim, the way a session turn runs.
 
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "tests unwrap and panic on failure"
+)]
+
 use std::process::Stdio;
 
 use ctx::engine::fake::FakeEngine;

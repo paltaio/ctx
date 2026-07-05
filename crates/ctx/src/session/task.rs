@@ -339,17 +339,20 @@ pub(super) async fn run(seed: SessionSeed) {
 /// engines report their own ids, and attribution belongs to the manager.
 fn attribute(event: Event, agent: &str) -> Event {
     let mut event = event;
-    match &mut event {
-        Event::AgentText(e) => e.agent_id = agent.to_owned(),
-        Event::AgentReasoning(e) => e.agent_id = agent.to_owned(),
-        Event::ToolStarted(e) => e.agent_id = agent.to_owned(),
-        Event::ToolCallback(e) => e.agent_id = agent.to_owned(),
-        Event::ApprovalRequested(e) => e.agent_id = agent.to_owned(),
-        Event::QuestionAsked(e) => e.agent_id = agent.to_owned(),
-        Event::Notify(e) => e.agent_id = agent.to_owned(),
-        Event::Usage(e) => e.agent_id = agent.to_owned(),
-        Event::LockConflict(e) => e.agent_id = agent.to_owned(),
-        _ => {}
+    let slot = match &mut event {
+        Event::AgentText(e) => Some(&mut e.agent_id),
+        Event::AgentReasoning(e) => Some(&mut e.agent_id),
+        Event::ToolStarted(e) => Some(&mut e.agent_id),
+        Event::ToolCallback(e) => Some(&mut e.agent_id),
+        Event::ApprovalRequested(e) => Some(&mut e.agent_id),
+        Event::QuestionAsked(e) => Some(&mut e.agent_id),
+        Event::Notify(e) => Some(&mut e.agent_id),
+        Event::Usage(e) => Some(&mut e.agent_id),
+        Event::LockConflict(e) => Some(&mut e.agent_id),
+        _ => None,
+    };
+    if let Some(slot) = slot {
+        agent.clone_into(slot);
     }
     event
 }
@@ -415,7 +418,7 @@ async fn run_turn(job: TurnJob) {
             Ok(Ok(Some(line))) => line,
             // EOF and stream errors both end the stream; the exit status
             // and the parsed outcome classify what happened.
-            Ok(Ok(None)) | Ok(Err(_)) => {
+            Ok(Ok(None) | Err(_)) => {
                 let exit_ok = process.wait().await.unwrap_or(false);
                 let outcome = parser.finish();
                 let _ = tx
@@ -500,6 +503,10 @@ impl SessionTask {
         self.recompute("root agent started").await;
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "flat dispatch match over every command"
+    )]
     async fn handle_cmd(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Send {
@@ -1562,14 +1569,11 @@ impl SessionTask {
                 detail: "raw log task failed".to_owned(),
             })
             .and_then(|r| r);
-        let raw = match raw {
-            Ok(raw) => raw,
-            Err(_) => {
-                // The store cannot even open a raw log; nothing durable
-                // can be recorded, so stop emitting rather than run blind.
-                self.broken = true;
-                return;
-            }
+        let Ok(raw) = raw else {
+            // The store cannot even open a raw log; nothing durable
+            // can be recorded, so stop emitting rather than run blind.
+            self.broken = true;
+            return;
         };
         let token = CancellationToken::new();
         if let Some(agent) = self.agents.get_mut(id) {
@@ -1685,7 +1689,7 @@ impl SessionTask {
         }
     }
 
-    /// Re-derives the fluid state (running, waiting_input, suspended)
+    /// Re-derives the fluid state (`running`, `waiting_input`, `suspended`)
     /// from what is outstanding, and emits the transition if it changed.
     /// Terminal-ish states (completed, failed, killed) move only through
     /// explicit transitions.

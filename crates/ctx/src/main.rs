@@ -1,3 +1,5 @@
+#![expect(clippy::print_stderr, reason = "CLI diagnostics go to stderr")]
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
