@@ -68,6 +68,7 @@ macro_rules! wire_enum {
 mod event;
 mod framing;
 mod request;
+mod response;
 
 pub use event::{
     AgentFinished, AgentReasoning, AgentStarted, AgentStatus, AgentText, ApprovalRequested,
@@ -84,6 +85,7 @@ pub use request::{
     SessionDetach, SessionKill, SessionList, SessionSend, Shutdown, ToolRegister, ToolResult,
     ToolSpec,
 };
+pub use response::{HelloOk, SessionAttachOk, SessionListOk, SessionSummary};
 
 /// The protocol version carried in every frame's `v` field.
 pub const PROTO_VERSION: u32 = 1;
@@ -124,8 +126,8 @@ impl ReqFrame {
     }
 }
 
-/// A response frame, matched to its request by `id`. Exactly one of `data`
-/// (when `ok`) or `error` (when not) is present.
+/// A response frame, matched to its request by `id`. `error` is present
+/// exactly when `ok` is false; a successful response may omit `data`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResFrame {
     pub v: u32,
@@ -145,6 +147,17 @@ impl ResFrame {
             id: id.into(),
             ok: true,
             data: Some(data),
+            error: None,
+        }
+    }
+
+    /// Builds a successful response with no data.
+    pub fn ok_empty(id: impl Into<String>) -> Self {
+        Self {
+            v: PROTO_VERSION,
+            id: id.into(),
+            ok: true,
+            data: None,
             error: None,
         }
     }

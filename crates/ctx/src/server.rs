@@ -1,0 +1,643 @@
+//! The wire server: the per-connection protocol over any byte transport,
+//! the unix-socket accept loop, and the stdio single-connection mode.
+
+use std::collections::HashMap;
+use std::io;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde::Serialize;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::mpsc;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
+
+use crate::store::{Store, StoreError};
+use crate::wire::{
+    ErrorCode, EventFrame, Frame, FrameCodec, FrameReader, FrameWriter, FramingError, Hello,
+    HelloOk, PROTO_VERSION, ReqFrame, Request, ResFrame, SessionAttach, SessionAttachOk,
+    SessionListOk, SessionSummary,
+};
+
+mod hub;
+
+pub use hub::{EventHub, Subscription};
+
+/// Time connections get to finish in-flight writes after shutdown before
+/// they are aborted.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+/// A server-level failure. Per-connection failures end that connection and
+/// are not fatal to the daemon.
+#[derive(Debug, thiserror::Error)]
+pub enum ServeError {
+    #[error("a server is already listening at {}", path.display())]
+    AlreadyRunning { path: PathBuf },
+    #[error("cannot bind socket at {}", path.display())]
+    Bind {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("accept failed")]
+    Accept(#[source] io::Error),
+    #[error("connection transport failed")]
+    Transport(#[from] FramingError),
+}
+
+/// The wire server: routes requests against the store and streams session
+/// events to attached connections.
+#[derive(Clone)]
+pub struct Server {
+    store: Arc<dyn Store>,
+    hub: Arc<EventHub>,
+    cancel: CancellationToken,
+}
+
+impl Server {
+    /// Builds a server over a store.
+    pub fn new(store: Arc<dyn Store>) -> Self {
+        Self {
+            store,
+            hub: Arc::new(EventHub::default()),
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    /// The hub live events fan out through. Publishers must append to the
+    /// store first; see [`EventHub`].
+    pub fn hub(&self) -> Arc<EventHub> {
+        Arc::clone(&self.hub)
+    }
+
+    /// Signals a graceful stop, as the `shutdown` request does: the accept
+    /// loop stops, connections finish in-flight writes, and the serve
+    /// futures return.
+    pub fn shutdown(&self) {
+        self.cancel.cancel();
+    }
+
+    /// Accepts connections on a unix socket until shutdown. The socket
+    /// file is created mode 0600, a dead file at the path is replaced (a
+    /// path something still answers on is refused), and connections from
+    /// peers whose uid differs from the process uid are dropped without a
+    /// frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if another server holds the path, if the socket
+    /// cannot be bound, or if an accept fails.
+    pub async fn serve_unix(&self, socket: &Path) -> Result<(), ServeError> {
+        let bind = |source| ServeError::Bind {
+            path: socket.to_owned(),
+            source,
+        };
+        if UnixStream::connect(socket).await.is_ok() {
+            return Err(ServeError::AlreadyRunning {
+                path: socket.to_owned(),
+            });
+        }
+        if let Err(e) = tokio::fs::remove_file(socket).await
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(bind(e));
+        }
+        let listener = UnixListener::bind(socket).map_err(bind)?;
+        tokio::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))
+            .await
+            .map_err(bind)?;
+        // The listener just created the socket file, so its owner is the
+        // uid accepted peers must present.
+        let uid = tokio::fs::metadata(socket).await.map_err(bind)?.uid();
+
+        let mut connections = JoinSet::new();
+        let result = loop {
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => break Ok(()),
+                accepted = listener.accept() => {
+                    let stream = match accepted {
+                        Ok((stream, _)) => stream,
+                        Err(e) => break Err(ServeError::Accept(e)),
+                    };
+                    match stream.peer_cred() {
+                        Ok(cred) if cred.uid() == uid => {
+                            let server = self.clone();
+                            connections.spawn(async move {
+                                let (reader, writer) = stream.into_split();
+                                let _ = server.serve_connection(reader, writer).await;
+                            });
+                        }
+                        _ => drop(stream),
+                    }
+                }
+                Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            }
+        };
+        drop(listener);
+        let _ = tokio::fs::remove_file(socket).await;
+        let drained = tokio::time::timeout(SHUTDOWN_GRACE, async {
+            while connections.join_next().await.is_some() {}
+        })
+        .await;
+        if drained.is_err() {
+            connections.abort_all();
+            while connections.join_next().await.is_some() {}
+        }
+        result
+    }
+
+    /// Serves one connection over stdin and stdout.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the transport fails.
+    pub async fn serve_stdio(&self) -> Result<(), ServeError> {
+        self.serve_connection(tokio::io::stdin(), tokio::io::stdout())
+            .await
+    }
+
+    /// Runs the per-connection protocol over any byte transport: hello
+    /// negotiation first, then request routing and the live event stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the transport fails.
+    pub async fn serve_connection<R, W>(&self, reader: R, writer: W) -> Result<(), ServeError>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let mut frames = FrameReader::new(reader, FrameCodec);
+        let mut sink = FrameWriter::new(writer, FrameCodec);
+
+        if !self.negotiate(&mut frames, &mut sink).await? {
+            return Ok(());
+        }
+
+        // Live frames from attach forwarders funnel through one channel so
+        // all writes happen here, after the responses they must follow.
+        let (live_tx, mut live_rx) = mpsc::channel::<LiveItem>(64);
+        let mut conn = Connection {
+            live_tx,
+            attached: HashMap::new(),
+            next_generation: 0,
+        };
+        let result = loop {
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => break Ok(()),
+                item = frames.next() => match item {
+                    None => break Ok(()),
+                    Some(Err(e)) => break Err(ServeError::Transport(e)),
+                    Some(Ok(Err(_))) => {
+                        let res = ResFrame::error("", ErrorCode::Invalid, "unparseable frame");
+                        if let Err(e) = sink.send(&Frame::Res(res)).await {
+                            break Err(ServeError::Transport(e));
+                        }
+                    }
+                    Some(Ok(Ok(Frame::Req(req)))) => {
+                        if let Err(e) = self.handle_request(req, &mut sink, &mut conn).await {
+                            break Err(e);
+                        }
+                    }
+                    // Stray res/event frames from a caller carry no id to
+                    // answer under; skip them.
+                    Some(Ok(Ok(_))) => {}
+                },
+                item = live_rx.recv() => match item {
+                    // Items queued by a forwarder that a re-attach or
+                    // detach has since replaced carry a stale generation;
+                    // only the session's current generation counts.
+                    Some(LiveItem::Event(generation, frame)) => {
+                        if conn
+                            .attached
+                            .get(&frame.sid)
+                            .is_some_and(|a| a.generation == generation)
+                            && let Err(e) = sink.send(&Frame::Event(frame)).await
+                        {
+                            break Err(ServeError::Transport(e));
+                        }
+                    }
+                    // The hub dropped this connection's subscription for
+                    // lag: its view of the session is no longer gapless,
+                    // so close the connection and let the caller
+                    // reconnect and backfill.
+                    Some(LiveItem::Lagged { generation, session })
+                        if conn
+                            .attached
+                            .get(&session)
+                            .is_some_and(|a| a.generation == generation) =>
+                    {
+                        conn.attached.remove(&session);
+                        break Ok(());
+                    }
+                    // A stale sentinel is dropped like any stale frame.
+                    Some(LiveItem::Lagged { .. }) | None => {}
+                },
+            }
+        };
+        for attached in conn.attached.into_values() {
+            attached.forwarder.abort();
+        }
+        result
+    }
+
+    /// Handles the mandatory first frame. Returns whether version 1 was
+    /// negotiated; on anything else the reply is already written and the
+    /// connection must close.
+    async fn negotiate<R, W>(
+        &self,
+        frames: &mut FrameReader<R>,
+        sink: &mut FrameWriter<W>,
+    ) -> Result<bool, ServeError>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let item = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Ok(false),
+            item = frames.next() => item,
+        };
+        let res = match item {
+            None => return Ok(false),
+            Some(Err(e)) => return Err(ServeError::Transport(e)),
+            Some(Ok(Err(_))) => ResFrame::error("", ErrorCode::Invalid, "unparseable frame"),
+            Some(Ok(Ok(Frame::Req(req)))) => match Request::decode(&req.r#type, &req.data) {
+                Ok(Request::Hello(hello)) => {
+                    let res = hello_res(&req.id, &hello);
+                    let ok = res.ok;
+                    sink.send(&Frame::Res(res)).await?;
+                    return Ok(ok);
+                }
+                Ok(_) | Err(_) => {
+                    ResFrame::error(req.id, ErrorCode::Invalid, "first frame must be hello")
+                }
+            },
+            Some(Ok(Ok(_))) => ResFrame::error("", ErrorCode::Invalid, "first frame must be hello"),
+        };
+        sink.send(&Frame::Res(res)).await?;
+        Ok(false)
+    }
+
+    async fn handle_request<W>(
+        &self,
+        req: ReqFrame,
+        sink: &mut FrameWriter<W>,
+        conn: &mut Connection,
+    ) -> Result<(), ServeError>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        let id = req.id;
+        let request = match Request::decode(&req.r#type, &req.data) {
+            Ok(request) => request,
+            Err(crate::wire::DecodeError::UnknownType(t)) => {
+                let res = ResFrame::error(id, ErrorCode::Unsupported, format!("unknown type {t}"));
+                return Ok(sink.send(&Frame::Res(res)).await?);
+            }
+            Err(crate::wire::DecodeError::Payload(e)) => {
+                let res = ResFrame::error(id, ErrorCode::Invalid, e.to_string());
+                return Ok(sink.send(&Frame::Res(res)).await?);
+            }
+        };
+        match request {
+            Request::Hello(hello) => {
+                let res = hello_res(&id, &hello);
+                sink.send(&Frame::Res(res)).await?;
+            }
+            Request::SessionList(list) => {
+                if list.filter.is_some() {
+                    // No filter shape exists in the contract yet.
+                    let res = ResFrame::error(id, ErrorCode::Invalid, "filter is not supported");
+                    return Ok(sink.send(&Frame::Res(res)).await?);
+                }
+                let store = Arc::clone(&self.store);
+                let res = match run_store(move || store.list_sessions()).await {
+                    Ok(listing) => {
+                        let sessions = listing
+                            .sessions
+                            .into_iter()
+                            .map(|(sid, meta)| SessionSummary {
+                                session: sid,
+                                state: meta.state,
+                                engine: meta.config.engine,
+                            })
+                            .collect();
+                        ok_res(&id, &SessionListOk { sessions })
+                    }
+                    Err(failure) => failure.into_res(&id),
+                };
+                sink.send(&Frame::Res(res)).await?;
+            }
+            Request::SessionAttach(attach) => {
+                self.attach(&id, attach, sink, conn).await?;
+            }
+            Request::SessionDetach(detach) => {
+                let res = if let Some(attached) = conn.attached.remove(&detach.session) {
+                    attached.forwarder.abort();
+                    ResFrame::ok_empty(&id)
+                } else {
+                    // Not streaming this session; detach is a no-op when it
+                    // exists and not_found when it does not.
+                    let store = Arc::clone(&self.store);
+                    let sid = detach.session;
+                    match run_store(move || store.read_meta(&sid)).await {
+                        Ok(_) => ResFrame::ok_empty(&id),
+                        Err(failure) => failure.into_res(&id),
+                    }
+                };
+                sink.send(&Frame::Res(res)).await?;
+            }
+            Request::Shutdown(_) => {
+                sink.send(&Frame::Res(ResFrame::ok_empty(&id))).await?;
+                self.cancel.cancel();
+            }
+            _ => {
+                let res = ResFrame::error(id, ErrorCode::Unsupported, "not implemented");
+                sink.send(&Frame::Res(res)).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Attaches the connection to a session with no gap and no duplicate
+    /// between backfill and live: subscribe first, then read the backfill
+    /// from the store, then forward live frames discarding seq at or below
+    /// the last one the caller already has.
+    async fn attach<W>(
+        &self,
+        id: &str,
+        attach: SessionAttach,
+        sink: &mut FrameWriter<W>,
+        conn: &mut Connection,
+    ) -> Result<(), ServeError>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        let SessionAttach { session, after_seq } = attach;
+        // A previous forwarder for this session goes first, so anything it
+        // still queues carries a stale generation and is dropped at the
+        // write site instead of trailing the new backfill.
+        if let Some(previous) = conn.attached.remove(&session) {
+            previous.forwarder.abort();
+        }
+        let sub = self.hub.subscribe(&session);
+        let store = Arc::clone(&self.store);
+        let sid = session.clone();
+        let loaded = run_store(move || {
+            let last = store.last_seq(&sid)?;
+            let backfill = store.events_after(&sid, after_seq)?;
+            Ok((last, backfill))
+        })
+        .await;
+        let (last, backfill) = match loaded {
+            Ok(loaded) => loaded,
+            Err(failure) => return Ok(sink.send(&Frame::Res(failure.into_res(id))).await?),
+        };
+        // Events may land between the two reads above; the backfill then
+        // carries them, so its tail is the freshest persisted seq.
+        let last_seq = backfill.last().map_or(last, |frame| frame.seq);
+        let threshold = after_seq.max(last_seq);
+
+        sink.send(&Frame::Res(ok_res(id, &SessionAttachOk { last_seq })))
+            .await?;
+        for frame in backfill {
+            sink.send(&Frame::Event(frame)).await?;
+        }
+        let generation = conn.next_generation;
+        conn.next_generation += 1;
+        let live_tx = conn.live_tx.clone();
+        let forwarder = tokio::spawn(forward(
+            sub,
+            session.clone(),
+            generation,
+            threshold,
+            live_tx,
+        ));
+        conn.attached.insert(
+            session,
+            Attached {
+                forwarder,
+                generation,
+            },
+        );
+        Ok(())
+    }
+}
+
+/// Per-connection routing state: the funnel live frames are written
+/// through, and one forwarder per attached session.
+struct Connection {
+    live_tx: mpsc::Sender<LiveItem>,
+    attached: HashMap<String, Attached>,
+    next_generation: u64,
+}
+
+/// One attached session: its forwarder and the generation whose funnel
+/// items are current at the write site.
+struct Attached {
+    forwarder: JoinHandle<()>,
+    generation: u64,
+}
+
+/// One item in a connection's live funnel, tagged with the generation of
+/// the forwarder that queued it.
+enum LiveItem {
+    /// A live frame to write to the caller.
+    Event(u64, EventFrame),
+    /// The forwarder's hub subscription ended without a detach: the hub
+    /// dropped it for lag.
+    Lagged { generation: u64, session: String },
+}
+
+/// Forwards live frames from a hub subscription into a connection,
+/// discarding everything the backfill already delivered. When the hub
+/// drops the subscription for lag, a sentinel tells the write site; an
+/// aborted forwarder (detach, re-attach) never reaches that point, and if
+/// it somehow queued one its stale generation is dropped there anyway.
+async fn forward(
+    mut sub: Subscription,
+    session: String,
+    generation: u64,
+    threshold: u64,
+    tx: mpsc::Sender<LiveItem>,
+) {
+    while let Some(frame) = sub.recv().await {
+        if frame.seq <= threshold {
+            continue;
+        }
+        if tx.send(LiveItem::Event(generation, frame)).await.is_err() {
+            return;
+        }
+    }
+    let _ = tx
+        .send(LiveItem::Lagged {
+            generation,
+            session,
+        })
+        .await;
+}
+
+fn hello_res(id: &str, hello: &Hello) -> ResFrame {
+    if hello.proto.contains(&PROTO_VERSION) {
+        ok_res(
+            id,
+            &HelloOk {
+                proto: PROTO_VERSION,
+                build: env!("CARGO_PKG_VERSION").to_owned(),
+            },
+        )
+    } else {
+        ResFrame::error(id, ErrorCode::Unsupported, "no common protocol version")
+    }
+}
+
+fn ok_res<T: Serialize>(id: &str, payload: &T) -> ResFrame {
+    match serde_json::to_value(payload) {
+        Ok(data) => ResFrame::ok(id, data),
+        Err(e) => ResFrame::error(id, ErrorCode::Internal, e.to_string()),
+    }
+}
+
+/// A store operation that did not produce a value: the store failed, or
+/// its blocking task did.
+enum StoreFailure {
+    Store(StoreError),
+    Task,
+}
+
+impl StoreFailure {
+    fn into_res(self, id: &str) -> ResFrame {
+        match self {
+            Self::Store(StoreError::NotFound { .. }) => {
+                ResFrame::error(id, ErrorCode::NotFound, "no such session")
+            }
+            Self::Store(StoreError::InvalidName { name }) => {
+                ResFrame::error(id, ErrorCode::Invalid, format!("invalid name {name:?}"))
+            }
+            Self::Store(e) => ResFrame::error(id, ErrorCode::Internal, e.to_string()),
+            Self::Task => ResFrame::error(id, ErrorCode::Internal, "store task failed"),
+        }
+    }
+}
+
+/// Runs a store operation off the runtime.
+async fn run_store<T, F>(op: F) -> Result<T, StoreFailure>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, StoreError> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(op).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(e)) => Err(StoreFailure::Store(e)),
+        Err(_) => Err(StoreFailure::Task),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use tokio_util::codec::Framed;
+
+    use super::*;
+    use crate::store::{FsStore, SessionMeta};
+    use crate::wire::{Event, Log, SessionCreate, SessionState};
+
+    fn running_meta() -> SessionMeta {
+        SessionMeta {
+            config: SessionCreate {
+                engine: "claude".into(),
+                model: None,
+                prompt: "p".into(),
+                profiles: BTreeMap::from([("claude".into(), "default".into())]),
+                workspace: None,
+                caps: None,
+                policies: None,
+                deltas: None,
+                result_schema: None,
+                egress_extra: None,
+                system_prompt_extra: None,
+                context: None,
+            },
+            state: SessionState::Running,
+            agents: BTreeMap::new(),
+        }
+    }
+
+    async fn assert_res_ok(client: &mut Framed<tokio::io::DuplexStream, FrameCodec>) {
+        match client.next().await {
+            Some(Ok(Ok(Frame::Res(res)))) => assert!(res.ok, "request failed: {res:?}"),
+            other => panic!("unexpected item {other:?}"),
+        }
+    }
+
+    /// A subscription the hub drops for lag must close the attached
+    /// connection, so the caller notices and reconnects with a backfill
+    /// instead of trusting a silently gapped stream.
+    #[tokio::test]
+    async fn lag_drop_closes_the_attached_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        store.create_session("s1", &running_meta()).unwrap();
+        let server = Server::new(Arc::clone(&store) as Arc<dyn Store>);
+
+        let (client_io, server_io) = tokio::io::duplex(1 << 20);
+        let (reader, writer) = tokio::io::split(server_io);
+        let task = {
+            let server = server.clone();
+            tokio::spawn(async move { server.serve_connection(reader, writer).await })
+        };
+
+        let mut client = Framed::new(client_io, FrameCodec);
+        let hello = Request::Hello(Hello { proto: vec![1] });
+        client
+            .send(&Frame::Req(ReqFrame::new("h", &hello).unwrap()))
+            .await
+            .unwrap();
+        assert_res_ok(&mut client).await;
+        let attach = Request::SessionAttach(SessionAttach {
+            session: "s1".into(),
+            after_seq: 0,
+        });
+        client
+            .send(&Frame::Req(ReqFrame::new("a", &attach).unwrap()))
+            .await
+            .unwrap();
+        assert_res_ok(&mut client).await;
+
+        // On this single-threaded test runtime the forwarder cannot drain
+        // between publishes, so the subscription overflows and the hub
+        // drops it.
+        let hub = server.hub();
+        let event = Event::Log(Log {
+            level: "info".into(),
+            message: "m".into(),
+        });
+        for seq in 1..=(hub::HUB_QUEUE as u64 + 1) {
+            hub.publish(&EventFrame::new("s1", seq, &event).unwrap());
+        }
+
+        // The frames queued before the drop arrive, then the lag sentinel
+        // closes the connection.
+        let mut last = 0;
+        loop {
+            match client.next().await {
+                Some(Ok(Ok(Frame::Event(frame)))) => {
+                    assert_eq!(frame.seq, last + 1);
+                    last = frame.seq;
+                }
+                None => break,
+                other => panic!("unexpected item {other:?}"),
+            }
+        }
+        assert_eq!(last, hub::HUB_QUEUE as u64);
+        task.await.unwrap().unwrap();
+    }
+}

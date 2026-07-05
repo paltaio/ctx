@@ -353,3 +353,17 @@ fn path_escaping_names_are_rejected() {
         StoreError::InvalidName { .. }
     ));
 }
+
+#[test]
+fn last_seq_tracks_appends() {
+    let tmp = TempDir::new().unwrap();
+    let store = FsStore::open(tmp.path()).unwrap();
+    store.create_session("s1", &meta()).unwrap();
+    assert_eq!(store.last_seq("s1").unwrap(), 0);
+    append_n(&store, "s1", 3);
+    assert_eq!(store.last_seq("s1").unwrap(), 3);
+    assert!(matches!(
+        store.last_seq("missing").unwrap_err(),
+        StoreError::NotFound { .. }
+    ));
+}

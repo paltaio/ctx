@@ -160,6 +160,13 @@ pub trait Store: Send + Sync {
     /// record.
     fn events_after(&self, sid: &str, after_seq: u64) -> Result<Vec<EventFrame>, StoreError>;
 
+    /// Reports the seq of the last persisted event, or 0 for an empty log.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the session does not exist.
+    fn last_seq(&self, sid: &str) -> Result<u64, StoreError>;
+
     /// Enumerates sessions; unreadable entries are reported in the listing
     /// instead of failing it.
     ///
@@ -326,6 +333,10 @@ impl Store for FsStore {
             }
             Ok(events)
         })
+    }
+
+    fn last_seq(&self, sid: &str) -> Result<u64, StoreError> {
+        self.with_log(sid, |log, _dir| Ok(log.next_seq - 1))
     }
 
     fn list_sessions(&self) -> Result<SessionListing, StoreError> {
