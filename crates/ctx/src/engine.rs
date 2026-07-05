@@ -1,0 +1,236 @@
+//! Engine adapters: the trait an agent CLI is driven through, and the
+//! types one turn is described and normalized with.
+//!
+//! Adapters translate between an engine's native CLI and the normalized
+//! event vocabulary; the session manager owns processes, retries,
+//! approvals, caps, and locks.
+
+use std::fmt;
+use std::path::PathBuf;
+
+use async_trait::async_trait;
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::wire::Event;
+
+#[doc(hidden)]
+pub mod fake;
+
+/// Names one engine adapter.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct EngineId(String);
+
+impl EngineId {
+    /// Wraps an engine name.
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    /// The engine name as a string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for EngineId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A failure in an engine management operation.
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    #[error("engine does not support {op}")]
+    Unsupported { op: String },
+    #[error("engine operation failed: {message}")]
+    Failed { message: String },
+}
+
+/// One agent CLI behind the normalized session API.
+#[async_trait]
+pub trait Engine: Send + Sync {
+    /// The engine this adapter drives.
+    fn id(&self) -> EngineId;
+
+    /// Builds the exec for one turn: a fresh conversation when the spec
+    /// carries no engine session, a resume of that session when it does.
+    fn turn_command(&self, t: &TurnSpec) -> ExecSpec;
+
+    /// A fresh parser for one turn's output stream.
+    fn parser(&self) -> Box<dyn TurnParser>;
+
+    /// Starts a login flow for a profile.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the flow cannot start.
+    async fn login(&self, l: LoginCtx<'_>) -> Result<LoginFlow, EngineError>;
+
+    /// Reports a profile's authentication state without spending tokens.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the profile cannot be inspected.
+    async fn auth_status(&self, p: &Profile) -> Result<AuthStatus, EngineError>;
+
+    /// Lists the models the engine offers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the engine cannot be queried.
+    async fn models(&self) -> Result<Vec<ModelInfo>, EngineError>;
+
+    /// Reports a profile's account usage.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the engine cannot be queried.
+    async fn usage(&self, p: &Profile) -> Result<UsageInfo, EngineError>;
+
+    /// Checks the engine end to end against a sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the check itself cannot run; a completed
+    /// check that found problems reports them in the [`HealthReport`].
+    async fn health(&self, s: &dyn Sandbox) -> Result<HealthReport, EngineError>;
+}
+
+/// The seam engine health checks reach the session sandbox through. The
+/// sandbox driver provides its operations.
+pub trait Sandbox: Send + Sync {}
+
+/// What one turn needs from an adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnSpec {
+    /// The engine-native session to resume; a first turn has none.
+    pub engine_session: Option<String>,
+    /// The prompt or follow-up going in.
+    pub prompt: String,
+    pub model: String,
+    /// The engine's reasoning-effort knob, where it has one.
+    pub effort: Option<String>,
+}
+
+/// How a turn executes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecSpec {
+    /// A process exec inside the session sandbox.
+    Sandbox {
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+    },
+    /// A turn the engine runs host-side with no sandbox process, for an
+    /// engine that speaks provider APIs directly instead of wrapping a
+    /// CLI.
+    HostTask,
+}
+
+/// A stateful normalizer for one turn's engine output stream.
+///
+/// The caller reads the engine process's stdout line by line, writes each
+/// line verbatim to the session's raw turn log, and feeds the same line
+/// here. Raw persistence is the caller's job: the parser only normalizes,
+/// so the raw log stays complete even where normalization drops or
+/// rewrites content.
+///
+/// Two rules bind every implementation:
+///
+/// - Unknown event types and subtypes degrade to [`Event::Log`] events
+///   instead of failing the turn: engine CLIs ship new stream shapes
+///   faster than adapters learn them.
+/// - Every native line must reach the raw log verbatim. Because the
+///   caller persists each line before feeding it, implementations are
+///   free to consume the line destructively.
+pub trait TurnParser: Send {
+    /// Consumes one stdout line and returns the normalized events it
+    /// yields, possibly none.
+    fn feed_line(&mut self, line: &str) -> Vec<Event>;
+
+    /// Ends the turn at stream EOF and returns the collected metadata.
+    fn finish(self: Box<Self>) -> TurnOutcome;
+}
+
+/// The metadata a parser collects across one turn.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TurnOutcome {
+    /// The engine-native session id harvested from the stream.
+    pub engine_session: Option<String>,
+    /// Engine-reported usage for the turn.
+    pub usage: Option<TurnUsage>,
+    /// The assistant's final message text.
+    pub final_text: Option<String>,
+    /// How the engine classified the turn's end; `None` when the stream
+    /// ended without one, which callers treat as engine death.
+    pub end: Option<TurnEnd>,
+}
+
+/// Engine-reported token usage for one turn; cost only where the engine
+/// reports it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct TurnUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
+}
+
+/// How a turn ended, as classified from the engine stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnEnd {
+    Completed,
+    Failed,
+    Interrupted,
+}
+
+/// A named credential set for one engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile {
+    pub name: String,
+    /// The directory holding the engine's credential artifacts.
+    pub dir: PathBuf,
+}
+
+/// What a login flow starts from.
+#[derive(Debug)]
+pub struct LoginCtx<'a> {
+    pub profile: &'a Profile,
+    pub method: &'a str,
+}
+
+/// A started login flow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginFlow {
+    pub login_id: String,
+}
+
+/// A profile's authentication state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthStatus {
+    Authenticated,
+    Unauthenticated,
+    Expired,
+}
+
+/// One model an engine offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelInfo {
+    pub id: String,
+}
+
+/// Engine-reported account usage for a profile.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct UsageInfo {
+    /// The engine's usage report, unnormalized.
+    pub detail: Value,
+}
+
+/// The result of an end-to-end engine health check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthReport {
+    pub ok: bool,
+    pub detail: Option<String>,
+}
