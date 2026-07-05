@@ -1,0 +1,456 @@
+//! The claude adapter seam: turn exec construction and stream-json
+//! normalization over captured CLI streams.
+
+#![expect(clippy::unwrap_used, clippy::panic, reason = "tests fail loudly")]
+
+use std::fs;
+use std::path::Path;
+
+use ctx::engine::claude::{ClaudeEngine, ClaudeParser, is_uuid};
+use ctx::engine::{Engine, EngineError, ExecSpec, TurnEnd, TurnOutcome, TurnParser, TurnSpec};
+use ctx::wire::Event;
+
+fn fixture_lines(name: &str) -> Vec<String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/claude")
+        .join(name);
+    fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn parse_fixture(name: &str) -> (Vec<Event>, TurnOutcome) {
+    let mut parser = ClaudeParser::default();
+    let mut events = Vec::new();
+    for line in fixture_lines(name) {
+        events.extend(parser.feed_line(&line));
+    }
+    (events, Box::new(parser).finish())
+}
+
+fn spec(engine_session: Option<&str>) -> TurnSpec {
+    TurnSpec {
+        engine_session: engine_session.map(str::to_owned),
+        prompt: "do the thing".to_owned(),
+        model: "haiku".to_owned(),
+        effort: None,
+        max_turns: None,
+        max_budget_usd: None,
+    }
+}
+
+struct TurnExec {
+    argv: Vec<String>,
+    env: Vec<(String, String)>,
+    cwd: Option<String>,
+    stdin: Option<String>,
+}
+
+fn sandbox_exec(exec: ExecSpec) -> TurnExec {
+    let ExecSpec::Sandbox {
+        argv,
+        env,
+        cwd,
+        stdin,
+    } = exec
+    else {
+        panic!("claude turns exec in the sandbox");
+    };
+    TurnExec {
+        argv,
+        env,
+        cwd,
+        stdin,
+    }
+}
+
+fn flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
+    argv.iter()
+        .position(|a| a == flag)
+        .map(|i| argv[i + 1].as_str())
+}
+
+#[test]
+fn a_first_turn_builds_the_headless_exec() {
+    let TurnExec {
+        argv,
+        env,
+        cwd,
+        stdin,
+    } = sandbox_exec(ClaudeEngine::new().turn_command(&spec(None)));
+
+    let session = flag_value(&argv, "--session-id").expect("a first turn mints a session id");
+    assert!(
+        is_uuid(session),
+        "the minted session id is a UUID: {session}"
+    );
+    let expected = [
+        "claude",
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--session-id",
+        session,
+        "--disallowedTools",
+        "Task,AskUserQuestion,ExitPlanMode",
+        "--allowedTools",
+        "Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,TodoWrite",
+        "--permission-mode",
+        "dontAsk",
+        "--setting-sources",
+        "",
+        "--model",
+        "haiku",
+    ];
+    assert_eq!(argv, expected.map(str::to_owned).to_vec());
+
+    assert_eq!(cwd.as_deref(), Some("/workspace"));
+    assert_eq!(stdin.as_deref(), Some("do the thing"));
+    let expected_env = [
+        ("CLAUDE_CONFIG_DIR", "/ctx/profile/claude"),
+        ("HTTP_PROXY", "http://127.0.0.1:18080"),
+        ("HTTPS_PROXY", "http://127.0.0.1:18080"),
+        ("NO_PROXY", "127.0.0.1,localhost"),
+        ("DISABLE_AUTOUPDATER", "1"),
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+    ];
+    assert_eq!(
+        env,
+        expected_env
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .to_vec()
+    );
+}
+
+#[test]
+fn a_resume_turn_resumes_the_stored_session() {
+    let stored = "5dee42c4-1ea8-4927-b3f2-13edbb2bceb9";
+    let argv = sandbox_exec(ClaudeEngine::new().turn_command(&spec(Some(stored)))).argv;
+    assert_eq!(flag_value(&argv, "--resume"), Some(stored));
+    assert_eq!(flag_value(&argv, "--session-id"), None);
+}
+
+#[test]
+fn an_invalid_stored_session_id_starts_a_fresh_session() {
+    let argv = sandbox_exec(ClaudeEngine::new().turn_command(&spec(Some("not-a-uuid")))).argv;
+    assert_eq!(flag_value(&argv, "--resume"), None);
+    let session = flag_value(&argv, "--session-id").expect("an unusable id means a fresh session");
+    assert!(is_uuid(session));
+}
+
+#[test]
+fn effort_and_cap_flags_appear_only_when_set() {
+    let engine = ClaudeEngine::new();
+    let argv = sandbox_exec(engine.turn_command(&spec(None))).argv;
+    for flag in ["--effort", "--max-turns", "--max-budget-usd"] {
+        assert!(!argv.iter().any(|a| a == flag), "{flag} absent when unset");
+    }
+
+    let capped = TurnSpec {
+        effort: Some("high".to_owned()),
+        max_turns: Some(3),
+        max_budget_usd: Some(0.25),
+        ..spec(None)
+    };
+    let argv = sandbox_exec(engine.turn_command(&capped)).argv;
+    assert_eq!(flag_value(&argv, "--effort"), Some("high"));
+    assert_eq!(flag_value(&argv, "--max-turns"), Some("3"));
+    assert_eq!(flag_value(&argv, "--max-budget-usd"), Some("0.25"));
+}
+
+#[test]
+fn the_prompt_rides_stdin_not_argv() {
+    let turn = TurnSpec {
+        prompt: "multi\nline prompt with --flags".to_owned(),
+        ..spec(None)
+    };
+    let TurnExec { argv, stdin, .. } = sandbox_exec(ClaudeEngine::new().turn_command(&turn));
+    assert_eq!(stdin.as_deref(), Some("multi\nline prompt with --flags"));
+    assert!(!argv.iter().any(|a| a.contains("multi")));
+}
+
+#[tokio::test]
+async fn management_operations_report_unsupported() {
+    let engine = ClaudeEngine::new();
+    assert_eq!(engine.id().as_str(), "claude");
+    let Err(EngineError::Unsupported { op }) = engine.models().await else {
+        panic!("models is not routed yet");
+    };
+    assert_eq!(op, "models");
+}
+
+#[test]
+fn a_basic_turn_normalizes_to_reasoning_and_text() {
+    let (events, outcome) = parse_fixture("basic-turn.jsonl");
+
+    let [
+        Event::Log(init),
+        Event::AgentReasoning(reasoning),
+        Event::AgentText(delta),
+        Event::AgentText(full),
+    ] = events.as_slice()
+    else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(init.level, "info");
+    assert!(init.message.contains("claude-haiku-4-5-20251001"));
+    assert!(reasoning.summary.contains("magic word"));
+    assert_eq!(delta.text, "MAGENTA-41");
+    assert_eq!(delta.r#final, Some(false));
+    assert_eq!(full.text, "MAGENTA-41");
+    assert_eq!(full.r#final, Some(true));
+
+    assert_eq!(
+        outcome.engine_session.as_deref(),
+        Some("a77f10c8-797c-489d-81b8-e1a16d4eedf4")
+    );
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.final_text.as_deref(), Some("MAGENTA-41"));
+    let usage = outcome.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (9, 52));
+    assert!(usage.cost_usd.unwrap() > 0.0);
+}
+
+#[test]
+fn a_tool_turn_pairs_started_and_finished_with_normalized_names() {
+    let (events, outcome) = parse_fixture("tool-use.jsonl");
+
+    let wire_types: Vec<&str> = events.iter().map(Event::wire_type).collect();
+    assert_eq!(
+        wire_types,
+        vec![
+            "log",
+            "agent.reasoning",
+            "tool.started",
+            "tool.finished",
+            "tool.started",
+            "tool.finished",
+            "agent.reasoning",
+            "tool.started",
+            "tool.finished",
+            "agent.reasoning",
+            "agent.text",
+            "agent.text",
+        ]
+    );
+
+    let started: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolStarted(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    let finished: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolFinished(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    let names: Vec<&str> = started.iter().map(|t| t.tool.as_str()).collect();
+    assert_eq!(names, vec!["bash", "read", "edit"]);
+    assert_eq!(started[0].args["command"], "echo probe-ok");
+    for (start, finish) in started.iter().zip(&finished) {
+        assert_eq!(start.call_id, finish.call_id);
+        assert!(finish.ok, "native tool results in this capture succeed");
+        assert!(finish.result.is_some());
+    }
+
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.final_text.as_deref(), Some("Done."));
+    assert_eq!(
+        outcome.engine_session.as_deref(),
+        Some("036b8ee5-df23-401f-85a7-3d00835dda42")
+    );
+    let usage = outcome.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (23, 497));
+}
+
+#[test]
+fn resume_turns_keep_the_engine_session() {
+    let (_, first) = parse_fixture("resume-turn-1.jsonl");
+    let (_, second) = parse_fixture("resume-turn-2.jsonl");
+
+    assert_eq!(first.end, Some(TurnEnd::Completed));
+    assert_eq!(second.end, Some(TurnEnd::Completed));
+    assert_eq!(
+        first.engine_session.as_deref(),
+        Some("5dee42c4-1ea8-4927-b3f2-13edbb2bceb9")
+    );
+    assert_eq!(first.engine_session, second.engine_session);
+    assert_eq!(second.final_text.as_deref(), Some("4271"));
+}
+
+#[test]
+fn every_fixture_line_is_recognized() {
+    for name in [
+        "basic-turn.jsonl",
+        "tool-use.jsonl",
+        "resume-turn-1.jsonl",
+        "resume-turn-2.jsonl",
+    ] {
+        let (events, _) = parse_fixture(name);
+        for event in &events {
+            if let Event::Log(log) = event {
+                assert_eq!(log.level, "info", "no line in {name} degrades: {log:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn unknown_stream_shapes_degrade_to_log_without_failing_the_turn() {
+    let mut parser = ClaudeParser::default();
+    for line in [
+        "not json at all",
+        r#"{"type":"brand_new_thing","data":1}"#,
+        r#"{"type":"system","subtype":"novel_subtype"}"#,
+        r#"{"type":"stream_event","event":{"type":"novel_event"}}"#,
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"novel_delta"}}}"#,
+    ] {
+        let events = parser.feed_line(line);
+        let [Event::Log(log)] = events.as_slice() else {
+            panic!("expected one log event for {line:?}, got {events:?}");
+        };
+        assert_eq!(log.level, "warn");
+        assert!(log.message.contains(line));
+    }
+
+    assert!(
+        parser
+            .feed_line(r#"{"type":"result","subtype":"success","is_error":false,"result":"ok"}"#)
+            .is_empty()
+    );
+    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Completed));
+}
+
+#[test]
+fn a_snapshot_backfills_text_the_delta_stream_dropped() {
+    let mut parser = ClaudeParser::default();
+    let events = parser.feed_line(
+        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"dropped by deltas"}]}}"#,
+    );
+    let [Event::AgentText(text)] = events.as_slice() else {
+        panic!("unexpected events: {events:?}");
+    };
+    assert_eq!(text.text, "dropped by deltas");
+    assert_eq!(text.r#final, Some(true));
+}
+
+#[test]
+fn session_ids_are_harvested_only_when_valid_and_latest_wins() {
+    let mut parser = ClaudeParser::default();
+    parser.feed_line(r#"{"type":"system","subtype":"init","session_id":"nope"}"#);
+    parser.feed_line(
+        r#"{"type":"system","subtype":"status","status":"requesting","session_id":"a77f10c8-797c-489d-81b8-e1a16d4eedf4"}"#,
+    );
+    parser.feed_line(
+        r#"{"type":"result","subtype":"success","is_error":false,"session_id":"5dee42c4-1ea8-4927-b3f2-13edbb2bceb9"}"#,
+    );
+    let outcome = Box::new(parser).finish();
+    assert_eq!(
+        outcome.engine_session.as_deref(),
+        Some("5dee42c4-1ea8-4927-b3f2-13edbb2bceb9")
+    );
+}
+
+#[test]
+fn an_api_retry_surfaces_as_engine_retrying() {
+    let mut parser = ClaudeParser::default();
+    let events = parser.feed_line(
+        r#"{"type":"system","subtype":"api_retry","attempt":2,"delay_ms":4000,"error":"overloaded_error"}"#,
+    );
+    let [Event::EngineRetrying(retry)] = events.as_slice() else {
+        panic!("unexpected events: {events:?}");
+    };
+    assert_eq!(retry.attempt, 2);
+    assert!(retry.detail.contains("overloaded_error"));
+    assert!(retry.detail.contains("4000"));
+}
+
+#[test]
+fn rate_limit_events_log_only_when_not_allowed() {
+    let mut parser = ClaudeParser::default();
+    assert!(
+        parser
+            .feed_line(
+                r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1783242000,"rateLimitType":"five_hour"}}"#,
+            )
+            .is_empty()
+    );
+    let events = parser.feed_line(
+        r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1783242000,"rateLimitType":"five_hour"}}"#,
+    );
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("unexpected events: {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert!(log.message.contains("rejected"));
+    assert!(log.message.contains("2026-07-05T09:00:00Z"));
+}
+
+#[test]
+fn result_errors_classify_interrupted_versus_failed() {
+    let cases = [
+        (
+            r#"{"type":"result","subtype":"error_during_execution","is_error":false,"errors":["Request was aborted."]}"#,
+            TurnEnd::Interrupted,
+        ),
+        (
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["The user interrupted the turn"]}"#,
+            TurnEnd::Interrupted,
+        ),
+        (
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["Operation canceled"]}"#,
+            TurnEnd::Interrupted,
+        ),
+        (
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["API connection lost"]}"#,
+            TurnEnd::Failed,
+        ),
+        (
+            r#"{"type":"result","subtype":"error_max_turns","is_error":true}"#,
+            TurnEnd::Failed,
+        ),
+    ];
+    for (line, expected) in cases {
+        let mut parser = ClaudeParser::default();
+        parser.feed_line(line);
+        assert_eq!(
+            Box::new(parser).finish().end,
+            Some(expected),
+            "classification for {line}"
+        );
+    }
+}
+
+#[test]
+fn failed_tool_results_carry_the_error_text() {
+    let mut parser = ClaudeParser::default();
+    let events = parser.feed_line(
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_x","is_error":true,"content":"command not found"}]}}"#,
+    );
+    let [Event::ToolFinished(finished)] = events.as_slice() else {
+        panic!("unexpected events: {events:?}");
+    };
+    assert!(!finished.ok);
+    assert_eq!(finished.error.as_deref(), Some("command not found"));
+    assert_eq!(finished.result, None);
+}
+
+#[test]
+fn unknown_tool_names_lowercase() {
+    let mut parser = ClaudeParser::default();
+    let events = parser.feed_line(
+        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_y","name":"NotebookEdit","input":{}}]}}"#,
+    );
+    let [Event::ToolStarted(started)] = events.as_slice() else {
+        panic!("unexpected events: {events:?}");
+    };
+    assert_eq!(started.tool, "notebookedit");
+}

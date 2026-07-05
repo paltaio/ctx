@@ -15,6 +15,7 @@ use serde_json::Value;
 use crate::sandbox::{ExecHandle, SandboxError};
 use crate::wire::Event;
 
+pub mod claude;
 #[doc(hidden)]
 pub mod fake;
 

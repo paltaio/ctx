@@ -1,0 +1,601 @@
+//! The claude engine adapter: builds `claude -p` turn execs and
+//! normalizes the CLI's stream-json output.
+//!
+//! Turns run headless with the tool allowlist and `--permission-mode
+//! dontAsk`, so native tools execute without prompts; `Task`,
+//! `AskUserQuestion`, and `ExitPlanMode` are disallowed so subagents and
+//! questions go through the harness helpers. The prompt rides on stdin.
+//!
+//! First turns mint a fresh session id and pass it as `--session-id`, so
+//! the engine session is known from the exec's argv before the stream
+//! confirms it; the parser re-harvests the id from every streamed message
+//! that carries one, which is the authoritative source.
+
+use std::fmt::Write as _;
+
+use async_trait::async_trait;
+use serde_json::{Map, Value};
+
+use super::{
+    AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx, LoginFlow,
+    ModelInfo, Profile, Sandbox, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
+};
+use crate::wire::{
+    AgentReasoning, AgentText, EngineAttempt, Event, Log, ToolFinished, ToolStarted,
+};
+
+/// The claude CLI's binary name inside the sandbox image.
+const BIN: &str = "claude";
+
+/// Where the shim's net bridge proxies egress inside the sandbox.
+const PROXY_URL: &str = "http://127.0.0.1:18080";
+
+/// Tools removed from the model's context outright.
+const DISALLOWED_TOOLS: &str = "Task,AskUserQuestion,ExitPlanMode";
+
+/// Native tools granted permission to run without prompts.
+const ALLOWED_TOOLS: &str = "Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,TodoWrite";
+
+/// The claude engine adapter.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClaudeEngine;
+
+impl ClaudeEngine {
+    /// Builds the claude adapter.
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[async_trait]
+impl Engine for ClaudeEngine {
+    fn id(&self) -> EngineId {
+        EngineId::new("claude")
+    }
+
+    fn provider_domains(&self) -> Vec<String> {
+        [
+            "api.anthropic.com",
+            "claude.ai",
+            "platform.claude.com",
+            "downloads.claude.ai",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    }
+
+    fn turn_command(&self, t: &TurnSpec) -> ExecSpec {
+        let mut argv: Vec<String> = [
+            BIN,
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        // A stored id that is not a UUID cannot be resumed; the turn
+        // starts a fresh engine session and the parser harvests its id.
+        if let Some(session) = t.engine_session.as_deref().filter(|s| is_uuid(s)) {
+            argv.push("--resume".to_owned());
+            argv.push(session.to_owned());
+        } else {
+            argv.push("--session-id".to_owned());
+            argv.push(uuid_v4());
+        }
+        argv.extend(
+            [
+                "--disallowedTools",
+                DISALLOWED_TOOLS,
+                "--allowedTools",
+                ALLOWED_TOOLS,
+                "--permission-mode",
+                "dontAsk",
+                "--setting-sources",
+                "",
+                "--model",
+                &t.model,
+            ]
+            .map(str::to_owned),
+        );
+        if let Some(effort) = &t.effort {
+            argv.push("--effort".to_owned());
+            argv.push(effort.clone());
+        }
+        if let Some(max_turns) = t.max_turns {
+            argv.push("--max-turns".to_owned());
+            argv.push(max_turns.to_string());
+        }
+        if let Some(budget) = t.max_budget_usd {
+            argv.push("--max-budget-usd".to_owned());
+            argv.push(budget.to_string());
+        }
+        let env = [
+            ("CLAUDE_CONFIG_DIR", "/ctx/profile/claude"),
+            ("HTTP_PROXY", PROXY_URL),
+            ("HTTPS_PROXY", PROXY_URL),
+            ("NO_PROXY", "127.0.0.1,localhost"),
+            ("DISABLE_AUTOUPDATER", "1"),
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .to_vec();
+        ExecSpec::Sandbox {
+            argv,
+            env,
+            cwd: Some("/workspace".to_owned()),
+            stdin: Some(t.prompt.clone()),
+        }
+    }
+
+    fn parser(&self) -> Box<dyn TurnParser> {
+        Box::new(ClaudeParser::default())
+    }
+
+    async fn login(&self, _l: LoginCtx<'_>) -> Result<LoginFlow, EngineError> {
+        Err(unsupported("login"))
+    }
+
+    async fn auth_status(&self, _p: &Profile) -> Result<AuthStatus, EngineError> {
+        Err(unsupported("auth_status"))
+    }
+
+    async fn models(&self) -> Result<Vec<ModelInfo>, EngineError> {
+        Err(unsupported("models"))
+    }
+
+    async fn usage(&self, _p: &Profile) -> Result<UsageInfo, EngineError> {
+        Err(unsupported("usage"))
+    }
+
+    async fn health(&self, _s: &dyn Sandbox) -> Result<HealthReport, EngineError> {
+        Err(unsupported("health"))
+    }
+}
+
+fn unsupported(op: &str) -> EngineError {
+    EngineError::Unsupported { op: op.to_owned() }
+}
+
+/// The claude stream-json normalizer; one per turn.
+///
+/// Text deltas are emitted as non-final [`Event::AgentText`] frames as
+/// they stream. Each assistant snapshot then emits one final frame per
+/// text block carrying the block's complete text: the snapshot is the
+/// truth, so the final frame backfills anything the delta stream dropped,
+/// and callers that skip delta frames still see every message whole.
+/// Thinking content surfaces once per block as [`Event::AgentReasoning`]
+/// from the snapshot.
+#[derive(Debug, Default)]
+pub struct ClaudeParser {
+    outcome: TurnOutcome,
+    /// Tool calls already announced, by tool use id.
+    tools_started: Vec<String>,
+}
+
+impl TurnParser for ClaudeParser {
+    fn feed_line(&mut self, line: &str) -> Vec<Event> {
+        let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line) else {
+            return vec![degraded(line)];
+        };
+        self.harvest_session(&record);
+        match record.get("type").and_then(Value::as_str) {
+            Some("system") => self.on_system(&record, line),
+            Some("stream_event") => on_stream_event(&record, line),
+            Some("assistant") => self.on_assistant(&record),
+            Some("user") => on_user(&record),
+            Some("result") => self.on_result(&record),
+            Some("rate_limit_event") => on_rate_limit(&record),
+            _ => vec![degraded(line)],
+        }
+    }
+
+    fn finish(self: Box<Self>) -> TurnOutcome {
+        self.outcome
+    }
+}
+
+impl ClaudeParser {
+    /// Records the message's session id when it carries a valid one;
+    /// every streamed message restates it, and the stream is the
+    /// authoritative source.
+    fn harvest_session(&mut self, record: &Map<String, Value>) {
+        if let Some(session) = record.get("session_id").and_then(Value::as_str)
+            && is_uuid(session)
+        {
+            self.outcome.engine_session = Some(session.to_owned());
+        }
+    }
+
+    fn on_system(&mut self, record: &Map<String, Value>, line: &str) -> Vec<Event> {
+        match record.get("subtype").and_then(Value::as_str) {
+            Some("init") => {
+                let model = record.get("model").and_then(Value::as_str).unwrap_or("?");
+                let version = record
+                    .get("claude_code_version")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?");
+                let session = self.outcome.engine_session.as_deref().unwrap_or("?");
+                vec![Event::Log(Log {
+                    level: "info".to_owned(),
+                    message: format!(
+                        "claude init: model {model}, version {version}, session {session}"
+                    ),
+                })]
+            }
+            Some("api_retry") => {
+                let attempt = record
+                    .get("attempt")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or(1);
+                let mut detail = record
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("api retry")
+                    .to_owned();
+                if let Some(delay) = record.get("delay_ms").and_then(Value::as_u64) {
+                    let _ = write!(detail, " (retrying in {delay} ms)");
+                }
+                vec![Event::EngineRetrying(EngineAttempt {
+                    agent_id: String::new(),
+                    attempt,
+                    detail,
+                })]
+            }
+            // Request-cycle and thinking-budget telemetry; the raw log
+            // keeps the payloads.
+            Some("status" | "thinking_tokens") => Vec::new(),
+            _ => vec![degraded(line)],
+        }
+    }
+
+    fn on_assistant(&mut self, record: &Map<String, Value>) -> Vec<Event> {
+        let Some(content) = record
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_array)
+        else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        for block in content {
+            match block.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    let text = block.get("text").and_then(Value::as_str).unwrap_or("");
+                    if text.is_empty() {
+                        continue;
+                    }
+                    self.outcome.final_text = Some(text.to_owned());
+                    events.push(Event::AgentText(AgentText {
+                        agent_id: String::new(),
+                        text: text.to_owned(),
+                        r#final: Some(true),
+                    }));
+                }
+                Some("thinking") => {
+                    let summary = block.get("thinking").and_then(Value::as_str).unwrap_or("");
+                    if !summary.is_empty() {
+                        events.push(Event::AgentReasoning(AgentReasoning {
+                            agent_id: String::new(),
+                            summary: summary.to_owned(),
+                        }));
+                    }
+                }
+                Some("tool_use") => {
+                    let Some(id) = block.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if self.tools_started.iter().any(|seen| seen == id) {
+                        continue;
+                    }
+                    self.tools_started.push(id.to_owned());
+                    let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                    events.push(Event::ToolStarted(ToolStarted {
+                        agent_id: String::new(),
+                        call_id: id.to_owned(),
+                        tool: normalize_tool(name),
+                        args: block.get("input").cloned().unwrap_or(Value::Null),
+                    }));
+                }
+                _ => {}
+            }
+        }
+        events
+    }
+
+    fn on_result(&mut self, record: &Map<String, Value>) -> Vec<Event> {
+        if let Some(text) = record.get("result").and_then(Value::as_str) {
+            self.outcome.final_text = Some(text.to_owned());
+        }
+        self.outcome.usage = result_usage(record);
+        self.outcome.end = Some(classify_result(record));
+        Vec::new()
+    }
+}
+
+fn on_stream_event(record: &Map<String, Value>, line: &str) -> Vec<Event> {
+    let Some(event) = record.get("event").and_then(Value::as_object) else {
+        return vec![degraded(line)];
+    };
+    match event.get("type").and_then(Value::as_str) {
+        Some("content_block_delta") => on_delta(event, line),
+        // Message and block framing carries no content of its own; the
+        // assistant snapshots that follow are the truth.
+        Some(
+            "message_start"
+            | "content_block_start"
+            | "content_block_stop"
+            | "message_delta"
+            | "message_stop",
+        ) => Vec::new(),
+        _ => vec![degraded(line)],
+    }
+}
+
+fn on_delta(event: &Map<String, Value>, line: &str) -> Vec<Event> {
+    let Some(delta) = event.get("delta").and_then(Value::as_object) else {
+        return vec![degraded(line)];
+    };
+    match delta.get("type").and_then(Value::as_str) {
+        Some("text_delta") => {
+            let text = delta.get("text").and_then(Value::as_str).unwrap_or("");
+            if text.is_empty() {
+                return Vec::new();
+            }
+            vec![Event::AgentText(AgentText {
+                agent_id: String::new(),
+                text: text.to_owned(),
+                r#final: Some(false),
+            })]
+        }
+        // Thinking surfaces from the snapshot; tool inputs arrive
+        // complete in the snapshot; signatures carry no content.
+        Some("thinking_delta" | "input_json_delta" | "signature_delta") => Vec::new(),
+        _ => vec![degraded(line)],
+    }
+}
+
+fn on_user(record: &Map<String, Value>) -> Vec<Event> {
+    let Some(content) = record
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut events = Vec::new();
+    for block in content {
+        if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+            continue;
+        }
+        let Some(call_id) = block.get("tool_use_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let is_error = block
+            .get("is_error")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let payload = block.get("content").cloned();
+        let (result, error) = if is_error {
+            (None, Some(flatten_text(payload.as_ref())))
+        } else {
+            (payload, None)
+        };
+        events.push(Event::ToolFinished(ToolFinished {
+            call_id: call_id.to_owned(),
+            ok: !is_error,
+            result,
+            error,
+        }));
+    }
+    events
+}
+
+fn on_rate_limit(record: &Map<String, Value>) -> Vec<Event> {
+    let Some(info) = record.get("rate_limit_info").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let status = info.get("status").and_then(Value::as_str).unwrap_or("");
+    if status == "allowed" {
+        return Vec::new();
+    }
+    let kind = info
+        .get("rateLimitType")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let mut message = format!("claude rate limit {status} ({kind})");
+    if let Some(reset) = info
+        .get("resetsAt")
+        .and_then(Value::as_i64)
+        .map(rfc3339_utc)
+    {
+        let _ = write!(message, ", resets at {reset}");
+    }
+    vec![Event::Log(Log {
+        level: "warn".to_owned(),
+        message,
+    })]
+}
+
+/// How the `result` line ends the turn. Success is its own subtype; the
+/// rest is classified by curated error-text patterns, since the stream
+/// reports interruptions and cancellations through the same error
+/// subtypes as real failures.
+fn classify_result(record: &Map<String, Value>) -> TurnEnd {
+    let subtype = record.get("subtype").and_then(Value::as_str).unwrap_or("");
+    if subtype == "success" {
+        return TurnEnd::Completed;
+    }
+    let mut errors = String::new();
+    if let Some(list) = record.get("errors").and_then(Value::as_array) {
+        for entry in list {
+            if let Some(text) = entry.as_str() {
+                errors.push_str(text);
+                errors.push(' ');
+            }
+        }
+    }
+    if let Some(text) = record.get("result").and_then(Value::as_str) {
+        errors.push_str(text);
+    }
+    let errors = errors.to_lowercase();
+    if errors.contains("interrupt") || errors.contains("cancel") {
+        return TurnEnd::Interrupted;
+    }
+    if subtype == "error_during_execution"
+        && record.get("is_error").and_then(Value::as_bool) == Some(false)
+        && errors.contains("aborted")
+    {
+        return TurnEnd::Interrupted;
+    }
+    TurnEnd::Failed
+}
+
+/// The turn's usage from the `result` line: tokens from `usage` (or
+/// summed from `modelUsage` when absent), cost from `total_cost_usd`.
+fn result_usage(record: &Map<String, Value>) -> Option<TurnUsage> {
+    let cost_usd = record.get("total_cost_usd").and_then(Value::as_f64);
+    let tokens = record
+        .get("usage")
+        .and_then(Value::as_object)
+        .map(|usage| {
+            (
+                usage
+                    .get("input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                usage
+                    .get("output_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            )
+        })
+        .or_else(|| {
+            let per_model = record.get("modelUsage")?.as_object()?;
+            let mut input = 0;
+            let mut output = 0;
+            for usage in per_model.values() {
+                input += usage
+                    .get("inputTokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                output += usage
+                    .get("outputTokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+            }
+            Some((input, output))
+        });
+    match (tokens, cost_usd) {
+        (Some((input_tokens, output_tokens)), cost_usd) => Some(TurnUsage {
+            input_tokens,
+            output_tokens,
+            cost_usd,
+        }),
+        (None, Some(cost)) => Some(TurnUsage {
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_usd: Some(cost),
+        }),
+        (None, None) => None,
+    }
+}
+
+/// A tool result's text, for error reporting: strings pass through,
+/// content arrays concatenate their text blocks, anything else
+/// serializes.
+fn flatten_text(payload: Option<&Value>) -> String {
+    match payload {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect(),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    }
+}
+
+/// Maps claude's native tool names onto the normalized vocabulary;
+/// unknown names lowercase.
+fn normalize_tool(name: &str) -> String {
+    match name {
+        "Bash" => "bash".to_owned(),
+        "Read" => "read".to_owned(),
+        "Write" => "write".to_owned(),
+        "Edit" => "edit".to_owned(),
+        "Glob" => "glob".to_owned(),
+        "Grep" => "grep".to_owned(),
+        "WebFetch" => "web_fetch".to_owned(),
+        "WebSearch" => "web_search".to_owned(),
+        "TodoWrite" => "todo_write".to_owned(),
+        other => other.to_lowercase(),
+    }
+}
+
+/// Whether a string has the 8-4-4-4-12 hex UUID shape.
+pub fn is_uuid(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => *b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+/// Mints a random version-4 UUID.
+#[doc(hidden)]
+pub fn uuid_v4() -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("the OS randomness source should be available");
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        let _ = write!(hex, "{b:02x}");
+    }
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+/// Formats a unix timestamp as an RFC 3339 UTC instant.
+fn rfc3339_utc(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// Days since 1970-01-01 to a proleptic Gregorian date (Howard Hinnant's
+/// `civil_from_days`).
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
+}
+
+fn degraded(line: &str) -> Event {
+    Event::Log(Log {
+        level: "warn".to_owned(),
+        message: format!("unrecognized engine output: {line}"),
+    })
+}

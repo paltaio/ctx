@@ -348,6 +348,7 @@ fn attribute(event: Event, agent: &str) -> Event {
         Event::QuestionAsked(e) => Some(&mut e.agent_id),
         Event::Notify(e) => Some(&mut e.agent_id),
         Event::Usage(e) => Some(&mut e.agent_id),
+        Event::EngineRetrying(e) => Some(&mut e.agent_id),
         Event::LockConflict(e) => Some(&mut e.agent_id),
         _ => None,
     };
