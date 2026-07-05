@@ -73,6 +73,7 @@ impl Engine for ScriptEngine {
             argv,
             env: vec![(SCRIPT_ENV.to_owned(), script)],
             cwd: None,
+            stdin: None,
         }
     }
 

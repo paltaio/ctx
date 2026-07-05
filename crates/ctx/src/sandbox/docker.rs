@@ -15,6 +15,7 @@ use bollard::query_parameters::{
     StartContainerOptions,
 };
 use futures_util::{Stream, StreamExt};
+use tokio::io::AsyncWriteExt;
 use tokio::time::{Instant, sleep};
 
 use super::{
@@ -85,15 +86,25 @@ impl SandboxDriver for DockerDriver {
             .docker
             .create_exec(id.as_str(), exec_config(e)?)
             .await?;
-        let StartExecResults::Attached { output, .. } =
+        let StartExecResults::Attached { output, mut input } =
             self.docker.start_exec(&exec.id, None).await?
         else {
             return Err(SandboxError::Detached);
         };
+        // Written concurrently with the output reads: a process that
+        // emits output before draining its stdin must not stall the
+        // stream. Shutting the writer down closes the exec's stdin.
+        let writer = stdin_payload(e).map(|payload| {
+            tokio::spawn(async move {
+                let _ = input.write_all(payload.as_bytes()).await;
+                let _ = input.shutdown().await;
+            })
+        });
         Ok(Box::new(DockerExec {
             docker: self.docker.clone(),
             exec_id: exec.id,
             output,
+            writer,
         }))
     }
 
@@ -165,13 +176,20 @@ fn container_body(spec: &SandboxSpec) -> ContainerCreateBody {
 
 /// Translates an [`ExecSpec`] into an attached, streaming exec.
 fn exec_config(spec: &ExecSpec) -> Result<ExecConfig, SandboxError> {
-    let ExecSpec::Sandbox { argv, env, cwd } = spec else {
+    let ExecSpec::Sandbox {
+        argv,
+        env,
+        cwd,
+        stdin,
+    } = spec
+    else {
         return Err(SandboxError::NoProcess);
     };
     if argv.is_empty() {
         return Err(SandboxError::NoProcess);
     }
     Ok(ExecConfig {
+        attach_stdin: stdin.is_some().then_some(true),
         attach_stdout: Some(true),
         attach_stderr: Some(true),
         cmd: Some(argv.clone()),
@@ -179,6 +197,14 @@ fn exec_config(spec: &ExecSpec) -> Result<ExecConfig, SandboxError> {
         working_dir: cwd.clone(),
         ..Default::default()
     })
+}
+
+/// The stdin payload of a sandbox exec spec, if any.
+fn stdin_payload(spec: &ExecSpec) -> Option<String> {
+    match spec {
+        ExecSpec::Sandbox { stdin, .. } => stdin.clone(),
+        ExecSpec::HostTask => None,
+    }
 }
 
 fn force_remove() -> bollard::query_parameters::RemoveContainerOptions {
@@ -191,6 +217,9 @@ struct DockerExec {
     docker: Docker,
     exec_id: String,
     output: Pin<Box<dyn Stream<Item = Result<LogOutput, bollard::errors::Error>> + Send>>,
+    /// The stdin writer; it ends on its own once the payload is written
+    /// or the exec stream closes.
+    writer: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// The exec process's pid while it runs, in the daemon host's pid
@@ -249,6 +278,9 @@ impl ExecHandle for DockerExec {
 
     async fn wait(&mut self) -> Result<i64, SandboxError> {
         while self.next_chunk().await?.is_some() {}
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.await;
+        }
         loop {
             let inspect = self.docker.inspect_exec(&self.exec_id).await?;
             if inspect.running != Some(true) {
@@ -262,6 +294,9 @@ impl ExecHandle for DockerExec {
     // the daemon host's pid namespace and belongs to the same uid the exec
     // runs as, so a driver on that host signals it directly.
     async fn kill(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            writer.abort();
+        }
         let Some(pid) = live_host_pid(&self.docker, &self.exec_id).await else {
             return;
         };
@@ -358,13 +393,27 @@ mod tests {
             argv: vec!["claude".to_owned(), "-p".to_owned()],
             env: vec![("CTX_AGENT".to_owned(), "tok-1".to_owned())],
             cwd: Some("/workspace".to_owned()),
+            stdin: None,
         })
         .expect("a sandbox spec should translate");
+        assert_eq!(config.attach_stdin, None);
         assert_eq!(config.attach_stdout, Some(true));
         assert_eq!(config.attach_stderr, Some(true));
         assert_eq!(config.cmd, Some(vec!["claude".to_owned(), "-p".to_owned()]));
         assert_eq!(config.env, Some(vec!["CTX_AGENT=tok-1".to_owned()]));
         assert_eq!(config.working_dir.as_deref(), Some("/workspace"));
+    }
+
+    #[test]
+    fn a_stdin_payload_attaches_the_exec_stdin() {
+        let config = exec_config(&ExecSpec::Sandbox {
+            argv: vec!["claude".to_owned(), "-p".to_owned()],
+            env: vec![],
+            cwd: None,
+            stdin: Some("count the machines".to_owned()),
+        })
+        .expect("a sandbox spec should translate");
+        assert_eq!(config.attach_stdin, Some(true));
     }
 
     #[test]
@@ -378,6 +427,7 @@ mod tests {
                 argv: vec![],
                 env: vec![],
                 cwd: None,
+                stdin: None,
             }),
             Err(SandboxError::NoProcess)
         ));

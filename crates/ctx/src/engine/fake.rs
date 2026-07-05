@@ -72,6 +72,7 @@ impl Engine for FakeEngine {
             argv,
             env: vec![(SCRIPT_ENV.to_owned(), self.script.clone())],
             cwd: None,
+            stdin: None,
         }
     }
 

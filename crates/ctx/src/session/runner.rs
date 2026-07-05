@@ -8,7 +8,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::io::{AsyncBufReadExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
 
 use crate::engine::ExecSpec;
@@ -91,7 +91,13 @@ impl LocalProcessRunner {
 #[async_trait]
 impl ProcessRunner for LocalProcessRunner {
     async fn spawn(&self, spec: &ExecSpec) -> Result<Box<dyn RunningProcess>, ProcessError> {
-        let ExecSpec::Sandbox { argv, env, cwd } = spec else {
+        let ExecSpec::Sandbox {
+            argv,
+            env,
+            cwd,
+            stdin,
+        } = spec
+        else {
             return Err(ProcessError::NoProcess);
         };
         let Some(argv0) = argv.first() else {
@@ -108,7 +114,11 @@ impl ProcessRunner for LocalProcessRunner {
         let mut child = command
             .args(&argv[1..])
             .envs(env.iter().map(|(k, v)| (k, v)))
-            .stdin(Stdio::null())
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
@@ -117,9 +127,22 @@ impl ProcessRunner for LocalProcessRunner {
                 argv0: argv0.clone(),
                 source,
             })?;
+        // Written concurrently with the stdout reads: a child that emits
+        // output before draining its stdin must not deadlock the spawn.
+        let writer = stdin.clone().map(|payload| {
+            let mut sink = child.stdin.take().expect("stdin was requested piped");
+            tokio::spawn(async move {
+                let _ = sink.write_all(payload.as_bytes()).await;
+                let _ = sink.shutdown().await;
+            })
+        });
         let stdout = child.stdout.take().ok_or(ProcessError::NoProcess)?;
         let lines = BufReader::new(stdout).lines();
-        Ok(Box::new(LocalProcess { child, lines }))
+        Ok(Box::new(LocalProcess {
+            child,
+            lines,
+            writer,
+        }))
     }
 }
 
@@ -127,6 +150,9 @@ impl ProcessRunner for LocalProcessRunner {
 struct LocalProcess {
     child: Child,
     lines: Lines<BufReader<ChildStdout>>,
+    /// The stdin writer; it ends on its own once the payload is written
+    /// or the child closes the pipe.
+    writer: Option<tokio::task::JoinHandle<()>>,
 }
 
 #[async_trait]
@@ -136,10 +162,17 @@ impl RunningProcess for LocalProcess {
     }
 
     async fn wait(&mut self) -> io::Result<bool> {
-        Ok(self.child.wait().await?.success())
+        let status = self.child.wait().await?;
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.await;
+        }
+        Ok(status.success())
     }
 
     async fn terminate(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            writer.abort();
+        }
         if let Some(pid) = self.child.id() {
             let pid = nix::unistd::Pid::from_raw(pid.cast_signed());
             let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);

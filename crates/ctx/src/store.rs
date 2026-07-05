@@ -16,9 +16,10 @@ const META_FILE: &str = "meta.json";
 const META_TMP: &str = "meta.json.tmp";
 const EVENTS_FILE: &str = "events.jsonl";
 const RAW_DIR: &str = "raw";
-const RUN_DIR: &str = "run";
-const WORKSPACE_DIR: &str = "workspace";
-const ENGINE_DIR: &str = "engine";
+pub(crate) const SESSIONS_DIR: &str = "sessions";
+pub(crate) const RUN_DIR: &str = "run";
+pub(crate) const WORKSPACE_DIR: &str = "workspace";
+pub(crate) const ENGINE_DIR: &str = "engine";
 
 /// A store-level failure, carrying the path it happened at.
 #[derive(Debug, thiserror::Error)]
@@ -212,7 +213,7 @@ impl FsStore {
     ///
     /// Returns an error if the root cannot be created.
     pub fn open(state_dir: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let sessions_dir = state_dir.as_ref().join("sessions");
+        let sessions_dir = state_dir.as_ref().join(SESSIONS_DIR);
         fs::create_dir_all(&sessions_dir).map_err(|e| io_err(&sessions_dir, e))?;
         Ok(Self {
             sessions_dir,
@@ -289,6 +290,16 @@ impl Store for FsStore {
         for engine in &engines {
             let path = dir.join(ENGINE_DIR).join(engine);
             fs::create_dir(&path).map_err(|e| io_err(&path, e))?;
+            // The profile's shadow symlinks target these paths from inside
+            // the container; a directory symlink cannot be mkdir'd through
+            // while its target is missing, so the engine finds real
+            // directories here from its first turn.
+            for entry in crate::profiles::shadow_entries(engine) {
+                if entry.kind == crate::profiles::ShadowKind::Dir {
+                    let sub = path.join(entry.name);
+                    fs::create_dir(&sub).map_err(|e| io_err(&sub, e))?;
+                }
+            }
         }
         let events = dir.join(EVENTS_FILE);
         File::create(&events).map_err(|e| io_err(&events, e))?;

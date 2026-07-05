@@ -13,13 +13,15 @@ use std::panic::AssertUnwindSafe;
 use std::time::{Duration, Instant};
 
 use ctx::engine::ExecSpec;
-use ctx::sandbox::{
-    DockerDriver, ExecHandle, ExecStream, SESSION_LABEL, SandboxDriver, SandboxId, SandboxSpec,
-};
+use ctx::sandbox::{DockerDriver, SESSION_LABEL, SandboxDriver, SandboxId, SandboxSpec};
 use futures_util::FutureExt;
 
+#[path = "common/exec.rs"]
+#[expect(dead_code, reason = "this binary uses only the drain helper")]
+mod common_exec;
 #[path = "common/sandbox.rs"]
 mod common_sandbox;
+use common_exec::drain;
 use common_sandbox::{IMAGE, ensure_image, test_sid};
 
 const TEST_LABEL: (&str, &str) = ("ctx.test", "1");
@@ -40,6 +42,7 @@ fn sh(script: &str) -> ExecSpec {
         argv: vec!["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()],
         env: vec![],
         cwd: None,
+        stdin: None,
     }
 }
 
@@ -67,23 +70,6 @@ where
         std::panic::resume_unwind(panic);
     }
     destroyed.expect("the sandbox should be destroyed");
-}
-
-/// Drains a handle, returning the concatenated stdout and stderr bytes.
-async fn drain(handle: &mut dyn ExecHandle) -> (Vec<u8>, Vec<u8>) {
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    while let Some(chunk) = handle
-        .next_chunk()
-        .await
-        .expect("the exec stream should read")
-    {
-        match chunk.stream {
-            ExecStream::Stdout => stdout.extend(chunk.bytes),
-            ExecStream::Stderr => stderr.extend(chunk.bytes),
-        }
-    }
-    (stdout, stderr)
 }
 
 #[tokio::test]
@@ -115,6 +101,7 @@ async fn an_exec_carries_its_env_and_working_dir() {
             ],
             env: vec![("CTX_AGENT".to_owned(), "tok-1".to_owned())],
             cwd: Some("/tmp".to_owned()),
+            stdin: None,
         };
         let mut handle = driver
             .exec(&id, &spec)
@@ -122,6 +109,29 @@ async fn an_exec_carries_its_env_and_working_dir() {
             .expect("the exec should start");
         let (stdout, _) = drain(handle.as_mut()).await;
         assert_eq!(stdout, b"tok-1 /tmp");
+        assert_eq!(handle.wait().await.expect("the exit code should report"), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon"]
+async fn an_exec_receives_its_stdin_payload_and_sees_eof() {
+    with_sandbox(|driver, id| async move {
+        let spec = ExecSpec::Sandbox {
+            argv: vec!["cat".to_owned()],
+            env: vec![],
+            cwd: None,
+            stdin: Some("fed on stdin".to_owned()),
+        };
+        let mut handle = driver
+            .exec(&id, &spec)
+            .await
+            .expect("the exec should start");
+        // cat exits only at stdin EOF, so a drained stream proves the
+        // payload arrived and the writer's shutdown closed stdin.
+        let (stdout, _) = drain(handle.as_mut()).await;
+        assert_eq!(stdout, b"fed on stdin");
         assert_eq!(handle.wait().await.expect("the exit code should report"), 0);
     })
     .await;

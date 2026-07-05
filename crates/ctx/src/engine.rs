@@ -142,6 +142,9 @@ pub enum ExecSpec {
         /// The working directory; the execution environment's default
         /// when `None`.
         cwd: Option<String>,
+        /// Written to the process's stdin, which is then closed; `None`
+        /// leaves stdin empty. Prompts ride here, never argv.
+        stdin: Option<String>,
     },
     /// A turn the engine runs host-side with no sandbox process, for an
     /// engine that speaks provider APIs directly instead of wrapping a

@@ -1,0 +1,214 @@
+//! Credential profiles: the per-engine directories holding real
+//! credential files, the shadow-home symlinks that redirect an engine's
+//! session state into session-owned storage, and the mount table wiring
+//! both into a session's sandbox.
+//!
+//! A profile mounts at `/ctx/profile/<engine>` and is the engine's home
+//! (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`). Credential files stay real files
+//! there so in-place rewrites propagate to the host. Everything else the
+//! engine writes under its home is redirected by symlinks planted at
+//! profile creation, each pointing at the container-absolute
+//! `/ctx/engine/<engine>/<entry>` - so the same profile resolves to a
+//! different session's state in every container.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+
+use crate::engine::Profile;
+use crate::sandbox::{BindMount, MountMode};
+use crate::store::{ENGINE_DIR, RUN_DIR, SESSIONS_DIR, WORKSPACE_DIR};
+
+/// The profiles root under the state directory, sibling of `sessions/`.
+const PROFILES_DIR: &str = "profiles";
+
+/// Where the session workspace mounts in the sandbox.
+const WORKSPACE_MOUNT: &str = "/workspace";
+
+/// Where the session run directory (sockets) mounts in the sandbox.
+const SOCK_MOUNT: &str = "/ctx/sock";
+
+/// A failure in a profile operation.
+#[derive(Debug, thiserror::Error)]
+pub enum ProfileError {
+    #[error("invalid name {name:?}")]
+    InvalidName { name: String },
+    #[error("{} exists and is not a shadow symlink", path.display())]
+    ShadowOccupied { path: PathBuf },
+    #[error("io error at {}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+fn io_err(path: &Path, source: io::Error) -> ProfileError {
+    ProfileError::Io {
+        path: path.to_owned(),
+        source,
+    }
+}
+
+/// Whether a shadow entry is a directory or a file under the engine home.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShadowKind {
+    Dir,
+    File,
+}
+
+/// One engine-home entry redirected into session-owned state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShadowEntry {
+    pub name: &'static str,
+    pub kind: ShadowKind,
+}
+
+const fn dir(name: &'static str) -> ShadowEntry {
+    ShadowEntry {
+        name,
+        kind: ShadowKind::Dir,
+    }
+}
+
+const fn file(name: &'static str) -> ShadowEntry {
+    ShadowEntry {
+        name,
+        kind: ShadowKind::File,
+    }
+}
+
+/// Everything claude writes under `CLAUDE_CONFIG_DIR` besides the
+/// profile-owned credential artifacts (`.credentials.json`,
+/// `.claude.json`, `backups/`).
+const CLAUDE_SHADOW: &[ShadowEntry] = &[
+    dir("projects"),
+    dir("sessions"),
+    dir("session-env"),
+    dir("shell-snapshots"),
+    dir("statsig"),
+    dir("telemetry"),
+    dir("logs"),
+    dir("file-history"),
+    file("history.jsonl"),
+    file(".last-cleanup"),
+];
+
+/// The engine-home entries redirected into session-owned state; empty
+/// for engines with no shadow scheme.
+pub fn shadow_entries(engine: &str) -> &'static [ShadowEntry] {
+    match engine {
+        "claude" => CLAUDE_SHADOW,
+        _ => &[],
+    }
+}
+
+/// The named profile, without touching the filesystem.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::InvalidName`] when a component would escape
+/// the profiles root.
+pub fn profile(state_dir: &Path, engine: &str, name: &str) -> Result<Profile, ProfileError> {
+    check_name(engine)?;
+    check_name(name)?;
+    Ok(Profile {
+        name: name.to_owned(),
+        dir: state_dir.join(PROFILES_DIR).join(engine).join(name),
+    })
+}
+
+/// Materializes a profile: creates its directory (mode 0700) and plants
+/// the engine's shadow-home symlinks, each targeting the
+/// container-absolute `/ctx/engine/<engine>/<entry>`. Idempotent:
+/// existing symlinks are left (retargeted if wrong), and a real file or
+/// directory at a shadow path is refused rather than deleted.
+///
+/// # Errors
+///
+/// Returns an error for an invalid component, an occupied shadow path,
+/// or a filesystem failure.
+pub fn ensure(state_dir: &Path, engine: &str, name: &str) -> Result<Profile, ProfileError> {
+    let profile = profile(state_dir, engine, name)?;
+    fs::create_dir_all(&profile.dir).map_err(|e| io_err(&profile.dir, e))?;
+    fs::set_permissions(&profile.dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| io_err(&profile.dir, e))?;
+    for entry in shadow_entries(engine) {
+        let link = profile.dir.join(entry.name);
+        let target = PathBuf::from(engine_state_mount(engine)).join(entry.name);
+        match fs::symlink_metadata(&link) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if fs::read_link(&link).map_err(|e| io_err(&link, e))? == target {
+                    continue;
+                }
+                fs::remove_file(&link).map_err(|e| io_err(&link, e))?;
+                symlink(&target, &link).map_err(|e| io_err(&link, e))?;
+            }
+            Ok(_) => return Err(ProfileError::ShadowOccupied { path: link }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                symlink(&target, &link).map_err(|e| io_err(&link, e))?;
+            }
+            Err(e) => return Err(io_err(&link, e)),
+        }
+    }
+    Ok(profile)
+}
+
+/// The bind mounts for one session's container: the workspace, the run
+/// directory, and one profile plus one session-owned engine-state mount
+/// per engine in the session's profiles map.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::InvalidName`] when a component would escape
+/// the state directory.
+pub fn session_mounts(
+    state_dir: &Path,
+    sid: &str,
+    profiles: &BTreeMap<String, String>,
+) -> Result<Vec<BindMount>, ProfileError> {
+    check_name(sid)?;
+    let session = state_dir.join(SESSIONS_DIR).join(sid);
+    let mut mounts = vec![
+        BindMount {
+            host: session.join(WORKSPACE_DIR),
+            container: WORKSPACE_MOUNT.to_owned(),
+            mode: MountMode::ReadWrite,
+        },
+        BindMount {
+            host: session.join(RUN_DIR),
+            container: SOCK_MOUNT.to_owned(),
+            mode: MountMode::ReadWrite,
+        },
+    ];
+    for (engine, name) in profiles {
+        mounts.push(BindMount {
+            host: profile(state_dir, engine, name)?.dir,
+            container: format!("/ctx/profile/{engine}"),
+            mode: MountMode::ReadWrite,
+        });
+        mounts.push(BindMount {
+            host: session.join(ENGINE_DIR).join(engine),
+            container: engine_state_mount(engine),
+            mode: MountMode::ReadWrite,
+        });
+    }
+    Ok(mounts)
+}
+
+/// Where a session's engine-owned state mounts in the sandbox: the
+/// target root of the profile's shadow symlinks.
+fn engine_state_mount(engine: &str) -> String {
+    format!("/ctx/engine/{engine}")
+}
+
+fn check_name(name: &str) -> Result<(), ProfileError> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+        return Err(ProfileError::InvalidName {
+            name: name.to_owned(),
+        });
+    }
+    Ok(())
+}

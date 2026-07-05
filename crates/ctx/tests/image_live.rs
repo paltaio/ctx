@@ -21,58 +21,32 @@
 )]
 
 use std::panic::AssertUnwindSafe;
-use std::path::{Path, PathBuf};
 
 use ctx::engine::ExecSpec;
 use ctx::image::{BuildRequest, ImageBuilder};
-use ctx::sandbox::{DockerDriver, ExecHandle, ExecStream, SandboxDriver, SandboxSpec};
+use ctx::sandbox::{DockerDriver, SandboxDriver, SandboxId, SandboxSpec};
 use futures_util::FutureExt;
 
+#[path = "common/exec.rs"]
+mod common_exec;
+#[path = "common/image.rs"]
+mod common_image;
 #[path = "common/sandbox.rs"]
 #[expect(dead_code, reason = "this binary uses only the sid helper")]
 mod common_sandbox;
+use common_image::{TEST_TAG, repo_root};
 use common_sandbox::test_sid;
 
-const TEST_TAG: &str = "ctx-sandbox-test:latest";
-
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
-/// Drains a handle, returning the concatenated stdout and stderr bytes.
-async fn drain(handle: &mut dyn ExecHandle) -> (String, String) {
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    while let Some(chunk) = handle
-        .next_chunk()
-        .await
-        .expect("the exec stream should read")
-    {
-        match chunk.stream {
-            ExecStream::Stdout => stdout.extend(chunk.bytes),
-            ExecStream::Stderr => stderr.extend(chunk.bytes),
-        }
-    }
-    (
-        String::from_utf8_lossy(&stdout).into_owned(),
-        String::from_utf8_lossy(&stderr).into_owned(),
-    )
-}
-
-async fn exec(
-    driver: &DockerDriver,
-    id: &ctx::sandbox::SandboxId,
-    argv: &[&str],
-) -> (String, String, i64) {
+/// Runs argv in the sandbox with the autoupdater disabled, returning the
+/// exit code and both output streams.
+async fn exec(driver: &DockerDriver, id: &SandboxId, argv: &[&str]) -> (i64, String, String) {
     let spec = ExecSpec::Sandbox {
         argv: argv.iter().map(ToString::to_string).collect(),
         env: vec![("DISABLE_AUTOUPDATER".to_owned(), "1".to_owned())],
         cwd: None,
+        stdin: None,
     };
-    let mut handle = driver.exec(id, &spec).await.expect("the exec should start");
-    let (stdout, stderr) = drain(handle.as_mut()).await;
-    let code = handle.wait().await.expect("the exit code should report");
-    (stdout, stderr, code)
+    common_exec::run(driver, id, &spec).await
 }
 
 #[tokio::test]
@@ -113,12 +87,12 @@ async fn the_built_image_runs_claude_and_the_shim_as_the_agent_user() {
         .expect("the sandbox should create and start");
 
     let result = AssertUnwindSafe(async {
-        let (uid, _, code) = exec(&driver, &id, &["id", "-u"]).await;
+        let (code, uid, _) = exec(&driver, &id, &["id", "-u"]).await;
         eprintln!("id -u -> {} (exit {code})", uid.trim());
         assert_eq!(code, 0);
         assert_eq!(uid.trim(), "1000", "execs should run as the agent uid");
 
-        let (version, stderr, code) = exec(&driver, &id, &["claude", "--version"]).await;
+        let (code, version, stderr) = exec(&driver, &id, &["claude", "--version"]).await;
         eprintln!("claude --version -> {} (exit {code})", version.trim());
         assert_eq!(code, 0, "claude --version should exit 0, stderr: {stderr}");
         assert!(
@@ -126,14 +100,14 @@ async fn the_built_image_runs_claude_and_the_shim_as_the_agent_user() {
             "the claude binary should report the labeled version {labeled_version}, got: {version}"
         );
 
-        let (_, usage, code) = exec(&driver, &id, &["ctx"]).await;
+        let (code, _, usage) = exec(&driver, &id, &["ctx"]).await;
         assert_eq!(code, 2, "the bare ctx helper should exit 2");
         assert!(
             usage.contains("usage: ctx"),
             "the ctx symlink should reach the shim's helper usage, got: {usage}"
         );
 
-        let (link, _, code) = exec(&driver, &id, &["readlink", "/usr/local/bin/ctx"]).await;
+        let (code, link, _) = exec(&driver, &id, &["readlink", "/usr/local/bin/ctx"]).await;
         assert_eq!(code, 0);
         assert_eq!(link.trim(), "/usr/local/bin/ctx-shim");
     })

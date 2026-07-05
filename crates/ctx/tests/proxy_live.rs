@@ -14,49 +14,26 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::panic::AssertUnwindSafe;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ctx::egress::EgressPolicy;
 use ctx::egress::proxy::EgressProxy;
 use ctx::engine::ExecSpec;
-use ctx::sandbox::{
-    BindMount, DockerDriver, ExecStream, MountMode, SandboxDriver, SandboxId, SandboxSpec,
-};
+use ctx::sandbox::{BindMount, DockerDriver, MountMode, SandboxDriver, SandboxId, SandboxSpec};
 use futures_util::FutureExt;
 use tokio::net::{TcpListener, UnixStream};
 
+#[path = "common/exec.rs"]
+mod common_exec;
 #[path = "common/http.rs"]
 mod common_http;
 #[path = "common/sandbox.rs"]
 mod common_sandbox;
+#[path = "common/shim.rs"]
+mod common_shim;
 use common_http::origin;
 use common_sandbox::{IMAGE, ensure_image, test_sid};
-
-/// Where the shim's net bridge listens inside the sandbox.
-const BRIDGE_PROXY_URL: &str = "http://127.0.0.1:18080";
-
-/// Builds the static musl shim and returns its path.
-fn build_shim() -> PathBuf {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let status = std::process::Command::new(cargo)
-        .current_dir(&root)
-        .args([
-            "build",
-            "-p",
-            "ctx-shim",
-            "--release",
-            "--target",
-            "x86_64-unknown-linux-musl",
-        ])
-        .status()
-        .expect("cargo should run");
-    assert!(status.success(), "the musl shim build should succeed");
-    root.join("target/x86_64-unknown-linux-musl/release/ctx-shim")
-        .canonicalize()
-        .expect("the shim binary should exist")
-}
+use common_shim::{BRIDGE_PROXY_URL, build_shim};
 
 /// Runs a shell script in the sandbox with the engines' proxy env set,
 /// returning the exit code and both output streams.
@@ -68,26 +45,9 @@ async fn run(driver: &DockerDriver, id: &SandboxId, script: &str) -> (i64, Strin
             ("HTTP_PROXY".to_owned(), BRIDGE_PROXY_URL.to_owned()),
         ],
         cwd: None,
+        stdin: None,
     };
-    let mut handle = driver.exec(id, &spec).await.expect("the exec should start");
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    while let Some(chunk) = handle
-        .next_chunk()
-        .await
-        .expect("the exec stream should read")
-    {
-        match chunk.stream {
-            ExecStream::Stdout => stdout.extend(chunk.bytes),
-            ExecStream::Stderr => stderr.extend(chunk.bytes),
-        }
-    }
-    let code = handle.wait().await.expect("the exit code should report");
-    (
-        code,
-        String::from_utf8_lossy(&stdout).into_owned(),
-        String::from_utf8_lossy(&stderr).into_owned(),
-    )
+    common_exec::run(driver, id, &spec).await
 }
 
 #[tokio::test]
