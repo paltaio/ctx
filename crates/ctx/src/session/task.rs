@@ -20,9 +20,9 @@ use crate::engine::{Engine, ExecSpec, TurnEnd, TurnOutcome, TurnParser, TurnSpec
 use crate::server::EventHub;
 use crate::store::{AgentMeta, RawTurn, SessionMeta, Store, StoreError};
 use crate::wire::{
-    AgentFinished, AgentStarted, AgentStatus, ApprovalRequested, EngineAttempt, Event, Notify,
+    AgentFinished, AgentStarted, AgentStatus, ApprovalRequested, EngineAttempt, Event, Log, Notify,
     Policies, QuestionAsked, SessionCreate, SessionResult, SessionState, SessionStateChange,
-    ToolCallback, Usage,
+    ToolCallback, ToolFinished, ToolStarted, Usage,
 };
 
 /// The root agent's id; agents are numbered in spawn order.
@@ -34,6 +34,12 @@ const CONTINUATION_NUDGE: &str =
 
 /// The separator between messages batched into one follow-up turn.
 const BATCH_SEPARATOR: &str = "\n\n";
+
+/// The one turn a schema-bound root agent gets when it ends its final
+/// turn without a valid result.
+const RESULT_NUDGE: &str = "You have not submitted a result. Submit your final answer now by \
+    piping it as JSON through `ctx result` (stdin or --file) so it validates against the \
+    session's result schema.";
 
 type Reply<T> = oneshot::Sender<Result<T, SessionError>>;
 
@@ -59,6 +65,28 @@ pub(super) enum Cmd {
     },
     Arm {
         structured: Option<Value>,
+        reply: Reply<()>,
+    },
+    SubmitResult {
+        agent: String,
+        payload: Value,
+        reply: Reply<()>,
+    },
+    EgressExtra {
+        reply: Reply<Vec<String>>,
+    },
+    HelperToolStarted {
+        agent: String,
+        id: String,
+        tool: String,
+        args: Value,
+        reply: Reply<()>,
+    },
+    HelperToolFinished {
+        id: String,
+        ok: bool,
+        result: Option<Value>,
+        error: Option<String>,
         reply: Reply<()>,
     },
     Ask {
@@ -196,6 +224,17 @@ struct Pending {
     detached: bool,
 }
 
+/// What an armed completion carries into `session.result`.
+#[derive(Debug, Default)]
+struct ArmedResult {
+    /// The validated payload, present when the session set a result
+    /// schema.
+    structured: Option<Value>,
+    /// A text override for the result; without one the root agent's last
+    /// message is the result text.
+    text: Option<String>,
+}
+
 struct SessionTask {
     sid: String,
     store: Arc<dyn Store>,
@@ -207,9 +246,14 @@ struct SessionTask {
     state: SessionState,
     agents: HashMap<String, Agent>,
     pendings: HashMap<String, Pending>,
-    /// Completion armed by a validated result; carries the structured
-    /// payload for `session.result`.
-    armed: Option<Option<Value>>,
+    /// Completion armed by a validated result; carries the payload for
+    /// `session.result`.
+    armed: Option<ArmedResult>,
+    /// Result submits the schema rejected, counted against
+    /// `max_result_retries`.
+    invalid_submits: u32,
+    /// Whether the one nudge turn demanding a result has been injected.
+    nudged: bool,
     total_spawns: u32,
     next_agent: u32,
     next_turn: u32,
@@ -255,6 +299,8 @@ pub(super) async fn run(seed: SessionSeed) {
         agents: HashMap::new(),
         pendings: HashMap::new(),
         armed: None,
+        invalid_submits: 0,
+        nudged: false,
         total_spawns: 0,
         next_agent: 1,
         next_turn: 0,
@@ -483,6 +529,44 @@ impl SessionTask {
                 let result = self.handle_arm(structured);
                 let _ = reply.send(result);
             }
+            Cmd::SubmitResult {
+                agent,
+                payload,
+                reply,
+            } => {
+                let result = self.handle_submit_result(&agent, payload).await;
+                let _ = reply.send(result);
+            }
+            Cmd::EgressExtra { reply } => {
+                let _ = reply.send(Ok(self
+                    .meta
+                    .config
+                    .egress_extra
+                    .clone()
+                    .unwrap_or_default()));
+            }
+            Cmd::HelperToolStarted {
+                agent,
+                id,
+                tool,
+                args,
+                reply,
+            } => {
+                let result = self.handle_helper_tool_started(agent, id, tool, args).await;
+                let _ = reply.send(result);
+            }
+            Cmd::HelperToolFinished {
+                id,
+                ok,
+                result,
+                error,
+                reply,
+            } => {
+                let sent = self
+                    .handle_helper_tool_finished(id, ok, result, error)
+                    .await;
+                let _ = reply.send(sent);
+            }
             Cmd::Ask {
                 agent,
                 id,
@@ -583,9 +667,11 @@ impl SessionTask {
         if finished_session && target == ROOT_AGENT {
             // Reopen: the root agent comes back to life with a fresh
             // token (its old one was dropped when it finished),
-            // completion re-arms, and a later result supersedes the
-            // previous one.
+            // completion re-arms with fresh retries, and a later result
+            // supersedes the previous one.
             self.armed = None;
+            self.invalid_submits = 0;
+            self.nudged = false;
             let token = self.tokens.mint(&self.sid, ROOT_AGENT);
             if let Some(root) = self.agents.get_mut(ROOT_AGENT) {
                 root.finished = None;
@@ -721,7 +807,157 @@ impl SessionTask {
 
     fn handle_arm(&mut self, structured: Option<Value>) -> Result<(), SessionError> {
         self.guard_killed()?;
-        self.armed = Some(structured);
+        self.armed = Some(ArmedResult {
+            structured,
+            text: None,
+        });
+        Ok(())
+    }
+
+    /// A `ctx result` submit from the root agent. With a schema, the
+    /// payload must validate against it; without one, the payload becomes
+    /// the result text. Either way a valid submit arms completion.
+    async fn handle_submit_result(
+        &mut self,
+        agent: &str,
+        payload: Value,
+    ) -> Result<(), SessionError> {
+        self.guard_killed()?;
+        if agent != ROOT_AGENT {
+            return Err(SessionError::RootOnly);
+        }
+        if self.armed.is_some() {
+            return Err(SessionError::ResultSubmitted);
+        }
+        let Some(schema) = self.meta.config.result_schema.clone() else {
+            let text = match payload {
+                Value::String(text) => text,
+                other => other.to_string(),
+            };
+            self.armed = Some(ArmedResult {
+                structured: None,
+                text: Some(text),
+            });
+            return Ok(());
+        };
+        // The shim relays stdin verbatim, so a payload may arrive as the
+        // raw text; it must parse before it can validate.
+        let value = match payload {
+            Value::String(text) => match serde_json::from_str::<Value>(&text) {
+                Ok(value) => value,
+                Err(e) => {
+                    return self
+                        .reject_result(format!("payload is not valid JSON: {e}"))
+                        .await;
+                }
+            },
+            other => other,
+        };
+        let validator = match jsonschema::draft202012::new(&schema) {
+            Ok(validator) => validator,
+            // The schema compiled at session creation; a failure here is
+            // a bug, not the agent's payload.
+            Err(e) => {
+                return Err(SessionError::Internal {
+                    detail: format!("result schema failed to compile: {e}"),
+                });
+            }
+        };
+        let errors: Vec<String> = validator
+            .iter_errors(&value)
+            .map(|e| {
+                let path = e.instance_path().to_string();
+                if path.is_empty() {
+                    e.to_string()
+                } else {
+                    format!("{path}: {e}")
+                }
+            })
+            .collect();
+        if !errors.is_empty() {
+            return self.reject_result(errors.join("; ")).await;
+        }
+        self.armed = Some(ArmedResult {
+            structured: Some(value),
+            text: None,
+        });
+        Ok(())
+    }
+
+    /// Counts one rejected submit against `max_result_retries` and fails
+    /// the session when they are spent. The error carries the validation
+    /// detail the submitting agent reads.
+    async fn reject_result(&mut self, detail: String) -> Result<(), SessionError> {
+        self.invalid_submits += 1;
+        // The rejection is otherwise visible only on the agent's stderr;
+        // the log line lets wire callers watch the retry loop burn down.
+        self.emit(Event::Log(Log {
+            level: "warn".to_owned(),
+            message: format!("result submit {} rejected: {detail}", self.invalid_submits),
+        }))
+        .await;
+        let max = self
+            .meta
+            .config
+            .caps
+            .clone()
+            .unwrap_or_default()
+            .max_result_retries;
+        if self.invalid_submits >= max {
+            self.finish_agent(
+                ROOT_AGENT,
+                AgentStatus::Failed,
+                Some("result retries exhausted".to_owned()),
+            )
+            .await;
+            self.set_state(SessionState::Failed, "result retries exhausted")
+                .await;
+        }
+        Err(SessionError::ResultInvalid { detail })
+    }
+
+    /// Emits `tool.started` for a helper operation, attributed like a
+    /// notify: the agent must exist and be live.
+    async fn handle_helper_tool_started(
+        &mut self,
+        agent: String,
+        id: String,
+        tool: String,
+        args: Value,
+    ) -> Result<(), SessionError> {
+        self.guard_killed()?;
+        let Some(entry) = self.agents.get(&agent) else {
+            return Err(SessionError::AgentNotFound { agent });
+        };
+        if !entry.live() {
+            return Err(SessionError::AgentFinished { agent });
+        }
+        self.emit(Event::ToolStarted(ToolStarted {
+            agent_id: agent,
+            call_id: id,
+            tool,
+            args,
+        }))
+        .await;
+        Ok(())
+    }
+
+    /// Emits `tool.finished` for a helper operation.
+    async fn handle_helper_tool_finished(
+        &mut self,
+        id: String,
+        ok: bool,
+        result: Option<Value>,
+        error: Option<String>,
+    ) -> Result<(), SessionError> {
+        self.guard_killed()?;
+        self.emit(Event::ToolFinished(ToolFinished {
+            call_id: id,
+            ok,
+            result,
+            error,
+        }))
+        .await;
         Ok(())
     }
 
@@ -1095,12 +1331,38 @@ impl SessionTask {
     /// pending answer, or finishes and reports to its parent.
     async fn on_turn_completed(&mut self, id: &str) {
         if id == ROOT_AGENT {
-            if let Some(structured) = self.armed.take() {
-                self.complete(structured, "result submitted and root turn ended")
+            if let Some(armed) = self.armed.take() {
+                self.complete(armed, "result submitted and root turn ended")
                     .await;
             } else if self.quiet() {
-                self.complete(None, "root turn ended with the session quiet")
+                if self.meta.config.result_schema.is_none() {
+                    self.complete(
+                        ArmedResult::default(),
+                        "root turn ended with the session quiet",
+                    )
                     .await;
+                } else if self.nudged {
+                    // The nudge turn also ended without a valid result;
+                    // the contract is spent.
+                    self.finish_agent(
+                        ROOT_AGENT,
+                        AgentStatus::Failed,
+                        Some("no valid result after the nudge turn".to_owned()),
+                    )
+                    .await;
+                    self.set_state(
+                        SessionState::Failed,
+                        "root turn ended without a valid result",
+                    )
+                    .await;
+                } else {
+                    // The final turn ended without a result while a schema
+                    // is set: one nudge turn demands it.
+                    self.nudged = true;
+                    self.inject(ROOT_AGENT, RESULT_NUDGE.to_owned());
+                    self.pump().await;
+                    self.recompute("nudging for a result").await;
+                }
             } else {
                 self.kick.push(id.to_owned());
                 self.pump().await;
@@ -1339,8 +1601,9 @@ impl SessionTask {
     }
 
     /// Completes the session: live descendants are terminated, the root
-    /// agent finishes, and the root's last message becomes the result.
-    async fn complete(&mut self, structured: Option<Value>, reason: &str) {
+    /// agent finishes, and the armed text (or the root's last message)
+    /// becomes the result.
+    async fn complete(&mut self, armed: ArmedResult, reason: &str) {
         let descendants: Vec<String> = self
             .agents
             .iter()
@@ -1356,15 +1619,21 @@ impl SessionTask {
             .await;
         }
         self.pendings.clear();
-        let text = self
-            .agents
-            .get(ROOT_AGENT)
-            .and_then(|a| a.last_text.clone())
+        let text = armed
+            .text
+            .or_else(|| {
+                self.agents
+                    .get(ROOT_AGENT)
+                    .and_then(|a| a.last_text.clone())
+            })
             .unwrap_or_default();
         self.finish_agent(ROOT_AGENT, AgentStatus::Completed, None)
             .await;
-        self.emit(Event::SessionResult(SessionResult { text, structured }))
-            .await;
+        self.emit(Event::SessionResult(SessionResult {
+            text,
+            structured: armed.structured,
+        }))
+        .await;
         self.set_state(SessionState::Completed, reason).await;
     }
 

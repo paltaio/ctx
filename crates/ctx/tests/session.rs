@@ -50,6 +50,10 @@ impl Engine for ScriptEngine {
         EngineId::new("fake")
     }
 
+    fn provider_domains(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     fn turn_command(&self, t: &TurnSpec) -> ExecSpec {
         self.specs.lock().unwrap().push(t.clone());
         let script = self

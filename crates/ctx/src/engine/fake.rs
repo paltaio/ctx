@@ -58,6 +58,10 @@ impl Engine for FakeEngine {
         EngineId::new("fake")
     }
 
+    fn provider_domains(&self) -> Vec<String> {
+        vec!["fake.test".to_owned()]
+    }
+
     fn turn_command(&self, t: &TurnSpec) -> ExecSpec {
         let mut argv = vec![BIN.to_owned()];
         if let Some(session) = &t.engine_session {

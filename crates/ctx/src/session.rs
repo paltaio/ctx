@@ -16,6 +16,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::task::TaskTracker;
 
+use crate::egress::EgressPolicy;
 use crate::engine::Engine;
 use crate::server::EventHub;
 use crate::store::{SessionMeta, Store, StoreError};
@@ -62,6 +63,16 @@ pub enum SessionError {
     PendingExists { id: String },
     #[error("invalid policy: {detail}")]
     InvalidPolicy { detail: String },
+    #[error("invalid result_schema: {detail}")]
+    InvalidSchema { detail: String },
+    #[error("invalid egress_extra: {detail}")]
+    InvalidEgress { detail: String },
+    #[error("root agent only")]
+    RootOnly,
+    #[error("already submitted")]
+    ResultSubmitted,
+    #[error("result rejected: {detail}")]
+    ResultInvalid { detail: String },
     #[error("store failed")]
     Store(#[from] StoreError),
     #[error("session task failed: {detail}")]
@@ -240,10 +251,26 @@ impl SessionManager {
             && let Some(approval) = &policies.approval
         {
             for op in approval.ops.keys() {
-                if !matches!(op.as_str(), "spawn" | "send" | "stop" | "notify") {
+                if !matches!(op.as_str(), "spawn" | "send" | "stop" | "notify" | "fetch") {
                     return Err(SessionError::InvalidPolicy {
                         detail: format!("operation {op} cannot be approval-gated"),
                     });
+                }
+            }
+        }
+        // A schema that cannot compile would reject every submit with an
+        // error the agent cannot fix; refuse it while the caller can.
+        if let Some(schema) = &spec.result_schema
+            && let Err(e) = jsonschema::draft202012::new(schema)
+        {
+            return Err(SessionError::InvalidSchema {
+                detail: e.to_string(),
+            });
+        }
+        if let Some(extra) = &spec.egress_extra {
+            for entry in extra {
+                if let Err(detail) = crate::egress::validate_host(entry) {
+                    return Err(SessionError::InvalidEgress { detail });
                 }
             }
         }
@@ -366,6 +393,98 @@ impl SessionManager {
     ) -> Result<(), SessionError> {
         self.command(sid, |reply| Cmd::Arm { structured, reply })
             .await
+    }
+
+    /// Submits the root agent's typed result. With a session result
+    /// schema, the payload is validated against it: a valid submit arms
+    /// completion, an invalid one counts a retry and errors with the
+    /// validation detail, and exhausted retries fail the session. Without
+    /// a schema, the payload arms completion as the result text.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing or killed session, a non-root
+    /// caller, a duplicate submit, or a payload the schema rejects.
+    pub async fn submit_result(
+        &self,
+        sid: &str,
+        agent: &str,
+        payload: Value,
+    ) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::SubmitResult {
+            agent: agent.to_owned(),
+            payload,
+            reply,
+        })
+        .await
+    }
+
+    /// The session's egress allowlist: the union of every registered
+    /// engine's provider domains and the session's `egress_extra`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session.
+    pub async fn egress_policy(&self, sid: &str) -> Result<EgressPolicy, SessionError> {
+        let extra = self
+            .command(sid, |reply| Cmd::EgressExtra { reply })
+            .await?;
+        let mut domains: Vec<String> = {
+            let engines = self.engines_lock();
+            engines
+                .values()
+                .flat_map(|engine| engine.provider_domains())
+                .collect()
+        };
+        domains.extend(extra);
+        Ok(EgressPolicy::new(domains))
+    }
+
+    /// Emits `tool.started` for a helper operation attributed to an agent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session or agent or a finished
+    /// agent.
+    pub async fn helper_tool_started(
+        &self,
+        sid: &str,
+        agent: &str,
+        call_id: &str,
+        tool: &str,
+        args: Value,
+    ) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::HelperToolStarted {
+            agent: agent.to_owned(),
+            id: call_id.to_owned(),
+            tool: tool.to_owned(),
+            args,
+            reply,
+        })
+        .await
+    }
+
+    /// Emits `tool.finished` for a helper operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing or killed session.
+    pub async fn helper_tool_finished(
+        &self,
+        sid: &str,
+        call_id: &str,
+        ok: bool,
+        result: Option<Value>,
+        error: Option<String>,
+    ) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::HelperToolFinished {
+            id: call_id.to_owned(),
+            ok,
+            result,
+            error,
+            reply,
+        })
+        .await
     }
 
     /// Registers an outstanding question, approval, or callback for an

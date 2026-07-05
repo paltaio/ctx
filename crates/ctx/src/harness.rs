@@ -42,18 +42,38 @@ use crate::wire::{ApprovalMode, ApprovalTimeout, ErrorCode, Policies, ToolSpec, 
 /// The socket file name inside a session's run directory.
 const SOCKET_NAME: &str = "harness.sock";
 
+/// The most response-body bytes a `fetch` returns; longer bodies are
+/// truncated at this boundary and flagged.
+pub const FETCH_BODY_CAP: usize = 2 * 1024 * 1024;
+
+/// The most response-body bytes a detached fetch injects into its
+/// owner's next turn; the rest is dropped behind a truncation note.
+pub const FETCH_INJECT_CAP: usize = 64 * 1024;
+
+/// A fetch's end-to-end deadline.
+pub const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// A fetch's connect deadline.
+pub const FETCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Harness tuning.
 #[derive(Debug, Clone)]
 pub struct HarnessConfig {
     /// The real duration of one policy second in blocking windows. Tests
     /// shrink it so windows lapse without real waits.
     pub block_unit: Duration,
+    /// A fetch's end-to-end deadline; tests shrink it.
+    pub fetch_timeout: Duration,
+    /// A fetch's connect deadline; tests shrink it.
+    pub fetch_connect_timeout: Duration,
 }
 
 impl Default for HarnessConfig {
     fn default() -> Self {
         Self {
             block_unit: Duration::from_secs(1),
+            fetch_timeout: FETCH_TIMEOUT,
+            fetch_connect_timeout: FETCH_CONNECT_TIMEOUT,
         }
     }
 }
@@ -710,7 +730,8 @@ impl HarnessServer {
             "spawn" => self.op_spawn(sid, &agent, request.args).await,
             "wait" => self.op_wait(sid, request.args).await,
             "tool" => self.op_tool(sid, &agent, request.args).await,
-            "result" | "fetch" => Response::err(ErrorCode::Unsupported, "not yet available"),
+            "result" => self.op_result(sid, &agent, request.args).await,
+            "fetch" => self.op_fetch(sid, &agent, request.args).await,
             other => Response::err(ErrorCode::Unsupported, format!("unknown op {other}")),
         }
     }
@@ -1104,6 +1125,134 @@ impl HarnessServer {
         }
     }
 
+    /// Submits the root agent's typed result. The session validates,
+    /// counts retries, and arms completion; denials and validation errors
+    /// come back as error lines the submitting agent reads.
+    async fn op_result(&self, sid: &str, agent: &str, args: Value) -> Response {
+        let args: ResultArgs = match parse(args) {
+            Ok(args) => args,
+            Err(response) => return response,
+        };
+        match self.manager.submit_result(sid, agent, args.payload).await {
+            Ok(()) => Response::ok_empty(),
+            Err(e) => session_err(&e),
+        }
+    }
+
+    /// Fetches a URL host-side. Plain fetches must target an allowlisted
+    /// host; `proxy` skips the allowlist but always asks for approval, and
+    /// a `fetch: ask` policy gates every fetch.
+    async fn op_fetch(self: &Arc<Self>, sid: &str, agent: &str, args: Value) -> Response {
+        let args: FetchArgs = match parse(args) {
+            Ok(args) => args,
+            Err(response) => return response,
+        };
+        let url = match reqwest::Url::parse(&args.url) {
+            Ok(url) => url,
+            Err(e) => return Response::err(ErrorCode::Invalid, format!("invalid url: {e}")),
+        };
+        let policies = match self.manager.session_policies(sid).await {
+            Ok(policies) => policies,
+            Err(e) => return session_err(&e),
+        };
+        if args.proxy.is_none() {
+            let policy = match self.manager.egress_policy(sid).await {
+                Ok(policy) => policy,
+                Err(e) => return session_err(&e),
+            };
+            let Some(host) = url.host_str() else {
+                return Response::err(ErrorCode::Invalid, "url has no host");
+            };
+            if !policy.allows(host) {
+                return Response::err(
+                    ErrorCode::Denied,
+                    format!("domain {host} is not in the egress allowlist"),
+                );
+            }
+        }
+        if args.proxy.is_some() || op_mode(&policies, "fetch") == ApprovalMode::Ask {
+            let approval_args = json!({
+                "url": args.url,
+                "method": args.method,
+                "proxy": args.proxy,
+            });
+            let action: ApprovalAction = {
+                let server = Arc::clone(self);
+                let sid = sid.to_owned();
+                let agent = agent.to_owned();
+                let args = args.clone();
+                Box::new(move || {
+                    Box::pin(async move {
+                        match server.fetch_with_events(&sid, &agent, &args).await {
+                            // A detached outcome lands in the agent's next
+                            // turn as a message; the injection cap keeps a
+                            // large body from blowing the model context.
+                            Ok(data) => format!("fetch completed: {}", inject_view(data)),
+                            Err(e) => format!("fetch failed: {e}"),
+                        }
+                    })
+                })
+            };
+            match self
+                .request_approval(sid, agent, "fetch", approval_args, &policies, action)
+                .await
+            {
+                Gate::Allowed => {}
+                Gate::Denied { message } => return Response::err(ErrorCode::Denied, message),
+                Gate::Detached { id } => return Response::detached(id),
+                Gate::Failed(response) => return response,
+            }
+        }
+        match self.fetch_with_events(sid, agent, &args).await {
+            Ok(data) => Response::ok(data),
+            Err(e) => Response::err(ErrorCode::Internal, e),
+        }
+    }
+
+    /// Runs one fetch between its `tool.started` and `tool.finished`
+    /// events; the finished event carries a body-free summary, the caller
+    /// gets the full response.
+    async fn fetch_with_events(
+        self: &Arc<Self>,
+        sid: &str,
+        agent: &str,
+        args: &FetchArgs,
+    ) -> Result<Value, String> {
+        let call_id = format!("c{}", self.next_call.fetch_add(1, Ordering::Relaxed));
+        self.manager
+            .helper_tool_started(
+                sid,
+                agent,
+                &call_id,
+                "fetch",
+                json!({
+                    "url": args.url,
+                    "method": args.method,
+                    "proxy": args.proxy,
+                }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let outcome = do_fetch(args, &self.config).await;
+        let (ok, result, error) = match &outcome {
+            Ok(data) => (
+                true,
+                Some(json!({
+                    "status": data["status"],
+                    "bytes": data["body"].as_str().map_or(0, str::len),
+                    "truncated": data["truncated"],
+                })),
+                None,
+            ),
+            Err(e) => (false, None, Some(e.clone())),
+        };
+        let _ = self
+            .manager
+            .helper_tool_finished(sid, &call_id, ok, result, error)
+            .await;
+        outcome
+    }
+
     /// Starts one callback invocation: registers its pending wait, emits
     /// `tool.callback`, and arms the failure clocks. With `detached`, no
     /// helper is blocked and the eventual outcome is injected.
@@ -1252,6 +1401,107 @@ fn op_mode(policies: &Policies, op: &str) -> ApprovalMode {
         .unwrap_or(ApprovalMode::Auto)
 }
 
+/// Installs the process-level rustls crypto provider reqwest's TLS stack
+/// requires; the client is built with no provider of its own.
+fn ensure_tls_provider() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+/// Performs one HTTP request and shapes the response for the helper:
+/// status, headers, and the body capped at [`FETCH_BODY_CAP`].
+async fn do_fetch(args: &FetchArgs, config: &HarnessConfig) -> Result<Value, String> {
+    ensure_tls_provider();
+    let method = args.method.as_deref().unwrap_or("GET").to_uppercase();
+    let method = reqwest::Method::from_bytes(method.as_bytes())
+        .map_err(|_| format!("invalid method {method}"))?;
+    // Redirects are never followed: a 3xx goes back to the agent, whose
+    // follow-up fetch of the new location gets its own allowlist check.
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(config.fetch_timeout)
+        .connect_timeout(config.fetch_connect_timeout);
+    if let Some(proxy) = &args.proxy {
+        builder =
+            builder.proxy(reqwest::Proxy::all(proxy).map_err(|e| format!("invalid proxy: {e}"))?);
+    }
+    let client = builder
+        .build()
+        .map_err(|e| format!("fetch client failed: {e}"))?;
+    let mut request = client.request(method, args.url.clone());
+    for header in &args.headers {
+        let Some((name, value)) = header.split_once(':') else {
+            return Err(format!("invalid header {header}; expected name:value"));
+        };
+        request = request.header(name.trim(), value.trim());
+    }
+    if let Some(data) = &args.data {
+        request = request.body(data.clone());
+    }
+    let mut response = request
+        .send()
+        .await
+        .map_err(|e| format!("fetch failed: {e}"))?;
+    let status = response.status().as_u16();
+    let headers: serde_json::Map<String, Value> = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.to_string(),
+                Value::String(String::from_utf8_lossy(value.as_bytes()).into_owned()),
+            )
+        })
+        .collect();
+    let mut body: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("fetch body failed: {e}"))?
+    {
+        if body.len() + chunk.len() > FETCH_BODY_CAP {
+            body.extend_from_slice(&chunk[..FETCH_BODY_CAP - body.len()]);
+            truncated = true;
+            break;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(json!({
+        "status": status,
+        "headers": headers,
+        "body": String::from_utf8_lossy(&body),
+        "truncated": truncated,
+    }))
+}
+
+/// Shapes a fetch response for injection: the body is capped at
+/// [`FETCH_INJECT_CAP`] and a note carries the status and full byte
+/// count. The direct in-window path returns the full response instead.
+fn inject_view(mut data: Value) -> Value {
+    let Some(body) = data["body"].as_str() else {
+        return data;
+    };
+    let bytes = body.len();
+    if bytes <= FETCH_INJECT_CAP {
+        return data;
+    }
+    let mut end = FETCH_INJECT_CAP;
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    let capped = body[..end].to_owned();
+    let note = format!(
+        "body truncated for injection: status {}, showing {end} of {bytes} bytes",
+        data["status"]
+    );
+    data["body"] = Value::String(capped);
+    data["note"] = Value::String(note);
+    data
+}
+
 /// Maps a callback outcome onto the helper's response line.
 fn deliver(outcome: CallbackOutcome) -> Response {
     match outcome {
@@ -1347,12 +1597,17 @@ fn session_err(e: &SessionError) -> Response {
         | SessionError::DepthExceeded { .. }
         | SessionError::LiveAgentsExceeded { .. }
         | SessionError::TotalSpawnsExceeded { .. }
-        | SessionError::NotDescendant { .. } => ErrorCode::Denied,
+        | SessionError::NotDescendant { .. }
+        | SessionError::RootOnly => ErrorCode::Denied,
         SessionError::Killed { .. }
         | SessionError::Finished { .. }
         | SessionError::AgentFinished { .. }
         | SessionError::PendingExists { .. } => ErrorCode::Conflict,
-        SessionError::InvalidPolicy { .. } => ErrorCode::Invalid,
+        SessionError::InvalidPolicy { .. }
+        | SessionError::InvalidSchema { .. }
+        | SessionError::InvalidEgress { .. }
+        | SessionError::ResultInvalid { .. } => ErrorCode::Invalid,
+        SessionError::ResultSubmitted => ErrorCode::Stale,
         SessionError::Store(_) | SessionError::Internal { .. } => ErrorCode::Internal,
     };
     Response::err(code, e.to_string())
@@ -1417,4 +1672,24 @@ struct ToolCallArgs {
     name: String,
     #[serde(default)]
     args: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResultArgs {
+    /// The submitted result: a JSON value, or its raw text.
+    payload: Value,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct FetchArgs {
+    url: String,
+    #[serde(default)]
+    method: Option<String>,
+    /// `name: value` lines, as `ctx fetch --header` passes them.
+    #[serde(default)]
+    headers: Vec<String>,
+    #[serde(default)]
+    data: Option<String>,
+    #[serde(default)]
+    proxy: Option<String>,
 }

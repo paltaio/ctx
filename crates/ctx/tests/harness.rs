@@ -56,6 +56,10 @@ impl Engine for ScriptEngine {
         EngineId::new(&self.id)
     }
 
+    fn provider_domains(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     fn turn_command(&self, t: &TurnSpec) -> ExecSpec {
         self.specs.lock().unwrap().push(t.clone());
         let script = self
@@ -165,6 +169,7 @@ fn rig(scripts: &[String]) -> Rig {
         Arc::clone(&store) as Arc<dyn Store>,
         HarnessConfig {
             block_unit: BLOCK_UNIT,
+            ..HarnessConfig::default()
         },
     ));
     Rig {
@@ -763,15 +768,10 @@ async fn a_connection_carries_exactly_one_request() {
 }
 
 #[tokio::test]
-async fn reserved_and_unknown_ops_answer_unsupported() {
+async fn unknown_ops_answer_unsupported() {
     let rig = rig(&[long_turn()]);
     let (_, socket, token) = rig.start(create_spec("early")).await;
 
-    for op in ["result", "fetch"] {
-        let response = call(socket.clone(), request(op, &token, json!({}))).await;
-        assert_eq!(err_code(&response), "unsupported", "op {op}");
-        assert_eq!(err_message(&response), "not yet available", "op {op}");
-    }
     let response = call(socket, request("dance", &token, json!({}))).await;
     assert_eq!(err_code(&response), "unsupported");
     assert_eq!(err_message(&response), "unknown op dance");

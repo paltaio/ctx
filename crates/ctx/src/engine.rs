@@ -54,6 +54,10 @@ pub trait Engine: Send + Sync {
     /// The engine this adapter drives.
     fn id(&self) -> EngineId;
 
+    /// The provider endpoints this engine's CLI must reach; the union
+    /// across registered engines seeds every session's egress allowlist.
+    fn provider_domains(&self) -> Vec<String>;
+
     /// Builds the exec for one turn: a fresh conversation when the spec
     /// carries no engine session, a resume of that session when it does.
     fn turn_command(&self, t: &TurnSpec) -> ExecSpec;
