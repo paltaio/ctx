@@ -19,7 +19,7 @@ use tokio_util::task::TaskTracker;
 use crate::engine::Engine;
 use crate::server::EventHub;
 use crate::store::{SessionMeta, Store, StoreError};
-use crate::wire::{SessionCreate, SessionState};
+use crate::wire::{Policies, SessionCreate, SessionState};
 
 mod runner;
 mod task;
@@ -60,6 +60,8 @@ pub enum SessionError {
     PendingNotFound { id: String },
     #[error("pending wait {id} already exists")]
     PendingExists { id: String },
+    #[error("invalid policy: {detail}")]
+    InvalidPolicy { detail: String },
     #[error("store failed")]
     Store(#[from] StoreError),
     #[error("session task failed: {detail}")]
@@ -232,6 +234,19 @@ impl SessionManager {
     /// Returns an error when the engine is unknown, no profile or model is
     /// named for it, or the store rejects the session.
     pub async fn create_session(&self, spec: SessionCreate) -> Result<String, SessionError> {
+        // The gateable operation set is closed; everything else runs at a
+        // fixed mode, so naming it in the map is a caller error.
+        if let Some(policies) = &spec.policies
+            && let Some(approval) = &policies.approval
+        {
+            for op in approval.ops.keys() {
+                if !matches!(op.as_str(), "spawn" | "send" | "stop" | "notify") {
+                    return Err(SessionError::InvalidPolicy {
+                        detail: format!("operation {op} cannot be approval-gated"),
+                    });
+                }
+            }
+        }
         let engine = self.resolve_engine(&spec.engine, &spec)?;
         let model = self.resolve_model(&spec.engine, spec.model.as_deref())?;
         let sid = loop {
@@ -443,6 +458,70 @@ impl SessionManager {
     pub async fn question_block_s(&self, sid: &str) -> Result<u64, SessionError> {
         self.command(sid, |reply| Cmd::QuestionBlock { reply })
             .await
+    }
+
+    /// The session's policies, with defaults filled in.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session.
+    pub async fn session_policies(&self, sid: &str) -> Result<Policies, SessionError> {
+        self.command(sid, |reply| Cmd::Policies { reply }).await
+    }
+
+    /// Registers an approval's pending wait and emits `approval.requested`,
+    /// both in one step so the event and the wait can never diverge.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session or agent, a finished agent,
+    /// or a duplicate approval id.
+    pub async fn request_approval(
+        &self,
+        sid: &str,
+        agent: &str,
+        id: &str,
+        op: &str,
+        args: Value,
+    ) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::RequestApproval {
+            agent: agent.to_owned(),
+            id: id.to_owned(),
+            op: op.to_owned(),
+            args,
+            reply,
+        })
+        .await
+    }
+
+    /// Emits `tool.callback` for a callback invocation. With `register`,
+    /// the callback's pending wait is registered in the same step; without
+    /// it, an existing pending callback is re-announced, as re-registration
+    /// does for a new owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session, a missing or finished agent
+    /// or duplicate id when registering, or a missing pending id when
+    /// re-announcing.
+    pub async fn emit_tool_callback(
+        &self,
+        sid: &str,
+        agent: &str,
+        call_id: &str,
+        tool: &str,
+        args: Value,
+        register: bool,
+    ) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::ToolCallback {
+            agent: agent.to_owned(),
+            id: call_id.to_owned(),
+            tool: tool.to_owned(),
+            args,
+            register,
+            reply,
+        })
+        .await
     }
 
     /// Emits a `notify` event attributed to an agent.

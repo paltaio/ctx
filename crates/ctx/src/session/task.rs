@@ -20,8 +20,9 @@ use crate::engine::{Engine, ExecSpec, TurnEnd, TurnOutcome, TurnParser, TurnSpec
 use crate::server::EventHub;
 use crate::store::{AgentMeta, RawTurn, SessionMeta, Store, StoreError};
 use crate::wire::{
-    AgentFinished, AgentStarted, AgentStatus, EngineAttempt, Event, Notify, QuestionAsked,
-    SessionCreate, SessionResult, SessionState, SessionStateChange, Usage,
+    AgentFinished, AgentStarted, AgentStatus, ApprovalRequested, EngineAttempt, Event, Notify,
+    Policies, QuestionAsked, SessionCreate, SessionResult, SessionState, SessionStateChange,
+    ToolCallback, Usage,
 };
 
 /// The root agent's id; agents are numbered in spawn order.
@@ -77,6 +78,24 @@ pub(super) enum Cmd {
     },
     QuestionBlock {
         reply: Reply<u64>,
+    },
+    Policies {
+        reply: Reply<Policies>,
+    },
+    RequestApproval {
+        agent: String,
+        id: String,
+        op: String,
+        args: Value,
+        reply: Reply<()>,
+    },
+    ToolCallback {
+        agent: String,
+        id: String,
+        tool: String,
+        args: Value,
+        register: bool,
+        reply: Reply<()>,
     },
     Stop {
         caller: String,
@@ -488,6 +507,32 @@ impl SessionTask {
             Cmd::QuestionBlock { reply } => {
                 let _ = reply.send(Ok(self.question_block_s()));
             }
+            Cmd::Policies { reply } => {
+                let _ = reply.send(Ok(self.meta.config.policies.clone().unwrap_or_default()));
+            }
+            Cmd::RequestApproval {
+                agent,
+                id,
+                op,
+                args,
+                reply,
+            } => {
+                let result = self.handle_request_approval(agent, id, op, args).await;
+                let _ = reply.send(result);
+            }
+            Cmd::ToolCallback {
+                agent,
+                id,
+                tool,
+                args,
+                register,
+                reply,
+            } => {
+                let result = self
+                    .handle_tool_callback(agent, id, tool, args, register)
+                    .await;
+                let _ = reply.send(result);
+            }
             Cmd::Stop {
                 caller,
                 target,
@@ -680,30 +725,47 @@ impl SessionTask {
         Ok(())
     }
 
+    /// The shared prologue of every wait-registering command: refuses a
+    /// killed session, a missing or finished agent, and a duplicate id,
+    /// then records the pending wait.
+    fn register_wait(
+        &mut self,
+        agent: &str,
+        kind: PendingKind,
+        id: &str,
+    ) -> Result<(), SessionError> {
+        self.guard_killed()?;
+        let Some(entry) = self.agents.get(agent) else {
+            return Err(SessionError::AgentNotFound {
+                agent: agent.to_owned(),
+            });
+        };
+        if !entry.live() {
+            return Err(SessionError::AgentFinished {
+                agent: agent.to_owned(),
+            });
+        }
+        if self.pendings.contains_key(id) {
+            return Err(SessionError::PendingExists { id: id.to_owned() });
+        }
+        self.pendings.insert(
+            id.to_owned(),
+            Pending {
+                agent: agent.to_owned(),
+                kind,
+                detached: false,
+            },
+        );
+        Ok(())
+    }
+
     async fn handle_register_pending(
         &mut self,
         agent: String,
         kind: PendingKind,
         id: String,
     ) -> Result<(), SessionError> {
-        self.guard_killed()?;
-        let Some(entry) = self.agents.get(&agent) else {
-            return Err(SessionError::AgentNotFound { agent });
-        };
-        if !entry.live() {
-            return Err(SessionError::AgentFinished { agent });
-        }
-        if self.pendings.contains_key(&id) {
-            return Err(SessionError::PendingExists { id });
-        }
-        self.pendings.insert(
-            id,
-            Pending {
-                agent,
-                kind,
-                detached: false,
-            },
-        );
+        self.register_wait(&agent, kind, &id)?;
         self.recompute("wait registered").await;
         Ok(())
     }
@@ -734,7 +796,7 @@ impl SessionTask {
         let message = match pending.kind {
             PendingKind::Question => format!("Answer to question {id}: {answer}"),
             PendingKind::Approval => format!("Answer to approval {id}: {answer}"),
-            PendingKind::Callback => format!("Result of call {id}: {answer}"),
+            PendingKind::Callback => format!("Result of tool call {id}: {answer}"),
         };
         self.inject(&pending.agent, message);
         self.pump().await;
@@ -751,24 +813,7 @@ impl SessionTask {
         id: String,
         spec: AskSpec,
     ) -> Result<u64, SessionError> {
-        self.guard_killed()?;
-        let Some(entry) = self.agents.get(&agent) else {
-            return Err(SessionError::AgentNotFound { agent });
-        };
-        if !entry.live() {
-            return Err(SessionError::AgentFinished { agent });
-        }
-        if self.pendings.contains_key(&id) {
-            return Err(SessionError::PendingExists { id });
-        }
-        self.pendings.insert(
-            id.clone(),
-            Pending {
-                agent: agent.clone(),
-                kind: PendingKind::Question,
-                detached: false,
-            },
-        );
+        self.register_wait(&agent, PendingKind::Question, &id)?;
         self.emit(Event::QuestionAsked(QuestionAsked {
             question_id: id,
             agent_id: agent,
@@ -780,6 +825,59 @@ impl SessionTask {
         .await;
         self.recompute("question asked").await;
         Ok(self.question_block_s())
+    }
+
+    /// Registers an approval's pending wait and emits `approval.requested`
+    /// in one step, so the event and the wait can never diverge.
+    async fn handle_request_approval(
+        &mut self,
+        agent: String,
+        id: String,
+        op: String,
+        args: Value,
+    ) -> Result<(), SessionError> {
+        self.register_wait(&agent, PendingKind::Approval, &id)?;
+        self.emit(Event::ApprovalRequested(ApprovalRequested {
+            approval_id: id,
+            agent_id: agent,
+            op,
+            args,
+        }))
+        .await;
+        self.recompute("approval requested").await;
+        Ok(())
+    }
+
+    /// Emits `tool.callback`; with `register`, the pending wait is created
+    /// in the same step, otherwise an existing pending call is re-announced
+    /// to a new owner.
+    async fn handle_tool_callback(
+        &mut self,
+        agent: String,
+        id: String,
+        tool: String,
+        args: Value,
+        register: bool,
+    ) -> Result<(), SessionError> {
+        let agent = if register {
+            self.register_wait(&agent, PendingKind::Callback, &id)?;
+            agent
+        } else {
+            self.guard_killed()?;
+            let Some(pending) = self.pendings.get(&id) else {
+                return Err(SessionError::PendingNotFound { id });
+            };
+            pending.agent.clone()
+        };
+        self.emit(Event::ToolCallback(ToolCallback {
+            call_id: id,
+            tool,
+            args,
+            agent_id: agent,
+        }))
+        .await;
+        self.recompute("tool callback emitted").await;
+        Ok(())
     }
 
     /// The session's question blocking window, in policy seconds.

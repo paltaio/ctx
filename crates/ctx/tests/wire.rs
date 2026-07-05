@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
 use ctx::wire::{
-    AgentFinished, AgentStatus, AgentText, ApprovalPolicy, ApprovalTimeout, Caps, DecodeError,
-    EngineDeathPolicy, ErrorCode, Event, EventFrame, Frame, FrameCodec, FrameReader, FrameWriter,
-    Hello, Policies, QuestionAsked, QuestionPolicy, RateLimitAction, RateLimitPolicy, RateLimited,
-    RateLimitedAction, ReqFrame, Request, ResFrame, SessionCreate, SessionState,
+    AgentFinished, AgentStatus, AgentText, ApprovalMode, ApprovalPolicy, ApprovalTimeout, Caps,
+    DecodeError, EngineDeathPolicy, ErrorCode, Event, EventFrame, Frame, FrameCodec, FrameReader,
+    FrameWriter, Hello, Policies, QuestionAsked, QuestionPolicy, RateLimitAction, RateLimitPolicy,
+    RateLimited, RateLimitedAction, ReqFrame, Request, ResFrame, SessionCreate, SessionState,
     SessionStateChange, ToolRegister, ToolSpec, ToolStarted, Usage,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -93,9 +93,12 @@ fn full_session_create() -> Request {
             approval: Some(ApprovalPolicy {
                 block_s: 60,
                 on_timeout: ApprovalTimeout::Deny,
+                ops: BTreeMap::from([("spawn".to_owned(), ApprovalMode::Ask)]),
             }),
             rate_limit: Some(RateLimitPolicy::PerEngine(rate_limit)),
             engine_death: Some(EngineDeathPolicy { resume_attempts: 2 }),
+            tool_timeout_s: 90,
+            callback_grace_s: 30,
         }),
         deltas: Some(true),
         result_schema: Some(json!({"type":"object"})),
@@ -126,9 +129,11 @@ fn session_create_frame_shape() {
                 },
                 "policies":{
                     "question":{"block_s":120},
-                    "approval":{"block_s":60,"on_timeout":"deny"},
+                    "approval":{"block_s":60,"on_timeout":"deny","ops":{"spawn":"ask"}},
                     "rate_limit":{"claude":"failover:backup","codex":"wait"},
-                    "engine_death":{"resume_attempts":2}
+                    "engine_death":{"resume_attempts":2},
+                    "tool_timeout_s":90,
+                    "callback_grace_s":30
                 },
                 "deltas":true,
                 "result_schema":{"type":"object"}

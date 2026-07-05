@@ -78,12 +78,12 @@ pub use event::{
 };
 pub use framing::{FrameCodec, FrameReader, FrameWriter, FramingError};
 pub use request::{
-    ApprovalAnswer, ApprovalPolicy, ApprovalTimeout, Caps, EngineDeathPolicy, EngineHealth,
-    EngineLogin, EngineLogout, EngineModels, EngineStatus, EngineUsage, Hello, ImageBuild,
-    ImageStatus, LoginInput, Policies, ProfileDelete, ProfileList, QuestionAnswer, QuestionPolicy,
-    RateLimitAction, RateLimitPolicy, Request, SessionAttach, SessionCreate, SessionDelete,
-    SessionDetach, SessionKill, SessionList, SessionSend, Shutdown, ToolRegister, ToolResult,
-    ToolSpec,
+    ApprovalAnswer, ApprovalMode, ApprovalPolicy, ApprovalTimeout, Caps, EngineDeathPolicy,
+    EngineHealth, EngineLogin, EngineLogout, EngineModels, EngineStatus, EngineUsage, Hello,
+    ImageBuild, ImageStatus, LoginInput, Policies, ProfileDelete, ProfileList, QuestionAnswer,
+    QuestionPolicy, RateLimitAction, RateLimitPolicy, Request, SessionAttach, SessionCreate,
+    SessionDelete, SessionDetach, SessionKill, SessionList, SessionSend, Shutdown, ToolRegister,
+    ToolResult, ToolSpec,
 };
 pub use response::{HelloOk, SessionAttachOk, SessionListOk, SessionSummary};
 

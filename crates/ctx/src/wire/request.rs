@@ -283,7 +283,7 @@ fn default_max_result_retries() -> u32 {
 }
 
 /// Session policies, set at creation.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Policies {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<QuestionPolicy>,
@@ -293,6 +293,35 @@ pub struct Policies {
     pub rate_limit: Option<RateLimitPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_death: Option<EngineDeathPolicy>,
+    /// How long a callback tool call may run before it fails, counted from
+    /// invocation.
+    #[serde(default = "default_tool_timeout_s")]
+    pub tool_timeout_s: u64,
+    /// The cap on a pending callback's remaining wait while its owning
+    /// connection is gone.
+    #[serde(default = "default_callback_grace_s")]
+    pub callback_grace_s: u64,
+}
+
+impl Default for Policies {
+    fn default() -> Self {
+        Self {
+            question: None,
+            approval: None,
+            rate_limit: None,
+            engine_death: None,
+            tool_timeout_s: default_tool_timeout_s(),
+            callback_grace_s: default_callback_grace_s(),
+        }
+    }
+}
+
+fn default_tool_timeout_s() -> u64 {
+    120
+}
+
+fn default_callback_grace_s() -> u64 {
+    60
 }
 
 /// How long a question blocks its helper before detaching.
@@ -310,16 +339,36 @@ impl Default for QuestionPolicy {
     }
 }
 
-/// How long an approval blocks, and what happens when the window lapses.
+/// How long an approval blocks, what happens when the window lapses, and
+/// which helper operations require one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalPolicy {
     #[serde(default = "default_block_s")]
     pub block_s: u64,
+    #[serde(default = "default_approval_timeout")]
     pub on_timeout: ApprovalTimeout,
+    /// Per-operation approval mode; an operation absent from the map is
+    /// auto.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ops: BTreeMap<String, ApprovalMode>,
+}
+
+impl Default for ApprovalPolicy {
+    fn default() -> Self {
+        Self {
+            block_s: default_block_s(),
+            on_timeout: default_approval_timeout(),
+            ops: BTreeMap::new(),
+        }
+    }
 }
 
 fn default_block_s() -> u64 {
     120
+}
+
+fn default_approval_timeout() -> ApprovalTimeout {
+    ApprovalTimeout::Deny
 }
 
 /// Disposition of an approval whose blocking window lapsed.
@@ -328,6 +377,14 @@ fn default_block_s() -> u64 {
 pub enum ApprovalTimeout {
     Deny,
     Wait,
+}
+
+/// Whether a helper operation runs unattended or asks first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalMode {
+    Auto,
+    Ask,
 }
 
 /// Reaction to a rate limit: one action for all engines, or one per engine.

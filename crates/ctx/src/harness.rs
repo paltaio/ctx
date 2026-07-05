@@ -16,9 +16,11 @@
 //! The shapes are internal to ctx and versionless; unknown fields are
 //! ignored on both sides.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::io;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -29,12 +31,13 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::session::{AskSpec, PendingResolution, SessionError, SessionManager, SpawnSpec};
 use crate::store::{Store, StoreError};
-use crate::wire::{ErrorCode, WireError};
+use crate::wire::{ApprovalMode, ApprovalTimeout, ErrorCode, Policies, ToolSpec, WireError};
 
 /// The socket file name inside a session's run directory.
 const SOCKET_NAME: &str = "harness.sock";
@@ -72,13 +75,14 @@ pub enum HarnessError {
     Internal { detail: String },
 }
 
-/// Why an answer could not be applied to a question.
+/// Why an answer could not be applied to a question, approval, or
+/// callback.
 #[derive(Debug, thiserror::Error)]
 pub enum AnswerError {
-    /// The question was already answered; nothing was mutated.
-    #[error("question {id} already answered")]
+    /// The wait was already resolved; nothing was mutated.
+    #[error("{id} already resolved")]
     Stale { id: String },
-    #[error("no question {id}")]
+    #[error("no pending wait {id}")]
     NotFound { id: String },
     #[error("session failed the answer")]
     Session(#[source] SessionError),
@@ -93,6 +97,76 @@ struct Question {
     tx: watch::Sender<Option<String>>,
 }
 
+/// An approval's answer.
+#[derive(Debug, Clone)]
+struct Verdict {
+    allow: bool,
+    reason: Option<String>,
+}
+
+impl Verdict {
+    /// The answer as readable text, used for denial error lines and for
+    /// the injected message after a detach.
+    fn text(&self) -> String {
+        match (self.allow, &self.reason) {
+            (true, _) => "allowed".to_owned(),
+            (false, Some(reason)) => format!("denied: {reason}"),
+            (false, None) => "denied".to_owned(),
+        }
+    }
+}
+
+/// One approval the harness has open.
+#[derive(Debug)]
+struct Approval {
+    sid: String,
+    tx: watch::Sender<Option<Verdict>>,
+}
+
+/// What the gated operation does once a detached approval is allowed;
+/// returns the outcome text injected for the agent.
+type ApprovalAction = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = String> + Send>> + Send>;
+
+/// How the approval gate disposed of an operation.
+enum Gate {
+    Allowed,
+    Denied {
+        message: String,
+    },
+    /// The window lapsed under `on_timeout: wait`; the operation runs (or
+    /// is denied) later, when the answer arrives.
+    Detached {
+        id: String,
+    },
+    Failed(Response),
+}
+
+/// One registered callback tool: its registration and the connection that
+/// currently serves it.
+#[derive(Debug, Clone)]
+struct ToolEntry {
+    spec: ToolSpec,
+    owner: String,
+}
+
+/// A callback's answer: the tool's result value or its failure text.
+type CallbackOutcome = Result<Value, String>;
+
+/// One outstanding callback invocation.
+#[derive(Debug)]
+struct Callback {
+    sid: String,
+    agent: String,
+    tool: String,
+    args: Value,
+    /// The result watch; blocking helpers subscribe to it.
+    result: watch::Sender<Option<CallbackOutcome>>,
+    /// The grace deadline, armed while the owning connection is gone.
+    grace: watch::Sender<Option<Instant>>,
+    /// The real grace window, captured at invocation.
+    grace_window: Duration,
+}
+
 /// Serves helper operations for every session, one unix listener per
 /// session socket over one shared question registry and answer path.
 pub struct HarnessServer {
@@ -100,9 +174,19 @@ pub struct HarnessServer {
     store: Arc<dyn Store>,
     config: HarnessConfig,
     questions: Mutex<HashMap<String, Question>>,
+    approvals: Mutex<HashMap<String, Approval>>,
+    /// Registered callback tools, keyed by session and tool name.
+    tools: Mutex<HashMap<(String, String), ToolEntry>>,
+    /// Outstanding callback invocations, keyed by call id.
+    callbacks: Mutex<HashMap<String, Callback>>,
+    /// Owning connections currently gone; their tools' callbacks run on
+    /// the grace clock.
+    gone_owners: Mutex<HashSet<String>>,
     /// One live listener per session: its cancel handle and socket path.
     listeners: Mutex<HashMap<String, Listener>>,
     next_question: AtomicU64,
+    next_approval: AtomicU64,
+    next_call: AtomicU64,
     cancel: CancellationToken,
     tasks: TaskTracker,
 }
@@ -121,8 +205,14 @@ impl HarnessServer {
             store,
             config,
             questions: Mutex::new(HashMap::new()),
+            approvals: Mutex::new(HashMap::new()),
+            tools: Mutex::new(HashMap::new()),
+            callbacks: Mutex::new(HashMap::new()),
+            gone_owners: Mutex::new(HashSet::new()),
             listeners: Mutex::new(HashMap::new()),
             next_question: AtomicU64::new(1),
+            next_approval: AtomicU64::new(1),
+            next_call: AtomicU64::new(1),
             cancel: CancellationToken::new(),
             tasks: TaskTracker::new(),
         }
@@ -181,8 +271,9 @@ impl HarnessServer {
     }
 
     /// Tears one session down: stops its accept loop, unlinks its socket,
-    /// and purges its question entries. Idempotent; a session with no
-    /// listener still has its questions purged.
+    /// and purges its questions, approvals, tools, and pending callbacks.
+    /// Idempotent; a session with no listener still has its registries
+    /// purged.
     pub async fn stop_session(&self, sid: &str) {
         let listener = self.listeners().remove(sid);
         if let Some(listener) = listener {
@@ -190,6 +281,10 @@ impl HarnessServer {
             let _ = tokio::fs::remove_file(&listener.socket).await;
         }
         self.questions().retain(|_, q| q.sid != sid);
+        self.approvals().retain(|_, a| a.sid != sid);
+        self.tools().retain(|(tool_sid, _), _| tool_sid != sid);
+        self.callbacks().retain(|_, c| c.sid != sid);
+        self.prune_gone_owners();
     }
 
     /// Routes an answer into a question's pending state. Inside the
@@ -232,6 +327,323 @@ impl HarnessServer {
             .map_err(AnswerError::Session)
     }
 
+    /// Routes an answer into an approval's pending state. The waiting side
+    /// (a blocked helper connection, or the waiter of a detached approval)
+    /// consumes the verdict, runs or denies the gated operation, and
+    /// settles the pending wait.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AnswerError::Stale`] for an already answered approval and
+    /// [`AnswerError::NotFound`] for an unknown one.
+    pub fn answer_approval(
+        &self,
+        id: &str,
+        allow: bool,
+        reason: Option<&str>,
+    ) -> Result<(), AnswerError> {
+        let approvals = self.approvals();
+        let Some(approval) = approvals.get(id) else {
+            return Err(AnswerError::NotFound { id: id.to_owned() });
+        };
+        if approval.tx.borrow().is_some() {
+            return Err(AnswerError::Stale { id: id.to_owned() });
+        }
+        approval.tx.send_replace(Some(Verdict {
+            allow,
+            reason: reason.map(str::to_owned),
+        }));
+        Ok(())
+    }
+
+    /// Gates one operation on an approval: emits `approval.requested`,
+    /// blocks up to the approval window, and disposes per the answer or
+    /// the `on_timeout` policy. Under `wait`, a lapsed window detaches and
+    /// `action` runs later if the answer allows; its outcome is injected
+    /// as a message.
+    async fn request_approval(
+        self: &Arc<Self>,
+        sid: &str,
+        agent: &str,
+        op: &str,
+        args: Value,
+        policies: &Policies,
+        action: ApprovalAction,
+    ) -> Gate {
+        let policy = policies.approval.clone().unwrap_or_default();
+        let id = format!("ap{}", self.next_approval.fetch_add(1, Ordering::Relaxed));
+        let (tx, mut rx) = watch::channel(None);
+        self.approvals().insert(
+            id.clone(),
+            Approval {
+                sid: sid.to_owned(),
+                tx,
+            },
+        );
+        if let Err(e) = self
+            .manager
+            .request_approval(sid, agent, &id, op, args)
+            .await
+        {
+            self.approvals().remove(&id);
+            return Gate::Failed(session_err(&e));
+        }
+        let window = self.window(policy.block_s);
+        let answered = match tokio::time::timeout(window, rx.wait_for(Option::is_some)).await {
+            Ok(Ok(verdict)) => Some(verdict.clone().expect("waited for an answer")),
+            Ok(Err(_)) => {
+                return Gate::Failed(Response::err(ErrorCode::Internal, "approval state dropped"));
+            }
+            Err(_elapsed) => None,
+        };
+        if let Some(verdict) = answered {
+            return self.settle_approval(sid, &id, &verdict).await;
+        }
+        match policy.on_timeout {
+            ApprovalTimeout::Deny => {
+                let deny = Verdict {
+                    allow: false,
+                    reason: Some("approval timed out".to_owned()),
+                };
+                // Claim the deny so any later answer is stale; if an
+                // answer raced the window's end, it wins instead.
+                let verdict = {
+                    let approvals = self.approvals();
+                    match approvals.get(&id) {
+                        Some(approval) if approval.tx.borrow().is_none() => {
+                            approval.tx.send_replace(Some(deny.clone()));
+                            deny
+                        }
+                        Some(approval) => approval
+                            .tx
+                            .borrow()
+                            .clone()
+                            .expect("checked to be answered"),
+                        None => deny,
+                    }
+                };
+                self.settle_approval(sid, &id, &verdict).await
+            }
+            ApprovalTimeout::Wait => match self.manager.detach_pending(sid, &id).await {
+                Ok(()) => {
+                    self.spawn_approval_waiter(sid, &id, rx, action);
+                    Gate::Detached { id }
+                }
+                // The pending is already gone: an answer raced the
+                // window's end (settle on it), or the agent was
+                // finished (detach notice; nothing will run).
+                Err(_) => {
+                    let verdict = rx.borrow().clone();
+                    match verdict {
+                        Some(verdict) => self.settle_approval(sid, &id, &verdict).await,
+                        None => Gate::Detached { id },
+                    }
+                }
+            },
+        }
+    }
+
+    /// Consumes an approval verdict on behalf of the blocked helper:
+    /// removes the pending wait and maps the verdict onto the gate.
+    async fn settle_approval(&self, sid: &str, id: &str, verdict: &Verdict) -> Gate {
+        let text = verdict.text();
+        // Inside the blocking window this resolves as blocking and injects
+        // nothing; the gated operation's own response reaches the helper.
+        let _ = self.manager.resolve_pending(sid, id, &text).await;
+        if verdict.allow {
+            Gate::Allowed
+        } else {
+            Gate::Denied { message: text }
+        }
+    }
+
+    /// Awaits a detached approval's answer, runs or denies the operation,
+    /// and resolves the pending wait so the outcome is injected.
+    fn spawn_approval_waiter(
+        self: &Arc<Self>,
+        sid: &str,
+        id: &str,
+        mut rx: watch::Receiver<Option<Verdict>>,
+        action: ApprovalAction,
+    ) {
+        let server = Arc::clone(self);
+        let sid = sid.to_owned();
+        let id = id.to_owned();
+        self.tasks.spawn(async move {
+            let verdict = tokio::select! {
+                biased;
+                () = server.cancel.cancelled() => return,
+                verdict = rx.wait_for(Option::is_some) => match verdict {
+                    Ok(verdict) => verdict.clone().expect("waited for an answer"),
+                    Err(_) => return,
+                },
+            };
+            let outcome = if verdict.allow {
+                action().await
+            } else {
+                verdict.text()
+            };
+            let _ = server.manager.resolve_pending(&sid, &id, &outcome).await;
+        });
+    }
+
+    /// Registers callback tools for a session, owned by one connection.
+    /// Names are unique per session: re-registering replaces the spec and
+    /// transfers ownership, and pending calls for that tool are
+    /// re-announced to the new owner with their grace clocks cancelled.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session.
+    pub async fn register_tools(
+        &self,
+        sid: &str,
+        owner: &str,
+        specs: Vec<ToolSpec>,
+    ) -> Result<(), SessionError> {
+        // Also the session existence check.
+        let _ = self.manager.session_policies(sid).await?;
+        let reemits: Vec<(String, String, String, Value)> = {
+            let mut tools = self.tools();
+            let callbacks = self.callbacks();
+            let mut names = HashSet::new();
+            for spec in specs {
+                names.insert(spec.name.clone());
+                tools.insert(
+                    (sid.to_owned(), spec.name.clone()),
+                    ToolEntry {
+                        spec,
+                        owner: owner.to_owned(),
+                    },
+                );
+            }
+            callbacks
+                .iter()
+                .filter(|(_, callback)| {
+                    callback.sid == sid
+                        && names.contains(&callback.tool)
+                        && callback.result.borrow().is_none()
+                })
+                .map(|(call_id, callback)| {
+                    callback.grace.send_replace(None);
+                    (
+                        call_id.clone(),
+                        callback.agent.clone(),
+                        callback.tool.clone(),
+                        callback.args.clone(),
+                    )
+                })
+                .collect()
+        };
+        // Ownership may have moved off a gone connection; owners no tool
+        // names anymore are forgotten.
+        self.prune_gone_owners();
+        for (call_id, agent, name, args) in reemits {
+            let _ = self
+                .manager
+                .emit_tool_callback(sid, &agent, &call_id, &name, args, false)
+                .await;
+        }
+        Ok(())
+    }
+
+    /// Drops gone-owner entries no registered tool names anymore.
+    fn prune_gone_owners(&self) {
+        let tools = self.tools();
+        let mut gone = self.gone_owners();
+        gone.retain(|owner| tools.values().any(|entry| entry.owner == *owner));
+    }
+
+    /// Marks a tool-owning connection gone: every pending callback served
+    /// by it gets a grace deadline capping its remaining wait.
+    pub fn mark_owner_gone(&self, owner: &str) {
+        self.gone_owners().insert(owner.to_owned());
+        self.set_grace(owner, |callback| {
+            Some(Instant::now() + callback.grace_window)
+        });
+    }
+
+    /// Marks a tool-owning connection back: grace clocks on its pending
+    /// callbacks are cancelled.
+    pub fn owner_returned(&self, owner: &str) {
+        self.gone_owners().remove(owner);
+        self.set_grace(owner, |_| None);
+    }
+
+    fn set_grace(&self, owner: &str, deadline: impl Fn(&Callback) -> Option<Instant>) {
+        let tools = self.tools();
+        let callbacks = self.callbacks();
+        for ((sid, name), entry) in tools.iter() {
+            if entry.owner != owner {
+                continue;
+            }
+            for callback in callbacks.values() {
+                if callback.sid == *sid
+                    && callback.tool == *name
+                    && callback.result.borrow().is_none()
+                {
+                    callback.grace.send_replace(deadline(callback));
+                }
+            }
+        }
+    }
+
+    /// Routes a tool's result or error into its callback's pending state.
+    /// Inside the blocking window the waiting helper connection delivers
+    /// it; after a detach it is injected as a message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AnswerError::Stale`] for an already resolved call,
+    /// [`AnswerError::NotFound`] for an unknown one, and the session error
+    /// when the session refuses the resolution.
+    pub async fn tool_result(
+        &self,
+        call_id: &str,
+        outcome: CallbackOutcome,
+    ) -> Result<PendingResolution, AnswerError> {
+        let (sid, text) = {
+            let callbacks = self.callbacks();
+            let Some(callback) = callbacks.get(call_id) else {
+                return Err(AnswerError::NotFound {
+                    id: call_id.to_owned(),
+                });
+            };
+            if callback.result.borrow().is_some() {
+                return Err(AnswerError::Stale {
+                    id: call_id.to_owned(),
+                });
+            }
+            let text = match &outcome {
+                Ok(value) => value.to_string(),
+                Err(error) => format!("failed: {error}"),
+            };
+            callback.result.send_replace(Some(outcome));
+            (callback.sid.clone(), text)
+        };
+        self.manager
+            .resolve_pending(&sid, call_id, &text)
+            .await
+            .map_err(AnswerError::Session)
+    }
+
+    /// Fails a still-unresolved callback: a blocked helper gets the error
+    /// line, a detached one gets the failure injected as a message.
+    async fn fail_callback(&self, call_id: &str, reason: &str) {
+        let sid = {
+            let callbacks = self.callbacks();
+            let Some(callback) = callbacks.get(call_id) else {
+                return;
+            };
+            if callback.result.borrow().is_some() {
+                return;
+            }
+            callback.result.send_replace(Some(Err(reason.to_owned())));
+            callback.sid.clone()
+        };
+        let _ = self.manager.resolve_pending(&sid, call_id, reason).await;
+    }
+
     async fn accept_loop(
         self: Arc<Self>,
         listener: UnixListener,
@@ -259,7 +671,7 @@ impl HarnessServer {
     /// Serves one helper invocation: exactly one request line is read and
     /// answered, then the connection closes. Anything sent after the first
     /// line is ignored.
-    async fn handle_connection(&self, stream: UnixStream, sid: &str) {
+    async fn handle_connection(self: &Arc<Self>, stream: UnixStream, sid: &str) {
         let (reader, mut writer) = stream.into_split();
         let mut lines = BufReader::new(reader).lines();
         let line = tokio::select! {
@@ -279,7 +691,7 @@ impl HarnessServer {
         let _ = writer.shutdown().await;
     }
 
-    async fn handle_line(&self, sid: &str, line: &str) -> Response {
+    async fn handle_line(self: &Arc<Self>, sid: &str, line: &str) -> Response {
         let Ok(request) = serde_json::from_str::<HelperRequest>(line) else {
             return Response::err(ErrorCode::Invalid, "unparseable request");
         };
@@ -292,14 +704,13 @@ impl HarnessServer {
         match request.op.as_str() {
             "ask" => self.op_ask(sid, &agent, request.args).await,
             "notify" => self.op_notify(sid, &agent, request.args).await,
-            "send" => self.op_send(sid, request.args).await,
+            "send" => self.op_send(sid, &agent, request.args).await,
             "agents" => self.op_agents(sid).await,
             "stop" => self.op_stop(sid, &agent, request.args).await,
             "spawn" => self.op_spawn(sid, &agent, request.args).await,
             "wait" => self.op_wait(sid, request.args).await,
-            "result" | "tool" | "fetch" => {
-                Response::err(ErrorCode::Unsupported, "not yet available")
-            }
+            "tool" => self.op_tool(sid, &agent, request.args).await,
+            "result" | "fetch" => Response::err(ErrorCode::Unsupported, "not yet available"),
             other => Response::err(ErrorCode::Unsupported, format!("unknown op {other}")),
         }
     }
@@ -357,11 +768,37 @@ impl HarnessServer {
         }
     }
 
-    async fn op_notify(&self, sid: &str, agent: &str, args: Value) -> Response {
+    async fn op_notify(self: &Arc<Self>, sid: &str, agent: &str, args: Value) -> Response {
         let args: NotifyArgs = match parse(args) {
             Ok(args) => args,
             Err(response) => return response,
         };
+        if let Some(response) = self
+            .gate_op(
+                sid,
+                agent,
+                "notify",
+                json!({"level": args.level, "message": args.message}),
+                {
+                    let manager = Arc::clone(&self.manager);
+                    let sid = sid.to_owned();
+                    let agent = agent.to_owned();
+                    let level = args.level.clone();
+                    let message = args.message.clone();
+                    Box::new(move || {
+                        Box::pin(async move {
+                            match manager.notify(&sid, &agent, &level, &message).await {
+                                Ok(()) => "notification sent".to_owned(),
+                                Err(e) => format!("notify failed: {e}"),
+                            }
+                        })
+                    })
+                },
+            )
+            .await
+        {
+            return response;
+        }
         match self
             .manager
             .notify(sid, agent, &args.level, &args.message)
@@ -372,11 +809,36 @@ impl HarnessServer {
         }
     }
 
-    async fn op_send(&self, sid: &str, args: Value) -> Response {
+    async fn op_send(self: &Arc<Self>, sid: &str, agent: &str, args: Value) -> Response {
         let args: SendArgs = match parse(args) {
             Ok(args) => args,
             Err(response) => return response,
         };
+        if let Some(response) = self
+            .gate_op(
+                sid,
+                agent,
+                "send",
+                json!({"agent": args.agent, "text": args.text}),
+                {
+                    let manager = Arc::clone(&self.manager);
+                    let sid = sid.to_owned();
+                    let target = args.agent.clone();
+                    let text = args.text.clone();
+                    Box::new(move || {
+                        Box::pin(async move {
+                            match manager.send(&sid, Some(&target), &text, false).await {
+                                Ok(()) => format!("message sent to agent {target}"),
+                                Err(e) => format!("send failed: {e}"),
+                            }
+                        })
+                    })
+                },
+            )
+            .await
+        {
+            return response;
+        }
         // Reopening a finished session is wire-caller recovery; an agent's
         // own send must not resurrect its session.
         match self
@@ -410,18 +872,37 @@ impl HarnessServer {
         }
     }
 
-    async fn op_stop(&self, sid: &str, agent: &str, args: Value) -> Response {
+    async fn op_stop(self: &Arc<Self>, sid: &str, agent: &str, args: Value) -> Response {
         let args: StopArgs = match parse(args) {
             Ok(args) => args,
             Err(response) => return response,
         };
+        if let Some(response) = self
+            .gate_op(sid, agent, "stop", json!({"agent": args.agent}), {
+                let manager = Arc::clone(&self.manager);
+                let sid = sid.to_owned();
+                let caller = agent.to_owned();
+                let target = args.agent.clone();
+                Box::new(move || {
+                    Box::pin(async move {
+                        match manager.stop_agent(&sid, &caller, &target).await {
+                            Ok(()) => format!("stopped agent {target}"),
+                            Err(e) => format!("stop failed: {e}"),
+                        }
+                    })
+                })
+            })
+            .await
+        {
+            return response;
+        }
         match self.manager.stop_agent(sid, agent, &args.agent).await {
             Ok(()) => Response::ok_empty(),
             Err(e) => session_err(&e),
         }
     }
 
-    async fn op_spawn(&self, sid: &str, agent: &str, args: Value) -> Response {
+    async fn op_spawn(self: &Arc<Self>, sid: &str, agent: &str, args: Value) -> Response {
         let args: SpawnArgs = match parse(args) {
             Ok(args) => args,
             Err(response) => return response,
@@ -432,27 +913,74 @@ impl HarnessServer {
             effort: args.effort,
             prompt: args.prompt,
         };
+        let approval_args = json!({
+            "engine": spec.engine,
+            "model": spec.model,
+            "effort": spec.effort,
+            "prompt": spec.prompt,
+        });
+        if let Some(response) = self
+            .gate_op(sid, agent, "spawn", approval_args, {
+                let manager = Arc::clone(&self.manager);
+                let sid = sid.to_owned();
+                let parent = agent.to_owned();
+                let spec = spec.clone();
+                Box::new(move || {
+                    Box::pin(async move {
+                        match manager.spawn_agent(&sid, &parent, spec).await {
+                            Ok(id) => format!("spawned agent {id}"),
+                            Err(e) => format!("spawn failed: {e}"),
+                        }
+                    })
+                })
+            })
+            .await
+        {
+            return response;
+        }
         match self.manager.spawn_agent(sid, agent, spec).await {
             Ok(id) => Response::ok(json!({ "agent": id })),
             Err(e) => session_err(&e),
         }
     }
 
-    /// Polls a detached question: the answer when it is (or becomes)
-    /// resolved within the timeout, the detach notice again otherwise.
+    /// Applies the per-operation approval policy: `Some` is the response
+    /// to return (a denial, a detach notice, or a failure), `None` means
+    /// the operation may proceed on this connection.
+    async fn gate_op(
+        self: &Arc<Self>,
+        sid: &str,
+        agent: &str,
+        op: &str,
+        args: Value,
+        action: ApprovalAction,
+    ) -> Option<Response> {
+        let policies = match self.manager.session_policies(sid).await {
+            Ok(policies) => policies,
+            Err(e) => return Some(session_err(&e)),
+        };
+        if op_mode(&policies, op) == ApprovalMode::Auto {
+            return None;
+        }
+        match self
+            .request_approval(sid, agent, op, args, &policies, action)
+            .await
+        {
+            Gate::Allowed => None,
+            Gate::Denied { message } => Some(Response::err(ErrorCode::Denied, message)),
+            Gate::Detached { id } => Some(Response::detached(id)),
+            Gate::Failed(response) => Some(response),
+        }
+    }
+
+    /// Polls a detached question or tool call: the answer or result when
+    /// it is (or becomes) resolved within the timeout, the detach notice
+    /// again otherwise. Detached approvals are not pollable; their outcome
+    /// is always injected.
     async fn op_wait(&self, sid: &str, args: Value) -> Response {
         let args: WaitArgs = match parse(args) {
             Ok(args) => args,
             Err(response) => return response,
-        };
-        let Some(mut rx) = ({
-            let questions = self.questions();
-            questions
-                .get(&args.id)
-                .filter(|q| q.sid == sid)
-                .map(|q| q.tx.subscribe())
-        }) else {
-            return Response::err(ErrorCode::NotFound, format!("no question {}", args.id));
         };
         // The question policy window caps how long one wait may hold the
         // connection; an agent that wants longer polls again.
@@ -461,11 +989,216 @@ impl HarnessServer {
             Err(e) => return session_err(&e),
         };
         let window = self.window(args.timeout_s.map_or(ceiling, |t| t.min(ceiling)));
-        match tokio::time::timeout(window, rx.wait_for(Option::is_some)).await {
-            Ok(Ok(answer)) => Response::answer(answer.as_deref().unwrap_or_default()),
-            Ok(Err(_)) => Response::err(ErrorCode::Internal, "question state dropped"),
-            Err(_elapsed) => Response::detached(args.id),
+        let question = {
+            let questions = self.questions();
+            questions
+                .get(&args.id)
+                .filter(|q| q.sid == sid)
+                .map(|q| q.tx.subscribe())
+        };
+        if let Some(mut rx) = question {
+            return match tokio::time::timeout(window, rx.wait_for(Option::is_some)).await {
+                Ok(Ok(answer)) => Response::answer(answer.as_deref().unwrap_or_default()),
+                Ok(Err(_)) => Response::err(ErrorCode::Internal, "question state dropped"),
+                Err(_elapsed) => Response::detached(args.id),
+            };
         }
+        let callback = {
+            let callbacks = self.callbacks();
+            callbacks
+                .get(&args.id)
+                .filter(|c| c.sid == sid)
+                .map(|c| c.result.subscribe())
+        };
+        if let Some(mut rx) = callback {
+            return match tokio::time::timeout(window, rx.wait_for(Option::is_some)).await {
+                Ok(Ok(outcome)) => deliver(outcome.clone().expect("waited for a result")),
+                Ok(Err(_)) => Response::err(ErrorCode::Internal, "callback state dropped"),
+                Err(_elapsed) => Response::detached(args.id),
+            };
+        }
+        Response::err(ErrorCode::NotFound, format!("no pending wait {}", args.id))
+    }
+
+    /// Invokes a registered callback tool: an ask-first tool goes through
+    /// the approval gate, then `tool.callback` is emitted and the
+    /// connection blocks for the result up to the question window; a
+    /// lapsed window detaches and reports the call id instead.
+    async fn op_tool(self: &Arc<Self>, sid: &str, agent: &str, args: Value) -> Response {
+        let args: ToolCallArgs = match parse(args) {
+            Ok(args) => args,
+            Err(response) => return response,
+        };
+        let policies = match self.manager.session_policies(sid).await {
+            Ok(policies) => policies,
+            Err(e) => return session_err(&e),
+        };
+        let ask_first = {
+            let tools = self.tools();
+            match tools.get(&(sid.to_owned(), args.name.clone())) {
+                Some(entry) => entry.spec.ask_first.unwrap_or(false),
+                None => {
+                    return Response::err(ErrorCode::NotFound, format!("no tool {}", args.name));
+                }
+            }
+        };
+        if ask_first {
+            let action: ApprovalAction = {
+                let server = Arc::clone(self);
+                let sid = sid.to_owned();
+                let agent = agent.to_owned();
+                let name = args.name.clone();
+                let call_args = args.args.clone();
+                let policies = policies.clone();
+                Box::new(move || {
+                    Box::pin(async move {
+                        match server
+                            .start_callback(&sid, &agent, &name, call_args, &policies, true)
+                            .await
+                        {
+                            Ok((call_id, _)) => {
+                                format!("allowed; tool {name} invoked as call {call_id}")
+                            }
+                            Err(_) => format!("allowed, but tool {name} could not be invoked"),
+                        }
+                    })
+                })
+            };
+            let approval_args = json!({"name": args.name, "args": args.args});
+            match self
+                .request_approval(sid, agent, "tool", approval_args, &policies, action)
+                .await
+            {
+                Gate::Allowed => {}
+                Gate::Denied { message } => return Response::err(ErrorCode::Denied, message),
+                Gate::Detached { id } => return Response::detached(id),
+                Gate::Failed(response) => return response,
+            }
+        }
+        let (call_id, mut rx) = match self
+            .start_callback(sid, agent, &args.name, args.args, &policies, false)
+            .await
+        {
+            Ok(started) => started,
+            Err(response) => return response,
+        };
+        let window = self.window(policies.question.clone().unwrap_or_default().block_s);
+        let outcome = match tokio::time::timeout(window, rx.wait_for(Option::is_some)).await {
+            Ok(Ok(outcome)) => Some(outcome.clone().expect("waited for a result")),
+            Ok(Err(_)) => {
+                return Response::err(ErrorCode::Internal, "callback state dropped");
+            }
+            Err(_elapsed) => None,
+        };
+        if let Some(outcome) = outcome {
+            return deliver(outcome);
+        }
+        match self.manager.detach_pending(sid, &call_id).await {
+            Ok(()) => Response::detached(call_id),
+            // The pending is already gone: a result raced the window's
+            // end (deliver it), or the agent was finished.
+            Err(_) => match rx.borrow().clone() {
+                Some(outcome) => deliver(outcome),
+                None => Response::detached(call_id),
+            },
+        }
+    }
+
+    /// Starts one callback invocation: registers its pending wait, emits
+    /// `tool.callback`, and arms the failure clocks. With `detached`, no
+    /// helper is blocked and the eventual outcome is injected.
+    async fn start_callback(
+        self: &Arc<Self>,
+        sid: &str,
+        agent: &str,
+        tool: &str,
+        args: Value,
+        policies: &Policies,
+        detached: bool,
+    ) -> Result<(String, watch::Receiver<Option<CallbackOutcome>>), Response> {
+        let call_id = format!("c{}", self.next_call.fetch_add(1, Ordering::Relaxed));
+        let grace_window = self.window(policies.callback_grace_s);
+        let (result_tx, result_rx) = watch::channel(None);
+        let (grace_tx, grace_rx) = watch::channel(None);
+        {
+            // One critical section for the owner-gone decision and the
+            // insert, so a concurrent owner-state flip either sees this
+            // callback in its scan or is seen by this check.
+            let tools = self.tools();
+            let gone = self.gone_owners();
+            let owner_gone = tools
+                .get(&(sid.to_owned(), tool.to_owned()))
+                .is_some_and(|entry| gone.contains(&entry.owner));
+            if owner_gone {
+                grace_tx.send_replace(Some(Instant::now() + grace_window));
+            }
+            self.callbacks().insert(
+                call_id.clone(),
+                Callback {
+                    sid: sid.to_owned(),
+                    agent: agent.to_owned(),
+                    tool: tool.to_owned(),
+                    args: args.clone(),
+                    result: result_tx,
+                    grace: grace_tx,
+                    grace_window,
+                },
+            );
+        }
+        if let Err(e) = self
+            .manager
+            .emit_tool_callback(sid, agent, &call_id, tool, args, true)
+            .await
+        {
+            self.callbacks().remove(&call_id);
+            return Err(session_err(&e));
+        }
+        if detached {
+            let _ = self.manager.detach_pending(sid, &call_id).await;
+        }
+        let deadline = Instant::now() + self.window(policies.tool_timeout_s);
+        self.spawn_callback_monitor(&call_id, deadline, result_rx.clone(), grace_rx);
+        Ok((call_id, result_rx))
+    }
+
+    /// Runs a callback's failure clocks: the invocation deadline always,
+    /// and the grace deadline while one is armed. The call fails at the
+    /// earlier of the two; a result ends the watch.
+    fn spawn_callback_monitor(
+        self: &Arc<Self>,
+        call_id: &str,
+        deadline: Instant,
+        mut result_rx: watch::Receiver<Option<CallbackOutcome>>,
+        mut grace_rx: watch::Receiver<Option<Instant>>,
+    ) {
+        let server = Arc::clone(self);
+        let call_id = call_id.to_owned();
+        self.tasks.spawn(async move {
+            loop {
+                let effective = grace_rx
+                    .borrow()
+                    .map_or(deadline, |grace| grace.min(deadline));
+                tokio::select! {
+                    biased;
+                    () = server.cancel.cancelled() => return,
+                    resolved = async {
+                        result_rx.wait_for(Option::is_some).await.map(|_| ())
+                    } => {
+                        let _ = resolved;
+                        return;
+                    }
+                    changed = grace_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    () = tokio::time::sleep_until(effective) => {
+                        server.fail_callback(&call_id, "tool call timed out").await;
+                        return;
+                    }
+                }
+            }
+        });
     }
 
     /// The real duration of a blocking window given in policy seconds.
@@ -481,10 +1214,49 @@ impl HarnessServer {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn approvals(&self) -> MutexGuard<'_, HashMap<String, Approval>> {
+        self.approvals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn tools(&self) -> MutexGuard<'_, HashMap<(String, String), ToolEntry>> {
+        self.tools.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn callbacks(&self) -> MutexGuard<'_, HashMap<String, Callback>> {
+        self.callbacks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn gone_owners(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.gone_owners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn listeners(&self) -> MutexGuard<'_, HashMap<String, Listener>> {
         self.listeners
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The approval mode configured for one operation; absent means auto.
+fn op_mode(policies: &Policies, op: &str) -> ApprovalMode {
+    policies
+        .approval
+        .as_ref()
+        .and_then(|approval| approval.ops.get(op).copied())
+        .unwrap_or(ApprovalMode::Auto)
+}
+
+/// Maps a callback outcome onto the helper's response line.
+fn deliver(outcome: CallbackOutcome) -> Response {
+    match outcome {
+        Ok(value) => Response::ok(json!({ "result": value })),
+        Err(message) => Response::err(ErrorCode::Internal, message),
     }
 }
 
@@ -580,6 +1352,7 @@ fn session_err(e: &SessionError) -> Response {
         | SessionError::Finished { .. }
         | SessionError::AgentFinished { .. }
         | SessionError::PendingExists { .. } => ErrorCode::Conflict,
+        SessionError::InvalidPolicy { .. } => ErrorCode::Invalid,
         SessionError::Store(_) | SessionError::Internal { .. } => ErrorCode::Internal,
     };
     Response::err(code, e.to_string())
@@ -637,4 +1410,11 @@ struct WaitArgs {
     id: String,
     #[serde(default)]
     timeout_s: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolCallArgs {
+    name: String,
+    #[serde(default)]
+    args: Value,
 }

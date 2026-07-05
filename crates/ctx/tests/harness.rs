@@ -17,11 +17,12 @@ use ctx::harness::{AnswerError, HarnessConfig, HarnessServer};
 use ctx::server::EventHub;
 use ctx::session::{
     AGENT_TOKEN_ENV, LocalProcessRunner, ManagerConfig, PendingResolution, ProcessError,
-    ProcessRunner, RunningProcess, SessionManager, SpawnSpec,
+    ProcessRunner, RunningProcess, SessionError, SessionManager, SpawnSpec,
 };
 use ctx::store::{FsStore, Store};
 use ctx::wire::{
-    EngineDeathPolicy, Event, EventFrame, Policies, QuestionPolicy, SessionCreate, SessionState,
+    ApprovalMode, ApprovalPolicy, ApprovalRequested, ApprovalTimeout, EngineDeathPolicy, Event,
+    EventFrame, Policies, QuestionPolicy, SessionCreate, SessionState, ToolCallback, ToolSpec,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -212,6 +213,35 @@ fn question_policy(block_s: u64) -> Option<Policies> {
     })
 }
 
+fn policies(f: impl FnOnce(&mut Policies)) -> Option<Policies> {
+    let mut policies = Policies::default();
+    f(&mut policies);
+    Some(policies)
+}
+
+fn ask_ops(ops: &[&str]) -> BTreeMap<String, ApprovalMode> {
+    ops.iter()
+        .map(|op| ((*op).to_owned(), ApprovalMode::Ask))
+        .collect()
+}
+
+fn approval_policy(block_s: u64, on_timeout: ApprovalTimeout, ops: &[&str]) -> ApprovalPolicy {
+    ApprovalPolicy {
+        block_s,
+        on_timeout,
+        ops: ask_ops(ops),
+    }
+}
+
+fn tool_spec(name: &str, ask_first: Option<bool>) -> ToolSpec {
+    ToolSpec {
+        name: name.to_owned(),
+        description: "a tool".to_owned(),
+        json_schema: json!({"type": "object"}),
+        ask_first,
+    }
+}
+
 // Script building. One line per record, played by ctx-fake-engine.
 
 const EXIT_OK: &str = r#"{"exit":"completed"}"#;
@@ -326,6 +356,26 @@ fn notify_count(events: &[Event]) -> usize {
         .iter()
         .filter(|e| matches!(e, Event::Notify(_)))
         .count()
+}
+
+fn approval_requests(events: &[Event]) -> Vec<ApprovalRequested> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ApprovalRequested(a) => Some(a.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn callback_events(events: &[Event]) -> Vec<ToolCallback> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolCallback(c) => Some(c.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -717,7 +767,7 @@ async fn reserved_and_unknown_ops_answer_unsupported() {
     let rig = rig(&[long_turn()]);
     let (_, socket, token) = rig.start(create_spec("early")).await;
 
-    for op in ["result", "tool", "fetch"] {
+    for op in ["result", "fetch"] {
         let response = call(socket.clone(), request(op, &token, json!({}))).await;
         assert_eq!(err_code(&response), "unsupported", "op {op}");
         assert_eq!(err_message(&response), "not yet available", "op {op}");
@@ -886,4 +936,717 @@ async fn stop_session_tears_down_the_listener_and_purges_questions() {
     assert!(UnixStream::connect(&socket).await.is_err());
     let err = rig.harness.answer_question(&id, "late").await.unwrap_err();
     assert!(matches!(err, AnswerError::NotFound { .. }), "got {err:?}");
+}
+
+#[tokio::test]
+async fn a_spawn_under_ask_mode_waits_for_approval_and_an_allow_runs_it() {
+    let mut spec = create_spec("gated spawn");
+    spec.policies = policies(|p| {
+        p.approval = Some(approval_policy(1000, ApprovalTimeout::Deny, &["spawn"]));
+    });
+    let rig = rig(&[long_turn(), long_turn()]);
+    let (sid, socket, token) = rig.start(spec).await;
+
+    let spawn = tokio::spawn(call(
+        socket,
+        request(
+            "spawn",
+            &token,
+            json!({"engine": "fake", "model": "fake-1", "prompt": "help out"}),
+        ),
+    ));
+    let events = wait_until(&rig.store, &sid, |e| !approval_requests(e).is_empty()).await;
+    let approval = approval_requests(&events).pop().unwrap();
+    assert_eq!(approval.agent_id, "a1");
+    assert_eq!(approval.op, "spawn");
+    assert_eq!(approval.args["engine"], "fake");
+    assert_eq!(approval.args["prompt"], "help out");
+
+    rig.harness
+        .answer_approval(&approval.approval_id, true, None)
+        .unwrap();
+    let response = spawn.await.unwrap();
+    assert!(is_ok(&response), "got {response}");
+    assert_eq!(response["data"]["agent"], "a2");
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentStarted(a) if a.agent_id == "a2"))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_denied_send_surfaces_the_reason_to_the_helper() {
+    let mut spec = create_spec("gated send");
+    spec.policies = policies(|p| {
+        p.approval = Some(approval_policy(1000, ApprovalTimeout::Deny, &["send"]));
+    });
+    let rig = rig(&[long_turn(), long_turn()]);
+    let (sid, socket, token) = rig.start(spec).await;
+    rig.manager
+        .spawn_agent(
+            &sid,
+            "a1",
+            SpawnSpec {
+                engine: "fake".to_owned(),
+                model: Some("fake-1".to_owned()),
+                effort: None,
+                prompt: "wait around".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let send = tokio::spawn(call(
+        socket,
+        request("send", &token, json!({"agent": "a2", "text": "hurry up"})),
+    ));
+    let events = wait_until(&rig.store, &sid, |e| !approval_requests(e).is_empty()).await;
+    let approval = approval_requests(&events).pop().unwrap();
+    assert_eq!(approval.op, "send");
+    assert_eq!(approval.args["agent"], "a2");
+
+    rig.harness
+        .answer_approval(&approval.approval_id, false, Some("too risky"))
+        .unwrap();
+    let response = send.await.unwrap();
+    assert_eq!(err_code(&response), "denied");
+    assert_eq!(err_message(&response), "denied: too risky");
+}
+
+#[tokio::test]
+async fn an_approval_timeout_under_deny_denies_and_late_answers_are_stale() {
+    let mut spec = create_spec("impatient gate");
+    spec.policies = policies(|p| {
+        p.approval = Some(approval_policy(2, ApprovalTimeout::Deny, &["spawn"]));
+    });
+    let rig = rig(&[long_turn()]);
+    let (sid, socket, token) = rig.start(spec).await;
+
+    let response = call(
+        socket,
+        request("spawn", &token, json!({"engine": "fake", "prompt": "x"})),
+    )
+    .await;
+    assert_eq!(err_code(&response), "denied");
+    assert_eq!(err_message(&response), "denied: approval timed out");
+
+    let events = decode(&rig.store.events_after(&sid, 0).unwrap());
+    let approval = approval_requests(&events).pop().unwrap();
+    let err = rig
+        .harness
+        .answer_approval(&approval.approval_id, true, None)
+        .unwrap_err();
+    assert!(matches!(err, AnswerError::Stale { .. }), "got {err:?}");
+}
+
+#[tokio::test]
+async fn an_approval_timeout_under_wait_detaches_and_a_late_allow_injects_the_outcome() {
+    let mut spec = create_spec("patient gate");
+    spec.policies = policies(|p| {
+        p.approval = Some(approval_policy(2, ApprovalTimeout::Wait, &["spawn"]));
+    });
+    let rig = rig(&[
+        lines(&[sleep_line(500), final_line("asked"), EXIT_OK.to_owned()]),
+        long_turn(),
+        lines(&[final_line("resumed"), EXIT_OK.to_owned()]),
+    ]);
+    let (sid, socket, token) = rig.start(spec).await;
+
+    let response = call(
+        socket.clone(),
+        request(
+            "spawn",
+            &token,
+            json!({"engine": "fake", "model": "fake-1", "prompt": "help out"}),
+        ),
+    )
+    .await;
+    assert!(is_ok(&response), "got {response}");
+    let id = response["detached"].as_str().unwrap().to_owned();
+
+    // A detached approval is not pollable; its outcome is only injected.
+    let response = call(
+        socket,
+        request("wait", &token, json!({"id": id, "timeout_s": 1})),
+    )
+    .await;
+    assert_eq!(err_code(&response), "not_found");
+
+    // The root turn ends with only the detached approval outstanding.
+    wait_state(&rig.store, &sid, SessionState::Suspended).await;
+    rig.harness.answer_approval(&id, true, None).unwrap();
+
+    // The spawn runs late and its outcome resumes the root agent.
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentStarted(a) if a.agent_id == "a2"))
+    })
+    .await;
+    wait_until(&rig.store, &sid, |_| rig.engine.specs().len() == 3).await;
+    assert_eq!(
+        rig.engine.specs()[2].prompt,
+        format!("Answer to approval {id}: spawned agent a2")
+    );
+}
+
+#[tokio::test]
+async fn a_duplicate_approval_answer_is_stale_and_an_unknown_id_is_not_found() {
+    let mut spec = create_spec("double answer");
+    spec.policies = policies(|p| {
+        p.approval = Some(approval_policy(1000, ApprovalTimeout::Deny, &["spawn"]));
+    });
+    let rig = rig(&[long_turn(), long_turn()]);
+    let (sid, socket, token) = rig.start(spec).await;
+
+    let spawn = tokio::spawn(call(
+        socket,
+        request(
+            "spawn",
+            &token,
+            json!({"engine": "fake", "model": "fake-1", "prompt": "x"}),
+        ),
+    ));
+    let events = wait_until(&rig.store, &sid, |e| !approval_requests(e).is_empty()).await;
+    let id = approval_requests(&events).pop().unwrap().approval_id;
+
+    rig.harness.answer_approval(&id, true, None).unwrap();
+    let err = rig
+        .harness
+        .answer_approval(&id, false, Some("changed my mind"))
+        .unwrap_err();
+    assert!(matches!(err, AnswerError::Stale { .. }), "got {err:?}");
+    let err = rig.harness.answer_approval("ap9", true, None).unwrap_err();
+    assert!(matches!(err, AnswerError::NotFound { .. }), "got {err:?}");
+
+    let response = spawn.await.unwrap();
+    assert!(is_ok(&response), "the first answer stands: {response}");
+}
+
+#[tokio::test]
+async fn a_tool_call_resolved_in_window_prints_the_result() {
+    let rig = rig(&[long_turn()]);
+    let (sid, socket, token) = rig.start(create_spec("call a tool")).await;
+    rig.harness
+        .register_tools(&sid, "w1", vec![tool_spec("lookup", None)])
+        .await
+        .unwrap();
+
+    let invoke = tokio::spawn(call(
+        socket,
+        request("tool", &token, json!({"name": "lookup", "args": {"q": 7}})),
+    ));
+    let events = wait_until(&rig.store, &sid, |e| !callback_events(e).is_empty()).await;
+    let callback = callback_events(&events).pop().unwrap();
+    assert_eq!(callback.tool, "lookup");
+    assert_eq!(callback.agent_id, "a1");
+    assert_eq!(callback.args, json!({"q": 7}));
+
+    let resolution = rig
+        .harness
+        .tool_result(&callback.call_id, Ok(json!({"rows": 3})))
+        .await
+        .unwrap();
+    assert_eq!(resolution, PendingResolution::Blocking);
+    let response = invoke.await.unwrap();
+    assert!(is_ok(&response), "got {response}");
+    assert_eq!(response["data"]["result"], json!({"rows": 3}));
+}
+
+#[tokio::test]
+async fn a_detached_tool_call_injects_its_late_result() {
+    let mut spec = create_spec("slow tool");
+    spec.policies = policies(|p| {
+        p.question = Some(QuestionPolicy { block_s: 2 });
+        p.tool_timeout_s = 1000;
+    });
+    let rig = rig(&[
+        lines(&[sleep_line(500), final_line("called"), EXIT_OK.to_owned()]),
+        lines(&[final_line("resumed"), EXIT_OK.to_owned()]),
+    ]);
+    let (sid, socket, token) = rig.start(spec).await;
+    rig.harness
+        .register_tools(&sid, "w1", vec![tool_spec("lookup", None)])
+        .await
+        .unwrap();
+
+    let response = call(socket, request("tool", &token, json!({"name": "lookup"}))).await;
+    assert!(is_ok(&response), "got {response}");
+    let id = response["detached"].as_str().unwrap().to_owned();
+
+    wait_state(&rig.store, &sid, SessionState::Suspended).await;
+    let resolution = rig
+        .harness
+        .tool_result(&id, Ok(json!("done")))
+        .await
+        .unwrap();
+    assert_eq!(resolution, PendingResolution::Injected);
+    wait_until(&rig.store, &sid, |_| rig.engine.specs().len() == 2).await;
+    assert_eq!(
+        rig.engine.specs()[1].prompt,
+        format!("Result of tool call {id}: \"done\"")
+    );
+}
+
+#[tokio::test]
+async fn a_tool_error_result_is_an_error_line_and_a_duplicate_is_stale() {
+    let rig = rig(&[long_turn()]);
+    let (sid, socket, token) = rig.start(create_spec("failing tool")).await;
+    rig.harness
+        .register_tools(&sid, "w1", vec![tool_spec("lookup", None)])
+        .await
+        .unwrap();
+
+    let invoke = tokio::spawn(call(
+        socket,
+        request("tool", &token, json!({"name": "lookup"})),
+    ));
+    let events = wait_until(&rig.store, &sid, |e| !callback_events(e).is_empty()).await;
+    let id = callback_events(&events).pop().unwrap().call_id;
+
+    rig.harness
+        .tool_result(&id, Err("boom".to_owned()))
+        .await
+        .unwrap();
+    let response = invoke.await.unwrap();
+    assert_eq!(err_code(&response), "internal");
+    assert_eq!(err_message(&response), "boom");
+
+    let err = rig
+        .harness
+        .tool_result(&id, Ok(json!(1)))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AnswerError::Stale { .. }), "got {err:?}");
+    let err = rig
+        .harness
+        .tool_result("c9", Ok(json!(1)))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AnswerError::NotFound { .. }), "got {err:?}");
+}
+
+#[tokio::test]
+async fn the_tool_timeout_fails_a_blocked_call_with_an_error_line() {
+    let mut spec = create_spec("stuck tool");
+    spec.policies = policies(|p| {
+        p.question = Some(QuestionPolicy { block_s: 1000 });
+        p.tool_timeout_s = 2;
+    });
+    let rig = rig(&[long_turn()]);
+    let (sid, socket, token) = rig.start(spec).await;
+    rig.harness
+        .register_tools(&sid, "w1", vec![tool_spec("lookup", None)])
+        .await
+        .unwrap();
+
+    let response = call(socket, request("tool", &token, json!({"name": "lookup"}))).await;
+    assert_eq!(err_code(&response), "internal");
+    assert_eq!(err_message(&response), "tool call timed out");
+
+    let events = decode(&rig.store.events_after(&sid, 0).unwrap());
+    let id = callback_events(&events).pop().unwrap().call_id;
+    let err = rig
+        .harness
+        .tool_result(&id, Ok(json!(1)))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AnswerError::Stale { .. }), "got {err:?}");
+}
+
+#[tokio::test]
+async fn the_tool_timeout_fails_a_detached_call_into_an_injected_message() {
+    let mut spec = create_spec("stuck detached tool");
+    spec.policies = policies(|p| {
+        p.question = Some(QuestionPolicy { block_s: 1 });
+        p.tool_timeout_s = 10;
+    });
+    let rig = rig(&[
+        lines(&[sleep_line(500), final_line("called"), EXIT_OK.to_owned()]),
+        lines(&[final_line("resumed"), EXIT_OK.to_owned()]),
+    ]);
+    let (sid, socket, token) = rig.start(spec).await;
+    rig.harness
+        .register_tools(&sid, "w1", vec![tool_spec("lookup", None)])
+        .await
+        .unwrap();
+
+    let response = call(socket, request("tool", &token, json!({"name": "lookup"}))).await;
+    let id = response["detached"].as_str().unwrap().to_owned();
+
+    wait_until(&rig.store, &sid, |_| rig.engine.specs().len() == 2).await;
+    assert_eq!(
+        rig.engine.specs()[1].prompt,
+        format!("Result of tool call {id}: tool call timed out")
+    );
+}
+
+#[tokio::test]
+async fn a_gone_owners_grace_clock_caps_the_remaining_wait() {
+    let mut spec = create_spec("abandoned tool");
+    spec.policies = policies(|p| {
+        p.question = Some(QuestionPolicy { block_s: 1 });
+        // The invocation deadline alone would keep this pending for far
+        // longer than the test allows; only the grace clock can fail it
+        // in time.
+        p.tool_timeout_s = 1_000_000;
+        p.callback_grace_s = 5;
+    });
+    let rig = rig(&[
+        lines(&[sleep_line(500), final_line("called"), EXIT_OK.to_owned()]),
+        lines(&[final_line("resumed"), EXIT_OK.to_owned()]),
+    ]);
+    let (sid, socket, token) = rig.start(spec).await;
+    rig.harness
+        .register_tools(&sid, "w1", vec![tool_spec("lookup", None)])
+        .await
+        .unwrap();
+
+    let response = call(socket, request("tool", &token, json!({"name": "lookup"}))).await;
+    let id = response["detached"].as_str().unwrap().to_owned();
+    rig.harness.mark_owner_gone("w1");
+
+    wait_until(&rig.store, &sid, |_| rig.engine.specs().len() == 2).await;
+    assert_eq!(
+        rig.engine.specs()[1].prompt,
+        format!("Result of tool call {id}: tool call timed out")
+    );
+}
+
+#[tokio::test]
+async fn the_invocation_deadline_still_governs_while_the_owner_is_gone() {
+    let mut spec = create_spec("short tool, gone owner");
+    spec.policies = policies(|p| {
+        p.question = Some(QuestionPolicy { block_s: 1 });
+        // The grace clock alone would allow far more waiting than the
+        // test window; only the invocation deadline can fail it in time.
+        p.tool_timeout_s = 5;
+        p.callback_grace_s = 1_000_000;
+    });
+    let rig = rig(&[
+        lines(&[sleep_line(500), final_line("called"), EXIT_OK.to_owned()]),
+        lines(&[final_line("resumed"), EXIT_OK.to_owned()]),
+    ]);
+    let (sid, socket, token) = rig.start(spec).await;
+    rig.harness
+        .register_tools(&sid, "w1", vec![tool_spec("lookup", None)])
+        .await
+        .unwrap();
+
+    let response = call(socket, request("tool", &token, json!({"name": "lookup"}))).await;
+    let id = response["detached"].as_str().unwrap().to_owned();
+    rig.harness.mark_owner_gone("w1");
+
+    wait_until(&rig.store, &sid, |_| rig.engine.specs().len() == 2).await;
+    assert_eq!(
+        rig.engine.specs()[1].prompt,
+        format!("Result of tool call {id}: tool call timed out")
+    );
+}
+
+#[tokio::test]
+async fn re_registration_transfers_ownership_re_emits_and_cancels_the_grace_clock() {
+    let mut spec = create_spec("handover");
+    spec.policies = policies(|p| {
+        p.question = Some(QuestionPolicy { block_s: 1 });
+        p.tool_timeout_s = 1_000_000;
+        p.callback_grace_s = 50;
+    });
+    let rig = rig(&[long_turn()]);
+    let (sid, socket, token) = rig.start(spec).await;
+    rig.harness
+        .register_tools(&sid, "w1", vec![tool_spec("lookup", None)])
+        .await
+        .unwrap();
+
+    let response = call(socket, request("tool", &token, json!({"name": "lookup"}))).await;
+    let id = response["detached"].as_str().unwrap().to_owned();
+    rig.harness.mark_owner_gone("w1");
+
+    // The new owner re-registers before the grace clock fires: the
+    // pending call is announced again for it.
+    rig.harness
+        .register_tools(&sid, "w2", vec![tool_spec("lookup", None)])
+        .await
+        .unwrap();
+    let events = wait_until(&rig.store, &sid, |e| callback_events(e).len() == 2).await;
+    let announced = callback_events(&events);
+    assert_eq!(announced[0].call_id, id);
+    assert_eq!(announced[1].call_id, id);
+
+    // Well past the would-be grace deadline the call is still alive: the
+    // transfer cancelled the old owner's clock.
+    tokio::time::sleep(BLOCK_UNIT * 80).await;
+    let resolution = rig.harness.tool_result(&id, Ok(json!(1))).await.unwrap();
+    assert_eq!(resolution, PendingResolution::Injected);
+}
+
+#[tokio::test]
+async fn re_registration_replaces_the_spec() {
+    let rig = rig(&[long_turn()]);
+    let (sid, socket, token) = rig.start(create_spec("swap the gate")).await;
+    rig.harness
+        .register_tools(&sid, "w1", vec![tool_spec("lookup", Some(true))])
+        .await
+        .unwrap();
+    rig.harness
+        .register_tools(&sid, "w2", vec![tool_spec("lookup", None)])
+        .await
+        .unwrap();
+
+    // The replaced spec dropped ask-first: the call proceeds with no
+    // approval requested.
+    let invoke = tokio::spawn(call(
+        socket,
+        request("tool", &token, json!({"name": "lookup"})),
+    ));
+    let events = wait_until(&rig.store, &sid, |e| !callback_events(e).is_empty()).await;
+    assert!(approval_requests(&events).is_empty());
+    let id = callback_events(&events).pop().unwrap().call_id;
+    rig.harness.tool_result(&id, Ok(json!(2))).await.unwrap();
+    let response = invoke.await.unwrap();
+    assert_eq!(response["data"]["result"], 2);
+}
+
+#[tokio::test]
+async fn an_unknown_tool_is_not_found() {
+    let rig = rig(&[long_turn()]);
+    let (_, socket, token) = rig.start(create_spec("no tools")).await;
+
+    let response = call(socket, request("tool", &token, json!({"name": "nope"}))).await;
+    assert_eq!(err_code(&response), "not_found");
+    assert_eq!(err_message(&response), "no tool nope");
+}
+
+#[tokio::test]
+async fn an_ask_first_tool_call_passes_the_approval_gate() {
+    let mut spec = create_spec("guarded tool");
+    spec.policies = policies(|p| {
+        p.approval = Some(approval_policy(1000, ApprovalTimeout::Deny, &[]));
+    });
+    let rig = rig(&[long_turn()]);
+    let (sid, socket, token) = rig.start(spec).await;
+    rig.harness
+        .register_tools(&sid, "w1", vec![tool_spec("mutate", Some(true))])
+        .await
+        .unwrap();
+
+    let invoke = tokio::spawn(call(
+        socket.clone(),
+        request("tool", &token, json!({"name": "mutate", "args": {"id": 4}})),
+    ));
+    let events = wait_until(&rig.store, &sid, |e| !approval_requests(e).is_empty()).await;
+    let approval = approval_requests(&events).pop().unwrap();
+    assert_eq!(approval.op, "tool");
+    assert_eq!(approval.args, json!({"name": "mutate", "args": {"id": 4}}));
+    assert!(
+        callback_events(&events).is_empty(),
+        "no callback before the approval"
+    );
+
+    rig.harness
+        .answer_approval(&approval.approval_id, true, None)
+        .unwrap();
+    let events = wait_until(&rig.store, &sid, |e| !callback_events(e).is_empty()).await;
+    let id = callback_events(&events).pop().unwrap().call_id;
+    rig.harness.tool_result(&id, Ok(json!(42))).await.unwrap();
+    let response = invoke.await.unwrap();
+    assert!(is_ok(&response), "got {response}");
+    assert_eq!(response["data"]["result"], 42);
+
+    // A second call denied at the gate never reaches the tool.
+    let invoke = tokio::spawn(call(
+        socket,
+        request("tool", &token, json!({"name": "mutate"})),
+    ));
+    let events = wait_until(&rig.store, &sid, |e| approval_requests(e).len() == 2).await;
+    let approval = approval_requests(&events).pop().unwrap();
+    rig.harness
+        .answer_approval(&approval.approval_id, false, Some("not now"))
+        .unwrap();
+    let response = invoke.await.unwrap();
+    assert_eq!(err_code(&response), "denied");
+    assert_eq!(err_message(&response), "denied: not now");
+    let events = decode(&rig.store.events_after(&sid, 0).unwrap());
+    assert_eq!(callback_events(&events).len(), 1);
+}
+
+#[tokio::test]
+async fn stop_session_purges_tools_approvals_and_callbacks() {
+    let mut spec = create_spec("full teardown");
+    spec.policies = policies(|p| {
+        p.question = Some(QuestionPolicy { block_s: 1 });
+        p.approval = Some(approval_policy(1, ApprovalTimeout::Wait, &["spawn"]));
+        p.tool_timeout_s = 1_000_000;
+    });
+    let rig = rig(&[long_turn()]);
+    let (sid, socket, token) = rig.start(spec).await;
+    rig.harness
+        .register_tools(&sid, "w1", vec![tool_spec("lookup", None)])
+        .await
+        .unwrap();
+
+    let response = call(
+        socket.clone(),
+        request("tool", &token, json!({"name": "lookup"})),
+    )
+    .await;
+    let call_id = response["detached"].as_str().unwrap().to_owned();
+    let response = call(
+        socket,
+        request("spawn", &token, json!({"engine": "fake", "prompt": "x"})),
+    )
+    .await;
+    let approval_id = response["detached"].as_str().unwrap().to_owned();
+
+    rig.manager.kill(&sid).await.unwrap();
+    rig.harness.stop_session(&sid).await;
+
+    let err = rig
+        .harness
+        .tool_result(&call_id, Ok(json!(1)))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AnswerError::NotFound { .. }), "got {err:?}");
+    let err = rig
+        .harness
+        .answer_approval(&approval_id, true, None)
+        .unwrap_err();
+    assert!(matches!(err, AnswerError::NotFound { .. }), "got {err:?}");
+}
+
+#[tokio::test]
+async fn wait_polls_a_detached_tool_call_and_picks_up_its_late_result() {
+    let mut spec = create_spec("poll the tool");
+    spec.policies = policies(|p| {
+        p.question = Some(QuestionPolicy { block_s: 2 });
+        p.tool_timeout_s = 1000;
+    });
+    let rig = rig(&[long_turn()]);
+    let (sid, socket, token) = rig.start(spec).await;
+    rig.harness
+        .register_tools(&sid, "w1", vec![tool_spec("lookup", None)])
+        .await
+        .unwrap();
+
+    let response = call(
+        socket.clone(),
+        request("tool", &token, json!({"name": "lookup"})),
+    )
+    .await;
+    let id = response["detached"].as_str().unwrap().to_owned();
+
+    // Still unresolved: the wait times out into the notice again.
+    let response = call(
+        socket.clone(),
+        request("wait", &token, json!({"id": id, "timeout_s": 1})),
+    )
+    .await;
+    assert_eq!(response["detached"].as_str(), Some(id.as_str()));
+
+    rig.harness.tool_result(&id, Ok(json!(5))).await.unwrap();
+    let response = call(
+        socket.clone(),
+        request("wait", &token, json!({"id": id, "timeout_s": 1})),
+    )
+    .await;
+    assert!(is_ok(&response), "got {response}");
+    assert_eq!(response["data"]["result"], 5);
+
+    let response = call(socket, request("wait", &token, json!({"id": "x9"}))).await;
+    assert_eq!(err_code(&response), "not_found");
+    assert_eq!(err_message(&response), "no pending wait x9");
+}
+
+#[tokio::test]
+async fn a_stop_under_ask_mode_waits_for_approval() {
+    let mut spec = create_spec("gated stop");
+    spec.policies = policies(|p| {
+        p.approval = Some(approval_policy(1000, ApprovalTimeout::Deny, &["stop"]));
+    });
+    let rig = rig(&[long_turn(), long_turn()]);
+    let (sid, socket, token) = rig.start(spec).await;
+    rig.manager
+        .spawn_agent(
+            &sid,
+            "a1",
+            SpawnSpec {
+                engine: "fake".to_owned(),
+                model: Some("fake-1".to_owned()),
+                effort: None,
+                prompt: "run along".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let stop = tokio::spawn(call(
+        socket,
+        request("stop", &token, json!({"agent": "a2"})),
+    ));
+    let events = wait_until(&rig.store, &sid, |e| !approval_requests(e).is_empty()).await;
+    let approval = approval_requests(&events).pop().unwrap();
+    assert_eq!(approval.op, "stop");
+    assert_eq!(approval.args["agent"], "a2");
+
+    rig.harness
+        .answer_approval(&approval.approval_id, true, None)
+        .unwrap();
+    let response = stop.await.unwrap();
+    assert!(is_ok(&response), "got {response}");
+    wait_until(&rig.store, &sid, |events| {
+        events.iter().any(|e| {
+            matches!(
+                e,
+                Event::AgentFinished(f)
+                    if f.agent_id == "a2" && f.message.as_deref() == Some("stopped by agent a1")
+            )
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn approval_ops_outside_the_gateable_set_are_rejected_at_create() {
+    let rig = rig(&[]);
+    for op in ["agents", "bogus"] {
+        let mut spec = create_spec("bad policy");
+        spec.policies = policies(|p| {
+            p.approval = Some(approval_policy(120, ApprovalTimeout::Deny, &[op]));
+        });
+        let err = rig.manager.create_session(spec).await.unwrap_err();
+        assert!(
+            matches!(&err, SessionError::InvalidPolicy { detail }
+                if detail == &format!("operation {op} cannot be approval-gated")),
+            "got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn owner_returned_cancels_the_grace_clock() {
+    let mut spec = create_spec("owner comes back");
+    spec.policies = policies(|p| {
+        p.question = Some(QuestionPolicy { block_s: 1 });
+        p.tool_timeout_s = 1_000_000;
+        p.callback_grace_s = 50;
+    });
+    let rig = rig(&[long_turn()]);
+    let (sid, socket, token) = rig.start(spec).await;
+    rig.harness
+        .register_tools(&sid, "w1", vec![tool_spec("lookup", None)])
+        .await
+        .unwrap();
+
+    let response = call(socket, request("tool", &token, json!({"name": "lookup"}))).await;
+    let id = response["detached"].as_str().unwrap().to_owned();
+    rig.harness.mark_owner_gone("w1");
+    rig.harness.owner_returned("w1");
+
+    // Well past the would-be grace deadline the call is still alive.
+    tokio::time::sleep(BLOCK_UNIT * 80).await;
+    let resolution = rig.harness.tool_result(&id, Ok(json!(1))).await.unwrap();
+    assert_eq!(resolution, PendingResolution::Injected);
 }
