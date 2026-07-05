@@ -30,7 +30,7 @@ fn turn(engine_session: Option<&str>) -> TurnSpec {
 /// Turns the engine's [`ExecSpec`] into a runnable command, substituting
 /// the freshly built binary for the in-sandbox name.
 fn command_for(engine: &FakeEngine, spec: &TurnSpec) -> Command {
-    let ExecSpec::Sandbox { argv, env } = engine.turn_command(spec) else {
+    let ExecSpec::Sandbox { argv, env, .. } = engine.turn_command(spec) else {
         panic!("fake turns exec in the sandbox");
     };
     assert_eq!(argv[0], "ctx-fake-engine");

@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::sandbox::{ExecHandle, SandboxError};
 use crate::wire::Event;
 
 #[doc(hidden)]
@@ -104,7 +105,16 @@ pub trait Engine: Send + Sync {
 
 /// The seam engine health checks reach the session sandbox through. The
 /// sandbox driver provides its operations.
-pub trait Sandbox: Send + Sync {}
+#[async_trait]
+pub trait Sandbox: Send + Sync {
+    /// Runs one process in the sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the spec carries no process or the exec
+    /// cannot start.
+    async fn exec(&self, spec: &ExecSpec) -> Result<Box<dyn ExecHandle>, SandboxError>;
+}
 
 /// What one turn needs from an adapter.
 #[derive(Debug, Clone, PartialEq)]
@@ -129,6 +139,9 @@ pub enum ExecSpec {
     Sandbox {
         argv: Vec<String>,
         env: Vec<(String, String)>,
+        /// The working directory; the execution environment's default
+        /// when `None`.
+        cwd: Option<String>,
     },
     /// A turn the engine runs host-side with no sandbox process, for an
     /// engine that speaks provider APIs directly instead of wrapping a

@@ -70,6 +70,7 @@ impl Engine for ScriptEngine {
         ExecSpec::Sandbox {
             argv: vec!["ctx-fake-engine".to_owned()],
             env: vec![(SCRIPT_ENV.to_owned(), script)],
+            cwd: None,
         }
     }
 

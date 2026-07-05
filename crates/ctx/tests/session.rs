@@ -72,6 +72,7 @@ impl Engine for ScriptEngine {
         ExecSpec::Sandbox {
             argv,
             env: vec![(SCRIPT_ENV.to_owned(), script)],
+            cwd: None,
         }
     }
 

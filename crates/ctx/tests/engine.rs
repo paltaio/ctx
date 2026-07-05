@@ -102,7 +102,7 @@ fn unknown_stream_records_degrade_to_log_events() {
 fn a_resume_spec_produces_the_resume_exec() {
     let engine = FakeEngine::new("{\"exit\":\"completed\"}\n");
 
-    let ExecSpec::Sandbox { argv, env } = engine.turn_command(&turn(None)) else {
+    let ExecSpec::Sandbox { argv, env, .. } = engine.turn_command(&turn(None)) else {
         panic!("fake turns exec in the sandbox");
     };
     assert_eq!(argv, vec!["ctx-fake-engine"]);
@@ -114,7 +114,7 @@ fn a_resume_spec_produces_the_resume_exec() {
         )]
     );
 
-    let ExecSpec::Sandbox { argv, env } = engine.turn_command(&turn(Some("es-9"))) else {
+    let ExecSpec::Sandbox { argv, env, .. } = engine.turn_command(&turn(Some("es-9"))) else {
         panic!("fake turns exec in the sandbox");
     };
     assert_eq!(argv, vec!["ctx-fake-engine", "--resume", "es-9"]);

@@ -91,7 +91,7 @@ impl LocalProcessRunner {
 #[async_trait]
 impl ProcessRunner for LocalProcessRunner {
     async fn spawn(&self, spec: &ExecSpec) -> Result<Box<dyn RunningProcess>, ProcessError> {
-        let ExecSpec::Sandbox { argv, env } = spec else {
+        let ExecSpec::Sandbox { argv, env, cwd } = spec else {
             return Err(ProcessError::NoProcess);
         };
         let Some(argv0) = argv.first() else {
@@ -101,7 +101,11 @@ impl ProcessRunner for LocalProcessRunner {
             Some(dir) if !argv0.contains('/') => dir.join(argv0),
             _ => PathBuf::from(argv0),
         };
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        if let Some(dir) = cwd {
+            command.current_dir(dir);
+        }
+        let mut child = command
             .args(&argv[1..])
             .envs(env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null())

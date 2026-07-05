@@ -4,6 +4,7 @@ members = ["crates/ctx", "crates/ctx-fake-engine", "crates/ctx-shim"]
 
 [workspace.dependencies]
 async-trait = "0.1.89"
+bollard = "0.21.0"
 futures-util = { version = "0.3.32", default-features = false, features = ["sink"] }
 getrandom = "0.4.3"
 jsonschema = { version = "0.46.9", default-features = false }

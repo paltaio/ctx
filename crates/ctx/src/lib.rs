@@ -5,6 +5,8 @@ pub(crate) mod egress;
 pub mod engine;
 #[doc(hidden)]
 pub mod harness;
+#[doc(hidden)]
+pub mod sandbox;
 pub mod server;
 #[doc(hidden)]
 pub mod session;

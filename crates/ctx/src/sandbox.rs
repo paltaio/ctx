@@ -1,0 +1,204 @@
+//! The sandbox seam: one container per session, created, execed into, and
+//! destroyed through a driver trait so alternative isolation backends can
+//! carry the same session logic.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+
+use crate::engine::{self, ExecSpec};
+
+mod docker;
+
+pub use docker::DockerDriver;
+
+/// The container label carrying the owning session's id.
+pub const SESSION_LABEL: &str = "ctx.session";
+
+/// The container label carrying the sandbox-relevant config hash.
+pub const STATE_LABEL: &str = "ctx.state";
+
+/// A failure in a sandbox operation.
+#[derive(Debug, thiserror::Error)]
+pub enum SandboxError {
+    #[error("exec spec has no process to run")]
+    NoProcess,
+    #[error("exec attached without an output stream")]
+    Detached,
+    #[error("exec exit code unavailable")]
+    NoExitCode,
+    #[error("docker engine api error")]
+    Api(#[from] bollard::errors::Error),
+}
+
+/// Names one created sandbox container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxId(String);
+
+impl SandboxId {
+    /// Wraps a container id.
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    /// The container id as a string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// How a bind mount is mounted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountMode {
+    ReadOnly,
+    ReadWrite,
+}
+
+/// One host path bind-mounted into the sandbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindMount {
+    pub host: PathBuf,
+    pub container: String,
+    pub mode: MountMode,
+}
+
+/// What a session's container is created from. The driver mounts exactly
+/// what the spec lists; composing the mount table is the caller's job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxSpec {
+    pub image: String,
+    /// The owning session's id, stamped as the `ctx.session` label.
+    pub session: String,
+    /// The sandbox-relevant config hash, stamped as the `ctx.state` label.
+    pub state_hash: String,
+    /// The container's pid 1.
+    pub command: Vec<String>,
+    pub mounts: Vec<BindMount>,
+    pub memory_mib: u32,
+    pub pids: u32,
+    /// Labels stamped in addition to `ctx.session` and `ctx.state`.
+    pub extra_labels: Vec<(String, String)>,
+}
+
+impl SandboxSpec {
+    /// A spec with the default pid 1 (`ctx-shim init`), resource limits
+    /// (2048 MiB memory, 512 pids), and no mounts.
+    pub fn new(
+        image: impl Into<String>,
+        session: impl Into<String>,
+        state_hash: impl Into<String>,
+    ) -> Self {
+        Self {
+            image: image.into(),
+            session: session.into(),
+            state_hash: state_hash.into(),
+            command: vec!["ctx-shim".to_owned(), "init".to_owned()],
+            mounts: Vec::new(),
+            memory_mib: 2048,
+            pids: 512,
+            extra_labels: Vec::new(),
+        }
+    }
+}
+
+/// One labeled container, as orphan reconciliation sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxInfo {
+    pub id: SandboxId,
+    /// The `ctx.session` label value.
+    pub session: Option<String>,
+    pub running: bool,
+}
+
+/// Creates and drives session sandboxes.
+#[async_trait]
+pub trait SandboxDriver: Send + Sync {
+    /// Creates and starts a labeled container.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the container cannot be created or started.
+    async fn create(&self, spec: &SandboxSpec) -> Result<SandboxId, SandboxError>;
+
+    /// Runs one process in the container.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the spec carries no process or the exec
+    /// cannot start.
+    async fn exec(&self, id: &SandboxId, e: &ExecSpec)
+    -> Result<Box<dyn ExecHandle>, SandboxError>;
+
+    /// Force-removes the container. Containers are disposable: durable
+    /// state lives on host mounts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when removal fails.
+    async fn destroy(&self, id: &SandboxId) -> Result<(), SandboxError>;
+
+    /// The containers matching a label filter (e.g. `ctx.session=abc`),
+    /// running or exited.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the daemon cannot be queried.
+    async fn list(&self, label_filter: &str) -> Result<Vec<SandboxInfo>, SandboxError>;
+}
+
+/// One live exec: streamed output, an exit code, and escalating kill.
+#[async_trait]
+pub trait ExecHandle: Send {
+    /// The next output chunk, or `None` at EOF. Cancel-safe.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when reading the stream fails.
+    async fn next_chunk(&mut self) -> Result<Option<ExecChunk>, SandboxError>;
+
+    /// Waits for the process to exit and returns its exit code. Unread
+    /// output is drained and discarded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the exec cannot be inspected.
+    async fn wait(&mut self) -> Result<i64, SandboxError>;
+
+    /// Terminates the process: SIGTERM, then SIGKILL after a grace period.
+    async fn kill(&mut self);
+}
+
+/// A piece of exec output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecChunk {
+    pub stream: ExecStream,
+    pub bytes: Vec<u8>,
+}
+
+/// Which stream an output chunk came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecStream {
+    Stdout,
+    Stderr,
+}
+
+/// One created sandbox bound to its driver: the engine-facing view.
+pub struct DriverSandbox {
+    driver: Arc<dyn SandboxDriver>,
+    id: SandboxId,
+}
+
+impl DriverSandbox {
+    /// Binds a created sandbox to the driver that owns it.
+    pub fn new(driver: Arc<dyn SandboxDriver>, id: SandboxId) -> Self {
+        Self { driver, id }
+    }
+}
+
+#[async_trait]
+impl engine::Sandbox for DriverSandbox {
+    async fn exec(&self, spec: &ExecSpec) -> Result<Box<dyn ExecHandle>, SandboxError> {
+        self.driver.exec(&self.id, spec).await
+    }
+}

@@ -71,6 +71,7 @@ impl Engine for FakeEngine {
         ExecSpec::Sandbox {
             argv,
             env: vec![(SCRIPT_ENV.to_owned(), self.script.clone())],
+            cwd: None,
         }
     }
 
