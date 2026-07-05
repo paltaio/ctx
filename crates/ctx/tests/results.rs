@@ -4,125 +4,29 @@
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use async_trait::async_trait;
-use ctx::engine::fake::{FakeParser, SCRIPT_ENV};
-use ctx::engine::{
-    AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx, LoginFlow,
-    ModelInfo, Profile, Sandbox, TurnParser, TurnSpec, UsageInfo,
-};
-use ctx::harness::{FETCH_BODY_CAP, FETCH_INJECT_CAP, HarnessConfig, HarnessServer};
-use ctx::server::EventHub;
-use ctx::session::{
-    LocalProcessRunner, ManagerConfig, ProcessRunner, SessionError, SessionManager, SpawnSpec,
-};
-use ctx::store::{FsStore, Store};
+use ctx::harness::{FETCH_BODY_CAP, FETCH_INJECT_CAP, HarnessConfig};
+use ctx::session::{ManagerConfig, SessionError, SpawnSpec};
+use ctx::store::Store;
 use ctx::wire::{
-    ApprovalMode, ApprovalPolicy, ApprovalRequested, ApprovalTimeout, Caps, Event, EventFrame,
-    Policies, SessionCreate, SessionState, ToolFinished, ToolStarted,
+    ApprovalMode, ApprovalPolicy, ApprovalRequested, ApprovalTimeout, Caps, Event, Policies,
+    SessionState, ToolFinished, ToolStarted,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
-/// An engine whose turns play queued scripts through the fake engine CLI,
-/// recording every [`TurnSpec`] it is asked to run.
-struct ScriptEngine {
-    scripts: Mutex<VecDeque<String>>,
-    specs: Mutex<Vec<TurnSpec>>,
-}
-
-impl ScriptEngine {
-    fn new(scripts: &[String]) -> Arc<Self> {
-        Arc::new(Self {
-            scripts: Mutex::new(scripts.iter().cloned().collect()),
-            specs: Mutex::new(Vec::new()),
-        })
-    }
-
-    fn specs(&self) -> Vec<TurnSpec> {
-        self.specs.lock().unwrap().clone()
-    }
-}
-
-#[async_trait]
-impl Engine for ScriptEngine {
-    fn id(&self) -> EngineId {
-        EngineId::new("fake")
-    }
-
-    fn provider_domains(&self) -> Vec<String> {
-        vec!["127.0.0.1".to_owned()]
-    }
-
-    fn turn_command(&self, t: &TurnSpec) -> ExecSpec {
-        self.specs.lock().unwrap().push(t.clone());
-        let script = self
-            .scripts
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_else(|| lines(&[EXIT_OK]));
-        ExecSpec::Sandbox {
-            argv: vec!["ctx-fake-engine".to_owned()],
-            env: vec![(SCRIPT_ENV.to_owned(), script)],
-            cwd: None,
-            stdin: None,
-        }
-    }
-
-    fn parser(&self) -> Box<dyn TurnParser> {
-        Box::new(FakeParser::default())
-    }
-
-    async fn login(&self, _l: LoginCtx<'_>) -> Result<LoginFlow, EngineError> {
-        Err(EngineError::Unsupported {
-            op: "login".to_owned(),
-        })
-    }
-
-    async fn auth_status(&self, _p: &Profile) -> Result<AuthStatus, EngineError> {
-        Ok(AuthStatus::Authenticated)
-    }
-
-    async fn models(&self) -> Result<Vec<ModelInfo>, EngineError> {
-        Ok(Vec::new())
-    }
-
-    async fn usage(&self, _p: &Profile) -> Result<UsageInfo, EngineError> {
-        Ok(UsageInfo::default())
-    }
-
-    async fn health(&self, _s: &dyn Sandbox) -> Result<HealthReport, EngineError> {
-        Ok(HealthReport {
-            ok: true,
-            detail: None,
-        })
-    }
-}
-
-/// The workspace binary directory the test executable was built into.
-fn bin_dir() -> PathBuf {
-    let mut dir = std::env::current_exe().unwrap();
-    dir.pop();
-    dir.pop();
-    dir
-}
-
-struct Rig {
-    manager: Arc<SessionManager>,
-    harness: Arc<HarnessServer>,
-    store: Arc<FsStore>,
-    engine: Arc<ScriptEngine>,
-    _dir: tempfile::TempDir,
-}
-
-/// One policy second in test blocking windows.
-const BLOCK_UNIT: Duration = Duration::from_millis(20);
+#[path = "common/fake.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_fake;
+use common_fake::{
+    BLOCK_UNIT, EXIT_OK, Rig, ScriptEngine, create_spec, decode, final_line, lines, long_turn,
+    sleep_line, slow_turn, wait_state, wait_until,
+};
 
 fn rig(scripts: &[String]) -> Rig {
     rig_with(
@@ -135,57 +39,13 @@ fn rig(scripts: &[String]) -> Rig {
 }
 
 fn rig_with(scripts: &[String], config: HarnessConfig) -> Rig {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(FsStore::open(dir.path()).unwrap());
-    let engine = ScriptEngine::new(scripts);
-    let manager = Arc::new(SessionManager::new(
-        Arc::clone(&store) as Arc<dyn Store>,
-        Arc::new(EventHub::default()),
-        Arc::new(LocalProcessRunner::with_bin_dir(bin_dir())) as Arc<dyn ProcessRunner>,
+    // 127.0.0.1 is the fake engine's provider domain, so fetch tests
+    // reach local servers through the allowlist.
+    common_fake::rig_with(
+        ScriptEngine::configured("fake", &["127.0.0.1"], scripts),
         ManagerConfig::default(),
-    ));
-    manager.register_engine(Arc::clone(&engine) as Arc<dyn Engine>);
-    let harness = Arc::new(HarnessServer::new(
-        Arc::clone(&manager),
-        Arc::clone(&store) as Arc<dyn Store>,
         config,
-    ));
-    Rig {
-        manager,
-        harness,
-        store,
-        engine,
-        _dir: dir,
-    }
-}
-
-impl Rig {
-    /// Creates a session, waits for its first turn, binds its harness
-    /// socket, and returns the session id, socket path, and root token.
-    async fn start(&self, spec: SessionCreate) -> (String, PathBuf, String) {
-        let sid = self.manager.create_session(spec).await.unwrap();
-        wait_state(&self.store, &sid, SessionState::Running).await;
-        let socket = self.harness.serve_session(&sid).await.unwrap();
-        let token = self.manager.agent_token(&sid, "a1").unwrap();
-        (sid, socket, token)
-    }
-}
-
-fn create_spec(prompt: &str) -> SessionCreate {
-    SessionCreate {
-        engine: "fake".to_owned(),
-        model: Some("fake-1".to_owned()),
-        prompt: prompt.to_owned(),
-        profiles: BTreeMap::from([("fake".to_owned(), "default".to_owned())]),
-        workspace: None,
-        caps: None,
-        policies: None,
-        deltas: None,
-        result_schema: None,
-        egress_extra: None,
-        system_prompt_extra: None,
-        context: None,
-    }
+    )
 }
 
 /// A schema demanding exactly `{"ok": <bool>}`.
@@ -196,37 +56,6 @@ fn ok_schema() -> Value {
         "required": ["ok"],
         "additionalProperties": false,
     })
-}
-
-// Script building. One line per record, played by ctx-fake-engine.
-
-const EXIT_OK: &str = r#"{"exit":"completed"}"#;
-
-fn lines<T: AsRef<str>>(parts: &[T]) -> String {
-    let mut script = parts
-        .iter()
-        .map(AsRef::as_ref)
-        .collect::<Vec<_>>()
-        .join("\n");
-    script.push('\n');
-    script
-}
-
-fn final_line(text: &str) -> String {
-    format!(r#"{{"final":"{text}"}}"#)
-}
-
-fn sleep_line(ms: u64) -> String {
-    format!("#sleep {ms}")
-}
-
-fn long_turn() -> String {
-    lines(&[sleep_line(30_000), EXIT_OK.to_owned()])
-}
-
-/// A turn that idles long enough for helper calls, then ends cleanly.
-fn slow_turn(text: &str) -> String {
-    lines(&[sleep_line(800), final_line(text), EXIT_OK.to_owned()])
 }
 
 // Raw JSONL clients.
@@ -267,39 +96,6 @@ fn err_message(response: &Value) -> &str {
 }
 
 // Event log inspection.
-
-fn decode(frames: &[EventFrame]) -> Vec<Event> {
-    frames
-        .iter()
-        .map(|f| Event::decode(&f.r#type, &f.data).unwrap())
-        .collect()
-}
-
-/// Polls the persisted log until the predicate holds, returning the
-/// decoded events; panics after ten seconds.
-async fn wait_until(store: &FsStore, sid: &str, pred: impl Fn(&[Event]) -> bool) -> Vec<Event> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let events = decode(&store.events_after(sid, 0).unwrap());
-        if pred(&events) {
-            return events;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting on the event log; got: {events:#?}"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-}
-
-async fn wait_state(store: &FsStore, sid: &str, state: SessionState) -> Vec<Event> {
-    wait_until(store, sid, |events| {
-        events
-            .iter()
-            .any(|e| matches!(e, Event::SessionState(s) if s.state == state))
-    })
-    .await
-}
 
 fn session_result(events: &[Event]) -> Option<(String, Option<Value>)> {
     events.iter().find_map(|e| match e {

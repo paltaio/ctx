@@ -16,6 +16,7 @@ fn turn(engine_session: Option<&str>) -> TurnSpec {
         effort: None,
         max_turns: None,
         max_budget_usd: None,
+        prologue: None,
     }
 }
 

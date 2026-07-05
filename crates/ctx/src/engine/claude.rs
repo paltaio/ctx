@@ -103,6 +103,10 @@ impl Engine for ClaudeEngine {
             argv.push("--effort".to_owned());
             argv.push(effort.clone());
         }
+        if let Some(prologue) = &t.prologue {
+            argv.push("--append-system-prompt".to_owned());
+            argv.push(prologue.clone());
+        }
         if let Some(max_turns) = t.max_turns {
             argv.push("--max-turns".to_owned());
             argv.push(max_turns.to_string());

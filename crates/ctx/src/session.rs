@@ -20,12 +20,16 @@ use crate::egress::EgressPolicy;
 use crate::engine::Engine;
 use crate::server::EventHub;
 use crate::store::{SessionMeta, Store, StoreError};
-use crate::wire::{Policies, SessionCreate, SessionState};
+use crate::wire::{Policies, SessionCreate, SessionState, ToolSpec};
 
+mod locks;
+mod prologue;
 mod runner;
 mod task;
 
-pub use runner::{LocalProcessRunner, ProcessError, ProcessRunner, RunningProcess};
+pub use runner::{
+    LocalProcessRunner, ProcessError, ProcessRunner, RunningProcess, SandboxProcessRunner,
+};
 
 use task::{Cmd, SessionSeed};
 
@@ -694,6 +698,21 @@ impl SessionManager {
             reply,
         })
         .await
+    }
+
+    /// Records the session's registered callback tools, upserted by
+    /// name, so turn prologues list them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session.
+    pub(crate) async fn register_session_tools(
+        &self,
+        sid: &str,
+        specs: Vec<ToolSpec>,
+    ) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::SetTools { specs, reply })
+            .await
     }
 
     /// Resolves an agent token to its session and agent ids.

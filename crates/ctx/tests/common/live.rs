@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::panic::AssertUnwindSafe;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ctx::egress::EgressPolicy;
@@ -63,7 +63,7 @@ fn session_meta(prompt: &str, profiles: &BTreeMap<String, String>) -> SessionMet
 }
 
 /// Polls until the shim's net bridge accepts connections.
-fn bridge_wait_exec() -> ExecSpec {
+pub(crate) fn bridge_wait_exec() -> ExecSpec {
     ExecSpec::Sandbox {
         argv: vec![
             "bash".to_owned(),
@@ -80,7 +80,8 @@ fn bridge_wait_exec() -> ExecSpec {
     }
 }
 
-async fn create(prompt: &str) -> LiveSession {
+/// Builds the shim and the dedicated test image tag.
+pub(crate) async fn build_test_image() {
     let shim = build_shim();
     let builder = ImageBuilder::connect().expect("the daemon endpoint should parse");
     builder
@@ -94,10 +95,54 @@ async fn create(prompt: &str) -> LiveSession {
         )
         .await
         .expect("the image should build");
+}
 
+/// Creates a state dir holding a seeded default claude profile,
+/// returning the dir and the profile directory.
+pub(crate) fn seed_state() -> (tempfile::TempDir, PathBuf) {
     let state = tempfile::tempdir().unwrap();
     let profile = profiles::ensure(state.path(), "claude", "default").unwrap();
     seed_claude_credentials(&profile.dir);
+    (state, profile.dir)
+}
+
+/// Restricts the run dir to its owner and binds the session's egress
+/// proxy socket inside it.
+pub(crate) async fn serve_proxy(proxy: &Arc<EgressProxy>, sid: &str, run_dir: &Path) {
+    // The production scheme: world-connectable sockets confined by an
+    // owner-only run dir.
+    fs::set_permissions(run_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    proxy
+        .serve_session(
+            sid,
+            run_dir,
+            EgressPolicy::new(ClaudeEngine::new().provider_domains()),
+        )
+        .await
+        .unwrap();
+}
+
+/// Creates and starts a test-labeled sandbox wired with the session's
+/// profile mounts.
+pub(crate) async fn create_sandbox(
+    driver: &DockerDriver,
+    state: &Path,
+    sid: &str,
+    profile_map: &BTreeMap<String, String>,
+) -> SandboxId {
+    let mut spec = SandboxSpec::new(TEST_TAG, sid, "test-state");
+    spec.extra_labels
+        .push(("ctx.test".to_owned(), "1".to_owned()));
+    spec.mounts = profiles::session_mounts(state, sid, profile_map).unwrap();
+    driver
+        .create(&spec)
+        .await
+        .expect("the sandbox should create and start")
+}
+
+async fn create(prompt: &str) -> LiveSession {
+    build_test_image().await;
+    let (state, profile_dir) = seed_state();
 
     let profile_map = BTreeMap::from([("claude".to_owned(), "default".to_owned())]);
     let sid = test_sid();
@@ -106,33 +151,16 @@ async fn create(prompt: &str) -> LiveSession {
         .create_session(&sid, &session_meta(prompt, &profile_map))
         .unwrap();
     let run_dir = store.run_dir(&sid).unwrap();
-    // The production scheme: a world-connectable socket confined by an
-    // owner-only run dir.
-    fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
     let proxy = Arc::new(EgressProxy::new());
-    proxy
-        .serve_session(
-            &sid,
-            &run_dir,
-            EgressPolicy::new(ClaudeEngine::new().provider_domains()),
-        )
-        .await
-        .unwrap();
+    serve_proxy(&proxy, &sid, &run_dir).await;
 
     let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
-    let mut spec = SandboxSpec::new(TEST_TAG, &sid, "test-state");
-    spec.extra_labels
-        .push(("ctx.test".to_owned(), "1".to_owned()));
-    spec.mounts = profiles::session_mounts(state.path(), &sid, &profile_map).unwrap();
-    let sandbox = driver
-        .create(&spec)
-        .await
-        .expect("the sandbox should create and start");
+    let sandbox = create_sandbox(&driver, state.path(), &sid, &profile_map).await;
 
     LiveSession {
         state,
-        profile_dir: profile.dir,
+        profile_dir,
         sid,
         driver,
         sandbox,

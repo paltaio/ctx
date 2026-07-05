@@ -131,6 +131,9 @@ pub struct TurnSpec {
     pub max_turns: Option<u32>,
     /// The agent's remaining budget allowance in USD, when capped.
     pub max_budget_usd: Option<f64>,
+    /// The harness prologue, appended to the engine's system-prompt
+    /// surface.
+    pub prologue: Option<String>,
 }
 
 /// How a turn executes.

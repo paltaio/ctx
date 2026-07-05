@@ -19,6 +19,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -269,6 +270,12 @@ impl HarnessServer {
             return Err(bind(e));
         }
         let listener = UnixListener::bind(&socket).map_err(bind)?;
+        // Rootless uid remapping presents the socket to the sandbox's
+        // non-root user as a foreign uid, so it must be world-connectable;
+        // host-side access stays confined by the run directory.
+        tokio::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666))
+            .await
+            .map_err(bind)?;
         let cancel = self.cancel.child_token();
         self.listeners().insert(
             sid.to_owned(),
@@ -520,8 +527,11 @@ impl HarnessServer {
         owner: &str,
         specs: Vec<ToolSpec>,
     ) -> Result<(), SessionError> {
-        // Also the session existence check.
-        let _ = self.manager.session_policies(sid).await?;
+        // The session task's copy feeds turn prologues; this call is also
+        // the session existence check.
+        self.manager
+            .register_session_tools(sid, specs.clone())
+            .await?;
         let reemits: Vec<(String, String, String, Value)> = {
             let mut tools = self.tools();
             let callbacks = self.callbacks();

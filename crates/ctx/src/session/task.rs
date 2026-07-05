@@ -14,15 +14,15 @@ use tokio_util::sync::CancellationToken;
 use super::runner::ProcessRunner;
 use super::{
     AGENT_TOKEN_ENV, AgentInfo, AgentTokens, AskSpec, ManagerConfig, PendingKind,
-    PendingResolution, SessionError, SpawnSpec,
+    PendingResolution, SessionError, SpawnSpec, locks, prologue,
 };
 use crate::engine::{Engine, ExecSpec, TurnEnd, TurnOutcome, TurnParser, TurnSpec};
 use crate::server::EventHub;
 use crate::store::{AgentMeta, RawTurn, SessionMeta, Store, StoreError};
 use crate::wire::{
-    AgentFinished, AgentStarted, AgentStatus, ApprovalRequested, EngineAttempt, Event, Log, Notify,
-    Policies, QuestionAsked, SessionCreate, SessionResult, SessionState, SessionStateChange,
-    ToolCallback, ToolFinished, ToolStarted, Usage,
+    AgentFinished, AgentStarted, AgentStatus, ApprovalRequested, EngineAttempt, Event,
+    LockConflict, Log, Notify, Policies, QuestionAsked, SessionCreate, SessionResult, SessionState,
+    SessionStateChange, ToolCallback, ToolFinished, ToolSpec, ToolStarted, Usage,
 };
 
 /// The root agent's id; agents are numbered in spawn order.
@@ -145,6 +145,10 @@ pub(super) enum Cmd {
         answer: String,
         reply: Reply<PendingResolution>,
     },
+    SetTools {
+        specs: Vec<ToolSpec>,
+        reply: Reply<()>,
+    },
 }
 
 /// Everything a new session task starts from.
@@ -246,6 +250,11 @@ struct SessionTask {
     state: SessionState,
     agents: HashMap<String, Agent>,
     pendings: HashMap<String, Pending>,
+    /// The advisory lock map: canonical written path -> last writing
+    /// agent.
+    locks: HashMap<String, String>,
+    /// Registered callback tools, by name; listed in turn prologues.
+    tools: BTreeMap<String, ToolSpec>,
     /// Completion armed by a validated result; carries the payload for
     /// `session.result`.
     armed: Option<ArmedResult>,
@@ -298,6 +307,8 @@ pub(super) async fn run(seed: SessionSeed) {
         state: SessionState::Created,
         agents: HashMap::new(),
         pendings: HashMap::new(),
+        locks: HashMap::new(),
+        tools: BTreeMap::new(),
         armed: None,
         invalid_submits: 0,
         nudged: false,
@@ -649,6 +660,12 @@ impl SessionTask {
             Cmd::ResolvePending { id, answer, reply } => {
                 let result = self.handle_resolve_pending(&id, &answer).await;
                 let _ = reply.send(result);
+            }
+            Cmd::SetTools { specs, reply } => {
+                for spec in specs {
+                    self.tools.insert(spec.name.clone(), spec);
+                }
+                let _ = reply.send(Ok(()));
             }
         }
     }
@@ -1237,7 +1254,12 @@ impl SessionTask {
                     return;
                 }
                 for event in events {
-                    self.emit(attribute(event, &agent)).await;
+                    let event = attribute(event, &agent);
+                    let written = locks::written_path(&event);
+                    self.emit(event).await;
+                    if let Some(path) = written {
+                        self.observe_write(&agent, path).await;
+                    }
                 }
             }
             TurnMsg::Ended { agent, ended } => {
@@ -1303,6 +1325,41 @@ impl SessionTask {
             }
         }
         self.sync_meta().await;
+    }
+
+    /// Records a file write in the session's advisory lock map. Writing a
+    /// path another live agent wrote earlier in the session emits
+    /// `lock.conflict` and queues a warning for the next turn of both
+    /// agents; nothing blocks, and the writer becomes the path's last
+    /// writer either way.
+    async fn observe_write(&mut self, writer: &str, path: String) {
+        let holder = self.locks.insert(path.clone(), writer.to_owned());
+        let Some(holder) = holder else { return };
+        if holder == writer || !self.agents.get(&holder).is_some_and(Agent::live) {
+            return;
+        }
+        self.emit(Event::LockConflict(LockConflict {
+            agent_id: writer.to_owned(),
+            path: path.clone(),
+            holder_agent: holder.clone(),
+        }))
+        .await;
+        self.inject(
+            writer,
+            format!(
+                "Advisory lock conflict: you wrote {path}, which agent {holder} wrote earlier \
+                 in this session. Coordinate with it before editing that file further."
+            ),
+        );
+        self.inject(
+            &holder,
+            format!(
+                "Advisory lock conflict: agent {writer} wrote {path}, which you wrote earlier \
+                 in this session. Coordinate with it before editing that file further."
+            ),
+        );
+        self.pump().await;
+        self.recompute("lock conflict observed").await;
     }
 
     /// Records what a turn's stream reported: the engine session id, the
@@ -1536,6 +1593,32 @@ impl SessionTask {
     /// remaining allowances, opens the raw log, and spawns the turn task.
     async fn start_turn(&mut self, id: &str, prompt: String) {
         let caps = self.meta.config.caps.clone().unwrap_or_default();
+        let prologue = {
+            let Some(agent) = self.agents.get(id) else {
+                return;
+            };
+            let live = u32::try_from(self.agents.values().filter(|a| a.live()).count())
+                .unwrap_or(u32::MAX);
+            prologue::build(&prologue::PrologueInput {
+                engines: self
+                    .meta
+                    .config
+                    .profiles
+                    .keys()
+                    .map(String::as_str)
+                    .collect(),
+                spawns_left: caps.max_total_spawns.saturating_sub(self.total_spawns),
+                live_slots_left: caps.max_live_agents.saturating_sub(live),
+                depth_left: caps.max_depth.saturating_sub(agent.depth),
+                tools: &self.tools,
+                result_schema: if id == ROOT_AGENT {
+                    self.meta.config.result_schema.as_ref()
+                } else {
+                    None
+                },
+                extra: self.meta.config.system_prompt_extra.as_deref(),
+            })
+        };
         let (engine, exec) = {
             let Some(agent) = self.agents.get_mut(id) else {
                 return;
@@ -1551,6 +1634,7 @@ impl SessionTask {
                 max_budget_usd: caps
                     .max_budget_usd
                     .map(|budget| (budget - agent.spent_usd).max(0.0)),
+                prologue: Some(prologue),
             };
             agent.turns_used += 1;
             let mut exec = agent.engine.turn_command(&spec);

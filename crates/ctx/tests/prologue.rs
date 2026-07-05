@@ -1,0 +1,199 @@
+//! Prologue assembly against the fake engine: every turn's [`TurnSpec`]
+//! carries the harness prologue, sections appear and disappear with the
+//! session config, and remaining caps track usage.
+
+#![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
+
+use std::time::Duration;
+
+use ctx::engine::TurnSpec;
+use ctx::wire::{Caps, SessionState, ToolSpec};
+use serde_json::json;
+
+#[path = "common/fake.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_fake;
+use common_fake::{
+    EXIT_OK, Rig, create_spec, final_line, lines, rig, sleep_line, slow_turn, spawn_spec,
+    wait_state,
+};
+
+/// Waits until the engine has been asked to run `n` turns, then returns
+/// the recorded specs.
+async fn wait_specs(rig: &Rig, n: usize) -> Vec<TurnSpec> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let specs = rig.engine.specs();
+        if specs.len() >= n {
+            return specs;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {n} turns; got {}",
+            specs.len()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn every_turn_carries_the_harness_prologue() {
+    let rig = rig(&[lines(&[final_line("done"), EXIT_OK.to_owned()])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("do it"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let specs = rig.engine.specs();
+    let prologue = specs[0].prologue.as_deref().expect("a prologue is set");
+    assert!(prologue.contains("/workspace"));
+    for op in [
+        "ctx ask",
+        "ctx notify",
+        "ctx spawn",
+        "ctx send",
+        "ctx agents",
+        "ctx stop",
+        "ctx fetch",
+        "ctx result",
+        "ctx tool",
+        "ctx wait",
+    ] {
+        assert!(prologue.contains(&format!("`{op}")), "missing {op} usage");
+    }
+    assert!(prologue.contains("engines available: fake"));
+    assert!(
+        prologue.contains("Remaining caps: 20 spawns, 4 live agent slots, depth 3 below you"),
+        "default caps: {prologue}"
+    );
+    assert!(
+        prologue.contains("partition the files"),
+        "parallel-edit etiquette is stated"
+    );
+    assert!(
+        !prologue.contains("Registered tools"),
+        "no tool section without registrations"
+    );
+    assert!(
+        !prologue.contains("Result contract"),
+        "no result contract without a schema"
+    );
+}
+
+#[tokio::test]
+async fn the_result_contract_is_root_only() {
+    let mut spec = create_spec("typed work");
+    spec.result_schema = Some(json!({
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}},
+        "required": ["ok"],
+    }));
+    let rig = rig(&[slow_turn("root"), slow_turn("child")]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("help out"))
+        .await
+        .unwrap();
+
+    let specs = wait_specs(&rig, 2).await;
+    let root = specs[0].prologue.as_deref().unwrap();
+    assert!(root.contains("Result contract"));
+    assert!(
+        root.contains(r#""required":["ok"]"#),
+        "the schema rides the prologue compactly: {root}"
+    );
+    let child = specs[1].prologue.as_deref().unwrap();
+    assert!(
+        !child.contains("Result contract"),
+        "children get no result contract"
+    );
+}
+
+#[tokio::test]
+async fn registered_tools_appear_in_later_prologues() {
+    let rig = rig(&[
+        lines(&[sleep_line(800), final_line("first"), EXIT_OK.to_owned()]),
+        lines(&[final_line("second"), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("use tools"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+
+    rig.harness
+        .register_tools(
+            &sid,
+            "w1",
+            vec![ToolSpec {
+                name: "lookup".to_owned(),
+                description: "Finds machine records.".to_owned(),
+                json_schema: json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+                ask_first: None,
+            }],
+        )
+        .await
+        .unwrap();
+    rig.manager.send(&sid, None, "go on", true).await.unwrap();
+
+    let specs = wait_specs(&rig, 2).await;
+    let first = specs[0].prologue.as_deref().unwrap();
+    assert!(!first.contains("Registered tools"));
+    let second = specs[1].prologue.as_deref().unwrap();
+    assert!(second.contains("Registered tools"));
+    assert!(second.contains("lookup: Finds machine records."));
+    assert!(
+        second.contains(r#""q":{"type":"string"}"#),
+        "the tool schema is listed: {second}"
+    );
+}
+
+#[tokio::test]
+async fn system_prompt_extra_lands_verbatim_at_the_end() {
+    let mut spec = create_spec("branded");
+    spec.system_prompt_extra = Some("EMBEDDER EXTRA: always answer in French.".to_owned());
+    let rig = rig(&[lines(&[final_line("done"), EXIT_OK.to_owned()])]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let specs = rig.engine.specs();
+    let prologue = specs[0].prologue.as_deref().unwrap();
+    assert!(
+        prologue.ends_with("EMBEDDER EXTRA: always answer in French."),
+        "the extra closes the prologue verbatim: {prologue}"
+    );
+}
+
+#[tokio::test]
+async fn remaining_caps_track_usage_and_depth() {
+    let mut spec = create_spec("counted");
+    spec.caps = Some(Caps {
+        max_depth: 2,
+        max_live_agents: 3,
+        max_total_spawns: 2,
+        ..Caps::default()
+    });
+    let rig = rig(&[slow_turn("root"), slow_turn("child")]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("help out"))
+        .await
+        .unwrap();
+
+    let specs = wait_specs(&rig, 2).await;
+    let root = specs[0].prologue.as_deref().unwrap();
+    assert!(
+        root.contains("Remaining caps: 2 spawns, 2 live agent slots, depth 2 below you"),
+        "root sees the full allowance: {root}"
+    );
+    let child = specs[1].prologue.as_deref().unwrap();
+    assert!(
+        child.contains("Remaining caps: 1 spawns, 1 live agent slots, depth 1 below you"),
+        "the child sees the spent allowance: {child}"
+    );
+}

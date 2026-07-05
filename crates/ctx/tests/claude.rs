@@ -38,6 +38,7 @@ fn spec(engine_session: Option<&str>) -> TurnSpec {
         effort: None,
         max_turns: None,
         max_budget_usd: None,
+        prologue: None,
     }
 }
 
@@ -160,6 +161,26 @@ fn effort_and_cap_flags_appear_only_when_set() {
     assert_eq!(flag_value(&argv, "--effort"), Some("high"));
     assert_eq!(flag_value(&argv, "--max-turns"), Some("3"));
     assert_eq!(flag_value(&argv, "--max-budget-usd"), Some("0.25"));
+}
+
+#[test]
+fn the_prologue_rides_append_system_prompt() {
+    let engine = ClaudeEngine::new();
+    let argv = sandbox_exec(engine.turn_command(&spec(None))).argv;
+    assert!(
+        !argv.iter().any(|a| a == "--append-system-prompt"),
+        "the flag is absent without a prologue"
+    );
+
+    let turn = TurnSpec {
+        prologue: Some("harness instructions\nwith lines".to_owned()),
+        ..spec(None)
+    };
+    let argv = sandbox_exec(engine.turn_command(&turn)).argv;
+    assert_eq!(
+        flag_value(&argv, "--append-system-prompt"),
+        Some("harness instructions\nwith lines")
+    );
 }
 
 #[test]

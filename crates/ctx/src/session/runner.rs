@@ -1,10 +1,12 @@
 //! The process seam turns execute through: a trait over "spawn this exec
 //! and stream its stdout lines", with a local child-process implementation
-//! for turns that run on the host.
+//! for turns that run on the host and a sandbox implementation for turns
+//! that exec inside a session's container.
 
 use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -12,6 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
 
 use crate::engine::ExecSpec;
+use crate::sandbox::{ExecHandle, ExecStream, SandboxDriver, SandboxId};
 
 /// The grace a terminated process gets between SIGTERM and SIGKILL.
 const TERM_GRACE: Duration = Duration::from_secs(2);
@@ -185,5 +188,102 @@ impl RunningProcess for LocalProcess {
         }
         let _ = self.child.start_kill();
         let _ = self.child.wait().await;
+    }
+}
+
+/// Runs turns as execs inside one session's sandbox container.
+pub struct SandboxProcessRunner {
+    driver: Arc<dyn SandboxDriver>,
+    sandbox: SandboxId,
+}
+
+impl SandboxProcessRunner {
+    /// A runner execing turns in the given sandbox.
+    pub fn new(driver: Arc<dyn SandboxDriver>, sandbox: SandboxId) -> Self {
+        Self { driver, sandbox }
+    }
+}
+
+#[async_trait]
+impl ProcessRunner for SandboxProcessRunner {
+    async fn spawn(&self, spec: &ExecSpec) -> Result<Box<dyn RunningProcess>, ProcessError> {
+        let ExecSpec::Sandbox { argv, .. } = spec else {
+            return Err(ProcessError::NoProcess);
+        };
+        let argv0 = argv.first().ok_or(ProcessError::NoProcess)?.clone();
+        let handle = self
+            .driver
+            .exec(&self.sandbox, spec)
+            .await
+            .map_err(|source| ProcessError::Spawn {
+                argv0,
+                source: io::Error::other(source),
+            })?;
+        Ok(Box::new(SandboxProcess {
+            handle,
+            buffered: Vec::new(),
+            eof: false,
+        }))
+    }
+}
+
+/// One sandbox exec adapted to a line stream: stdout chunks buffer until
+/// a line boundary, stderr chunks are dropped.
+struct SandboxProcess {
+    handle: Box<dyn ExecHandle>,
+    /// Stdout bytes received but not yet consumed as complete lines.
+    buffered: Vec<u8>,
+    eof: bool,
+}
+
+impl SandboxProcess {
+    /// Takes the next buffered line, without its terminator.
+    fn take_line(&mut self) -> Option<String> {
+        let pos = self.buffered.iter().position(|b| *b == b'\n')?;
+        let rest = self.buffered.split_off(pos + 1);
+        let mut line = std::mem::replace(&mut self.buffered, rest);
+        line.pop();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        Some(String::from_utf8_lossy(&line).into_owned())
+    }
+}
+
+#[async_trait]
+impl RunningProcess for SandboxProcess {
+    async fn next_line(&mut self) -> io::Result<Option<String>> {
+        loop {
+            if let Some(line) = self.take_line() {
+                return Ok(Some(line));
+            }
+            if self.eof {
+                if self.buffered.is_empty() {
+                    return Ok(None);
+                }
+                let line = std::mem::take(&mut self.buffered);
+                return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+            }
+            // Chunks land in the buffer before any further await, so a
+            // cancelled read loses nothing.
+            match self.handle.next_chunk().await {
+                Ok(Some(chunk)) => {
+                    if chunk.stream == ExecStream::Stdout {
+                        self.buffered.extend(chunk.bytes);
+                    }
+                }
+                Ok(None) => self.eof = true,
+                Err(source) => return Err(io::Error::other(source)),
+            }
+        }
+    }
+
+    async fn wait(&mut self) -> io::Result<bool> {
+        let code = self.handle.wait().await.map_err(io::Error::other)?;
+        Ok(code == 0)
+    }
+
+    async fn terminate(&mut self) {
+        self.handle.kill().await;
     }
 }
