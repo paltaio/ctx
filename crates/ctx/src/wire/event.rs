@@ -1,0 +1,251 @@
+//! Typed event payloads.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+wire_enum! {
+    /// Every event the protocol defines, keyed by its wire type.
+    Event {
+        "session.state" => SessionState(SessionStateChange),
+        "agent.started" => AgentStarted(AgentStarted),
+        "agent.text" => AgentText(AgentText),
+        "agent.reasoning" => AgentReasoning(AgentReasoning),
+        "tool.started" => ToolStarted(ToolStarted),
+        "tool.output" => ToolOutput(ToolOutput),
+        "tool.finished" => ToolFinished(ToolFinished),
+        "tool.callback" => ToolCallback(ToolCallback),
+        "approval.requested" => ApprovalRequested(ApprovalRequested),
+        "question.asked" => QuestionAsked(QuestionAsked),
+        "notify" => Notify(Notify),
+        "login.prompt" => LoginPrompt(LoginPrompt),
+        "login.done" => LoginDone(LoginDone),
+        "agent.finished" => AgentFinished(AgentFinished),
+        "session.result" => SessionResult(SessionResult),
+        "usage" => Usage(Usage),
+        "rate.limited" => RateLimited(RateLimited),
+        "engine.retrying" => EngineRetrying(EngineAttempt),
+        "engine.died" => EngineDied(EngineAttempt),
+        "engine.resumed" => EngineResumed(EngineAttempt),
+        "lock.conflict" => LockConflict(LockConflict),
+        "log" => Log(Log),
+    }
+}
+
+/// A session state transition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStateChange {
+    pub state: SessionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The session lifecycle states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    Created,
+    Running,
+    WaitingInput,
+    Suspended,
+    Orphaned,
+    Completed,
+    Failed,
+    Killed,
+}
+
+/// An agent came to life; the root agent has no parent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStarted {
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    pub engine: String,
+    pub model: String,
+    pub depth: u32,
+}
+
+/// Assistant output text; delta frames are opt-in at session creation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentText {
+    pub agent_id: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#final: Option<bool>,
+}
+
+/// A reasoning summary from the engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentReasoning {
+    pub agent_id: String,
+    pub summary: String,
+}
+
+/// A native or helper tool call began.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolStarted {
+    pub agent_id: String,
+    pub call_id: String,
+    pub tool: String,
+    pub args: Value,
+}
+
+/// Streaming tool output, where available.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolOutput {
+    pub call_id: String,
+    pub chunk: String,
+}
+
+/// A tool call ended.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolFinished {
+    pub call_id: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// A registered callback tool was invoked; the caller must reply with a
+/// `tool.result` request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCallback {
+    pub call_id: String,
+    pub tool: String,
+    pub args: Value,
+    pub agent_id: String,
+}
+
+/// An ask-first operation awaits an `approval.answer`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalRequested {
+    pub approval_id: String,
+    pub agent_id: String,
+    pub op: String,
+    pub args: Value,
+}
+
+/// An agent asked the user a question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionAsked {
+    pub question_id: String,
+    pub agent_id: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multi: Option<bool>,
+    pub allow_other: bool,
+}
+
+/// A notification from an agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notify {
+    pub agent_id: String,
+    pub level: String,
+    pub message: String,
+}
+
+/// A login flow needs something relayed to a human.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginPrompt {
+    pub login_id: String,
+    pub engine: String,
+    pub profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_code: Option<String>,
+    pub instructions: String,
+}
+
+/// A login flow ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginDone {
+    pub login_id: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// An agent's conversation ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentFinished {
+    pub agent_id: String,
+    pub status: AgentStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// How an agent's conversation ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentStatus {
+    Completed,
+    Failed,
+    Killed,
+    CapExceeded,
+}
+
+/// The root agent's final answer; `structured` is present when the session
+/// set a result schema.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionResult {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured: Option<Value>,
+}
+
+/// Engine-reported usage for one turn; cost only where the engine reports it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    pub agent_id: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+}
+
+/// An engine+profile hit a rate limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateLimited {
+    pub engine: String,
+    pub profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<String>,
+    pub action: RateLimitedAction,
+}
+
+/// What the rate-limit policy is doing about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RateLimitedAction {
+    Waiting,
+    Failover,
+    Failing,
+}
+
+/// One step of an engine crash/resume cycle; shared by the
+/// `engine.retrying`, `engine.died`, and `engine.resumed` events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineAttempt {
+    pub agent_id: String,
+    pub attempt: u32,
+    pub detail: String,
+}
+
+/// Two live agents wrote the same workspace path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockConflict {
+    pub agent_id: String,
+    pub path: String,
+    pub holder_agent: String,
+}
+
+/// A diagnostic line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Log {
+    pub level: String,
+    pub message: String,
+}

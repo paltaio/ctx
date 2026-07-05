@@ -1,0 +1,461 @@
+use std::collections::BTreeMap;
+
+use ctx::wire::{
+    AgentFinished, AgentStatus, AgentText, ApprovalPolicy, ApprovalTimeout, Caps, DecodeError,
+    EngineDeathPolicy, ErrorCode, Event, EventFrame, Frame, FrameCodec, FrameReader, FrameWriter,
+    Hello, Policies, QuestionAsked, QuestionPolicy, RateLimitAction, RateLimitPolicy, RateLimited,
+    RateLimitedAction, ReqFrame, Request, ResFrame, SessionCreate, SessionState,
+    SessionStateChange, ToolRegister, ToolSpec, ToolStarted, Usage,
+};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio_util::bytes::BytesMut;
+use tokio_util::codec::Decoder;
+
+fn as_value(frame: &Frame) -> Value {
+    serde_json::to_value(frame).unwrap()
+}
+
+#[test]
+fn hello_req_frame_shape() {
+    let req = Request::Hello(Hello { proto: vec![1] });
+    let frame = Frame::Req(ReqFrame::new("c1", &req).unwrap());
+    assert_eq!(
+        as_value(&frame),
+        json!({"v":1,"kind":"req","id":"c1","type":"hello","data":{"proto":[1]}})
+    );
+}
+
+#[test]
+fn res_ok_frame_shape() {
+    let frame = Frame::Res(ResFrame::ok("c1", json!({"session":"s1"})));
+    assert_eq!(
+        as_value(&frame),
+        json!({"v":1,"kind":"res","id":"c1","ok":true,"data":{"session":"s1"}})
+    );
+}
+
+#[test]
+fn res_error_frame_matches_wire_line() {
+    let line = r#"{"v":1,"kind":"res","id":"c2","ok":false,"error":{"code":"not_found","message":"no such session"}}"#;
+    let built = Frame::Res(ResFrame::error(
+        "c2",
+        ErrorCode::NotFound,
+        "no such session",
+    ));
+    assert_eq!(
+        as_value(&built),
+        serde_json::from_str::<Value>(line).unwrap()
+    );
+    assert_eq!(serde_json::from_str::<Frame>(line).unwrap(), built);
+}
+
+#[test]
+fn event_frame_shape() {
+    let event = Event::ToolStarted(ToolStarted {
+        agent_id: "a1".into(),
+        call_id: "t1".into(),
+        tool: "bash".into(),
+        args: json!({"command":"ls"}),
+    });
+    let frame = Frame::Event(EventFrame::new("s1", 42, &event).unwrap());
+    assert_eq!(
+        as_value(&frame),
+        json!({
+            "v":1,"kind":"event","sid":"s1","seq":42,"type":"tool.started",
+            "data":{"agent_id":"a1","call_id":"t1","tool":"bash","args":{"command":"ls"}}
+        })
+    );
+}
+
+fn full_session_create() -> Request {
+    let mut profiles = BTreeMap::new();
+    profiles.insert("claude".to_owned(), "default".to_owned());
+    profiles.insert("codex".to_owned(), "work".to_owned());
+    let mut rate_limit = BTreeMap::new();
+    rate_limit.insert(
+        "claude".to_owned(),
+        RateLimitAction::Failover("backup".into()),
+    );
+    rate_limit.insert("codex".to_owned(), RateLimitAction::Wait);
+    Request::SessionCreate(Box::new(SessionCreate {
+        engine: "claude".into(),
+        model: Some("haiku".into()),
+        prompt: "do the thing".into(),
+        profiles,
+        workspace: None,
+        caps: Some(Caps {
+            max_budget_usd: Some(2.5),
+            ..Caps::default()
+        }),
+        policies: Some(Policies {
+            question: Some(QuestionPolicy { block_s: 120 }),
+            approval: Some(ApprovalPolicy {
+                block_s: 60,
+                on_timeout: ApprovalTimeout::Deny,
+            }),
+            rate_limit: Some(RateLimitPolicy::PerEngine(rate_limit)),
+            engine_death: Some(EngineDeathPolicy { resume_attempts: 2 }),
+        }),
+        deltas: Some(true),
+        result_schema: Some(json!({"type":"object"})),
+        egress_extra: None,
+        system_prompt_extra: None,
+        context: None,
+    }))
+}
+
+#[test]
+fn session_create_frame_shape() {
+    let frame = Frame::Req(ReqFrame::new("c1", &full_session_create()).unwrap());
+    assert_eq!(
+        as_value(&frame),
+        json!({
+            "v":1,"kind":"req","id":"c1","type":"session.create",
+            "data":{
+                "engine":"claude",
+                "model":"haiku",
+                "prompt":"do the thing",
+                "profiles":{"claude":"default","codex":"work"},
+                "caps":{
+                    "max_depth":3,
+                    "max_live_agents":5,
+                    "max_total_spawns":20,
+                    "max_budget_usd":2.5,
+                    "max_result_retries":3
+                },
+                "policies":{
+                    "question":{"block_s":120},
+                    "approval":{"block_s":60,"on_timeout":"deny"},
+                    "rate_limit":{"claude":"failover:backup","codex":"wait"},
+                    "engine_death":{"resume_attempts":2}
+                },
+                "deltas":true,
+                "result_schema":{"type":"object"}
+            }
+        })
+    );
+}
+
+#[test]
+fn session_create_round_trip() {
+    let req = full_session_create();
+    let frame = ReqFrame::new("c1", &req).unwrap();
+    let text = serde_json::to_string(&Frame::Req(frame)).unwrap();
+    let Frame::Req(parsed) = serde_json::from_str::<Frame>(&text).unwrap() else {
+        panic!("expected a req frame");
+    };
+    assert_eq!(Request::decode(&parsed.r#type, &parsed.data).unwrap(), req);
+}
+
+#[test]
+fn caps_defaults_fill_missing_fields() {
+    assert_eq!(
+        serde_json::from_value::<Caps>(json!({})).unwrap(),
+        Caps::default()
+    );
+    let partial: Caps = serde_json::from_value(json!({"max_depth":1})).unwrap();
+    assert_eq!(
+        partial,
+        Caps {
+            max_depth: 1,
+            ..Caps::default()
+        }
+    );
+    let death: EngineDeathPolicy = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(death.resume_attempts, 2);
+    let question: QuestionPolicy = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(question.block_s, 120);
+}
+
+#[test]
+fn rate_limit_policy_forms() {
+    let scalar: RateLimitPolicy = serde_json::from_value(json!("wait")).unwrap();
+    assert_eq!(scalar, RateLimitPolicy::All(RateLimitAction::Wait));
+    let failover: RateLimitPolicy = serde_json::from_value(json!("failover:backup")).unwrap();
+    assert_eq!(
+        failover,
+        RateLimitPolicy::All(RateLimitAction::Failover("backup".into()))
+    );
+    assert_eq!(
+        serde_json::to_value(&failover).unwrap(),
+        json!("failover:backup")
+    );
+    let map: RateLimitPolicy =
+        serde_json::from_value(json!({"claude":"fail","codex":"wait"})).unwrap();
+    let RateLimitPolicy::PerEngine(actions) = map else {
+        panic!("expected a per-engine map");
+    };
+    assert_eq!(actions["claude"], RateLimitAction::Fail);
+    assert_eq!(actions["codex"], RateLimitAction::Wait);
+    assert!(serde_json::from_value::<RateLimitPolicy>(json!("failover:")).is_err());
+    assert!(serde_json::from_value::<RateLimitPolicy>(json!("sometimes")).is_err());
+}
+
+#[test]
+fn enum_wire_names() {
+    assert_eq!(
+        serde_json::to_value(AgentStatus::CapExceeded).unwrap(),
+        json!("cap-exceeded")
+    );
+    assert_eq!(
+        serde_json::to_value(SessionState::WaitingInput).unwrap(),
+        json!("waiting_input")
+    );
+    assert_eq!(
+        serde_json::to_value(RateLimitedAction::Waiting).unwrap(),
+        json!("waiting")
+    );
+    assert_eq!(
+        serde_json::to_value(ErrorCode::NotFound).unwrap(),
+        json!("not_found")
+    );
+    assert_eq!(ErrorCode::NotFound.as_str(), "not_found");
+}
+
+#[test]
+fn event_payload_round_trips() {
+    let events = [
+        Event::SessionState(SessionStateChange {
+            state: SessionState::WaitingInput,
+            reason: Some("question q1 pending".into()),
+        }),
+        Event::AgentText(AgentText {
+            agent_id: "a1".into(),
+            text: "done".into(),
+            r#final: Some(true),
+        }),
+        Event::QuestionAsked(QuestionAsked {
+            question_id: "q1".into(),
+            agent_id: "a1".into(),
+            prompt: "Deploy to staging too?".into(),
+            options: Some(vec!["yes".into(), "no".into()]),
+            multi: None,
+            allow_other: false,
+        }),
+        Event::AgentFinished(AgentFinished {
+            agent_id: "a2".into(),
+            status: AgentStatus::CapExceeded,
+            message: Some("max_turns_per_agent reached".into()),
+        }),
+        Event::Usage(Usage {
+            agent_id: "a1".into(),
+            input_tokens: 1200,
+            output_tokens: 340,
+            cost_usd: None,
+        }),
+        Event::RateLimited(RateLimited {
+            engine: "claude".into(),
+            profile: "default".into(),
+            reset_at: None,
+            action: RateLimitedAction::Failover,
+        }),
+    ];
+    for (seq, event) in events.iter().enumerate() {
+        let frame = EventFrame::new("s1", seq as u64, event).unwrap();
+        let text = serde_json::to_string(&Frame::Event(frame)).unwrap();
+        let Frame::Event(parsed) = serde_json::from_str::<Frame>(&text).unwrap() else {
+            panic!("expected an event frame");
+        };
+        assert_eq!(&Event::decode(&parsed.r#type, &parsed.data).unwrap(), event);
+    }
+}
+
+#[test]
+fn agent_text_final_field_name() {
+    let event = Event::AgentText(AgentText {
+        agent_id: "a1".into(),
+        text: "hi".into(),
+        r#final: Some(true),
+    });
+    assert_eq!(
+        event.to_data().unwrap(),
+        json!({"agent_id":"a1","text":"hi","final":true})
+    );
+}
+
+#[test]
+fn request_payload_round_trips() {
+    let requests = [
+        Request::ToolRegister(ToolRegister {
+            session: "s1".into(),
+            tools: vec![ToolSpec {
+                name: "inventory".into(),
+                description: "query the fleet inventory".into(),
+                json_schema: json!({"type":"object"}),
+                ask_first: Some(false),
+            }],
+        }),
+        Request::Shutdown(ctx::wire::Shutdown {}),
+    ];
+    for req in &requests {
+        let frame = ReqFrame::new("c1", req).unwrap();
+        let text = serde_json::to_string(&Frame::Req(frame)).unwrap();
+        let Frame::Req(parsed) = serde_json::from_str::<Frame>(&text).unwrap() else {
+            panic!("expected a req frame");
+        };
+        assert_eq!(&Request::decode(&parsed.r#type, &parsed.data).unwrap(), req);
+    }
+}
+
+#[test]
+fn unknown_fields_are_ignored() {
+    let line = r#"{"v":1,"kind":"req","id":"c3","type":"session.send","trace":"t-9",
+        "data":{"session":"s1","text":"hi","priority":7}}"#;
+    let Frame::Req(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
+        panic!("expected a req frame");
+    };
+    let Request::SessionSend(send) = Request::decode(&frame.r#type, &frame.data).unwrap() else {
+        panic!("expected session.send");
+    };
+    assert_eq!(send.session, "s1");
+    assert_eq!(send.text, "hi");
+    assert_eq!(send.agent, None);
+
+    let line = r#"{"v":1,"kind":"event","sid":"s1","seq":3,"type":"log","shard":2,
+        "data":{"level":"info","message":"ok","origin":"proxy"}}"#;
+    let Frame::Event(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
+        panic!("expected an event frame");
+    };
+    assert!(matches!(
+        Event::decode(&frame.r#type, &frame.data),
+        Ok(Event::Log(_))
+    ));
+}
+
+#[test]
+fn unknown_event_type_is_skippable() {
+    let line =
+        r#"{"v":1,"kind":"event","sid":"s1","seq":7,"type":"session.hologram","data":{"x":1}}"#;
+    let Frame::Event(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
+        panic!("expected an event frame");
+    };
+    assert_eq!(frame.seq, 7);
+    let Err(DecodeError::UnknownType(t)) = Event::decode(&frame.r#type, &frame.data) else {
+        panic!("expected an unknown type");
+    };
+    assert_eq!(t, "session.hologram");
+}
+
+#[test]
+fn unknown_request_type_routes_to_unsupported() {
+    let line = r#"{"v":1,"kind":"req","id":"c9","type":"session.freeze","data":{"session":"s1"}}"#;
+    let Frame::Req(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
+        panic!("expected a req frame");
+    };
+    let Err(DecodeError::UnknownType(t)) = Request::decode(&frame.r#type, &frame.data) else {
+        panic!("expected an unknown type");
+    };
+    let res = ResFrame::error(
+        &frame.id,
+        ErrorCode::Unsupported,
+        format!("unknown request type {t:?}"),
+    );
+    let value = serde_json::to_value(Frame::Res(res)).unwrap();
+    assert_eq!(value["id"], "c9");
+    assert_eq!(value["ok"], json!(false));
+    assert_eq!(value["error"]["code"], "unsupported");
+}
+
+#[test]
+fn request_without_data_decodes() {
+    let line = r#"{"v":1,"kind":"req","id":"c4","type":"shutdown"}"#;
+    let Frame::Req(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
+        panic!("expected a req frame");
+    };
+    assert!(matches!(
+        Request::decode(&frame.r#type, &frame.data),
+        Ok(Request::Shutdown(_))
+    ));
+}
+
+fn hello_frame(id: &str) -> Frame {
+    Frame::Req(ReqFrame::new(id, &Request::Hello(Hello { proto: vec![1] })).unwrap())
+}
+
+fn encode_lines(frames: &[Frame]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for frame in frames {
+        serde_json::to_writer(&mut out, frame).unwrap();
+        out.push(b'\n');
+    }
+    out
+}
+
+#[tokio::test]
+async fn reads_multiple_frames_from_one_buffer() {
+    let frames = vec![hello_frame("c1"), hello_frame("c2"), hello_frame("c3")];
+    let bytes = encode_lines(&frames);
+    let mut reader: FrameReader<&[u8]> = FrameReader::new(bytes.as_slice(), FrameCodec);
+    let mut seen = Vec::new();
+    while let Some(item) = reader.next().await {
+        seen.push(item.unwrap().unwrap());
+    }
+    assert_eq!(seen, frames);
+}
+
+#[test]
+fn decodes_frame_split_across_reads() {
+    let bytes = encode_lines(&[hello_frame("c1")]);
+    let (first, rest) = bytes.split_at(10);
+    let mut codec = FrameCodec;
+    let mut buf = BytesMut::from(first);
+    assert!(codec.decode(&mut buf).unwrap().is_none());
+    buf.extend_from_slice(rest);
+    let frame = codec.decode(&mut buf).unwrap().unwrap().unwrap();
+    assert_eq!(frame, hello_frame("c1"));
+    assert!(buf.is_empty());
+}
+
+#[tokio::test]
+async fn malformed_line_recovers() {
+    let mut bytes = b"this is not json\n".to_vec();
+    bytes.extend_from_slice(&encode_lines(&[hello_frame("c1")]));
+    let mut reader: FrameReader<&[u8]> = FrameReader::new(bytes.as_slice(), FrameCodec);
+    let first = reader.next().await.unwrap().unwrap();
+    assert!(first.is_err());
+    let second = reader.next().await.unwrap().unwrap();
+    assert_eq!(second.unwrap(), hello_frame("c1"));
+    assert!(reader.next().await.is_none());
+}
+
+#[tokio::test]
+async fn torn_final_line_is_not_yielded() {
+    let mut bytes = encode_lines(&[hello_frame("c1")]);
+    bytes.extend_from_slice(br#"{"v":1,"kind":"req","id":"c2"#);
+    let mut reader: FrameReader<&[u8]> = FrameReader::new(bytes.as_slice(), FrameCodec);
+    let first = reader.next().await.unwrap().unwrap();
+    assert_eq!(first.unwrap(), hello_frame("c1"));
+    assert!(reader.next().await.is_none());
+}
+
+#[tokio::test]
+async fn writer_reader_round_trip() {
+    let frames = vec![
+        hello_frame("c1"),
+        Frame::Res(ResFrame::error("c2", ErrorCode::Stale, "already answered")),
+        Frame::Event(
+            EventFrame::new(
+                "s1",
+                1,
+                &Event::SessionState(SessionStateChange {
+                    state: SessionState::Running,
+                    reason: None,
+                }),
+            )
+            .unwrap(),
+        ),
+    ];
+    let mut writer: FrameWriter<Vec<u8>> = FrameWriter::new(Vec::new(), FrameCodec);
+    for frame in &frames {
+        writer.send(frame).await.unwrap();
+    }
+    let bytes = writer.into_inner();
+    assert_eq!(bytes.iter().filter(|b| **b == b'\n').count(), frames.len());
+    let mut reader: FrameReader<&[u8]> = FrameReader::new(bytes.as_slice(), FrameCodec);
+    let mut seen = Vec::new();
+    while let Some(item) = reader.next().await {
+        seen.push(item.unwrap().unwrap());
+    }
+    assert_eq!(seen, frames);
+}

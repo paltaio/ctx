@@ -1,0 +1,448 @@
+//! Typed request payloads, session caps, and session policies.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
+
+wire_enum! {
+    /// Every request the protocol defines, keyed by its wire type.
+    Request {
+        "hello" => Hello(Hello),
+        "session.create" => SessionCreate(Box<SessionCreate>),
+        "session.send" => SessionSend(SessionSend),
+        "session.attach" => SessionAttach(SessionAttach),
+        "session.detach" => SessionDetach(SessionDetach),
+        "session.list" => SessionList(SessionList),
+        "session.kill" => SessionKill(SessionKill),
+        "session.delete" => SessionDelete(SessionDelete),
+        "question.answer" => QuestionAnswer(QuestionAnswer),
+        "approval.answer" => ApprovalAnswer(ApprovalAnswer),
+        "login.input" => LoginInput(LoginInput),
+        "tool.register" => ToolRegister(ToolRegister),
+        "tool.result" => ToolResult(ToolResult),
+        "engine.login" => EngineLogin(EngineLogin),
+        "engine.logout" => EngineLogout(EngineLogout),
+        "engine.status" => EngineStatus(EngineStatus),
+        "engine.models" => EngineModels(EngineModels),
+        "engine.usage" => EngineUsage(EngineUsage),
+        "engine.health" => EngineHealth(EngineHealth),
+        "profile.list" => ProfileList(ProfileList),
+        "profile.delete" => ProfileDelete(ProfileDelete),
+        "image.build" => ImageBuild(ImageBuild),
+        "image.status" => ImageStatus(ImageStatus),
+        "shutdown" => Shutdown(Shutdown),
+    }
+}
+
+/// Protocol negotiation; must be the first request on a connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hello {
+    pub proto: Vec<u32>,
+}
+
+/// Creates a sandboxed session and starts its root agent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionCreate {
+    pub engine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub prompt: String,
+    /// Profile name per engine the session may spawn onto.
+    pub profiles: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caps: Option<Caps>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policies: Option<Policies>,
+    /// Opt in to streaming text delta frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deltas: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_extra: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_extra: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<Value>,
+}
+
+/// Queues a user turn; the root agent unless `agent` names another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSend {
+    pub session: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+}
+
+/// Replays persisted events with `seq > after_seq`, then streams live.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionAttach {
+    pub session: String,
+    pub after_seq: u64,
+}
+
+/// Stops streaming this session's events to the requesting connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDetach {
+    pub session: String,
+}
+
+/// Lists sessions with state, including recoverable orphans.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionList {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<Value>,
+}
+
+/// Destroys the sandbox and marks the session killed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionKill {
+    pub session: String,
+}
+
+/// Removes a finished session from the store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDelete {
+    pub session: String,
+}
+
+/// Resolves an outstanding question.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuestionAnswer {
+    pub question_id: String,
+    pub answer: Value,
+}
+
+/// Resolves an outstanding approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalAnswer {
+    pub approval_id: String,
+    pub allow: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Feeds a code or token into a running login flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginInput {
+    pub login_id: String,
+    pub value: String,
+}
+
+/// Registers callback tools served by the requesting connection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolRegister {
+    pub session: String,
+    pub tools: Vec<ToolSpec>,
+}
+
+/// One callback tool registration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub json_schema: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_first: Option<bool>,
+}
+
+/// Answers a `tool.callback` event, matched by `call_id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolResult {
+    pub call_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Starts a login flow for an engine profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineLogin {
+    pub engine: String,
+    pub profile: String,
+    pub method: String,
+}
+
+/// Discards a profile's credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineLogout {
+    pub engine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+/// Reports a profile's authentication state without spending tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineStatus {
+    pub engine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+/// Lists the models an engine offers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineModels {
+    pub engine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+/// Reports an engine profile's usage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineUsage {
+    pub engine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+/// Checks an engine end to end.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineHealth {
+    pub engine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+/// Lists credential profiles, optionally for one engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileList {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+}
+
+/// Deletes one credential profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileDelete {
+    pub engine: String,
+    pub name: String,
+}
+
+/// Builds or refreshes the sandbox image.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageBuild {}
+
+/// Reports the sandbox image and its pinned CLI versions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageStatus {}
+
+/// Gracefully stops the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shutdown {}
+
+/// Session resource caps, set at creation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Caps {
+    #[serde(default = "default_max_depth")]
+    pub max_depth: u32,
+    #[serde(default = "default_max_live_agents")]
+    pub max_live_agents: u32,
+    #[serde(default = "default_max_total_spawns")]
+    pub max_total_spawns: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns_per_agent: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_budget_usd: Option<f64>,
+    #[serde(default = "default_max_result_retries")]
+    pub max_result_retries: u32,
+}
+
+impl Default for Caps {
+    fn default() -> Self {
+        Self {
+            max_depth: default_max_depth(),
+            max_live_agents: default_max_live_agents(),
+            max_total_spawns: default_max_total_spawns(),
+            max_turns_per_agent: None,
+            max_budget_usd: None,
+            max_result_retries: default_max_result_retries(),
+        }
+    }
+}
+
+fn default_max_depth() -> u32 {
+    3
+}
+
+fn default_max_live_agents() -> u32 {
+    5
+}
+
+fn default_max_total_spawns() -> u32 {
+    20
+}
+
+fn default_max_result_retries() -> u32 {
+    3
+}
+
+/// Session policies, set at creation.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Policies {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<QuestionPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ApprovalPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<RateLimitPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_death: Option<EngineDeathPolicy>,
+}
+
+/// How long a question blocks its helper before detaching.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionPolicy {
+    #[serde(default = "default_block_s")]
+    pub block_s: u64,
+}
+
+impl Default for QuestionPolicy {
+    fn default() -> Self {
+        Self {
+            block_s: default_block_s(),
+        }
+    }
+}
+
+/// How long an approval blocks, and what happens when the window lapses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalPolicy {
+    #[serde(default = "default_block_s")]
+    pub block_s: u64,
+    pub on_timeout: ApprovalTimeout,
+}
+
+fn default_block_s() -> u64 {
+    120
+}
+
+/// Disposition of an approval whose blocking window lapsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalTimeout {
+    Deny,
+    Wait,
+}
+
+/// Reaction to a rate limit: one action for all engines, or one per engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RateLimitPolicy {
+    All(RateLimitAction),
+    PerEngine(BTreeMap<String, RateLimitAction>),
+}
+
+impl Serialize for RateLimitPolicy {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::All(action) => action.serialize(serializer),
+            Self::PerEngine(map) => map.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RateLimitPolicy {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PolicyVisitor;
+
+        impl<'de> Visitor<'de> for PolicyVisitor {
+            type Value = RateLimitPolicy;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a rate-limit action string or a map of engine to action")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                parse_action(v).map(RateLimitPolicy::All)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut actions = BTreeMap::new();
+                while let Some((engine, action)) = map.next_entry::<String, RateLimitAction>()? {
+                    actions.insert(engine, action);
+                }
+                Ok(RateLimitPolicy::PerEngine(actions))
+            }
+        }
+
+        deserializer.deserialize_any(PolicyVisitor)
+    }
+}
+
+/// One rate-limit reaction; `Failover` names a profile of the limited engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RateLimitAction {
+    Wait,
+    Failover(String),
+    Fail,
+}
+
+impl Serialize for RateLimitAction {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Wait => serializer.serialize_str("wait"),
+            Self::Fail => serializer.serialize_str("fail"),
+            Self::Failover(profile) => serializer.collect_str(&format_args!("failover:{profile}")),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RateLimitAction {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ActionVisitor;
+
+        impl Visitor<'_> for ActionVisitor {
+            type Value = RateLimitAction;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("\"wait\", \"fail\", or \"failover:<profile>\"")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                parse_action(v)
+            }
+        }
+
+        deserializer.deserialize_str(ActionVisitor)
+    }
+}
+
+fn parse_action<E: de::Error>(s: &str) -> Result<RateLimitAction, E> {
+    match s {
+        "wait" => Ok(RateLimitAction::Wait),
+        "fail" => Ok(RateLimitAction::Fail),
+        _ => match s.strip_prefix("failover:") {
+            Some(profile) if !profile.is_empty() => {
+                Ok(RateLimitAction::Failover(profile.to_owned()))
+            }
+            _ => Err(E::invalid_value(
+                de::Unexpected::Str(s),
+                &"\"wait\", \"fail\", or \"failover:<profile>\"",
+            )),
+        },
+    }
+}
+
+/// How many automatic resume attempts a dead engine process gets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineDeathPolicy {
+    #[serde(default = "default_resume_attempts")]
+    pub resume_attempts: u32,
+}
+
+impl Default for EngineDeathPolicy {
+    fn default() -> Self {
+        Self {
+            resume_attempts: default_resume_attempts(),
+        }
+    }
+}
+
+fn default_resume_attempts() -> u32 {
+    2
+}
