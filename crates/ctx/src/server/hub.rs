@@ -21,7 +21,7 @@ pub(super) const HUB_QUEUE: usize = 256;
 /// with a store backfill and deduplicate by seq, which is only sound when
 /// everything published is already readable from the log.
 ///
-/// Each subscriber buffers at most [`HUB_QUEUE`] frames; one that falls
+/// Each subscriber buffers at most `HUB_QUEUE` frames; one that falls
 /// further behind is unsubscribed and sees its stream end.
 #[derive(Debug, Default)]
 pub struct EventHub {

@@ -599,9 +599,10 @@ impl SessionTask {
     }
 
     /// Rebuilds the agent tree from stored meta. Live agents get fresh
-    /// harness tokens and their stored engine session ids, so the next
-    /// message resumes their conversations; queues, pending waits, and
-    /// per-agent cap accounting from the previous process are gone.
+    /// harness tokens, their stored engine session ids (so the next
+    /// message resumes their conversations), and their persisted cap
+    /// accounting; queues and pending waits from the previous process are
+    /// gone.
     fn adopt(&mut self, meta: &SessionMeta, engines: &HashMap<String, Arc<dyn Engine>>) {
         let mut highest = 1;
         for (id, stored) in &meta.agents {
@@ -629,8 +630,8 @@ impl SessionTask {
                     engine_session: stored.engine_session.clone(),
                     queue: VecDeque::new(),
                     running: None,
-                    turns_used: 0,
-                    spent_usd: 0.0,
+                    turns_used: stored.turns_used,
+                    spent_usd: stored.spent_usd,
                     deaths: 0,
                     rate_waited_s: 0,
                     retry: None,
@@ -1430,6 +1431,13 @@ impl SessionTask {
     }
 
     async fn on_turn_ended(&mut self, id: &str, ended: TurnEnded) {
+        let kind = match &ended {
+            TurnEnded::Finished { .. } => "finished",
+            TurnEnded::Stalled { .. } => "stalled",
+            TurnEnded::Cancelled => "cancelled",
+            TurnEnded::NotRun { .. } => "not-run",
+        };
+        tracing::debug!(sid = %self.sid, agent = id, kind, "engine turn ended");
         {
             let Some(agent) = self.agents.get_mut(id) else {
                 return;
@@ -1966,8 +1974,9 @@ impl SessionTask {
         let token = CancellationToken::new();
         if let Some(agent) = self.agents.get_mut(id) {
             agent.running = Some(token.clone());
-            agent.last_raw = Some(turn_name);
+            agent.last_raw = Some(turn_name.clone());
         }
+        tracing::debug!(sid = %self.sid, agent = id, turn = turn_name, "engine turn started");
         let job = TurnJob {
             sid: self.sid.clone(),
             agent: id.to_owned(),
@@ -2143,7 +2152,14 @@ impl SessionTask {
         let sid = self.sid.clone();
         match tokio::task::spawn_blocking(move || store.append_event(&sid, &event)).await {
             Ok(Ok(frame)) => self.hub.publish(&frame),
-            Ok(Err(_)) | Err(_) => self.broken = true,
+            Ok(Err(e)) => {
+                tracing::warn!(sid = %self.sid, error = %e, "event append failed; emission stops");
+                self.broken = true;
+            }
+            Err(e) => {
+                tracing::warn!(sid = %self.sid, error = %e, "event append task failed; emission stops");
+                self.broken = true;
+            }
         }
     }
 
@@ -2162,6 +2178,8 @@ impl SessionTask {
                         depth: a.depth,
                         status: a.finished,
                         engine_session: a.engine_session.clone(),
+                        turns_used: a.turns_used,
+                        spent_usd: a.spent_usd,
                     },
                 )
             })
@@ -2170,6 +2188,14 @@ impl SessionTask {
         let sid = self.sid.clone();
         let meta = self.meta.clone();
         // The projection is best-effort: the event log stays the truth.
-        let _ = tokio::task::spawn_blocking(move || store.write_meta(&sid, &meta)).await;
+        match tokio::task::spawn_blocking(move || store.write_meta(&sid, &meta)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(sid = %self.sid, error = %e, "meta projection write failed");
+            }
+            Err(e) => {
+                tracing::warn!(sid = %self.sid, error = %e, "meta projection task failed");
+            }
+        }
     }
 }

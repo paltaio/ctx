@@ -54,6 +54,18 @@ impl DockerDriver {
             docker: Docker::connect_with_defaults()?,
         })
     }
+
+    /// Connects to the daemon at the given endpoint (`unix://`,
+    /// `tcp://`, ...).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the endpoint cannot be parsed.
+    pub fn connect_host(host: &str) -> Result<Self, SandboxError> {
+        Ok(Self {
+            docker: Docker::connect_with_host(host)?,
+        })
+    }
 }
 
 #[async_trait]

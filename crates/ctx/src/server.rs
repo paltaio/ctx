@@ -59,11 +59,17 @@ pub struct Server {
 }
 
 impl Server {
-    /// Builds a server over a store.
+    /// Builds a server over a store, with its own hub.
     pub fn new(store: Arc<dyn Store>) -> Self {
+        Self::with_hub(store, Arc::new(EventHub::default()))
+    }
+
+    /// Builds a server publishing through an existing hub, so live events
+    /// from a session manager sharing that hub reach attached callers.
+    pub fn with_hub(store: Arc<dyn Store>, hub: Arc<EventHub>) -> Self {
         Self {
             store,
-            hub: Arc::new(EventHub::default()),
+            hub,
             cancel: CancellationToken::new(),
         }
     }
@@ -113,6 +119,7 @@ impl Server {
         // The listener just created the socket file, so its owner is the
         // uid accepted peers must present.
         let uid = tokio::fs::metadata(socket).await.map_err(bind)?.uid();
+        tracing::info!(socket = %socket.display(), "wire server listening");
 
         let mut connections = JoinSet::new();
         let result = loop {
@@ -126,13 +133,28 @@ impl Server {
                     };
                     match stream.peer_cred() {
                         Ok(cred) if cred.uid() == uid => {
+                            tracing::debug!("wire connection accepted");
                             let server = self.clone();
                             connections.spawn(async move {
                                 let (reader, writer) = stream.into_split();
-                                let _ = server.serve_connection(reader, writer).await;
+                                let result = server.serve_connection(reader, writer).await;
+                                tracing::debug!(clean = result.is_ok(), "wire connection closed");
                             });
                         }
-                        _ => drop(stream),
+                        Ok(cred) => {
+                            tracing::warn!(
+                                peer_uid = cred.uid(),
+                                "wire connection rejected: peer uid mismatch"
+                            );
+                            drop(stream);
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                "wire connection rejected: peer credentials unreadable"
+                            );
+                            drop(stream);
+                        }
                     }
                 }
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}

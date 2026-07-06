@@ -15,7 +15,7 @@ use ctx::session::{
     SessionSandboxRunner,
 };
 use ctx::store::{AgentMeta, FsStore, SessionMeta, Store};
-use ctx::wire::{Event, SessionState};
+use ctx::wire::{AgentStatus, Caps, Event, SessionState};
 
 #[path = "common/driver.rs"]
 mod common_driver;
@@ -41,6 +41,8 @@ fn stored_meta(state: SessionState, engine_session: Option<&str>) -> SessionMeta
                 depth: 0,
                 status: None,
                 engine_session: engine_session.map(str::to_owned),
+                turns_used: 0,
+                spent_usd: 0.0,
             },
         )]),
     }
@@ -188,6 +190,45 @@ async fn resuming_an_orphaned_session_quiesces_the_container_first() {
     assert!(
         matches!(err, SessionError::NotOrphaned { .. }),
         "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn adoption_restores_cap_accounting() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+    let mut meta = stored_meta(SessionState::Running, Some("es-cap"));
+    meta.config.caps = Some(Caps {
+        max_turns_per_agent: Some(1),
+        ..Caps::default()
+    });
+    meta.agents.get_mut("a1").unwrap().turns_used = 1;
+    store.create_session("s-cap", &meta).unwrap();
+
+    let engine = ScriptEngine::new(&[]);
+    let manager = SessionManager::new(
+        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::new(EventHub::default()),
+        Arc::new(LocalProcessRunner::new()),
+        ManagerConfig::default(),
+    );
+    manager.register_engine(Arc::clone(&engine) as Arc<dyn ctx::engine::Engine>);
+    manager.adopt_session("s-cap").await.unwrap();
+
+    // The stored turn count already exhausts the cap, so the send must
+    // finish the agent instead of re-arming the allowance.
+    manager.send("s-cap", None, "one more", true).await.unwrap();
+    wait_until(&store, "s-cap", |events| {
+        events.iter().any(|e| {
+            matches!(e, Event::AgentFinished(f)
+                if f.agent_id == "a1" && f.status == AgentStatus::CapExceeded)
+        })
+    })
+    .await;
+    assert!(engine.specs().is_empty(), "no engine turn may run");
+    assert_eq!(
+        store.read_meta("s-cap").unwrap().state,
+        SessionState::Failed
     );
 }
 

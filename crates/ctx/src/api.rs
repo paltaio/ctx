@@ -1,0 +1,746 @@
+//! The crate embedding surface: [`Ctx`] assembles the same core the wire
+//! server fronts, [`Session`] handles drive one session, and
+//! [`EventStream`] delivers its typed events gaplessly.
+
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use serde_json::Value;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+use crate::config::{Config, SandboxConfig, SessionDefaults};
+use crate::egress::proxy::{EgressProxy, ProxyError};
+use crate::engine::Engine;
+use crate::engine::claude::ClaudeEngine;
+use crate::harness::{AnswerError, HarnessConfig, HarnessError, HarnessServer};
+use crate::profiles::{self, ProfileError};
+use crate::sandbox::{
+    BindMount, DockerDriver, SandboxDriver, SandboxError, SandboxId, SandboxRegistry, SandboxSpec,
+};
+use crate::server::{EventHub, Subscription};
+use crate::session::{ManagerConfig, SessionError, SessionManager, SessionSandboxRunner};
+use crate::store::{FsStore, Store, StoreError};
+use crate::wire::{Event, EventFrame, SessionCreate, ToolSpec};
+
+/// The owner name crate-registered callback tools are held under in the
+/// harness tool registry.
+const CRATE_TOOL_OWNER: &str = "crate";
+
+/// A failure in the crate embedding surface.
+#[derive(Debug, thiserror::Error)]
+pub enum CtxError {
+    #[error("invalid config: {detail}")]
+    Config { detail: String },
+    #[error("store failed")]
+    Store(#[from] StoreError),
+    #[error("session operation failed")]
+    Session(#[from] SessionError),
+    #[error("sandbox operation failed")]
+    Sandbox(#[from] SandboxError),
+    #[error("harness failed")]
+    Harness(#[from] HarnessError),
+    #[error("egress proxy failed")]
+    Proxy(#[from] ProxyError),
+    #[error("profile setup failed")]
+    Profile(#[from] ProfileError),
+    #[error("answer failed")]
+    Answer(#[from] AnswerError),
+    #[error("blocking task failed")]
+    Task,
+}
+
+/// What a session is created from: the wire `session.create` data under
+/// its embedding-surface name. Caps and policies left entirely `None`
+/// are filled from the configured defaults by [`Ctx::create_session`];
+/// a `Some` struct is taken whole, with no per-field merge into the
+/// defaults.
+pub type SessionSpec = SessionCreate;
+
+/// One callback handler's boxed future.
+type ToolFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
+
+/// A crate-registered callback tool handler.
+type ToolHandler = Arc<dyn Fn(Value) -> ToolFuture + Send + Sync>;
+
+/// Crate-registered callback handlers, keyed by session and tool name.
+/// Shared with the dispatcher tasks, which must not keep the whole core
+/// alive.
+type HandlerMap = Mutex<HashMap<(String, String), ToolHandler>>;
+
+/// Builds a [`Ctx`]; see [`Ctx::builder`].
+pub struct CtxBuilder {
+    config: Config,
+    engines: Vec<Arc<dyn Engine>>,
+    driver: Option<Arc<dyn SandboxDriver>>,
+}
+
+impl CtxBuilder {
+    /// Sets the configuration the core is assembled from.
+    #[must_use]
+    pub fn config(mut self, config: Config) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// Registers an engine adapter in addition to the built-in ones.
+    #[must_use]
+    pub fn engine(mut self, engine: Arc<dyn Engine>) -> Self {
+        self.engines.push(engine);
+        self
+    }
+
+    /// Substitutes the sandbox driver; without one the Docker driver from
+    /// the `[sandbox]` config is used.
+    #[must_use]
+    pub fn driver(mut self, driver: Arc<dyn SandboxDriver>) -> Self {
+        self.driver = Some(driver);
+        self
+    }
+
+    /// Assembles the core: the store under the state directory, the event
+    /// hub, the session manager over the sandbox driver (with the lazy
+    /// sandbox provisioner installed), the harness server, and the egress
+    /// proxy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an empty `state_dir`, an invalid
+    /// `egress.extra_allow` entry, an unusable Docker endpoint, or a state
+    /// directory that cannot be opened.
+    pub async fn build(self) -> Result<Ctx, CtxError> {
+        let Config {
+            state_dir,
+            sandbox,
+            engines: engine_configs,
+            defaults,
+            egress,
+        } = self.config;
+        if state_dir.as_os_str().is_empty() {
+            return Err(CtxError::Config {
+                detail: "state_dir is not set".to_owned(),
+            });
+        }
+        for entry in &egress.extra_allow {
+            if let Err(detail) = crate::egress::validate_host(entry) {
+                return Err(CtxError::Config { detail });
+            }
+        }
+        let store: Arc<dyn Store> = {
+            let dir = state_dir.clone();
+            let store = tokio::task::spawn_blocking(move || FsStore::open(&dir))
+                .await
+                .map_err(|_| CtxError::Task)??;
+            Arc::new(store)
+        };
+        let hub = Arc::new(EventHub::default());
+        let driver = match self.driver {
+            Some(driver) => driver,
+            None if sandbox.docker_host.is_empty() => Arc::new(DockerDriver::connect()?),
+            None => Arc::new(DockerDriver::connect_host(&sandbox.docker_host)?),
+        };
+        let registry = Arc::new(SandboxRegistry::new(Arc::clone(&driver)));
+        let manager_config = ManagerConfig {
+            default_models: engine_configs
+                .iter()
+                .filter_map(|(id, e)| e.default_model.clone().map(|model| (id.clone(), model)))
+                .collect(),
+            egress_extra: egress.extra_allow,
+            ..ManagerConfig::default()
+        };
+        let manager = Arc::new(SessionManager::new(
+            Arc::clone(&store),
+            Arc::clone(&hub),
+            Arc::new(SessionSandboxRunner::new(Arc::clone(&registry))),
+            manager_config,
+        ));
+        manager.register_engine(Arc::new(ClaudeEngine::new()));
+        for engine in self.engines {
+            manager.register_engine(engine);
+        }
+        install_provisioner(&registry, &driver, &store, &state_dir, &sandbox);
+        let harness = Arc::new(HarnessServer::new(
+            Arc::clone(&manager),
+            Arc::clone(&store),
+            HarnessConfig::default(),
+        ));
+        Ok(Ctx {
+            inner: Arc::new(Inner {
+                state_dir,
+                store,
+                hub,
+                manager,
+                registry,
+                harness,
+                proxy: Arc::new(EgressProxy::new()),
+                defaults,
+                handlers: Arc::new(Mutex::new(HashMap::new())),
+                dispatchers: Mutex::new(HashMap::new()),
+                cancel: CancellationToken::new(),
+                tasks: TaskTracker::new(),
+            }),
+        })
+    }
+}
+
+/// Installs the lazy sandbox provisioner: a turn that needs a container
+/// and finds none bound gets one created from the session's stored
+/// profiles and the `[sandbox]` config.
+fn install_provisioner(
+    registry: &SandboxRegistry,
+    driver: &Arc<dyn SandboxDriver>,
+    store: &Arc<dyn Store>,
+    state_dir: &Path,
+    sandbox: &SandboxConfig,
+) {
+    let driver = Arc::clone(driver);
+    let store = Arc::clone(store);
+    let state_dir = state_dir.to_owned();
+    let sandbox = sandbox.clone();
+    registry.set_provisioner(Box::new(move |sid| {
+        let driver = Arc::clone(&driver);
+        let store = Arc::clone(&store);
+        let state_dir = state_dir.clone();
+        let sandbox = sandbox.clone();
+        let sid = sid.to_owned();
+        Box::pin(async move { provision(&driver, &store, &state_dir, &sandbox, &sid).await })
+    }));
+}
+
+/// Creates one session's container: reads the session's profiles from its
+/// meta, composes the mount table, and drives the sandbox driver.
+async fn provision(
+    driver: &Arc<dyn SandboxDriver>,
+    store: &Arc<dyn Store>,
+    state_dir: &Path,
+    sandbox: &SandboxConfig,
+    sid: &str,
+) -> Result<SandboxId, SandboxError> {
+    let fail = |detail: String| SandboxError::Provision { detail };
+    let meta = {
+        let store = Arc::clone(store);
+        let sid = sid.to_owned();
+        tokio::task::spawn_blocking(move || store.read_meta(&sid))
+            .await
+            .map_err(|_| fail("store task failed".to_owned()))?
+            .map_err(|e| fail(e.to_string()))?
+    };
+    let mounts = profiles::session_mounts(state_dir, sid, &meta.config.profiles)
+        .map_err(|e| fail(e.to_string()))?;
+    let mut spec = SandboxSpec::new(&sandbox.image, sid, state_label(sandbox, &mounts));
+    spec.mounts = mounts;
+    spec.memory_mib = sandbox.memory_mb;
+    spec.pids = sandbox.pids;
+    driver.create(&spec).await
+}
+
+/// The `ctx.state` label value: a canonical string of the
+/// sandbox-relevant config, stable across builds and restarts, so
+/// discovery can tell containers created under a different config apart.
+fn state_label(sandbox: &SandboxConfig, mounts: &[BindMount]) -> String {
+    use std::fmt::Write;
+
+    let mut label = format!(
+        "image={},memory_mb={},pids={}",
+        sandbox.image, sandbox.memory_mb, sandbox.pids
+    );
+    for mount in mounts {
+        let _ = write!(label, ",mount={}:{}", mount.host.display(), mount.container);
+    }
+    label
+}
+
+/// The shared core behind [`Ctx`] and its [`Session`] handles.
+struct Inner {
+    state_dir: PathBuf,
+    store: Arc<dyn Store>,
+    hub: Arc<EventHub>,
+    manager: Arc<SessionManager>,
+    registry: Arc<SandboxRegistry>,
+    harness: Arc<HarnessServer>,
+    proxy: Arc<EgressProxy>,
+    defaults: SessionDefaults,
+    handlers: Arc<HandlerMap>,
+    /// Each session's callback dispatcher task.
+    dispatchers: Mutex<HashMap<String, JoinHandle<()>>>,
+    cancel: CancellationToken,
+    tasks: TaskTracker,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.harness.shutdown();
+        self.proxy.shutdown();
+    }
+}
+
+impl Inner {
+    fn handlers(&self) -> MutexGuard<'_, HashMap<(String, String), ToolHandler>> {
+        self.handlers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn dispatchers(&self) -> MutexGuard<'_, HashMap<String, JoinHandle<()>>> {
+        self.dispatchers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Starts the session's callback dispatcher if none runs yet; a
+    /// dispatcher whose loop has ended is replaced. The dispatcher's
+    /// stream subscribes here, before any registration completes, so no
+    /// `tool.callback` emitted afterwards is missed. The spawned task
+    /// holds no reference back to the core, so dropping the last handle
+    /// still cancels it.
+    async fn ensure_dispatcher(&self, sid: &str) -> Result<(), CtxError> {
+        if let Some(task) = self.dispatchers().get(sid)
+            && !task.is_finished()
+        {
+            return Ok(());
+        }
+        let last = {
+            let store = Arc::clone(&self.store);
+            let owned = sid.to_owned();
+            tokio::task::spawn_blocking(move || store.last_seq(&owned))
+                .await
+                .map_err(|_| CtxError::Task)
+                .and_then(|r| r.map_err(CtxError::from))?
+        };
+        let mut dispatchers = self.dispatchers();
+        if let Some(task) = dispatchers.get(sid)
+            && !task.is_finished()
+        {
+            return Ok(());
+        }
+        let stream = EventStream::new(
+            Arc::clone(&self.store),
+            Arc::clone(&self.hub),
+            sid.to_owned(),
+            last,
+        );
+        let task = self.tasks.spawn(dispatch_callbacks(
+            sid.to_owned(),
+            stream,
+            Arc::clone(&self.handlers),
+            Arc::clone(&self.harness),
+            self.tasks.clone(),
+            self.cancel.clone(),
+        ));
+        dispatchers.insert(sid.to_owned(), task);
+        Ok(())
+    }
+}
+
+/// Serves `tool.callback` events for one session's crate-registered
+/// tools: each invocation runs its handler and answers through the
+/// harness registry, exactly as a wire `tool.result` would.
+async fn dispatch_callbacks(
+    sid: String,
+    mut stream: EventStream,
+    handlers: Arc<HandlerMap>,
+    harness: Arc<HarnessServer>,
+    tasks: TaskTracker,
+    cancel: CancellationToken,
+) {
+    loop {
+        let event = tokio::select! {
+            () = cancel.cancelled() => return,
+            event = stream.next() => event,
+        };
+        let Some(event) = event else { return };
+        let Event::ToolCallback(call) = event else {
+            continue;
+        };
+        let handler = handlers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(sid.clone(), call.tool.clone()))
+            .cloned();
+        let Some(handler) = handler else { continue };
+        let harness = Arc::clone(&harness);
+        tasks.spawn(async move {
+            let outcome = handler(call.args).await;
+            // Stale or unknown calls mean another owner answered first;
+            // nothing to do.
+            let _ = harness.tool_result(&call.call_id, outcome).await;
+        });
+    }
+}
+
+/// The embedded core: the in-process equivalent of a running `ctx`
+/// daemon. Cloning shares the same core; the last clone dropped shuts the
+/// harness and proxy listeners down.
+#[derive(Clone)]
+pub struct Ctx {
+    inner: Arc<Inner>,
+}
+
+impl Ctx {
+    /// Starts building a core; finish with [`CtxBuilder::build`].
+    pub fn builder() -> CtxBuilder {
+        CtxBuilder {
+            config: Config::default(),
+            engines: Vec::new(),
+            driver: None,
+        }
+    }
+
+    /// The session store.
+    pub fn store(&self) -> Arc<dyn Store> {
+        Arc::clone(&self.inner.store)
+    }
+
+    /// The hub live session events fan out through.
+    pub fn hub(&self) -> Arc<EventHub> {
+        Arc::clone(&self.inner.hub)
+    }
+
+    /// The session manager.
+    pub fn manager(&self) -> Arc<SessionManager> {
+        Arc::clone(&self.inner.manager)
+    }
+
+    /// The session-to-sandbox binding registry.
+    pub fn registry(&self) -> Arc<SandboxRegistry> {
+        Arc::clone(&self.inner.registry)
+    }
+
+    /// Creates a session and starts its root agent: profiles are
+    /// materialized, the session's harness and egress-proxy sockets are
+    /// bound, and events stream as the first turn runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the spec is invalid, the engine is unknown,
+    /// no profile or model is named for it, or the session's directories
+    /// and sockets cannot be set up.
+    pub async fn create_session(&self, mut spec: SessionSpec) -> Result<Session, CtxError> {
+        if spec.caps.is_none() {
+            spec.caps = Some(self.inner.defaults.caps.clone());
+        }
+        if spec.policies.is_none() {
+            spec.policies = Some(self.inner.defaults.policies.clone());
+        }
+        let engine = spec.engine.clone();
+        {
+            let state_dir = self.inner.state_dir.clone();
+            let profiles = spec.profiles.clone();
+            tokio::task::spawn_blocking(move || {
+                for (engine, name) in &profiles {
+                    profiles::ensure(&state_dir, engine, name)?;
+                }
+                Ok::<(), ProfileError>(())
+            })
+            .await
+            .map_err(|_| CtxError::Task)??;
+        }
+        let sid = self.inner.manager.create_session(spec).await?;
+        if let Err(e) = self.serve_sockets(&sid).await {
+            // The session task is already running; tear it down best
+            // effort rather than hand back an error with no handle to a
+            // half-wired session.
+            if let Err(kill) = self.inner.manager.kill(&sid).await {
+                tracing::warn!(sid, error = %kill, "cleanup kill failed");
+            }
+            self.inner.harness.stop_session(&sid).await;
+            self.inner.proxy.stop_session(&sid).await;
+            return Err(e);
+        }
+        tracing::info!(sid, engine, "session created");
+        Ok(Session {
+            inner: Arc::clone(&self.inner),
+            sid,
+        })
+    }
+
+    /// Binds a session's harness and egress-proxy sockets.
+    async fn serve_sockets(&self, sid: &str) -> Result<(), CtxError> {
+        self.inner.harness.serve_session(sid).await?;
+        let policy = self.inner.manager.egress_policy(sid).await?;
+        let run_dir = {
+            let store = Arc::clone(&self.inner.store);
+            let owned = sid.to_owned();
+            tokio::task::spawn_blocking(move || store.run_dir(&owned))
+                .await
+                .map_err(|_| CtxError::Task)??
+        };
+        self.inner
+            .proxy
+            .serve_session(sid, &run_dir, policy)
+            .await?;
+        Ok(())
+    }
+
+    /// A handle to a stored session. Event reattach ([`Session::events`]
+    /// and [`Session::events_after`]) works for any stored session, even
+    /// one written by an earlier process; [`Session::send`],
+    /// [`Session::answer`], [`Session::approve`], and [`Session::kill`]
+    /// need the session task live in this process - one this core
+    /// created or adopted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the session does not exist.
+    pub async fn session(&self, sid: &str) -> Result<Session, CtxError> {
+        let store = Arc::clone(&self.inner.store);
+        let owned = sid.to_owned();
+        tokio::task::spawn_blocking(move || store.read_meta(&owned))
+            .await
+            .map_err(|_| CtxError::Task)??;
+        Ok(Session {
+            inner: Arc::clone(&self.inner),
+            sid: sid.to_owned(),
+        })
+    }
+}
+
+/// A handle to one session. Cloning is cheap; every clone drives the same
+/// session.
+#[derive(Clone)]
+pub struct Session {
+    inner: Arc<Inner>,
+    sid: String,
+}
+
+impl Session {
+    /// The session id.
+    pub fn id(&self) -> &str {
+        &self.sid
+    }
+
+    /// The session's typed events from the beginning: the persisted log
+    /// first, then live, gapless.
+    pub fn events(&self) -> EventStream {
+        self.events_after(0)
+    }
+
+    /// The session's typed events with seq greater than `after_seq`:
+    /// backfill from the log first, then live, gapless - the crate
+    /// equivalent of a wire `session.attach`.
+    ///
+    /// A cached `after_seq` can exceed the log's tail when a crash
+    /// truncated a torn final record and later appends reused its seq
+    /// numbers. Check [`Session::last_seq`] when reattaching from a
+    /// cached seq: a tail below `after_seq` means the cache diverged
+    /// from the log, so discard it and attach lower.
+    pub fn events_after(&self, after_seq: u64) -> EventStream {
+        EventStream::new(
+            Arc::clone(&self.inner.store),
+            Arc::clone(&self.inner.hub),
+            self.sid.clone(),
+            after_seq,
+        )
+    }
+
+    /// The seq of the session's last persisted event, or 0 for an empty
+    /// log: the store tail a wire `session.attach` reports as
+    /// `last_seq`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the session does not exist or its log
+    /// cannot be read.
+    pub async fn last_seq(&self) -> Result<u64, CtxError> {
+        let store = Arc::clone(&self.inner.store);
+        let owned = self.sid.clone();
+        let last = tokio::task::spawn_blocking(move || store.last_seq(&owned))
+            .await
+            .map_err(|_| CtxError::Task)??;
+        Ok(last)
+    }
+
+    /// Queues a user message for the root agent, delivered at its next
+    /// turn boundary. Reopens a `completed` or `failed` session, as the
+    /// wire `session.send` does. Needs the session task live in this
+    /// process - one this core created or adopted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a killed session or one without a live task
+    /// in this process.
+    pub async fn send(&self, text: &str) -> Result<(), CtxError> {
+        self.inner.manager.send(&self.sid, None, text, true).await?;
+        Ok(())
+    }
+
+    /// Resolves an outstanding question. Inside its blocking window the
+    /// waiting helper delivers the answer; after a detach it is injected
+    /// as a message for the asking agent's next turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AnswerError::Stale`] (wrapped) for an already answered
+    /// question and [`AnswerError::NotFound`] for an unknown one.
+    pub async fn answer(&self, question_id: &str, answer: &str) -> Result<(), CtxError> {
+        self.inner
+            .harness
+            .answer_question(question_id, answer)
+            .await?;
+        Ok(())
+    }
+
+    /// Resolves an outstanding approval.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AnswerError::Stale`] (wrapped) for an already answered
+    /// approval and [`AnswerError::NotFound`] for an unknown one.
+    #[expect(
+        clippy::unused_async,
+        reason = "the handle's answer methods are uniformly async"
+    )]
+    pub async fn approve(
+        &self,
+        approval_id: &str,
+        allow: bool,
+        reason: Option<&str>,
+    ) -> Result<(), CtxError> {
+        self.inner
+            .harness
+            .answer_approval(approval_id, allow, reason)?;
+        Ok(())
+    }
+
+    /// Kills the session: running turns terminate, live agents finish as
+    /// killed, the session's sockets close, its crate-registered tool
+    /// handlers and callback dispatcher are dropped, and its sandbox is
+    /// destroyed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session or a sandbox that cannot be
+    /// destroyed.
+    pub async fn kill(&self) -> Result<(), CtxError> {
+        self.inner.manager.kill(&self.sid).await?;
+        self.inner.harness.stop_session(&self.sid).await;
+        self.inner.proxy.stop_session(&self.sid).await;
+        if let Some(task) = self.inner.dispatchers().remove(&self.sid) {
+            task.abort();
+        }
+        self.inner.handlers().retain(|(sid, _), _| sid != &self.sid);
+        self.inner.registry.destroy_session(&self.sid).await?;
+        Ok(())
+    }
+
+    /// Registers a callback tool served by an async closure, in the same
+    /// registry wire `tool.register` uses: the prologue lists the tool,
+    /// agents invoke it as `ctx tool <name>`, and each invocation runs the
+    /// closure, whose value or error answers the call. Re-registering a
+    /// name replaces its handler; the usual callback timers apply.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session.
+    pub async fn register_tool<F, Fut>(&self, spec: ToolSpec, handler: F) -> Result<(), CtxError>
+    where
+        F: Fn(Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, String>> + Send + 'static,
+    {
+        self.inner.ensure_dispatcher(&self.sid).await?;
+        let name = spec.name.clone();
+        let handler: ToolHandler = Arc::new(move |args| Box::pin(handler(args)));
+        self.inner
+            .handlers()
+            .insert((self.sid.clone(), name.clone()), handler);
+        if let Err(e) = self
+            .inner
+            .harness
+            .register_tools(&self.sid, CRATE_TOOL_OWNER, vec![spec])
+            .await
+        {
+            self.inner.handlers().remove(&(self.sid.clone(), name));
+            return Err(e.into());
+        }
+        Ok(())
+    }
+}
+
+/// One session's typed event stream: a backfill of persisted events with
+/// seq greater than the starting point, then live events, gapless. A
+/// subscription dropped for lag is transparently replaced by a fresh
+/// backfill from the last delivered seq.
+pub struct EventStream {
+    store: Arc<dyn Store>,
+    hub: Arc<EventHub>,
+    sid: String,
+    sub: Subscription,
+    backfill: VecDeque<EventFrame>,
+    /// Whether the current subscription's backfill has been loaded.
+    primed: bool,
+    seq: u64,
+}
+
+impl EventStream {
+    fn new(store: Arc<dyn Store>, hub: Arc<EventHub>, sid: String, after_seq: u64) -> Self {
+        // Subscribing before the backfill is read makes the handover
+        // gapless; frames covered by both are deduplicated by seq.
+        let sub = hub.subscribe(&sid);
+        Self {
+            store,
+            hub,
+            sid,
+            sub,
+            backfill: VecDeque::new(),
+            primed: false,
+            seq: after_seq,
+        }
+    }
+
+    /// The seq of the last event this stream delivered (or the starting
+    /// point before the first); persist it to reattach later with
+    /// [`Session::events_after`].
+    pub fn last_seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// The next event. Unknown event types are skipped. Returns `None`
+    /// only when the session's log can no longer be read - a missing
+    /// session or a corrupt log; the stream does not end when the session
+    /// finishes, since a finished session can be reopened.
+    ///
+    /// Cancel-safe: a dropped call loses no events.
+    pub async fn next(&mut self) -> Option<Event> {
+        loop {
+            if let Some(frame) = self.backfill.pop_front() {
+                self.seq = frame.seq;
+                match Event::decode(&frame.r#type, &frame.data) {
+                    Ok(event) => return Some(event),
+                    Err(_) => continue,
+                }
+            }
+            if !self.primed {
+                let store = Arc::clone(&self.store);
+                let sid = self.sid.clone();
+                let after = self.seq;
+                let loaded =
+                    tokio::task::spawn_blocking(move || store.events_after(&sid, after)).await;
+                match loaded {
+                    Ok(Ok(frames)) => {
+                        self.backfill = frames.into();
+                        self.primed = true;
+                    }
+                    Ok(Err(_)) | Err(_) => return None,
+                }
+                continue;
+            }
+            match self.sub.recv().await {
+                Some(frame) if frame.seq <= self.seq => {}
+                Some(frame) => {
+                    self.seq = frame.seq;
+                    if let Ok(event) = Event::decode(&frame.r#type, &frame.data) {
+                        return Some(event);
+                    }
+                }
+                // Dropped for lag: resubscribe and backfill the gap.
+                None => {
+                    self.sub = self.hub.subscribe(&self.sid);
+                    self.primed = false;
+                }
+            }
+        }
+    }
+}

@@ -44,7 +44,7 @@ pub struct Hello {
 }
 
 /// Creates a sandboxed session and starts its root agent.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionCreate {
     pub engine: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

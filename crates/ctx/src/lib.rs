@@ -1,6 +1,8 @@
 //! ctx runs coding-agent CLIs as engines inside sandboxes and exposes them
 //! behind one normalized session and event API.
 
+mod api;
+pub mod config;
 #[doc(hidden)]
 pub mod egress;
 pub mod engine;
@@ -18,3 +20,5 @@ pub mod session;
 #[doc(hidden)]
 pub mod store;
 pub mod wire;
+
+pub use api::{Ctx, CtxBuilder, CtxError, EventStream, Session, SessionSpec};

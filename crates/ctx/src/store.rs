@@ -72,7 +72,7 @@ pub struct SessionMeta {
 }
 
 /// One agent's row in the meta projection, keyed by agent id.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
@@ -84,6 +84,14 @@ pub struct AgentMeta {
     /// The engine-native session id (claude session id, codex thread id).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_session: Option<String>,
+    /// Engine invocations used, counted against `max_turns_per_agent`;
+    /// restored on adoption so the cap survives a daemon restart.
+    #[serde(default)]
+    pub turns_used: u32,
+    /// Cost accumulated across turns, counted against `max_budget_usd`;
+    /// restored on adoption so the cap survives a daemon restart.
+    #[serde(default)]
+    pub spent_usd: f64,
 }
 
 /// The result of enumerating the store: readable sessions, plus entries

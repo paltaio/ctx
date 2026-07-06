@@ -106,6 +106,9 @@ pub struct ManagerConfig {
     /// The most seconds an agent may spend in rate-limit waits under the
     /// `wait` policy before the turn fails; reset by a completed turn.
     pub rate_limit_wait_max_s: u64,
+    /// Hosts added to every session's egress allowlist, alongside the
+    /// engines' provider domains and each session's `egress_extra`.
+    pub egress_extra: Vec<String>,
 }
 
 impl Default for ManagerConfig {
@@ -115,6 +118,7 @@ impl Default for ManagerConfig {
             default_models: HashMap::new(),
             rate_limit_unit: Duration::from_secs(1),
             rate_limit_wait_max_s: Duration::from_hours(6).as_secs(),
+            egress_extra: Vec::new(),
         }
     }
 }
@@ -297,6 +301,7 @@ impl SessionManager {
         }
         let engine = self.resolve_engine(&spec.engine, &spec)?;
         let model = self.resolve_model(&spec.engine, spec.model.as_deref())?;
+        let engine_name = spec.engine.clone();
         let sid = loop {
             let n = self.next_sid.fetch_add(1, Ordering::Relaxed);
             let sid = format!("s{n}");
@@ -330,6 +335,7 @@ impl SessionManager {
         };
         self.sessions_lock().insert(sid.clone(), tx);
         self.tasks.spawn(task::run(seed));
+        tracing::info!(sid, engine = engine_name, "session task started");
         Ok(sid)
     }
 
@@ -394,6 +400,7 @@ impl SessionManager {
             sessions.insert(sid.to_owned(), tx);
         }
         self.tasks.spawn(task::run(seed));
+        tracing::info!(sid, "session adopted");
         Ok(())
     }
 
@@ -526,6 +533,7 @@ impl SessionManager {
         text: &str,
         reopen: bool,
     ) -> Result<(), SessionError> {
+        tracing::debug!(sid, ?agent, reopen, "user message queued");
         self.command(sid, |reply| Cmd::Send {
             agent: agent.map(str::to_owned),
             text: text.to_owned(),
@@ -574,7 +582,9 @@ impl SessionManager {
     ///
     /// Returns an error for a missing session.
     pub async fn kill(&self, sid: &str) -> Result<(), SessionError> {
-        self.command(sid, |reply| Cmd::Kill { reply }).await
+        self.command(sid, |reply| Cmd::Kill { reply }).await?;
+        tracing::info!(sid, "session killed");
+        Ok(())
     }
 
     /// Arms completion: the session completes when the root turn ends,
@@ -634,6 +644,7 @@ impl SessionManager {
                 .flat_map(|engine| engine.provider_domains())
                 .collect()
         };
+        domains.extend(self.config.egress_extra.iter().cloned());
         domains.extend(extra);
         Ok(EgressPolicy::new(domains))
     }

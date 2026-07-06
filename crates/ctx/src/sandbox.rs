@@ -32,6 +32,8 @@ pub enum SandboxError {
     NoExitCode,
     #[error("no sandbox for session {sid}")]
     NoSandbox { sid: String },
+    #[error("sandbox provisioning failed: {detail}")]
+    Provision { detail: String },
     #[error("docker engine api error")]
     Api(#[from] bollard::errors::Error),
 }

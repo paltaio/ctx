@@ -125,6 +125,7 @@ impl SandboxRegistry {
             });
         };
         let id = provision.await?;
+        tracing::info!(sid, sandbox = id.as_str(), "sandbox provisioned");
         self.bind(sid, id.clone());
         Ok(id)
     }
@@ -180,6 +181,7 @@ impl SandboxRegistry {
             return Ok(false);
         };
         self.driver.destroy(&id).await?;
+        tracing::info!(sid, sandbox = id.as_str(), "sandbox destroyed");
         self.lock().remove(sid);
         Ok(true)
     }

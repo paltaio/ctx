@@ -93,6 +93,8 @@ fn meta_rewrite_on_state_change_is_atomic() {
             depth: 0,
             status: None,
             engine_session: Some("11111111-2222-3333-4444-555555555555".into()),
+            turns_used: 2,
+            spent_usd: 0.25,
         },
     );
     store.write_meta("s1", &updated).unwrap();

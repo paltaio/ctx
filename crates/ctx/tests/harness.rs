@@ -5,7 +5,6 @@
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,12 +17,13 @@ use ctx::wire::{
     Policies, QuestionPolicy, SessionState, ToolCallback, ToolSpec,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 #[path = "common/fake.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
+#[path = "common/helper.rs"]
+mod common_helper;
 use common_fake::{
     BLOCK_UNIT, EXIT_OK, Rig, ScriptEngine, create_spec, decode, final_line, lines, long_turn,
     sleep_line, wait_state, wait_until,
@@ -84,34 +84,7 @@ fn tool_spec(name: &str, ask_first: Option<bool>) -> ToolSpec {
     }
 }
 
-// Raw JSONL clients.
-
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "call sites hand over fresh json! values"
-)]
-fn request(op: &str, token: &str, args: Value) -> String {
-    json!({"op": op, "token": token, "args": args}).to_string()
-}
-
-/// Connects, writes the given lines, and reads every response line until
-/// the server closes the connection.
-async fn call_raw(socket: PathBuf, payload: String) -> Vec<Value> {
-    let mut stream = UnixStream::connect(&socket).await.unwrap();
-    stream.write_all(payload.as_bytes()).await.unwrap();
-    let mut buf = String::new();
-    stream.read_to_string(&mut buf).await.unwrap();
-    buf.lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
-}
-
-/// One helper invocation: one request line, one response line.
-async fn call(socket: PathBuf, line: String) -> Value {
-    let mut responses = call_raw(socket, line + "\n").await;
-    assert_eq!(responses.len(), 1, "expected one response: {responses:?}");
-    responses.pop().unwrap()
-}
+use common_helper::{call, call_raw, request};
 
 fn is_ok(response: &Value) -> bool {
     response["ok"].as_bool().unwrap()
