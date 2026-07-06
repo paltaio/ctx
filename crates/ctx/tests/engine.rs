@@ -17,6 +17,7 @@ fn turn(engine_session: Option<&str>) -> TurnSpec {
         max_turns: None,
         max_budget_usd: None,
         prologue: None,
+        steer_settings: None,
     }
 }
 
@@ -97,6 +98,23 @@ fn unknown_stream_records_degrade_to_log_events() {
     // The turn is not failed: later records still count.
     assert!(parser.feed_line(r#"{"exit":"failed"}"#).is_empty());
     assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Failed));
+}
+
+#[test]
+fn the_occupancy_directive_feeds_the_gauge_latest_wins() {
+    let mut parser = FakeParser::default();
+    assert_eq!(parser.occupancy(), None);
+    assert!(parser.feed_line(r#"{"occupancy":400}"#).is_empty());
+    assert_eq!(parser.occupancy(), Some(400));
+    assert!(parser.feed_line(r#"{"occupancy":450}"#).is_empty());
+    assert_eq!(parser.occupancy(), Some(450));
+
+    let events = parser.feed_line(r#"{"occupancy":"lots"}"#);
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("a malformed directive degrades: {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert_eq!(parser.occupancy(), Some(450));
 }
 
 #[test]

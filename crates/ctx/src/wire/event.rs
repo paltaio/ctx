@@ -22,6 +22,7 @@ wire_enum! {
         "agent.finished" => AgentFinished(AgentFinished),
         "session.result" => SessionResult(SessionResult),
         "usage" => Usage(Usage),
+        "context.usage" => ContextUsage(ContextUsage),
         "rate.limited" => RateLimited(RateLimited),
         "engine.retrying" => EngineRetrying(EngineAttempt),
         "engine.died" => EngineDied(EngineAttempt),
@@ -205,6 +206,22 @@ pub struct Usage {
     pub output_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+}
+
+/// A live context-occupancy snapshot for one agent, throttled by the
+/// `context_budget` policy: emitted at turn end, at threshold crossings,
+/// and mid-turn when occupancy moved at least 5% of the ceiling since the
+/// last emission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextUsage {
+    pub agent_id: String,
+    /// Tokens occupied in the model's context window, a snapshot of the
+    /// whole conversation.
+    pub tokens: u64,
+    /// The agent's model context window, in tokens.
+    pub window: u64,
+    /// The agent's working ceiling, in tokens.
+    pub ceiling: u64,
 }
 
 /// An engine+profile hit a rate limit.

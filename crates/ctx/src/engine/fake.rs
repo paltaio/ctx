@@ -9,6 +9,8 @@
 //! - `{"session": "<id>"}` records the engine session id.
 //! - `{"usage": {"input_tokens": .., "output_tokens": .., "cost_usd": ..}}`
 //!   records the turn's usage; `cost_usd` is optional.
+//! - `{"occupancy": <tokens>}` sets the engine-reported context
+//!   occupancy snapshot, latest wins.
 //! - `{"final": "<text>"}` records the final assistant text.
 //! - `{"exit": "completed" | "failed" | "interrupted"}` records the turn
 //!   end classification.
@@ -114,6 +116,7 @@ impl Engine for FakeEngine {
 #[derive(Debug, Default)]
 pub struct FakeParser {
     outcome: TurnOutcome,
+    occupancy: Option<u64>,
 }
 
 impl TurnParser for FakeParser {
@@ -139,6 +142,15 @@ impl TurnParser for FakeParser {
                     Vec::new()
                 }
                 Err(_) => vec![degraded(line)],
+            };
+        }
+        if let Some(tokens) = record.get("occupancy") {
+            return match tokens.as_u64() {
+                Some(tokens) => {
+                    self.occupancy = Some(tokens);
+                    Vec::new()
+                }
+                None => vec![degraded(line)],
             };
         }
         if let Some(text) = record.get("final").and_then(Value::as_str) {
@@ -170,6 +182,10 @@ impl TurnParser for FakeParser {
 
     fn engine_session(&self) -> Option<String> {
         self.outcome.engine_session.clone()
+    }
+
+    fn occupancy(&self) -> Option<u64> {
+        self.occupancy
     }
 
     fn finish(self: Box<Self>) -> TurnOutcome {

@@ -72,18 +72,19 @@ mod response;
 
 pub use event::{
     AgentFinished, AgentReasoning, AgentStarted, AgentStatus, AgentText, ApprovalRequested,
-    EngineAttempt, Event, LockConflict, Log, LoginDone, LoginPrompt, Notify, QuestionAsked,
-    RateLimited, RateLimitedAction, SessionResult, SessionState, SessionStateChange, ToolCallback,
-    ToolFinished, ToolOutput, ToolStarted, Usage,
+    ContextUsage, EngineAttempt, Event, LockConflict, Log, LoginDone, LoginPrompt, Notify,
+    QuestionAsked, RateLimited, RateLimitedAction, SessionResult, SessionState, SessionStateChange,
+    ToolCallback, ToolFinished, ToolOutput, ToolStarted, Usage,
 };
 pub use framing::{FrameCodec, FrameReader, FrameWriter, FramingError};
 pub use request::{
-    ApprovalAnswer, ApprovalMode, ApprovalPolicy, ApprovalTimeout, Caps, EngineDeathPolicy,
-    EngineHealth, EngineLogin, EngineLogout, EngineModels, EngineStatus, EngineUsage, Hello,
-    ImageBuild, ImageFetch, ImageStatus, LoginInput, Policies, ProfileDelete, ProfileList,
-    QuestionAnswer, QuestionPolicy, RateLimitAction, RateLimitPolicy, Request, SessionAttach,
-    SessionCreate, SessionDelete, SessionDetach, SessionKill, SessionList, SessionSend, Shutdown,
-    ToolRegister, ToolResult, ToolSpec,
+    ApprovalAnswer, ApprovalMode, ApprovalPolicy, ApprovalTimeout, Caps, ContextBudget,
+    ContextBudgetPolicy, ContextStep, EngineDeathPolicy, EngineHealth, EngineLogin, EngineLogout,
+    EngineModels, EngineStatus, EngineUsage, Hello, ImageBuild, ImageFetch, ImageStatus,
+    LoginInput, Policies, ProfileDelete, ProfileList, QuestionAnswer, QuestionPolicy,
+    RateLimitAction, RateLimitPolicy, Request, SessionAttach, SessionCreate, SessionDelete,
+    SessionDetach, SessionKill, SessionList, SessionSend, Shutdown, ToolRegister, ToolResult,
+    ToolSpec,
 };
 pub use response::{
     EngineBinaryStatus, FetchedBinary, HelloOk, ImageFetchOk, ImageReport, ImageStatusOk,

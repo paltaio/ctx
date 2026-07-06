@@ -8,10 +8,11 @@ use std::collections::BTreeMap;
 
 use ctx::wire::{
     AgentFinished, AgentStatus, AgentText, ApprovalMode, ApprovalPolicy, ApprovalTimeout, Caps,
-    DecodeError, EngineDeathPolicy, ErrorCode, Event, EventFrame, Frame, FrameCodec, FrameReader,
-    FrameWriter, Hello, Policies, QuestionAsked, QuestionPolicy, RateLimitAction, RateLimitPolicy,
-    RateLimited, RateLimitedAction, ReqFrame, Request, ResFrame, SessionCreate, SessionState,
-    SessionStateChange, ToolRegister, ToolSpec, ToolStarted, Usage,
+    ContextBudget, ContextBudgetPolicy, ContextStep, DecodeError, EngineDeathPolicy, ErrorCode,
+    Event, EventFrame, Frame, FrameCodec, FrameReader, FrameWriter, Hello, Policies, QuestionAsked,
+    QuestionPolicy, RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction, ReqFrame,
+    Request, ResFrame, SessionCreate, SessionState, SessionStateChange, ToolRegister, ToolSpec,
+    ToolStarted, Usage,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -103,6 +104,14 @@ fn full_session_create() -> Request {
             }),
             rate_limit: Some(RateLimitPolicy::PerEngine(rate_limit)),
             engine_death: Some(EngineDeathPolicy { resume_attempts: 2 }),
+            context_budget: Some(ContextBudgetPolicy::On(ContextBudget {
+                ceiling: 0.6,
+                steps: vec![ContextStep {
+                    at: 0.9,
+                    message: "wrap up".into(),
+                }],
+                kill_at: 1.05,
+            })),
             tool_timeout_s: 90,
             callback_grace_s: 30,
         }),
@@ -138,6 +147,11 @@ fn session_create_frame_shape() {
                     "approval":{"block_s":60,"on_timeout":"deny","ops":{"spawn":"ask"}},
                     "rate_limit":{"claude":"failover:backup","codex":"wait"},
                     "engine_death":{"resume_attempts":2},
+                    "context_budget":{
+                        "ceiling":0.6,
+                        "steps":[{"at":0.9,"message":"wrap up"}],
+                        "kill_at":1.05
+                    },
                     "tool_timeout_s":90,
                     "callback_grace_s":30
                 },
@@ -177,6 +191,92 @@ fn caps_defaults_fill_missing_fields() {
     assert_eq!(death.resume_attempts, 2);
     let question: QuestionPolicy = serde_json::from_value(json!({})).unwrap();
     assert_eq!(question.block_s, 120);
+}
+
+#[test]
+fn context_budget_policy_forms() {
+    let off: ContextBudgetPolicy = serde_json::from_value(json!("off")).unwrap();
+    assert_eq!(off, ContextBudgetPolicy::Off);
+    assert_eq!(serde_json::to_value(&off).unwrap(), json!("off"));
+
+    let defaults: ContextBudgetPolicy = serde_json::from_value(json!({})).unwrap();
+    let ContextBudgetPolicy::On(budget) = defaults else {
+        panic!("a map form arms the ladder");
+    };
+    assert_eq!(budget, ContextBudget::default());
+    assert!((budget.ceiling - 0.5).abs() < 1e-9);
+    assert!((budget.kill_at - 1.02).abs() < 1e-9);
+    let ats: Vec<f64> = budget.steps.iter().map(|s| s.at).collect();
+    assert_eq!(ats, vec![0.85, 0.925, 0.975]);
+
+    let partial: ContextBudgetPolicy = serde_json::from_value(json!({"ceiling":0.3})).unwrap();
+    let ContextBudgetPolicy::On(budget) = partial else {
+        panic!("a partial map keeps the ladder armed");
+    };
+    assert!((budget.ceiling - 0.3).abs() < 1e-9);
+    assert_eq!(budget.steps.len(), 3, "unset steps default");
+
+    assert!(serde_json::from_value::<ContextBudgetPolicy>(json!("on")).is_err());
+}
+
+#[test]
+fn context_budget_validation() {
+    let valid = ContextBudget::default();
+    assert!(valid.validate().is_ok());
+
+    let ceiling_zero = ContextBudget {
+        ceiling: 0.0,
+        ..ContextBudget::default()
+    };
+    assert!(ceiling_zero.validate().is_err());
+
+    let ceiling_high = ContextBudget {
+        ceiling: 1.5,
+        ..ContextBudget::default()
+    };
+    assert!(ceiling_high.validate().is_err());
+
+    let mut unordered = ContextBudget::default();
+    unordered.steps.swap(0, 1);
+    assert!(unordered.validate().is_err());
+
+    let above_kill = ContextBudget {
+        kill_at: 0.9,
+        ..ContextBudget::default()
+    };
+    assert!(above_kill.validate().is_err(), "a step at or past kill_at");
+
+    let kill_zero = ContextBudget {
+        steps: Vec::new(),
+        kill_at: 0.0,
+        ..ContextBudget::default()
+    };
+    assert!(kill_zero.validate().is_err());
+
+    let no_steps = ContextBudget {
+        steps: Vec::new(),
+        ..ContextBudget::default()
+    };
+    assert!(no_steps.validate().is_ok(), "a backstop-only ladder");
+}
+
+#[test]
+fn context_budget_validation_rejects_nan() {
+    let nan_ceiling = ContextBudget {
+        ceiling: f64::NAN,
+        ..ContextBudget::default()
+    };
+    assert!(nan_ceiling.validate().is_err());
+
+    let nan_kill = ContextBudget {
+        kill_at: f64::NAN,
+        ..ContextBudget::default()
+    };
+    assert!(nan_kill.validate().is_err());
+
+    let mut nan_step = ContextBudget::default();
+    nan_step.steps[1].at = f64::NAN;
+    assert!(nan_step.validate().is_err());
 }
 
 #[test]

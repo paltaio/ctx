@@ -11,15 +11,16 @@
 //! confirms it; the parser re-harvests the id from every streamed message
 //! that carries one, which is the authoritative source.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use async_trait::async_trait;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::{
     AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx, LoginFlow,
-    ModelInfo, Profile, RateLimitSignal, Sandbox, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
-    TurnUsage, UsageInfo, degraded, rfc3339_utc,
+    ModelInfo, Profile, RateLimitSignal, Sandbox, SteerFiles, TurnEnd, TurnOutcome, TurnParser,
+    TurnSpec, TurnUsage, UsageInfo, degraded, rfc3339_utc,
 };
 use crate::wire::{
     AgentReasoning, AgentText, EngineAttempt, Event, Log, ToolFinished, ToolStarted,
@@ -38,14 +39,38 @@ const DISALLOWED_TOOLS: &str = "Task,AskUserQuestion,ExitPlanMode";
 /// Native tools granted permission to run without prompts.
 const ALLOWED_TOOLS: &str = "Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,TodoWrite";
 
+/// The shim binary baked into the sandbox image; the steer hook command
+/// executes it directly.
+const SHIM_BIN: &str = "/usr/local/bin/ctx-shim";
+
+/// Where the session run dir mounts in the sandbox: the steer files'
+/// in-container home.
+const SOCK_MOUNT: &str = "/ctx/sock";
+
+/// The context window for `[1m]` model names.
+const WINDOW_1M: u64 = 1_000_000;
+
+/// The context window for every other model name.
+const WINDOW_DEFAULT: u64 = 200_000;
+
 /// The claude engine adapter.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ClaudeEngine;
+#[derive(Debug, Clone, Default)]
+pub struct ClaudeEngine {
+    /// Model string to context window in tokens, matched exactly; the
+    /// `[1m]` rule covers unmatched names.
+    windows: BTreeMap<String, u64>,
+}
 
 impl ClaudeEngine {
     /// Builds the claude adapter.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Builds the adapter with a model-to-window map from
+    /// `[engines.claude].windows`.
+    pub fn with_windows(windows: BTreeMap<String, u64>) -> Self {
+        Self { windows }
     }
 }
 
@@ -109,6 +134,12 @@ impl Engine for ClaudeEngine {
             argv.push("--append-system-prompt".to_owned());
             argv.push(prologue.clone());
         }
+        // The one exception to `--setting-sources ""`: the host-authored
+        // steer settings file registering the ladder's delivery hook.
+        if let Some(settings) = &t.steer_settings {
+            argv.push("--settings".to_owned());
+            argv.push(settings.clone());
+        }
         if let Some(max_turns) = t.max_turns {
             argv.push("--max-turns".to_owned());
             argv.push(max_turns.to_string());
@@ -137,6 +168,44 @@ impl Engine for ClaudeEngine {
 
     fn parser(&self) -> Box<dyn TurnParser> {
         Box::new(ClaudeParser::default())
+    }
+
+    fn context_window(&self, model: &str) -> Option<u64> {
+        if let Some(window) = self.windows.get(model) {
+            return Some(*window);
+        }
+        Some(if model.ends_with("[1m]") {
+            WINDOW_1M
+        } else {
+            WINDOW_DEFAULT
+        })
+    }
+
+    fn steer_files(&self, agent: &str) -> Option<SteerFiles> {
+        // Per-agent names, greppable in the run dir: the settings file
+        // registers a PostToolUse hook whose command carries the agent's
+        // state and ack container paths in argv, so the shim needs no
+        // environment and no agent-matching logic.
+        let settings_name = format!("ladder-{agent}.settings.json");
+        let state_name = format!("ladder-{agent}.state.json");
+        let ack_name = format!("ladder-{agent}.ack.json");
+        let command = format!("{SHIM_BIN} hook {SOCK_MOUNT}/{state_name} {SOCK_MOUNT}/{ack_name}");
+        let settings = json!({
+            "hooks": {
+                "PostToolUse": [{
+                    "matcher": "*",
+                    "hooks": [{"type": "command", "command": command}],
+                }],
+            },
+        })
+        .to_string();
+        Some(SteerFiles {
+            settings_container: format!("{SOCK_MOUNT}/{settings_name}"),
+            settings_name,
+            settings,
+            state_name,
+            ack_name,
+        })
     }
 
     async fn login(&self, _l: LoginCtx<'_>) -> Result<LoginFlow, EngineError> {
@@ -178,6 +247,9 @@ pub struct ClaudeParser {
     outcome: TurnOutcome,
     /// Tool calls already announced, by tool use id.
     tools_started: Vec<String>,
+    /// The latest whole-conversation occupancy snapshot, from each
+    /// assistant snapshot's `message.usage`.
+    occupancy: Option<u64>,
 }
 
 impl TurnParser for ClaudeParser {
@@ -199,6 +271,10 @@ impl TurnParser for ClaudeParser {
 
     fn engine_session(&self) -> Option<String> {
         self.outcome.engine_session.clone()
+    }
+
+    fn occupancy(&self) -> Option<u64> {
+        self.occupancy
     }
 
     fn finish(self: Box<Self>) -> TurnOutcome {
@@ -272,6 +348,24 @@ impl ClaudeParser {
     }
 
     fn on_assistant(&mut self, record: &Map<String, Value>) -> Vec<Event> {
+        // Every assistant snapshot's message.usage carries the three
+        // input-side counters; their sum is the conversation's occupancy,
+        // a whole-conversation snapshot where the latest wins.
+        if let Some(usage) = record
+            .get("message")
+            .and_then(|m| m.get("usage"))
+            .and_then(Value::as_object)
+        {
+            let tokens = [
+                "input_tokens",
+                "cache_creation_input_tokens",
+                "cache_read_input_tokens",
+            ]
+            .iter()
+            .map(|field| usage.get(*field).and_then(Value::as_u64).unwrap_or(0))
+            .sum();
+            self.occupancy = Some(tokens);
+        }
         let Some(content) = record
             .get("message")
             .and_then(|m| m.get("content"))

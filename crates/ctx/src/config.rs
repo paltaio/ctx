@@ -107,6 +107,9 @@ pub struct EngineConfig {
     /// The engine binary version, overriding the built-in pin. Resolved
     /// once at session creation and recorded in the session's meta.
     pub version: Option<String>,
+    /// Model string to context-window size in tokens, matched exactly;
+    /// unmatched names fall back to the engine's built-in rule.
+    pub windows: BTreeMap<String, u64>,
 }
 
 /// Session defaults (`[defaults]`), applied when a
@@ -150,7 +153,7 @@ fn expand_home(path: PathBuf) -> PathBuf {
 #[expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 mod tests {
     use super::*;
-    use crate::wire::{RateLimitAction, RateLimitPolicy};
+    use crate::wire::{ContextBudget, ContextBudgetPolicy, RateLimitAction, RateLimitPolicy};
 
     #[test]
     fn the_full_config_shape_parses() {
@@ -167,6 +170,7 @@ mod tests {
             [engines.claude]
             default_model = "opus"
             version = "2.1.201"
+            windows = { "claude-opus-4-6" = 300000 }
             [engines.codex]
             default_model = "gpt-5.5"
 
@@ -177,6 +181,7 @@ mod tests {
             max_budget_usd = 1.5
             question = { block_s = 60 }
             rate_limit = "wait"
+            context_budget = { ceiling = 0.4 }
 
             [egress]
             extra_allow = ["example.com"]
@@ -191,7 +196,9 @@ mod tests {
             Some("opus")
         );
         assert_eq!(config.engines["claude"].version.as_deref(), Some("2.1.201"));
+        assert_eq!(config.engines["claude"].windows["claude-opus-4-6"], 300_000);
         assert_eq!(config.engines["codex"].version, None);
+        assert!(config.engines["codex"].windows.is_empty());
         assert_eq!(config.defaults.caps.max_depth, 2);
         assert_eq!(config.defaults.caps.max_budget_usd, Some(1.5));
         assert_eq!(
@@ -202,7 +209,21 @@ mod tests {
             config.defaults.policies.rate_limit,
             Some(RateLimitPolicy::All(RateLimitAction::Wait))
         );
+        assert_eq!(
+            config.defaults.policies.context_budget,
+            Some(ContextBudgetPolicy::On(ContextBudget {
+                ceiling: 0.4,
+                ..ContextBudget::default()
+            })),
+            "a partial map keeps the defaults for unset fields"
+        );
         assert_eq!(config.egress.extra_allow, vec!["example.com".to_owned()]);
+
+        let off: Config = toml::from_str("[defaults]\ncontext_budget = \"off\"").unwrap();
+        assert_eq!(
+            off.defaults.policies.context_budget,
+            Some(ContextBudgetPolicy::Off)
+        );
     }
 
     #[test]

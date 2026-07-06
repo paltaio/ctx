@@ -463,6 +463,7 @@ mod tests {
                 EngineConfig {
                     default_model: Some("opus".to_owned()),
                     version: Some("9.9.9".to_owned()),
+                    ..EngineConfig::default()
                 },
             ),
             (
@@ -470,6 +471,7 @@ mod tests {
                 EngineConfig {
                     default_model: Some("gpt-5.5".to_owned()),
                     version: None,
+                    ..EngineConfig::default()
                 },
             ),
         ]);

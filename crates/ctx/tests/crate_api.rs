@@ -242,6 +242,7 @@ async fn a_pinned_engine_binary_rides_the_mount_table_read_only() {
         ctx::config::EngineConfig {
             default_model: None,
             version: Some("9.9.9".to_owned()),
+            ..ctx::config::EngineConfig::default()
         },
     );
     let driver = Arc::new(FakeDriver::new());
@@ -291,6 +292,7 @@ async fn a_pin_change_reaches_new_sessions_but_never_existing_ones() {
         ctx::config::EngineConfig {
             default_model: None,
             version: Some("9.9.9".to_owned()),
+            ..ctx::config::EngineConfig::default()
         },
     );
 
@@ -320,6 +322,7 @@ async fn a_pin_change_reaches_new_sessions_but_never_existing_ones() {
         ctx::config::EngineConfig {
             default_model: None,
             version: Some("8.8.8".to_owned()),
+            ..ctx::config::EngineConfig::default()
         },
     );
     let driver = Arc::new(FakeDriver::new());
@@ -369,6 +372,7 @@ async fn a_failed_binary_fetch_fails_the_created_session() {
         ctx::config::EngineConfig {
             default_model: None,
             version: Some("9.9.9".to_owned()),
+            ..ctx::config::EngineConfig::default()
         },
     );
     let driver = Arc::new(FakeDriver::new());

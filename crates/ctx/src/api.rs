@@ -162,7 +162,11 @@ impl CtxBuilder {
             Arc::new(SessionSandboxRunner::new(Arc::clone(&registry))),
             manager_config,
         ));
-        manager.register_engine(Arc::new(ClaudeEngine::new()));
+        let claude_windows = engine_configs
+            .get("claude")
+            .map(|e| e.windows.clone())
+            .unwrap_or_default();
+        manager.register_engine(Arc::new(ClaudeEngine::with_windows(claude_windows)));
         for engine in self.engines {
             manager.register_engine(engine);
         }

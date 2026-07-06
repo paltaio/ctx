@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use ctx::engine::fake::{FakeParser, SCRIPT_ENV};
 use ctx::engine::{
     AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx, LoginFlow,
-    ModelInfo, Profile, Sandbox, TurnParser, TurnSpec, UsageInfo,
+    ModelInfo, Profile, Sandbox, SteerFiles, TurnParser, TurnSpec, UsageInfo,
 };
 use ctx::harness::{HarnessConfig, HarnessServer};
 use ctx::server::EventHub;
@@ -28,6 +28,12 @@ use ctx::wire::{Event, EventFrame, SessionCreate, SessionState};
 pub(crate) struct ScriptEngine {
     id: String,
     domains: Vec<String>,
+    /// The context window reported for every model; `None` arms no
+    /// context-budget ladder.
+    window: Option<u64>,
+    /// Whether the engine claims a steer-file channel for mid-turn
+    /// escalation delivery.
+    steer: bool,
     scripts: Mutex<VecDeque<String>>,
     specs: Mutex<Vec<TurnSpec>>,
 }
@@ -42,6 +48,21 @@ impl ScriptEngine {
         Arc::new(Self {
             id: id.to_owned(),
             domains: domains.iter().map(|d| (*d).to_owned()).collect(),
+            window: None,
+            steer: false,
+            scripts: Mutex::new(scripts.iter().cloned().collect()),
+            specs: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// An engine reporting a fixed context window, optionally claiming a
+    /// steer-file channel.
+    pub(crate) fn windowed(window: u64, steer: bool, scripts: &[String]) -> Arc<Self> {
+        Arc::new(Self {
+            id: "fake".to_owned(),
+            domains: Vec::new(),
+            window: Some(window),
+            steer,
             scripts: Mutex::new(scripts.iter().cloned().collect()),
             specs: Mutex::new(Vec::new()),
         })
@@ -85,6 +106,23 @@ impl Engine for ScriptEngine {
 
     fn parser(&self) -> Box<dyn TurnParser> {
         Box::new(FakeParser::default())
+    }
+
+    fn context_window(&self, _model: &str) -> Option<u64> {
+        self.window
+    }
+
+    fn steer_files(&self, agent: &str) -> Option<SteerFiles> {
+        if !self.steer {
+            return None;
+        }
+        Some(SteerFiles {
+            settings_name: format!("ladder-{agent}.settings.json"),
+            settings: "{}".to_owned(),
+            state_name: format!("ladder-{agent}.state.json"),
+            ack_name: format!("ladder-{agent}.ack.json"),
+            settings_container: format!("/ctx/sock/ladder-{agent}.settings.json"),
+        })
     }
 
     async fn login(&self, _l: LoginCtx<'_>) -> Result<LoginFlow, EngineError> {
@@ -261,6 +299,10 @@ pub(crate) fn final_line(text: &str) -> String {
 
 pub(crate) fn sleep_line(ms: u64) -> String {
     format!("#sleep {ms}")
+}
+
+pub(crate) fn occupancy_line(tokens: u64) -> String {
+    format!(r#"{{"occupancy":{tokens}}}"#)
 }
 
 pub(crate) fn long_turn() -> String {

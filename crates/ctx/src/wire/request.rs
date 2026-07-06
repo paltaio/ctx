@@ -308,6 +308,10 @@ pub struct Policies {
     pub rate_limit: Option<RateLimitPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_death: Option<EngineDeathPolicy>,
+    /// The per-agent working ceiling and escalation ladder; absent means
+    /// the default ladder is armed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_budget: Option<ContextBudgetPolicy>,
     /// How long a callback tool call may run before it fails, counted from
     /// invocation.
     #[serde(default = "default_tool_timeout_s")]
@@ -325,6 +329,7 @@ impl Default for Policies {
             approval: None,
             rate_limit: None,
             engine_death: None,
+            context_budget: None,
             tool_timeout_s: default_tool_timeout_s(),
             callback_grace_s: default_callback_grace_s(),
         }
@@ -498,6 +503,155 @@ fn parse_action<E: de::Error>(s: &str) -> Result<RateLimitAction, E> {
             )),
         },
     }
+}
+
+/// The `context_budget` policy: a working ceiling and escalation ladder
+/// per agent, or the string `"off"` to disable it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ContextBudgetPolicy {
+    Off,
+    On(ContextBudget),
+}
+
+impl Serialize for ContextBudgetPolicy {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Off => serializer.serialize_str("off"),
+            Self::On(budget) => budget.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ContextBudgetPolicy {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PolicyVisitor;
+
+        impl<'de> Visitor<'de> for PolicyVisitor {
+            type Value = ContextBudgetPolicy;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("\"off\" or a {ceiling, steps, kill_at} map")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if v == "off" {
+                    Ok(ContextBudgetPolicy::Off)
+                } else {
+                    Err(E::invalid_value(
+                        de::Unexpected::Str(v),
+                        &"\"off\" or a {ceiling, steps, kill_at} map",
+                    ))
+                }
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                ContextBudget::deserialize(de::value::MapAccessDeserializer::new(map))
+                    .map(ContextBudgetPolicy::On)
+            }
+        }
+
+        deserializer.deserialize_any(PolicyVisitor)
+    }
+}
+
+/// A working ceiling and escalation ladder. `ceiling` is a fraction of
+/// the agent's model context window, giving that agent's ceiling C; step
+/// `at` fractions and `kill_at` are fractions of C.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextBudget {
+    #[serde(default = "default_ceiling")]
+    pub ceiling: f64,
+    #[serde(default = "default_steps")]
+    pub steps: Vec<ContextStep>,
+    #[serde(default = "default_kill_at")]
+    pub kill_at: f64,
+}
+
+impl Default for ContextBudget {
+    fn default() -> Self {
+        Self {
+            ceiling: default_ceiling(),
+            steps: default_steps(),
+            kill_at: default_kill_at(),
+        }
+    }
+}
+
+impl ContextBudget {
+    /// Checks the shape rules: `0 < ceiling <= 1`, steps strictly
+    /// increasing, every `at` in `(0, kill_at)`, `kill_at > 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the violation as a readable message.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(self.ceiling > 0.0 && self.ceiling <= 1.0) {
+            return Err(format!(
+                "context_budget ceiling must be in (0, 1], got {}",
+                self.ceiling
+            ));
+        }
+        // NaN fails every comparison, so it needs its own rejection.
+        if self.kill_at.is_nan() || self.kill_at <= 0.0 {
+            return Err(format!(
+                "context_budget kill_at must be positive, got {}",
+                self.kill_at
+            ));
+        }
+        let mut previous = 0.0;
+        for step in &self.steps {
+            if step.at.is_nan() || step.at <= previous {
+                return Err(format!(
+                    "context_budget steps must be strictly increasing and positive, got {} after {previous}",
+                    step.at
+                ));
+            }
+            if step.at >= self.kill_at {
+                return Err(format!(
+                    "context_budget step at {} must be below kill_at {}",
+                    step.at, self.kill_at
+                ));
+            }
+            previous = step.at;
+        }
+        Ok(())
+    }
+}
+
+/// One escalation step: its message is injected into the agent once when
+/// occupancy crosses `at`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextStep {
+    pub at: f64,
+    pub message: String,
+}
+
+fn default_ceiling() -> f64 {
+    0.5
+}
+
+fn default_kill_at() -> f64 {
+    1.02
+}
+
+fn default_steps() -> Vec<ContextStep> {
+    vec![
+        ContextStep {
+            at: 0.85,
+            message: "Start wrapping up: no new subtasks, drive to a committable state.".to_owned(),
+        },
+        ContextStep {
+            at: 0.925,
+            message: "Finish only the current step, then commit and write handoff notes."
+                .to_owned(),
+        },
+        ContextStep {
+            at: 0.975,
+            message: "Stop now: commit what is safe, write handoff notes, do not mark the task \
+                      complete."
+                .to_owned(),
+        },
+    ]
 }
 
 /// How many automatic resume attempts a dead engine process gets.

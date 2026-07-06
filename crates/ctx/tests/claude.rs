@@ -39,6 +39,7 @@ fn spec(engine_session: Option<&str>) -> TurnSpec {
         max_turns: None,
         max_budget_usd: None,
         prologue: None,
+        steer_settings: None,
     }
 }
 
@@ -192,6 +193,104 @@ fn the_prompt_rides_stdin_not_argv() {
     let TurnExec { argv, stdin, .. } = sandbox_exec(ClaudeEngine::new().turn_command(&turn));
     assert_eq!(stdin.as_deref(), Some("multi\nline prompt with --flags"));
     assert!(!argv.iter().any(|a| a.contains("multi")));
+}
+
+#[test]
+fn steer_settings_ride_the_settings_flag() {
+    let engine = ClaudeEngine::new();
+    let argv = sandbox_exec(engine.turn_command(&spec(None))).argv;
+    assert!(
+        !argv.iter().any(|a| a == "--settings"),
+        "the flag is absent without an armed ladder"
+    );
+
+    let turn = TurnSpec {
+        steer_settings: Some("/ctx/sock/ladder-a1.settings.json".to_owned()),
+        ..spec(None)
+    };
+    let argv = sandbox_exec(engine.turn_command(&turn)).argv;
+    assert_eq!(
+        flag_value(&argv, "--settings"),
+        Some("/ctx/sock/ladder-a1.settings.json")
+    );
+    assert_eq!(
+        flag_value(&argv, "--setting-sources"),
+        Some(""),
+        "the settings exception leaves workspace settings inert"
+    );
+}
+
+#[test]
+fn the_window_map_wins_and_the_1m_rule_covers_the_rest() {
+    let engine = ClaudeEngine::with_windows(std::collections::BTreeMap::from([(
+        "haiku".to_owned(),
+        123_000,
+    )]));
+    assert_eq!(engine.context_window("haiku"), Some(123_000));
+    assert_eq!(engine.context_window("opus"), Some(200_000));
+    assert_eq!(
+        engine.context_window("claude-sonnet-4-5[1m]"),
+        Some(1_000_000)
+    );
+    assert_eq!(
+        engine.context_window("claude-sonnet-4-5[1m]-beta"),
+        Some(200_000),
+        "only a [1m] suffix names the large window"
+    );
+    assert_eq!(
+        ClaudeEngine::new().context_window("haiku"),
+        Some(200_000),
+        "an empty map falls straight to the rule"
+    );
+}
+
+#[test]
+fn steer_files_register_the_hook_with_container_paths_in_argv() {
+    let files = ClaudeEngine::new()
+        .steer_files("a2")
+        .expect("claude steers through hooks");
+    assert_eq!(files.settings_name, "ladder-a2.settings.json");
+    assert_eq!(files.state_name, "ladder-a2.state.json");
+    assert_eq!(files.ack_name, "ladder-a2.ack.json");
+    assert_eq!(
+        files.settings_container,
+        "/ctx/sock/ladder-a2.settings.json"
+    );
+
+    let settings: serde_json::Value = serde_json::from_str(&files.settings).unwrap();
+    let hook = &settings["hooks"]["PostToolUse"][0];
+    assert_eq!(hook["matcher"], "*");
+    let command = hook["hooks"][0]["command"].as_str().unwrap();
+    assert_eq!(hook["hooks"][0]["type"], "command");
+    assert_eq!(
+        command,
+        "/usr/local/bin/ctx-shim hook /ctx/sock/ladder-a2.state.json \
+         /ctx/sock/ladder-a2.ack.json"
+    );
+}
+
+#[test]
+fn occupancy_sums_the_usage_fields_and_latest_wins() {
+    let mut parser = ClaudeParser::default();
+    assert_eq!(parser.occupancy(), None);
+    parser.feed_line(
+        r#"{"type":"assistant","message":{"role":"assistant","content":[],"usage":{"input_tokens":7,"cache_creation_input_tokens":100,"cache_read_input_tokens":2000,"output_tokens":50}}}"#,
+    );
+    assert_eq!(parser.occupancy(), Some(2107), "output tokens do not count");
+    parser.feed_line(
+        r#"{"type":"assistant","message":{"role":"assistant","content":[],"usage":{"input_tokens":3,"cache_read_input_tokens":2100}}}"#,
+    );
+    assert_eq!(
+        parser.occupancy(),
+        Some(2103),
+        "the snapshot replaces, never accumulates"
+    );
+    parser.feed_line(r#"{"type":"assistant","message":{"role":"assistant","content":[]}}"#);
+    assert_eq!(
+        parser.occupancy(),
+        Some(2103),
+        "a snapshot without usage leaves the gauge alone"
+    );
 }
 
 #[tokio::test]

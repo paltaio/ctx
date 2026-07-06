@@ -26,8 +26,8 @@ use crate::sandbox::{SandboxError, SandboxRegistry};
 use crate::server::EventHub;
 use crate::store::{SessionMeta, Store, StoreError};
 use crate::wire::{
-    ErrorCode, Event, Policies, SessionCreate, SessionState, SessionStateChange, ToolSpec,
-    error_chain,
+    ContextBudgetPolicy, ErrorCode, Event, Policies, SessionCreate, SessionState,
+    SessionStateChange, ToolSpec, error_chain,
 };
 
 mod locks;
@@ -344,19 +344,7 @@ impl SessionManager {
     /// Returns an error when the engine is unknown, no profile or model is
     /// named for it, or the store rejects the session.
     pub async fn create_session(&self, spec: SessionCreate) -> Result<String, SessionError> {
-        // The gateable operation set is closed; everything else runs at a
-        // fixed mode, so naming it in the map is a caller error.
-        if let Some(policies) = &spec.policies
-            && let Some(approval) = &policies.approval
-        {
-            for op in approval.ops.keys() {
-                if !matches!(op.as_str(), "spawn" | "send" | "stop" | "notify" | "fetch") {
-                    return Err(SessionError::InvalidPolicy {
-                        detail: format!("operation {op} cannot be approval-gated"),
-                    });
-                }
-            }
-        }
+        validate_policies(&spec)?;
         // A schema that cannot compile would reject every submit with an
         // error the agent cannot fix; refuse it while the caller can.
         if let Some(schema) = &spec.result_schema
@@ -1175,6 +1163,30 @@ impl SessionManager {
     fn sessions_lock(&self) -> MutexGuard<'_, HashMap<String, mpsc::Sender<Cmd>>> {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Rejects invalid session policies while the caller can still fix them.
+fn validate_policies(spec: &SessionCreate) -> Result<(), SessionError> {
+    let Some(policies) = &spec.policies else {
+        return Ok(());
+    };
+    // The gateable operation set is closed; everything else runs at a
+    // fixed mode, so naming it in the map is a caller error.
+    if let Some(approval) = &policies.approval {
+        for op in approval.ops.keys() {
+            if !matches!(op.as_str(), "spawn" | "send" | "stop" | "notify" | "fetch") {
+                return Err(SessionError::InvalidPolicy {
+                    detail: format!("operation {op} cannot be approval-gated"),
+                });
+            }
+        }
+    }
+    if let Some(ContextBudgetPolicy::On(budget)) = &policies.context_budget
+        && let Err(detail) = budget.validate()
+    {
+        return Err(SessionError::InvalidPolicy { detail });
+    }
+    Ok(())
 }
 
 /// Runs a blocking store operation off the runtime.

@@ -1,13 +1,15 @@
 //! The in-sandbox side of ctx. `ctx-shim init` is the sandbox's pid 1:
 //! it reaps orphaned children and bridges loopback TCP onto the host's
-//! egress proxy socket. Every other subcommand is the `ctx` helper CLI
-//! (the shim is symlinked as `ctx` in the image), speaking the harness
-//! protocol over the mounted harness socket.
+//! egress proxy socket. `ctx-shim hook` is the context-ladder delivery
+//! hook, pure local file IO. Every other subcommand is the `ctx` helper
+//! CLI (the shim is symlinked as `ctx` in the image), speaking the
+//! harness protocol over the mounted harness socket.
 
 #![expect(clippy::print_stdout, reason = "helper results go to stdout")]
 #![expect(clippy::print_stderr, reason = "CLI diagnostics go to stderr")]
 
 mod helper;
+mod hook;
 mod init;
 
 use std::path::Path;
@@ -18,7 +20,7 @@ fn main() -> ExitCode {
     let argv0 = args.next().unwrap_or_default();
     let rest: Vec<String> = args.collect();
     // Symlink dispatch: as `ctx` every argument is a helper subcommand;
-    // as `ctx-shim`, `init` is accepted too.
+    // as `ctx-shim`, `init` and `hook` are accepted too.
     let as_ctx = Path::new(&argv0)
         .file_name()
         .is_some_and(|name| name == "ctx");
@@ -29,6 +31,9 @@ fn main() -> ExitCode {
     };
     if !as_ctx && command == "init" {
         return init::run();
+    }
+    if !as_ctx && command == "hook" {
+        return hook::run(tail);
     }
     helper::run(command, tail)
 }

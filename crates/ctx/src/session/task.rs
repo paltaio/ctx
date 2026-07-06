@@ -3,6 +3,8 @@
 //! turn-task messages.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,9 +24,10 @@ use crate::engine::{
 use crate::server::EventHub;
 use crate::store::{AgentMeta, RawTurn, SessionMeta, Store, StoreError};
 use crate::wire::{
-    AgentFinished, AgentStarted, AgentStatus, ApprovalRequested, EngineAttempt, Event,
-    LockConflict, Log, Notify, Policies, QuestionAsked, RateLimitAction, RateLimitPolicy,
-    RateLimited, RateLimitedAction, SessionCreate, SessionResult, SessionState, SessionStateChange,
+    AgentFinished, AgentStarted, AgentStatus, ApprovalRequested, ContextBudget,
+    ContextBudgetPolicy, ContextStep, ContextUsage, EngineAttempt, Event, LockConflict, Log,
+    Notify, Policies, QuestionAsked, RateLimitAction, RateLimitPolicy, RateLimited,
+    RateLimitedAction, SessionCreate, SessionResult, SessionState, SessionStateChange,
     ToolCallback, ToolFinished, ToolSpec, ToolStarted, Usage,
 };
 
@@ -34,6 +37,16 @@ const ROOT_AGENT: &str = "a1";
 /// The follow-up a dead engine session is resumed with.
 const CONTINUATION_NUDGE: &str =
     "Your previous turn ended unexpectedly. Continue the task from where it stopped.";
+
+/// The follow-up after the context-budget backstop interrupted a turn, in
+/// place of the continuation nudge.
+const HANDOFF_NUDGE: &str = "Your previous turn was interrupted because your context grew past \
+    its budget. Do not continue the task. Commit what is safe, write handoff notes for a \
+    successor, and stop without marking the task complete.";
+
+/// The most bytes the host reads back from a steer ack file; a legit ack
+/// is a few bytes, and the file is sandbox-writable.
+const ACK_READ_CAP: u64 = 4096;
 
 /// The separator between messages batched into one follow-up turn.
 const BATCH_SEPARATOR: &str = "\n\n";
@@ -218,6 +231,8 @@ enum TurnMsg {
     /// The stream reported the agent's engine session id; persisted as
     /// soon as it appears, so a turn severed mid-flight stays resumable.
     Session { agent: String, session: String },
+    /// The stream reported a new context-occupancy snapshot.
+    Occupancy { agent: String, tokens: u64 },
     /// The turn's process ended.
     Ended { agent: String, ended: TurnEnded },
     /// A rate-limit wait elapsed; the agent's turn retries now.
@@ -269,12 +284,90 @@ struct Agent {
     last_raw: Option<String>,
     /// The agent's last final message.
     last_text: Option<String>,
+    /// The agent's context-budget ladder, when the policy is armed and
+    /// the engine reports a window for its model.
+    ladder: Option<Ladder>,
     finished: Option<AgentStatus>,
 }
 
 impl Agent {
     fn live(&self) -> bool {
         self.finished.is_none()
+    }
+}
+
+/// One agent's armed context-budget ladder, scaled to its model window.
+struct Ladder {
+    /// The model's context window, in tokens.
+    window: u64,
+    /// The working ceiling C, in tokens.
+    ceiling: u64,
+    /// The kill backstop, in tokens.
+    kill: u64,
+    steps: Vec<ContextStep>,
+    /// Steps armed so far, counting from 1; forward only, once each.
+    armed: usize,
+    /// The latest engine-reported occupancy snapshot.
+    occupancy: Option<u64>,
+    /// Occupancy at the last `context.usage` emission.
+    emitted: Option<u64>,
+    /// Whether steer-file authoring has been attempted.
+    steer_ready: bool,
+    /// Host paths of the authored steer files; `None` delivers steps as
+    /// turn-boundary injections instead.
+    steer: Option<SteerPaths>,
+    backstop: Backstop,
+}
+
+/// The kill backstop's lifecycle: it fires at most once per agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Backstop {
+    /// Watching occupancy; steps arm and the kill threshold is live.
+    Armed,
+    /// The interrupt is in flight; the cancelled turn is classified as
+    /// an engine death.
+    KillPending,
+    /// Fired: no further steps arm and no later turn can re-kill;
+    /// occupancy keeps feeding `context.usage`.
+    Disarmed,
+}
+
+/// The host-side paths of one agent's authored steer files.
+#[derive(Clone)]
+struct SteerPaths {
+    state: PathBuf,
+    ack: PathBuf,
+    /// The settings file's in-container path, passed on every exec.
+    settings: String,
+}
+
+/// A pending escalation delivery collected while the ladder is borrowed.
+enum Delivery {
+    /// Rewrite the steer state file; the hook delivers mid-turn.
+    State {
+        path: PathBuf,
+        step: usize,
+        message: String,
+    },
+    /// Queue the message as a turn-boundary injection.
+    Inject(String),
+}
+
+/// Scales a token count by a policy fraction, saturating at the ends.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "token counts fit f64's integer range and out-of-range results clamp"
+)]
+fn scale(tokens: u64, fraction: f64) -> u64 {
+    let scaled = (tokens as f64 * fraction).round();
+    if scaled >= u64::MAX as f64 {
+        u64::MAX
+    } else if scaled > 0.0 {
+        scaled as u64
+    } else {
+        0
     }
 }
 
@@ -445,6 +538,47 @@ fn attribute(event: Event, agent: &str) -> Event {
     event
 }
 
+/// Forwards the parser's newly harvested engine session id and occupancy
+/// snapshot to the session task; false when the task is gone.
+async fn announce(
+    agent: &str,
+    session: Option<String>,
+    tokens: Option<u64>,
+    announced: &mut Option<String>,
+    occupancy: &mut Option<u64>,
+    tx: &mpsc::Sender<TurnMsg>,
+) -> bool {
+    if session != *announced {
+        *announced = session;
+        if let Some(session) = announced.clone()
+            && tx
+                .send(TurnMsg::Session {
+                    agent: agent.to_owned(),
+                    session,
+                })
+                .await
+                .is_err()
+        {
+            return false;
+        }
+    }
+    if tokens != *occupancy {
+        *occupancy = tokens;
+        if let Some(tokens) = *occupancy
+            && tx
+                .send(TurnMsg::Occupancy {
+                    agent: agent.to_owned(),
+                    tokens,
+                })
+                .await
+                .is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Everything one turn task needs.
 struct TurnJob {
     sid: String,
@@ -490,6 +624,8 @@ async fn run_turn(job: TurnJob) {
     };
     // The engine session id already announced to the session task.
     let mut announced: Option<String> = None;
+    // The occupancy snapshot already announced to the session task.
+    let mut occupancy: Option<u64> = None;
     loop {
         let next = tokio::select! {
             biased;
@@ -537,20 +673,18 @@ async fn run_turn(job: TurnJob) {
         };
         raw = returned;
         let events = parser.feed_line(&line);
-        if parser.engine_session() != announced {
-            announced = parser.engine_session();
-            if let Some(session) = announced.clone()
-                && tx
-                    .send(TurnMsg::Session {
-                        agent: agent.clone(),
-                        session,
-                    })
-                    .await
-                    .is_err()
-            {
-                process.terminate().await;
-                return;
-            }
+        if !announce(
+            &agent,
+            parser.engine_session(),
+            parser.occupancy(),
+            &mut announced,
+            &mut occupancy,
+            &tx,
+        )
+        .await
+        {
+            process.terminate().await;
+            return;
         }
         if !events.is_empty()
             && tx
@@ -579,6 +713,7 @@ impl SessionTask {
         .await;
         let engine_name = engine.id().as_str().to_owned();
         let prompt = self.meta.config.prompt.clone();
+        let ladder = self.build_ladder(engine.as_ref(), &model);
         let agent = Agent {
             parent: None,
             depth: 0,
@@ -597,6 +732,7 @@ impl SessionTask {
             retry: None,
             last_raw: None,
             last_text: None,
+            ladder,
             finished: None,
         };
         self.agents.insert(ROOT_AGENT.to_owned(), agent);
@@ -632,6 +768,13 @@ impl SessionTask {
             } else {
                 String::new()
             };
+            // The ladder re-arms from scratch, like the death counter: its
+            // in-flight state did not survive the previous process.
+            let ladder = if stored.status.is_none() {
+                self.build_ladder(engine.as_ref(), &stored.model)
+            } else {
+                None
+            };
             self.agents.insert(
                 id.clone(),
                 Agent {
@@ -652,6 +795,7 @@ impl SessionTask {
                     retry: None,
                     last_raw: None,
                     last_text: None,
+                    ladder,
                     finished: stored.status,
                 },
             );
@@ -849,9 +993,21 @@ impl SessionTask {
             self.invalid_submits = 0;
             self.nudged = false;
             let token = self.tokens.mint(&self.sid, ROOT_AGENT);
+            // A root adopted as finished carries no ladder; arm one for
+            // its second life. A ladder that already exists is kept as
+            // is, so an in-process disarmed backstop stays disarmed.
+            let rebuilt = match self.agents.get(ROOT_AGENT) {
+                Some(root) if root.ladder.is_none() => {
+                    self.build_ladder(root.engine.as_ref(), &root.model)
+                }
+                _ => None,
+            };
             if let Some(root) = self.agents.get_mut(ROOT_AGENT) {
                 root.finished = None;
                 root.token = token;
+                if root.ladder.is_none() {
+                    root.ladder = rebuilt;
+                }
             }
             self.set_state(SessionState::Running, "reopened by send")
                 .await;
@@ -928,6 +1084,7 @@ impl SessionTask {
         self.total_spawns += 1;
         self.next_agent += 1;
         let id = format!("a{}", self.next_agent);
+        let ladder = self.build_ladder(engine.as_ref(), &model);
         let agent = Agent {
             parent: Some(parent.to_owned()),
             depth,
@@ -946,6 +1103,7 @@ impl SessionTask {
             retry: None,
             last_raw: None,
             last_text: None,
+            ladder,
             finished: None,
         };
         self.agents.insert(id.clone(), agent);
@@ -1438,6 +1596,9 @@ impl SessionTask {
                     self.sync_meta().await;
                 }
             }
+            TurnMsg::Occupancy { agent, tokens } => {
+                self.on_occupancy(&agent, tokens).await;
+            }
             TurnMsg::Ended { agent, ended } => {
                 self.on_turn_ended(&agent, ended).await;
             }
@@ -1461,6 +1622,318 @@ impl SessionTask {
         self.sync_meta().await;
     }
 
+    /// Arms an agent's context-budget ladder: the session's policy
+    /// (defaults when unset) scaled to the agent's model window. `None`
+    /// when the policy is off or the engine reports no static window.
+    fn build_ladder(&self, engine: &dyn Engine, model: &str) -> Option<Ladder> {
+        let budget = match self
+            .meta
+            .config
+            .policies
+            .as_ref()
+            .and_then(|p| p.context_budget.clone())
+        {
+            Some(ContextBudgetPolicy::Off) => return None,
+            Some(ContextBudgetPolicy::On(budget)) => budget,
+            None => ContextBudget::default(),
+        };
+        let window = engine.context_window(model)?;
+        let ceiling = scale(window, budget.ceiling);
+        Some(Ladder {
+            window,
+            ceiling,
+            kill: scale(ceiling, budget.kill_at),
+            steps: budget.steps,
+            armed: 0,
+            occupancy: None,
+            emitted: None,
+            steer_ready: false,
+            steer: None,
+            backstop: Backstop::Armed,
+        })
+    }
+
+    /// A new occupancy snapshot for an agent: arms crossed steps in
+    /// order (state-file write for hook delivery, injection otherwise),
+    /// fires the kill backstop, and emits `context.usage` per the
+    /// throttle (threshold crossings, or a move of at least 5% of C).
+    async fn on_occupancy(&mut self, id: &str, tokens: u64) {
+        let mut deliveries = Vec::new();
+        let mut kill = None;
+        let mut emit = None;
+        {
+            let Some(agent) = self.agents.get_mut(id) else {
+                return;
+            };
+            if !agent.live() {
+                return;
+            }
+            let Some(ladder) = agent.ladder.as_mut() else {
+                return;
+            };
+            ladder.occupancy = Some(tokens);
+            let mut crossed = false;
+            if ladder.backstop == Backstop::Armed {
+                while ladder.armed < ladder.steps.len()
+                    && tokens >= scale(ladder.ceiling, ladder.steps[ladder.armed].at)
+                {
+                    let message = ladder.steps[ladder.armed].message.clone();
+                    ladder.armed += 1;
+                    crossed = true;
+                    deliveries.push(match &ladder.steer {
+                        Some(paths) => Delivery::State {
+                            path: paths.state.clone(),
+                            step: ladder.armed,
+                            message,
+                        },
+                        None => Delivery::Inject(message),
+                    });
+                }
+                if tokens >= ladder.kill {
+                    // The backstop fires once: the whole policy disarms
+                    // for this agent, so later turns cannot re-kill.
+                    crossed = true;
+                    ladder.backstop = match &agent.running {
+                        Some(token) => {
+                            kill = Some((token.clone(), ladder.kill));
+                            Backstop::KillPending
+                        }
+                        None => Backstop::Disarmed,
+                    };
+                }
+            }
+            let moved = tokens.abs_diff(ladder.emitted.unwrap_or(0));
+            if crossed || moved.saturating_mul(20) >= ladder.ceiling {
+                ladder.emitted = Some(tokens);
+                emit = Some((ladder.window, ladder.ceiling));
+            }
+        }
+        for delivery in deliveries {
+            match delivery {
+                Delivery::State {
+                    path,
+                    step,
+                    message,
+                } => self.write_steer_state(id, path, step, &message).await,
+                Delivery::Inject(message) => self.inject(id, message),
+            }
+        }
+        if let Some((window, ceiling)) = emit {
+            self.emit(Event::ContextUsage(ContextUsage {
+                agent_id: id.to_owned(),
+                tokens,
+                window,
+                ceiling,
+            }))
+            .await;
+        }
+        if let Some((token, kill_tokens)) = kill {
+            self.emit(Event::Log(Log {
+                level: "warn".to_owned(),
+                message: format!(
+                    "agent {id}: occupancy {tokens} crossed the context-budget backstop \
+                     at {kill_tokens} tokens; interrupting the turn"
+                ),
+            }))
+            .await;
+            token.cancel();
+        }
+        self.pump().await;
+    }
+
+    /// Authors an agent's steer files in the session run dir ahead of its
+    /// first turn, when the engine has a mid-turn delivery channel. A
+    /// failure falls back to turn-boundary injection for that agent.
+    async fn ensure_steer(&mut self, id: &str) {
+        let files = {
+            let Some(agent) = self.agents.get_mut(id) else {
+                return;
+            };
+            let Some(ladder) = agent.ladder.as_mut() else {
+                return;
+            };
+            if ladder.steer_ready || ladder.backstop != Backstop::Armed {
+                return;
+            }
+            ladder.steer_ready = true;
+            agent.engine.steer_files(id)
+        };
+        let Some(files) = files else { return };
+        let store = Arc::clone(&self.store);
+        let sid = self.sid.clone();
+        let settings = files.settings;
+        let state_name = files.state_name;
+        let ack_name = files.ack_name;
+        let settings_name = files.settings_name;
+        let authored = tokio::task::spawn_blocking(move || {
+            let write = |path: &std::path::Path, content: &str, mode: u32| {
+                std::fs::write(path, content)?;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            };
+            let run = store.run_dir(&sid).map_err(|e| e.to_string())?;
+            let state = run.join(&state_name);
+            let ack = run.join(&ack_name);
+            write(&run.join(&settings_name), &settings, 0o644)
+                .and_then(|()| write(&state, r#"{"step":0,"message":""}"#, 0o644))
+                // Sandbox-writable: the hook records delivered steps here.
+                .and_then(|()| write(&ack, r#"{"step":0}"#, 0o666))
+                .map_err(|e| e.to_string())?;
+            Ok::<(PathBuf, PathBuf), String>((state, ack))
+        })
+        .await;
+        match authored {
+            Ok(Ok((state, ack))) => {
+                if let Some(agent) = self.agents.get_mut(id)
+                    && let Some(ladder) = agent.ladder.as_mut()
+                {
+                    ladder.steer = Some(SteerPaths {
+                        state,
+                        ack,
+                        settings: files.settings_container,
+                    });
+                }
+            }
+            Ok(Err(detail)) => {
+                self.emit(Event::Log(Log {
+                    level: "warn".to_owned(),
+                    message: format!(
+                        "agent {id}: steer files not authored ({detail}); context-budget \
+                         escalations fall back to turn-boundary injection"
+                    ),
+                }))
+                .await;
+            }
+            Err(_) => {
+                self.emit(Event::Log(Log {
+                    level: "warn".to_owned(),
+                    message: format!("agent {id}: steer authoring task failed"),
+                }))
+                .await;
+            }
+        }
+    }
+
+    /// Rewrites an agent's steer state file with the newly armed step. A
+    /// write failure demotes the agent to injection delivery so the step
+    /// still arrives at the next turn boundary.
+    async fn write_steer_state(&mut self, id: &str, path: PathBuf, step: usize, message: &str) {
+        let content = serde_json::json!({"step": step, "message": message}).to_string();
+        let written = tokio::task::spawn_blocking(move || std::fs::write(&path, content)).await;
+        if matches!(written, Ok(Ok(()))) {
+            return;
+        }
+        if let Some(agent) = self.agents.get_mut(id)
+            && let Some(ladder) = agent.ladder.as_mut()
+        {
+            ladder.steer = None;
+        }
+        self.emit(Event::Log(Log {
+            level: "warn".to_owned(),
+            message: format!(
+                "agent {id}: steer state write failed; context-budget escalations fall \
+                 back to turn-boundary injection"
+            ),
+        }))
+        .await;
+        self.inject(id, message.to_owned());
+    }
+
+    /// The turn-end fallback: a step still undelivered when the agent's
+    /// turn ends is queued as a normal turn-boundary injection and the
+    /// ack is bumped past it, so hook delivery and queue delivery of one
+    /// step never both happen.
+    async fn flush_undelivered_step(&mut self, id: &str) {
+        let (paths, armed, message) = {
+            let Some(agent) = self.agents.get(id) else {
+                return;
+            };
+            let Some(ladder) = agent.ladder.as_ref() else {
+                return;
+            };
+            if ladder.backstop != Backstop::Armed || ladder.armed == 0 {
+                return;
+            }
+            let Some(paths) = &ladder.steer else { return };
+            (
+                paths.clone(),
+                ladder.armed,
+                ladder.steps[ladder.armed - 1].message.clone(),
+            )
+        };
+        let armed_step = u64::try_from(armed).unwrap_or(u64::MAX);
+        let ack_path = paths.ack.clone();
+        // The ack is untrusted sandbox input: the read is capped (legit
+        // content is a few bytes, and the file is sandbox-writable), and
+        // unreadable, malformed, or oversized content reads as
+        // undelivered - re-injection is harmless.
+        let acked = tokio::task::spawn_blocking(move || {
+            use std::io::Read as _;
+
+            let mut data = Vec::new();
+            std::fs::File::open(&ack_path)
+                .ok()?
+                .take(ACK_READ_CAP)
+                .read_to_end(&mut data)
+                .ok()?;
+            serde_json::from_slice::<Value>(&data)
+                .ok()?
+                .get("step")?
+                .as_u64()
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+        if acked >= armed_step {
+            return;
+        }
+        let content = serde_json::json!({"step": armed_step}).to_string();
+        let ack_path = paths.ack;
+        let _ = tokio::task::spawn_blocking(move || std::fs::write(&ack_path, content)).await;
+        self.inject(id, message);
+    }
+
+    /// Emits the turn-end `context.usage` snapshot for an agent whose
+    /// ladder has seen occupancy.
+    async fn emit_turn_end_usage(&mut self, id: &str) {
+        let Some(agent) = self.agents.get_mut(id) else {
+            return;
+        };
+        let Some(ladder) = agent.ladder.as_mut() else {
+            return;
+        };
+        let Some(tokens) = ladder.occupancy else {
+            return;
+        };
+        ladder.emitted = Some(tokens);
+        let (window, ceiling) = (ladder.window, ladder.ceiling);
+        self.emit(Event::ContextUsage(ContextUsage {
+            agent_id: id.to_owned(),
+            tokens,
+            window,
+            ceiling,
+        }))
+        .await;
+    }
+
+    /// Settles a pending backstop kill when its agent's turn ends: true
+    /// when this end is the backstop's interrupt, which surfaces as an
+    /// ordinary engine death. Whatever way the turn ended, the pending
+    /// kill settles to disarmed (a non-cancel end means the turn beat
+    /// the terminate).
+    fn settle_backstop(&mut self, id: &str) -> bool {
+        self.agents
+            .get_mut(id)
+            .and_then(|a| a.ladder.as_mut())
+            .is_some_and(|ladder| match ladder.backstop {
+                Backstop::KillPending => {
+                    ladder.backstop = Backstop::Disarmed;
+                    true
+                }
+                Backstop::Armed | Backstop::Disarmed => false,
+            })
+    }
+
     async fn on_turn_ended(&mut self, id: &str, ended: TurnEnded) {
         let kind = match &ended {
             TurnEnded::Finished { .. } => "finished",
@@ -1480,12 +1953,25 @@ impl SessionTask {
                 return;
             }
         }
+        let backstop = self.settle_backstop(id);
+        self.emit_turn_end_usage(id).await;
+        self.flush_undelivered_step(id).await;
         match ended {
             TurnEnded::Cancelled => {
-                self.recompute("turn cancelled").await;
+                if backstop {
+                    self.on_turn_death(
+                        id,
+                        "context-budget backstop interrupted the turn".to_owned(),
+                        None,
+                        true,
+                    )
+                    .await;
+                } else {
+                    self.recompute("turn cancelled").await;
+                }
             }
             TurnEnded::NotRun { detail } => {
-                self.on_turn_death(id, detail, None).await;
+                self.on_turn_death(id, detail, None, false).await;
             }
             TurnEnded::Stalled { outcome } => {
                 self.harvest(id, &outcome).await;
@@ -1493,7 +1979,8 @@ impl SessionTask {
                     "no output for {}s",
                     self.manager.stall_timeout.as_secs_f64()
                 );
-                self.on_turn_death(id, detail, outcome.rate_limit).await;
+                self.on_turn_death(id, detail, outcome.rate_limit, false)
+                    .await;
             }
             TurnEnded::Finished { outcome, exit_ok } => {
                 self.harvest(id, &outcome).await;
@@ -1504,16 +1991,27 @@ impl SessionTask {
                             id,
                             "engine process exited with failure".to_owned(),
                             rate,
+                            false,
                         )
                         .await;
                     }
                     (true, None) => {
-                        self.on_turn_death(id, "engine stream ended mid-turn".to_owned(), rate)
-                            .await;
+                        self.on_turn_death(
+                            id,
+                            "engine stream ended mid-turn".to_owned(),
+                            rate,
+                            false,
+                        )
+                        .await;
                     }
                     (true, Some(TurnEnd::Failed)) => {
-                        self.on_turn_death(id, "engine reported a failed turn".to_owned(), rate)
-                            .await;
+                        self.on_turn_death(
+                            id,
+                            "engine reported a failed turn".to_owned(),
+                            rate,
+                            false,
+                        )
+                        .await;
                     }
                     (true, Some(TurnEnd::Interrupted)) => {
                         self.kick.push(id.to_owned());
@@ -1677,12 +2175,19 @@ impl SessionTask {
         }
     }
 
-    /// A turn died: nonzero exit, EOF mid-turn, a stall, or a process
-    /// that could not run. A turn flagged as rate limited goes to the
-    /// rate-limit policy; otherwise the engine-death policy resumes with
-    /// a continuation nudge until the attempts are spent, then fails the
-    /// agent (and the session, for the root agent).
-    async fn on_turn_death(&mut self, id: &str, detail: String, rate: Option<RateLimitSignal>) {
+    /// A turn died: nonzero exit, EOF mid-turn, a stall, a process that
+    /// could not run, or the context-budget backstop's interrupt. A turn
+    /// flagged as rate limited goes to the rate-limit policy; otherwise
+    /// the engine-death policy resumes with a continuation nudge (the
+    /// handoff nudge for a backstop death) until the attempts are spent,
+    /// then fails the agent (and the session, for the root agent).
+    async fn on_turn_death(
+        &mut self,
+        id: &str,
+        detail: String,
+        rate: Option<RateLimitSignal>,
+        handoff: bool,
+    ) {
         if let Some(signal) = rate {
             self.on_rate_limited(id, signal).await;
             return;
@@ -1712,13 +2217,18 @@ impl SessionTask {
             if let Some(what) = self.exhausted_cap(id) {
                 self.finish_cap(id, what).await;
             } else {
+                let (nudge, kind) = if handoff {
+                    (HANDOFF_NUDGE, "handoff")
+                } else {
+                    (CONTINUATION_NUDGE, "continuation")
+                };
                 self.emit(Event::EngineResumed(EngineAttempt {
                     agent_id: id.to_owned(),
                     attempt,
-                    detail: "resuming with a continuation nudge".to_owned(),
+                    detail: format!("resuming with a {kind} nudge"),
                 }))
                 .await;
-                self.start_turn(id, CONTINUATION_NUDGE.to_owned()).await;
+                self.start_turn(id, nudge.to_owned()).await;
             }
         } else {
             self.fail_agent(id, &format!("root engine died: {detail}"), detail)
@@ -1931,6 +2441,7 @@ impl SessionTask {
     /// Runs one engine invocation for an agent: builds the spec with the
     /// remaining allowances, opens the raw log, and spawns the turn task.
     async fn start_turn(&mut self, id: &str, prompt: String) {
+        self.ensure_steer(id).await;
         let caps = self.meta.config.caps.clone().unwrap_or_default();
         let prologue = {
             let Some(agent) = self.agents.get(id) else {
@@ -1974,6 +2485,12 @@ impl SessionTask {
                     .max_budget_usd
                     .map(|budget| (budget - agent.spent_usd).max(0.0)),
                 prologue: Some(prologue),
+                steer_settings: agent
+                    .ladder
+                    .as_ref()
+                    .filter(|ladder| ladder.backstop == Backstop::Armed)
+                    .and_then(|ladder| ladder.steer.as_ref())
+                    .map(|paths| paths.settings.clone()),
             };
             agent.turns_used += 1;
             let mut exec = agent.engine.turn_command(&spec);

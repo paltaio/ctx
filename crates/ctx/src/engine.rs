@@ -67,6 +67,23 @@ pub trait Engine: Send + Sync {
     /// A fresh parser for one turn's output stream.
     fn parser(&self) -> Box<dyn TurnParser>;
 
+    /// The model's context window in tokens, when the engine derives it
+    /// statically from the model name. `None` means no window is known
+    /// up front, and no context-budget ladder arms for the agent.
+    fn context_window(&self, model: &str) -> Option<u64> {
+        let _ = model;
+        None
+    }
+
+    /// The per-agent files a context-budget ladder needs in the session
+    /// run dir, for engines steered mid-turn through them. `None` means
+    /// the engine has no mid-turn channel and escalation messages queue
+    /// as turn-boundary injections.
+    fn steer_files(&self, agent: &str) -> Option<SteerFiles> {
+        let _ = agent;
+        None
+    }
+
     /// Starts a login flow for a profile.
     ///
     /// # Errors
@@ -134,6 +151,28 @@ pub struct TurnSpec {
     /// The harness prologue, appended to the engine's system-prompt
     /// surface.
     pub prologue: Option<String>,
+    /// The in-container path of the agent's steer settings file, when a
+    /// context-budget ladder is armed for it.
+    pub steer_settings: Option<String>,
+}
+
+/// The per-agent context-steering files an engine is driven through,
+/// named relative to the session run dir (mounted at `/ctx/sock`). ctx
+/// authors them before the agent's first turn: the settings file
+/// registers the engine's delivery hook (0644), the state file carries
+/// the pending escalation as host-written `{"step", "message"}` JSON
+/// (0644), and the ack file records the delivered step, pre-created as
+/// `{"step": 0}` and sandbox-writable (0666).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SteerFiles {
+    pub settings_name: String,
+    /// The settings content registering the delivery hook.
+    pub settings: String,
+    pub state_name: String,
+    pub ack_name: String,
+    /// The settings file's in-container path, passed on every exec via
+    /// [`TurnSpec::steer_settings`].
+    pub settings_container: String,
 }
 
 /// How a turn executes.
@@ -181,6 +220,13 @@ pub trait TurnParser: Send {
     /// it as soon as it appears, so a turn severed mid-flight stays
     /// resumable.
     fn engine_session(&self) -> Option<String>;
+
+    /// The engine-reported context occupancy in tokens, as last seen: a
+    /// snapshot of the whole conversation, latest wins, never a running
+    /// sum. `None` until the stream reports one.
+    fn occupancy(&self) -> Option<u64> {
+        None
+    }
 
     /// Ends the turn at stream EOF and returns the collected metadata.
     fn finish(self: Box<Self>) -> TurnOutcome;
