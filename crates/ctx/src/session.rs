@@ -8,6 +8,7 @@
 //! hub.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -77,6 +78,8 @@ pub enum SessionError {
     InvalidSchema { detail: String },
     #[error("invalid egress_extra: {detail}")]
     InvalidEgress { detail: String },
+    #[error("invalid workspace: {detail}")]
+    InvalidWorkspace { detail: String },
     #[error("root agent only")]
     RootOnly,
     #[error("already submitted")]
@@ -122,6 +125,7 @@ impl SessionError {
             Self::InvalidPolicy { .. }
             | Self::InvalidSchema { .. }
             | Self::InvalidEgress { .. }
+            | Self::InvalidWorkspace { .. }
             | Self::ResultInvalid { .. }
             | Self::Store(StoreError::InvalidName { .. }) => ErrorCode::Invalid,
             Self::ResultSubmitted => ErrorCode::Stale,
@@ -336,6 +340,27 @@ impl SessionManager {
                 if let Err(detail) = crate::egress::validate_host(entry) {
                     return Err(SessionError::InvalidEgress { detail });
                 }
+            }
+        }
+        // An external workspace is mounted, never created: a bad path
+        // caught here would otherwise surface as a Docker mount failure
+        // on the first turn.
+        if let Some(workspace) = &spec.workspace {
+            if !Path::new(workspace).is_absolute() {
+                return Err(SessionError::InvalidWorkspace {
+                    detail: format!("{workspace} is not an absolute path"),
+                });
+            }
+            let checked = workspace.clone();
+            let is_dir = tokio::task::spawn_blocking(move || Path::new(&checked).is_dir())
+                .await
+                .map_err(|_| SessionError::Internal {
+                    detail: "workspace check task failed".to_owned(),
+                })?;
+            if !is_dir {
+                return Err(SessionError::InvalidWorkspace {
+                    detail: format!("{workspace} is not an existing directory"),
+                });
             }
         }
         let engine = self.resolve_engine(&spec.engine, &spec)?;

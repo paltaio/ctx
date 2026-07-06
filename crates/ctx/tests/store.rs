@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use ctx::store::{AgentMeta, FsStore, SessionMeta, Store, StoreError};
@@ -64,7 +65,36 @@ fn create_materializes_layout_and_meta_roundtrips() {
     assert!(dir.join("workspace").is_dir());
     assert!(dir.join("engine/claude").is_dir());
 
+    let mode = fs::metadata(dir.join("run")).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+
     assert_eq!(store.read_meta("s1").unwrap(), meta);
+}
+
+#[test]
+fn run_dir_is_recreated_confined_when_missing() {
+    let tmp = TempDir::new().unwrap();
+    let store = FsStore::open(tmp.path()).unwrap();
+    store.create_session("s1", &meta()).unwrap();
+
+    let run = tmp.path().join("sessions/s1/run");
+    fs::remove_dir(&run).unwrap();
+
+    assert_eq!(store.run_dir("s1").unwrap(), run);
+    let mode = fs::metadata(&run).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
+#[test]
+fn an_external_workspace_skips_the_session_owned_directory() {
+    let tmp = TempDir::new().unwrap();
+    let store = FsStore::open(tmp.path()).unwrap();
+    let mut meta = meta();
+    meta.config.workspace = Some("/home/user/project".into());
+    store.create_session("s1", &meta).unwrap();
+
+    assert!(!tmp.path().join("sessions/s1/workspace").exists());
+    assert!(tmp.path().join("sessions/s1/run").is_dir());
 }
 
 #[test]

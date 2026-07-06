@@ -5,6 +5,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -207,7 +208,8 @@ pub trait Store: Send + Sync {
     /// Returns [`StoreError::NotFound`] when the session does not exist.
     fn raw_turn_count(&self, sid: &str) -> Result<u32, StoreError>;
 
-    /// The session's runtime directory, where its sockets live.
+    /// The session's runtime directory, where its sockets live; recreated
+    /// (mode 0700) when missing.
     ///
     /// # Errors
     ///
@@ -300,8 +302,15 @@ impl Store for FsStore {
             }
             Err(e) => return Err(io_err(&dir, e)),
         }
-        for sub in [RAW_DIR, RUN_DIR, WORKSPACE_DIR, ENGINE_DIR] {
+        for sub in [RAW_DIR, ENGINE_DIR] {
             let path = dir.join(sub);
+            fs::create_dir(&path).map_err(|e| io_err(&path, e))?;
+        }
+        ensure_run_dir(&dir.join(RUN_DIR))?;
+        // An external workspace path mounts in place of the session-owned
+        // directory, so the latter exists only when nothing overrides it.
+        if meta.config.workspace.is_none() {
+            let path = dir.join(WORKSPACE_DIR);
             fs::create_dir(&path).map_err(|e| io_err(&path, e))?;
         }
         for engine in &engines {
@@ -443,8 +452,22 @@ impl Store for FsStore {
     }
 
     fn run_dir(&self, sid: &str) -> Result<PathBuf, StoreError> {
-        Ok(self.existing_session_dir(sid)?.join(RUN_DIR))
+        let dir = self.existing_session_dir(sid)?.join(RUN_DIR);
+        ensure_run_dir(&dir)?;
+        Ok(dir)
     }
+}
+
+/// Creates the runtime directory if missing and clamps it to 0700. The
+/// sockets inside are bound world-connectable for the sandbox's remapped
+/// uid, so the directory is their only host-side confinement.
+fn ensure_run_dir(dir: &Path) -> Result<(), StoreError> {
+    match fs::create_dir(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(io_err(dir, e)),
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| io_err(dir, e))
 }
 
 /// Whether a name is safe as a single path component: nonempty, not a

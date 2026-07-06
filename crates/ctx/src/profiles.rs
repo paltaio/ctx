@@ -219,9 +219,11 @@ fn dir_names(dir: &Path) -> Result<Vec<String>, ProfileError> {
     Ok(names)
 }
 
-/// The bind mounts for one session's container: the workspace, the run
-/// directory, and one profile plus one session-owned engine-state mount
-/// per engine in the session's profiles map.
+/// The bind mounts for one session's container: the workspace (the
+/// external path when the session was created with one, the session-owned
+/// directory otherwise), the run directory, and one profile plus one
+/// session-owned engine-state mount per engine in the session's profiles
+/// map.
 ///
 /// # Errors
 ///
@@ -230,13 +232,14 @@ fn dir_names(dir: &Path) -> Result<Vec<String>, ProfileError> {
 pub fn session_mounts(
     state_dir: &Path,
     sid: &str,
+    workspace: Option<&Path>,
     profiles: &BTreeMap<String, String>,
 ) -> Result<Vec<BindMount>, ProfileError> {
     check_name(sid)?;
     let session = state_dir.join(SESSIONS_DIR).join(sid);
     let mut mounts = vec![
         BindMount {
-            host: session.join(WORKSPACE_DIR),
+            host: workspace.map_or_else(|| session.join(WORKSPACE_DIR), Path::to_path_buf),
             container: WORKSPACE_MOUNT.to_owned(),
             mode: MountMode::ReadWrite,
         },

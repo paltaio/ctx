@@ -201,7 +201,7 @@ pub(crate) async fn create_sandbox(
     let mut spec = SandboxSpec::new(TEST_TAG, sid, "test-state");
     spec.extra_labels
         .push(("ctx.test".to_owned(), "1".to_owned()));
-    spec.mounts = profiles::session_mounts(state, sid, profile_map).unwrap();
+    spec.mounts = profiles::session_mounts(state, sid, None, profile_map).unwrap();
     driver
         .create(&spec)
         .await

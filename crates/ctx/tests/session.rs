@@ -119,6 +119,12 @@ fn text_line(text: &str) -> String {
     )
 }
 
+fn delta_text_line(text: &str) -> String {
+    format!(
+        r#"{{"emit":{{"type":"agent.text","data":{{"agent_id":"engine","text":"{text}","final":false}}}}}}"#
+    )
+}
+
 fn usage_line(cost: f64) -> String {
     format!(r#"{{"usage":{{"input_tokens":3,"output_tokens":2,"cost_usd":{cost}}}}}"#)
 }
@@ -212,6 +218,75 @@ async fn a_single_quiet_turn_completes_the_session() {
         "the engine session id is the recoverable reference"
     );
     assert_eq!(meta.agents["a1"].status, Some(AgentStatus::Completed));
+}
+
+#[tokio::test]
+async fn delta_text_frames_are_dropped_without_the_opt_in() {
+    let script = lines(&[
+        delta_text_line("do"),
+        delta_text_line("ne"),
+        text_line("done"),
+        final_line("done"),
+        EXIT_OK.to_owned(),
+    ]);
+    let rig = rig(&[script]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("do it"))
+        .await
+        .unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::AgentText(t) if t.r#final == Some(false))),
+        "no delta frame may be persisted without the opt-in"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentText(t) if t.r#final == Some(true)))
+    );
+}
+
+#[tokio::test]
+async fn delta_text_frames_are_persisted_with_the_opt_in() {
+    let script = lines(&[
+        delta_text_line("do"),
+        text_line("done"),
+        final_line("done"),
+        EXIT_OK.to_owned(),
+    ]);
+    let rig = rig(&[script]);
+    let mut spec = create_spec("do it");
+    spec.deltas = Some(true);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::AgentText(t) if t.r#final == Some(false) && t.text == "do" && t.agent_id == "a1"
+    )));
+}
+
+#[tokio::test]
+async fn an_invalid_external_workspace_is_refused_at_create() {
+    let rig = rig(&[]);
+
+    let mut relative = create_spec("do it");
+    relative.workspace = Some("projects/here".to_owned());
+    assert!(matches!(
+        rig.manager.create_session(relative).await.unwrap_err(),
+        SessionError::InvalidWorkspace { .. }
+    ));
+
+    let mut missing = create_spec("do it");
+    missing.workspace = Some("/nonexistent/ctx-test-workspace".to_owned());
+    assert!(matches!(
+        rig.manager.create_session(missing).await.unwrap_err(),
+        SessionError::InvalidWorkspace { .. }
+    ));
 }
 
 #[tokio::test]

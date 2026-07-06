@@ -1409,7 +1409,14 @@ impl SessionTask {
                 if !self.agents.get(&agent).is_some_and(Agent::live) {
                     return;
                 }
+                let deltas = self.meta.config.deltas.unwrap_or(false);
                 for event in events {
+                    // Delta text frames are opt-in display data; without
+                    // the opt-in only final snapshots reach the log.
+                    if !deltas && matches!(&event, Event::AgentText(t) if t.r#final == Some(false))
+                    {
+                        continue;
+                    }
                     let event = attribute(event, &agent);
                     let written = locks::written_path(&event);
                     self.emit(event).await;

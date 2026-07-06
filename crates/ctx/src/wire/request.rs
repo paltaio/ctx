@@ -52,6 +52,9 @@ pub struct SessionCreate {
     pub prompt: String,
     /// Profile name per engine the session may spawn onto.
     pub profiles: BTreeMap<String, String>,
+    /// Host directory mounted at `/workspace` in place of the
+    /// session-owned workspace. Must be an absolute path to an existing
+    /// directory; it is never created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

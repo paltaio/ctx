@@ -167,6 +167,36 @@ async fn the_public_api_drives_a_session_end_to_end() {
 }
 
 #[tokio::test]
+async fn an_external_workspace_rides_the_mount_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    let ctx = build_ctx(dir.path(), &driver).await;
+    let mut with_workspace = spec("work in my checkout");
+    with_workspace.workspace = Some(workspace.path().to_string_lossy().into_owned());
+    let sess = ctx.create_session(with_workspace).await.unwrap();
+    let mut events = sess.events();
+    wait_state(&mut events, SessionState::Completed).await;
+
+    {
+        let created = driver.created.lock().unwrap();
+        let mount = created[0]
+            .mounts
+            .iter()
+            .find(|m| m.container == "/workspace")
+            .unwrap();
+        assert_eq!(mount.host, workspace.path());
+    }
+    assert!(
+        !dir.path()
+            .join("sessions")
+            .join(sess.id())
+            .join("workspace")
+            .exists()
+    );
+}
+
+#[tokio::test]
 async fn the_store_tail_exposes_a_diverged_reattach_seq() {
     let dir = tempfile::tempdir().unwrap();
     let driver = Arc::new(FakeDriver::new());

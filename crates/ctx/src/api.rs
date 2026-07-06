@@ -230,8 +230,13 @@ async fn provision(
             .map_err(|_| fail("store task failed".to_owned()))?
             .map_err(|e| fail(e.to_string()))?
     };
-    let mounts = profiles::session_mounts(state_dir, sid, &meta.config.profiles)
-        .map_err(|e| fail(e.to_string()))?;
+    let mounts = profiles::session_mounts(
+        state_dir,
+        sid,
+        meta.config.workspace.as_deref().map(Path::new),
+        &meta.config.profiles,
+    )
+    .map_err(|e| fail(e.to_string()))?;
     let mut spec = SandboxSpec::new(&sandbox.image, sid, state_label(sandbox, &mounts));
     spec.mounts = mounts;
     spec.memory_mib = sandbox.memory_mb;

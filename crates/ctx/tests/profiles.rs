@@ -103,12 +103,12 @@ fn path_escaping_components_are_rejected() {
             ProfileError::InvalidName { .. }
         ));
         assert!(matches!(
-            profiles::session_mounts(tmp.path(), bad, &BTreeMap::new()).unwrap_err(),
+            profiles::session_mounts(tmp.path(), bad, None, &BTreeMap::new()).unwrap_err(),
             ProfileError::InvalidName { .. }
         ));
         let profiles = BTreeMap::from([(bad.to_owned(), "default".to_owned())]);
         assert!(matches!(
-            profiles::session_mounts(tmp.path(), "s1", &profiles).unwrap_err(),
+            profiles::session_mounts(tmp.path(), "s1", None, &profiles).unwrap_err(),
             ProfileError::InvalidName { .. }
         ));
     }
@@ -118,7 +118,7 @@ fn path_escaping_components_are_rejected() {
 fn session_mounts_bind_workspace_socket_profile_and_engine_state() {
     let state = Path::new("/state");
     let profiles = BTreeMap::from([("claude".to_owned(), "default".to_owned())]);
-    let mounts = profiles::session_mounts(state, "s1", &profiles).unwrap();
+    let mounts = profiles::session_mounts(state, "s1", None, &profiles).unwrap();
 
     let rw = |host: &str, container: &str| BindMount {
         host: PathBuf::from(host),
@@ -137,13 +137,30 @@ fn session_mounts_bind_workspace_socket_profile_and_engine_state() {
 }
 
 #[test]
+fn an_external_workspace_path_mounts_in_place_of_the_session_owned_one() {
+    let state = Path::new("/state");
+    let profiles = BTreeMap::from([("claude".to_owned(), "default".to_owned())]);
+    let external = Path::new("/home/user/project");
+    let mounts = profiles::session_mounts(state, "s1", Some(external), &profiles).unwrap();
+
+    assert_eq!(
+        mounts[0],
+        BindMount {
+            host: external.to_path_buf(),
+            container: "/workspace".to_owned(),
+            mode: MountMode::ReadWrite,
+        }
+    );
+}
+
+#[test]
 fn every_profiled_engine_gets_its_mount_pair() {
     let state = Path::new("/state");
     let profiles = BTreeMap::from([
         ("claude".to_owned(), "default".to_owned()),
         ("codex".to_owned(), "work".to_owned()),
     ]);
-    let mounts = profiles::session_mounts(state, "s1", &profiles).unwrap();
+    let mounts = profiles::session_mounts(state, "s1", None, &profiles).unwrap();
     let containers: Vec<&str> = mounts.iter().map(|m| m.container.as_str()).collect();
     assert_eq!(
         containers,
