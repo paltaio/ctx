@@ -6,15 +6,18 @@ use std::process::ExitCode;
 
 use ctx::Ctx;
 use ctx::config::Config;
+use ctx::image::cache::{BinaryCache, fetch_targets, resolved_pins};
 use ctx::image::{BuildRequest, DEFAULT_CONTEXT, DEFAULT_SHIM, DEFAULT_TAG, ImageBuilder};
 use ctx::server::Server;
 use ctx::session::{IdleReaper, ReaperConfig};
+use ctx::wire::error_chain;
 
 const USAGE: &str =
     "usage: ctx serve --socket PATH [--state-dir PATH] [--config PATH] [--reattach-all]
        ctx stdio [--state-dir PATH] [--config PATH]
        ctx image build [--tag TAG] [--shim PATH] [--context DIR]
-       ctx image status [--tag TAG]";
+       ctx image fetch [--engine ENGINE] [--version VERSION] [--state-dir PATH] [--config PATH]
+       ctx image status [--tag TAG] [--state-dir PATH] [--config PATH]";
 
 const CONFIG_FILE: &str = "config.toml";
 
@@ -30,8 +33,16 @@ enum Cmd {
         config: Option<PathBuf>,
     },
     ImageBuild(BuildRequest),
+    ImageFetch {
+        engine: Option<String>,
+        version: Option<String>,
+        state_dir: Option<PathBuf>,
+        config: Option<PathBuf>,
+    },
     ImageStatus {
         tag: String,
+        state_dir: Option<PathBuf>,
+        config: Option<PathBuf>,
     },
 }
 
@@ -55,13 +66,7 @@ fn main() -> ExitCode {
     match run(cmd) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprint!("ctx: {e}");
-            let mut source = e.source();
-            while let Some(cause) = source {
-                eprint!(": {cause}");
-                source = cause.source();
-            }
-            eprintln!();
+            eprintln!("ctx: {}", error_chain(e.as_ref()));
             ExitCode::FAILURE
         }
     }
@@ -141,6 +146,8 @@ fn parse_daemon(command: &str, rest: &[String]) -> Result<Cmd, String> {
 fn parse_image(args: &[String]) -> Result<Cmd, String> {
     let (sub, rest) = args.split_first().ok_or("image needs a subcommand")?;
     let mut tag = None;
+    let mut state_dir = None;
+    let mut config = None;
     match sub.as_str() {
         "build" => {
             let mut shim = None;
@@ -159,10 +166,41 @@ fn parse_image(args: &[String]) -> Result<Cmd, String> {
                 shim: PathBuf::from(shim.unwrap_or_else(|| DEFAULT_SHIM.to_owned())),
             }))
         }
+        "fetch" => {
+            let mut engine = None;
+            let mut version = None;
+            collect_flags(
+                rest,
+                &mut [
+                    ("--engine", &mut engine),
+                    ("--version", &mut version),
+                    ("--state-dir", &mut state_dir),
+                    ("--config", &mut config),
+                ],
+            )?;
+            if version.is_some() && engine.is_none() {
+                return Err("--version requires --engine".to_owned());
+            }
+            Ok(Cmd::ImageFetch {
+                engine,
+                version,
+                state_dir: state_dir.map(PathBuf::from),
+                config: config.map(PathBuf::from),
+            })
+        }
         "status" => {
-            collect_flags(rest, &mut [("--tag", &mut tag)])?;
+            collect_flags(
+                rest,
+                &mut [
+                    ("--tag", &mut tag),
+                    ("--state-dir", &mut state_dir),
+                    ("--config", &mut config),
+                ],
+            )?;
             Ok(Cmd::ImageStatus {
                 tag: tag.unwrap_or_else(|| DEFAULT_TAG.to_owned()),
+                state_dir: state_dir.map(PathBuf::from),
+                config: config.map(PathBuf::from),
             })
         }
         other => Err(format!("unknown image subcommand {other:?}")),
@@ -250,19 +288,47 @@ async fn run(cmd: Cmd) -> Result<(), Box<dyn std::error::Error>> {
             builder.build(&request, |line| eprintln!("{line}")).await?;
             println!("built {}", request.tag);
         }
-        Cmd::ImageStatus { tag } => {
+        Cmd::ImageFetch {
+            engine,
+            version,
+            state_dir,
+            config,
+        } => {
+            let config = load_config(state_dir, config)?;
+            let pins = resolved_pins(&config.engines);
+            let targets = fetch_targets(&pins, engine.as_deref(), version.as_deref())?;
+            let cache = BinaryCache::new(&config.state_dir);
+            for (engine, version) in targets {
+                cache
+                    .ensure(&engine, &version, |line| eprintln!("{line}"))
+                    .await?;
+                println!("fetched {engine} {version}");
+            }
+        }
+        Cmd::ImageStatus {
+            tag,
+            state_dir,
+            config,
+        } => {
+            let config = load_config(state_dir, config)?;
             let status = ImageBuilder::connect()?.status(&tag).await?;
             if status.present {
                 println!("image: {tag}");
                 if let Some(id) = status.id {
                     println!("id: {id}");
                 }
-                println!(
-                    "claude: {}",
-                    status.claude_version.as_deref().unwrap_or("unknown")
-                );
+                println!("label: {}", status.label.as_deref().unwrap_or("unknown"));
             } else {
                 println!("image: {tag} (not built)");
+            }
+            let cache = BinaryCache::new(&config.state_dir);
+            for (engine, version) in resolved_pins(&config.engines) {
+                let state = if cache.valid(&engine, &version).await {
+                    "cached"
+                } else {
+                    "not cached"
+                };
+                println!("{engine}: {version} ({state})");
             }
         }
     }

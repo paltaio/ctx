@@ -80,14 +80,14 @@ pub use framing::{FrameCodec, FrameReader, FrameWriter, FramingError};
 pub use request::{
     ApprovalAnswer, ApprovalMode, ApprovalPolicy, ApprovalTimeout, Caps, EngineDeathPolicy,
     EngineHealth, EngineLogin, EngineLogout, EngineModels, EngineStatus, EngineUsage, Hello,
-    ImageBuild, ImageStatus, LoginInput, Policies, ProfileDelete, ProfileList, QuestionAnswer,
-    QuestionPolicy, RateLimitAction, RateLimitPolicy, Request, SessionAttach, SessionCreate,
-    SessionDelete, SessionDetach, SessionKill, SessionList, SessionSend, Shutdown, ToolRegister,
-    ToolResult, ToolSpec,
+    ImageBuild, ImageFetch, ImageStatus, LoginInput, Policies, ProfileDelete, ProfileList,
+    QuestionAnswer, QuestionPolicy, RateLimitAction, RateLimitPolicy, Request, SessionAttach,
+    SessionCreate, SessionDelete, SessionDetach, SessionKill, SessionList, SessionSend, Shutdown,
+    ToolRegister, ToolResult, ToolSpec,
 };
 pub use response::{
-    HelloOk, ImageStatusOk, ProfileListOk, ProfileSummary, SessionAttachOk, SessionCreateOk,
-    SessionListOk, SessionSummary,
+    EngineBinaryStatus, FetchedBinary, HelloOk, ImageFetchOk, ImageReport, ImageStatusOk,
+    ProfileListOk, ProfileSummary, SessionAttachOk, SessionCreateOk, SessionListOk, SessionSummary,
 };
 
 /// The protocol version carried in every frame's `v` field.
@@ -213,6 +213,19 @@ impl EventFrame {
 pub struct WireError {
     pub code: ErrorCode,
     pub message: String,
+}
+
+/// The failure and its source chain as one readable line.
+pub fn error_chain(e: &dyn std::error::Error) -> String {
+    use std::fmt::Write as _;
+
+    let mut message = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        let _ = write!(message, ": {cause}");
+        source = cause.source();
+    }
+    message
 }
 
 /// The closed set of error codes. Messages are unstable; callers branch on

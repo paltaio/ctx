@@ -52,7 +52,7 @@ const PROMPT: &str = "Reply with exactly: ok";
 
 fn claude_exec(session_id: &str) -> ExecSpec {
     let argv = [
-        "claude",
+        "/ctx/engine-bin/claude/claude",
         "-p",
         "--output-format",
         "stream-json",

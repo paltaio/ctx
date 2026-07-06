@@ -7,8 +7,10 @@
 //! manager produces is appended to the store before it is published to the
 //! hub.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -19,11 +21,13 @@ use tokio_util::task::TaskTracker;
 
 use crate::egress::EgressPolicy;
 use crate::engine::Engine;
+use crate::image::cache::FetchError;
 use crate::sandbox::{SandboxError, SandboxRegistry};
 use crate::server::EventHub;
 use crate::store::{SessionMeta, Store, StoreError};
 use crate::wire::{
     ErrorCode, Event, Policies, SessionCreate, SessionState, SessionStateChange, ToolSpec,
+    error_chain,
 };
 
 mod locks;
@@ -90,6 +94,8 @@ pub enum SessionError {
     NotOrphaned { sid: String },
     #[error("session {sid} is not finished")]
     NotFinished { sid: String },
+    #[error("engine binary fetch failed")]
+    BinaryFetch(#[source] FetchError),
     #[error("store failed")]
     Store(#[from] StoreError),
     #[error("sandbox operation failed")]
@@ -129,6 +135,7 @@ impl SessionError {
             | Self::ResultInvalid { .. }
             | Self::Store(StoreError::InvalidName { .. }) => ErrorCode::Invalid,
             Self::ResultSubmitted => ErrorCode::Stale,
+            Self::BinaryFetch(e) => e.wire_code(),
             Self::Store(_) | Self::Internal { .. } => ErrorCode::Internal,
         }
     }
@@ -152,6 +159,10 @@ pub struct ManagerConfig {
     /// Hosts added to every session's egress allowlist, alongside the
     /// engines' provider domains and each session's `egress_extra`.
     pub egress_extra: Vec<String>,
+    /// The resolved engine-binary pin per engine. Each new session
+    /// records, for every engine its profiles name, the pin current
+    /// here; recreation mounts the recorded version, never this map.
+    pub pins: BTreeMap<String, String>,
 }
 
 impl Default for ManagerConfig {
@@ -162,9 +173,20 @@ impl Default for ManagerConfig {
             rate_limit_unit: Duration::from_secs(1),
             rate_limit_wait_max_s: Duration::from_hours(6).as_secs(),
             egress_extra: Vec::new(),
+            pins: crate::image::cache::resolved_pins(&BTreeMap::new()),
         }
     }
 }
+
+/// Makes an engine binary available in the host cache before a session
+/// that pins it starts: the create-time seam behind the blocking fetch.
+/// Called with the session, engine, and pinned version; fetch progress
+/// belongs on the session's event stream.
+pub type BinaryEnsurer = Box<
+    dyn Fn(&str, &str, &str) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// What one spawned agent starts from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -276,6 +298,7 @@ pub struct SessionManager {
     tokens: Arc<AgentTokens>,
     tasks: TaskTracker,
     next_sid: AtomicU64,
+    binaries: Mutex<Option<BinaryEnsurer>>,
 }
 
 impl SessionManager {
@@ -296,6 +319,7 @@ impl SessionManager {
             tokens: Arc::new(AgentTokens::default()),
             tasks: TaskTracker::new(),
             next_sid: AtomicU64::new(1),
+            binaries: Mutex::new(None),
         }
     }
 
@@ -303,6 +327,13 @@ impl SessionManager {
     pub fn register_engine(&self, engine: Arc<dyn Engine>) {
         let id = engine.id().as_str().to_owned();
         self.engines_lock().insert(id, engine);
+    }
+
+    /// Installs the ensurer session creation blocks on for each pinned
+    /// engine binary; without one, creation records pins but fetches
+    /// nothing.
+    pub fn set_binary_ensurer(&self, ensurer: BinaryEnsurer) {
+        *self.binaries.lock().unwrap_or_else(PoisonError::into_inner) = Some(ensurer);
     }
 
     /// Creates a session, starts its root agent, and returns the session
@@ -366,13 +397,26 @@ impl SessionManager {
         let engine = self.resolve_engine(&spec.engine, &spec)?;
         let model = self.resolve_model(&spec.engine, spec.model.as_deref())?;
         let engine_name = spec.engine.clone();
+        // The pin per profiled engine, resolved once here: every sandbox
+        // the session ever creates mounts these versions.
+        let pins: BTreeMap<String, String> = spec
+            .profiles
+            .keys()
+            .filter_map(|engine| {
+                self.config
+                    .pins
+                    .get(engine)
+                    .map(|version| (engine.clone(), version.clone()))
+            })
+            .collect();
         let sid = loop {
             let n = self.next_sid.fetch_add(1, Ordering::Relaxed);
             let sid = format!("s{n}");
             let meta = SessionMeta {
                 config: spec.clone(),
                 state: SessionState::Created,
-                agents: std::collections::BTreeMap::new(),
+                agents: BTreeMap::new(),
+                pins: pins.clone(),
             };
             let store = Arc::clone(&self.store);
             let candidate = sid.clone();
@@ -382,6 +426,13 @@ impl SessionManager {
                 Err(e) => return Err(e),
             }
         };
+        // The pinned binaries must be in the host cache before the root
+        // turn can provision a sandbox; creation blocks on the fetch,
+        // with progress on the session's stream.
+        if let Err(e) = self.ensure_binaries(&sid, &pins).await {
+            self.fail_created(&sid, &spec, &pins, &e).await;
+            return Err(e);
+        }
         let (tx, rx) = mpsc::channel(64);
         let seed = SessionSeed {
             sid: sid.clone(),
@@ -389,6 +440,7 @@ impl SessionManager {
                 config: spec,
                 engine,
                 model,
+                pins,
             },
             store: Arc::clone(&self.store),
             hub: Arc::clone(&self.hub),
@@ -401,6 +453,59 @@ impl SessionManager {
         self.tasks.spawn(task::run(seed));
         tracing::info!(sid, engine = engine_name, "session task started");
         Ok(sid)
+    }
+
+    /// Blocks until every pinned binary is in the host cache, through
+    /// the installed ensurer; a no-op without one.
+    async fn ensure_binaries(
+        &self,
+        sid: &str,
+        pins: &BTreeMap<String, String>,
+    ) -> Result<(), SessionError> {
+        for (engine, version) in pins {
+            let ensure = {
+                let binaries = self.binaries.lock().unwrap_or_else(PoisonError::into_inner);
+                binaries.as_ref().map(|e| e(sid, engine, version))
+            };
+            if let Some(ensure) = ensure {
+                ensure.await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fails a just-created, task-less session whose engine binaries
+    /// could not be fetched, so the stored record reflects the failed
+    /// create; a later `session.send` reopens and retries it.
+    async fn fail_created(
+        &self,
+        sid: &str,
+        spec: &SessionCreate,
+        pins: &BTreeMap<String, String>,
+        error: &SessionError,
+    ) {
+        let event = Event::SessionState(SessionStateChange {
+            state: SessionState::Failed,
+            reason: Some(error_chain(error)),
+        });
+        let meta = SessionMeta {
+            config: spec.clone(),
+            state: SessionState::Failed,
+            agents: BTreeMap::new(),
+            pins: pins.clone(),
+        };
+        let store = Arc::clone(&self.store);
+        let owned = sid.to_owned();
+        let recorded = run_store(move || {
+            let frame = store.append_event(&owned, &event)?;
+            store.write_meta(&owned, &meta)?;
+            Ok(frame)
+        })
+        .await;
+        match recorded {
+            Ok(frame) => self.hub.publish(&frame),
+            Err(e) => tracing::warn!(sid, error = %e, "failed create could not be recorded"),
+        }
     }
 
     /// Picks a stored session back up after the process that ran it is

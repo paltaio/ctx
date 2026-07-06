@@ -20,15 +20,17 @@ use tokio_util::sync::CancellationToken;
 
 use crate::api::{Ctx, CtxError};
 use crate::harness::AnswerError;
+use crate::image::cache::fetch_targets;
 use crate::image::{BuildRequest, ImageBuilder, ImageError, StatusReport};
 use crate::profiles::{self, ProfileError};
 use crate::session::SessionError;
 use crate::store::{Store, StoreError};
 use crate::wire::{
-    ErrorCode, EventFrame, Frame, FrameCodec, FrameReader, FrameWriter, FramingError, Hello,
-    HelloOk, ImageStatusOk, PROTO_VERSION, ProfileListOk, ProfileSummary, ReqFrame, Request,
-    ResFrame, SessionAttach, SessionAttachOk, SessionCreate, SessionCreateOk, SessionListOk,
-    SessionSummary, ToolSpec,
+    EngineBinaryStatus, ErrorCode, EventFrame, FetchedBinary, Frame, FrameCodec, FrameReader,
+    FrameWriter, FramingError, Hello, HelloOk, ImageFetch, ImageFetchOk, ImageReport,
+    ImageStatusOk, PROTO_VERSION, ProfileListOk, ProfileSummary, ReqFrame, Request, ResFrame,
+    SessionAttach, SessionAttachOk, SessionCreate, SessionCreateOk, SessionListOk, SessionSummary,
+    ToolSpec, error_chain,
 };
 
 mod hub;
@@ -420,6 +422,7 @@ impl Server {
                                 session: sid,
                                 state: meta.state,
                                 engine: meta.config.engine,
+                                pins: meta.pins,
                             })
                             .collect();
                         ok_res(&id, &SessionListOk { sessions })
@@ -493,7 +496,7 @@ impl Server {
             Err(failure) => {
                 tracing::warn!(
                     sid,
-                    error = %error_message(&failure),
+                    error = %error_chain(&failure),
                     "created session's event stream failed"
                 );
                 Ok(())
@@ -527,6 +530,7 @@ impl Server {
                 Err(e) => ctx_res(id, &e),
             },
             Request::ImageBuild(_) => image_build_res(core, id).await,
+            Request::ImageFetch(fetch) => image_fetch_res(core, id, fetch).await,
             Request::ImageStatus(_) => image_status_res(core, id).await,
             Request::QuestionAnswer(answer) => {
                 let text = match &answer.answer {
@@ -810,30 +814,57 @@ async fn image_build_res(core: &Ctx, id: &str) -> ResFrame {
     };
     match build.await {
         Ok(()) => ResFrame::ok_empty(id),
-        Err(e) => ResFrame::error(id, ErrorCode::Sandbox, error_message(&e)),
+        Err(e) => ResFrame::error(id, ErrorCode::Sandbox, error_chain(&e)),
     }
 }
 
-/// Inspects the configured sandbox image tag.
+/// Inspects the configured environment image tag and the engine-binary
+/// cache at each configured engine's resolved pin.
 async fn image_status_res(core: &Ctx, id: &str) -> ResFrame {
     let tag = core.sandbox_config().image.clone();
     let status = async { image_builder(core)?.status(&tag).await };
-    match status.await {
-        Ok(StatusReport {
-            present,
-            id: image_id,
-            claude_version,
-        }) => ok_res(
-            id,
-            &ImageStatusOk {
-                tag,
-                present,
-                id: image_id,
-                claude_version,
-            },
-        ),
-        Err(e) => ResFrame::error(id, ErrorCode::Sandbox, error_message(&e)),
+    let image = match status.await {
+        Ok(StatusReport { present, label, .. }) => ImageReport { present, label },
+        Err(e) => return ResFrame::error(id, ErrorCode::Sandbox, error_chain(&e)),
+    };
+    let cache = core.binary_cache();
+    let mut engines = Vec::new();
+    for (engine, version) in core.pins() {
+        engines.push(EngineBinaryStatus {
+            engine: engine.clone(),
+            version: version.clone(),
+            present: cache.valid(engine, version).await,
+        });
     }
+    ok_res(id, &ImageStatusOk { image, engines })
+}
+
+/// Fetches engine binaries into the host cache: the named engine (at the
+/// named or pinned version), or every configured engine at its resolved
+/// pin. Already-cached versions succeed as no-ops and are listed.
+async fn image_fetch_res(core: &Ctx, id: &str, fetch: ImageFetch) -> ResFrame {
+    let targets = match fetch_targets(
+        core.pins(),
+        fetch.engine.as_deref(),
+        fetch.version.as_deref(),
+    ) {
+        Ok(targets) => targets,
+        Err(e) => return ResFrame::error(id, ErrorCode::Invalid, e.to_string()),
+    };
+    let cache = core.binary_cache();
+    let mut fetched = Vec::new();
+    for (engine, version) in targets {
+        let result = cache
+            .ensure(&engine, &version, |line| {
+                tracing::debug!(engine, version, line, "image fetch");
+            })
+            .await;
+        if let Err(e) = result {
+            return ResFrame::error(id, e.wire_code(), error_chain(&e));
+        }
+        fetched.push(FetchedBinary { engine, version });
+    }
+    ok_res(id, &ImageFetchOk { fetched })
 }
 
 /// Lists materialized profiles.
@@ -851,7 +882,7 @@ async fn profile_list_res(core: &Ctx, id: &str, engine: Option<String>) -> ResFr
                     .collect(),
             },
         ),
-        Ok(Err(e)) => ResFrame::error(id, profile_code(&e), error_message(&e)),
+        Ok(Err(e)) => ResFrame::error(id, profile_code(&e), error_chain(&e)),
         Err(_) => ResFrame::error(id, ErrorCode::Internal, "profile task failed"),
     }
 }
@@ -863,7 +894,7 @@ async fn profile_delete_res(core: &Ctx, id: &str, engine: String, name: String) 
         tokio::task::spawn_blocking(move || profiles::delete(&state_dir, &engine, &name)).await;
     match joined {
         Ok(Ok(())) => ResFrame::ok_empty(id),
-        Ok(Err(e)) => ResFrame::error(id, profile_code(&e), error_message(&e)),
+        Ok(Err(e)) => ResFrame::error(id, profile_code(&e), error_chain(&e)),
         Err(_) => ResFrame::error(id, ErrorCode::Internal, "profile task failed"),
     }
 }
@@ -883,7 +914,7 @@ fn ctx_res(id: &str, e: &CtxError) -> ResFrame {
             ErrorCode::Internal
         }
     };
-    ResFrame::error(id, code, error_message(e))
+    ResFrame::error(id, code, error_chain(e))
 }
 
 fn profile_code(e: &ProfileError) -> ErrorCode {
@@ -906,21 +937,8 @@ fn answer_code(e: &AnswerError) -> ErrorCode {
 fn answer_res(id: &str, result: Result<(), AnswerError>) -> ResFrame {
     match result {
         Ok(()) => ResFrame::ok_empty(id),
-        Err(e) => ResFrame::error(id, answer_code(&e), error_message(&e)),
+        Err(e) => ResFrame::error(id, answer_code(&e), error_chain(&e)),
     }
-}
-
-/// The failure and its source chain as one readable line.
-fn error_message(e: &dyn std::error::Error) -> String {
-    use std::fmt::Write;
-
-    let mut message = e.to_string();
-    let mut source = e.source();
-    while let Some(cause) = source {
-        let _ = write!(message, ": {cause}");
-        source = cause.source();
-    }
-    message
 }
 
 /// Per-connection routing state: the funnel live frames are written
@@ -1075,6 +1093,7 @@ mod tests {
             },
             state: SessionState::Running,
             agents: BTreeMap::new(),
+            pins: BTreeMap::new(),
         }
     }
 

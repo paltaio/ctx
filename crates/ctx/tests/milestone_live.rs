@@ -375,7 +375,7 @@ impl Flow for CrateFlow {
 #[ignore = "requires the local docker daemon and claude credentials"]
 async fn milestone_via_crate() {
     build_test_image().await;
-    let (state, _profile_dir) = seed_state();
+    let (state, _profile_dir) = seed_state().await;
     let config = Config {
         state_dir: state.path().to_owned(),
         sandbox: SandboxConfig {
@@ -590,7 +590,7 @@ async fn wait_for_socket(socket: &Path, daemon: &mut tokio::process::Child) {
 #[ignore = "requires the local docker daemon and claude credentials"]
 async fn milestone_via_wire() {
     build_test_image().await;
-    let (state, _profile_dir) = seed_state();
+    let (state, _profile_dir) = seed_state().await;
     std::fs::write(
         state.path().join("config.toml"),
         format!("[sandbox]\nimage = \"{TEST_TAG}\"\n"),

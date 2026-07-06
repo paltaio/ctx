@@ -221,9 +221,10 @@ fn dir_names(dir: &Path) -> Result<Vec<String>, ProfileError> {
 
 /// The bind mounts for one session's container: the workspace (the
 /// external path when the session was created with one, the session-owned
-/// directory otherwise), the run directory, and one profile plus one
-/// session-owned engine-state mount per engine in the session's profiles
-/// map.
+/// directory otherwise), the run directory, and, per engine in the
+/// session's profiles map, one profile mount, one session-owned
+/// engine-state mount, and, when `pins` carries the engine, a read-only
+/// engine-binary mount of the pinned version's cache directory.
 ///
 /// # Errors
 ///
@@ -234,6 +235,7 @@ pub fn session_mounts(
     sid: &str,
     workspace: Option<&Path>,
     profiles: &BTreeMap<String, String>,
+    pins: &BTreeMap<String, String>,
 ) -> Result<Vec<BindMount>, ProfileError> {
     check_name(sid)?;
     let session = state_dir.join(SESSIONS_DIR).join(sid);
@@ -260,6 +262,17 @@ pub fn session_mounts(
             container: engine_state_mount(engine),
             mode: MountMode::ReadWrite,
         });
+        if let Some(version) = pins.get(engine) {
+            check_name(version)?;
+            // The directory, not the binary file: a single-file bind
+            // pins the inode, and a corrupt-entry replacement would
+            // strand the mount.
+            mounts.push(BindMount {
+                host: crate::image::cache::version_dir(state_dir, engine, version),
+                container: format!("/ctx/engine-bin/{engine}"),
+                mode: MountMode::ReadOnly,
+            });
+        }
     }
     Ok(mounts)
 }

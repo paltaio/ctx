@@ -1,9 +1,10 @@
 //! Live sandbox-image test against the local daemon, ignored by default:
-//! builds the canonical image through the Engine API builder, then runs
-//! the pinned claude CLI and the ctx shim inside a container created
-//! from it.
+//! builds the environment-only image through the Engine API builder,
+//! then runs the ctx shim and the cached claude binary from a read-only
+//! engine-bin mount inside a container created from it.
 //!
-//! Run explicitly (the first build downloads the claude binary):
+//! Run explicitly (the first run downloads the claude binary into the
+//! shared test cache):
 //! ```sh
 //! cargo build -p ctx-shim --release --target x86_64-unknown-linux-musl
 //! cargo test -p ctx --test image_live -- --ignored --test-threads 1
@@ -23,18 +24,20 @@
 use std::panic::AssertUnwindSafe;
 
 use ctx::engine::ExecSpec;
+use ctx::image::cache::{BinaryCache, CLAUDE_PIN};
 use ctx::image::{BuildRequest, ImageBuilder};
-use ctx::sandbox::{DockerDriver, SandboxDriver, SandboxId, SandboxSpec};
+use ctx::sandbox::{BindMount, DockerDriver, MountMode, SandboxDriver, SandboxId, SandboxSpec};
 use futures_util::FutureExt;
 
 #[path = "common/exec.rs"]
 mod common_exec;
 #[path = "common/image.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_image;
 #[path = "common/sandbox.rs"]
 #[expect(dead_code, reason = "this binary uses only the sid helper")]
 mod common_sandbox;
-use common_image::{TEST_TAG, repo_root};
+use common_image::{TEST_TAG, repo_root, seed_claude_cache};
 use common_sandbox::test_sid;
 
 /// Runs argv in the sandbox with the autoupdater disabled, returning the
@@ -51,7 +54,7 @@ async fn exec(driver: &DockerDriver, id: &SandboxId, argv: &[&str]) -> (i64, Str
 
 #[tokio::test]
 #[ignore = "requires the local docker daemon and downloads the claude binary"]
-async fn the_built_image_runs_claude_and_the_shim_as_the_agent_user() {
+async fn the_built_image_runs_the_shim_and_the_mounted_claude_binary() {
     let root = repo_root();
     let request = BuildRequest {
         tag: TEST_TAG.to_owned(),
@@ -70,10 +73,13 @@ async fn the_built_image_runs_claude_and_the_shim_as_the_agent_user() {
         .await
         .expect("status should inspect");
     assert!(status.present, "the built tag should be present");
-    let labeled_version = status
-        .claude_version
-        .expect("the image label should carry the pinned claude version");
-    eprintln!("labeled claude version -> {labeled_version}");
+    let label = status
+        .label
+        .expect("the image should carry its build label");
+    eprintln!("image label -> {label}");
+
+    let state = tempfile::tempdir().expect("the state dir should create");
+    seed_claude_cache(state.path()).await;
 
     let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
     let sid = test_sid();
@@ -81,6 +87,11 @@ async fn the_built_image_runs_claude_and_the_shim_as_the_agent_user() {
     spec.command = vec!["sleep".to_owned(), "300".to_owned()];
     spec.extra_labels
         .push(("ctx.test".to_owned(), "1".to_owned()));
+    spec.mounts = vec![BindMount {
+        host: BinaryCache::new(state.path()).version_dir("claude", CLAUDE_PIN),
+        container: "/ctx/engine-bin/claude".to_owned(),
+        mode: MountMode::ReadOnly,
+    }];
     let id = driver
         .create(&spec)
         .await
@@ -92,13 +103,23 @@ async fn the_built_image_runs_claude_and_the_shim_as_the_agent_user() {
         assert_eq!(code, 0);
         assert_eq!(uid.trim(), "1000", "execs should run as the agent uid");
 
-        let (code, version, stderr) = exec(&driver, &id, &["claude", "--version"]).await;
-        eprintln!("claude --version -> {} (exit {code})", version.trim());
+        // The image is the environment only: no engine CLI on PATH.
+        let (code, _, _) = exec(&driver, &id, &["sh", "-c", "command -v claude"]).await;
+        assert_ne!(code, 0, "the image should carry no claude binary");
+
+        // The pinned binary executes from the read-only mount.
+        let bin = "/ctx/engine-bin/claude/claude";
+        let (code, version, stderr) = exec(&driver, &id, &[bin, "--version"]).await;
+        eprintln!("{bin} --version -> {} (exit {code})", version.trim());
         assert_eq!(code, 0, "claude --version should exit 0, stderr: {stderr}");
         assert!(
-            version.contains(&labeled_version),
-            "the claude binary should report the labeled version {labeled_version}, got: {version}"
+            version.contains(CLAUDE_PIN),
+            "the mounted binary should report the pinned version {CLAUDE_PIN}, got: {version}"
         );
+
+        // The mount is read-only from inside.
+        let (code, _, _) = exec(&driver, &id, &["touch", "/ctx/engine-bin/claude/x"]).await;
+        assert_ne!(code, 0, "the engine-bin mount should refuse writes");
 
         let (code, _, usage) = exec(&driver, &id, &["ctx"]).await;
         assert_eq!(code, 2, "the bare ctx helper should exit 2");

@@ -70,6 +70,11 @@ pub struct SessionMeta {
     pub state: SessionState,
     #[serde(default)]
     pub agents: BTreeMap<String, AgentMeta>,
+    /// The engine-binary version pinned per engine, resolved once at
+    /// session creation and mounted by every sandbox the session
+    /// creates.
+    #[serde(default)]
+    pub pins: BTreeMap<String, String>,
 }
 
 /// One agent's row in the meta projection, keyed by agent id.

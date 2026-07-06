@@ -104,6 +104,9 @@ impl Default for SandboxConfig {
 pub struct EngineConfig {
     /// The model used when a create or spawn names none.
     pub default_model: Option<String>,
+    /// The engine binary version, overriding the built-in pin. Resolved
+    /// once at session creation and recorded in the session's meta.
+    pub version: Option<String>,
 }
 
 /// Session defaults (`[defaults]`), applied when a
@@ -163,6 +166,7 @@ mod tests {
 
             [engines.claude]
             default_model = "opus"
+            version = "2.1.201"
             [engines.codex]
             default_model = "gpt-5.5"
 
@@ -186,6 +190,8 @@ mod tests {
             config.engines["claude"].default_model.as_deref(),
             Some("opus")
         );
+        assert_eq!(config.engines["claude"].version.as_deref(), Some("2.1.201"));
+        assert_eq!(config.engines["codex"].version, None);
         assert_eq!(config.defaults.caps.max_depth, 2);
         assert_eq!(config.defaults.caps.max_budget_usd, Some(1.5));
         assert_eq!(

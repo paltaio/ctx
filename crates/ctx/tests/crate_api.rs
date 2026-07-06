@@ -6,16 +6,18 @@
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ctx::config::Config;
 use ctx::engine::ExecSpec;
 use ctx::engine::fake::FakeEngine;
 use ctx::harness::AnswerError;
+use ctx::image::cache::FetchError;
 use ctx::sandbox::SandboxDriver;
-use ctx::wire::{Event, SessionState, ToolSpec};
+use ctx::session::SessionError;
+use ctx::wire::{ErrorCode, Event, SessionState, ToolSpec};
 use ctx::{Ctx, CtxError, EventStream, SessionSpec};
 use serde_json::{Value, json};
 
@@ -194,6 +196,228 @@ async fn an_external_workspace_rides_the_mount_table() {
             .join("workspace")
             .exists()
     );
+}
+
+/// Seeds a valid cache entry for a claude version: sidecar plus a fake
+/// binary whose size matches the record, so no real fetch runs.
+fn seed_cache_entry(state: &Path, version: &str) {
+    let dir = state.join("image/bin/claude").join(version);
+    std::fs::create_dir_all(&dir).unwrap();
+    let binary = format!("#!/bin/sh\necho {version}\n");
+    std::fs::write(dir.join("claude"), &binary).unwrap();
+    std::fs::write(
+        dir.join("meta.json"),
+        format!(
+            r#"{{"version":"{version}","size":{},"checksum":"seeded"}}"#,
+            binary.len()
+        ),
+    )
+    .unwrap();
+}
+
+/// A spec on the fake engine whose profiles also name claude, so the
+/// session records claude's pin and mounts its binary.
+fn spec_with_claude_profile(prompt: &str) -> SessionSpec {
+    let mut spec = spec(prompt);
+    spec.profiles
+        .insert("claude".to_owned(), "default".to_owned());
+    spec
+}
+
+fn engine_bin_mount(created: &ctx::sandbox::SandboxSpec) -> &ctx::sandbox::BindMount {
+    created
+        .mounts
+        .iter()
+        .find(|m| m.container == "/ctx/engine-bin/claude")
+        .expect("the claude engine-bin mount")
+}
+
+#[tokio::test]
+async fn a_pinned_engine_binary_rides_the_mount_table_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_cache_entry(dir.path(), "9.9.9");
+    let mut config = config(dir.path());
+    config.engines.insert(
+        "claude".to_owned(),
+        ctx::config::EngineConfig {
+            default_model: None,
+            version: Some("9.9.9".to_owned()),
+        },
+    );
+    let driver = Arc::new(FakeDriver::new());
+    let ctx = Ctx::builder()
+        .config(config)
+        .engine(Arc::new(FakeEngine::new(SLOW_SCRIPT)))
+        .driver(Arc::clone(&driver) as Arc<dyn SandboxDriver>)
+        .build()
+        .await
+        .unwrap();
+
+    let sess = ctx
+        .create_session(spec_with_claude_profile("mount the binary"))
+        .await
+        .unwrap();
+    let mut events = sess.events();
+    wait_state(&mut events, SessionState::Completed).await;
+
+    {
+        let created = driver.created.lock().unwrap();
+        let mount = engine_bin_mount(&created[0]);
+        assert_eq!(mount.host, dir.path().join("image/bin/claude/9.9.9"));
+        assert_eq!(mount.mode, ctx::sandbox::MountMode::ReadOnly);
+    }
+
+    // Recreation after the sandbox is gone mounts the same recorded pin.
+    ctx.registry().destroy_session(sess.id()).await.unwrap();
+    sess.send("go again").await.unwrap();
+    wait_state(&mut events, SessionState::Running).await;
+    wait_state(&mut events, SessionState::Completed).await;
+    {
+        let created = driver.created.lock().unwrap();
+        assert_eq!(created.len(), 2);
+        let mount = engine_bin_mount(&created[1]);
+        assert_eq!(mount.host, dir.path().join("image/bin/claude/9.9.9"));
+    }
+}
+
+#[tokio::test]
+async fn a_pin_change_reaches_new_sessions_but_never_existing_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_cache_entry(dir.path(), "9.9.9");
+    seed_cache_entry(dir.path(), "8.8.8");
+    let mut old_config = config(dir.path());
+    old_config.engines.insert(
+        "claude".to_owned(),
+        ctx::config::EngineConfig {
+            default_model: None,
+            version: Some("9.9.9".to_owned()),
+        },
+    );
+
+    // A session created under the old pin, whose core then goes away.
+    let sid = {
+        let driver = Arc::new(FakeDriver::new());
+        let ctx = Ctx::builder()
+            .config(old_config)
+            .engine(Arc::new(FakeEngine::new(SLOW_SCRIPT)))
+            .driver(Arc::clone(&driver) as Arc<dyn SandboxDriver>)
+            .build()
+            .await
+            .unwrap();
+        let sess = ctx
+            .create_session(spec_with_claude_profile("pin me"))
+            .await
+            .unwrap();
+        let mut events = sess.events();
+        wait_state(&mut events, SessionState::Completed).await;
+        sess.id().to_owned()
+    };
+
+    // A fresh core over the same state dir with a moved pin.
+    let mut new_config = config(dir.path());
+    new_config.engines.insert(
+        "claude".to_owned(),
+        ctx::config::EngineConfig {
+            default_model: None,
+            version: Some("8.8.8".to_owned()),
+        },
+    );
+    let driver = Arc::new(FakeDriver::new());
+    let ctx = Ctx::builder()
+        .config(new_config)
+        .engine(Arc::new(FakeEngine::new(SLOW_SCRIPT)))
+        .driver(Arc::clone(&driver) as Arc<dyn SandboxDriver>)
+        .build()
+        .await
+        .unwrap();
+
+    // Resuming the stored session mounts its recorded pin, not the new
+    // one. The stream starts past the stored history, so the completion
+    // seen is the resumed turn's.
+    let sess = ctx.session(&sid).await.unwrap();
+    let tail = sess.last_seq().await.unwrap();
+    let mut events = sess.events_after(tail);
+    ctx.adopt_session(&sid).await.unwrap();
+    sess.send("resume under the old pin").await.unwrap();
+    wait_state(&mut events, SessionState::Completed).await;
+    {
+        let created = driver.created.lock().unwrap();
+        let mount = engine_bin_mount(&created[0]);
+        assert_eq!(mount.host, dir.path().join("image/bin/claude/9.9.9"));
+    }
+
+    // A new session picks up the moved pin.
+    let fresh = ctx
+        .create_session(spec_with_claude_profile("new pin"))
+        .await
+        .unwrap();
+    let mut events = fresh.events();
+    wait_state(&mut events, SessionState::Completed).await;
+    {
+        let created = driver.created.lock().unwrap();
+        let mount = engine_bin_mount(created.last().unwrap());
+        assert_eq!(mount.host, dir.path().join("image/bin/claude/8.8.8"));
+    }
+}
+
+#[tokio::test]
+async fn a_failed_binary_fetch_fails_the_created_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path());
+    config.engines.insert(
+        "claude".to_owned(),
+        ctx::config::EngineConfig {
+            default_model: None,
+            version: Some("9.9.9".to_owned()),
+        },
+    );
+    let driver = Arc::new(FakeDriver::new());
+    let ctx = Ctx::builder()
+        .config(config)
+        .engine(Arc::new(FakeEngine::new(SLOW_SCRIPT)))
+        .driver(Arc::clone(&driver) as Arc<dyn SandboxDriver>)
+        .build()
+        .await
+        .unwrap();
+
+    // An ensurer that fails every fetch, capturing the session it served.
+    let seen = Arc::new(Mutex::new(None::<String>));
+    let captured = Arc::clone(&seen);
+    ctx.manager()
+        .set_binary_ensurer(Box::new(move |sid, _engine, version| {
+            *captured.lock().unwrap() = Some(sid.to_owned());
+            let path = PathBuf::from("/nowhere").join(version);
+            Box::pin(async move {
+                Err(SessionError::BinaryFetch(FetchError::Download {
+                    path,
+                    detail: "connection reset".to_owned(),
+                }))
+            })
+        }));
+
+    let err = ctx
+        .create_session(spec_with_claude_profile("fetch the binary"))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            &err,
+            CtxError::Session(SessionError::BinaryFetch(fetch))
+                if fetch.wire_code() == ErrorCode::Engine
+        ),
+        "got {err}"
+    );
+
+    // The failed create was recorded: the stored meta reads failed and
+    // carries the pin resolved before the fetch ran.
+    let sid = seen.lock().unwrap().clone().unwrap();
+    let meta = ctx.store().read_meta(&sid).unwrap();
+    assert_eq!(meta.state, SessionState::Failed);
+    assert_eq!(meta.pins.get("claude"), Some(&"9.9.9".to_owned()));
+
+    // No sandbox was provisioned for the failed create.
+    assert!(driver.created.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

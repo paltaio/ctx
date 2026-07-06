@@ -32,7 +32,7 @@ use tokio::sync::watch;
 
 use crate::common_credentials::seed_claude_credentials;
 use crate::common_exec::run;
-use crate::common_image::{TEST_TAG, repo_root};
+use crate::common_image::{TEST_TAG, claude_pins, repo_root, seed_claude_cache};
 use crate::common_sandbox::test_sid;
 use crate::common_shim::build_shim;
 
@@ -65,6 +65,7 @@ fn session_meta(prompt: &str, profiles: &BTreeMap<String, String>) -> SessionMet
         },
         state: SessionState::Created,
         agents: BTreeMap::new(),
+        pins: claude_pins(),
     }
 }
 
@@ -165,12 +166,14 @@ pub(crate) async fn build_test_image() {
         .expect("the image should build");
 }
 
-/// Creates a state dir holding a seeded default claude profile,
-/// returning the dir and the profile directory.
-pub(crate) fn seed_state() -> (tempfile::TempDir, PathBuf) {
+/// Creates a state dir holding a seeded default claude profile and the
+/// pinned claude binary in its engine-bin cache, returning the dir and
+/// the profile directory.
+pub(crate) async fn seed_state() -> (tempfile::TempDir, PathBuf) {
     let state = tempfile::tempdir().unwrap();
     let profile = profiles::ensure(state.path(), "claude", "default").unwrap();
     seed_claude_credentials(&profile.dir);
+    seed_claude_cache(state.path()).await;
     (state, profile.dir)
 }
 
@@ -201,7 +204,7 @@ pub(crate) async fn create_sandbox(
     let mut spec = SandboxSpec::new(TEST_TAG, sid, "test-state");
     spec.extra_labels
         .push(("ctx.test".to_owned(), "1".to_owned()));
-    spec.mounts = profiles::session_mounts(state, sid, None, profile_map).unwrap();
+    spec.mounts = profiles::session_mounts(state, sid, None, profile_map, &claude_pins()).unwrap();
     driver
         .create(&spec)
         .await
@@ -210,7 +213,7 @@ pub(crate) async fn create_sandbox(
 
 async fn create(prompt: &str) -> LiveSession {
     build_test_image().await;
-    let (state, profile_dir) = seed_state();
+    let (state, profile_dir) = seed_state().await;
 
     let profile_map = BTreeMap::from([("claude".to_owned(), "default".to_owned())]);
     let sid = test_sid();

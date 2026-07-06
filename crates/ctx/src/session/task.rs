@@ -197,6 +197,9 @@ pub(super) enum Start {
         config: SessionCreate,
         engine: Arc<dyn Engine>,
         model: String,
+        /// The engine-binary pins resolved at creation, mirrored from
+        /// the stored meta.
+        pins: BTreeMap<String, String>,
     },
     Adopt {
         meta: SessionMeta,
@@ -348,11 +351,12 @@ pub(super) async fn run(seed: SessionSeed) {
     } = seed;
     let (turn_tx, mut turn_rx) = mpsc::channel(64);
     let (meta, state, next_turn) = match &start {
-        Start::Fresh { config, .. } => (
+        Start::Fresh { config, pins, .. } => (
             SessionMeta {
                 config: config.clone(),
                 state: SessionState::Created,
                 agents: BTreeMap::new(),
+                pins: pins.clone(),
             },
             SessionState::Created,
             0,

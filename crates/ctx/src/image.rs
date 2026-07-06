@@ -1,6 +1,7 @@
 //! The sandbox image: builds the canonical Dockerfile through the Docker
 //! Engine API from an in-process tar context, and inspects the local tag
-//! for presence and pinned CLI versions.
+//! for presence and its build label. The image is the environment only;
+//! engine binaries live in the [`cache`] and mount at run time.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,6 +9,8 @@ use std::path::{Path, PathBuf};
 use bollard::Docker;
 use bollard::query_parameters::BuildImageOptionsBuilder;
 use futures_util::StreamExt;
+
+pub mod cache;
 
 /// The tag the sandbox image builds as unless overridden.
 pub const DEFAULT_TAG: &str = "ctx-sandbox:latest";
@@ -18,11 +21,15 @@ pub const DEFAULT_CONTEXT: &str = "image";
 /// The shim binary path a build uses unless overridden.
 pub const DEFAULT_SHIM: &str = "target/x86_64-unknown-linux-musl/release/ctx-shim";
 
-/// The image label carrying the pinned claude CLI version.
-pub const CLAUDE_VERSION_LABEL: &str = "ctx.claude.version";
+/// The image label carrying the environment build version.
+pub const VERSION_LABEL: &str = "ctx.image.version";
 
 /// The name the injected shim binary gets inside the build context.
 pub(crate) const SHIM_ENTRY: &str = "ctx-shim";
+
+/// The engine-binary cache directory inside a state-dir build context,
+/// excluded from context assembly.
+const CACHE_ENTRY: &str = "bin";
 
 /// A failure while building or inspecting the sandbox image.
 #[derive(Debug, thiserror::Error)]
@@ -66,8 +73,8 @@ impl Default for BuildRequest {
 pub struct StatusReport {
     pub present: bool,
     pub id: Option<String>,
-    /// The `ctx.claude.version` label value.
-    pub claude_version: Option<String>,
+    /// The `ctx.image.version` label value.
+    pub label: Option<String>,
 }
 
 /// Builds and inspects the sandbox image through the Docker Engine API.
@@ -157,9 +164,9 @@ impl ImageBuilder {
                 Ok(StatusReport {
                     present: true,
                     id: inspect.id,
-                    claude_version: labels
+                    label: labels
                         .as_mut()
-                        .and_then(|labels| labels.remove(CLAUDE_VERSION_LABEL)),
+                        .and_then(|labels| labels.remove(VERSION_LABEL)),
                 })
             }
             Err(bollard::errors::Error::DockerResponseServerError {
@@ -167,7 +174,7 @@ impl ImageBuilder {
             }) => Ok(StatusReport {
                 present: false,
                 id: None,
-                claude_version: None,
+                label: None,
             }),
             Err(err) => Err(err.into()),
         }
@@ -196,7 +203,9 @@ fn build_context(dir: &Path, shim: &Path) -> Result<Vec<u8>, ImageError> {
 
 /// Appends `dir`'s regular files under `prefix`, recursing into
 /// subdirectories, in name order so the archive is deterministic. A root
-/// `ctx-shim` file is skipped: the injected shim owns that entry.
+/// `ctx-shim` file is skipped (the injected shim owns that entry), as is
+/// a root `bin` directory (the engine-binary cache, which mounts at run
+/// time and does not belong in the image).
 fn append_dir(
     builder: &mut tar::Builder<Vec<u8>>,
     dir: &Path,
@@ -208,7 +217,9 @@ fn append_dir(
         let path = entry.path();
         let name = prefix.join(entry.file_name());
         if path.is_dir() {
-            append_dir(builder, &path, &name)?;
+            if name != Path::new(CACHE_ENTRY) {
+                append_dir(builder, &path, &name)?;
+            }
         } else if name != Path::new(SHIM_ENTRY) {
             append_entry(builder, &name, 0o644, &fs::read(&path)?)?;
         }
@@ -287,6 +298,21 @@ mod tests {
         let tar = build_context(dir.path(), shim.path()).unwrap();
         let paths: Vec<_> = entries(&tar).into_iter().map(|(path, ..)| path).collect();
         assert_eq!(paths, ["Dockerfile", "etc/motd", "ctx-shim"]);
+    }
+
+    #[test]
+    fn the_engine_binary_cache_stays_out_of_the_context() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Dockerfile"), "FROM scratch\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("bin/claude/2.1.201")).unwrap();
+        std::fs::write(dir.path().join("bin/claude/2.1.201/claude"), b"huge").unwrap();
+        std::fs::create_dir(dir.path().join("etc")).unwrap();
+        std::fs::write(dir.path().join("etc/bin"), b"not the cache").unwrap();
+        let shim = tempfile::NamedTempFile::new().unwrap();
+
+        let tar = build_context(dir.path(), shim.path()).unwrap();
+        let paths: Vec<_> = entries(&tar).into_iter().map(|(path, ..)| path).collect();
+        assert_eq!(paths, ["Dockerfile", "etc/bin", "ctx-shim"]);
     }
 
     #[test]

@@ -16,8 +16,8 @@ use ctx::sandbox::{SandboxDriver, SandboxId, SandboxInfo};
 use ctx::server::{ServeError, Server};
 use ctx::store::{AgentMeta, FsStore, SessionMeta, Store};
 use ctx::wire::{
-    EngineLogin, ErrorCode, Event, EventFrame, Frame, FrameCodec, Hello, ImageBuild, Log,
-    LoginInput, ProfileList, QuestionAnswer, ReqFrame, Request, ResFrame, SessionAttach,
+    EngineLogin, ErrorCode, Event, EventFrame, Frame, FrameCodec, Hello, ImageBuild, ImageFetch,
+    Log, LoginInput, ProfileList, QuestionAnswer, ReqFrame, Request, ResFrame, SessionAttach,
     SessionCreate, SessionDelete, SessionDetach, SessionList, SessionSend, SessionState, Shutdown,
     ToolRegister, ToolResult, ToolSpec,
 };
@@ -138,6 +138,7 @@ fn meta(state: SessionState) -> SessionMeta {
         },
         state,
         agents: BTreeMap::new(),
+        pins: BTreeMap::from([("claude".into(), "2.1.201".into())]),
     }
 }
 
@@ -372,7 +373,7 @@ async fn session_list_returns_seeded_session_with_state() {
     assert!(res.ok);
     assert_eq!(
         res.data.unwrap(),
-        json!({"sessions": [{"session": "s1", "state": "running", "engine": "claude"}]})
+        json!({"sessions": [{"session": "s1", "state": "running", "engine": "claude", "pins": {"claude": "2.1.201"}}]})
     );
 }
 
@@ -645,7 +646,7 @@ async fn connection_handler_runs_over_an_in_memory_stream() {
     assert!(res.ok);
     assert_eq!(
         res.data.unwrap(),
-        json!({"sessions": [{"session": "s1", "state": "completed", "engine": "claude"}]})
+        json!({"sessions": [{"session": "s1", "state": "completed", "engine": "claude", "pins": {"claude": "2.1.201"}}]})
     );
 
     drop(client);
@@ -878,6 +879,7 @@ async fn send_resumes_an_orphaned_session_and_rebinds_its_sockets() {
                 spent_usd: 0.0,
             },
         )]),
+        pins: BTreeMap::new(),
     };
     d.ctx.store().create_session("s-orph", &meta).unwrap();
     *d.driver.listing.lock().unwrap() = vec![SandboxInfo {
@@ -967,6 +969,7 @@ async fn tool_register_adopts_a_stored_session() {
                 spent_usd: 0.0,
             },
         )]),
+        pins: BTreeMap::new(),
     };
     d.ctx.store().create_session("s-reg", &meta).unwrap();
     *d.driver.listing.lock().unwrap() = vec![SandboxInfo {
@@ -1019,6 +1022,48 @@ async fn image_build_names_the_missing_state_context() {
         message.contains(expected.to_str().unwrap()),
         "the error does not name the state context: {message}"
     );
+}
+
+#[tokio::test]
+async fn image_fetch_rejects_a_version_without_an_engine() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    send_req(
+        &mut client,
+        "c1",
+        &Request::ImageFetch(ImageFetch {
+            engine: None,
+            version: Some("2.1.201".into()),
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert_eq!(error_code(&res), ErrorCode::Invalid);
+}
+
+#[tokio::test]
+async fn image_fetch_rejects_an_engine_with_no_binary_channel() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    // The fake engine has no release channel and no pin, whether or not
+    // an explicit version is named.
+    for (id, version) in [("c1", None), ("c2", Some("1.0.0".to_owned()))] {
+        send_req(
+            &mut client,
+            id,
+            &Request::ImageFetch(ImageFetch {
+                engine: Some("fake".into()),
+                version,
+            }),
+        )
+        .await;
+        let res = next_res(&mut client).await;
+        assert_eq!(error_code(&res), ErrorCode::Invalid, "{res:?}");
+    }
 }
 
 #[tokio::test]

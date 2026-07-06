@@ -211,6 +211,7 @@ dependencies = [
  "jsonschema",
  "nix",
  "reqwest",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

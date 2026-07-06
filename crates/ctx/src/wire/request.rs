@@ -32,6 +32,7 @@ wire_enum! {
         "profile.list" => ProfileList(ProfileList),
         "profile.delete" => ProfileDelete(ProfileDelete),
         "image.build" => ImageBuild(ImageBuild),
+        "image.fetch" => ImageFetch(ImageFetch),
         "image.status" => ImageStatus(ImageStatus),
         "shutdown" => Shutdown(Shutdown),
     }
@@ -227,11 +228,22 @@ pub struct ProfileDelete {
     pub name: String,
 }
 
-/// Builds or refreshes the sandbox image.
+/// Builds or refreshes the environment image.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageBuild {}
 
-/// Reports the sandbox image and its pinned CLI versions.
+/// Fetches engine binaries into the host cache: every configured engine
+/// at its resolved pin by default, one engine (optionally at an explicit
+/// version) when named. `version` requires `engine`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageFetch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+/// Reports the environment image and the engine-binary cache.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageStatus {}
 

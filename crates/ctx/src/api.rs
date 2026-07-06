@@ -2,7 +2,7 @@
 //! server fronts, [`Session`] handles drive one session, and
 //! [`EventStream`] delivers its typed events gaplessly.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -18,6 +18,7 @@ use crate::egress::proxy::{EgressProxy, ProxyError};
 use crate::engine::Engine;
 use crate::engine::claude::ClaudeEngine;
 use crate::harness::{AnswerError, HarnessConfig, HarnessError, HarnessServer};
+use crate::image::cache::{BinaryCache, FetchError, resolved_pins};
 use crate::profiles::{self, ProfileError};
 use crate::sandbox::{
     BindMount, DockerDriver, SandboxDriver, SandboxError, SandboxId, SandboxRegistry, SandboxSpec,
@@ -25,7 +26,7 @@ use crate::sandbox::{
 use crate::server::{EventHub, Subscription};
 use crate::session::{ManagerConfig, SessionError, SessionManager, SessionSandboxRunner};
 use crate::store::{FsStore, Store, StoreError};
-use crate::wire::{Event, EventFrame, SessionCreate, SessionState, ToolSpec};
+use crate::wire::{Event, EventFrame, Log, SessionCreate, SessionState, ToolSpec, error_chain};
 
 /// The owner name crate-registered callback tools are held under in the
 /// harness tool registry.
@@ -144,12 +145,15 @@ impl CtxBuilder {
             None => Arc::new(DockerDriver::connect_host(&sandbox.docker_host)?),
         };
         let registry = Arc::new(SandboxRegistry::new(Arc::clone(&driver)));
+        let pins = resolved_pins(&engine_configs);
+        let binaries = Arc::new(BinaryCache::new(&state_dir));
         let manager_config = ManagerConfig {
             default_models: engine_configs
                 .iter()
                 .filter_map(|(id, e)| e.default_model.clone().map(|model| (id.clone(), model)))
                 .collect(),
             egress_extra: egress.extra_allow,
+            pins: pins.clone(),
             ..ManagerConfig::default()
         };
         let manager = Arc::new(SessionManager::new(
@@ -162,7 +166,10 @@ impl CtxBuilder {
         for engine in self.engines {
             manager.register_engine(engine);
         }
-        install_provisioner(&registry, &driver, &store, &state_dir, &sandbox);
+        install_binary_ensurer(&manager, &binaries, &store, &hub);
+        install_provisioner(
+            &registry, &driver, &store, &hub, &binaries, &state_dir, &sandbox,
+        );
         let harness = Arc::new(HarnessServer::new(
             Arc::clone(&manager),
             Arc::clone(&store),
@@ -172,6 +179,8 @@ impl CtxBuilder {
             inner: Arc::new(Inner {
                 state_dir,
                 sandbox,
+                pins,
+                binaries,
                 store,
                 hub,
                 manager,
@@ -188,35 +197,120 @@ impl CtxBuilder {
     }
 }
 
+/// Installs the create-time binary ensurer: session creation blocks here
+/// until each pinned engine binary is in the host cache, with fetch
+/// progress persisted as `log` events on the session's stream.
+fn install_binary_ensurer(
+    manager: &SessionManager,
+    binaries: &Arc<BinaryCache>,
+    store: &Arc<dyn Store>,
+    hub: &Arc<EventHub>,
+) {
+    let binaries = Arc::clone(binaries);
+    let store = Arc::clone(store);
+    let hub = Arc::clone(hub);
+    manager.set_binary_ensurer(Box::new(move |sid, engine, version| {
+        let binaries = Arc::clone(&binaries);
+        let store = Arc::clone(&store);
+        let hub = Arc::clone(&hub);
+        let sid = sid.to_owned();
+        let engine = engine.to_owned();
+        let version = version.to_owned();
+        Box::pin(async move {
+            ensure_binary(&binaries, &store, &hub, &sid, &engine, &version)
+                .await
+                .map(|_| ())
+                .map_err(SessionError::BinaryFetch)
+        })
+    }));
+}
+
+/// Ensures one engine binary is cached, streaming fetch progress onto
+/// the session's persisted event log.
+async fn ensure_binary(
+    binaries: &BinaryCache,
+    store: &Arc<dyn Store>,
+    hub: &Arc<EventHub>,
+    sid: &str,
+    engine: &str,
+    version: &str,
+) -> Result<PathBuf, FetchError> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let pump = {
+        let store = Arc::clone(store);
+        let hub = Arc::clone(hub);
+        let sid = sid.to_owned();
+        tokio::spawn(async move {
+            while let Some(message) = rx.recv().await {
+                let event = Event::Log(Log {
+                    level: "info".to_owned(),
+                    message,
+                });
+                let appended = {
+                    let store = Arc::clone(&store);
+                    let sid = sid.clone();
+                    tokio::task::spawn_blocking(move || store.append_event(&sid, &event)).await
+                };
+                match appended {
+                    Ok(Ok(frame)) => hub.publish(&frame),
+                    Ok(Err(e)) => tracing::warn!(sid, error = %e, "fetch progress not logged"),
+                    Err(_) => tracing::warn!(sid, "fetch progress task failed"),
+                }
+            }
+        })
+    };
+    let result = binaries
+        .ensure(engine, version, move |message| {
+            let _ = tx.send(message);
+        })
+        .await;
+    // The progress sender is consumed by the closure above; its drop
+    // ends the pump, whose queued events flush before we return.
+    let _ = pump.await;
+    result
+}
+
 /// Installs the lazy sandbox provisioner: a turn that needs a container
 /// and finds none bound gets one created from the session's stored
-/// profiles and the `[sandbox]` config.
+/// profiles, its recorded engine-binary pins, and the `[sandbox]`
+/// config.
 fn install_provisioner(
     registry: &SandboxRegistry,
     driver: &Arc<dyn SandboxDriver>,
     store: &Arc<dyn Store>,
+    hub: &Arc<EventHub>,
+    binaries: &Arc<BinaryCache>,
     state_dir: &Path,
     sandbox: &SandboxConfig,
 ) {
     let driver = Arc::clone(driver);
     let store = Arc::clone(store);
+    let hub = Arc::clone(hub);
+    let binaries = Arc::clone(binaries);
     let state_dir = state_dir.to_owned();
     let sandbox = sandbox.clone();
     registry.set_provisioner(Box::new(move |sid| {
         let driver = Arc::clone(&driver);
         let store = Arc::clone(&store);
+        let hub = Arc::clone(&hub);
+        let binaries = Arc::clone(&binaries);
         let state_dir = state_dir.clone();
         let sandbox = sandbox.clone();
         let sid = sid.to_owned();
-        Box::pin(async move { provision(&driver, &store, &state_dir, &sandbox, &sid).await })
+        Box::pin(async move {
+            provision(&driver, &store, &hub, &binaries, &state_dir, &sandbox, &sid).await
+        })
     }));
 }
 
-/// Creates one session's container: reads the session's profiles from its
-/// meta, composes the mount table, and drives the sandbox driver.
+/// Creates one session's container: reads the session's profiles and
+/// pins from its meta, refetches any pinned binary the cache no longer
+/// holds valid, composes the mount table, and drives the sandbox driver.
 async fn provision(
     driver: &Arc<dyn SandboxDriver>,
     store: &Arc<dyn Store>,
+    hub: &Arc<EventHub>,
+    binaries: &Arc<BinaryCache>,
     state_dir: &Path,
     sandbox: &SandboxConfig,
     sid: &str,
@@ -230,11 +324,21 @@ async fn provision(
             .map_err(|_| fail("store task failed".to_owned()))?
             .map_err(|e| fail(e.to_string()))?
     };
+    // An entry invalid at mount time is corrupt: replace it in place
+    // through the cache before mounting its directory.
+    for (engine, version) in &meta.pins {
+        if !binaries.valid(engine, version).await
+            && let Err(e) = ensure_binary(binaries, store, hub, sid, engine, version).await
+        {
+            return Err(fail(error_chain(&e)));
+        }
+    }
     let mounts = profiles::session_mounts(
         state_dir,
         sid,
         meta.config.workspace.as_deref().map(Path::new),
         &meta.config.profiles,
+        &meta.pins,
     )
     .map_err(|e| fail(e.to_string()))?;
     let mut spec = SandboxSpec::new(&sandbox.image, sid, state_label(sandbox, &mounts));
@@ -264,6 +368,10 @@ fn state_label(sandbox: &SandboxConfig, mounts: &[BindMount]) -> String {
 struct Inner {
     state_dir: PathBuf,
     sandbox: SandboxConfig,
+    /// The resolved engine-binary pin per engine.
+    pins: BTreeMap<String, String>,
+    /// The host-side engine-binary cache.
+    binaries: Arc<BinaryCache>,
     store: Arc<dyn Store>,
     hub: Arc<EventHub>,
     manager: Arc<SessionManager>,
@@ -446,6 +554,16 @@ impl Ctx {
     /// The sandbox config the core was assembled over.
     pub(crate) fn sandbox_config(&self) -> &SandboxConfig {
         &self.inner.sandbox
+    }
+
+    /// The resolved engine-binary pin per engine.
+    pub(crate) fn pins(&self) -> &BTreeMap<String, String> {
+        &self.inner.pins
+    }
+
+    /// The host-side engine-binary cache.
+    pub(crate) fn binary_cache(&self) -> &Arc<BinaryCache> {
+        &self.inner.binaries
     }
 
     /// Creates a session and starts its root agent: profiles are

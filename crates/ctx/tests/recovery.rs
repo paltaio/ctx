@@ -45,6 +45,7 @@ fn stored_meta(state: SessionState, engine_session: Option<&str>) -> SessionMeta
                 spent_usd: 0.0,
             },
         )]),
+        pins: BTreeMap::new(),
     }
 }
 

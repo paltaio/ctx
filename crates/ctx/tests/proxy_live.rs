@@ -26,6 +26,7 @@ use tokio::net::{TcpListener, UnixStream};
 #[path = "common/exec.rs"]
 mod common_exec;
 #[path = "common/http.rs"]
+#[expect(dead_code, reason = "this binary uses only the fixed-body origin")]
 mod common_http;
 #[path = "common/sandbox.rs"]
 mod common_sandbox;

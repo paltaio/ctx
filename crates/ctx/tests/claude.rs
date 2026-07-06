@@ -88,7 +88,7 @@ fn a_first_turn_builds_the_headless_exec() {
         "the minted session id is a UUID: {session}"
     );
     let expected = [
-        "claude",
+        "/ctx/engine-bin/claude/claude",
         "-p",
         "--output-format",
         "stream-json",

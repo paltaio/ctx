@@ -25,8 +25,9 @@ use crate::wire::{
     AgentReasoning, AgentText, EngineAttempt, Event, Log, ToolFinished, ToolStarted,
 };
 
-/// The claude CLI's binary name inside the sandbox image.
-const BIN: &str = "claude";
+/// The claude CLI's fixed path inside the sandbox: the pinned version's
+/// cache directory mounts read-only at `/ctx/engine-bin/claude`.
+const BIN: &str = "/ctx/engine-bin/claude/claude";
 
 /// Where the shim's net bridge proxies egress inside the sandbox.
 const PROXY_URL: &str = "http://127.0.0.1:18080";

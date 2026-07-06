@@ -1,5 +1,7 @@
 //! Typed response payloads for the requests that answer with data.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::SessionState;
@@ -30,6 +32,10 @@ pub struct SessionSummary {
     pub session: String,
     pub state: SessionState,
     pub engine: String,
+    /// The engine-binary version the session pins, per engine: the
+    /// operator's check before deleting a cached version.
+    #[serde(default)]
+    pub pins: BTreeMap<String, String>,
 }
 
 /// Successful `session.attach`: the last persisted seq at attach time.
@@ -52,13 +58,42 @@ pub struct ProfileSummary {
     pub name: String,
 }
 
-/// Successful `image.status`.
+/// Successful `image.status`: the environment image's presence and build
+/// label, plus one entry per configured engine at its resolved pin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageStatusOk {
-    pub tag: String,
+    pub image: ImageReport,
+    pub engines: Vec<EngineBinaryStatus>,
+}
+
+/// The environment image's local state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageReport {
     pub present: bool,
+    /// The image's `ctx.image.version` label value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claude_version: Option<String>,
+    pub label: Option<String>,
+}
+
+/// One engine binary's cache state at its resolved pin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineBinaryStatus {
+    pub engine: String,
+    pub version: String,
+    /// Whether the cache holds this version.
+    pub present: bool,
+}
+
+/// Successful `image.fetch`: the full resolved set, already-cached
+/// versions included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageFetchOk {
+    pub fetched: Vec<FetchedBinary>,
+}
+
+/// One engine binary the fetch resolved and ensured.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchedBinary {
+    pub engine: String,
+    pub version: String,
 }

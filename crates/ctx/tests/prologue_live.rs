@@ -99,7 +99,7 @@ struct LiveRig {
 
 async fn wire() -> LiveRig {
     build_test_image().await;
-    let (state, _profile_dir) = seed_state();
+    let (state, _profile_dir) = seed_state().await;
 
     let store = Arc::new(FsStore::open(state.path()).unwrap());
     let (runner_tx, runner_rx) = watch::channel(None::<Arc<dyn ProcessRunner>>);

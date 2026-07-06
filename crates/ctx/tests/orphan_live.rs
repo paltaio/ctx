@@ -147,7 +147,7 @@ fn a_dead_managers_session_is_orphaned_quiesced_and_resumed() {
 
 async fn start_severed_session(profile_map: &BTreeMap<String, String>) -> Severed {
     build_test_image().await;
-    let (state, _profile_dir) = seed_state();
+    let (state, _profile_dir) = seed_state().await;
     let store = Arc::new(FsStore::open(state.path()).unwrap());
     let (runner_tx, runner_rx) = watch::channel(None::<Arc<dyn ProcessRunner>>);
     let manager = Arc::new(SessionManager::new(

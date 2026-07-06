@@ -1426,7 +1426,7 @@ fn op_mode(policies: &Policies, op: &str) -> ApprovalMode {
 
 /// Installs the process-level rustls crypto provider reqwest's TLS stack
 /// requires; the client is built with no provider of its own.
-fn ensure_tls_provider() {
+pub(crate) fn ensure_tls_provider() {
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();

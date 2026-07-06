@@ -14,6 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixStream};
 
 #[path = "common/http.rs"]
+#[expect(dead_code, reason = "this binary uses only the fixed-body origin")]
 mod common_http;
 use common_http::origin;
 

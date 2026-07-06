@@ -28,6 +28,7 @@ fn meta() -> SessionMeta {
         },
         state: SessionState::Created,
         agents: BTreeMap::new(),
+        pins: BTreeMap::from([("claude".into(), "2.1.201".into())]),
     }
 }
 
@@ -131,6 +132,22 @@ fn meta_rewrite_on_state_change_is_atomic() {
 
     assert_eq!(store.read_meta("s1").unwrap(), updated);
     assert!(!tmp.path().join("sessions/s1/meta.json.tmp").exists());
+}
+
+#[test]
+fn meta_written_before_pins_existed_deserializes_with_none() {
+    let tmp = TempDir::new().unwrap();
+    let store = FsStore::open(tmp.path()).unwrap();
+    store.create_session("s1", &meta()).unwrap();
+
+    let path = tmp.path().join("sessions/s1/meta.json");
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    value.as_object_mut().unwrap().remove("pins");
+    fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+
+    let read = store.read_meta("s1").unwrap();
+    assert!(read.pins.is_empty());
+    assert_eq!(read.config, meta().config);
 }
 
 #[test]
