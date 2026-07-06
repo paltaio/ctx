@@ -611,7 +611,10 @@ async fn harness_send_cannot_reopen_a_finished_session() {
     )
     .await;
     assert_eq!(err_code(&response), "conflict");
-    assert_eq!(err_message(&response), format!("session {sid} is finished"));
+    assert_eq!(
+        err_message(&response),
+        "root agent a1 is finished; a wire session.send reopens the session"
+    );
 
     // The wire path still recovers it.
     rig.manager.send(&sid, None, "recover", true).await.unwrap();
@@ -624,6 +627,77 @@ async fn harness_send_cannot_reopen_a_finished_session() {
         })
     })
     .await;
+}
+
+#[tokio::test]
+async fn harness_send_revives_a_completed_child_and_refuses_a_terminal_one() {
+    let rig = rig(&[
+        long_turn(),
+        lines(&[final_line("worker done"), EXIT_OK.to_owned()]),
+        lines(&[final_line("fixed"), EXIT_OK.to_owned()]),
+        long_turn(),
+    ]);
+    let (sid, socket, token) = rig.start(create_spec("orchestrate")).await;
+    let spawn = |prompt: &str| {
+        rig.manager.spawn_agent(
+            &sid,
+            "a1",
+            SpawnSpec {
+                engine: "fake".to_owned(),
+                model: Some("fake-1".to_owned()),
+                effort: None,
+                prompt: prompt.to_owned(),
+            },
+        )
+    };
+    assert_eq!(spawn("implement").await.unwrap(), "a2");
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == "a2"))
+    })
+    .await;
+
+    // A helper send to the completed child revives it for a resume turn.
+    let response = call(
+        socket.clone(),
+        request(
+            "send",
+            &token,
+            json!({"agent": "a2", "text": "fix these findings"}),
+        ),
+    )
+    .await;
+    assert!(is_ok(&response), "got {response}");
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == "a2"))
+            .count()
+            == 2
+    })
+    .await;
+    let specs = rig.engine.specs();
+    assert_eq!(
+        specs.last().map(|s| s.prompt.as_str()),
+        Some("fix these findings")
+    );
+
+    // A killed child is terminal: the helper send is a conflict.
+    assert_eq!(spawn("linger").await.unwrap(), "a3");
+    let response = call(
+        socket.clone(),
+        request("stop", &token, json!({"agent": "a3"})),
+    )
+    .await;
+    assert!(is_ok(&response), "got {response}");
+    let response = call(
+        socket,
+        request("send", &token, json!({"agent": "a3", "text": "wake up"})),
+    )
+    .await;
+    assert_eq!(err_code(&response), "conflict");
+    assert_eq!(err_message(&response), "agent a3 is finished");
 }
 
 #[tokio::test]

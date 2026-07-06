@@ -52,8 +52,8 @@ pub enum SessionError {
     NotFound { sid: String },
     #[error("session {sid} is killed")]
     Killed { sid: String },
-    #[error("session {sid} is finished")]
-    Finished { sid: String },
+    #[error("root agent {agent} is finished; a wire session.send reopens the session")]
+    RootFinished { agent: String },
     #[error("no engine {engine}")]
     UnknownEngine { engine: String },
     #[error("no profile mounted for engine {engine}")]
@@ -122,7 +122,7 @@ impl SessionError {
             | Self::NotDescendant { .. }
             | Self::RootOnly => ErrorCode::Denied,
             Self::Killed { .. }
-            | Self::Finished { .. }
+            | Self::RootFinished { .. }
             | Self::AgentFinished { .. }
             | Self::NotOrphaned { .. }
             | Self::NotFinished { .. }
@@ -709,16 +709,18 @@ impl SessionManager {
     }
 
     /// Queues a user message for an agent (the root agent by default),
-    /// delivered at the agent's next turn boundary. With `reopen`, a send
-    /// to the root agent reopens a completed or failed session; reopening
-    /// belongs to wire callers, so harness sends pass false and are
-    /// refused on a finished session.
+    /// delivered at the agent's next turn boundary. A send to a
+    /// completed or failed child revives it: the message becomes the
+    /// input of a resume turn on its stored engine session. With
+    /// `reopen`, a send to the root agent reopens a completed or failed
+    /// session; reopening belongs to wire callers, so harness sends pass
+    /// false and are refused on a finished root agent.
     ///
     /// # Errors
     ///
-    /// Returns an error for a missing session or agent, a finished
-    /// non-root agent, a killed session, or a finished session without
-    /// `reopen`.
+    /// Returns an error for a missing session or agent, a killed or
+    /// cap-exceeded agent, a killed session, or a finished root agent
+    /// without `reopen`.
     pub async fn send(
         &self,
         sid: &str,

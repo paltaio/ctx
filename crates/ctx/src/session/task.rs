@@ -973,61 +973,88 @@ impl SessionTask {
     ) -> Result<(), SessionError> {
         self.guard_killed()?;
         let target = agent.unwrap_or(ROOT_AGENT);
-        if !self.agents.contains_key(target) {
+        let Some(entry) = self.agents.get(target) else {
             return Err(SessionError::AgentNotFound {
                 agent: target.to_owned(),
             });
-        }
-        let finished_session = matches!(self.state, SessionState::Completed | SessionState::Failed);
-        if finished_session && !reopen {
-            return Err(SessionError::Finished {
-                sid: self.sid.clone(),
-            });
-        }
-        if finished_session && target == ROOT_AGENT {
-            // Reopen: the root agent comes back to life with a fresh
-            // token (its old one was dropped when it finished),
-            // completion re-arms with fresh retries, and a later result
-            // supersedes the previous one.
-            self.armed = None;
-            self.invalid_submits = 0;
-            self.nudged = false;
-            let token = self.tokens.mint(&self.sid, ROOT_AGENT);
-            // A root adopted as finished carries no ladder; arm one for
-            // its second life. A ladder that already exists is kept as
-            // is, so an in-process disarmed backstop stays disarmed.
-            let rebuilt = match self.agents.get(ROOT_AGENT) {
-                Some(root) if root.ladder.is_none() => {
-                    self.build_ladder(root.engine.as_ref(), &root.model)
-                }
-                _ => None,
-            };
-            if let Some(root) = self.agents.get_mut(ROOT_AGENT) {
-                root.finished = None;
-                root.token = token;
-                if root.ladder.is_none() {
-                    root.ladder = rebuilt;
-                }
+        };
+        match entry.finished {
+            // Terminal agents never revive; the send is refused rather
+            // than queued toward an agent that can never take it.
+            Some(AgentStatus::Killed | AgentStatus::CapExceeded) => {
+                return Err(SessionError::AgentFinished {
+                    agent: target.to_owned(),
+                });
             }
-            self.set_state(SessionState::Running, "reopened by send")
+            Some(AgentStatus::Completed | AgentStatus::Failed) => {
+                // Reopening the session through its root stays wire-caller
+                // recovery; a finished child revives for any sender.
+                if target == ROOT_AGENT && !reopen {
+                    return Err(SessionError::RootFinished {
+                        agent: ROOT_AGENT.to_owned(),
+                    });
+                }
+                let reason = if target == ROOT_AGENT {
+                    "reopened by send"
+                } else {
+                    "revived by send"
+                };
+                self.revive(target, reason).await;
+            }
+            None => {}
+        }
+        if let Some(entry) = self.agents.get_mut(target) {
+            entry.queue.push_back(text);
+            self.kick.push(target.to_owned());
+        }
+        // A live agent taking work returns a finished session to running
+        // just as a revival does.
+        if matches!(self.state, SessionState::Completed | SessionState::Failed) {
+            self.set_state(SessionState::Running, "send queued to a live agent")
                 .await;
         }
-        let entry = self
-            .agents
-            .get_mut(target)
-            .ok_or_else(|| SessionError::AgentNotFound {
-                agent: target.to_owned(),
-            })?;
-        if !entry.live() {
-            return Err(SessionError::AgentFinished {
-                agent: target.to_owned(),
-            });
-        }
-        entry.queue.push_back(text);
-        self.kick.push(target.to_owned());
         self.pump().await;
         self.recompute("message queued").await;
         Ok(())
+    }
+
+    /// Brings a completed or failed agent back to life: the next queued
+    /// message becomes the input of a resume turn on its stored engine
+    /// session, with cumulative caps still binding. The agent gets a
+    /// fresh helper token (its old one was dropped when it finished);
+    /// for the root, completion re-arms with fresh retries and a later
+    /// result supersedes the previous one. A revival while the session
+    /// is completed or failed returns it to running - for a child,
+    /// without resuming the root.
+    async fn revive(&mut self, id: &str, reason: &str) {
+        if id == ROOT_AGENT {
+            self.armed = None;
+            self.invalid_submits = 0;
+            self.nudged = false;
+        }
+        let token = self.tokens.mint(&self.sid, id);
+        // An agent adopted as finished carries no ladder; arm one for
+        // its second life. A ladder that already exists is kept as is,
+        // so an in-process disarmed backstop stays disarmed.
+        let rebuilt = match self.agents.get(id) {
+            Some(agent) if agent.ladder.is_none() => {
+                self.build_ladder(agent.engine.as_ref(), &agent.model)
+            }
+            _ => None,
+        };
+        if let Some(agent) = self.agents.get_mut(id) {
+            agent.finished = None;
+            agent.token = token;
+            if agent.ladder.is_none() {
+                agent.ladder = rebuilt;
+            }
+        }
+        if matches!(self.state, SessionState::Completed | SessionState::Failed) {
+            // The transition persists the revived status with it.
+            self.set_state(SessionState::Running, reason).await;
+        } else {
+            self.sync_meta().await;
+        }
     }
 
     async fn handle_spawn(
@@ -1377,7 +1404,7 @@ impl SessionTask {
             PendingKind::Approval => format!("Answer to approval {id}: {answer}"),
             PendingKind::Callback => format!("Result of tool call {id}: {answer}"),
         };
-        self.inject(&pending.agent, message);
+        self.inject(&pending.agent, message).await;
         self.pump().await;
         self.recompute("late answer injected").await;
         Ok(PendingResolution::Injected)
@@ -1715,7 +1742,7 @@ impl SessionTask {
                     step,
                     message,
                 } => self.write_steer_state(id, path, step, &message).await,
-                Delivery::Inject(message) => self.inject(id, message),
+                Delivery::Inject(message) => self.inject(id, message).await,
             }
         }
         if let Some((window, ceiling)) = emit {
@@ -1835,7 +1862,7 @@ impl SessionTask {
             ),
         }))
         .await;
-        self.inject(id, message.to_owned());
+        self.inject(id, message.to_owned()).await;
     }
 
     /// The turn-end fallback: a step still undelivered when the agent's
@@ -1890,7 +1917,7 @@ impl SessionTask {
         let content = serde_json::json!({"step": armed_step}).to_string();
         let ack_path = paths.ack;
         let _ = tokio::task::spawn_blocking(move || std::fs::write(&ack_path, content)).await;
-        self.inject(id, message);
+        self.inject(id, message).await;
     }
 
     /// Emits the turn-end `context.usage` snapshot for an agent whose
@@ -2054,14 +2081,16 @@ impl SessionTask {
                 "Advisory lock conflict: you wrote {path}, which agent {holder} wrote earlier \
                  in this session. Coordinate with it before editing that file further."
             ),
-        );
+        )
+        .await;
         self.inject(
             &holder,
             format!(
                 "Advisory lock conflict: agent {writer} wrote {path}, which you wrote earlier \
                  in this session. Coordinate with it before editing that file further."
             ),
-        );
+        )
+        .await;
         self.pump().await;
         self.recompute("lock conflict observed").await;
     }
@@ -2128,7 +2157,7 @@ impl SessionTask {
                     // The final turn ended without a result while a schema
                     // is set: one nudge turn demands it.
                     self.nudged = true;
-                    self.inject(ROOT_AGENT, RESULT_NUDGE.to_owned());
+                    self.inject(ROOT_AGENT, RESULT_NUDGE.to_owned()).await;
                     self.pump().await;
                     self.recompute("nudging for a result").await;
                 }
@@ -2139,22 +2168,24 @@ impl SessionTask {
             }
             return;
         }
-        let (has_queue, has_pending) = {
+        let (has_queue, blocking_pending) = {
             let Some(agent) = self.agents.get(id) else {
                 return;
             };
             (
                 !agent.queue.is_empty(),
-                self.pendings.values().any(|p| p.agent == id),
+                self.pendings.values().any(|p| p.agent == id && !p.detached),
             )
         };
         if has_queue {
             self.kick.push(id.to_owned());
             self.pump().await;
             self.recompute("turn ended with queued work").await;
-        } else if has_pending {
-            // The child stays live: its answer will arrive as an
-            // injection and resume it.
+        } else if blocking_pending {
+            // A helper is still inside its blocking window; the child
+            // stays live for the answer riding that open connection. A
+            // detached wait does not hold it: the child completes, and
+            // the late answer revives it.
             self.recompute("turn ended awaiting an answer").await;
         } else {
             let summary = {
@@ -2168,7 +2199,7 @@ impl SessionTask {
             let parent = self.agents.get(id).and_then(|a| a.parent.clone());
             self.finish_agent(id, AgentStatus::Completed, None).await;
             if let Some(parent) = parent {
-                self.inject(&parent, summary);
+                self.inject(&parent, summary).await;
                 self.pump().await;
             }
             self.recompute("agent finished").await;
@@ -2355,7 +2386,8 @@ impl SessionTask {
             self.set_state(SessionState::Failed, &format!("{reason}; {reference}"))
                 .await;
         } else if let Some(parent) = parent {
-            self.inject(&parent, format!("Agent {id} failed: {detail}"));
+            self.inject(&parent, format!("Agent {id} failed: {detail}"))
+                .await;
             self.pump().await;
         }
     }
@@ -2433,7 +2465,8 @@ impl SessionTask {
             self.set_state(SessionState::Failed, &format!("root agent: {what}"))
                 .await;
         } else if let Some(parent) = parent {
-            self.inject(&parent, format!("Agent {id} exceeded its cap: {what}"));
+            self.inject(&parent, format!("Agent {id} exceeded its cap: {what}"))
+                .await;
             self.kick.push(parent);
         }
     }
@@ -2618,7 +2651,12 @@ impl SessionTask {
         }
         // A finished agent's helper token no longer authenticates.
         self.tokens.remove(&self.sid, id);
-        self.pendings.retain(|_, p| p.agent != id);
+        // A terminal agent's waits can never be answered, so they are
+        // dropped rather than left to wedge completion; a completed or
+        // failed agent keeps its waits, whose late answers revive it.
+        if matches!(status, AgentStatus::Killed | AgentStatus::CapExceeded) {
+            self.pendings.retain(|_, p| p.agent != id);
+        }
         self.emit(Event::AgentFinished(AgentFinished {
             agent_id: id.to_owned(),
             status,
@@ -2629,15 +2667,30 @@ impl SessionTask {
     }
 
     /// Queues a message for an agent's next turn boundary and kicks it.
-    fn inject(&mut self, id: &str, message: String) {
-        let Some(agent) = self.agents.get_mut(id) else {
-            return;
-        };
-        if !agent.live() {
-            return;
+    /// A completed or failed target revives first, the message becoming
+    /// the input of its resume turn; a terminal target (killed or
+    /// cap-exceeded) discards the message with a `log` event, so a dead
+    /// branch can never wedge the session.
+    async fn inject(&mut self, id: &str, message: String) {
+        match self.agents.get(id).map(|a| a.finished) {
+            None => return,
+            Some(Some(AgentStatus::Killed | AgentStatus::CapExceeded)) => {
+                self.emit(Event::Log(Log {
+                    level: "info".to_owned(),
+                    message: format!("agent {id} is terminal; injected message discarded"),
+                }))
+                .await;
+                return;
+            }
+            Some(Some(AgentStatus::Completed | AgentStatus::Failed)) => {
+                self.revive(id, "revived by injection").await;
+            }
+            Some(None) => {}
         }
-        agent.queue.push_back(message);
-        self.kick.push(id.to_owned());
+        if let Some(agent) = self.agents.get_mut(id) {
+            agent.queue.push_back(message);
+            self.kick.push(id.to_owned());
+        }
     }
 
     fn cancel_all_turns(&mut self) {
@@ -2654,7 +2707,10 @@ impl SessionTask {
     /// Re-derives the fluid state (`running`, `waiting_input`, `suspended`)
     /// from what is outstanding, and emits the transition if it changed.
     /// Terminal-ish states (completed, failed, killed) move only through
-    /// explicit transitions.
+    /// explicit transitions - except that a session driven back to
+    /// running by a child revival settles into the root's recorded
+    /// outcome once the revived subtree goes quiet without reaching the
+    /// root (its summary was discarded at a terminal parent).
     async fn recompute(&mut self, reason: &str) {
         let next = match self.state {
             SessionState::Killed | SessionState::Completed | SessionState::Failed => None,
@@ -2663,10 +2719,18 @@ impl SessionTask {
                     Some(SessionState::WaitingInput)
                 } else if self.agents.values().any(|a| a.running.is_some()) {
                     Some(SessionState::Running)
-                } else if self.pendings.is_empty() {
+                } else if !self.pendings.is_empty() {
+                    Some(SessionState::Suspended)
+                } else if self.agents.values().any(|a| !a.queue.is_empty()) {
                     None
                 } else {
-                    Some(SessionState::Suspended)
+                    match self.agents.get(ROOT_AGENT).and_then(|a| a.finished) {
+                        Some(AgentStatus::Completed) => Some(SessionState::Completed),
+                        Some(AgentStatus::Failed | AgentStatus::CapExceeded) => {
+                            Some(SessionState::Failed)
+                        }
+                        _ => None,
+                    }
                 }
             }
         };

@@ -43,6 +43,8 @@ pub struct Config {
     pub defaults: SessionDefaults,
     /// Egress settings.
     pub egress: EgressConfig,
+    /// `ctx loop` defaults.
+    pub r#loop: LoopConfig,
 }
 
 impl Config {
@@ -137,6 +139,54 @@ pub struct EgressConfig {
     pub extra_allow: Vec<String>,
 }
 
+/// `ctx loop` defaults (`[loop]`), mirroring the loop flags; a flag
+/// overrides its config twin.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LoopConfig {
+    /// The ledger file, relative to the workspace root.
+    pub ledger: Option<String>,
+    /// A file replacing the built-in orchestration prompt wholesale.
+    pub prompt_file: Option<PathBuf>,
+    /// The engine every loop agent runs on.
+    pub engine: Option<String>,
+    /// The model workers and reviewers are spawned on.
+    pub worker_model: Option<String>,
+    /// The root orchestrator's model.
+    pub orchestrator_model: Option<String>,
+    /// The credential profile the loop's sessions use.
+    pub profile: Option<String>,
+    /// An optional target; the loop stops once the orchestrator reports
+    /// it reached.
+    pub until: Option<String>,
+    /// The most iterations the loop runs; absent means unbounded.
+    pub max_iterations: Option<u64>,
+    /// The cumulative spend cap across iterations.
+    pub max_budget_usd: Option<f64>,
+    /// Per-iteration session overrides of `[defaults]`.
+    pub session: LoopSessionConfig,
+}
+
+/// Per-iteration session overrides (`[loop.session]`): each set field
+/// replaces its `[defaults]` counterpart in the loop's sessions.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LoopSessionConfig {
+    pub max_depth: Option<u32>,
+    pub max_live_agents: Option<u32>,
+    pub max_total_spawns: Option<u32>,
+    pub max_turns_per_agent: Option<u32>,
+    pub max_budget_usd: Option<f64>,
+    pub max_result_retries: Option<u32>,
+    pub question: Option<crate::wire::QuestionPolicy>,
+    pub approval: Option<crate::wire::ApprovalPolicy>,
+    pub rate_limit: Option<crate::wire::RateLimitPolicy>,
+    pub engine_death: Option<crate::wire::EngineDeathPolicy>,
+    pub context_budget: Option<crate::wire::ContextBudgetPolicy>,
+    pub tool_timeout_s: Option<u64>,
+    pub callback_grace_s: Option<u64>,
+}
+
 /// Expands a leading `~` component against `HOME`; paths without one (or
 /// with `HOME` unset) pass through unchanged.
 fn expand_home(path: PathBuf) -> PathBuf {
@@ -224,6 +274,35 @@ mod tests {
             off.defaults.policies.context_budget,
             Some(ContextBudgetPolicy::Off)
         );
+    }
+
+    #[test]
+    fn the_loop_tables_parse() {
+        let config: Config = toml::from_str(
+            r#"
+            [loop]
+            orchestrator_model = "fable"
+            worker_model = "opus"
+            ledger = "TASKS.md"
+            max_iterations = 12
+            max_budget_usd = 3.5
+            [loop.session]
+            max_turns_per_agent = 80
+            question = { block_s = 60 }
+            "#,
+        )
+        .unwrap();
+        let lp = &config.r#loop;
+        assert_eq!(lp.orchestrator_model.as_deref(), Some("fable"));
+        assert_eq!(lp.worker_model.as_deref(), Some("opus"));
+        assert_eq!(lp.ledger.as_deref(), Some("TASKS.md"));
+        assert_eq!(lp.max_iterations, Some(12));
+        assert_eq!(lp.max_budget_usd, Some(3.5));
+        assert_eq!(lp.session.max_turns_per_agent, Some(80));
+        assert_eq!(lp.session.question.as_ref().unwrap().block_s, 60);
+        assert_eq!(lp.session.max_depth, None);
+
+        assert!(toml::from_str::<Config>("[loop]\nworker_mdoel = \"opus\"").is_err());
     }
 
     #[test]

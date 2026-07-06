@@ -120,6 +120,9 @@ impl CtxBuilder {
             engines: engine_configs,
             defaults,
             egress,
+            // The loop table configures the `ctx loop` driver, not the
+            // core.
+            r#loop: _,
         } = self.config;
         if state_dir.as_os_str().is_empty() {
             return Err(CtxError::Config {

@@ -12,9 +12,33 @@ use ctx::server::Server;
 use ctx::session::{IdleReaper, ReaperConfig};
 use ctx::wire::error_chain;
 
+mod loop_cmd;
+
+#[cfg(test)]
+#[path = "../tests/common/driver.rs"]
+#[expect(dead_code, reason = "the loop tests use only part of the scaffold")]
+#[expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
+mod common_driver;
+#[cfg(test)]
+#[path = "../tests/common/fake.rs"]
+#[expect(dead_code, reason = "the loop tests use only part of the scaffold")]
+#[expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
+mod common_fake;
+#[cfg(test)]
+#[path = "../tests/common/helper.rs"]
+#[expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
+mod common_helper;
+#[cfg(test)]
+#[path = "../tests/common/workspace.rs"]
+#[expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
+mod common_workspace;
+
 const USAGE: &str =
     "usage: ctx serve --socket PATH [--state-dir PATH] [--config PATH] [--reattach-all]
        ctx stdio [--state-dir PATH] [--config PATH]
+       ctx loop --workspace PATH [--ledger RUNBOOK.md] [--prompt-file F] [--engine E]
+                [--model M] [--orchestrator-model M] [--profile P] [--until TEXT]
+                [--max-iterations N] [--max-budget-usd X] [--state-dir D] [--config F] [-v]
        ctx image build [--tag TAG] [--shim PATH] [--context DIR]
        ctx image fetch [--engine ENGINE] [--version VERSION] [--state-dir PATH] [--config PATH]
        ctx image status [--tag TAG] [--state-dir PATH] [--config PATH]";
@@ -44,6 +68,7 @@ enum Cmd {
         state_dir: Option<PathBuf>,
         config: Option<PathBuf>,
     },
+    Loop(loop_cmd::LoopArgs),
 }
 
 fn main() -> ExitCode {
@@ -60,11 +85,17 @@ fn main() -> ExitCode {
         Err(message) => {
             eprintln!("ctx: {message}");
             eprintln!("{USAGE}");
-            return ExitCode::from(2);
+            // Bad loop flags are a loop driver error, exiting 1.
+            let code = if args.first().is_some_and(|a| a == "loop") {
+                1
+            } else {
+                2
+            };
+            return ExitCode::from(code);
         }
     };
     match run(cmd) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code),
         Err(e) => {
             eprintln!("ctx: {}", error_chain(e.as_ref()));
             ExitCode::FAILURE
@@ -76,6 +107,7 @@ fn parse(args: &[String]) -> Result<Cmd, String> {
     let (command, rest) = args.split_first().ok_or("missing command")?;
     match command.as_str() {
         "serve" | "stdio" => parse_daemon(command, rest),
+        "loop" => Ok(Cmd::Loop(loop_cmd::parse(rest)?)),
         "image" => parse_image(rest),
         other => Err(format!("unknown command {other:?}")),
     }
@@ -237,8 +269,9 @@ fn load_config(
 }
 
 #[tokio::main]
-async fn run(cmd: Cmd) -> Result<(), Box<dyn std::error::Error>> {
+async fn run(cmd: Cmd) -> Result<u8, Box<dyn std::error::Error>> {
     match cmd {
+        Cmd::Loop(args) => return loop_cmd::run(args).await,
         Cmd::Serve {
             socket,
             state_dir,
@@ -332,5 +365,5 @@ async fn run(cmd: Cmd) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    Ok(())
+    Ok(0)
 }

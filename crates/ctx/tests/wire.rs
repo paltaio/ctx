@@ -191,6 +191,10 @@ fn caps_defaults_fill_missing_fields() {
     assert_eq!(death.resume_attempts, 2);
     let question: QuestionPolicy = serde_json::from_value(json!({})).unwrap();
     assert_eq!(question.block_s, 120);
+    let approval: ApprovalPolicy = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(approval.block_s, 120);
+    assert_eq!(approval.on_timeout, ApprovalTimeout::Deny);
+    assert_eq!(ApprovalPolicy::default().on_timeout, ApprovalTimeout::Deny);
 }
 
 #[test]
