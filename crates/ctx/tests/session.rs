@@ -270,11 +270,13 @@ async fn armed_completion_ends_the_session_and_kills_live_descendants() {
         lines(&[sleep_line(400), final_line("submitted"), EXIT_OK.to_owned()]),
         lines(&[sleep_line(30_000), EXIT_OK.to_owned()]),
     ]);
-    let sid = rig
-        .manager
-        .create_session(create_spec("produce a result"))
-        .await
-        .unwrap();
+    let mut spec = create_spec("produce a result");
+    spec.result_schema = Some(json!({
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}},
+        "required": ["ok"],
+    }));
+    let sid = rig.manager.create_session(spec).await.unwrap();
     wait_state(&rig.store, &sid, SessionState::Running).await;
     rig.manager
         .spawn_agent(
@@ -290,7 +292,7 @@ async fn armed_completion_ends_the_session_and_kills_live_descendants() {
         .await
         .unwrap();
     rig.manager
-        .arm_completion(&sid, Some(json!({"ok": true})))
+        .submit_result(&sid, "a1", json!({"ok": true}))
         .await
         .unwrap();
 

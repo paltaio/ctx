@@ -87,10 +87,6 @@ pub(super) enum Cmd {
     Close {
         reply: Reply<()>,
     },
-    Arm {
-        structured: Option<Value>,
-        reply: Reply<()>,
-    },
     SubmitResult {
         agent: String,
         payload: Value,
@@ -693,10 +689,6 @@ impl SessionTask {
                 let result = self.handle_close();
                 let _ = reply.send(result);
             }
-            Cmd::Arm { structured, reply } => {
-                let result = self.handle_arm(structured);
-                let _ = reply.send(result);
-            }
             Cmd::SubmitResult {
                 agent,
                 payload,
@@ -1000,15 +992,6 @@ impl SessionTask {
             });
         }
         self.closed = true;
-        Ok(())
-    }
-
-    fn handle_arm(&mut self, structured: Option<Value>) -> Result<(), SessionError> {
-        self.guard_killed()?;
-        self.armed = Some(ArmedResult {
-            structured,
-            text: None,
-        });
         Ok(())
     }
 

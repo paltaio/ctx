@@ -28,9 +28,9 @@ use serde_json::Value;
 
 use super::{
     AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx, LoginFlow,
-    ModelInfo, Profile, Sandbox, TurnOutcome, TurnParser, TurnSpec, UsageInfo,
+    ModelInfo, Profile, Sandbox, TurnOutcome, TurnParser, TurnSpec, UsageInfo, degraded,
 };
-use crate::wire::{Event, Log};
+use crate::wire::Event;
 
 /// The environment variable the fake engine CLI reads its inline script
 /// from.
@@ -175,11 +175,4 @@ impl TurnParser for FakeParser {
     fn finish(self: Box<Self>) -> TurnOutcome {
         self.outcome
     }
-}
-
-fn degraded(line: &str) -> Event {
-    Event::Log(Log {
-        level: "warn".to_owned(),
-        message: format!("unrecognized engine output: {line}"),
-    })
 }

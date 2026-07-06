@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use crate::engine::Profile;
 use crate::sandbox::{BindMount, MountMode};
-use crate::store::{ENGINE_DIR, RUN_DIR, SESSIONS_DIR, WORKSPACE_DIR};
+use crate::store::{ENGINE_DIR, RUN_DIR, SESSIONS_DIR, WORKSPACE_DIR, valid_name};
 
 /// The profiles root under the state directory, sibling of `sessions/`.
 const PROFILES_DIR: &str = "profiles";
@@ -268,7 +268,7 @@ fn engine_state_mount(engine: &str) -> String {
 }
 
 fn check_name(name: &str) -> Result<(), ProfileError> {
-    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+    if !valid_name(name) {
         return Err(ProfileError::InvalidName {
             name: name.to_owned(),
         });

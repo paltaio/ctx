@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::sandbox::{ExecHandle, SandboxError};
-use crate::wire::Event;
+use crate::wire::{Event, Log};
 
 pub mod claude;
 #[doc(hidden)]
@@ -279,6 +279,15 @@ pub struct UsageInfo {
 pub struct HealthReport {
     pub ok: bool,
     pub detail: Option<String>,
+}
+
+/// The [`Event::Log`] an unrecognized engine output line degrades to,
+/// per the [`TurnParser`] degradation rule.
+pub(crate) fn degraded(line: &str) -> Event {
+    Event::Log(Log {
+        level: "warn".to_owned(),
+        message: format!("unrecognized engine output: {line}"),
+    })
 }
 
 /// Formats a unix timestamp as an RFC 3339 UTC instant, the shape the

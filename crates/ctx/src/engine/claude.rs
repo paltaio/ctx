@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 use super::{
     AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx, LoginFlow,
     ModelInfo, Profile, RateLimitSignal, Sandbox, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
-    TurnUsage, UsageInfo, rfc3339_utc,
+    TurnUsage, UsageInfo, degraded, rfc3339_utc,
 };
 use crate::wire::{
     AgentReasoning, AgentText, EngineAttempt, Event, Log, ToolFinished, ToolStarted,
@@ -598,11 +598,4 @@ pub fn uuid_v4() -> String {
         &hex[16..20],
         &hex[20..32]
     )
-}
-
-fn degraded(line: &str) -> Event {
-    Event::Log(Log {
-        level: "warn".to_owned(),
-        message: format!("unrecognized engine output: {line}"),
-    })
 }

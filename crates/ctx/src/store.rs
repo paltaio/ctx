@@ -447,8 +447,14 @@ impl Store for FsStore {
     }
 }
 
+/// Whether a name is safe as a single path component: nonempty, not a
+/// dot dir, and free of separators.
+pub(crate) fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\'])
+}
+
 fn check_name(name: &str) -> Result<(), StoreError> {
-    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+    if !valid_name(name) {
         return Err(StoreError::InvalidName {
             name: name.to_owned(),
         });

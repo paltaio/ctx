@@ -662,22 +662,6 @@ impl SessionManager {
         Ok(())
     }
 
-    /// Arms completion: the session completes when the root turn ends,
-    /// terminating any live descendants. The typed-results layer calls
-    /// this after validating a submitted result.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for a missing or killed session.
-    pub async fn arm_completion(
-        &self,
-        sid: &str,
-        structured: Option<Value>,
-    ) -> Result<(), SessionError> {
-        self.command(sid, |reply| Cmd::Arm { structured, reply })
-            .await
-    }
-
     /// Submits the root agent's typed result. With a session result
     /// schema, the payload is validated against it: a valid submit arms
     /// completion, an invalid one counts a retry and errors with the
