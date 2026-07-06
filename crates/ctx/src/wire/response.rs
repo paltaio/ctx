@@ -11,6 +11,13 @@ pub struct HelloOk {
     pub build: String,
 }
 
+/// Successful `session.create`: the new session's id. The session's
+/// event stream follows from seq 0, as after an attach.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCreateOk {
+    pub session: String,
+}
+
 /// Successful `session.list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionListOk {
@@ -30,4 +37,28 @@ pub struct SessionSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionAttachOk {
     pub last_seq: u64,
+}
+
+/// Successful `profile.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileListOk {
+    pub profiles: Vec<ProfileSummary>,
+}
+
+/// One profile row in a `profile.list` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSummary {
+    pub engine: String,
+    pub name: String,
+}
+
+/// Successful `image.status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageStatusOk {
+    pub tag: String,
+    pub present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_version: Option<String>,
 }

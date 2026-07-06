@@ -6,21 +6,29 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
+use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
+use crate::api::{Ctx, CtxError};
+use crate::harness::AnswerError;
+use crate::image::{BuildRequest, ImageBuilder, ImageError, StatusReport};
+use crate::profiles::{self, ProfileError};
+use crate::session::SessionError;
 use crate::store::{Store, StoreError};
 use crate::wire::{
     ErrorCode, EventFrame, Frame, FrameCodec, FrameReader, FrameWriter, FramingError, Hello,
-    HelloOk, PROTO_VERSION, ReqFrame, Request, ResFrame, SessionAttach, SessionAttachOk,
-    SessionListOk, SessionSummary,
+    HelloOk, ImageStatusOk, PROTO_VERSION, ProfileListOk, ProfileSummary, ReqFrame, Request,
+    ResFrame, SessionAttach, SessionAttachOk, SessionCreate, SessionCreateOk, SessionListOk,
+    SessionSummary, ToolSpec,
 };
 
 mod hub;
@@ -30,6 +38,14 @@ pub use hub::{EventHub, Subscription};
 /// Time connections get to finish in-flight writes after shutdown before
 /// they are aborted.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+/// The wire type of `tool.callback` event frames, which reach only the
+/// connection owning the tool.
+const TOOL_CALLBACK_TYPE: &str = "tool.callback";
+
+/// Mints per-connection tool-owner ids. Process-wide, so owners stay
+/// unique even across servers sharing one core.
+static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 
 /// A server-level failure. Per-connection failures end that connection and
 /// are not fatal to the daemon.
@@ -49,27 +65,46 @@ pub enum ServeError {
     Transport(#[from] FramingError),
 }
 
-/// The wire server: routes requests against the store and streams session
-/// events to attached connections.
+/// The wire server: routes requests against the embedded core and the
+/// store, and streams session events to attached connections.
 #[derive(Clone)]
 pub struct Server {
     store: Arc<dyn Store>,
     hub: Arc<EventHub>,
+    /// The embedded core behind session, answer, tool, image, and
+    /// profile requests; a store-only server answers those with
+    /// `unsupported`.
+    core: Option<Ctx>,
     cancel: CancellationToken,
 }
 
 impl Server {
-    /// Builds a server over a store, with its own hub.
+    /// Builds a store-only server over a store, with its own hub: list,
+    /// attach, and detach answer from the persisted log; requests that
+    /// need a live core answer `unsupported`.
     pub fn new(store: Arc<dyn Store>) -> Self {
         Self::with_hub(store, Arc::new(EventHub::default()))
     }
 
-    /// Builds a server publishing through an existing hub, so live events
-    /// from a session manager sharing that hub reach attached callers.
+    /// Builds a store-only server publishing through an existing hub, so
+    /// live events from a session manager sharing that hub reach attached
+    /// callers.
     pub fn with_hub(store: Arc<dyn Store>, hub: Arc<EventHub>) -> Self {
         Self {
             store,
             hub,
+            core: None,
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    /// Builds a server routing the full request surface against an
+    /// embedded core, over the core's store and hub.
+    pub fn with_core(core: &Ctx) -> Self {
+        Self {
+            store: core.store(),
+            hub: core.hub(),
+            core: Some(core.clone()),
             cancel: CancellationToken::new(),
         }
     }
@@ -205,9 +240,11 @@ impl Server {
         // all writes happen here, after the responses they must follow.
         let (live_tx, mut live_rx) = mpsc::channel::<LiveItem>(64);
         let mut conn = Connection {
+            owner: format!("conn{}", NEXT_OWNER.fetch_add(1, Ordering::Relaxed)),
             live_tx,
             attached: HashMap::new(),
             next_generation: 0,
+            registered_tools: false,
         };
         let result = loop {
             tokio::select! {
@@ -240,6 +277,7 @@ impl Server {
                             .attached
                             .get(&frame.sid)
                             .is_some_and(|a| a.generation == generation)
+                            && self.frame_visible(&conn.owner, &frame)
                             && let Err(e) = sink.send(&Frame::Event(frame)).await
                         {
                             break Err(ServeError::Transport(e));
@@ -263,10 +301,35 @@ impl Server {
                 },
             }
         };
+        // A dropped tool owner's pending callbacks run on the grace clock
+        // until the tools are re-registered from a new connection.
+        if conn.registered_tools
+            && let Some(core) = &self.core
+        {
+            core.harness().mark_owner_gone(&conn.owner);
+        }
         for attached in conn.attached.into_values() {
             attached.forwarder.abort();
         }
         result
+    }
+
+    /// Whether a frame may reach this connection: `tool.callback` events
+    /// are delivered only to the connection owning the tool; every other
+    /// event flows to every attached connection.
+    fn frame_visible(&self, owner: &str, frame: &EventFrame) -> bool {
+        if frame.r#type != TOOL_CALLBACK_TYPE {
+            return true;
+        }
+        let Some(core) = &self.core else {
+            return false;
+        };
+        frame
+            .data
+            .get("tool")
+            .and_then(Value::as_str)
+            .and_then(|tool| core.harness().tool_owner(&frame.sid, tool))
+            .is_some_and(|tool_owner| tool_owner == owner)
     }
 
     /// Handles the mandatory first frame. Returns whether version 1 was
@@ -333,6 +396,14 @@ impl Server {
                 let res = hello_res(&id, &hello);
                 sink.send(&Frame::Res(res)).await?;
             }
+            Request::SessionCreate(spec) => {
+                if let Some(core) = &self.core {
+                    self.create(core, &id, *spec, sink, conn).await?;
+                } else {
+                    let res = ResFrame::error(&id, ErrorCode::Unsupported, "not implemented");
+                    sink.send(&Frame::Res(res)).await?;
+                }
+            }
             Request::SessionList(list) => {
                 if list.filter.is_some() {
                     // No filter shape exists in the contract yet.
@@ -380,12 +451,149 @@ impl Server {
                 sink.send(&Frame::Res(ResFrame::ok_empty(&id))).await?;
                 self.cancel.cancel();
             }
-            _ => {
-                let res = ResFrame::error(id, ErrorCode::Unsupported, "not implemented");
+            request => {
+                let res = match &self.core {
+                    Some(core) => self.answer_core(core, &id, request, conn).await,
+                    None => ResFrame::error(&id, ErrorCode::Unsupported, "not implemented"),
+                };
                 sink.send(&Frame::Res(res)).await?;
             }
         }
         Ok(())
+    }
+
+    /// Creates a session through the core and streams its events to the
+    /// creating connection, as an attach from seq 0 would, with no
+    /// separate attach.
+    async fn create<W>(
+        &self,
+        core: &Ctx,
+        id: &str,
+        spec: SessionCreate,
+        sink: &mut FrameWriter<W>,
+        conn: &mut Connection,
+    ) -> Result<(), ServeError>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        let session = match core.create_session(spec).await {
+            Ok(session) => session,
+            Err(e) => return Ok(sink.send(&Frame::Res(ctx_res(id, &e))).await?),
+        };
+        let sid = session.id().to_owned();
+        let res = ok_res(
+            id,
+            &SessionCreateOk {
+                session: sid.clone(),
+            },
+        );
+        sink.send(&Frame::Res(res)).await?;
+        match self.begin_stream(conn, &sid, 0).await {
+            Ok(start) => self.stream_events(sid, 0, start, sink, conn).await,
+            Err(failure) => {
+                tracing::warn!(
+                    sid,
+                    error = %error_message(&failure),
+                    "created session's event stream failed"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Answers a core-backed request that replies with a single frame;
+    /// the streaming requests are handled in
+    /// [`Server::handle_request`] directly.
+    async fn answer_core(
+        &self,
+        core: &Ctx,
+        id: &str,
+        request: Request,
+        conn: &mut Connection,
+    ) -> ResFrame {
+        match request {
+            Request::SessionSend(send) => {
+                match send_routed(core, &send.session, send.agent.as_deref(), &send.text).await {
+                    Ok(()) => ResFrame::ok_empty(id),
+                    Err(e) => ctx_res(id, &e),
+                }
+            }
+            Request::SessionKill(kill) => match kill_routed(core, &kill.session).await {
+                Ok(()) => ResFrame::ok_empty(id),
+                Err(e) => ctx_res(id, &e),
+            },
+            Request::SessionDelete(delete) => match core.delete_session(&delete.session).await {
+                Ok(()) => ResFrame::ok_empty(id),
+                Err(e) => ctx_res(id, &e),
+            },
+            Request::ImageBuild(_) => image_build_res(core, id).await,
+            Request::ImageStatus(_) => image_status_res(core, id).await,
+            Request::QuestionAnswer(answer) => {
+                let text = match &answer.answer {
+                    Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                };
+                let result = core
+                    .harness()
+                    .answer_question(&answer.question_id, &text)
+                    .await;
+                answer_res(id, result.map(|_| ()))
+            }
+            Request::ApprovalAnswer(answer) => {
+                let result = core.harness().answer_approval(
+                    &answer.approval_id,
+                    answer.allow,
+                    answer.reason.as_deref(),
+                );
+                answer_res(id, result)
+            }
+            Request::ToolRegister(register) => {
+                let result =
+                    register_routed(core, &register.session, &conn.owner, register.tools).await;
+                match result {
+                    Ok(()) => {
+                        // A returning owner's re-register cancels grace
+                        // clocks on its pending callbacks.
+                        core.harness().owner_returned(&conn.owner);
+                        conn.registered_tools = true;
+                        ResFrame::ok_empty(id)
+                    }
+                    Err(e) => ctx_res(id, &e),
+                }
+            }
+            Request::ToolResult(result) => {
+                let Some(sid) = core.harness().callback_session(&result.call_id) else {
+                    return ResFrame::error(
+                        id,
+                        ErrorCode::NotFound,
+                        format!("no pending call {}", result.call_id),
+                    );
+                };
+                // A result is accepted from any connection attached to
+                // the call's session, not just the tool's owner.
+                if !conn.attached.contains_key(&sid) {
+                    return ResFrame::error(
+                        id,
+                        ErrorCode::Denied,
+                        "not attached to the call's session",
+                    );
+                }
+                let outcome = match (result.result, result.error) {
+                    (_, Some(error)) => Err(error),
+                    (value, None) => Ok(value.unwrap_or(Value::Null)),
+                };
+                let applied = core.harness().tool_result(&result.call_id, outcome).await;
+                answer_res(id, applied.map(|_| ()))
+            }
+            Request::ProfileList(list) => profile_list_res(core, id, list.engine).await,
+            Request::ProfileDelete(delete) => {
+                profile_delete_res(core, id, delete.engine, delete.name).await
+            }
+            // The engine management family (engine.* and login.input) has
+            // no host-side implementation yet; the server answers every
+            // operation in it with unsupported.
+            _ => ResFrame::error(id, ErrorCode::Unsupported, "not implemented"),
+        }
     }
 
     /// Attaches the connection to a session with no gap and no duplicate
@@ -403,34 +611,76 @@ impl Server {
         W: AsyncWrite + Unpin,
     {
         let SessionAttach { session, after_seq } = attach;
-        // A previous forwarder for this session goes first, so anything it
-        // still queues carries a stale generation and is dropped at the
-        // write site instead of trailing the new backfill.
-        if let Some(previous) = conn.attached.remove(&session) {
+        let start = match self.begin_stream(conn, &session, after_seq).await {
+            Ok(start) => start,
+            Err(failure) => return Ok(sink.send(&Frame::Res(failure.into_res(id))).await?),
+        };
+        let res = ok_res(
+            id,
+            &SessionAttachOk {
+                last_seq: start.last_seq,
+            },
+        );
+        sink.send(&Frame::Res(res)).await?;
+        self.stream_events(session, after_seq, start, sink, conn)
+            .await
+    }
+
+    /// Opens an attach-like stream: any previous forwarder for the
+    /// session goes first (so anything it still queues carries a stale
+    /// generation and is dropped at the write site), then subscribe, then
+    /// read the backfill from the store.
+    async fn begin_stream(
+        &self,
+        conn: &mut Connection,
+        session: &str,
+        after_seq: u64,
+    ) -> Result<StreamStart, StoreFailure> {
+        if let Some(previous) = conn.attached.remove(session) {
             previous.forwarder.abort();
         }
-        let sub = self.hub.subscribe(&session);
+        let sub = self.hub.subscribe(session);
         let store = Arc::clone(&self.store);
-        let sid = session.clone();
-        let loaded = run_store(move || {
+        let sid = session.to_owned();
+        let (last, backfill) = run_store(move || {
             let last = store.last_seq(&sid)?;
             let backfill = store.events_after(&sid, after_seq)?;
             Ok((last, backfill))
         })
-        .await;
-        let (last, backfill) = match loaded {
-            Ok(loaded) => loaded,
-            Err(failure) => return Ok(sink.send(&Frame::Res(failure.into_res(id))).await?),
-        };
+        .await?;
         // Events may land between the two reads above; the backfill then
         // carries them, so its tail is the freshest persisted seq.
         let last_seq = backfill.last().map_or(last, |frame| frame.seq);
-        let threshold = after_seq.max(last_seq);
+        Ok(StreamStart {
+            sub,
+            backfill,
+            last_seq,
+        })
+    }
 
-        sink.send(&Frame::Res(ok_res(id, &SessionAttachOk { last_seq })))
-            .await?;
+    /// Writes an opened stream's backfill and hands its subscription to a
+    /// forwarder, so live frames follow with no gap and no duplicate.
+    async fn stream_events<W>(
+        &self,
+        session: String,
+        after_seq: u64,
+        start: StreamStart,
+        sink: &mut FrameWriter<W>,
+        conn: &mut Connection,
+    ) -> Result<(), ServeError>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        let StreamStart {
+            sub,
+            backfill,
+            last_seq,
+        } = start;
+        let threshold = after_seq.max(last_seq);
         for frame in backfill {
-            sink.send(&Frame::Event(frame)).await?;
+            if self.frame_visible(&conn.owner, &frame) {
+                sink.send(&Frame::Event(frame)).await?;
+            }
         }
         let generation = conn.next_generation;
         conn.next_generation += 1;
@@ -453,12 +703,239 @@ impl Server {
     }
 }
 
+/// An opened attach-like stream: the live subscription, the persisted
+/// backfill, and the seq the caller is complete through after it.
+struct StreamStart {
+    sub: Subscription,
+    backfill: Vec<EventFrame>,
+    last_seq: u64,
+}
+
+/// Routes a wire send: a session with a live task takes it directly; a
+/// stored session without one (orphaned, or written by an earlier
+/// process) is adopted first - quiesced, re-tasked, sockets re-bound -
+/// and then sent to.
+async fn send_routed(
+    core: &Ctx,
+    sid: &str,
+    agent: Option<&str>,
+    text: &str,
+) -> Result<(), CtxError> {
+    let manager = core.manager();
+    match manager.send(sid, agent, text, true).await {
+        Err(SessionError::NotFound { .. }) => {
+            core.adopt_session(sid).await?;
+            Ok(manager.send(sid, agent, text, true).await?)
+        }
+        result => Ok(result?),
+    }
+}
+
+/// Routes a wire tool registration: a session with a live task takes it
+/// directly; a stored session without one is adopted first, so the
+/// reattach handshake can re-register tools before the resuming send.
+async fn register_routed(
+    core: &Ctx,
+    sid: &str,
+    owner: &str,
+    tools: Vec<ToolSpec>,
+) -> Result<(), CtxError> {
+    let harness = core.harness();
+    match harness.register_tools(sid, owner, tools.clone()).await {
+        Err(SessionError::NotFound { .. }) => {
+            core.adopt_session(sid).await?;
+            Ok(harness.register_tools(sid, owner, tools).await?)
+        }
+        result => Ok(result?),
+    }
+}
+
+/// Routes a wire kill through the crate teardown; a stored session
+/// without a live task is adopted first so the same teardown runs, and
+/// one already killed is a no-op.
+async fn kill_routed(core: &Ctx, sid: &str) -> Result<(), CtxError> {
+    let session = core.session(sid).await?;
+    match session.kill().await {
+        Err(CtxError::Session(SessionError::NotFound { .. })) => {
+            match core.adopt_session(sid).await {
+                Ok(()) => session.kill().await,
+                Err(CtxError::Session(SessionError::Killed { .. })) => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+        result => result,
+    }
+}
+
+/// The build-context directory under the state dir the wire `image.build`
+/// reads, holding the Dockerfile and the shim binary.
+const IMAGE_CONTEXT_DIR: &str = "image";
+
+/// Connects an image builder to the core's configured Docker endpoint.
+fn image_builder(core: &Ctx) -> Result<ImageBuilder, ImageError> {
+    let host = &core.sandbox_config().docker_host;
+    if host.is_empty() {
+        ImageBuilder::connect()
+    } else {
+        ImageBuilder::connect_host(host)
+    }
+}
+
+/// Builds the sandbox image from the state directory's build context,
+/// tagged as the configured sandbox image; daemon progress lines go to
+/// the debug log, and the response waits for the build.
+async fn image_build_res(core: &Ctx, id: &str) -> ResFrame {
+    let context_dir = core.state_dir().join(IMAGE_CONTEXT_DIR);
+    let present = tokio::fs::metadata(&context_dir)
+        .await
+        .is_ok_and(|meta| meta.is_dir());
+    if !present {
+        return ResFrame::error(
+            id,
+            ErrorCode::Sandbox,
+            format!("no image build context at {}", context_dir.display()),
+        );
+    }
+    let request = BuildRequest {
+        tag: core.sandbox_config().image.clone(),
+        shim: context_dir.join(crate::image::SHIM_ENTRY),
+        context_dir,
+    };
+    let build = async {
+        image_builder(core)?
+            .build(&request, |line| {
+                tracing::debug!(line, "image build");
+            })
+            .await
+    };
+    match build.await {
+        Ok(()) => ResFrame::ok_empty(id),
+        Err(e) => ResFrame::error(id, ErrorCode::Sandbox, error_message(&e)),
+    }
+}
+
+/// Inspects the configured sandbox image tag.
+async fn image_status_res(core: &Ctx, id: &str) -> ResFrame {
+    let tag = core.sandbox_config().image.clone();
+    let status = async { image_builder(core)?.status(&tag).await };
+    match status.await {
+        Ok(StatusReport {
+            present,
+            id: image_id,
+            claude_version,
+        }) => ok_res(
+            id,
+            &ImageStatusOk {
+                tag,
+                present,
+                id: image_id,
+                claude_version,
+            },
+        ),
+        Err(e) => ResFrame::error(id, ErrorCode::Sandbox, error_message(&e)),
+    }
+}
+
+/// Lists materialized profiles.
+async fn profile_list_res(core: &Ctx, id: &str, engine: Option<String>) -> ResFrame {
+    let state_dir = core.state_dir().to_owned();
+    let joined =
+        tokio::task::spawn_blocking(move || profiles::list(&state_dir, engine.as_deref())).await;
+    match joined {
+        Ok(Ok(profiles)) => ok_res(
+            id,
+            &ProfileListOk {
+                profiles: profiles
+                    .into_iter()
+                    .map(|(engine, name)| ProfileSummary { engine, name })
+                    .collect(),
+            },
+        ),
+        Ok(Err(e)) => ResFrame::error(id, profile_code(&e), error_message(&e)),
+        Err(_) => ResFrame::error(id, ErrorCode::Internal, "profile task failed"),
+    }
+}
+
+/// Deletes one profile.
+async fn profile_delete_res(core: &Ctx, id: &str, engine: String, name: String) -> ResFrame {
+    let state_dir = core.state_dir().to_owned();
+    let joined =
+        tokio::task::spawn_blocking(move || profiles::delete(&state_dir, &engine, &name)).await;
+    match joined {
+        Ok(Ok(())) => ResFrame::ok_empty(id),
+        Ok(Err(e)) => ResFrame::error(id, profile_code(&e), error_message(&e)),
+        Err(_) => ResFrame::error(id, ErrorCode::Internal, "profile task failed"),
+    }
+}
+
+/// Maps a core failure onto the closed error-code set.
+fn ctx_res(id: &str, e: &CtxError) -> ResFrame {
+    let code = match e {
+        CtxError::Config { .. } | CtxError::Store(StoreError::InvalidName { .. }) => {
+            ErrorCode::Invalid
+        }
+        CtxError::Store(StoreError::NotFound { .. }) => ErrorCode::NotFound,
+        CtxError::Session(e) => e.wire_code(),
+        CtxError::Sandbox(_) => ErrorCode::Sandbox,
+        CtxError::Profile(e) => profile_code(e),
+        CtxError::Answer(e) => answer_code(e),
+        CtxError::Store(_) | CtxError::Harness(_) | CtxError::Proxy(_) | CtxError::Task => {
+            ErrorCode::Internal
+        }
+    };
+    ResFrame::error(id, code, error_message(e))
+}
+
+fn profile_code(e: &ProfileError) -> ErrorCode {
+    match e {
+        ProfileError::InvalidName { .. } => ErrorCode::Invalid,
+        ProfileError::NotFound { .. } => ErrorCode::NotFound,
+        ProfileError::ShadowOccupied { .. } | ProfileError::Io { .. } => ErrorCode::Internal,
+    }
+}
+
+fn answer_code(e: &AnswerError) -> ErrorCode {
+    match e {
+        AnswerError::Stale { .. } => ErrorCode::Stale,
+        AnswerError::NotFound { .. } => ErrorCode::NotFound,
+        AnswerError::Session(e) => e.wire_code(),
+    }
+}
+
+/// Answers for a routed question, approval, or callback resolution.
+fn answer_res(id: &str, result: Result<(), AnswerError>) -> ResFrame {
+    match result {
+        Ok(()) => ResFrame::ok_empty(id),
+        Err(e) => ResFrame::error(id, answer_code(&e), error_message(&e)),
+    }
+}
+
+/// The failure and its source chain as one readable line.
+fn error_message(e: &dyn std::error::Error) -> String {
+    use std::fmt::Write;
+
+    let mut message = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        let _ = write!(message, ": {cause}");
+        source = cause.source();
+    }
+    message
+}
+
 /// Per-connection routing state: the funnel live frames are written
 /// through, and one forwarder per attached session.
 struct Connection {
+    /// The tool-owner id callback tools registered on this connection are
+    /// held under: unique per connection (`conn<n>`), disjoint from the
+    /// `crate` owner in-process registrations use.
+    owner: String,
     live_tx: mpsc::Sender<LiveItem>,
     attached: HashMap<String, Attached>,
     next_generation: u64,
+    /// Whether this connection registered callback tools, and so must be
+    /// marked gone when it closes.
+    registered_tools: bool,
 }
 
 /// One attached session: its forwarder and the generation whose funnel
@@ -529,8 +1006,11 @@ fn ok_res<T: Serialize>(id: &str, payload: &T) -> ResFrame {
 
 /// A store operation that did not produce a value: the store failed, or
 /// its blocking task did.
+#[derive(Debug, thiserror::Error)]
 enum StoreFailure {
+    #[error(transparent)]
     Store(StoreError),
+    #[error("store task failed")]
     Task,
 }
 

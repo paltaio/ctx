@@ -85,7 +85,10 @@ pub use request::{
     SessionDelete, SessionDetach, SessionKill, SessionList, SessionSend, Shutdown, ToolRegister,
     ToolResult, ToolSpec,
 };
-pub use response::{HelloOk, SessionAttachOk, SessionListOk, SessionSummary};
+pub use response::{
+    HelloOk, ImageStatusOk, ProfileListOk, ProfileSummary, SessionAttachOk, SessionCreateOk,
+    SessionListOk, SessionSummary,
+};
 
 /// The protocol version carried in every frame's `v` field.
 pub const PROTO_VERSION: u32 = 1;

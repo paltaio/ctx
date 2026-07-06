@@ -12,11 +12,17 @@ use futures_util::StreamExt;
 /// The tag the sandbox image builds as unless overridden.
 pub const DEFAULT_TAG: &str = "ctx-sandbox:latest";
 
+/// The build context directory a build uses unless overridden.
+pub const DEFAULT_CONTEXT: &str = "image";
+
+/// The shim binary path a build uses unless overridden.
+pub const DEFAULT_SHIM: &str = "target/x86_64-unknown-linux-musl/release/ctx-shim";
+
 /// The image label carrying the pinned claude CLI version.
 pub const CLAUDE_VERSION_LABEL: &str = "ctx.claude.version";
 
 /// The name the injected shim binary gets inside the build context.
-const SHIM_ENTRY: &str = "ctx-shim";
+pub(crate) const SHIM_ENTRY: &str = "ctx-shim";
 
 /// A failure while building or inspecting the sandbox image.
 #[derive(Debug, thiserror::Error)]
@@ -45,6 +51,16 @@ pub struct BuildRequest {
     pub shim: PathBuf,
 }
 
+impl Default for BuildRequest {
+    fn default() -> Self {
+        Self {
+            tag: DEFAULT_TAG.to_owned(),
+            context_dir: PathBuf::from(DEFAULT_CONTEXT),
+            shim: PathBuf::from(DEFAULT_SHIM),
+        }
+    }
+}
+
 /// What `image.status` reports about the local tag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusReport {
@@ -69,6 +85,18 @@ impl ImageBuilder {
     pub fn connect() -> Result<Self, ImageError> {
         Ok(Self {
             docker: Docker::connect_with_defaults()?,
+        })
+    }
+
+    /// Connects to the daemon at the given endpoint (`unix://`,
+    /// `tcp://`, ...).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the endpoint cannot be parsed.
+    pub fn connect_host(host: &str) -> Result<Self, ImageError> {
+        Ok(Self {
+            docker: Docker::connect_with_host(host)?,
         })
     }
 

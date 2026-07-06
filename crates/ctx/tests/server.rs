@@ -10,12 +10,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use ctx::config::Config;
+use ctx::engine::fake::FakeEngine;
+use ctx::sandbox::{SandboxDriver, SandboxId, SandboxInfo};
 use ctx::server::{ServeError, Server};
-use ctx::store::{FsStore, SessionMeta, Store};
+use ctx::store::{AgentMeta, FsStore, SessionMeta, Store};
 use ctx::wire::{
-    ErrorCode, Event, EventFrame, Frame, FrameCodec, Hello, Log, ReqFrame, Request, ResFrame,
-    SessionAttach, SessionCreate, SessionDetach, SessionList, SessionSend, SessionState, Shutdown,
+    EngineLogin, ErrorCode, Event, EventFrame, Frame, FrameCodec, Hello, ImageBuild, Log,
+    LoginInput, ProfileList, QuestionAnswer, ReqFrame, Request, ResFrame, SessionAttach,
+    SessionCreate, SessionDelete, SessionDetach, SessionList, SessionSend, SessionState, Shutdown,
+    ToolRegister, ToolResult, ToolSpec,
 };
+use ctx::{Ctx, SessionSpec};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use tempfile::TempDir;
@@ -24,6 +30,17 @@ use tokio::net::UnixStream;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_util::codec::Framed;
+
+#[path = "common/core.rs"]
+mod common_core;
+#[path = "common/driver.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_driver;
+#[path = "common/helper.rs"]
+mod common_helper;
+use common_core::{SLOW_SCRIPT, harness_socket, root_token};
+use common_driver::FakeDriver;
+use common_helper::{call, request};
 
 const WAIT: Duration = Duration::from_secs(5);
 const QUIET: Duration = Duration::from_millis(100);
@@ -46,13 +63,7 @@ async fn daemon() -> Daemon {
         let socket = socket.clone();
         tokio::spawn(async move { server.serve_unix(&socket).await })
     };
-    for _ in 0..1000 {
-        if socket.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert!(socket.exists(), "server socket never appeared");
+    wait_for_socket(&socket).await;
     Daemon {
         _dir: dir,
         socket,
@@ -60,6 +71,16 @@ async fn daemon() -> Daemon {
         server,
         task,
     }
+}
+
+async fn wait_for_socket(socket: &Path) {
+    for _ in 0..1000 {
+        if socket.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("server socket never appeared");
 }
 
 type Client<T> = Framed<T, FrameCodec>;
@@ -165,6 +186,119 @@ fn publish_next(d: &Daemon, sid: &str, message: &str) -> EventFrame {
     let frame = d.store.append_event(sid, &log_event(message)).unwrap();
     d.server.hub().publish(&frame);
     frame
+}
+
+/// One fake turn that finishes immediately.
+const FAST_SCRIPT: &str = "{\"final\":\"done\"}\n{\"exit\":\"completed\"}\n";
+
+/// A daemon over a full core: fake engine, fake driver, real store.
+struct CoreDaemon {
+    dir: TempDir,
+    socket: PathBuf,
+    ctx: Ctx,
+    driver: Arc<FakeDriver>,
+    _task: JoinHandle<Result<(), ServeError>>,
+}
+
+async fn core_daemon(script: &str) -> CoreDaemon {
+    let dir = TempDir::new().unwrap();
+    let socket = dir.path().join("ctx.sock");
+    let config = Config {
+        state_dir: dir.path().join("state"),
+        ..Config::default()
+    };
+    let driver = Arc::new(FakeDriver::new());
+    let ctx = Ctx::builder()
+        .config(config)
+        .engine(Arc::new(FakeEngine::new(script)))
+        .driver(Arc::clone(&driver) as Arc<dyn SandboxDriver>)
+        .build()
+        .await
+        .unwrap();
+    let server = Server::with_core(&ctx);
+    let task = {
+        let socket = socket.clone();
+        tokio::spawn(async move { server.serve_unix(&socket).await })
+    };
+    wait_for_socket(&socket).await;
+    CoreDaemon {
+        dir,
+        socket,
+        ctx,
+        driver,
+        _task: task,
+    }
+}
+
+fn fake_create() -> Request {
+    Request::SessionCreate(Box::new(SessionSpec {
+        engine: "fake".into(),
+        model: Some("fake-1".into()),
+        prompt: "do the thing".into(),
+        profiles: BTreeMap::from([("fake".into(), "default".into())]),
+        ..SessionSpec::default()
+    }))
+}
+
+/// Creates a session over the wire and returns its id.
+async fn create_session<T: AsyncRead + AsyncWrite + Unpin>(client: &mut Client<T>) -> String {
+    send_req(client, "create", &fake_create()).await;
+    let res = next_res(client).await;
+    assert!(res.ok, "create failed: {res:?}");
+    res.data.unwrap()["session"].as_str().unwrap().to_owned()
+}
+
+/// Reads frames until a res arrives, pushing interleaved events.
+async fn next_res_collecting<T: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut Client<T>,
+    events: &mut Vec<EventFrame>,
+) -> ResFrame {
+    loop {
+        match next_frame(client).await {
+            Frame::Res(res) => return res,
+            Frame::Event(event) => events.push(event),
+            other @ Frame::Req(_) => panic!("unexpected frame {other:?}"),
+        }
+    }
+}
+
+/// Reads frames until an event of the given type arrives, skipping other
+/// events.
+async fn next_event_of<T: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut Client<T>,
+    r#type: &str,
+) -> EventFrame {
+    loop {
+        match next_frame(client).await {
+            Frame::Event(event) if event.r#type == r#type => return event,
+            Frame::Event(_) => {}
+            other => panic!("expected an event frame, got {other:?}"),
+        }
+    }
+}
+
+/// Reads events until the session reaches the given state.
+async fn wait_state_frame<T: AsyncRead + AsyncWrite + Unpin>(client: &mut Client<T>, state: &str) {
+    loop {
+        let event = next_event_of(client, "session.state").await;
+        if event.data["state"] == json!(state) {
+            return;
+        }
+    }
+}
+
+/// Reads frames until the connection goes quiet, pushing events.
+async fn drain_events<T: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut Client<T>,
+    events: &mut Vec<EventFrame>,
+) {
+    loop {
+        match timeout(QUIET, client.next()).await {
+            Err(_) => return,
+            Ok(Some(Ok(Ok(Frame::Event(event))))) => events.push(event),
+            Ok(other) => panic!("unexpected item {other:?}"),
+        }
+    }
 }
 
 #[tokio::test]
@@ -546,4 +680,482 @@ async fn connection_handler_runs_over_an_in_memory_stream() {
 
     drop(client);
     timeout(WAIT, task).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn create_streams_the_sessions_events_to_the_creator() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    send_req(&mut client, "c1", &fake_create()).await;
+    let res = next_res(&mut client).await;
+    assert_eq!(res.id, "c1");
+    assert!(res.ok, "create failed: {res:?}");
+    assert_eq!(res.data.unwrap(), json!({"session": "s1"}));
+
+    // The whole stream follows from seq 1, with no separate attach.
+    let first = next_event(&mut client).await;
+    assert_eq!(first.sid, "s1");
+    assert_eq!(first.seq, 1);
+    let mut types = vec![first.r#type];
+    loop {
+        let event = next_event(&mut client).await;
+        let completed =
+            event.r#type == "session.state" && event.data["state"] == json!("completed");
+        types.push(event.r#type);
+        if completed {
+            break;
+        }
+    }
+    assert!(types.iter().any(|t| t == "agent.started"), "{types:?}");
+    assert!(types.iter().any(|t| t == "session.result"), "{types:?}");
+}
+
+#[tokio::test]
+async fn question_answer_round_trips_and_a_duplicate_is_stale() {
+    let d = core_daemon(SLOW_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+    let sid = create_session(&mut client).await;
+
+    // The agent asks through its helper while the turn idles.
+    let token = root_token(&d.ctx, &sid).await;
+    let ask = tokio::spawn(call(
+        harness_socket(&d.ctx, &sid),
+        request(
+            "ask",
+            &token,
+            json!({"prompt": "Continue?", "options": ["yes", "no"]}),
+        ),
+    ));
+    let question = next_event_of(&mut client, "question.asked").await;
+    let question_id = question.data["question_id"].as_str().unwrap().to_owned();
+
+    send_req(
+        &mut client,
+        "c2",
+        &Request::QuestionAnswer(QuestionAnswer {
+            question_id: question_id.clone(),
+            answer: json!("yes"),
+        }),
+    )
+    .await;
+    let mut events = Vec::new();
+    let res = next_res_collecting(&mut client, &mut events).await;
+    assert!(res.ok, "answer failed: {res:?}");
+    let response = ask.await.unwrap();
+    assert_eq!(response["ok"], json!(true));
+    assert_eq!(response["data"]["answer"], json!("yes"));
+
+    // Answering again mutates nothing and reports stale.
+    send_req(
+        &mut client,
+        "c3",
+        &Request::QuestionAnswer(QuestionAnswer {
+            question_id,
+            answer: json!("no"),
+        }),
+    )
+    .await;
+    let res = next_res_collecting(&mut client, &mut events).await;
+    assert_eq!(error_code(&res), ErrorCode::Stale);
+}
+
+#[tokio::test]
+async fn send_reopens_a_completed_session() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+    let sid = create_session(&mut client).await;
+    wait_state_frame(&mut client, "completed").await;
+
+    send_req(
+        &mut client,
+        "c2",
+        &Request::SessionSend(SessionSend {
+            session: sid,
+            text: "go again".into(),
+            agent: None,
+        }),
+    )
+    .await;
+    let mut events = Vec::new();
+    let res = next_res_collecting(&mut client, &mut events).await;
+    assert!(res.ok, "send failed: {res:?}");
+
+    // The session runs a fresh turn and completes again.
+    wait_state_frame(&mut client, "running").await;
+    wait_state_frame(&mut client, "completed").await;
+}
+
+#[tokio::test]
+async fn tool_callbacks_reach_only_the_owner_and_any_attached_connection_answers() {
+    let d = core_daemon(SLOW_SCRIPT).await;
+    let mut owner = connect(&d.socket).await;
+    hello(&mut owner).await;
+    let sid = create_session(&mut owner).await;
+
+    // A second connection attaches but does not own the tool.
+    let mut other = connect(&d.socket).await;
+    hello(&mut other).await;
+    send_req(
+        &mut other,
+        "a1",
+        &Request::SessionAttach(SessionAttach {
+            session: sid.clone(),
+            after_seq: 0,
+        }),
+    )
+    .await;
+    let mut other_events = Vec::new();
+    let res = next_res_collecting(&mut other, &mut other_events).await;
+    assert!(res.ok, "attach failed: {res:?}");
+
+    send_req(
+        &mut owner,
+        "c2",
+        &Request::ToolRegister(ToolRegister {
+            session: sid.clone(),
+            tools: vec![ToolSpec {
+                name: "lookup".into(),
+                description: "echoes its arguments".into(),
+                json_schema: json!({"type": "object"}),
+                ask_first: None,
+            }],
+        }),
+    )
+    .await;
+    let mut owner_events = Vec::new();
+    let res = next_res_collecting(&mut owner, &mut owner_events).await;
+    assert!(res.ok, "register failed: {res:?}");
+
+    // The agent invokes the tool; the callback reaches the owner.
+    let token = root_token(&d.ctx, &sid).await;
+    let invocation = tokio::spawn(call(
+        harness_socket(&d.ctx, &sid),
+        request("tool", &token, json!({"name": "lookup", "args": {"q": 1}})),
+    ));
+    let callback = next_event_of(&mut owner, "tool.callback").await;
+    let call_id = callback.data["call_id"].as_str().unwrap().to_owned();
+
+    // The non-owner connection is attached, so its result is accepted.
+    send_req(
+        &mut other,
+        "a2",
+        &Request::ToolResult(ToolResult {
+            call_id: call_id.clone(),
+            result: Some(json!({"echo": 1})),
+            error: None,
+        }),
+    )
+    .await;
+    let res = next_res_collecting(&mut other, &mut other_events).await;
+    assert!(res.ok, "tool.result failed: {res:?}");
+    let response = invocation.await.unwrap();
+    assert_eq!(response["ok"], json!(true), "got {response}");
+    assert_eq!(response["data"]["result"]["echo"], json!(1));
+
+    // A second result for the same call is stale.
+    send_req(
+        &mut owner,
+        "c3",
+        &Request::ToolResult(ToolResult {
+            call_id,
+            result: Some(json!({"echo": 2})),
+            error: None,
+        }),
+    )
+    .await;
+    let res = next_res_collecting(&mut owner, &mut owner_events).await;
+    assert_eq!(error_code(&res), ErrorCode::Stale);
+
+    // The non-owner connection saw the session's stream, but never the
+    // callback.
+    drain_events(&mut other, &mut other_events).await;
+    assert!(!other_events.is_empty());
+    assert!(
+        other_events.iter().all(|e| e.r#type != "tool.callback"),
+        "callback leaked to a non-owner connection"
+    );
+}
+
+#[tokio::test]
+async fn send_resumes_an_orphaned_session_and_rebinds_its_sockets() {
+    let d = core_daemon(SLOW_SCRIPT).await;
+
+    // A stored session that was live when its daemon died: running meta,
+    // one live root agent, and a discoverable labeled container.
+    let meta = SessionMeta {
+        config: SessionSpec {
+            engine: "fake".into(),
+            model: Some("fake-1".into()),
+            prompt: "recover me".into(),
+            profiles: BTreeMap::from([("fake".into(), "default".into())]),
+            ..SessionSpec::default()
+        },
+        state: SessionState::Running,
+        agents: BTreeMap::from([(
+            "a1".to_owned(),
+            AgentMeta {
+                parent_id: None,
+                engine: "fake".into(),
+                model: "fake-1".into(),
+                depth: 0,
+                status: None,
+                engine_session: Some("es-orph".into()),
+                turns_used: 0,
+                spent_usd: 0.0,
+            },
+        )]),
+    };
+    d.ctx.store().create_session("s-orph", &meta).unwrap();
+    *d.driver.listing.lock().unwrap() = vec![SandboxInfo {
+        id: SandboxId::new("c1"),
+        session: Some("s-orph".into()),
+        running: true,
+    }];
+    let orphaned = d
+        .ctx
+        .manager()
+        .reconcile_orphans(&d.ctx.registry())
+        .await
+        .unwrap();
+    assert_eq!(orphaned, vec!["s-orph".to_owned()]);
+
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+    send_req(
+        &mut client,
+        "a1",
+        &Request::SessionAttach(SessionAttach {
+            session: "s-orph".into(),
+            after_seq: 0,
+        }),
+    )
+    .await;
+    let mut events = Vec::new();
+    assert!(next_res_collecting(&mut client, &mut events).await.ok);
+
+    send_req(
+        &mut client,
+        "c1",
+        &Request::SessionSend(SessionSend {
+            session: "s-orph".into(),
+            text: "carry on".into(),
+            agent: None,
+        }),
+    )
+    .await;
+    let res = next_res_collecting(&mut client, &mut events).await;
+    assert!(res.ok, "send failed: {res:?}");
+    wait_state_frame(&mut client, "running").await;
+
+    // The container was quiesced before the resume turn execed in it.
+    let argvs = d.driver.exec_argvs("c1");
+    assert_eq!(argvs[0][0], "sh");
+    assert!(argvs[0][2].contains("kill -TERM"));
+    assert_eq!(argvs[1][0], "ctx-fake-engine");
+
+    // The re-bound harness socket answers helper calls while the resumed
+    // turn runs.
+    let token = root_token(&d.ctx, "s-orph").await;
+    let response = call(
+        harness_socket(&d.ctx, "s-orph"),
+        request("agents", &token, json!({})),
+    )
+    .await;
+    assert_eq!(response["ok"], json!(true), "got {response}");
+    wait_state_frame(&mut client, "completed").await;
+}
+
+#[tokio::test]
+async fn tool_register_adopts_a_stored_session() {
+    let d = core_daemon(SLOW_SCRIPT).await;
+
+    // A stored session from a previous process: no live task, and a
+    // labeled container the registry has no binding for yet.
+    let meta = SessionMeta {
+        config: SessionSpec {
+            engine: "fake".into(),
+            model: Some("fake-1".into()),
+            prompt: "recover me".into(),
+            profiles: BTreeMap::from([("fake".into(), "default".into())]),
+            ..SessionSpec::default()
+        },
+        state: SessionState::Running,
+        agents: BTreeMap::from([(
+            "a1".to_owned(),
+            AgentMeta {
+                parent_id: None,
+                engine: "fake".into(),
+                model: "fake-1".into(),
+                depth: 0,
+                status: None,
+                engine_session: Some("es-reg".into()),
+                turns_used: 0,
+                spent_usd: 0.0,
+            },
+        )]),
+    };
+    d.ctx.store().create_session("s-reg", &meta).unwrap();
+    *d.driver.listing.lock().unwrap() = vec![SandboxInfo {
+        id: SandboxId::new("c1"),
+        session: Some("s-reg".into()),
+        running: true,
+    }];
+
+    // Re-registering tools is the first step of the reattach handshake,
+    // before any resuming send; it must adopt like send does.
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+    send_req(
+        &mut client,
+        "c1",
+        &Request::ToolRegister(ToolRegister {
+            session: "s-reg".into(),
+            tools: vec![ToolSpec {
+                name: "lookup".into(),
+                description: "echoes its arguments".into(),
+                json_schema: json!({"type": "object"}),
+                ask_first: None,
+            }],
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "register failed: {res:?}");
+
+    // The session now has a live task, and the discovered container was
+    // quiesced before anything could exec in it.
+    d.ctx.manager().session_state("s-reg").await.unwrap();
+    let argvs = d.driver.exec_argvs("c1");
+    assert_eq!(argvs[0][0], "sh");
+    assert!(argvs[0][2].contains("kill -TERM"));
+}
+
+#[tokio::test]
+async fn image_build_names_the_missing_state_context() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    send_req(&mut client, "c1", &Request::ImageBuild(ImageBuild {})).await;
+    let res = next_res(&mut client).await;
+    assert_eq!(error_code(&res), ErrorCode::Sandbox);
+    let expected = d.dir.path().join("state/image");
+    let message = res.error.unwrap().message;
+    assert!(
+        message.contains(expected.to_str().unwrap()),
+        "the error does not name the state context: {message}"
+    );
+}
+
+#[tokio::test]
+async fn delete_refuses_a_live_session_and_removes_a_finished_one() {
+    let d = core_daemon(SLOW_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+    let sid = create_session(&mut client).await;
+
+    // The first turn is still running.
+    send_req(
+        &mut client,
+        "c2",
+        &Request::SessionDelete(SessionDelete {
+            session: sid.clone(),
+        }),
+    )
+    .await;
+    let mut events = Vec::new();
+    let res = next_res_collecting(&mut client, &mut events).await;
+    assert_eq!(error_code(&res), ErrorCode::Conflict);
+
+    wait_state_frame(&mut client, "completed").await;
+    send_req(
+        &mut client,
+        "c3",
+        &Request::SessionDelete(SessionDelete {
+            session: sid.clone(),
+        }),
+    )
+    .await;
+    let res = next_res_collecting(&mut client, &mut events).await;
+    assert!(res.ok, "delete failed: {res:?}");
+
+    // The session is gone from the store.
+    send_req(
+        &mut client,
+        "c4",
+        &Request::SessionAttach(SessionAttach {
+            session: sid,
+            after_seq: 0,
+        }),
+    )
+    .await;
+    let res = next_res_collecting(&mut client, &mut events).await;
+    assert_eq!(error_code(&res), ErrorCode::NotFound);
+    send_req(
+        &mut client,
+        "c5",
+        &Request::SessionList(SessionList { filter: None }),
+    )
+    .await;
+    let res = next_res_collecting(&mut client, &mut events).await;
+    assert!(res.ok);
+    assert_eq!(res.data.unwrap(), json!({"sessions": []}));
+}
+
+#[tokio::test]
+async fn profile_list_reports_materialized_profiles() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+    create_session(&mut client).await;
+
+    send_req(
+        &mut client,
+        "c2",
+        &Request::ProfileList(ProfileList { engine: None }),
+    )
+    .await;
+    let mut events = Vec::new();
+    let res = next_res_collecting(&mut client, &mut events).await;
+    assert!(res.ok, "profile.list failed: {res:?}");
+    assert_eq!(
+        res.data.unwrap(),
+        json!({"profiles": [{"engine": "fake", "name": "default"}]})
+    );
+}
+
+#[tokio::test]
+async fn engine_management_ops_answer_unsupported_on_a_full_core() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    send_req(
+        &mut client,
+        "c1",
+        &Request::EngineLogin(EngineLogin {
+            engine: "fake".into(),
+            profile: "default".into(),
+            method: "oauth".into(),
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert_eq!(error_code(&res), ErrorCode::Unsupported);
+
+    send_req(
+        &mut client,
+        "c2",
+        &Request::LoginInput(LoginInput {
+            login_id: "l1".into(),
+            value: "code".into(),
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert_eq!(error_code(&res), ErrorCode::Unsupported);
 }

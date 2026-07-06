@@ -3,14 +3,12 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use ctx::Ctx;
 use ctx::config::Config;
-use ctx::image::{BuildRequest, DEFAULT_TAG, ImageBuilder};
+use ctx::image::{BuildRequest, DEFAULT_CONTEXT, DEFAULT_SHIM, DEFAULT_TAG, ImageBuilder};
 use ctx::server::Server;
 use ctx::session::{IdleReaper, ReaperConfig};
-use ctx::store::FsStore;
 
 const USAGE: &str =
     "usage: ctx serve --socket PATH [--state-dir PATH] [--config PATH] [--reattach-all]
@@ -18,8 +16,6 @@ const USAGE: &str =
        ctx image build [--tag TAG] [--shim PATH] [--context DIR]
        ctx image status [--tag TAG]";
 
-const DEFAULT_SHIM: &str = "target/x86_64-unknown-linux-musl/release/ctx-shim";
-const DEFAULT_CONTEXT: &str = "image";
 const CONFIG_FILE: &str = "config.toml";
 
 enum Cmd {
@@ -213,7 +209,7 @@ async fn run(cmd: Cmd) -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let config = load_config(state_dir, config)?;
             let ctx = Ctx::builder().config(config).build().await?;
-            let server = Server::with_hub(ctx.store(), ctx.hub());
+            let server = Server::with_core(&ctx);
             let manager = ctx.manager();
             let registry = ctx.registry();
             // Recovery runs before the socket accepts callers, so a
@@ -225,9 +221,12 @@ async fn run(cmd: Cmd) -> Result<(), Box<dyn std::error::Error>> {
             }
             if reattach_all {
                 for sid in &orphans {
-                    registry.quiesce(sid).await?;
-                    manager.adopt_session(sid).await?;
-                    eprintln!("ctx: session {sid} adopted");
+                    match ctx.adopt_session(sid).await {
+                        Ok(()) => eprintln!("ctx: session {sid} adopted"),
+                        // The failed orphan stays orphaned and remains
+                        // resolvable later; the daemon still starts.
+                        Err(e) => tracing::warn!(sid, error = %e, "reattach failed"),
+                    }
                 }
             }
             let reaper = IdleReaper::spawn(manager, registry, ReaperConfig::default());
@@ -236,8 +235,15 @@ async fn run(cmd: Cmd) -> Result<(), Box<dyn std::error::Error>> {
         }
         Cmd::Stdio { state_dir, config } => {
             let config = load_config(state_dir, config)?;
-            let store = FsStore::open(&config.state_dir)?;
-            Server::new(Arc::new(store)).serve_stdio().await?;
+            let ctx = Ctx::builder().config(config).build().await?;
+            // The same recovery pass serve runs: stored sessions get
+            // marked orphaned and their containers bound, so adoption
+            // quiesces leftover engine processes instead of racing them.
+            let orphans = ctx.manager().reconcile_orphans(&ctx.registry()).await?;
+            for sid in &orphans {
+                eprintln!("ctx: session {sid} orphaned");
+            }
+            Server::with_core(&ctx).serve_stdio().await?;
         }
         Cmd::ImageBuild(request) => {
             let builder = ImageBuilder::connect()?;

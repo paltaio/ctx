@@ -21,7 +21,9 @@ use crate::engine::Engine;
 use crate::sandbox::{SandboxError, SandboxRegistry};
 use crate::server::EventHub;
 use crate::store::{SessionMeta, Store, StoreError};
-use crate::wire::{Event, Policies, SessionCreate, SessionState, SessionStateChange, ToolSpec};
+use crate::wire::{
+    ErrorCode, Event, Policies, SessionCreate, SessionState, SessionStateChange, ToolSpec,
+};
 
 mod locks;
 mod prologue;
@@ -83,12 +85,49 @@ pub enum SessionError {
     ResultInvalid { detail: String },
     #[error("session {sid} is not orphaned")]
     NotOrphaned { sid: String },
+    #[error("session {sid} is not finished")]
+    NotFinished { sid: String },
     #[error("store failed")]
     Store(#[from] StoreError),
     #[error("sandbox operation failed")]
     Sandbox(#[from] SandboxError),
     #[error("session task failed: {detail}")]
     Internal { detail: String },
+}
+
+impl SessionError {
+    /// The wire error code this failure maps onto; the message carries
+    /// the readable reason.
+    pub(crate) fn wire_code(&self) -> ErrorCode {
+        match self {
+            Self::NotFound { .. }
+            | Self::AgentNotFound { .. }
+            | Self::PendingNotFound { .. }
+            | Self::UnknownEngine { .. }
+            | Self::Store(StoreError::NotFound { .. }) => ErrorCode::NotFound,
+            Self::NoProfile { .. }
+            | Self::NoModel { .. }
+            | Self::DepthExceeded { .. }
+            | Self::LiveAgentsExceeded { .. }
+            | Self::TotalSpawnsExceeded { .. }
+            | Self::NotDescendant { .. }
+            | Self::RootOnly => ErrorCode::Denied,
+            Self::Killed { .. }
+            | Self::Finished { .. }
+            | Self::AgentFinished { .. }
+            | Self::NotOrphaned { .. }
+            | Self::NotFinished { .. }
+            | Self::PendingExists { .. } => ErrorCode::Conflict,
+            Self::Sandbox(_) => ErrorCode::Sandbox,
+            Self::InvalidPolicy { .. }
+            | Self::InvalidSchema { .. }
+            | Self::InvalidEgress { .. }
+            | Self::ResultInvalid { .. }
+            | Self::Store(StoreError::InvalidName { .. }) => ErrorCode::Invalid,
+            Self::ResultSubmitted => ErrorCode::Stale,
+            Self::Store(_) | Self::Internal { .. } => ErrorCode::Internal,
+        }
+    }
 }
 
 /// Manager-level tuning; per-session behavior comes from each session's
@@ -504,6 +543,31 @@ impl SessionManager {
         self.send(sid, None, text, false).await
     }
 
+    /// Drops a session's task handle: the task winds down and later
+    /// manager operations see the session as absent. Used when a
+    /// finished session is deleted from the store.
+    pub(crate) fn forget_session(&self, sid: &str) {
+        self.sessions_lock().remove(sid);
+    }
+
+    /// Whether the session has a live task in this manager.
+    pub(crate) fn has_session(&self, sid: &str) -> bool {
+        self.sessions_lock().contains_key(sid)
+    }
+
+    /// Verifies the session is finished and permanently closes its task,
+    /// both in one step inside the task, so no concurrent send can
+    /// reopen the session between the check and the deletion that
+    /// follows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a session without a live task or one that is
+    /// not finished.
+    pub(crate) async fn close_finished(&self, sid: &str) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::Close { reply }).await
+    }
+
     /// Whether the session's sandbox is idle: no turn executes and no
     /// pending wait is inside its blocking window. The idle reaper
     /// destroys sandboxes that stay idle past their window.
@@ -513,6 +577,17 @@ impl SessionManager {
     /// Returns an error for a missing session.
     pub async fn session_idle(&self, sid: &str) -> Result<bool, SessionError> {
         self.command(sid, |reply| Cmd::Idle { reply }).await
+    }
+
+    /// The session's current state as its live task sees it, ahead of the
+    /// meta projection: the task updates its state before it publishes
+    /// the transition event.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a session without a live task.
+    pub async fn session_state(&self, sid: &str) -> Result<SessionState, SessionError> {
+        self.command(sid, |reply| Cmd::State { reply }).await
     }
 
     /// Queues a user message for an agent (the root agent by default),

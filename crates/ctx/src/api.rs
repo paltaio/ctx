@@ -25,7 +25,7 @@ use crate::sandbox::{
 use crate::server::{EventHub, Subscription};
 use crate::session::{ManagerConfig, SessionError, SessionManager, SessionSandboxRunner};
 use crate::store::{FsStore, Store, StoreError};
-use crate::wire::{Event, EventFrame, SessionCreate, ToolSpec};
+use crate::wire::{Event, EventFrame, SessionCreate, SessionState, ToolSpec};
 
 /// The owner name crate-registered callback tools are held under in the
 /// harness tool registry.
@@ -171,6 +171,7 @@ impl CtxBuilder {
         Ok(Ctx {
             inner: Arc::new(Inner {
                 state_dir,
+                sandbox,
                 store,
                 hub,
                 manager,
@@ -257,6 +258,7 @@ fn state_label(sandbox: &SandboxConfig, mounts: &[BindMount]) -> String {
 /// The shared core behind [`Ctx`] and its [`Session`] handles.
 struct Inner {
     state_dir: PathBuf,
+    sandbox: SandboxConfig,
     store: Arc<dyn Store>,
     hub: Arc<EventHub>,
     manager: Arc<SessionManager>,
@@ -331,6 +333,22 @@ impl Inner {
             self.cancel.clone(),
         ));
         dispatchers.insert(sid.to_owned(), task);
+        Ok(())
+    }
+
+    /// Tears down one session's runtime attachments: its harness and
+    /// egress-proxy listeners stop, its callback dispatcher and
+    /// crate-registered tool handlers are dropped, and any bound sandbox
+    /// is destroyed.
+    async fn teardown_session(&self, sid: &str) -> Result<(), CtxError> {
+        self.harness.stop_session(sid).await;
+        self.proxy.stop_session(sid).await;
+        if let Some(task) = self.dispatchers().remove(sid) {
+            task.abort();
+        }
+        self.handlers()
+            .retain(|(handler_sid, _), _| handler_sid != sid);
+        self.registry.destroy_session(sid).await?;
         Ok(())
     }
 }
@@ -409,6 +427,22 @@ impl Ctx {
         Arc::clone(&self.inner.registry)
     }
 
+    /// The harness server answering the wire caller's question, approval,
+    /// and callback operations.
+    pub(crate) fn harness(&self) -> Arc<HarnessServer> {
+        Arc::clone(&self.inner.harness)
+    }
+
+    /// The state directory the core was assembled over.
+    pub(crate) fn state_dir(&self) -> &Path {
+        &self.inner.state_dir
+    }
+
+    /// The sandbox config the core was assembled over.
+    pub(crate) fn sandbox_config(&self) -> &SandboxConfig {
+        &self.inner.sandbox
+    }
+
     /// Creates a session and starts its root agent: profiles are
     /// materialized, the session's harness and egress-proxy sockets are
     /// bound, and events stream as the first turn runs.
@@ -457,9 +491,13 @@ impl Ctx {
         })
     }
 
-    /// Binds a session's harness and egress-proxy sockets.
+    /// Binds a session's harness and egress-proxy sockets; sockets this
+    /// core already serves are left in place.
     async fn serve_sockets(&self, sid: &str) -> Result<(), CtxError> {
-        self.inner.harness.serve_session(sid).await?;
+        match self.inner.harness.serve_session(sid).await {
+            Ok(_) | Err(HarnessError::AlreadyRunning { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
         let policy = self.inner.manager.egress_policy(sid).await?;
         let run_dir = {
             let store = Arc::clone(&self.inner.store);
@@ -468,10 +506,89 @@ impl Ctx {
                 .await
                 .map_err(|_| CtxError::Task)??
         };
-        self.inner
-            .proxy
-            .serve_session(sid, &run_dir, policy)
-            .await?;
+        match self.inner.proxy.serve_session(sid, &run_dir, policy).await {
+            Ok(_) | Err(ProxyError::AlreadyRunning { .. }) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Picks a stored session back up in this process: the session's
+    /// container is found (the registry binding, or label discovery when
+    /// none is bound) and quiesced so a resume never races a leftover
+    /// engine process, the stored session is adopted, and its harness
+    /// and egress-proxy sockets are re-bound. Idempotent: a session this
+    /// core already runs only gets its sockets ensured, with no quiesce.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing or killed session, an unregistered
+    /// engine in its agent table, a failed discovery or quiesce, or
+    /// sockets that cannot be bound.
+    pub async fn adopt_session(&self, sid: &str) -> Result<(), CtxError> {
+        if self.inner.manager.has_session(sid) {
+            return self.serve_sockets(sid).await;
+        }
+        if self.inner.registry.binding(sid).is_none()
+            && let Some(info) = self
+                .inner
+                .registry
+                .discover()
+                .await?
+                .into_iter()
+                .find(|info| info.session.as_deref() == Some(sid))
+        {
+            self.inner.registry.bind(sid, info.id);
+        }
+        self.inner.registry.quiesce(sid).await?;
+        self.inner.manager.adopt_session(sid).await?;
+        self.serve_sockets(sid).await
+    }
+
+    /// Removes a finished session from the store: its task handle is
+    /// dropped, its listeners stop, any bound sandbox is destroyed, and
+    /// its directory tree is deleted. Only `completed`, `failed`, and
+    /// `killed` sessions can be deleted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the session does not exist, is not
+    /// finished, or its sandbox or directories cannot be removed.
+    pub async fn delete_session(&self, sid: &str) -> Result<(), CtxError> {
+        // A live task verifies it is finished and closes for good in one
+        // step, so a concurrent send cannot reopen the session between
+        // the check and the store removal; task-less sessions answer
+        // from the meta projection.
+        match self.inner.manager.close_finished(sid).await {
+            Ok(()) => {}
+            Err(SessionError::NotFound { .. }) => {
+                let state = {
+                    let store = Arc::clone(&self.inner.store);
+                    let owned = sid.to_owned();
+                    tokio::task::spawn_blocking(move || store.read_meta(&owned))
+                        .await
+                        .map_err(|_| CtxError::Task)??
+                        .state
+                };
+                if !matches!(
+                    state,
+                    SessionState::Completed | SessionState::Failed | SessionState::Killed
+                ) {
+                    return Err(CtxError::Session(SessionError::NotFinished {
+                        sid: sid.to_owned(),
+                    }));
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+        self.inner.manager.forget_session(sid);
+        self.inner.teardown_session(sid).await?;
+        {
+            let store = Arc::clone(&self.inner.store);
+            let owned = sid.to_owned();
+            tokio::task::spawn_blocking(move || store.delete_session(&owned))
+                .await
+                .map_err(|_| CtxError::Task)??;
+        }
         Ok(())
     }
 
@@ -616,14 +733,7 @@ impl Session {
     /// destroyed.
     pub async fn kill(&self) -> Result<(), CtxError> {
         self.inner.manager.kill(&self.sid).await?;
-        self.inner.harness.stop_session(&self.sid).await;
-        self.inner.proxy.stop_session(&self.sid).await;
-        if let Some(task) = self.inner.dispatchers().remove(&self.sid) {
-            task.abort();
-        }
-        self.inner.handlers().retain(|(sid, _), _| sid != &self.sid);
-        self.inner.registry.destroy_session(&self.sid).await?;
-        Ok(())
+        self.inner.teardown_session(&self.sid).await
     }
 
     /// Registers a callback tool served by an async closure, in the same

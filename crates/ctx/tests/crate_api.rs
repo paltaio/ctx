@@ -6,11 +6,12 @@
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ctx::config::Config;
+use ctx::engine::ExecSpec;
 use ctx::engine::fake::FakeEngine;
 use ctx::harness::AnswerError;
 use ctx::sandbox::SandboxDriver;
@@ -18,16 +19,16 @@ use ctx::wire::{Event, SessionState, ToolSpec};
 use ctx::{Ctx, CtxError, EventStream, SessionSpec};
 use serde_json::{Value, json};
 
+#[path = "common/core.rs"]
+mod common_core;
 #[path = "common/driver.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_driver;
 #[path = "common/helper.rs"]
 mod common_helper;
+use common_core::{SLOW_SCRIPT, harness_socket, root_token};
 use common_driver::FakeDriver;
 use common_helper::{call, request};
-
-/// One fake turn: idle long enough for helper calls, then finish cleanly.
-const SCRIPT: &str = "#sleep 1500\n{\"final\":\"done\"}\n{\"exit\":\"completed\"}\n";
 
 fn config(dir: &Path) -> Config {
     Config {
@@ -49,7 +50,7 @@ fn spec(prompt: &str) -> SessionSpec {
 async fn build_ctx(dir: &Path, driver: &Arc<FakeDriver>) -> Ctx {
     Ctx::builder()
         .config(config(dir))
-        .engine(Arc::new(FakeEngine::new(SCRIPT)))
+        .engine(Arc::new(FakeEngine::new(SLOW_SCRIPT)))
         .driver(Arc::clone(driver) as Arc<dyn SandboxDriver>)
         .build()
         .await
@@ -79,25 +80,6 @@ async fn wait_state(events: &mut EventStream, state: SessionState) {
         _ => None,
     })
     .await;
-}
-
-/// The root agent's harness token, once the root agent exists.
-async fn root_token(ctx: &Ctx, sid: &str) -> String {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(token) = ctx.manager().agent_token(sid, "a1") {
-            return token;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the root token never appeared"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-}
-
-fn harness_socket(ctx: &Ctx, sid: &str) -> PathBuf {
-    ctx.store().run_dir(sid).unwrap().join("harness.sock")
 }
 
 #[tokio::test]
@@ -206,6 +188,29 @@ async fn the_store_tail_exposes_a_diverged_reattach_seq() {
     let stale = sess.events_after(cached);
     assert_eq!(stale.last_seq(), cached);
     assert!(sess.last_seq().await.unwrap() < cached);
+}
+
+#[tokio::test]
+async fn adopting_a_live_session_leaves_its_running_turn_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    let ctx = build_ctx(dir.path(), &driver).await;
+    let sess = ctx.create_session(spec("adopt me")).await.unwrap();
+    let mut events = sess.events();
+    wait_event(&mut events, |e| match e {
+        Event::AgentStarted(a) if a.agent_id == "a1" => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // Adopting a session this core already runs only ensures its
+    // sockets; the slow turn keeps running and completes.
+    ctx.adopt_session(sess.id()).await.unwrap();
+    wait_state(&mut events, SessionState::Completed).await;
+    let quiesced = driver.execs.lock().unwrap().iter().any(
+        |(_, e)| matches!(e, ExecSpec::Sandbox { argv, .. } if argv.first().is_some_and(|a| a == "sh")),
+    );
+    assert!(!quiesced, "adoption quiesced a live session's sandbox");
 }
 
 #[tokio::test]

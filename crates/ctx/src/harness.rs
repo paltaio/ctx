@@ -576,6 +576,20 @@ impl HarnessServer {
         Ok(())
     }
 
+    /// The owner currently serving a session's callback tool.
+    pub fn tool_owner(&self, sid: &str, tool: &str) -> Option<String> {
+        self.tools()
+            .get(&(sid.to_owned(), tool.to_owned()))
+            .map(|entry| entry.owner.clone())
+    }
+
+    /// The session a callback invocation belongs to, resolved or not.
+    pub fn callback_session(&self, call_id: &str) -> Option<String> {
+        self.callbacks()
+            .get(call_id)
+            .map(|callback| callback.sid.clone())
+    }
+
     /// Drops gone-owner entries no registered tool names anymore.
     fn prune_gone_owners(&self) {
         let tools = self.tools();
@@ -1596,32 +1610,7 @@ fn parse<T: DeserializeOwned>(args: Value) -> Result<T, Response> {
 /// Maps a manager failure onto the closed error-code set; the message
 /// carries the readable reason the calling agent sees.
 fn session_err(e: &SessionError) -> Response {
-    let code = match e {
-        SessionError::NotFound { .. }
-        | SessionError::AgentNotFound { .. }
-        | SessionError::PendingNotFound { .. }
-        | SessionError::UnknownEngine { .. } => ErrorCode::NotFound,
-        SessionError::NoProfile { .. }
-        | SessionError::NoModel { .. }
-        | SessionError::DepthExceeded { .. }
-        | SessionError::LiveAgentsExceeded { .. }
-        | SessionError::TotalSpawnsExceeded { .. }
-        | SessionError::NotDescendant { .. }
-        | SessionError::RootOnly => ErrorCode::Denied,
-        SessionError::Killed { .. }
-        | SessionError::Finished { .. }
-        | SessionError::AgentFinished { .. }
-        | SessionError::NotOrphaned { .. }
-        | SessionError::PendingExists { .. } => ErrorCode::Conflict,
-        SessionError::Sandbox(_) => ErrorCode::Sandbox,
-        SessionError::InvalidPolicy { .. }
-        | SessionError::InvalidSchema { .. }
-        | SessionError::InvalidEgress { .. }
-        | SessionError::ResultInvalid { .. } => ErrorCode::Invalid,
-        SessionError::ResultSubmitted => ErrorCode::Stale,
-        SessionError::Store(_) | SessionError::Internal { .. } => ErrorCode::Internal,
-    };
-    Response::err(code, e.to_string())
+    Response::err(e.wire_code(), e.to_string())
 }
 
 #[derive(Debug, Deserialize)]

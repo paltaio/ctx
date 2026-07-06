@@ -82,6 +82,11 @@ pub(super) enum Cmd {
     Kill {
         reply: Reply<()>,
     },
+    /// Verify the session is finished and end the task for good, as one
+    /// atomic step ahead of deletion.
+    Close {
+        reply: Reply<()>,
+    },
     Arm {
         structured: Option<Value>,
         reply: Reply<()>,
@@ -125,6 +130,9 @@ pub(super) enum Cmd {
     },
     Idle {
         reply: Reply<bool>,
+    },
+    State {
+        reply: Reply<SessionState>,
     },
     QuestionBlock {
         reply: Reply<u64>,
@@ -322,6 +330,9 @@ struct SessionTask {
     /// Set when an append fails: the log is no longer trustworthy, so no
     /// further events are emitted.
     broken: bool,
+    /// Set by a close ahead of deletion: the run loop ends, so no later
+    /// command can reach the session.
+    closed: bool,
     turns: JoinSet<()>,
     turn_tx: mpsc::Sender<TurnMsg>,
 }
@@ -375,6 +386,7 @@ pub(super) async fn run(seed: SessionSeed) {
         next_turn,
         kick: Vec::new(),
         broken: false,
+        closed: false,
         turns: JoinSet::new(),
         turn_tx,
     };
@@ -389,6 +401,9 @@ pub(super) async fn run(seed: SessionSeed) {
                 None => break,
             },
             Some(msg) = turn_rx.recv() => task.handle_turn_msg(msg).await,
+        }
+        if task.closed {
+            break;
         }
         while task.turns.try_join_next().is_some() {}
     }
@@ -674,6 +689,10 @@ impl SessionTask {
                 let result = self.handle_kill().await;
                 let _ = reply.send(result);
             }
+            Cmd::Close { reply } => {
+                let result = self.handle_close();
+                let _ = reply.send(result);
+            }
             Cmd::Arm { structured, reply } => {
                 let result = self.handle_arm(structured);
                 let _ = reply.send(result);
@@ -739,6 +758,9 @@ impl SessionTask {
             }
             Cmd::Idle { reply } => {
                 let _ = reply.send(Ok(self.idle()));
+            }
+            Cmd::State { reply } => {
+                let _ = reply.send(Ok(self.state));
             }
             Cmd::QuestionBlock { reply } => {
                 let _ = reply.send(Ok(self.question_block_s()));
@@ -963,6 +985,21 @@ impl SessionTask {
         }
         self.set_state(SessionState::Killed, "killed by caller")
             .await;
+        Ok(())
+    }
+
+    /// Ends the task of a finished session for good, so a session being
+    /// deleted cannot be reopened by a send racing the deletion.
+    fn handle_close(&mut self) -> Result<(), SessionError> {
+        if !matches!(
+            self.state,
+            SessionState::Completed | SessionState::Failed | SessionState::Killed
+        ) {
+            return Err(SessionError::NotFinished {
+                sid: self.sid.clone(),
+            });
+        }
+        self.closed = true;
         Ok(())
     }
 

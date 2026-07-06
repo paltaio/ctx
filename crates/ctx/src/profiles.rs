@@ -35,6 +35,8 @@ const SOCK_MOUNT: &str = "/ctx/sock";
 pub enum ProfileError {
     #[error("invalid name {name:?}")]
     InvalidName { name: String },
+    #[error("no profile {engine}/{name}")]
+    NotFound { engine: String, name: String },
     #[error("{} exists and is not a shadow symlink", path.display())]
     ShadowOccupied { path: PathBuf },
     #[error("io error at {}", path.display())]
@@ -154,6 +156,67 @@ pub fn ensure(state_dir: &Path, engine: &str, name: &str) -> Result<Profile, Pro
         }
     }
     Ok(profile)
+}
+
+/// Lists materialized profiles as engine and name pairs, sorted; with an
+/// engine, only that engine's. Missing directories list as empty.
+///
+/// # Errors
+///
+/// Returns an error for an invalid engine name or an unreadable
+/// profiles directory.
+pub fn list(state_dir: &Path, engine: Option<&str>) -> Result<Vec<(String, String)>, ProfileError> {
+    let root = state_dir.join(PROFILES_DIR);
+    let engines = match engine {
+        Some(engine) => {
+            check_name(engine)?;
+            vec![engine.to_owned()]
+        }
+        None => dir_names(&root)?,
+    };
+    let mut profiles = Vec::new();
+    for engine in engines {
+        for name in dir_names(&root.join(&engine))? {
+            profiles.push((engine.clone(), name));
+        }
+    }
+    profiles.sort();
+    Ok(profiles)
+}
+
+/// Deletes one profile's directory tree, credentials included.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::NotFound`] when the profile does not exist.
+pub fn delete(state_dir: &Path, engine: &str, name: &str) -> Result<(), ProfileError> {
+    let profile = profile(state_dir, engine, name)?;
+    match fs::remove_dir_all(&profile.dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(ProfileError::NotFound {
+            engine: engine.to_owned(),
+            name: name.to_owned(),
+        }),
+        Err(e) => Err(io_err(&profile.dir, e)),
+    }
+}
+
+/// The names of a directory's subdirectories; a missing directory has
+/// none.
+fn dir_names(dir: &Path) -> Result<Vec<String>, ProfileError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(io_err(dir, e)),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| io_err(dir, e))?;
+        if entry.path().is_dir() {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    Ok(names)
 }
 
 /// The bind mounts for one session's container: the workspace, the run
