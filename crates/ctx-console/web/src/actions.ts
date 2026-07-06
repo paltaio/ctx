@@ -6,7 +6,7 @@ import {
   update,
   updateItem,
 } from "./store";
-import type { ImageStatus, LoginStatus, SessionSummary } from "./wire";
+import type { FileListing, ImageStatus, LoginStatus, SessionSummary } from "./wire";
 import { WireClient } from "./ws";
 
 let client: WireClient | null = null;
@@ -158,6 +158,7 @@ export async function createSession(form: {
   prompt: string;
   model: string;
   workspace: string;
+  resultSchema?: Record<string, unknown>;
 }): Promise<void> {
   patch({ createBusy: true, createError: undefined });
   const data: Record<string, unknown> = {
@@ -168,6 +169,7 @@ export async function createSession(form: {
   };
   if (form.model.trim()) data.model = form.model.trim();
   if (form.workspace.trim()) data.workspace = form.workspace.trim();
+  if (form.resultSchema) data.result_schema = form.resultSchema;
   try {
     const r = await req<{ session: string }>("session.create", data);
     patch({ createBusy: false });
@@ -235,6 +237,16 @@ export async function deleteSession(sid: string): Promise<void> {
   } catch (err) {
     patch({ sessionsError: `delete failed: ${message(err)}` });
   }
+}
+
+export function listFiles(sid: string, path: string): Promise<FileListing> {
+  const q = path ? `?path=${encodeURIComponent(path)}` : "";
+  return getJson<FileListing>(`/api/sessions/${encodeURIComponent(sid)}/files${q}`);
+}
+
+export function rawFileUrl(sid: string, path: string, download = false): string {
+  const base = `/api/sessions/${encodeURIComponent(sid)}/files/raw?path=${encodeURIComponent(path)}`;
+  return download ? `${base}&download=1` : base;
 }
 
 export async function answerQuestion(

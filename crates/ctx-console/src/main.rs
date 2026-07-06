@@ -7,7 +7,7 @@ use ctx::Ctx;
 use ctx::config::Config;
 use ctx::server::Server;
 use ctx::wire::error_chain;
-use ctx_console::LoginPaths;
+use ctx_console::{LoginPaths, Workspaces};
 
 const USAGE: &str = "usage: ctx-console [--config PATH] [--listen ADDR] [--web-dir DIR]";
 
@@ -115,7 +115,13 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let web_dir = args
         .web_dir
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("web/dist"));
-    let app = ctx_console::router(server, LoginPaths::from_env(state_dir), &web_dir);
+    let workspaces = Workspaces::new(ctx.store(), state_dir.clone());
+    let app = ctx_console::router(
+        server,
+        LoginPaths::from_env(state_dir),
+        workspaces,
+        &web_dir,
+    );
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     tracing::info!(addr = %listener.local_addr()?, "ctx-console listening");
     axum::serve(listener, app).await?;

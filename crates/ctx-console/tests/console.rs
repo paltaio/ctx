@@ -1,6 +1,6 @@
 //! Console tests without docker: login handlers over parameterized
-//! paths, static serving with the SPA fallback, and the WebSocket bridge
-//! against a store-only wire server.
+//! paths, static serving with the SPA fallback, the WebSocket bridge
+//! against a store-only wire server, and the session workspace file API.
 
 #![expect(
     clippy::unwrap_used,
@@ -55,7 +55,11 @@ fn console(web_dir: &Path) -> Console {
         claude_config_dir: None,
         home: Some(home.path().to_owned()),
     };
-    let app = ctx_console::router(server, login, web_dir);
+    let workspaces = ctx_console::Workspaces::new(
+        Arc::clone(&store) as Arc<dyn Store>,
+        state.path().to_owned(),
+    );
+    let app = ctx_console::router(server, login, workspaces, web_dir);
     Console {
         state,
         home,
@@ -141,9 +145,12 @@ async fn import_prefers_claude_config_dir() {
         claude_config_dir: Some(config_dir.path().to_owned()),
         home: None,
     };
+    let store = store as Arc<dyn Store>;
+    let workspaces = ctx_console::Workspaces::new(Arc::clone(&store), state.path().to_owned());
     let app = ctx_console::router(
-        Server::new(store as Arc<dyn Store>),
+        Server::new(store),
         login,
+        workspaces,
         &missing.path().join("dist"),
     );
 
@@ -334,4 +341,172 @@ async fn the_bridge_requires_hello_first() {
         ws.next().await,
         None | Some(Ok(Message::Close(_)))
     ));
+}
+
+async fn get_response(app: &Router, uri: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, headers, bytes.to_vec())
+}
+
+fn workspace_dir(state_dir: &Path, sid: &str) -> PathBuf {
+    state_dir.join("sessions").join(sid).join("workspace")
+}
+
+/// A console with one session whose workspace holds `sub/inner.md`,
+/// `a.txt`, and `b.png`.
+fn console_with_workspace() -> Console {
+    let missing = TempDir::new().unwrap();
+    let console = console(&missing.path().join("dist"));
+    console.store.create_session("s1", &running_meta()).unwrap();
+    let ws = workspace_dir(console.state_dir(), "s1");
+    std::fs::create_dir(ws.join("sub")).unwrap();
+    std::fs::write(ws.join("sub/inner.md"), b"# inner").unwrap();
+    std::fs::write(ws.join("a.txt"), b"alpha").unwrap();
+    std::fs::write(ws.join("b.png"), b"\x89PNG").unwrap();
+    console
+}
+
+#[tokio::test]
+async fn listing_shows_workspace_entries_dirs_first() {
+    let console = console_with_workspace();
+    let listing = get_json(&console.app, "/api/sessions/s1/files").await;
+    assert_eq!(listing["path"], "");
+    let entries = listing["entries"].as_array().unwrap();
+    let names: Vec<&str> = entries
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["sub", "a.txt", "b.png"]);
+    assert_eq!(entries[0]["kind"], "dir");
+    assert_eq!(entries[0]["size"], 0);
+    assert_eq!(entries[1]["kind"], "file");
+    assert_eq!(entries[1]["size"], 5);
+    assert!(entries[1]["mtime"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn listing_descends_into_subdirectories() {
+    let console = console_with_workspace();
+    let listing = get_json(&console.app, "/api/sessions/s1/files?path=sub").await;
+    assert_eq!(listing["path"], "sub");
+    let entries = listing["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["name"], "inner.md");
+    assert_eq!(entries[0]["kind"], "file");
+}
+
+#[tokio::test]
+async fn raw_serves_bytes_with_a_content_type() {
+    let console = console_with_workspace();
+    let (status, headers, body) =
+        get_response(&console.app, "/api/sessions/s1/files/raw?path=sub/inner.md").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-type"], "text/markdown; charset=utf-8");
+    assert_eq!(body, b"# inner");
+
+    let (_, headers, body) =
+        get_response(&console.app, "/api/sessions/s1/files/raw?path=b.png").await;
+    assert_eq!(headers["content-type"], "image/png");
+    assert_eq!(body, b"\x89PNG");
+
+    let (_, headers, _) = get_response(&console.app, "/api/sessions/s1/files/raw?path=a.txt").await;
+    assert_eq!(headers["content-type"], "text/plain; charset=utf-8");
+}
+
+#[tokio::test]
+async fn download_adds_an_attachment_disposition() {
+    let console = console_with_workspace();
+    let (status, headers, _) = get_response(
+        &console.app,
+        "/api/sessions/s1/files/raw?path=sub/inner.md&download=1",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers["content-disposition"],
+        "attachment; filename=\"inner.md\""
+    );
+
+    let (_, headers, _) =
+        get_response(&console.app, "/api/sessions/s1/files/raw?path=sub/inner.md").await;
+    assert!(!headers.contains_key("content-disposition"));
+}
+
+#[tokio::test]
+async fn an_unknown_session_is_404() {
+    let missing = TempDir::new().unwrap();
+    let console = console(&missing.path().join("dist"));
+    for uri in [
+        "/api/sessions/nope/files",
+        "/api/sessions/nope/files/raw?path=a.txt",
+    ] {
+        let (status, _, _) = get_response(&console.app, uri).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn traversal_paths_are_rejected_with_400() {
+    let console = console_with_workspace();
+    for uri in [
+        "/api/sessions/s1/files?path=../secret",
+        "/api/sessions/s1/files?path=sub/../../secret",
+        "/api/sessions/s1/files?path=/etc",
+        "/api/sessions/s1/files/raw?path=../secret",
+        "/api/sessions/s1/files/raw?path=/etc/passwd",
+    ] {
+        let (status, _, _) = get_response(&console.app, uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn an_escaping_symlink_is_rejected() {
+    let console = console_with_workspace();
+    std::fs::write(console.state_dir().join("secret.txt"), b"top secret").unwrap();
+    let ws = workspace_dir(console.state_dir(), "s1");
+    std::os::unix::fs::symlink(console.state_dir().join("secret.txt"), ws.join("leak")).unwrap();
+    std::os::unix::fs::symlink(console.state_dir(), ws.join("outdir")).unwrap();
+
+    // The listing may show the links as plain entries.
+    let listing = get_json(&console.app, "/api/sessions/s1/files").await;
+    let names: Vec<&str> = listing["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"leak"));
+
+    // Reading through them must fail: the resolved target escapes.
+    let (status, _, body) =
+        get_response(&console.app, "/api/sessions/s1/files/raw?path=leak").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!body.windows(6).any(|w| w == b"secret"), "leaked contents");
+    let (status, _, _) = get_response(&console.app, "/api/sessions/s1/files?path=outdir").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_explicit_workspace_session_resolves_the_recorded_path() {
+    let missing = TempDir::new().unwrap();
+    let external = TempDir::new().unwrap();
+    std::fs::write(external.path().join("art.txt"), b"made outside").unwrap();
+    let console = console(&missing.path().join("dist"));
+    let mut meta = running_meta();
+    meta.config.workspace = Some(external.path().to_str().unwrap().to_owned());
+    console.store.create_session("s2", &meta).unwrap();
+
+    let listing = get_json(&console.app, "/api/sessions/s2/files").await;
+    assert_eq!(listing["entries"][0]["name"], "art.txt");
+    let (status, _, body) =
+        get_response(&console.app, "/api/sessions/s2/files/raw?path=art.txt").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"made outside");
 }

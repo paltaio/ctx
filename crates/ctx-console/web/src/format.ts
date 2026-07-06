@@ -15,6 +15,22 @@ export function fmtCost(usd: number): string {
   return `$${usd.toFixed(2)}`;
 }
 
+export function fmtBytes(n: number): string {
+  if (n >= 1024 * 1024 * 1024) return `${trim1(n / (1024 * 1024 * 1024))} GB`;
+  if (n >= 1024 * 1024) return `${trim1(n / (1024 * 1024))} MB`;
+  if (n >= 1024) return `${trim1(n / 1024)} kB`;
+  return `${n} B`;
+}
+
+export function fmtAgo(epochSecs: number): string {
+  const d = Math.max(0, Math.floor(Date.now() / 1000) - epochSecs);
+  if (d < 60) return "just now";
+  if (d < 3600) return `${Math.floor(d / 60)}m ago`;
+  if (d < 86400) return `${Math.floor(d / 3600)}h ago`;
+  if (d < 30 * 86400) return `${Math.floor(d / 86400)}d ago`;
+  return new Date(epochSecs * 1000).toISOString().slice(0, 10);
+}
+
 export function prettyJson(v: unknown): string {
   try {
     return JSON.stringify(v, null, 2) ?? String(v);

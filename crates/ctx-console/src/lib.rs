@@ -1,6 +1,6 @@
 //! The browser bridge for ctx: the wire protocol over WebSocket, claude
-//! credential management for the default profile, and static serving of
-//! the web frontend.
+//! credential management for the default profile, read-only session
+//! workspace browsing, and static serving of the web frontend.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -10,33 +10,41 @@ use axum::routing::{get, post};
 use ctx::server::Server;
 use tower_http::services::{ServeDir, ServeFile};
 
+mod files;
 mod login;
 mod ws;
 
+pub use files::Workspaces;
 pub use login::LoginPaths;
 
-/// Shared handler state: the wire server sockets bridge into and the
-/// paths login handlers operate on.
+/// Shared handler state: the wire server sockets bridge into, the paths
+/// login handlers operate on, and the workspace resolver file handlers
+/// read through.
 #[derive(Clone)]
 struct AppState {
     server: Server,
     login: Arc<LoginPaths>,
+    files: Arc<Workspaces>,
 }
 
 /// Builds the console app: `/ws` bridges to the wire server, `/api/*`
-/// answers login requests, and everything else serves the frontend from
-/// `web_dir` with an SPA fallback to its `index.html`. A `web_dir`
-/// without an `index.html` serves a plain-text build hint instead.
-pub fn router(server: Server, login: LoginPaths, web_dir: &Path) -> Router {
+/// answers login and workspace file requests, and everything else serves
+/// the frontend from `web_dir` with an SPA fallback to its `index.html`.
+/// A `web_dir` without an `index.html` serves a plain-text build hint
+/// instead.
+pub fn router(server: Server, login: LoginPaths, workspaces: Workspaces, web_dir: &Path) -> Router {
     let state = AppState {
         server,
         login: Arc::new(login),
+        files: Arc::new(workspaces),
     };
     let router = Router::new()
         .route("/ws", get(ws::upgrade))
         .route("/api/login", get(login::status))
         .route("/api/login/import", post(login::import))
         .route("/api/logout", post(login::logout))
+        .route("/api/sessions/{sid}/files", get(files::list))
+        .route("/api/sessions/{sid}/files/raw", get(files::raw))
         .with_state(state);
     let index = web_dir.join("index.html");
     if index.is_file() {

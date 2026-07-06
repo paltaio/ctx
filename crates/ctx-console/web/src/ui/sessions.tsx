@@ -44,7 +44,9 @@ export function SessionsScreen({ s }: { s: AppState }) {
   const [prompt, setPrompt] = useState("");
   const [model, setModel] = useState("haiku");
   const [workspace, setWorkspace] = useState("");
+  const [schema, setSchema] = useState("");
   const [promptError, setPromptError] = useState<string | undefined>(undefined);
+  const [schemaError, setSchemaError] = useState<string | undefined>(undefined);
 
   const submit = (e: Event) => {
     e.preventDefault();
@@ -54,7 +56,25 @@ export function SessionsScreen({ s }: { s: AppState }) {
       return;
     }
     setPromptError(undefined);
-    void createSession({ prompt, model, workspace });
+    let resultSchema: Record<string, unknown> | undefined;
+    if (schema.trim()) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(schema);
+      } catch (err) {
+        setSchemaError(`Not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
+        document.getElementById("new-schema")?.focus();
+        return;
+      }
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        setSchemaError("The result schema must be a JSON object.");
+        document.getElementById("new-schema")?.focus();
+        return;
+      }
+      resultSchema = parsed as Record<string, unknown>;
+    }
+    setSchemaError(undefined);
+    void createSession({ prompt, model, workspace, resultSchema });
   };
 
   return (
@@ -120,6 +140,18 @@ export function SessionsScreen({ s }: { s: AppState }) {
                   onInput={(e) => setWorkspace((e.target as HTMLInputElement).value)}
                 />
               </div>
+            </div>
+            <div class="field">
+              <label for="new-schema">Result schema (JSON, optional)</label>
+              <textarea
+                id="new-schema"
+                class="input textarea mono"
+                rows={3}
+                placeholder={'{"type": "object", "properties": { ... }}'}
+                value={schema}
+                onInput={(e) => setSchema((e.target as HTMLTextAreaElement).value)}
+              />
+              {schemaError && <p class="form-error">{schemaError}</p>}
             </div>
             {s.createError && <p class="form-error">{s.createError}</p>}
             <div>

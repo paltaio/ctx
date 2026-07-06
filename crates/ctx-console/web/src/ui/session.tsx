@@ -4,6 +4,7 @@ import { fmtCost, fmtTokens } from "../format";
 import type { AppState, Item, Timeline } from "../store";
 import { patch } from "../store";
 import { ContextGauge, Spinner, StateChip } from "./bits";
+import { FilesPanel } from "./files";
 import { TimelineItem } from "./items";
 
 const CLOSED = new Set(["completed", "failed", "killed"]);
@@ -110,6 +111,7 @@ export function SessionScreen({ s }: { s: AppState }) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const stuckRef = useRef(true);
   const [unstuck, setUnstuck] = useState(false);
+  const [filesOpen, setFilesOpen] = useState(false);
 
   const itemCount = t?.items.length ?? 0;
   const lastSeq = t?.lastSeq ?? 0;
@@ -162,46 +164,60 @@ export function SessionScreen({ s }: { s: AppState }) {
             {fmtTokens(t.totals.input)} in {"\u00B7"} {fmtTokens(t.totals.output)} out{" "}
             {"\u00B7"} {fmtCost(t.totals.cost)}
           </span>
+          <button
+            class={`btn btn-ghost btn-sm${filesOpen ? " btn-toggled" : ""}`}
+            aria-pressed={filesOpen}
+            onClick={() => setFilesOpen(!filesOpen)}
+          >
+            Files
+          </button>
           <KillButton sid={sid} disabled={CLOSED.has(t.state)} />
         </div>
       </header>
-      <div class="timeline-wrap">
-        <div class="timeline" ref={scrollRef} onScroll={onScroll}>
-          {items.length === 0 ? (
-            <div class="timeline-empty">
-              <Spinner /> Waiting for the first event from this session.
+      <div class="session-body">
+        <div class="session-main">
+          <div class="timeline-wrap">
+            <div class="timeline" ref={scrollRef} onScroll={onScroll}>
+              {items.length === 0 ? (
+                <div class="timeline-empty">
+                  <Spinner /> Waiting for the first event from this session.
+                </div>
+              ) : (
+                items.map((it) => <TimelineItem sid={sid} item={it} key={it.seq} />)
+              )}
             </div>
-          ) : (
-            items.map((it) => <TimelineItem sid={sid} item={it} key={it.seq} />)
-          )}
+            {unstuck && (
+              <button
+                class="btn btn-ghost btn-sm jump-latest"
+                onClick={() => {
+                  const el = scrollRef.current;
+                  if (el) el.scrollTop = el.scrollHeight;
+                  stuckRef.current = true;
+                  setUnstuck(false);
+                }}
+              >
+                {"\u2193"} Latest
+              </button>
+            )}
+          </div>
+          <div class="session-footer">
+            <label class="sys-toggle">
+              <input
+                type="checkbox"
+                checked={s.showSystem}
+                onChange={(e) => patch({ showSystem: (e.target as HTMLInputElement).checked })}
+              />
+              system events{hiddenLogs > 0 && !s.showSystem ? ` (${hiddenLogs} hidden)` : ""}
+            </label>
+            {s.wsStatus !== "open" && <span class="ws-badge">reconnecting</span>}
+            {s.sendError && <span class="form-error footer-error">{s.sendError}</span>}
+          </div>
+          <Composer sid={sid} t={t} wsDown={s.wsStatus !== "open"} />
         </div>
-        {unstuck && (
-          <button
-            class="btn btn-ghost btn-sm jump-latest"
-            onClick={() => {
-              const el = scrollRef.current;
-              if (el) el.scrollTop = el.scrollHeight;
-              stuckRef.current = true;
-              setUnstuck(false);
-            }}
-          >
-            {"\u2193"} Latest
-          </button>
+        {filesOpen && (
+          <FilesPanel key={sid} sid={sid} sessionState={t.state} onClose={() => setFilesOpen(false)} />
         )}
       </div>
-      <div class="session-footer">
-        <label class="sys-toggle">
-          <input
-            type="checkbox"
-            checked={s.showSystem}
-            onChange={(e) => patch({ showSystem: (e.target as HTMLInputElement).checked })}
-          />
-          system events{hiddenLogs > 0 && !s.showSystem ? ` (${hiddenLogs} hidden)` : ""}
-        </label>
-        {s.wsStatus !== "open" && <span class="ws-badge">reconnecting</span>}
-        {s.sendError && <span class="form-error footer-error">{s.sendError}</span>}
-      </div>
-      <Composer sid={sid} t={t} wsDown={s.wsStatus !== "open"} />
     </div>
   );
 }

@@ -62,3 +62,15 @@ export interface LoginStatus {
   logged_in: boolean;
   host_login_available: boolean;
 }
+
+export interface FileEntry {
+  name: string;
+  kind: "dir" | "file";
+  size: number;
+  mtime: number;
+}
+
+export interface FileListing {
+  path: string;
+  entries: FileEntry[];
+}
