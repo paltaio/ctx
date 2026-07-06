@@ -38,9 +38,12 @@ mod common_core;
 mod common_driver;
 #[path = "common/helper.rs"]
 mod common_helper;
+#[path = "common/wire.rs"]
+mod common_wire;
 use common_core::{SLOW_SCRIPT, harness_socket, root_token};
 use common_driver::FakeDriver;
 use common_helper::{call, request};
+use common_wire::{Client, connect, send_req};
 
 const WAIT: Duration = Duration::from_secs(5);
 const QUIET: Duration = Duration::from_millis(100);
@@ -83,27 +86,8 @@ async fn wait_for_socket(socket: &Path) {
     panic!("server socket never appeared");
 }
 
-type Client<T> = Framed<T, FrameCodec>;
-
-async fn connect(socket: &Path) -> Client<UnixStream> {
-    let stream = UnixStream::connect(socket).await.unwrap();
-    Framed::new(stream, FrameCodec)
-}
-
-async fn send_req<T: AsyncRead + AsyncWrite + Unpin>(
-    client: &mut Client<T>,
-    id: &str,
-    request: &Request,
-) {
-    let frame = Frame::Req(ReqFrame::new(id, request).unwrap());
-    client.send(&frame).await.unwrap();
-}
-
 async fn next_res<T: AsyncRead + AsyncWrite + Unpin>(client: &mut Client<T>) -> ResFrame {
-    match next_frame(client).await {
-        Frame::Res(res) => res,
-        other => panic!("expected a res frame, got {other:?}"),
-    }
+    common_wire::next_res(client, WAIT).await
 }
 
 async fn next_event<T: AsyncRead + AsyncWrite + Unpin>(client: &mut Client<T>) -> EventFrame {
@@ -114,12 +98,7 @@ async fn next_event<T: AsyncRead + AsyncWrite + Unpin>(client: &mut Client<T>) -
 }
 
 async fn next_frame<T: AsyncRead + AsyncWrite + Unpin>(client: &mut Client<T>) -> Frame {
-    timeout(WAIT, client.next())
-        .await
-        .expect("timed out waiting for a frame")
-        .expect("connection closed")
-        .unwrap()
-        .unwrap()
+    common_wire::next_frame(client, WAIT).await
 }
 
 async fn assert_closed<T: AsyncRead + AsyncWrite + Unpin>(client: &mut Client<T>) {
@@ -133,9 +112,7 @@ async fn assert_quiet<T: AsyncRead + AsyncWrite + Unpin>(client: &mut Client<T>)
 }
 
 async fn hello<T: AsyncRead + AsyncWrite + Unpin>(client: &mut Client<T>) {
-    send_req(client, "h", &Request::Hello(Hello { proto: vec![1] })).await;
-    let res = next_res(client).await;
-    assert!(res.ok, "hello failed: {res:?}");
+    common_wire::hello(client, WAIT).await;
 }
 
 fn error_code(res: &ResFrame) -> ErrorCode {
@@ -248,18 +225,11 @@ async fn create_session<T: AsyncRead + AsyncWrite + Unpin>(client: &mut Client<T
     res.data.unwrap()["session"].as_str().unwrap().to_owned()
 }
 
-/// Reads frames until a res arrives, pushing interleaved events.
 async fn next_res_collecting<T: AsyncRead + AsyncWrite + Unpin>(
     client: &mut Client<T>,
     events: &mut Vec<EventFrame>,
 ) -> ResFrame {
-    loop {
-        match next_frame(client).await {
-            Frame::Res(res) => return res,
-            Frame::Event(event) => events.push(event),
-            other @ Frame::Req(_) => panic!("unexpected frame {other:?}"),
-        }
-    }
+    common_wire::next_res_collecting(client, events, WAIT).await
 }
 
 /// Reads frames until an event of the given type arrives, skipping other
