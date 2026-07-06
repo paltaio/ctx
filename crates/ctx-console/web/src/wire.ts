@@ -1,0 +1,64 @@
+export interface RequestFrame {
+  kind: "req";
+  v: 1;
+  id: string;
+  type: string;
+  data: unknown;
+}
+
+export interface ResponseOk {
+  kind: "res";
+  v: 1;
+  id: string;
+  ok: true;
+  data: unknown;
+}
+
+export interface ResponseErr {
+  kind: "res";
+  v: 1;
+  id: string;
+  ok: false;
+  error: { code: string; message: string };
+}
+
+export type Response = ResponseOk | ResponseErr;
+
+export interface EventFrame {
+  kind: "event";
+  v: 1;
+  sid: string;
+  seq: number;
+  type: string;
+  data: Record<string, unknown>;
+}
+
+export type ServerFrame = Response | EventFrame;
+
+export type WireSessionState =
+  | "created"
+  | "running"
+  | "waiting_input"
+  | "suspended"
+  | "orphaned"
+  | "completed"
+  | "failed"
+  | "killed";
+
+export interface SessionSummary {
+  session: string;
+  state: WireSessionState;
+  engine: string;
+  pins?: Record<string, string>;
+}
+
+export interface ImageStatus {
+  image: { present: boolean; label?: string };
+  engines: { engine: string; version?: string; present: boolean }[];
+}
+
+export interface LoginStatus {
+  profile: string;
+  logged_in: boolean;
+  host_login_available: boolean;
+}

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ctx", "crates/ctx-fake-engine", "crates/ctx-shim"]
+members = ["crates/ctx", "crates/ctx-console", "crates/ctx-fake-engine", "crates/ctx-shim"]
 
 [workspace.dependencies]
 async-trait = "0.1.89"

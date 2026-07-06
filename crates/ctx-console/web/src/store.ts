@@ -1,0 +1,572 @@
+import { useEffect, useReducer } from "preact/hooks";
+import type {
+  EventFrame,
+  ImageStatus,
+  LoginStatus,
+  SessionSummary,
+  WireSessionState,
+} from "./wire";
+
+export interface AgentInfo {
+  engine: string;
+  model: string;
+  depth: number;
+  parentId?: string;
+  status?: string;
+}
+
+export type Item =
+  | { kind: "divider"; seq: number; state: WireSessionState; reason?: string }
+  | {
+      kind: "agent-start";
+      seq: number;
+      agentId: string;
+      depth: number;
+      engine: string;
+      model: string;
+      parentId?: string;
+    }
+  | {
+      kind: "text";
+      seq: number;
+      agentId: string;
+      depth: number;
+      text: string;
+      streaming: boolean;
+    }
+  | { kind: "thinking"; seq: number; agentId: string; depth: number; summary: string }
+  | {
+      kind: "tool";
+      seq: number;
+      agentId: string;
+      depth: number;
+      callId: string;
+      tool: string;
+      args: unknown;
+      output: string;
+      done: boolean;
+      ok?: boolean;
+      result?: unknown;
+      error?: string;
+    }
+  | {
+      kind: "callback";
+      seq: number;
+      agentId: string;
+      depth: number;
+      callId: string;
+      tool: string;
+      args: unknown;
+    }
+  | {
+      kind: "question";
+      seq: number;
+      agentId: string;
+      depth: number;
+      questionId: string;
+      prompt: string;
+      options?: string[];
+      multi: boolean;
+      allowOther: boolean;
+      answered: boolean;
+      answer?: unknown;
+      error?: string;
+    }
+  | {
+      kind: "approval";
+      seq: number;
+      agentId: string;
+      depth: number;
+      approvalId: string;
+      op: string;
+      args: unknown;
+      decided: boolean;
+      allow?: boolean;
+      error?: string;
+    }
+  | { kind: "notify"; seq: number; agentId: string; level: string; message: string }
+  | {
+      kind: "login";
+      seq: number;
+      loginId: string;
+      engine: string;
+      profile: string;
+      url?: string;
+      userCode?: string;
+      instructions: string;
+      done?: { ok: boolean; detail?: string };
+    }
+  | {
+      kind: "agent-end";
+      seq: number;
+      agentId: string;
+      depth: number;
+      status: string;
+      message?: string;
+    }
+  | { kind: "result"; seq: number; text: string; structured?: unknown }
+  | {
+      kind: "usage";
+      seq: number;
+      agentId: string;
+      depth: number;
+      input: number;
+      output: number;
+      cost?: number;
+    }
+  | {
+      kind: "system";
+      seq: number;
+      sev: "dim" | "warn" | "error";
+      label: string;
+      text: string;
+      isLog: boolean;
+    }
+  | { kind: "unknown"; seq: number; type: string; data: unknown };
+
+export interface Timeline {
+  sid: string;
+  lastSeq: number;
+  state: WireSessionState;
+  agents: Record<string, AgentInfo>;
+  items: Item[];
+  callIdx: Record<string, number>;
+  openText: Record<string, number>;
+  loginIdx: Record<string, number>;
+  resultIdx: number;
+  totals: { input: number; output: number; cost: number };
+  context?: { tokens: number; window: number; ceiling: number };
+}
+
+export function emptyTimeline(sid: string): Timeline {
+  return {
+    sid,
+    lastSeq: 0,
+    state: "created",
+    agents: {},
+    items: [],
+    callIdx: {},
+    openText: {},
+    loginIdx: {},
+    resultIdx: -1,
+    totals: { input: 0, output: 0, cost: 0 },
+  };
+}
+
+type TextItem = Extract<Item, { kind: "text" }>;
+type ToolItem = Extract<Item, { kind: "tool" }>;
+type LoginItem = Extract<Item, { kind: "login" }>;
+
+function str(v: unknown): string {
+  return typeof v === "string" ? v : "";
+}
+
+function num(v: unknown): number {
+  return typeof v === "number" ? v : 0;
+}
+
+export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
+  // Replays and reconnect overlaps are deduped by seq: events apply at most once.
+  if (ev.sid !== prev.sid || ev.seq <= prev.lastSeq) return prev;
+  const t: Timeline = { ...prev, lastSeq: ev.seq, items: prev.items.slice() };
+  const d = ev.data ?? {};
+  const agentId = str(d.agent_id);
+  const depth = t.agents[agentId]?.depth ?? 0;
+
+  switch (ev.type) {
+    case "session.state": {
+      t.state = str(d.state) as WireSessionState;
+      t.items.push({
+        kind: "divider",
+        seq: ev.seq,
+        state: t.state,
+        reason: d.reason === undefined ? undefined : str(d.reason),
+      });
+      break;
+    }
+    case "agent.started": {
+      const info: AgentInfo = {
+        engine: str(d.engine),
+        model: str(d.model),
+        depth: num(d.depth),
+        parentId: d.parent_id === undefined ? undefined : str(d.parent_id),
+      };
+      t.agents = { ...t.agents, [agentId]: info };
+      t.items.push({
+        kind: "agent-start",
+        seq: ev.seq,
+        agentId,
+        depth: info.depth,
+        engine: info.engine,
+        model: info.model,
+        parentId: info.parentId,
+      });
+      break;
+    }
+    case "agent.text": {
+      const openIdx = t.openText[agentId];
+      const open = openIdx === undefined ? undefined : (t.items[openIdx] as TextItem);
+      if (d.final === false) {
+        if (open && openIdx !== undefined) {
+          t.items[openIdx] = { ...open, text: open.text + str(d.text) };
+        } else {
+          t.openText = { ...t.openText, [agentId]: t.items.length };
+          t.items.push({
+            kind: "text",
+            seq: ev.seq,
+            agentId,
+            depth,
+            text: str(d.text),
+            streaming: true,
+          });
+        }
+      } else if (d.final === true) {
+        // final:true carries the complete block; it REPLACES the accumulated
+        // streaming deltas rather than appending to them.
+        if (open && openIdx !== undefined) {
+          t.items[openIdx] = { ...open, text: str(d.text), streaming: false };
+          const rest = { ...t.openText };
+          delete rest[agentId];
+          t.openText = rest;
+        } else {
+          t.items.push({
+            kind: "text",
+            seq: ev.seq,
+            agentId,
+            depth,
+            text: str(d.text),
+            streaming: false,
+          });
+        }
+      } else {
+        t.items.push({
+          kind: "text",
+          seq: ev.seq,
+          agentId,
+          depth,
+          text: str(d.text),
+          streaming: false,
+        });
+      }
+      break;
+    }
+    case "agent.reasoning": {
+      t.items.push({ kind: "thinking", seq: ev.seq, agentId, depth, summary: str(d.summary) });
+      break;
+    }
+    case "tool.started": {
+      t.callIdx = { ...t.callIdx, [str(d.call_id)]: t.items.length };
+      t.items.push({
+        kind: "tool",
+        seq: ev.seq,
+        agentId,
+        depth,
+        callId: str(d.call_id),
+        tool: str(d.tool),
+        args: d.args,
+        output: "",
+        done: false,
+      });
+      break;
+    }
+    case "tool.output": {
+      const idx = t.callIdx[str(d.call_id)];
+      const it = idx === undefined ? undefined : (t.items[idx] as ToolItem);
+      if (it && idx !== undefined) {
+        t.items[idx] = { ...it, output: it.output + str(d.chunk) };
+      }
+      break;
+    }
+    case "tool.finished": {
+      const idx = t.callIdx[str(d.call_id)];
+      const it = idx === undefined ? undefined : (t.items[idx] as ToolItem);
+      if (it && idx !== undefined) {
+        t.items[idx] = {
+          ...it,
+          done: true,
+          ok: d.ok === true,
+          result: d.result,
+          error: d.error === undefined ? undefined : str(d.error),
+        };
+      }
+      break;
+    }
+    case "tool.callback": {
+      t.items.push({
+        kind: "callback",
+        seq: ev.seq,
+        agentId,
+        depth,
+        callId: str(d.call_id),
+        tool: str(d.tool),
+        args: d.args,
+      });
+      break;
+    }
+    case "question.asked": {
+      t.items.push({
+        kind: "question",
+        seq: ev.seq,
+        agentId,
+        depth,
+        questionId: str(d.question_id),
+        prompt: str(d.prompt),
+        options: Array.isArray(d.options) ? (d.options as string[]) : undefined,
+        multi: d.multi === true,
+        allowOther: d.allow_other === true,
+        answered: false,
+      });
+      break;
+    }
+    case "approval.requested": {
+      t.items.push({
+        kind: "approval",
+        seq: ev.seq,
+        agentId,
+        depth,
+        approvalId: str(d.approval_id),
+        op: str(d.op),
+        args: d.args,
+        decided: false,
+      });
+      break;
+    }
+    case "notify": {
+      t.items.push({
+        kind: "notify",
+        seq: ev.seq,
+        agentId,
+        level: str(d.level),
+        message: str(d.message),
+      });
+      break;
+    }
+    case "login.prompt": {
+      t.loginIdx = { ...t.loginIdx, [str(d.login_id)]: t.items.length };
+      t.items.push({
+        kind: "login",
+        seq: ev.seq,
+        loginId: str(d.login_id),
+        engine: str(d.engine),
+        profile: str(d.profile),
+        url: d.url === undefined ? undefined : str(d.url),
+        userCode: d.user_code === undefined ? undefined : str(d.user_code),
+        instructions: str(d.instructions),
+      });
+      break;
+    }
+    case "login.done": {
+      const idx = t.loginIdx[str(d.login_id)];
+      const it = idx === undefined ? undefined : (t.items[idx] as LoginItem);
+      const done = {
+        ok: d.ok === true,
+        detail: d.detail === undefined ? undefined : str(d.detail),
+      };
+      if (it && idx !== undefined) {
+        t.items[idx] = { ...it, done };
+      } else {
+        t.items.push({
+          kind: "system",
+          seq: ev.seq,
+          sev: done.ok ? "dim" : "error",
+          label: "login",
+          text: done.ok ? "login completed" : `login failed${done.detail ? `: ${done.detail}` : ""}`,
+          isLog: false,
+        });
+      }
+      break;
+    }
+    case "agent.finished": {
+      const info = t.agents[agentId];
+      if (info) t.agents = { ...t.agents, [agentId]: { ...info, status: str(d.status) } };
+      t.items.push({
+        kind: "agent-end",
+        seq: ev.seq,
+        agentId,
+        depth,
+        status: str(d.status),
+        message: d.message === undefined ? undefined : str(d.message),
+      });
+      break;
+    }
+    case "session.result": {
+      const item: Item = {
+        kind: "result",
+        seq: ev.seq,
+        text: str(d.text),
+        structured: d.structured,
+      };
+      if (t.resultIdx >= 0 && t.items[t.resultIdx]?.kind === "result") {
+        t.items[t.resultIdx] = item;
+      } else {
+        t.resultIdx = t.items.length;
+        t.items.push(item);
+      }
+      break;
+    }
+    case "usage": {
+      const input = num(d.input_tokens);
+      const output = num(d.output_tokens);
+      const cost = typeof d.cost_usd === "number" ? d.cost_usd : undefined;
+      t.totals = {
+        input: t.totals.input + input,
+        output: t.totals.output + output,
+        cost: t.totals.cost + (cost ?? 0),
+      };
+      t.items.push({ kind: "usage", seq: ev.seq, agentId, depth, input, output, cost });
+      break;
+    }
+    case "context.usage": {
+      t.context = { tokens: num(d.tokens), window: num(d.window), ceiling: num(d.ceiling) };
+      break;
+    }
+    case "rate.limited": {
+      const action = str(d.action);
+      const reset = d.reset_at === undefined ? "" : ` (resets ${str(d.reset_at)})`;
+      t.items.push({
+        kind: "system",
+        seq: ev.seq,
+        sev: action === "failing" ? "error" : "warn",
+        label: "rate limit",
+        text: `${str(d.engine)}/${str(d.profile)} rate limited: ${action}${reset}`,
+        isLog: false,
+      });
+      break;
+    }
+    case "engine.retrying":
+    case "engine.died":
+    case "engine.resumed": {
+      const what = ev.type.slice("engine.".length);
+      const attempt = d.attempt === undefined ? "" : ` (attempt ${num(d.attempt)})`;
+      const detail = d.detail === undefined ? "" : `: ${str(d.detail)}`;
+      t.items.push({
+        kind: "system",
+        seq: ev.seq,
+        sev: ev.type === "engine.died" ? "error" : "dim",
+        label: "engine",
+        text: `${what}${attempt}${detail}`,
+        isLog: false,
+      });
+      break;
+    }
+    case "lock.conflict": {
+      t.items.push({
+        kind: "system",
+        seq: ev.seq,
+        sev: "warn",
+        label: "lock",
+        text: `conflict on ${str(d.path)} (held by ${str(d.holder_agent)})`,
+        isLog: false,
+      });
+      break;
+    }
+    case "log": {
+      const level = str(d.level);
+      const sev = level === "error" ? "error" : level === "warn" ? "warn" : "dim";
+      t.items.push({
+        kind: "system",
+        seq: ev.seq,
+        sev,
+        label: level || "log",
+        text: str(d.message),
+        isLog: true,
+      });
+      break;
+    }
+    default: {
+      t.items.push({ kind: "unknown", seq: ev.seq, type: ev.type, data: ev.data });
+      break;
+    }
+  }
+  return t;
+}
+
+export type Screen = "boot" | "login" | "setup" | "sessions" | "session";
+
+export interface AppState {
+  screen: Screen;
+  bootError?: string;
+  login?: LoginStatus;
+  loginBusy: boolean;
+  loginError?: string;
+  image?: ImageStatus;
+  imageBusy?: "build" | "fetch";
+  imageError?: string;
+  sessions: SessionSummary[];
+  sessionsError?: string;
+  createBusy: boolean;
+  createError?: string;
+  active?: string;
+  timelines: Record<string, Timeline>;
+  wsStatus: "idle" | "connecting" | "open" | "down";
+  sendError?: string;
+  showSystem: boolean;
+}
+
+let state: AppState = {
+  screen: "boot",
+  loginBusy: false,
+  sessions: [],
+  createBusy: false,
+  timelines: {},
+  wsStatus: "idle",
+  showSystem: false,
+};
+
+const listeners = new Set<() => void>();
+
+export function getState(): AppState {
+  return state;
+}
+
+export function update(fn: (s: AppState) => AppState): void {
+  state = fn(state);
+  for (const l of listeners) l();
+}
+
+export function patch(p: Partial<AppState>): void {
+  update((s) => ({ ...s, ...p }));
+}
+
+export function dispatchEvent(ev: EventFrame): void {
+  update((s) => {
+    const prev = s.timelines[ev.sid] ?? emptyTimeline(ev.sid);
+    const next = applyEvent(prev, ev);
+    if (next === prev && s.timelines[ev.sid]) return s;
+    let sessions = s.sessions;
+    if (ev.type === "session.state") {
+      sessions = s.sessions.map((x) =>
+        x.session === ev.sid ? { ...x, state: next.state } : x,
+      );
+    }
+    return { ...s, sessions, timelines: { ...s.timelines, [ev.sid]: next } };
+  });
+}
+
+export function updateItem(sid: string, pred: (it: Item) => boolean, fn: (it: Item) => Item): void {
+  update((s) => {
+    const t = s.timelines[sid];
+    if (!t) return s;
+    const idx = t.items.findIndex(pred);
+    if (idx < 0) return s;
+    const items = t.items.slice();
+    const cur = items[idx];
+    if (!cur) return s;
+    items[idx] = fn(cur);
+    return { ...s, timelines: { ...s.timelines, [sid]: { ...t, items } } };
+  });
+}
+
+export function useAppState(): AppState {
+  const [, force] = useReducer((c: number) => c + 1, 0);
+  useEffect(() => {
+    const l = () => force(0);
+    listeners.add(l);
+    // catch updates that landed between first render and subscription
+    l();
+    return () => {
+      listeners.delete(l);
+    };
+  }, []);
+  return state;
+}
