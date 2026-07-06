@@ -450,6 +450,29 @@ fn unknown_stream_shapes_degrade_to_log_without_failing_the_turn() {
 }
 
 #[test]
+fn background_task_lifecycle_lines_are_dropped() {
+    let mut parser = ClaudeParser::default();
+    for line in [
+        r#"{"type":"system","subtype":"task_started","task_id":"b1g5pzdvg","tool_use_id":"toolu_01VcFiXezvoJT2RXj8aatbd9","description":"ctx wait q1","task_type":"local_bash","uuid":"9df25921-def8-4d7c-b085-ffedce0cb58e","session_id":"06861d95-a1db-4336-ad58-5fa4cdec80d3"}"#,
+        r#"{"type":"system","subtype":"task_updated","task_id":"b1g5pzdvg","tool_use_id":"toolu_01VcFiXezvoJT2RXj8aatbd9","status":"running"}"#,
+        r#"{"type":"system","subtype":"task_notification","task_id":"b1g5pzdvg","tool_use_id":"toolu_01VcFiXezvoJT2RXj8aatbd9","status":"completed","output_file":"/tmp/claude-1000/-workspace/06861d95-a1db-4336-ad58-5fa4cdec80d3/tasks/b1g5pzdvg.output","summary":"ctx wait q1","uuid":"e8ac2512-b7f1-4cd6-b470-80fe17a0e08e","session_id":"06861d95-a1db-4336-ad58-5fa4cdec80d3"}"#,
+    ] {
+        let events = parser.feed_line(line);
+        assert!(
+            events.is_empty(),
+            "expected no events for {line:?}, got {events:?}"
+        );
+    }
+
+    // Only the task_ family drops; other unknown subtypes still degrade.
+    let events = parser.feed_line(r#"{"type":"system","subtype":"novel_subtype"}"#);
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("expected one log event, got {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+}
+
+#[test]
 fn a_snapshot_backfills_text_the_delta_stream_dropped() {
     let mut parser = ClaudeParser::default();
     let events = parser.feed_line(

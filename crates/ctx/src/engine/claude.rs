@@ -343,6 +343,10 @@ impl ClaudeParser {
             // Request-cycle and thinking-budget telemetry; the raw log
             // keeps the payloads.
             Some("status" | "thinking_tokens") => Vec::new(),
+            // Background-task lifecycle for the engine's own tool runs
+            // (task_started, task_updated, task_notification, and future
+            // family members); the raw log keeps the payloads.
+            Some(subtype) if subtype.starts_with("task_") => Vec::new(),
             _ => vec![degraded(line)],
         }
     }
