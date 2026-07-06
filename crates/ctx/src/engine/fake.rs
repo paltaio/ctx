@@ -12,6 +12,8 @@
 //! - `{"final": "<text>"}` records the final assistant text.
 //! - `{"exit": "completed" | "failed" | "interrupted"}` records the turn
 //!   end classification.
+//! - `{"rate_limit": {"reset_unix": <secs>?, "detail": "<text>"}}` flags
+//!   the turn as rate limited.
 //!
 //! Anything else - unknown event types, unknown records, unparseable
 //! lines - degrades to a `log` event and never fails the turn.
@@ -152,7 +154,22 @@ impl TurnParser for FakeParser {
                 Err(_) => vec![degraded(line)],
             };
         }
+        if let Some(signal) = record.get("rate_limit") {
+            self.outcome.rate_limit = Some(super::RateLimitSignal {
+                reset_unix: signal.get("reset_unix").and_then(Value::as_i64),
+                detail: signal
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .unwrap_or("rate limited")
+                    .to_owned(),
+            });
+            return Vec::new();
+        }
         vec![degraded(line)]
+    }
+
+    fn engine_session(&self) -> Option<String> {
+        self.outcome.engine_session.clone()
     }
 
     fn finish(self: Box<Self>) -> TurnOutcome {

@@ -1611,7 +1611,9 @@ fn session_err(e: &SessionError) -> Response {
         SessionError::Killed { .. }
         | SessionError::Finished { .. }
         | SessionError::AgentFinished { .. }
+        | SessionError::NotOrphaned { .. }
         | SessionError::PendingExists { .. } => ErrorCode::Conflict,
+        SessionError::Sandbox(_) => ErrorCode::Sandbox,
         SessionError::InvalidPolicy { .. }
         | SessionError::InvalidSchema { .. }
         | SessionError::InvalidEgress { .. }

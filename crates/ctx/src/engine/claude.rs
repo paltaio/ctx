@@ -18,7 +18,8 @@ use serde_json::{Map, Value};
 
 use super::{
     AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx, LoginFlow,
-    ModelInfo, Profile, Sandbox, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
+    ModelInfo, Profile, RateLimitSignal, Sandbox, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
+    TurnUsage, UsageInfo, rfc3339_utc,
 };
 use crate::wire::{
     AgentReasoning, AgentText, EngineAttempt, Event, Log, ToolFinished, ToolStarted,
@@ -190,9 +191,13 @@ impl TurnParser for ClaudeParser {
             Some("assistant") => self.on_assistant(&record),
             Some("user") => on_user(&record),
             Some("result") => self.on_result(&record),
-            Some("rate_limit_event") => on_rate_limit(&record),
+            Some("rate_limit_event") => self.on_rate_limit(&record),
             _ => vec![degraded(line)],
         }
+    }
+
+    fn engine_session(&self) -> Option<String> {
+        self.outcome.engine_session.clone()
     }
 
     fn finish(self: Box<Self>) -> TurnOutcome {
@@ -234,11 +239,21 @@ impl ClaudeParser {
                     .and_then(Value::as_u64)
                     .and_then(|n| u32::try_from(n).ok())
                     .unwrap_or(1);
-                let mut detail = record
+                let error = record
                     .get("error")
                     .and_then(Value::as_str)
                     .unwrap_or("api retry")
                     .to_owned();
+                // A retry driven by a rate limit flags the turn, so a turn
+                // that then fails goes to the rate-limit policy; retries
+                // for other transient errors stay engine-death material.
+                if is_rate_limit_text(&error) {
+                    self.outcome.rate_limit = Some(RateLimitSignal {
+                        reset_unix: self.outcome.rate_limit.as_ref().and_then(|s| s.reset_unix),
+                        detail: error.clone(),
+                    });
+                }
+                let mut detail = error;
                 if let Some(delay) = record.get("delay_ms").and_then(Value::as_u64) {
                     let _ = write!(detail, " (retrying in {delay} ms)");
                 }
@@ -397,30 +412,45 @@ fn on_user(record: &Map<String, Value>) -> Vec<Event> {
     events
 }
 
-fn on_rate_limit(record: &Map<String, Value>) -> Vec<Event> {
-    let Some(info) = record.get("rate_limit_info").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    let status = info.get("status").and_then(Value::as_str).unwrap_or("");
-    if status == "allowed" {
-        return Vec::new();
+impl ClaudeParser {
+    /// A non-allowed `rate_limit_event` is the authoritative rate-limit
+    /// signal: it flags the turn for the rate-limit policy and carries the
+    /// reset instant when the stream reports one.
+    fn on_rate_limit(&mut self, record: &Map<String, Value>) -> Vec<Event> {
+        let Some(info) = record.get("rate_limit_info").and_then(Value::as_object) else {
+            return Vec::new();
+        };
+        let status = info.get("status").and_then(Value::as_str).unwrap_or("");
+        if status == "allowed" {
+            return Vec::new();
+        }
+        let kind = info
+            .get("rateLimitType")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let reset_unix = info.get("resetsAt").and_then(Value::as_i64);
+        let mut message = format!("claude rate limit {status} ({kind})");
+        if let Some(reset) = reset_unix.map(rfc3339_utc) {
+            let _ = write!(message, ", resets at {reset}");
+        }
+        self.outcome.rate_limit = Some(RateLimitSignal {
+            reset_unix,
+            detail: message.clone(),
+        });
+        vec![Event::Log(Log {
+            level: "warn".to_owned(),
+            message,
+        })]
     }
-    let kind = info
-        .get("rateLimitType")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    let mut message = format!("claude rate limit {status} ({kind})");
-    if let Some(reset) = info
-        .get("resetsAt")
-        .and_then(Value::as_i64)
-        .map(rfc3339_utc)
-    {
-        let _ = write!(message, ", resets at {reset}");
-    }
-    vec![Event::Log(Log {
-        level: "warn".to_owned(),
-        message,
-    })]
+}
+
+/// Whether an api error text describes a rate limit.
+fn is_rate_limit_text(error: &str) -> bool {
+    let error = error.to_lowercase();
+    error.contains("rate limit")
+        || error.contains("rate_limit")
+        || error.contains("429")
+        || error.contains("usage limit")
 }
 
 /// How the `result` line ends the turn. Success is its own subtype; the
@@ -568,33 +598,6 @@ pub fn uuid_v4() -> String {
         &hex[16..20],
         &hex[20..32]
     )
-}
-
-/// Formats a unix timestamp as an RFC 3339 UTC instant.
-fn rfc3339_utc(secs: i64) -> String {
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
-    )
-}
-
-/// Days since 1970-01-01 to a proleptic Gregorian date (Howard Hinnant's
-/// `civil_from_days`).
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    (yoe + era * 400 + i64::from(month <= 2), month, day)
 }
 
 fn degraded(line: &str) -> Event {

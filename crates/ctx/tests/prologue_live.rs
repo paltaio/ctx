@@ -20,24 +20,20 @@
 )]
 
 use std::collections::BTreeMap;
-use std::io;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use ctx::egress::proxy::EgressProxy;
-use ctx::engine::ExecSpec;
 use ctx::engine::claude::ClaudeEngine;
 use ctx::harness::{HarnessConfig, HarnessServer};
 use ctx::sandbox::{DockerDriver, SandboxDriver, SandboxId};
 use ctx::server::EventHub;
 use ctx::session::{
-    ManagerConfig, PendingResolution, ProcessError, ProcessRunner, RunningProcess,
-    SandboxProcessRunner, SessionManager,
+    ManagerConfig, PendingResolution, ProcessRunner, SandboxProcessRunner, SessionManager,
 };
 use ctx::store::{FsStore, Store};
-use ctx::wire::{Event, EventFrame, QuestionAsked, SessionCreate, SessionState};
+use ctx::wire::{Event, QuestionAsked, SessionCreate, SessionState};
 use futures_util::FutureExt;
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -61,7 +57,10 @@ mod common_sandbox;
 #[expect(dead_code, reason = "this binary uses only the shim builder")]
 mod common_shim;
 use common_exec::run;
-use common_live::{bridge_wait_exec, build_test_image, create_sandbox, seed_state, serve_proxy};
+use common_live::{
+    LateRunner, bridge_wait_exec, build_test_image, create_sandbox, seed_state, serve_proxy,
+    session_result, wait_until,
+};
 
 const PROMPT: &str = "Ask the human operator for the secret codeword. Once you have their \
     answer, finish by submitting your typed result: a JSON object whose \"codeword\" field \
@@ -78,66 +77,9 @@ fn codeword_schema() -> Value {
     })
 }
 
-/// A runner that delegates to the sandbox runner once the sandbox
-/// exists; the root turn spawned at session creation waits here until
-/// the container is up.
-struct LateRunner {
-    rx: watch::Receiver<Option<Arc<dyn ProcessRunner>>>,
-}
-
-#[async_trait]
-impl ProcessRunner for LateRunner {
-    async fn spawn(&self, spec: &ExecSpec) -> Result<Box<dyn RunningProcess>, ProcessError> {
-        let mut rx = self.rx.clone();
-        let runner = rx
-            .wait_for(Option::is_some)
-            .await
-            .map_err(|e| ProcessError::Io(io::Error::other(e)))?
-            .clone()
-            .expect("waited for a runner");
-        runner.spawn(spec).await
-    }
-}
-
-fn decode(frames: &[EventFrame]) -> Vec<Event> {
-    frames
-        .iter()
-        .map(|f| Event::decode(&f.r#type, &f.data).unwrap())
-        .collect()
-}
-
-/// Polls the persisted log until the predicate holds; panics past the
-/// deadline.
-async fn wait_until(
-    store: &FsStore,
-    sid: &str,
-    deadline: Duration,
-    pred: impl Fn(&[Event]) -> bool,
-) -> Vec<Event> {
-    let end = tokio::time::Instant::now() + deadline;
-    loop {
-        let events = decode(&store.events_after(sid, 0).unwrap());
-        if pred(&events) {
-            return events;
-        }
-        assert!(
-            tokio::time::Instant::now() < end,
-            "timed out waiting on the event log; got: {events:#?}"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
 fn question(events: &[Event]) -> Option<QuestionAsked> {
     events.iter().find_map(|e| match e {
         Event::QuestionAsked(q) => Some(q.clone()),
-        _ => None,
-    })
-}
-
-fn session_result(events: &[Event]) -> Option<(String, Option<Value>)> {
-    events.iter().find_map(|e| match e {
-        Event::SessionResult(r) => Some((r.text.clone(), r.structured.clone())),
         _ => None,
     })
 }

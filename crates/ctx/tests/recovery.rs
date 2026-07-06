@@ -1,0 +1,262 @@
+//! Orphan reconciliation, quiesce-then-resume, and the idle-sandbox
+//! reaper, driven against a recording in-memory sandbox driver. Turns
+//! run the `ctx-fake-engine` binary as real child processes.
+
+#![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ctx::sandbox::{SandboxDriver, SandboxId, SandboxInfo, SandboxRegistry, SandboxSpec};
+use ctx::server::EventHub;
+use ctx::session::{
+    IdleReaper, LocalProcessRunner, ManagerConfig, ReaperConfig, SessionError, SessionManager,
+    SessionSandboxRunner,
+};
+use ctx::store::{AgentMeta, FsStore, SessionMeta, Store};
+use ctx::wire::{Event, SessionState};
+
+#[path = "common/driver.rs"]
+mod common_driver;
+#[path = "common/fake.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_fake;
+
+use common_driver::FakeDriver;
+use common_fake::{EXIT_OK, ScriptEngine, create_spec, final_line, lines, wait_state, wait_until};
+
+/// A stored session in the given state, with one live root agent bound
+/// to a resumable engine session.
+fn stored_meta(state: SessionState, engine_session: Option<&str>) -> SessionMeta {
+    SessionMeta {
+        config: create_spec("recover me"),
+        state,
+        agents: BTreeMap::from([(
+            "a1".to_owned(),
+            AgentMeta {
+                parent_id: None,
+                engine: "fake".to_owned(),
+                model: "fake-1".to_owned(),
+                depth: 0,
+                status: None,
+                engine_session: engine_session.map(str::to_owned),
+            },
+        )]),
+    }
+}
+
+fn labeled(container: &str, session: Option<&str>) -> SandboxInfo {
+    SandboxInfo {
+        id: SandboxId::new(container),
+        session: session.map(str::to_owned),
+        running: true,
+    }
+}
+
+#[tokio::test]
+async fn reconcile_marks_live_stored_sessions_orphaned() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+    store
+        .create_session("s-run", &stored_meta(SessionState::Running, None))
+        .unwrap();
+    store
+        .create_session("s-susp", &stored_meta(SessionState::Suspended, None))
+        .unwrap();
+
+    let driver = Arc::new(FakeDriver::new());
+    *driver.listing.lock().unwrap() = vec![
+        labeled("c-run", Some("s-run")),
+        labeled("c-susp", Some("s-susp")),
+        labeled("c-ghost", Some("s-ghost")),
+        labeled("c-bare", None),
+    ];
+    let registry = SandboxRegistry::new(Arc::clone(&driver) as _);
+    let manager = SessionManager::new(
+        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::new(EventHub::default()),
+        Arc::new(LocalProcessRunner::new()),
+        ManagerConfig::default(),
+    );
+
+    let orphaned = manager.reconcile_orphans(&registry).await.unwrap();
+    assert_eq!(orphaned, vec!["s-run".to_owned()]);
+    assert_eq!(
+        store.read_meta("s-run").unwrap().state,
+        SessionState::Orphaned
+    );
+    assert_eq!(
+        store.read_meta("s-susp").unwrap().state,
+        SessionState::Suspended,
+        "a suspended session had nothing running and is unaffected"
+    );
+    let events: Vec<Event> = store
+        .events_after("s-run", 0)
+        .unwrap()
+        .iter()
+        .map(|f| Event::decode(&f.r#type, &f.data).unwrap())
+        .collect();
+    assert!(events.iter().any(
+        |e| matches!(e, Event::SessionState(s) if s.state == SessionState::Orphaned
+            && s.reason.is_some())
+    ));
+    // Every stored match is bound for later quiesce, resume, or reaping;
+    // nothing was destroyed.
+    assert_eq!(registry.binding("s-run").unwrap().as_str(), "c-run");
+    assert_eq!(registry.binding("s-susp").unwrap().as_str(), "c-susp");
+    assert_eq!(registry.binding("s-ghost"), None);
+    assert!(driver.destroyed_ids().is_empty());
+
+    // Marking again is a no-op, not a second transition.
+    let again = manager.reconcile_orphans(&registry).await.unwrap();
+    assert!(again.is_empty());
+}
+
+#[tokio::test]
+async fn resuming_an_orphaned_session_quiesces_the_container_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+    store
+        .create_session(
+            "s-orph",
+            &stored_meta(SessionState::Running, Some("es-orph")),
+        )
+        .unwrap();
+
+    let driver = Arc::new(FakeDriver::new());
+    *driver.listing.lock().unwrap() = vec![labeled("c1", Some("s-orph"))];
+    let registry = Arc::new(SandboxRegistry::new(Arc::clone(&driver) as _));
+    let engine = ScriptEngine::new(&[lines(&[final_line("resumed fine"), EXIT_OK.to_owned()])]);
+    let manager = SessionManager::new(
+        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::new(EventHub::default()),
+        Arc::new(SessionSandboxRunner::new(Arc::clone(&registry))),
+        ManagerConfig::default(),
+    );
+    manager.register_engine(Arc::clone(&engine) as Arc<dyn ctx::engine::Engine>);
+
+    let orphaned = manager.reconcile_orphans(&registry).await.unwrap();
+    assert_eq!(orphaned, vec!["s-orph".to_owned()]);
+    // Without adoption there is no session task to send to.
+    let err = manager
+        .send("s-orph", None, "hello?", true)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SessionError::NotFound { .. }), "got {err:?}");
+
+    manager
+        .resume_orphaned(&registry, "s-orph", "carry on")
+        .await
+        .unwrap();
+    let events = wait_state(&store, "s-orph", SessionState::Completed).await;
+    let states: Vec<SessionState> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::SessionState(s) => Some(s.state),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        states,
+        vec![
+            SessionState::Orphaned,
+            SessionState::Running,
+            SessionState::Completed,
+        ]
+    );
+
+    // The quiesce kill ran in the bound container before the resume turn
+    // execed the engine there.
+    let argvs = driver.exec_argvs("c1");
+    assert_eq!(argvs.len(), 2, "got {argvs:?}");
+    assert_eq!(argvs[0][0], "sh");
+    assert!(argvs[0][2].contains("kill -TERM") && argvs[0][2].contains("kill -KILL"));
+    assert_eq!(argvs[1][0], "ctx-fake-engine");
+
+    // The resume rode the stored engine session with the caller's text.
+    let specs = engine.specs();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].engine_session.as_deref(), Some("es-orph"));
+    assert_eq!(specs[0].prompt, "carry on");
+
+    // A session that is no longer orphaned refuses the orphan resume.
+    let err = manager
+        .resume_orphaned(&registry, "s-orph", "again")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SessionError::NotOrphaned { .. }),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_idle_reaper_destroys_the_sandbox_and_the_next_turn_recreates_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+    let driver = Arc::new(FakeDriver::new());
+    let registry = Arc::new(SandboxRegistry::new(Arc::clone(&driver) as _));
+    {
+        let driver = Arc::clone(&driver);
+        registry.set_provisioner(Box::new(move |sid| {
+            let driver = Arc::clone(&driver);
+            let spec = SandboxSpec::new("ctx-sandbox-fake", sid, "state");
+            Box::pin(async move { driver.create(&spec).await })
+        }));
+    }
+    let engine = ScriptEngine::new(&[
+        lines(&[final_line("one"), EXIT_OK.to_owned()]),
+        lines(&[final_line("two"), EXIT_OK.to_owned()]),
+    ]);
+    let manager = Arc::new(SessionManager::new(
+        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::new(EventHub::default()),
+        Arc::new(SessionSandboxRunner::new(Arc::clone(&registry))),
+        ManagerConfig::default(),
+    ));
+    manager.register_engine(Arc::clone(&engine) as Arc<dyn ctx::engine::Engine>);
+
+    let sid = manager
+        .create_session(create_spec("work in bursts"))
+        .await
+        .unwrap();
+    wait_state(&store, &sid, SessionState::Completed).await;
+    assert_eq!(driver.created.lock().unwrap().len(), 1);
+    assert_eq!(registry.binding(&sid).unwrap().as_str(), "sb1");
+
+    let reaper = IdleReaper::spawn(
+        Arc::clone(&manager),
+        Arc::clone(&registry),
+        ReaperConfig {
+            idle_sandbox: Duration::from_millis(40),
+            poll: Duration::from_millis(10),
+        },
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !driver.destroyed_ids().contains(&"sb1".to_owned()) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the reaper never destroyed the idle sandbox"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(registry.binding(&sid), None, "the binding is dropped");
+
+    // The next turn lazily provisions a fresh container.
+    manager.send(&sid, None, "more work", true).await.unwrap();
+    wait_until(&store, &sid, |events| {
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed))
+            .count()
+            == 2
+    })
+    .await;
+    assert_eq!(driver.created.lock().unwrap().len(), 2);
+    assert_eq!(
+        driver.exec_argvs("sb2").first().map(|argv| argv[0].clone()),
+        Some("ctx-fake-engine".to_owned())
+    );
+    reaper.stop().await;
+}

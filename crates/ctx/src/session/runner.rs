@@ -14,7 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
 
 use crate::engine::ExecSpec;
-use crate::sandbox::{ExecHandle, ExecStream, SandboxDriver, SandboxId};
+use crate::sandbox::{ExecHandle, ExecStream, SandboxDriver, SandboxId, SandboxRegistry};
 
 /// The grace a terminated process gets between SIGTERM and SIGKILL.
 const TERM_GRACE: Duration = Duration::from_secs(2);
@@ -39,13 +39,19 @@ pub enum ProcessError {
 /// environment without touching turn logic.
 #[async_trait]
 pub trait ProcessRunner: Send + Sync {
-    /// Starts the process an [`ExecSpec`] describes.
+    /// Starts the process an [`ExecSpec`] describes, for a turn of the
+    /// named session. Runners bound to one execution environment ignore
+    /// the session id; a manager-global runner routes by it.
     ///
     /// # Errors
     ///
     /// Returns an error when the spec carries no process or the spawn
     /// fails.
-    async fn spawn(&self, spec: &ExecSpec) -> Result<Box<dyn RunningProcess>, ProcessError>;
+    async fn spawn(
+        &self,
+        sid: &str,
+        spec: &ExecSpec,
+    ) -> Result<Box<dyn RunningProcess>, ProcessError>;
 }
 
 /// One live turn process: a line-by-line stdout stream, an exit status,
@@ -93,7 +99,11 @@ impl LocalProcessRunner {
 
 #[async_trait]
 impl ProcessRunner for LocalProcessRunner {
-    async fn spawn(&self, spec: &ExecSpec) -> Result<Box<dyn RunningProcess>, ProcessError> {
+    async fn spawn(
+        &self,
+        _sid: &str,
+        spec: &ExecSpec,
+    ) -> Result<Box<dyn RunningProcess>, ProcessError> {
         let ExecSpec::Sandbox {
             argv,
             env,
@@ -206,7 +216,11 @@ impl SandboxProcessRunner {
 
 #[async_trait]
 impl ProcessRunner for SandboxProcessRunner {
-    async fn spawn(&self, spec: &ExecSpec) -> Result<Box<dyn RunningProcess>, ProcessError> {
+    async fn spawn(
+        &self,
+        _sid: &str,
+        spec: &ExecSpec,
+    ) -> Result<Box<dyn RunningProcess>, ProcessError> {
         let ExecSpec::Sandbox { argv, .. } = spec else {
             return Err(ProcessError::NoProcess);
         };
@@ -214,6 +228,47 @@ impl ProcessRunner for SandboxProcessRunner {
         let handle = self
             .driver
             .exec(&self.sandbox, spec)
+            .await
+            .map_err(|source| ProcessError::Spawn {
+                argv0,
+                source: io::Error::other(source),
+            })?;
+        Ok(Box::new(SandboxProcess {
+            handle,
+            buffered: Vec::new(),
+            eof: false,
+        }))
+    }
+}
+
+/// Runs turns as execs in each session's registered sandbox, one runner
+/// for the whole manager: the binding registry routes every exec to the
+/// session's container and provisions one lazily when none is bound.
+pub struct SessionSandboxRunner {
+    registry: Arc<SandboxRegistry>,
+}
+
+impl SessionSandboxRunner {
+    /// A runner routing turns through a binding registry.
+    pub fn new(registry: Arc<SandboxRegistry>) -> Self {
+        Self { registry }
+    }
+}
+
+#[async_trait]
+impl ProcessRunner for SessionSandboxRunner {
+    async fn spawn(
+        &self,
+        sid: &str,
+        spec: &ExecSpec,
+    ) -> Result<Box<dyn RunningProcess>, ProcessError> {
+        let ExecSpec::Sandbox { argv, .. } = spec else {
+            return Err(ProcessError::NoProcess);
+        };
+        let argv0 = argv.first().ok_or(ProcessError::NoProcess)?.clone();
+        let handle = self
+            .registry
+            .exec(sid, spec)
             .await
             .map_err(|source| ProcessError::Spawn {
                 argv0,

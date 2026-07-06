@@ -8,11 +8,14 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
+use async_trait::async_trait;
 use ctx::egress::EgressPolicy;
 use ctx::egress::proxy::EgressProxy;
 use ctx::engine::claude::ClaudeEngine;
@@ -20,9 +23,12 @@ use ctx::engine::{Engine, ExecSpec};
 use ctx::image::{BuildRequest, ImageBuilder};
 use ctx::profiles;
 use ctx::sandbox::{DockerDriver, SandboxDriver, SandboxId, SandboxSpec};
+use ctx::session::{ProcessError, ProcessRunner, RunningProcess};
 use ctx::store::{FsStore, SessionMeta, Store};
-use ctx::wire::{SessionCreate, SessionState};
+use ctx::wire::{Event, EventFrame, SessionCreate, SessionState};
 use futures_util::FutureExt;
+use serde_json::Value;
+use tokio::sync::watch;
 
 use crate::common_credentials::seed_claude_credentials;
 use crate::common_exec::run;
@@ -60,6 +66,68 @@ fn session_meta(prompt: &str, profiles: &BTreeMap<String, String>) -> SessionMet
         state: SessionState::Created,
         agents: BTreeMap::new(),
     }
+}
+
+/// A runner that delegates to the sandbox runner once the sandbox
+/// exists; the root turn spawned at session creation waits here until
+/// the container is up.
+pub(crate) struct LateRunner {
+    pub(crate) rx: watch::Receiver<Option<Arc<dyn ProcessRunner>>>,
+}
+
+#[async_trait]
+impl ProcessRunner for LateRunner {
+    async fn spawn(
+        &self,
+        sid: &str,
+        spec: &ExecSpec,
+    ) -> Result<Box<dyn RunningProcess>, ProcessError> {
+        let mut rx = self.rx.clone();
+        let runner = rx
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|e| ProcessError::Io(io::Error::other(e)))?
+            .clone()
+            .expect("waited for a runner");
+        runner.spawn(sid, spec).await
+    }
+}
+
+fn decode(frames: &[EventFrame]) -> Vec<Event> {
+    frames
+        .iter()
+        .map(|f| Event::decode(&f.r#type, &f.data).unwrap())
+        .collect()
+}
+
+/// Polls the persisted log until the predicate holds; panics past the
+/// deadline.
+pub(crate) async fn wait_until(
+    store: &FsStore,
+    sid: &str,
+    deadline: Duration,
+    pred: impl Fn(&[Event]) -> bool,
+) -> Vec<Event> {
+    let end = tokio::time::Instant::now() + deadline;
+    loop {
+        let events = decode(&store.events_after(sid, 0).unwrap());
+        if pred(&events) {
+            return events;
+        }
+        assert!(
+            tokio::time::Instant::now() < end,
+            "timed out waiting on the event log; got: {events:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// The first session.result event's text and structured payload.
+pub(crate) fn session_result(events: &[Event]) -> Option<(String, Option<Value>)> {
+    events.iter().find_map(|e| match e {
+        Event::SessionResult(r) => Some((r.text.clone(), r.structured.clone())),
+        _ => None,
+    })
 }
 
 /// Polls until the shim's net bridge accepts connections.

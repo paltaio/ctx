@@ -10,8 +10,10 @@ use async_trait::async_trait;
 use crate::engine::{self, ExecSpec};
 
 mod docker;
+mod registry;
 
 pub use docker::DockerDriver;
+pub use registry::{SandboxProvisioner, SandboxRegistry};
 
 /// The container label carrying the owning session's id.
 pub const SESSION_LABEL: &str = "ctx.session";
@@ -28,6 +30,8 @@ pub enum SandboxError {
     Detached,
     #[error("exec exit code unavailable")]
     NoExitCode,
+    #[error("no sandbox for session {sid}")]
+    NoSandbox { sid: String },
     #[error("docker engine api error")]
     Api(#[from] bollard::errors::Error),
 }

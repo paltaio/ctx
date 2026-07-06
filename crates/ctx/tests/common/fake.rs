@@ -135,9 +135,13 @@ impl RecordingRunner {
 
 #[async_trait]
 impl ProcessRunner for RecordingRunner {
-    async fn spawn(&self, spec: &ExecSpec) -> Result<Box<dyn RunningProcess>, ProcessError> {
+    async fn spawn(
+        &self,
+        sid: &str,
+        spec: &ExecSpec,
+    ) -> Result<Box<dyn RunningProcess>, ProcessError> {
         self.specs.lock().unwrap().push(spec.clone());
-        self.inner.spawn(spec).await
+        self.inner.spawn(sid, spec).await
     }
 }
 

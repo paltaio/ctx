@@ -190,6 +190,15 @@ pub trait Store: Send + Sync {
     /// Returns [`StoreError::NotFound`] when the session does not exist.
     fn create_raw_turn(&self, sid: &str, turn: &str) -> Result<RawTurn, StoreError>;
 
+    /// Counts the session's raw turn logs, so a session picked up from
+    /// the store continues turn numbering instead of appending into a
+    /// previous run's files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the session does not exist.
+    fn raw_turn_count(&self, sid: &str) -> Result<u32, StoreError>;
+
     /// The session's runtime directory, where its sockets live.
     ///
     /// # Errors
@@ -412,6 +421,17 @@ impl Store for FsStore {
             .open(&path)
             .map_err(|e| io_err(&path, e))?;
         Ok(RawTurn { path, file })
+    }
+
+    fn raw_turn_count(&self, sid: &str) -> Result<u32, StoreError> {
+        let dir = self.existing_session_dir(sid)?.join(RAW_DIR);
+        let entries = fs::read_dir(&dir).map_err(|e| io_err(&dir, e))?;
+        let mut count = 0u32;
+        for entry in entries {
+            entry.map_err(|e| io_err(&dir, e))?;
+            count = count.saturating_add(1);
+        }
+        Ok(count)
     }
 
     fn run_dir(&self, sid: &str) -> Result<PathBuf, StoreError> {

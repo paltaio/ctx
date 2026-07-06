@@ -34,6 +34,10 @@ mod common_exec;
 #[path = "common/image.rs"]
 mod common_image;
 #[path = "common/live.rs"]
+#[expect(
+    dead_code,
+    reason = "this binary uses only the scaffold's session runner"
+)]
 mod common_live;
 #[path = "common/sandbox.rs"]
 #[expect(dead_code, reason = "this binary uses only the sid helper")]

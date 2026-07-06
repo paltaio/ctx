@@ -16,13 +16,16 @@ use super::{
     AGENT_TOKEN_ENV, AgentInfo, AgentTokens, AskSpec, ManagerConfig, PendingKind,
     PendingResolution, SessionError, SpawnSpec, locks, prologue,
 };
-use crate::engine::{Engine, ExecSpec, TurnEnd, TurnOutcome, TurnParser, TurnSpec};
+use crate::engine::{
+    Engine, ExecSpec, RateLimitSignal, TurnEnd, TurnOutcome, TurnParser, TurnSpec, rfc3339_utc,
+};
 use crate::server::EventHub;
 use crate::store::{AgentMeta, RawTurn, SessionMeta, Store, StoreError};
 use crate::wire::{
     AgentFinished, AgentStarted, AgentStatus, ApprovalRequested, EngineAttempt, Event,
-    LockConflict, Log, Notify, Policies, QuestionAsked, SessionCreate, SessionResult, SessionState,
-    SessionStateChange, ToolCallback, ToolFinished, ToolSpec, ToolStarted, Usage,
+    LockConflict, Log, Notify, Policies, QuestionAsked, RateLimitAction, RateLimitPolicy,
+    RateLimited, RateLimitedAction, SessionCreate, SessionResult, SessionState, SessionStateChange,
+    ToolCallback, ToolFinished, ToolSpec, ToolStarted, Usage,
 };
 
 /// The root agent's id; agents are numbered in spawn order.
@@ -34,6 +37,22 @@ const CONTINUATION_NUDGE: &str =
 
 /// The separator between messages batched into one follow-up turn.
 const BATCH_SEPARATOR: &str = "\n\n";
+
+/// The rate-limit retry delay, in policy seconds, when the engine
+/// reported no parseable reset time.
+const RATE_RETRY_FALLBACK_S: u64 = 60;
+
+/// Policy seconds until a rate limit's reset instant, or the fallback
+/// delay when none was reported or it is already past.
+fn wait_seconds(reset_unix: Option<i64>) -> u64 {
+    let Some(reset) = reset_unix else {
+        return RATE_RETRY_FALLBACK_S;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    u64::try_from(reset - now).map_or(RATE_RETRY_FALLBACK_S, |s| s.max(1))
+}
 
 /// The one turn a schema-bound root agent gets when it ends its final
 /// turn without a valid result.
@@ -104,6 +123,9 @@ pub(super) enum Cmd {
     ListAgents {
         reply: Reply<Vec<AgentInfo>>,
     },
+    Idle {
+        reply: Reply<bool>,
+    },
     QuestionBlock {
         reply: Reply<u64>,
     },
@@ -154,9 +176,7 @@ pub(super) enum Cmd {
 /// Everything a new session task starts from.
 pub(super) struct SessionSeed {
     pub sid: String,
-    pub config: SessionCreate,
-    pub engine: Arc<dyn Engine>,
-    pub model: String,
+    pub start: Start,
     pub store: Arc<dyn Store>,
     pub hub: Arc<EventHub>,
     pub runner: Arc<dyn ProcessRunner>,
@@ -165,13 +185,36 @@ pub(super) struct SessionSeed {
     pub commands: mpsc::Receiver<Cmd>,
 }
 
+/// How a session task comes to life: freshly created with a root agent
+/// to start, or adopted from its stored meta after the previous daemon
+/// process is gone.
+pub(super) enum Start {
+    Fresh {
+        config: SessionCreate,
+        engine: Arc<dyn Engine>,
+        model: String,
+    },
+    Adopt {
+        meta: SessionMeta,
+        /// The registered adapter for each engine the agent table names.
+        engines: HashMap<String, Arc<dyn Engine>>,
+        /// Raw turn logs already on disk; numbering continues past them.
+        raw_turns: u32,
+    },
+}
+
 /// A message from a turn task back to its session.
 enum TurnMsg {
     /// One stdout line's normalized events; the raw line is already
     /// persisted.
     Line { agent: String, events: Vec<Event> },
+    /// The stream reported the agent's engine session id; persisted as
+    /// soon as it appears, so a turn severed mid-flight stays resumable.
+    Session { agent: String, session: String },
     /// The turn's process ended.
     Ended { agent: String, ended: TurnEnded },
+    /// A rate-limit wait elapsed; the agent's turn retries now.
+    RetryDue { agent: String },
 }
 
 /// How a turn's process run concluded.
@@ -209,6 +252,14 @@ struct Agent {
     spent_usd: f64,
     /// Consecutive engine deaths; reset by a completed turn.
     deaths: u32,
+    /// Seconds spent in rate-limit waits, counted against the manager's
+    /// wait budget; reset by a completed turn.
+    rate_waited_s: u64,
+    /// The cancel handle of a scheduled rate-limit retry, when one is
+    /// pending.
+    retry: Option<CancellationToken>,
+    /// The raw log name of the agent's latest turn.
+    last_raw: Option<String>,
     /// The agent's last final message.
     last_text: Option<String>,
     finished: Option<AgentStatus>,
@@ -280,9 +331,7 @@ struct SessionTask {
 pub(super) async fn run(seed: SessionSeed) {
     let SessionSeed {
         sid,
-        config,
-        engine,
-        model,
+        start,
         store,
         hub,
         runner,
@@ -291,10 +340,19 @@ pub(super) async fn run(seed: SessionSeed) {
         mut commands,
     } = seed;
     let (turn_tx, mut turn_rx) = mpsc::channel(64);
-    let meta = SessionMeta {
-        config,
-        state: SessionState::Created,
-        agents: BTreeMap::new(),
+    let (meta, state, next_turn) = match &start {
+        Start::Fresh { config, .. } => (
+            SessionMeta {
+                config: config.clone(),
+                state: SessionState::Created,
+                agents: BTreeMap::new(),
+            },
+            SessionState::Created,
+            0,
+        ),
+        Start::Adopt {
+            meta, raw_turns, ..
+        } => (meta.clone(), meta.state, *raw_turns),
     };
     let mut task = SessionTask {
         sid,
@@ -304,7 +362,7 @@ pub(super) async fn run(seed: SessionSeed) {
         manager,
         tokens,
         meta,
-        state: SessionState::Created,
+        state,
         agents: HashMap::new(),
         pendings: HashMap::new(),
         locks: HashMap::new(),
@@ -314,13 +372,16 @@ pub(super) async fn run(seed: SessionSeed) {
         nudged: false,
         total_spawns: 0,
         next_agent: 1,
-        next_turn: 0,
+        next_turn,
         kick: Vec::new(),
         broken: false,
         turns: JoinSet::new(),
         turn_tx,
     };
-    task.start_root(engine, model).await;
+    match start {
+        Start::Fresh { engine, model, .. } => task.start_root(engine, model).await,
+        Start::Adopt { meta, engines, .. } => task.adopt(&meta, &engines),
+    }
     loop {
         tokio::select! {
             cmd = commands.recv() => match cmd {
@@ -371,6 +432,7 @@ fn attribute(event: Event, agent: &str) -> Event {
 
 /// Everything one turn task needs.
 struct TurnJob {
+    sid: String,
     agent: String,
     exec: ExecSpec,
     runner: Arc<dyn ProcessRunner>,
@@ -386,6 +448,7 @@ struct TurnJob {
 /// the turn ended. Cancellation and stalls terminate the process.
 async fn run_turn(job: TurnJob) {
     let TurnJob {
+        sid,
         agent,
         exec,
         runner,
@@ -399,7 +462,7 @@ async fn run_turn(job: TurnJob) {
         agent: agent.clone(),
         ended: e,
     };
-    let mut process = match runner.spawn(&exec).await {
+    let mut process = match runner.spawn(&sid, &exec).await {
         Ok(process) => process,
         Err(e) => {
             let _ = tx
@@ -410,6 +473,8 @@ async fn run_turn(job: TurnJob) {
             return;
         }
     };
+    // The engine session id already announced to the session task.
+    let mut announced: Option<String> = None;
     loop {
         let next = tokio::select! {
             biased;
@@ -457,6 +522,21 @@ async fn run_turn(job: TurnJob) {
         };
         raw = returned;
         let events = parser.feed_line(&line);
+        if parser.engine_session() != announced {
+            announced = parser.engine_session();
+            if let Some(session) = announced.clone()
+                && tx
+                    .send(TurnMsg::Session {
+                        agent: agent.clone(),
+                        session,
+                    })
+                    .await
+                    .is_err()
+            {
+                process.terminate().await;
+                return;
+            }
+        }
         if !events.is_empty()
             && tx
                 .send(TurnMsg::Line {
@@ -498,6 +578,9 @@ impl SessionTask {
             turns_used: 0,
             spent_usd: 0.0,
             deaths: 0,
+            rate_waited_s: 0,
+            retry: None,
+            last_raw: None,
             last_text: None,
             finished: None,
         };
@@ -513,6 +596,52 @@ impl SessionTask {
         self.kick.push(ROOT_AGENT.to_owned());
         self.pump().await;
         self.recompute("root agent started").await;
+    }
+
+    /// Rebuilds the agent tree from stored meta. Live agents get fresh
+    /// harness tokens and their stored engine session ids, so the next
+    /// message resumes their conversations; queues, pending waits, and
+    /// per-agent cap accounting from the previous process are gone.
+    fn adopt(&mut self, meta: &SessionMeta, engines: &HashMap<String, Arc<dyn Engine>>) {
+        let mut highest = 1;
+        for (id, stored) in &meta.agents {
+            let Some(engine) = engines.get(&stored.engine) else {
+                continue;
+            };
+            if let Ok(n) = id[1..].parse::<u32>() {
+                highest = highest.max(n);
+            }
+            let token = if stored.status.is_none() {
+                self.tokens.mint(&self.sid, id)
+            } else {
+                String::new()
+            };
+            self.agents.insert(
+                id.clone(),
+                Agent {
+                    parent: stored.parent_id.clone(),
+                    depth: stored.depth,
+                    engine: Arc::clone(engine),
+                    engine_name: stored.engine.clone(),
+                    model: stored.model.clone(),
+                    effort: None,
+                    token,
+                    engine_session: stored.engine_session.clone(),
+                    queue: VecDeque::new(),
+                    running: None,
+                    turns_used: 0,
+                    spent_usd: 0.0,
+                    deaths: 0,
+                    rate_waited_s: 0,
+                    retry: None,
+                    last_raw: None,
+                    last_text: None,
+                    finished: stored.status,
+                },
+            );
+        }
+        self.next_agent = highest;
+        self.total_spawns = u32::try_from(self.agents.len().saturating_sub(1)).unwrap_or(u32::MAX);
     }
 
     #[expect(
@@ -606,6 +735,9 @@ impl SessionTask {
             }
             Cmd::ListAgents { reply } => {
                 let _ = reply.send(Ok(self.list_agents()));
+            }
+            Cmd::Idle { reply } => {
+                let _ = reply.send(Ok(self.idle()));
             }
             Cmd::QuestionBlock { reply } => {
                 let _ = reply.send(Ok(self.question_block_s()));
@@ -791,6 +923,9 @@ impl SessionTask {
             turns_used: 0,
             spent_usd: 0.0,
             deaths: 0,
+            rate_waited_s: 0,
+            retry: None,
+            last_raw: None,
             last_text: None,
             finished: None,
         };
@@ -1262,10 +1397,36 @@ impl SessionTask {
                     }
                 }
             }
+            TurnMsg::Session { agent, session } => {
+                let Some(entry) = self.agents.get_mut(&agent) else {
+                    return;
+                };
+                if entry.engine_session.as_deref() != Some(&session) {
+                    entry.engine_session = Some(session);
+                    self.sync_meta().await;
+                }
+            }
             TurnMsg::Ended { agent, ended } => {
                 self.on_turn_ended(&agent, ended).await;
             }
+            TurnMsg::RetryDue { agent } => {
+                self.on_retry_due(&agent).await;
+            }
         }
+    }
+
+    /// A scheduled rate-limit retry came due: resume the engine session
+    /// with the continuation nudge, unless the agent is gone or busy.
+    async fn on_retry_due(&mut self, id: &str) {
+        let Some(agent) = self.agents.get_mut(id) else {
+            return;
+        };
+        agent.retry = None;
+        if !agent.live() || agent.running.is_some() || self.state == SessionState::Killed {
+            return;
+        }
+        self.start_turn(id, CONTINUATION_NUDGE.to_owned()).await;
+        self.sync_meta().await;
     }
 
     async fn on_turn_ended(&mut self, id: &str, ended: TurnEnded) {
@@ -1285,7 +1446,7 @@ impl SessionTask {
                 self.recompute("turn cancelled").await;
             }
             TurnEnded::NotRun { detail } => {
-                self.on_turn_death(id, detail).await;
+                self.on_turn_death(id, detail, None).await;
             }
             TurnEnded::Stalled { outcome } => {
                 self.harvest(id, &outcome).await;
@@ -1293,21 +1454,26 @@ impl SessionTask {
                     "no output for {}s",
                     self.manager.stall_timeout.as_secs_f64()
                 );
-                self.on_turn_death(id, detail).await;
+                self.on_turn_death(id, detail, outcome.rate_limit).await;
             }
             TurnEnded::Finished { outcome, exit_ok } => {
                 self.harvest(id, &outcome).await;
+                let rate = outcome.rate_limit;
                 match (exit_ok, outcome.end) {
                     (false, _) => {
-                        self.on_turn_death(id, "engine process exited with failure".to_owned())
-                            .await;
+                        self.on_turn_death(
+                            id,
+                            "engine process exited with failure".to_owned(),
+                            rate,
+                        )
+                        .await;
                     }
                     (true, None) => {
-                        self.on_turn_death(id, "engine stream ended mid-turn".to_owned())
+                        self.on_turn_death(id, "engine stream ended mid-turn".to_owned(), rate)
                             .await;
                     }
                     (true, Some(TurnEnd::Failed)) => {
-                        self.on_turn_death(id, "engine reported a failed turn".to_owned())
+                        self.on_turn_death(id, "engine reported a failed turn".to_owned(), rate)
                             .await;
                     }
                     (true, Some(TurnEnd::Interrupted)) => {
@@ -1318,6 +1484,7 @@ impl SessionTask {
                     (true, Some(TurnEnd::Completed)) => {
                         if let Some(agent) = self.agents.get_mut(id) {
                             agent.deaths = 0;
+                            agent.rate_waited_s = 0;
                         }
                         self.on_turn_completed(id).await;
                     }
@@ -1472,10 +1639,15 @@ impl SessionTask {
     }
 
     /// A turn died: nonzero exit, EOF mid-turn, a stall, or a process
-    /// that could not run. Resumes with a continuation nudge until the
-    /// attempts are spent, then fails the agent (and the session, for the
-    /// root agent).
-    async fn on_turn_death(&mut self, id: &str, detail: String) {
+    /// that could not run. A turn flagged as rate limited goes to the
+    /// rate-limit policy; otherwise the engine-death policy resumes with
+    /// a continuation nudge until the attempts are spent, then fails the
+    /// agent (and the session, for the root agent).
+    async fn on_turn_death(&mut self, id: &str, detail: String, rate: Option<RateLimitSignal>) {
+        if let Some(signal) = rate {
+            self.on_rate_limited(id, signal).await;
+            return;
+        }
         let attempt = {
             let Some(agent) = self.agents.get_mut(id) else {
                 return;
@@ -1510,18 +1682,146 @@ impl SessionTask {
                 self.start_turn(id, CONTINUATION_NUDGE.to_owned()).await;
             }
         } else {
-            let parent = self.agents.get(id).and_then(|a| a.parent.clone());
-            self.finish_agent(id, AgentStatus::Failed, Some(detail.clone()))
+            self.fail_agent(id, &format!("root engine died: {detail}"), detail)
                 .await;
-            if id == ROOT_AGENT {
-                self.set_state(SessionState::Failed, &format!("root engine died: {detail}"))
-                    .await;
-            } else if let Some(parent) = parent {
-                self.inject(&parent, format!("Agent {id} failed: {detail}"));
-                self.pump().await;
-            }
         }
         self.recompute("engine died").await;
+    }
+
+    /// Applies the session's rate-limit policy to a turn that died while
+    /// rate limited. `wait` retries at the reported reset, bounded by the
+    /// manager's wait budget; `fail` fails the turn immediately;
+    /// `failover` needs the sandbox recreated with the fallback profile's
+    /// mounts, which nothing owns yet, so it reports the action and fails
+    /// the turn.
+    async fn on_rate_limited(&mut self, id: &str, signal: RateLimitSignal) {
+        let Some(agent) = self.agents.get(id) else {
+            return;
+        };
+        let engine = agent.engine_name.clone();
+        let profile = self
+            .meta
+            .config
+            .profiles
+            .get(&engine)
+            .cloned()
+            .unwrap_or_default();
+        let reset_at = signal.reset_unix.map(rfc3339_utc);
+        let limited = |action| {
+            Event::RateLimited(RateLimited {
+                engine: engine.clone(),
+                profile: profile.clone(),
+                reset_at: reset_at.clone(),
+                action,
+            })
+        };
+        match self.rate_limit_action(&engine) {
+            RateLimitAction::Fail => {
+                self.emit(limited(RateLimitedAction::Failing)).await;
+                let detail = format!("rate limited: {}", signal.detail);
+                self.fail_agent(id, &detail.clone(), detail).await;
+            }
+            RateLimitAction::Failover(fallback) => {
+                self.emit(limited(RateLimitedAction::Failover)).await;
+                let detail = format!(
+                    "rate limited: {}; failover to profile {fallback} is not available",
+                    signal.detail
+                );
+                self.fail_agent(id, &detail.clone(), detail).await;
+            }
+            RateLimitAction::Wait => {
+                let wait_s = wait_seconds(signal.reset_unix);
+                let waited = self.agents.get(id).map_or(0, |a| a.rate_waited_s);
+                let budget = self.manager.rate_limit_wait_max_s;
+                if waited.saturating_add(wait_s) > budget {
+                    self.emit(limited(RateLimitedAction::Failing)).await;
+                    let detail = format!(
+                        "rate limited: {}; wait budget of {budget}s exhausted",
+                        signal.detail
+                    );
+                    self.fail_agent(id, &detail.clone(), detail).await;
+                } else {
+                    if let Some(agent) = self.agents.get_mut(id) {
+                        agent.rate_waited_s = waited.saturating_add(wait_s);
+                    }
+                    self.emit(limited(RateLimitedAction::Waiting)).await;
+                    self.schedule_retry(id, wait_s);
+                }
+            }
+        }
+        self.recompute("rate limited").await;
+    }
+
+    /// The configured rate-limit action for an engine; an absent policy
+    /// or engine entry defaults to `wait`.
+    fn rate_limit_action(&self, engine: &str) -> RateLimitAction {
+        match self
+            .meta
+            .config
+            .policies
+            .as_ref()
+            .and_then(|p| p.rate_limit.clone())
+        {
+            Some(RateLimitPolicy::All(action)) => action,
+            Some(RateLimitPolicy::PerEngine(map)) => {
+                map.get(engine).cloned().unwrap_or(RateLimitAction::Wait)
+            }
+            None => RateLimitAction::Wait,
+        }
+    }
+
+    /// Schedules the rate-limit retry: after `wait_s` policy seconds the
+    /// turn resumes with the continuation nudge. Finishing the agent or
+    /// killing the session cancels it.
+    fn schedule_retry(&mut self, id: &str, wait_s: u64) {
+        let token = CancellationToken::new();
+        if let Some(agent) = self.agents.get_mut(id) {
+            agent.retry = Some(token.clone());
+        }
+        let wait = self
+            .manager
+            .rate_limit_unit
+            .saturating_mul(u32::try_from(wait_s).unwrap_or(u32::MAX));
+        let tx = self.turn_tx.clone();
+        let agent = id.to_owned();
+        self.turns.spawn(async move {
+            tokio::select! {
+                () = token.cancelled() => {}
+                () = tokio::time::sleep(wait) => {
+                    let _ = tx.send(TurnMsg::RetryDue { agent }).await;
+                }
+            }
+        });
+    }
+
+    /// Fails an agent outright: the root's failure fails the session with
+    /// a recoverable reference, a child's failure is reported to its
+    /// parent.
+    async fn fail_agent(&mut self, id: &str, reason: &str, detail: String) {
+        let parent = self.agents.get(id).and_then(|a| a.parent.clone());
+        let reference = self.recoverable_ref(id);
+        self.finish_agent(id, AgentStatus::Failed, Some(detail.clone()))
+            .await;
+        if id == ROOT_AGENT {
+            self.set_state(SessionState::Failed, &format!("{reason}; {reference}"))
+                .await;
+        } else if let Some(parent) = parent {
+            self.inject(&parent, format!("Agent {id} failed: {detail}"));
+            self.pump().await;
+        }
+    }
+
+    /// What a recovery of this agent starts from: the engine session id
+    /// resumed by the next send, and the raw log of the turn that died.
+    fn recoverable_ref(&self, id: &str) -> String {
+        let agent = self.agents.get(id);
+        let session = agent
+            .and_then(|a| a.engine_session.as_deref())
+            .unwrap_or("none");
+        match agent.and_then(|a| a.last_raw.as_deref()) {
+            Some(raw) => format!("recoverable: engine session {session}, transcript raw/{raw}"),
+            None => format!("recoverable: engine session {session}"),
+        }
     }
 
     /// Starts turns for every kicked agent until nothing more can start.
@@ -1647,13 +1947,16 @@ impl SessionTask {
         let turn_name = format!("t{:04}-{id}", self.next_turn);
         let store = Arc::clone(&self.store);
         let sid = self.sid.clone();
-        let raw = tokio::task::spawn_blocking(move || store.create_raw_turn(&sid, &turn_name))
-            .await
-            .map_err(|_| StoreError::Corrupt {
-                path: std::path::PathBuf::new(),
-                detail: "raw log task failed".to_owned(),
-            })
-            .and_then(|r| r);
+        let raw = {
+            let turn_name = turn_name.clone();
+            tokio::task::spawn_blocking(move || store.create_raw_turn(&sid, &turn_name))
+                .await
+                .map_err(|_| StoreError::Corrupt {
+                    path: std::path::PathBuf::new(),
+                    detail: "raw log task failed".to_owned(),
+                })
+                .and_then(|r| r)
+        };
         let Ok(raw) = raw else {
             // The store cannot even open a raw log; nothing durable
             // can be recorded, so stop emitting rather than run blind.
@@ -1663,8 +1966,10 @@ impl SessionTask {
         let token = CancellationToken::new();
         if let Some(agent) = self.agents.get_mut(id) {
             agent.running = Some(token.clone());
+            agent.last_raw = Some(turn_name);
         }
         let job = TurnJob {
+            sid: self.sid.clone(),
             agent: id.to_owned(),
             exec,
             runner: Arc::clone(&self.runner),
@@ -1676,6 +1981,15 @@ impl SessionTask {
         };
         self.turns.spawn(run_turn(job));
         self.recompute("turn started").await;
+    }
+
+    /// Whether the sandbox is idle: no turn executes, and no pending wait
+    /// is inside its blocking window (a blocked helper process runs in
+    /// the container). Detached waits and scheduled rate-limit retries do
+    /// not hold the sandbox; the next turn recreates one when needed.
+    fn idle(&self) -> bool {
+        self.agents.values().all(|a| a.running.is_none())
+            && self.pendings.values().all(|p| p.detached)
     }
 
     /// Whether nothing keeps the session open: no live descendants, no
@@ -1741,6 +2055,9 @@ impl SessionTask {
             if let Some(token) = agent.running.take() {
                 token.cancel();
             }
+            if let Some(retry) = agent.retry.take() {
+                retry.cancel();
+            }
         }
         // A finished agent's helper token no longer authenticates.
         self.tokens.remove(&self.sid, id);
@@ -1770,6 +2087,9 @@ impl SessionTask {
         for agent in self.agents.values_mut() {
             if let Some(token) = agent.running.take() {
                 token.cancel();
+            }
+            if let Some(retry) = agent.retry.take() {
+                retry.cancel();
             }
         }
     }

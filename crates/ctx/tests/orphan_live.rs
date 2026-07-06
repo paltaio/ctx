@@ -1,0 +1,305 @@
+//! Live orphan-recovery smoke against the local daemon, ignored by
+//! default: a manager-owned claude session starts a long bash command in
+//! the sandbox, the manager's runtime is torn down mid-turn the way a
+//! dying daemon would be (the container and its engine process survive),
+//! and a fresh manager over the same state dir reconciles the container
+//! as orphaned, quiesces the leftover engine process, and resumes the
+//! engine session with a follow-up that must recall the first turn.
+//!
+//! Run explicitly (needs a logged-in host claude and the sandbox image
+//! build context):
+//! `cargo test -p ctx --test orphan_live -- --ignored --test-threads 1`
+//!
+//! The test builds only the dedicated `ctx-sandbox-test:latest` tag,
+//! creates only containers labeled with the session id plus a `ctx.test`
+//! marker, and removes them even when an assertion fails. Credentials
+//! are copied as opaque bytes; their contents are never read or printed.
+
+#![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
+#![expect(
+    clippy::print_stderr,
+    reason = "build progress and probe observations go to the test log"
+)]
+
+use std::collections::BTreeMap;
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ctx::egress::proxy::EgressProxy;
+use ctx::engine::ExecSpec;
+use ctx::engine::claude::ClaudeEngine;
+use ctx::harness::{HarnessConfig, HarnessServer};
+use ctx::sandbox::{DockerDriver, SandboxDriver, SandboxId, SandboxRegistry};
+use ctx::server::EventHub;
+use ctx::session::{
+    ManagerConfig, ProcessRunner, SandboxProcessRunner, SessionManager, SessionSandboxRunner,
+};
+use ctx::store::{FsStore, Store};
+use ctx::wire::{Event, SessionCreate, SessionState};
+use futures_util::FutureExt;
+use serde_json::Value;
+use tokio::sync::watch;
+
+#[path = "common/credentials.rs"]
+mod common_credentials;
+#[path = "common/exec.rs"]
+mod common_exec;
+#[path = "common/image.rs"]
+mod common_image;
+#[path = "common/live.rs"]
+#[expect(
+    dead_code,
+    reason = "this binary wires its manager-owned session from the scaffold's parts"
+)]
+mod common_live;
+#[path = "common/sandbox.rs"]
+#[expect(dead_code, reason = "this binary uses only the sid helper")]
+mod common_sandbox;
+#[path = "common/shim.rs"]
+#[expect(dead_code, reason = "this binary uses only the shim builder")]
+mod common_shim;
+use common_exec::run;
+use common_live::{
+    LateRunner, bridge_wait_exec, build_test_image, create_sandbox, seed_state, serve_proxy,
+    session_result, wait_until,
+};
+
+const PROMPT: &str = "Use your Bash tool to run exactly this command in the foreground and \
+    wait for it to finish: `sleep 300 && echo finished-the-nap`. Run nothing else before it.";
+
+const FOLLOW_UP: &str = "Do not wait for that command and do not run any more tools. In one \
+    short sentence, state the exact shell command you were asked to run at the start of this \
+    session, then end your turn.";
+
+/// Whether a bash tool call carrying the sleep command has started.
+fn sleep_started(events: &[Event]) -> bool {
+    events.iter().any(|e| match e {
+        Event::ToolStarted(t) => {
+            t.tool == "bash"
+                && t.args
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c.contains("sleep 300"))
+        }
+        _ => false,
+    })
+}
+
+/// One line per process in the container: its cmdline, spaces for NULs.
+async fn cmdlines(driver: &DockerDriver, sandbox: &SandboxId) -> String {
+    let spec = ExecSpec::Sandbox {
+        argv: vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            r#"for f in /proc/[0-9]*/cmdline; do tr '\0' ' ' < "$f" 2>/dev/null; echo; done"#
+                .to_owned(),
+        ],
+        env: vec![],
+        cwd: None,
+        stdin: None,
+    };
+    let (code, stdout, stderr) = run(driver, sandbox, &spec).await;
+    assert_eq!(code, 0, "process listing failed: {stderr}");
+    stdout
+}
+
+/// What phase one leaves behind for the fresh manager: the state dir,
+/// the session, its container, and the first manager's parts, which
+/// must stay alive until the runtime is torn out from under them.
+struct Severed {
+    state: tempfile::TempDir,
+    sid: String,
+    sandbox: SandboxId,
+    _manager: Arc<SessionManager>,
+    _harness: Arc<HarnessServer>,
+    _proxy: Arc<EgressProxy>,
+    _runner_tx: watch::Sender<Option<Arc<dyn ProcessRunner>>>,
+}
+
+#[test]
+#[ignore = "requires the local docker daemon and claude credentials"]
+fn a_dead_managers_session_is_orphaned_quiesced_and_resumed() {
+    let profile_map = BTreeMap::from([("claude".to_owned(), "default".to_owned())]);
+
+    // Phase one: a manager owns a session whose turn is stuck in a long
+    // bash sleep, then its whole runtime is dropped without cleanup -
+    // tasks die mid-poll, nothing terminates the exec, the container
+    // and the engine process keep running.
+    let rt1 = tokio::runtime::Runtime::new().unwrap();
+    let severed = rt1.block_on(start_severed_session(&profile_map));
+    rt1.shutdown_background();
+    std::thread::sleep(Duration::from_secs(2));
+
+    let rt2 = tokio::runtime::Runtime::new().unwrap();
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        rt2.block_on(recover(&severed));
+    }));
+    let destroyed = rt2.block_on(async {
+        let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
+        driver.destroy(&severed.sandbox).await
+    });
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+    destroyed.expect("the sandbox should be destroyed");
+}
+
+async fn start_severed_session(profile_map: &BTreeMap<String, String>) -> Severed {
+    build_test_image().await;
+    let (state, _profile_dir) = seed_state();
+    let store = Arc::new(FsStore::open(state.path()).unwrap());
+    let (runner_tx, runner_rx) = watch::channel(None::<Arc<dyn ProcessRunner>>);
+    let manager = Arc::new(SessionManager::new(
+        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::new(EventHub::default()),
+        Arc::new(LateRunner { rx: runner_rx }),
+        ManagerConfig::default(),
+    ));
+    manager.register_engine(Arc::new(ClaudeEngine::new()));
+    let harness = Arc::new(HarnessServer::new(
+        Arc::clone(&manager),
+        Arc::clone(&store) as Arc<dyn Store>,
+        HarnessConfig::default(),
+    ));
+    let proxy = Arc::new(EgressProxy::new());
+    let driver = Arc::new(DockerDriver::connect().expect("the daemon endpoint should parse"));
+
+    let sid = manager
+        .create_session(SessionCreate {
+            engine: "claude".to_owned(),
+            model: Some("haiku".to_owned()),
+            prompt: PROMPT.to_owned(),
+            profiles: profile_map.clone(),
+            workspace: None,
+            caps: None,
+            policies: None,
+            deltas: None,
+            result_schema: None,
+            egress_extra: None,
+            system_prompt_extra: None,
+            context: None,
+        })
+        .await
+        .unwrap();
+    let run_dir = store.run_dir(&sid).unwrap();
+    serve_proxy(&proxy, &sid, &run_dir).await;
+    harness.serve_session(&sid).await.unwrap();
+    let sandbox = create_sandbox(&driver, state.path(), &sid, profile_map).await;
+
+    let result = AssertUnwindSafe(async {
+        let (code, _, _) = run(&driver, &sandbox, &bridge_wait_exec()).await;
+        assert_eq!(code, 0, "the shim bridge should come up");
+        runner_tx
+            .send(Some(Arc::new(SandboxProcessRunner::new(
+                Arc::clone(&driver) as Arc<dyn SandboxDriver>,
+                sandbox.clone(),
+            )) as Arc<dyn ProcessRunner>))
+            .unwrap();
+
+        wait_until(&store, &sid, Duration::from_mins(5), sleep_started).await;
+        // The engine session id must already be durable, or nothing
+        // could resume the severed turn.
+        let meta = store.read_meta(&sid).unwrap();
+        assert!(
+            meta.agents["a1"].engine_session.is_some(),
+            "the engine session id is persisted mid-turn"
+        );
+        // The sleep is a real process in the container, not just a
+        // streamed tool call.
+        let deadline = tokio::time::Instant::now() + Duration::from_mins(1);
+        while !cmdlines(&driver, &sandbox).await.contains("sleep 300") {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the sleep never appeared in the container"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        eprintln!("session {sid} mid-turn with a live sleep; severing the manager");
+    })
+    .catch_unwind()
+    .await;
+    if let Err(panic) = result {
+        let _ = driver.destroy(&sandbox).await;
+        std::panic::resume_unwind(panic);
+    }
+
+    Severed {
+        state,
+        sid,
+        sandbox,
+        _manager: manager,
+        _harness: harness,
+        _proxy: proxy,
+        _runner_tx: runner_tx,
+    }
+}
+
+async fn recover(severed: &Severed) {
+    let sid = &severed.sid;
+    let store = Arc::new(FsStore::open(severed.state.path()).unwrap());
+    let driver = Arc::new(DockerDriver::connect().expect("the daemon endpoint should parse"));
+    let registry = Arc::new(SandboxRegistry::new(
+        Arc::clone(&driver) as Arc<dyn SandboxDriver>
+    ));
+    let manager = Arc::new(SessionManager::new(
+        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::new(EventHub::default()),
+        Arc::new(SessionSandboxRunner::new(Arc::clone(&registry))),
+        ManagerConfig::default(),
+    ));
+    manager.register_engine(Arc::new(ClaudeEngine::new()));
+    let harness = Arc::new(HarnessServer::new(
+        Arc::clone(&manager),
+        Arc::clone(&store) as Arc<dyn Store>,
+        HarnessConfig::default(),
+    ));
+    let proxy = Arc::new(EgressProxy::new());
+    let run_dir = store.run_dir(sid).unwrap();
+    serve_proxy(&proxy, sid, &run_dir).await;
+    harness.serve_session(sid).await.unwrap();
+
+    // The leftover engine process survived the manager's death.
+    let survivors = cmdlines(&driver, &severed.sandbox).await;
+    assert!(
+        survivors.contains("sleep 300"),
+        "the engine's sleep should have outlived the manager: {survivors}"
+    );
+
+    let orphaned = manager.reconcile_orphans(&registry).await.unwrap();
+    assert!(
+        orphaned.contains(sid),
+        "reconcile should orphan {sid}: {orphaned:?}"
+    );
+    assert_eq!(store.read_meta(sid).unwrap().state, SessionState::Orphaned);
+    assert_eq!(
+        registry.binding(sid).unwrap().as_str(),
+        severed.sandbox.as_str()
+    );
+
+    manager
+        .resume_orphaned(&registry, sid, FOLLOW_UP)
+        .await
+        .unwrap();
+    // Quiesce ran before the resume turn: the sleep is gone.
+    let after = cmdlines(&driver, &severed.sandbox).await;
+    assert!(
+        !after.contains("sleep 300"),
+        "quiesce should have killed the leftover engine process: {after}"
+    );
+
+    let events = wait_until(&store, sid, Duration::from_mins(5), |e| {
+        e.iter()
+            .any(|ev| matches!(ev, Event::SessionState(s) if s.state == SessionState::Completed))
+    })
+    .await;
+    let (answer, _) = session_result(&events).expect("a session.result event");
+    eprintln!("resumed answer: {answer:?}");
+    assert!(
+        answer.contains("sleep 300"),
+        "the resumed turn recalls the first turn's command: {answer:?}"
+    );
+
+    proxy.shutdown();
+    harness.shutdown();
+}

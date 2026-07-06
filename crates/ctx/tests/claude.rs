@@ -416,6 +416,66 @@ fn rate_limit_events_log_only_when_not_allowed() {
 }
 
 #[test]
+fn a_rejected_rate_limit_event_flags_the_turn_with_its_reset() {
+    let mut parser = ClaudeParser::default();
+    parser.feed_line(
+        r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1783242000,"rateLimitType":"five_hour"}}"#,
+    );
+    let allowed = Box::new(parser).finish();
+    assert_eq!(allowed.rate_limit, None, "an allowed status is no signal");
+
+    let mut parser = ClaudeParser::default();
+    parser.feed_line(
+        r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1783242000,"rateLimitType":"five_hour"}}"#,
+    );
+    let outcome = Box::new(parser).finish();
+    let signal = outcome.rate_limit.expect("a rejected status is the signal");
+    assert_eq!(signal.reset_unix, Some(1_783_242_000));
+    assert!(signal.detail.contains("five_hour"));
+}
+
+#[test]
+fn a_rate_limit_flavored_api_retry_flags_the_turn() {
+    let mut parser = ClaudeParser::default();
+    parser.feed_line(
+        r#"{"type":"system","subtype":"api_retry","attempt":1,"error":"overloaded_error"}"#,
+    );
+    parser.feed_line(
+        r#"{"type":"system","subtype":"api_retry","attempt":2,"error":"429 rate limit exceeded"}"#,
+    );
+    let outcome = Box::new(parser).finish();
+    let signal = outcome
+        .rate_limit
+        .expect("a rate-limit retry is the signal");
+    assert_eq!(signal.reset_unix, None);
+    assert!(signal.detail.contains("rate limit"));
+
+    let mut parser = ClaudeParser::default();
+    parser.feed_line(
+        r#"{"type":"system","subtype":"api_retry","attempt":1,"error":"overloaded_error"}"#,
+    );
+    assert_eq!(
+        Box::new(parser).finish().rate_limit,
+        None,
+        "a transient overload retry is engine-death material, not a rate limit"
+    );
+}
+
+#[test]
+fn the_harvested_session_id_is_readable_mid_turn() {
+    let mut parser = ClaudeParser::default();
+    assert_eq!(parser.engine_session(), None);
+    parser.feed_line(
+        r#"{"type":"system","subtype":"init","session_id":"11111111-2222-3333-4444-555555555555","model":"haiku","claude_code_version":"2.1.0"}"#,
+    );
+    assert_eq!(
+        parser.engine_session().as_deref(),
+        Some("11111111-2222-3333-4444-555555555555"),
+        "the id is available before the turn ends"
+    );
+}
+
+#[test]
 fn result_errors_classify_interrupted_versus_failed() {
     let cases = [
         (

@@ -9,7 +9,10 @@ use std::time::Duration;
 use ctx::harness::HarnessConfig;
 use ctx::session::{ManagerConfig, PendingKind, PendingResolution, SessionError, SpawnSpec};
 use ctx::store::Store;
-use ctx::wire::{AgentStatus, Caps, EngineDeathPolicy, Event, Policies, SessionState};
+use ctx::wire::{
+    AgentStatus, Caps, EngineDeathPolicy, Event, Policies, RateLimitAction, RateLimitPolicy,
+    RateLimitedAction, SessionState,
+};
 use serde_json::json;
 
 #[path = "common/fake.rs"]
@@ -47,6 +50,61 @@ fn death_policy(resume_attempts: u32) -> Option<Policies> {
         engine_death: Some(EngineDeathPolicy { resume_attempts }),
         ..Policies::default()
     })
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "builds the Option-typed policies field"
+)]
+fn rate_policy(action: RateLimitAction) -> Option<Policies> {
+    Some(Policies {
+        rate_limit: Some(RateLimitPolicy::All(action)),
+        ..Policies::default()
+    })
+}
+
+/// A manager whose rate-limit waits elapse in milliseconds.
+fn fast_rate_config() -> ManagerConfig {
+    ManagerConfig {
+        rate_limit_unit: Duration::from_millis(2),
+        ..ManagerConfig::default()
+    }
+}
+
+fn unix_now() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap()
+}
+
+fn rate_limit_line(reset_unix: Option<i64>, detail: &str) -> String {
+    match reset_unix {
+        Some(reset) => {
+            format!(r#"{{"rate_limit":{{"reset_unix":{reset},"detail":"{detail}"}}}}"#)
+        }
+        None => format!(r#"{{"rate_limit":{{"detail":"{detail}"}}}}"#),
+    }
+}
+
+const EXIT_FAILED: &str = r#"{"exit":"failed"}"#;
+
+fn rate_limited(events: &[Event]) -> Vec<(RateLimitedAction, Option<String>, String, String)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::RateLimited(r) => Some((
+                r.action,
+                r.reset_at.clone(),
+                r.engine.clone(),
+                r.profile.clone(),
+            )),
+            _ => None,
+        })
+        .collect()
 }
 
 // Script building. One line per record, played by ctx-fake-engine.
@@ -705,5 +763,204 @@ async fn a_stalled_turn_is_engine_death() {
         finishes(&events)[0].1,
         AgentStatus::Failed,
         "the second stall exhausts the resume attempts"
+    );
+}
+
+#[tokio::test]
+async fn engine_death_recovers_when_the_nudged_resume_succeeds() {
+    let rig = rig(&[
+        lines(&[session_line("es-flaky"), "#exit 1".to_owned()]),
+        lines(&[final_line("recovered"), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("survive one crash"))
+        .await
+        .unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let cycle: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::EngineDied(_) => Some("died"),
+            Event::EngineResumed(_) => Some("resumed"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cycle, vec!["died", "resumed"]);
+    assert_eq!(results(&events), vec![("recovered".to_owned(), None)]);
+    assert_eq!(
+        finishes(&events),
+        vec![("a1".to_owned(), AgentStatus::Completed, None)]
+    );
+    let specs = rig.engine.specs();
+    assert_eq!(specs[1].engine_session.as_deref(), Some("es-flaky"));
+    assert_eq!(
+        specs[1].prompt,
+        "Your previous turn ended unexpectedly. Continue the task from where it stopped."
+    );
+}
+
+#[tokio::test]
+async fn exhausted_deaths_fail_the_session_with_a_recoverable_reference() {
+    let mut spec = create_spec("doomed");
+    spec.policies = death_policy(0);
+    let rig = rig(&[lines(&[session_line("es-gone"), "#exit 1".to_owned()])]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
+    let (state, reason) = state_seq(&events).pop().unwrap();
+    assert_eq!(state, SessionState::Failed);
+    let reason = reason.unwrap();
+    assert!(
+        reason.contains("recoverable: engine session es-gone"),
+        "the failure names the engine session: {reason:?}"
+    );
+    assert!(
+        reason.contains("transcript raw/t0001-a1"),
+        "the failure points at the turn transcript: {reason:?}"
+    );
+    let meta = rig.store.read_meta(&sid).unwrap();
+    assert_eq!(meta.agents["a1"].engine_session.as_deref(), Some("es-gone"));
+}
+
+#[tokio::test]
+async fn a_rate_limited_turn_waits_until_the_reset_and_retries() {
+    // The default policy is wait: the failed turn emits rate.limited
+    // with the reported reset and retries there instead of burning an
+    // engine-death attempt.
+    let reset = unix_now() + 2;
+    let rig = rig_with(
+        &[
+            lines(&[
+                session_line("es-rl"),
+                rate_limit_line(Some(reset), "requests exhausted"),
+                EXIT_FAILED.to_owned(),
+            ]),
+            lines(&[final_line("after the reset"), EXIT_OK.to_owned()]),
+        ],
+        fast_rate_config(),
+    );
+    let sid = rig
+        .manager
+        .create_session(create_spec("press on"))
+        .await
+        .unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let limited = rate_limited(&events);
+    assert_eq!(limited.len(), 1);
+    let (action, reset_at, engine, profile) = &limited[0];
+    assert_eq!(*action, RateLimitedAction::Waiting);
+    assert_eq!(engine, "fake");
+    assert_eq!(profile, "default");
+    assert!(
+        reset_at.as_deref().is_some_and(|r| r.ends_with('Z')),
+        "the parseable reset surfaces as RFC 3339: {reset_at:?}"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::EngineDied(_))),
+        "a rate-limited death is not an engine death"
+    );
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2, "one retry at the reset");
+    assert_eq!(specs[1].engine_session.as_deref(), Some("es-rl"));
+    assert_eq!(results(&events), vec![("after the reset".to_owned(), None)]);
+}
+
+#[tokio::test]
+async fn an_exhausted_rate_limit_wait_budget_fails_the_session() {
+    let mut spec = create_spec("wait forever");
+    spec.policies = rate_policy(RateLimitAction::Wait);
+    let config = ManagerConfig {
+        rate_limit_wait_max_s: 5,
+        ..fast_rate_config()
+    };
+    let rig = rig_with(
+        &[lines(&[
+            session_line("es-wall"),
+            rate_limit_line(Some(unix_now() + 3600), "weekly limit reached"),
+            EXIT_FAILED.to_owned(),
+        ])],
+        config,
+    );
+    let sid = rig.manager.create_session(spec).await.unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
+    let limited = rate_limited(&events);
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].0, RateLimitedAction::Failing);
+    assert_eq!(rig.engine.specs().len(), 1, "no retry past the budget");
+    let fins = finishes(&events);
+    assert_eq!(fins[0].1, AgentStatus::Failed);
+    assert!(
+        fins[0]
+            .2
+            .as_deref()
+            .is_some_and(|m| m.contains("wait budget of 5s exhausted")),
+        "got {fins:?}"
+    );
+    let (_, reason) = state_seq(&events).pop().unwrap();
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.contains("recoverable: engine session es-wall")),
+        "got {reason:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_fail_policy_fails_a_rate_limited_turn_immediately() {
+    let mut spec = create_spec("no patience");
+    spec.policies = rate_policy(RateLimitAction::Fail);
+    let rig = rig_with(
+        &[lines(&[
+            rate_limit_line(None, "requests exhausted"),
+            EXIT_FAILED.to_owned(),
+        ])],
+        fast_rate_config(),
+    );
+    let sid = rig.manager.create_session(spec).await.unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
+    let limited = rate_limited(&events);
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].0, RateLimitedAction::Failing);
+    assert_eq!(limited[0].1, None, "no reset was reported");
+    assert_eq!(rig.engine.specs().len(), 1, "no retry under fail");
+    assert_eq!(
+        finishes(&events),
+        vec![(
+            "a1".to_owned(),
+            AgentStatus::Failed,
+            Some("rate limited: requests exhausted".to_owned())
+        )]
+    );
+}
+
+#[tokio::test]
+async fn the_failover_policy_reports_the_action_and_fails_the_turn() {
+    let mut spec = create_spec("switch profiles");
+    spec.policies = rate_policy(RateLimitAction::Failover("backup".to_owned()));
+    let rig = rig_with(
+        &[lines(&[
+            rate_limit_line(None, "requests exhausted"),
+            EXIT_FAILED.to_owned(),
+        ])],
+        fast_rate_config(),
+    );
+    let sid = rig.manager.create_session(spec).await.unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
+    let limited = rate_limited(&events);
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].0, RateLimitedAction::Failover);
+    let fins = finishes(&events);
+    assert!(
+        fins[0]
+            .2
+            .as_deref()
+            .is_some_and(|m| m.contains("failover to profile backup is not available")),
+        "got {fins:?}"
     );
 }

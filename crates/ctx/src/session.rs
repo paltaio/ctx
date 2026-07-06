@@ -18,20 +18,24 @@ use tokio_util::task::TaskTracker;
 
 use crate::egress::EgressPolicy;
 use crate::engine::Engine;
+use crate::sandbox::{SandboxError, SandboxRegistry};
 use crate::server::EventHub;
 use crate::store::{SessionMeta, Store, StoreError};
-use crate::wire::{Policies, SessionCreate, SessionState, ToolSpec};
+use crate::wire::{Event, Policies, SessionCreate, SessionState, SessionStateChange, ToolSpec};
 
 mod locks;
 mod prologue;
+mod reaper;
 mod runner;
 mod task;
 
+pub use reaper::{IdleReaper, ReaperConfig};
 pub use runner::{
     LocalProcessRunner, ProcessError, ProcessRunner, RunningProcess, SandboxProcessRunner,
+    SessionSandboxRunner,
 };
 
-use task::{Cmd, SessionSeed};
+use task::{Cmd, SessionSeed, Start};
 
 /// A session-manager failure. Spawn-cap violations are distinct variants
 /// so callers relay them precisely.
@@ -77,8 +81,12 @@ pub enum SessionError {
     ResultSubmitted,
     #[error("result rejected: {detail}")]
     ResultInvalid { detail: String },
+    #[error("session {sid} is not orphaned")]
+    NotOrphaned { sid: String },
     #[error("store failed")]
     Store(#[from] StoreError),
+    #[error("sandbox operation failed")]
+    Sandbox(#[from] SandboxError),
     #[error("session task failed: {detail}")]
     Internal { detail: String },
 }
@@ -92,6 +100,12 @@ pub struct ManagerConfig {
     pub stall_timeout: Duration,
     /// Fallback model per engine when a create or spawn names none.
     pub default_models: HashMap<String, String>,
+    /// The real duration of one policy second in rate-limit waits. Tests
+    /// shrink it so waits elapse without real delays.
+    pub rate_limit_unit: Duration,
+    /// The most seconds an agent may spend in rate-limit waits under the
+    /// `wait` policy before the turn fails; reset by a completed turn.
+    pub rate_limit_wait_max_s: u64,
 }
 
 impl Default for ManagerConfig {
@@ -99,6 +113,8 @@ impl Default for ManagerConfig {
         Self {
             stall_timeout: Duration::from_mins(5),
             default_models: HashMap::new(),
+            rate_limit_unit: Duration::from_secs(1),
+            rate_limit_wait_max_s: Duration::from_hours(6).as_secs(),
         }
     }
 }
@@ -300,9 +316,11 @@ impl SessionManager {
         let (tx, rx) = mpsc::channel(64);
         let seed = SessionSeed {
             sid: sid.clone(),
-            config: spec,
-            engine,
-            model,
+            start: Start::Fresh {
+                config: spec,
+                engine,
+                model,
+            },
             store: Arc::clone(&self.store),
             hub: Arc::clone(&self.hub),
             runner: Arc::clone(&self.runner),
@@ -313,6 +331,181 @@ impl SessionManager {
         self.sessions_lock().insert(sid.clone(), tx);
         self.tasks.spawn(task::run(seed));
         Ok(sid)
+    }
+
+    /// Picks a stored session back up after the process that ran it is
+    /// gone: rebuilds its task from `meta.json`, so sends and resumes
+    /// work again. Idempotent for sessions that already have a live task.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing or killed session, or when an
+    /// engine its agent table names is not registered.
+    pub async fn adopt_session(&self, sid: &str) -> Result<(), SessionError> {
+        if self.sessions_lock().contains_key(sid) {
+            return Ok(());
+        }
+        let store = Arc::clone(&self.store);
+        let owned = sid.to_owned();
+        let (meta, raw_turns) = run_store(move || {
+            let meta = store.read_meta(&owned)?;
+            let raw_turns = store.raw_turn_count(&owned)?;
+            Ok((meta, raw_turns))
+        })
+        .await?;
+        if meta.state == SessionState::Killed {
+            return Err(SessionError::Killed {
+                sid: sid.to_owned(),
+            });
+        }
+        let engines = {
+            let registered = self.engines_lock();
+            let mut engines = HashMap::new();
+            for agent in meta.agents.values() {
+                let Some(engine) = registered.get(&agent.engine) else {
+                    return Err(SessionError::UnknownEngine {
+                        engine: agent.engine.clone(),
+                    });
+                };
+                engines.insert(agent.engine.clone(), Arc::clone(engine));
+            }
+            engines
+        };
+        let (tx, rx) = mpsc::channel(64);
+        let seed = SessionSeed {
+            sid: sid.to_owned(),
+            start: Start::Adopt {
+                meta,
+                engines,
+                raw_turns,
+            },
+            store: Arc::clone(&self.store),
+            hub: Arc::clone(&self.hub),
+            runner: Arc::clone(&self.runner),
+            manager: self.config.clone(),
+            tokens: Arc::clone(&self.tokens),
+            commands: rx,
+        };
+        {
+            let mut sessions = self.sessions_lock();
+            if sessions.contains_key(sid) {
+                return Ok(());
+            }
+            sessions.insert(sid.to_owned(), tx);
+        }
+        self.tasks.spawn(task::run(seed));
+        Ok(())
+    }
+
+    /// Reconciles the driver's `ctx.session`-labeled containers against
+    /// the store: a stored session that was live when its daemon died is
+    /// marked `orphaned` (emitting `session.state`), and every match is
+    /// bound in the registry for quiesce, resume, and reaping. Nothing is
+    /// destroyed. Returns the sids marked orphaned by this pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the driver cannot be queried or the store
+    /// cannot record a transition.
+    pub async fn reconcile_orphans(
+        &self,
+        registry: &SandboxRegistry,
+    ) -> Result<Vec<String>, SessionError> {
+        let mut orphaned = Vec::new();
+        for info in registry.discover().await? {
+            let Some(sid) = info.session else {
+                continue;
+            };
+            if self.sessions_lock().contains_key(&sid) {
+                // A live task owns this session; it is not an orphan.
+                continue;
+            }
+            let store = Arc::clone(&self.store);
+            let meta = {
+                let sid = sid.clone();
+                match run_store(move || store.read_meta(&sid)).await {
+                    Ok(meta) => meta,
+                    // A container whose session the store does not know
+                    // is not ours to touch.
+                    Err(SessionError::Store(StoreError::NotFound { .. })) => continue,
+                    Err(e) => return Err(e),
+                }
+            };
+            registry.bind(&sid, info.id);
+            if !matches!(
+                meta.state,
+                SessionState::Created | SessionState::Running | SessionState::WaitingInput
+            ) {
+                // Suspended sessions had nothing running; finished ones
+                // keep their state. Only a session that believed itself
+                // live lost anything.
+                continue;
+            }
+            self.mark_orphaned(&sid, meta).await?;
+            orphaned.push(sid);
+        }
+        Ok(orphaned)
+    }
+
+    /// Appends the `orphaned` transition for a task-less session and
+    /// updates its meta projection.
+    async fn mark_orphaned(&self, sid: &str, mut meta: SessionMeta) -> Result<(), SessionError> {
+        let event = Event::SessionState(SessionStateChange {
+            state: SessionState::Orphaned,
+            reason: Some("daemon restarted while the sandbox lived".to_owned()),
+        });
+        meta.state = SessionState::Orphaned;
+        let store = Arc::clone(&self.store);
+        let owned = sid.to_owned();
+        let frame = run_store(move || {
+            let frame = store.append_event(&owned, &event)?;
+            store.write_meta(&owned, &meta)?;
+            Ok(frame)
+        })
+        .await?;
+        self.hub.publish(&frame);
+        Ok(())
+    }
+
+    /// Resumes an orphaned session with a message: quiesces its container
+    /// (leftover engine processes get SIGTERM, then SIGKILL), adopts the
+    /// stored session, and queues the text for the root agent, whose next
+    /// turn resumes the stored engine session.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session, a session that is not
+    /// orphaned, a failed quiesce, or a send the session refuses.
+    pub async fn resume_orphaned(
+        &self,
+        registry: &SandboxRegistry,
+        sid: &str,
+        text: &str,
+    ) -> Result<(), SessionError> {
+        let store = Arc::clone(&self.store);
+        let meta = {
+            let sid = sid.to_owned();
+            run_store(move || store.read_meta(&sid)).await?
+        };
+        if meta.state != SessionState::Orphaned {
+            return Err(SessionError::NotOrphaned {
+                sid: sid.to_owned(),
+            });
+        }
+        registry.quiesce(sid).await?;
+        self.adopt_session(sid).await?;
+        self.send(sid, None, text, false).await
+    }
+
+    /// Whether the session's sandbox is idle: no turn executes and no
+    /// pending wait is inside its blocking window. The idle reaper
+    /// destroys sandboxes that stay idle past their window.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session.
+    pub async fn session_idle(&self, sid: &str) -> Result<bool, SessionError> {
+        self.command(sid, |reply| Cmd::Idle { reply }).await
     }
 
     /// Queues a user message for an agent (the root agent by default),
