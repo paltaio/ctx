@@ -353,6 +353,10 @@ pub struct Policies {
     /// the default ladder is armed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_budget: Option<ContextBudgetPolicy>,
+    /// The wall-clock ceiling on one engine invocation, in seconds; a turn
+    /// running past it is cut and routed through engine-death handling.
+    #[serde(default = "default_turn_max_s")]
+    pub turn_max_s: u64,
     /// How long a callback tool call may run before it fails, counted from
     /// invocation.
     #[serde(default = "default_tool_timeout_s")]
@@ -371,10 +375,15 @@ impl Default for Policies {
             rate_limit: None,
             engine_death: None,
             context_budget: None,
+            turn_max_s: default_turn_max_s(),
             tool_timeout_s: default_tool_timeout_s(),
             callback_grace_s: default_callback_grace_s(),
         }
     }
+}
+
+fn default_turn_max_s() -> u64 {
+    3600
 }
 
 fn default_tool_timeout_s() -> u64 {

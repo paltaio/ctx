@@ -112,6 +112,7 @@ fn full_session_create() -> Request {
                 }],
                 kill_at: 1.05,
             })),
+            turn_max_s: 1800,
             tool_timeout_s: 90,
             callback_grace_s: 30,
         }),
@@ -152,6 +153,7 @@ fn session_create_frame_shape() {
                         "steps":[{"at":0.9,"message":"wrap up"}],
                         "kill_at":1.05
                     },
+                    "turn_max_s":1800,
                     "tool_timeout_s":90,
                     "callback_grace_s":30
                 },

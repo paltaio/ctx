@@ -183,6 +183,7 @@ pub struct LoopSessionConfig {
     pub rate_limit: Option<crate::wire::RateLimitPolicy>,
     pub engine_death: Option<crate::wire::EngineDeathPolicy>,
     pub context_budget: Option<crate::wire::ContextBudgetPolicy>,
+    pub turn_max_s: Option<u64>,
     pub tool_timeout_s: Option<u64>,
     pub callback_grace_s: Option<u64>,
 }

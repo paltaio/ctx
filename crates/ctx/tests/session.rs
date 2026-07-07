@@ -68,6 +68,18 @@ fn death_policy(resume_attempts: u32) -> Option<Policies> {
     clippy::unnecessary_wraps,
     reason = "builds the Option-typed policies field"
 )]
+fn turn_max_policy(turn_max_s: u64, resume_attempts: u32) -> Option<Policies> {
+    Some(Policies {
+        turn_max_s,
+        engine_death: Some(EngineDeathPolicy { resume_attempts }),
+        ..Policies::default()
+    })
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "builds the Option-typed policies field"
+)]
 fn rate_policy(action: RateLimitAction) -> Option<Policies> {
     Some(Policies {
         rate_limit: Some(RateLimitPolicy::All(action)),
@@ -129,6 +141,18 @@ fn text_line(text: &str) -> String {
     format!(
         r#"{{"emit":{{"type":"agent.text","data":{{"agent_id":"engine","text":"{text}","final":true}}}}}}"#
     )
+}
+
+/// A turn that streams inside the stall window for longer than any short
+/// `turn_max_s` ceiling under test, then would exit cleanly.
+fn chatty_turn(session: &str) -> String {
+    let mut parts = vec![session_line(session)];
+    for i in 0..60 {
+        parts.push(text_line(&format!("line-{i}")));
+        parts.push(sleep_line(100));
+    }
+    parts.push(EXIT_OK.to_owned());
+    lines(&parts)
 }
 
 fn delta_text_line(text: &str) -> String {
@@ -1251,6 +1275,85 @@ async fn a_stalled_turn_is_engine_death() {
         finishes(&events)[0].1,
         AgentStatus::Failed,
         "the second stall exhausts the resume attempts"
+    );
+}
+
+#[tokio::test]
+async fn a_turn_past_turn_max_s_is_engine_death() {
+    // A turn that keeps emitting inside the stall window still hits the
+    // per-invocation wall-clock ceiling; the cut is an engine death, and
+    // the resume bound is shared with every other death cause.
+    let mut spec = create_spec("chatty");
+    spec.policies = turn_max_policy(1, 1);
+    let rig = rig(&[chatty_turn("es-loud"), chatty_turn("es-loud")]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
+    let cycle: Vec<(&str, u32)> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::EngineDied(a) => Some(("died", a.attempt)),
+            Event::EngineResumed(a) => Some(("resumed", a.attempt)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        cycle,
+        vec![("died", 1), ("resumed", 1), ("died", 2)],
+        "one resume, then the second overrun is final"
+    );
+    let deaths: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::EngineDied(a) => Some(a.detail.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        deaths.iter().all(|d| d.contains("turn ran past")),
+        "got {deaths:?}"
+    );
+    assert!(
+        results(&events).is_empty(),
+        "an overrun cut delivers no result"
+    );
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[1].engine_session.as_deref(), Some("es-loud"));
+    assert_eq!(
+        finishes(&events)[0].1,
+        AgentStatus::Failed,
+        "the second overrun exhausts the resume attempts"
+    );
+}
+
+#[tokio::test]
+async fn the_turn_max_s_clock_restarts_on_each_invocation() {
+    // The first invocation overruns the ceiling; the resume gets a fresh
+    // ceiling of its own and completes well within it, so the session
+    // recovers rather than the clock carrying over.
+    let mut spec = create_spec("chatty then calm");
+    spec.policies = turn_max_policy(1, 2);
+    let rig = rig(&[
+        chatty_turn("es-loud"),
+        lines(&[final_line("recovered"), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let cycle: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::EngineDied(_) => Some("died"),
+            Event::EngineResumed(_) => Some("resumed"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cycle, vec!["died", "resumed"]);
+    assert_eq!(results(&events), vec![("recovered".to_owned(), None)]);
+    assert_eq!(
+        finishes(&events),
+        vec![("a1".to_owned(), AgentStatus::Completed, None)]
     );
 }
 

@@ -265,6 +265,8 @@ enum TurnEnded {
     /// No output arrived within the stall timeout; the process was
     /// terminated.
     Stalled { outcome: TurnOutcome },
+    /// The invocation ran past `turn_max_s`; the process was terminated.
+    Overran { outcome: TurnOutcome },
     /// The turn was cancelled (kill or armed completion) and the process
     /// terminated.
     Cancelled,
@@ -562,19 +564,26 @@ fn attribute(event: Event, agent: &str) -> Event {
     event
 }
 
+/// What a turn already announced to the session task, so repeats are
+/// suppressed.
+#[derive(Default)]
+struct Announced {
+    session: Option<String>,
+    occupancy: Option<u64>,
+}
+
 /// Forwards the parser's newly harvested engine session id and occupancy
 /// snapshot to the session task; false when the task is gone.
 async fn announce(
     agent: &str,
     session: Option<String>,
     tokens: Option<u64>,
-    announced: &mut Option<String>,
-    occupancy: &mut Option<u64>,
+    state: &mut Announced,
     tx: &mpsc::Sender<TurnMsg>,
 ) -> bool {
-    if session != *announced {
-        *announced = session;
-        if let Some(session) = announced.clone()
+    if session != state.session {
+        state.session = session;
+        if let Some(session) = state.session.clone()
             && tx
                 .send(TurnMsg::Session {
                     agent: agent.to_owned(),
@@ -586,9 +595,9 @@ async fn announce(
             return false;
         }
     }
-    if tokens != *occupancy {
-        *occupancy = tokens;
-        if let Some(tokens) = *occupancy
+    if tokens != state.occupancy {
+        state.occupancy = tokens;
+        if let Some(tokens) = state.occupancy
             && tx
                 .send(TurnMsg::Occupancy {
                     agent: agent.to_owned(),
@@ -601,6 +610,58 @@ async fn announce(
         }
     }
     true
+}
+
+/// Persists one stdout line, announces any newly seen engine session or
+/// occupancy, and forwards the line's parsed events. Returns the raw
+/// handle to keep streaming, or `Err` when the turn must bail: carrying
+/// how the turn ended (a raw-log failure), or `None` when the session
+/// task is gone and nothing can be reported.
+async fn forward_line(
+    agent: &str,
+    line: String,
+    mut raw: RawTurn,
+    parser: &mut dyn TurnParser,
+    announced: &mut Announced,
+    tx: &mpsc::Sender<TurnMsg>,
+) -> Result<RawTurn, Option<TurnEnded>> {
+    // The raw log gets the line before the parser does, so the verbatim
+    // stream is complete whatever normalization drops.
+    let appended = tokio::task::spawn_blocking(move || {
+        let result = raw.append_line(&line);
+        (raw, line, result)
+    })
+    .await;
+    let Ok((raw, line, _)) = appended else {
+        return Err(Some(TurnEnded::NotRun {
+            detail: "raw log task failed".to_owned(),
+        }));
+    };
+    let events = parser.feed_line(&line);
+    if !announce(
+        agent,
+        parser.engine_session(),
+        parser.occupancy(),
+        announced,
+        tx,
+    )
+    .await
+    {
+        return Err(None);
+    }
+    if !events.is_empty()
+        && tx
+            .send(TurnMsg::Line {
+                agent: agent.to_owned(),
+                events,
+            })
+            .await
+            .is_err()
+    {
+        // The session task is gone; bail.
+        return Err(None);
+    }
+    Ok(raw)
 }
 
 /// Ends a turn whose stdout stream is over: waits for the process exit
@@ -642,6 +703,7 @@ struct TurnJob {
     parser: Box<dyn TurnParser>,
     raw: RawTurn,
     stall: Duration,
+    turn_max: Duration,
     token: CancellationToken,
     tx: mpsc::Sender<TurnMsg>,
 }
@@ -658,6 +720,7 @@ async fn run_turn(job: TurnJob) {
         mut parser,
         mut raw,
         stall,
+        turn_max,
         token,
         tx,
     } = job;
@@ -676,16 +739,22 @@ async fn run_turn(job: TurnJob) {
             return;
         }
     };
-    // The engine session id already announced to the session task.
-    let mut announced: Option<String> = None;
-    // The occupancy snapshot already announced to the session task.
-    let mut occupancy: Option<u64> = None;
+    let mut announced = Announced::default();
+    // The wall-clock ceiling on this invocation, anchored now and ticking
+    // through the whole streaming phase regardless of line activity.
+    let deadline = tokio::time::Instant::now() + turn_max;
     loop {
         let next = tokio::select! {
             biased;
             () = token.cancelled() => {
                 process.terminate().await;
                 let _ = tx.send(ended(TurnEnded::Cancelled)).await;
+                return;
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                process.terminate().await;
+                let outcome = parser.finish();
+                let _ = tx.send(ended(TurnEnded::Overran { outcome })).await;
                 return;
             }
             next = tokio::time::timeout(stall, process.next_line()) => next,
@@ -706,49 +775,15 @@ async fn run_turn(job: TurnJob) {
                 return;
             }
         };
-        // The raw log gets the line before the parser does, so the
-        // verbatim stream is complete whatever normalization drops.
-        let appended = tokio::task::spawn_blocking(move || {
-            let result = raw.append_line(&line);
-            (raw, line, result)
-        })
-        .await;
-        let Ok((returned, line, _)) = appended else {
-            process.terminate().await;
-            let _ = tx
-                .send(ended(TurnEnded::NotRun {
-                    detail: "raw log task failed".to_owned(),
-                }))
-                .await;
-            return;
-        };
-        raw = returned;
-        let events = parser.feed_line(&line);
-        if !announce(
-            &agent,
-            parser.engine_session(),
-            parser.occupancy(),
-            &mut announced,
-            &mut occupancy,
-            &tx,
-        )
-        .await
-        {
-            process.terminate().await;
-            return;
-        }
-        if !events.is_empty()
-            && tx
-                .send(TurnMsg::Line {
-                    agent: agent.clone(),
-                    events,
-                })
-                .await
-                .is_err()
-        {
-            // The session task is gone; stop the process and bail.
-            process.terminate().await;
-            return;
+        match forward_line(&agent, line, raw, parser.as_mut(), &mut announced, &tx).await {
+            Ok(returned) => raw = returned,
+            Err(bail) => {
+                process.terminate().await;
+                if let Some(end) = bail {
+                    let _ = tx.send(ended(end)).await;
+                }
+                return;
+            }
         }
     }
 }
@@ -2160,6 +2195,7 @@ impl SessionTask {
         let kind = match &ended {
             TurnEnded::Finished { .. } => "finished",
             TurnEnded::Stalled { .. } => "stalled",
+            TurnEnded::Overran { .. } => "overran",
             TurnEnded::Cancelled => "cancelled",
             TurnEnded::NotRun { .. } => "not-run",
         };
@@ -2198,13 +2234,15 @@ impl SessionTask {
                 self.on_turn_death(id, detail, None, false).await;
             }
             TurnEnded::Stalled { outcome } => {
-                self.harvest(id, &outcome).await;
                 let detail = format!(
                     "no output for {}s",
                     self.manager.stall_timeout.as_secs_f64()
                 );
-                self.on_turn_death(id, detail, outcome.rate_limit, false)
-                    .await;
+                self.outcome_death(id, outcome, detail).await;
+            }
+            TurnEnded::Overran { outcome } => {
+                let detail = format!("turn ran past {}s", self.turn_max_s());
+                self.outcome_death(id, outcome, detail).await;
             }
             TurnEnded::Finished { outcome, exit_ok } => {
                 self.harvest(id, &outcome).await;
@@ -2435,6 +2473,15 @@ impl SessionTask {
         }
     }
 
+    /// Routes a turn cut with a parsed outcome (a stall or a `turn_max_s`
+    /// overrun) through engine-death handling: harvest the stream, then
+    /// resume or fail with the rate-limit signal honored.
+    async fn outcome_death(&mut self, id: &str, outcome: TurnOutcome, detail: String) {
+        self.harvest(id, &outcome).await;
+        self.on_turn_death(id, detail, outcome.rate_limit, false)
+            .await;
+    }
+
     /// A turn died: nonzero exit, EOF mid-turn, a stall, a process that
     /// could not run, or the context-budget backstop's interrupt. A turn
     /// flagged as rate limited goes to the rate-limit policy; otherwise
@@ -2565,6 +2612,16 @@ impl SessionTask {
             }
         }
         self.recompute("rate limited").await;
+    }
+
+    /// The session's `turn_max_s` policy: the wall-clock ceiling on one
+    /// engine invocation, defaulted when no policies were set.
+    fn turn_max_s(&self) -> u64 {
+        self.meta
+            .config
+            .policies
+            .as_ref()
+            .map_or_else(|| Policies::default().turn_max_s, |p| p.turn_max_s)
     }
 
     /// The configured rate-limit action for an engine; an absent policy
@@ -2792,6 +2849,7 @@ impl SessionTask {
             parser: engine.parser(),
             raw,
             stall: self.manager.stall_timeout,
+            turn_max: Duration::from_secs(self.turn_max_s()),
             token,
             tx: self.turn_tx.clone(),
         };
