@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use super::runner::ProcessRunner;
+use super::runner::{ProcessRunner, RunningProcess};
 use super::{
     AGENT_TOKEN_ENV, AgentInfo, AgentTokens, AskSpec, ManagerConfig, PendingKind,
     PendingResolution, SessionError, SpawnSpec, locks, prologue,
@@ -51,6 +51,10 @@ const ACK_READ_CAP: u64 = 4096;
 
 /// The separator between messages batched into one follow-up turn.
 const BATCH_SEPARATOR: &str = "\n\n";
+
+/// How long a turn process may outlive its stdout stream before it is
+/// terminated.
+const EXIT_GRACE: Duration = Duration::from_secs(5);
 
 /// The rate-limit retry delay, in policy seconds, when the engine
 /// reported no parseable reset time.
@@ -599,6 +603,36 @@ async fn announce(
     true
 }
 
+/// Ends a turn whose stdout stream is over: waits for the process exit
+/// inside [`EXIT_GRACE`], observing the turn's cancel token throughout.
+/// A cancel terminates the process, and a process that outlives the
+/// grace is terminated and reads as a success, so the parsed stream
+/// alone classifies the turn.
+async fn end_after_eof(
+    process: &mut dyn RunningProcess,
+    token: &CancellationToken,
+    parser: Box<dyn TurnParser>,
+) -> TurnEnded {
+    let exit_ok = tokio::select! {
+        biased;
+        () = token.cancelled() => {
+            process.terminate().await;
+            return TurnEnded::Cancelled;
+        }
+        exited = tokio::time::timeout(EXIT_GRACE, process.wait()) => match exited {
+            Ok(result) => result.unwrap_or(false),
+            Err(_elapsed) => {
+                process.terminate().await;
+                true
+            }
+        },
+    };
+    TurnEnded::Finished {
+        outcome: parser.finish(),
+        exit_ok,
+    }
+}
+
 /// Everything one turn task needs.
 struct TurnJob {
     sid: String,
@@ -667,11 +701,8 @@ async fn run_turn(job: TurnJob) {
             // EOF and stream errors both end the stream; the exit status
             // and the parsed outcome classify what happened.
             Ok(Ok(None) | Err(_)) => {
-                let exit_ok = process.wait().await.unwrap_or(false);
-                let outcome = parser.finish();
-                let _ = tx
-                    .send(ended(TurnEnded::Finished { outcome, exit_ok }))
-                    .await;
+                let end = end_after_eof(process.as_mut(), &token, parser).await;
+                let _ = tx.send(ended(end)).await;
                 return;
             }
         };

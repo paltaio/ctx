@@ -76,6 +76,8 @@ pub trait RunningProcess: Send {
     async fn next_line(&mut self) -> io::Result<Option<String>>;
 
     /// Waits for the process to exit and reports whether it succeeded.
+    /// Cancel-safe: dropping the future leaves the process running, and
+    /// [`Self::terminate`] still applies afterwards.
     ///
     /// # Errors
     ///

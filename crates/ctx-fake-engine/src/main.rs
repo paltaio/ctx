@@ -4,8 +4,10 @@
 //! The script comes from a path argument, or inline from the
 //! `CTX_FAKE_SCRIPT` environment variable when no path is given. A
 //! `#sleep <ms>` line pauses playback, a `#exit <code>` line sets the
-//! process exit code, and a `#stdin` line reads one line from stdin and
-//! echoes it to stdout; every other line is written to stdout verbatim.
+//! process exit code, a `#stdin` line reads one line from stdin and
+//! echoes it to stdout, and a `#hang` line closes stdout and parks the
+//! process without ever exiting; every other line is written to stdout
+//! verbatim.
 //! A `--resume <id>` argument is accepted and ignored, so resume
 //! invocations play their script the same way first turns do.
 
@@ -66,6 +68,16 @@ fn run() -> Result<ExitCode, String> {
                 .map_err(|e| format!("stdin: {e}"))?;
             write!(stdout, "{echo}").map_err(|e| format!("stdout: {e}"))?;
             stdout.flush().map_err(|e| format!("stdout: {e}"))?;
+        } else if line == "#hang" {
+            use std::os::unix::process::CommandExt;
+
+            // Replacing the process with a silent sleep closes this
+            // stdout while the pid lives on.
+            let err = std::process::Command::new("sleep")
+                .arg("1000000")
+                .stdout(std::process::Stdio::null())
+                .exec();
+            return Err(format!("hang: {err}"));
         } else if let Some(code) = line.strip_prefix("#exit ") {
             let code: u8 = code
                 .trim()

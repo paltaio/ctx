@@ -4,11 +4,23 @@
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
+use ctx::engine::ExecSpec;
 use ctx::harness::HarnessConfig;
-use ctx::session::{ManagerConfig, PendingKind, PendingResolution, SessionError, SpawnSpec};
-use ctx::store::Store;
+use ctx::sandbox::{
+    ExecChunk, ExecHandle, ExecStream, SandboxDriver, SandboxError, SandboxId, SandboxInfo,
+    SandboxSpec,
+};
+use ctx::server::EventHub;
+use ctx::session::{
+    ManagerConfig, PendingKind, PendingResolution, SandboxProcessRunner, SessionError,
+    SessionManager, SpawnSpec,
+};
+use ctx::store::{FsStore, Store};
 use ctx::wire::{
     AgentStatus, Caps, EngineDeathPolicy, Event, Policies, RateLimitAction, RateLimitPolicy,
     RateLimitedAction, SessionState,
@@ -1239,6 +1251,166 @@ async fn a_stalled_turn_is_engine_death() {
         finishes(&events)[0].1,
         AgentStatus::Failed,
         "the second stall exhausts the resume attempts"
+    );
+}
+
+#[tokio::test]
+async fn a_process_that_outlives_its_stream_is_killed_and_the_stream_classifies_the_turn() {
+    // The engine reports a completed turn, closes stdout, and never
+    // exits: the exit wait is bounded, and the kill that follows is not
+    // an engine death because the stream said the turn completed.
+    let rig = rig(&[lines(&[
+        final_line("done"),
+        EXIT_OK.to_owned(),
+        "#hang".to_owned(),
+    ])]);
+    let started = Instant::now();
+    let sid = rig
+        .manager
+        .create_session(create_spec("wedge after eof"))
+        .await
+        .unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(9),
+        "the turn must end within the exit grace plus the kill escalation"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::EngineDied(_))),
+        "the post-stream kill is not an engine death"
+    );
+    assert_eq!(results(&events), vec![("done".to_owned(), None)]);
+    assert_eq!(
+        finishes(&events),
+        vec![("a1".to_owned(), AgentStatus::Completed, None)]
+    );
+}
+
+#[tokio::test]
+async fn an_interrupt_during_the_exit_wait_is_honored_promptly() {
+    let rig = rig(&[lines(&[text_line("streamed"), "#hang".to_owned()])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("interrupt the wait"))
+        .await
+        .unwrap();
+    // The text line is out and stdout closes right after it; give the
+    // turn a beat to reach the exit wait before interrupting.
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentText(t) if t.text == "streamed"))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let asked = Instant::now();
+    rig.manager.interrupt(&sid, None).await.unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
+    assert!(
+        asked.elapsed() < Duration::from_secs(4),
+        "the interrupt must not ride out the exit grace"
+    );
+    assert_eq!(interrupts(&events), vec!["a1".to_owned()]);
+    assert!(
+        finishes(&events).is_empty(),
+        "the agent stays live after the interrupt"
+    );
+}
+
+/// A driver whose execs stream a completed fake turn, then never exit:
+/// `wait` pends forever, the way a sandbox exec's exit poll can outlive
+/// its stream.
+struct HangingDriver {
+    killed: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl SandboxDriver for HangingDriver {
+    async fn create(&self, _spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
+        Ok(SandboxId::new("sb-hang"))
+    }
+
+    async fn exec(
+        &self,
+        _id: &SandboxId,
+        _e: &ExecSpec,
+    ) -> Result<Box<dyn ExecHandle>, SandboxError> {
+        Ok(Box::new(HangingExec {
+            output: Some(lines(&[final_line("done"), EXIT_OK.to_owned()]).into_bytes()),
+            killed: Arc::clone(&self.killed),
+        }))
+    }
+
+    async fn destroy(&self, _id: &SandboxId) -> Result<(), SandboxError> {
+        Ok(())
+    }
+
+    async fn list(&self, _label_filter: &str) -> Result<Vec<SandboxInfo>, SandboxError> {
+        Ok(Vec::new())
+    }
+}
+
+struct HangingExec {
+    /// The scripted stdout, handed out as one chunk; then the stream is
+    /// over while the exec lives on.
+    output: Option<Vec<u8>>,
+    killed: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl ExecHandle for HangingExec {
+    async fn next_chunk(&mut self) -> Result<Option<ExecChunk>, SandboxError> {
+        Ok(self.output.take().map(|bytes| ExecChunk {
+            stream: ExecStream::Stdout,
+            bytes,
+        }))
+    }
+
+    async fn wait(&mut self) -> Result<i64, SandboxError> {
+        std::future::pending().await
+    }
+
+    async fn kill(&mut self) {
+        self.killed.store(true, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn a_sandbox_exec_that_outlives_its_stream_is_killed_and_the_stream_classifies_the_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+    let killed = Arc::new(AtomicBool::new(false));
+    let driver = Arc::new(HangingDriver {
+        killed: Arc::clone(&killed),
+    });
+    let manager = SessionManager::new(
+        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::new(EventHub::default()),
+        Arc::new(SandboxProcessRunner::new(
+            driver as _,
+            SandboxId::new("sb-hang"),
+        )),
+        ManagerConfig::default(),
+    );
+    manager.register_engine(ScriptEngine::new(&[]));
+    let started = Instant::now();
+    let sid = manager
+        .create_session(create_spec("wedge in the sandbox"))
+        .await
+        .unwrap();
+
+    let events = wait_state(&store, &sid, SessionState::Completed).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(9),
+        "the turn must end within the exit grace plus the kill escalation"
+    );
+    assert!(killed.load(Ordering::SeqCst), "the wedged exec was killed");
+    assert_eq!(results(&events), vec![("done".to_owned(), None)]);
+    assert_eq!(
+        finishes(&events),
+        vec![("a1".to_owned(), AgentStatus::Completed, None)]
     );
 }
 
