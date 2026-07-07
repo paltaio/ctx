@@ -1,7 +1,8 @@
 import { boot } from "./actions";
 import { useAppState } from "./store";
+import type { AppState } from "./store";
 import { Spinner, Wordmark } from "./ui/bits";
-import { LoginScreen } from "./ui/login";
+import { AccountsScreen, LoginDialog } from "./ui/accounts";
 import { SessionScreen } from "./ui/session";
 import { SessionsScreen } from "./ui/sessions";
 import { SetupScreen } from "./ui/setup";
@@ -16,7 +17,7 @@ function BootScreen({ error }: { error?: string }) {
         {error ? (
           <>
             <p class="form-error">{error}</p>
-            <button class="btn btn-primary btn-wide" onClick={() => void boot()}>
+            <button class="btn btn-primary btn-wide" onClick={() => boot()}>
               Retry
             </button>
           </>
@@ -30,13 +31,12 @@ function BootScreen({ error }: { error?: string }) {
   );
 }
 
-export function App() {
-  const s = useAppState();
+function screenFor(s: AppState) {
   switch (s.screen) {
     case "boot":
       return <BootScreen error={s.bootError} />;
-    case "login":
-      return <LoginScreen s={s} />;
+    case "accounts":
+      return <AccountsScreen s={s} />;
     case "setup":
       return <SetupScreen s={s} />;
     case "sessions":
@@ -44,4 +44,14 @@ export function App() {
     case "session":
       return <SessionScreen s={s} />;
   }
+}
+
+export function App() {
+  const s = useAppState();
+  return (
+    <>
+      {screenFor(s)}
+      {s.loginFlow && <LoginDialog flow={s.loginFlow} />}
+    </>
+  );
 }

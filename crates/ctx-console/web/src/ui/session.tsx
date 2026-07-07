@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
-import { backToList, killSession, sendText } from "../actions";
+import { backToList, killSession, sendText, showAccounts } from "../actions";
 import { fmtCost, fmtTokens } from "../format";
 import type { AppState, Item, Timeline } from "../store";
 import { patch } from "../store";
@@ -170,6 +170,9 @@ export function SessionScreen({ s }: { s: AppState }) {
             onClick={() => setFilesOpen(!filesOpen)}
           >
             Files
+          </button>
+          <button class="btn btn-ghost btn-sm" onClick={() => void showAccounts()}>
+            Accounts
           </button>
           <KillButton sid={sid} disabled={CLOSED.has(t.state)} />
         </div>

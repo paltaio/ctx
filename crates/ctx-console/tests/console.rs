@@ -199,6 +199,49 @@ async fn logout_removes_only_the_credential_file() {
     assert_eq!(post_json(&console.app, "/api/logout").await["ok"], true);
 }
 
+#[tokio::test]
+async fn import_and_logout_target_the_named_profile() {
+    let missing = TempDir::new().unwrap();
+    let console = console(&missing.path().join("dist"));
+    let host_dir = console.home_dir().join(".claude");
+    std::fs::create_dir_all(&host_dir).unwrap();
+    std::fs::write(host_dir.join(".credentials.json"), b"c").unwrap();
+
+    let imported = post_json(&console.app, "/api/login/import?profile=work").await;
+    assert_eq!(imported["ok"], true);
+    let work = console
+        .state_dir()
+        .join("profiles/claude/work/.credentials.json");
+    assert_eq!(std::fs::read(&work).unwrap(), b"c");
+    assert!(
+        !profile_credentials(console.state_dir()).exists(),
+        "the default profile is untouched"
+    );
+
+    let out = post_json(&console.app, "/api/logout?profile=work").await;
+    assert_eq!(out["ok"], true);
+    assert!(!work.exists());
+}
+
+#[tokio::test]
+async fn a_path_escaping_profile_name_is_rejected() {
+    let missing = TempDir::new().unwrap();
+    let console = console(&missing.path().join("dist"));
+    let host_dir = console.home_dir().join(".claude");
+    std::fs::create_dir_all(&host_dir).unwrap();
+    std::fs::write(host_dir.join(".credentials.json"), b"c").unwrap();
+
+    // "..%2Fevil" decodes to "../evil"; the profile layer refuses it.
+    let imported = post_json(&console.app, "/api/login/import?profile=..%2Fevil").await;
+    assert_eq!(imported["ok"], false);
+    assert!(
+        imported["error"].as_str().unwrap().contains("invalid name"),
+        "unexpected error: {imported}"
+    );
+    let out = post_json(&console.app, "/api/logout?profile=..%2Fevil").await;
+    assert_eq!(out["ok"], false);
+}
+
 async fn get_text(app: &Router, uri: &str) -> String {
     let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
     let response = app.clone().oneshot(request).await.unwrap();

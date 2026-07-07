@@ -1,8 +1,8 @@
 import { useEffect, useReducer } from "preact/hooks";
 import type {
+  EngineProfile,
   EventFrame,
   ImageStatus,
-  LoginStatus,
   SessionSummary,
   WireSessionState,
 } from "./wire";
@@ -481,14 +481,31 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
   return t;
 }
 
-export type Screen = "boot" | "login" | "setup" | "sessions" | "session";
+export type Screen = "boot" | "accounts" | "setup" | "sessions" | "session";
+
+export interface LoginFlow {
+  loginId: string;
+  engine: string;
+  profile: string;
+  url?: string;
+  userCode?: string;
+  instructions: string;
+  attempt: number;
+  busy: boolean;
+  invalid: boolean;
+  done?: { ok: boolean; detail?: string };
+  error?: string;
+}
 
 export interface AppState {
   screen: Screen;
   bootError?: string;
-  login?: LoginStatus;
-  loginBusy: boolean;
-  loginError?: string;
+  profiles: EngineProfile[];
+  drafts: string[];
+  hostLoginAvailable: boolean;
+  accountsError?: string;
+  accountBusy?: string;
+  loginFlow?: LoginFlow;
   image?: ImageStatus;
   imageBusy?: "build" | "fetch";
   imageError?: string;
@@ -505,7 +522,9 @@ export interface AppState {
 
 let state: AppState = {
   screen: "boot",
-  loginBusy: false,
+  profiles: [],
+  drafts: [],
+  hostLoginAvailable: false,
   sessions: [],
   createBusy: false,
   timelines: {},
@@ -528,11 +547,53 @@ export function patch(p: Partial<AppState>): void {
   update((s) => ({ ...s, ...p }));
 }
 
+function applyLoginFlow(flow: LoginFlow, ev: EventFrame): LoginFlow {
+  const d = ev.data ?? {};
+  if (ev.type === "login.prompt") {
+    return {
+      ...flow,
+      loginId: str(d.login_id),
+      // a repeat prompt means the submitted code was rejected and the previous url is dead
+      invalid: flow.attempt > 0,
+      attempt: flow.attempt + 1,
+      url: d.url === undefined ? undefined : str(d.url),
+      userCode: d.user_code === undefined ? undefined : str(d.user_code),
+      instructions: str(d.instructions),
+      busy: false,
+      error: undefined,
+    };
+  }
+  return {
+    ...flow,
+    busy: false,
+    done: { ok: d.ok === true, detail: d.detail === undefined ? undefined : str(d.detail) },
+  };
+}
+
 export function dispatchEvent(ev: EventFrame): void {
   update((s) => {
-    const prev = s.timelines[ev.sid] ?? emptyTimeline(ev.sid);
+    // Web login flows arrive on synthetic l<n> stream ids; route them by
+    // login_id to the open dialog, never into a session timeline.
+    if (ev.type === "login.prompt" || ev.type === "login.done") {
+      const f = s.loginFlow;
+      const id = str(ev.data.login_id);
+      // the first prompt can outrun the engine.login response that carries login_id
+      const mine =
+        f &&
+        !f.done &&
+        (f.loginId === id ||
+          (f.loginId === "" &&
+            ev.type === "login.prompt" &&
+            str(ev.data.engine) === f.engine &&
+            str(ev.data.profile) === f.profile));
+      if (mine && f) return { ...s, loginFlow: applyLoginFlow(f, ev) };
+    }
+    // Frames for streams we never attached (e.g. login flows from other clients)
+    // are dropped instead of growing phantom timelines.
+    const prev = s.timelines[ev.sid];
+    if (!prev) return s;
     const next = applyEvent(prev, ev);
-    if (next === prev && s.timelines[ev.sid]) return s;
+    if (next === prev) return s;
     let sessions = s.sessions;
     if (ev.type === "session.state") {
       sessions = s.sessions.map((x) =>

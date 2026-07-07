@@ -1,4 +1,4 @@
-import { refreshImage, runImageAction } from "../actions";
+import { refreshImage, runImageAction, showAccounts } from "../actions";
 import type { AppState } from "../store";
 import { Spinner, Wordmark } from "./bits";
 
@@ -80,6 +80,9 @@ export function SetupScreen({ s }: { s: AppState }) {
           onClick={() => void refreshImage()}
         >
           Re-check status
+        </button>
+        <button class="btn btn-ghost btn-wide" onClick={() => void showAccounts()}>
+          Accounts
         </button>
       </div>
     </div>

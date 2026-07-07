@@ -1,6 +1,8 @@
-//! Login state for the claude `default` profile: status is the presence
-//! of the profile's credential file, import copies a host credential into
-//! the profile, and logout removes the profile credential.
+//! Login state for claude profiles: status is the presence of the
+//! `default` profile's credential file, import copies a host credential
+//! into a profile, and logout removes a profile credential. Import and
+//! logout target the profile named by their `profile` query parameter,
+//! `default` when absent.
 //!
 //! Credential contents are never read into memory as text, logged, or
 //! echoed in responses; the handlers move bytes and report paths only.
@@ -12,12 +14,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use ctx::profiles::{self, ProfileError};
 use ctx::wire::error_chain;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::AppState;
@@ -25,6 +27,19 @@ use crate::AppState;
 const ENGINE: &str = "claude";
 const PROFILE: &str = "default";
 const CREDENTIALS_FILE: &str = ".credentials.json";
+
+/// The profile a login operation targets. Names are validated by the
+/// profile layer, so path-ish values are rejected before any
+/// filesystem access.
+#[derive(Deserialize)]
+pub(crate) struct ProfileQuery {
+    #[serde(default = "default_profile")]
+    profile: String,
+}
+
+fn default_profile() -> String {
+    PROFILE.to_owned()
+}
 
 /// Where login state lives: the ctx state directory holding the profile,
 /// and the host locations a credential can be imported from.
@@ -44,8 +59,8 @@ impl LoginPaths {
         }
     }
 
-    fn profile_credentials(&self) -> Result<PathBuf, ProfileError> {
-        let profile = profiles::profile(&self.state_dir, ENGINE, PROFILE)?;
+    fn profile_credentials(&self, profile: &str) -> Result<PathBuf, ProfileError> {
+        let profile = profiles::profile(&self.state_dir, ENGINE, profile)?;
         Ok(profile.dir.join(CREDENTIALS_FILE))
     }
 
@@ -66,21 +81,23 @@ impl LoginPaths {
     fn status(&self) -> LoginStatus {
         LoginStatus {
             profile: PROFILE,
-            logged_in: self.profile_credentials().is_ok_and(|path| path.is_file()),
+            logged_in: self
+                .profile_credentials(PROFILE)
+                .is_ok_and(|path| path.is_file()),
             host_login_available: self.host_credentials().is_some(),
         }
     }
 
-    fn import(&self) -> Result<(), LoginError> {
+    fn import(&self, profile: &str) -> Result<(), LoginError> {
         let host = self
             .host_credentials()
             .ok_or(LoginError::NoHostCredential)?;
-        let profile = profiles::ensure(&self.state_dir, ENGINE, PROFILE)?;
+        let profile = profiles::ensure(&self.state_dir, ENGINE, profile)?;
         copy_private(&host, &profile.dir.join(CREDENTIALS_FILE))
     }
 
-    fn logout(&self) -> Result<(), LoginError> {
-        let path = self.profile_credentials()?;
+    fn logout(&self, profile: &str) -> Result<(), LoginError> {
+        let path = self.profile_credentials(profile)?;
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -141,14 +158,20 @@ pub(crate) async fn status(State(state): State<AppState>) -> Response {
     }
 }
 
-pub(crate) async fn import(State(state): State<AppState>) -> Response {
+pub(crate) async fn import(
+    State(state): State<AppState>,
+    Query(query): Query<ProfileQuery>,
+) -> Response {
     let login = Arc::clone(&state.login);
-    outcome(tokio::task::spawn_blocking(move || login.import()).await)
+    outcome(tokio::task::spawn_blocking(move || login.import(&query.profile)).await)
 }
 
-pub(crate) async fn logout(State(state): State<AppState>) -> Response {
+pub(crate) async fn logout(
+    State(state): State<AppState>,
+    Query(query): Query<ProfileQuery>,
+) -> Response {
     let login = Arc::clone(&state.login);
-    outcome(tokio::task::spawn_blocking(move || login.logout()).await)
+    outcome(tokio::task::spawn_blocking(move || login.logout(&query.profile)).await)
 }
 
 fn outcome(joined: Result<Result<(), LoginError>, tokio::task::JoinError>) -> Response {

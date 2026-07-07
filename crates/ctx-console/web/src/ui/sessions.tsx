@@ -1,19 +1,19 @@
 import { useState } from "preact/hooks";
-import { createSession, deleteSession, loadSessions, logout, openSession } from "../actions";
+import {
+  createSession,
+  deleteSession,
+  loadSessions,
+  openSession,
+  showAccounts,
+} from "../actions";
 import type { AppState } from "../store";
 import type { SessionSummary } from "../wire";
 import { Spinner, StateChip, Wordmark } from "./bits";
 
 const FINISHED = new Set(["completed", "failed", "killed"]);
 
-function pinsText(pins?: Record<string, string>): string {
-  if (!pins) return "";
-  return Object.entries(pins)
-    .map(([k, v]) => `${k}:${v}`)
-    .join(" ");
-}
-
 function SessionRow({ sess }: { sess: SessionSummary }) {
+  const pins = Object.entries(sess.pins ?? {});
   return (
     <li class="sess-row">
       <button class="sess-open" onClick={() => void openSession(sess.session)}>
@@ -21,10 +21,12 @@ function SessionRow({ sess }: { sess: SessionSummary }) {
           {sess.session}
         </span>
         <StateChip state={sess.state} />
-        <span class="sess-meta">
-          {sess.engine}
-          {pinsText(sess.pins) && <span class="mono sess-pins"> {pinsText(sess.pins)}</span>}
-        </span>
+        <span class="sess-meta">{sess.engine}</span>
+        {pins.map(([engine, profile]) => (
+          <span class="mono pin-chip" key={engine} title={`${engine} account`}>
+            {profile}
+          </span>
+        ))}
       </button>
       <div class="sess-actions">
         <button class="btn btn-ghost btn-sm" onClick={() => void openSession(sess.session)}>
@@ -45,11 +47,17 @@ export function SessionsScreen({ s }: { s: AppState }) {
   const [model, setModel] = useState("haiku");
   const [workspace, setWorkspace] = useState("");
   const [schema, setSchema] = useState("");
+  const [profile, setProfile] = useState("");
   const [promptError, setPromptError] = useState<string | undefined>(undefined);
   const [schemaError, setSchemaError] = useState<string | undefined>(undefined);
 
+  const authed = s.profiles.filter((p) => p.status === "authenticated");
+  const expired = s.profiles.filter((p) => p.status === "expired");
+  const picked = authed.some((p) => p.name === profile) ? profile : (authed[0]?.name ?? "");
+
   const submit = (e: Event) => {
     e.preventDefault();
+    if (!picked) return;
     if (!prompt.trim()) {
       setPromptError("A prompt is required to start a session.");
       document.getElementById("new-prompt")?.focus();
@@ -74,7 +82,7 @@ export function SessionsScreen({ s }: { s: AppState }) {
       resultSchema = parsed as Record<string, unknown>;
     }
     setSchemaError(undefined);
-    void createSession({ prompt, model, workspace, resultSchema });
+    void createSession({ prompt, model, workspace, profile: picked, resultSchema });
   };
 
   return (
@@ -86,8 +94,8 @@ export function SessionsScreen({ s }: { s: AppState }) {
           <button class="btn btn-ghost btn-sm" onClick={() => void loadSessions()}>
             Refresh
           </button>
-          <button class="btn btn-ghost btn-sm" onClick={() => void logout()}>
-            Sign out
+          <button class="btn btn-ghost btn-sm" onClick={() => void showAccounts()}>
+            Accounts
           </button>
         </div>
       </header>
@@ -130,6 +138,30 @@ export function SessionsScreen({ s }: { s: AppState }) {
                   onInput={(e) => setModel((e.target as HTMLInputElement).value)}
                 />
               </div>
+              <div class="field field-account">
+                <label for="new-account">Account</label>
+                <select
+                  id="new-account"
+                  class="input mono"
+                  value={picked}
+                  disabled={authed.length === 0}
+                  onChange={(e) => setProfile((e.target as HTMLSelectElement).value)}
+                >
+                  {authed.map((p) => (
+                    <option value={p.name} key={p.name}>
+                      {p.name}
+                    </option>
+                  ))}
+                  {expired.map((p) => (
+                    <option value={p.name} key={p.name} disabled>
+                      {p.name} (expired)
+                    </option>
+                  ))}
+                  {authed.length === 0 && expired.length === 0 && (
+                    <option value="">none signed in</option>
+                  )}
+                </select>
+              </div>
               <div class="field field-grow">
                 <label for="new-workspace">Workspace (absolute path, optional)</label>
                 <input
@@ -154,17 +186,26 @@ export function SessionsScreen({ s }: { s: AppState }) {
               {schemaError && <p class="form-error">{schemaError}</p>}
             </div>
             {s.createError && <p class="form-error">{s.createError}</p>}
-            <div>
-              <button class="btn btn-primary" type="submit" disabled={s.createBusy}>
-                {s.createBusy ? (
-                  <>
-                    <Spinner /> Creating
-                  </>
-                ) : (
-                  "Create session"
-                )}
-              </button>
-            </div>
+            {picked ? (
+              <div>
+                <button class="btn btn-primary" type="submit" disabled={s.createBusy}>
+                  {s.createBusy ? (
+                    <>
+                      <Spinner /> Creating
+                    </>
+                  ) : (
+                    "Create session"
+                  )}
+                </button>
+              </div>
+            ) : (
+              <div class="no-account-note">
+                <span>No account is signed in, so sessions cannot start.</span>
+                <button class="btn btn-primary" type="button" onClick={() => void showAccounts()}>
+                  Go to accounts
+                </button>
+              </div>
+            )}
           </form>
         </section>
       </main>

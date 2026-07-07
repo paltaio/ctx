@@ -6,7 +6,15 @@ import {
   update,
   updateItem,
 } from "./store";
-import type { FileListing, ImageStatus, LoginStatus, SessionSummary } from "./wire";
+import type {
+  EngineProfile,
+  EngineStatus,
+  EventFrame,
+  FileListing,
+  ImageStatus,
+  LoginStatus,
+  SessionSummary,
+} from "./wire";
 import { WireClient } from "./ws";
 
 let client: WireClient | null = null;
@@ -27,68 +35,47 @@ function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-export async function boot(): Promise<void> {
+export function boot(): void {
   patch({ screen: "boot", bootError: undefined });
-  let login: LoginStatus;
-  try {
-    login = await getJson<LoginStatus>("/api/login");
-  } catch (err) {
-    patch({ bootError: `The server is not reachable (${message(err)}).` });
-    return;
-  }
-  patch({ login });
-  if (login.logged_in) connect();
-  else patch({ screen: "login" });
+  connect();
 }
 
-export async function recheckLogin(): Promise<void> {
-  patch({ loginError: undefined });
-  try {
-    const login = await getJson<LoginStatus>("/api/login");
-    patch({ login });
-    if (login.logged_in) connect();
-  } catch (err) {
-    patch({ loginError: message(err) });
-  }
-}
-
-export async function importLogin(): Promise<void> {
-  patch({ loginBusy: true, loginError: undefined });
-  try {
-    const r = await postJson<{ ok: boolean; error?: string }>("/api/login/import");
-    if (!r.ok) {
-      patch({ loginBusy: false, loginError: r.error ?? "import failed" });
-      return;
+function onWireEvent(ev: EventFrame): void {
+  dispatchEvent(ev);
+  if (ev.type === "login.done") {
+    const flow = getState().loginFlow;
+    if (flow?.done?.ok) {
+      patch({ loginFlow: undefined });
+      void refreshAccounts();
     }
-    patch({ loginBusy: false });
-    await recheckLogin();
-  } catch (err) {
-    patch({ loginBusy: false, loginError: message(err) });
   }
-}
-
-export async function logout(): Promise<void> {
-  try {
-    await postJson<{ ok: boolean }>("/api/logout");
-  } catch {
-    return;
-  }
-  client?.stop();
-  client = null;
-  patch({ screen: "login", wsStatus: "idle", active: undefined });
-  await recheckLogin();
 }
 
 function connect(): void {
   if (client) return;
   patch({ wsStatus: "connecting" });
   client = new WireClient({
-    onEvent: dispatchEvent,
+    onEvent: onWireEvent,
     onReady: () => {
       patch({ wsStatus: "open" });
       void afterHello();
     },
-    onDown: () => patch({ wsStatus: "down" }),
+    onDown: () => {
+      patch({ wsStatus: "down" });
+      // a dropped connection kills any in-flight login flow server-side
+      update((s) =>
+        s.loginFlow && !s.loginFlow.done
+          ? {
+              ...s,
+              loginFlow: {
+                ...s.loginFlow,
+                busy: false,
+                error: "The connection to the server was lost. Start the login again.",
+              },
+            }
+          : s,
+      );
+    },
   });
   client.start();
 }
@@ -104,14 +91,48 @@ function imageReady(img: ImageStatus): boolean {
   return img.engines.every((e) => e.present);
 }
 
+function applyProfiles(profiles: EngineProfile[]): void {
+  update((s) => ({
+    ...s,
+    profiles,
+    drafts: s.drafts.filter((d) => !profiles.some((p) => p.name === d)),
+  }));
+}
+
+async function refreshHostLogin(): Promise<void> {
+  try {
+    const login = await getJson<LoginStatus>("/api/login");
+    patch({ hostLoginAvailable: login.host_login_available });
+  } catch {
+    /* host import stays hidden when the probe fails */
+  }
+}
+
 async function afterHello(): Promise<void> {
   const s = getState();
   if (s.active) {
     await attach(s.active);
     return;
   }
-  if (s.screen === "sessions") {
+  void refreshHostLogin();
+  try {
+    const es = await req<EngineStatus>("engine.status", { engine: "claude" });
+    applyProfiles(es.profiles);
+  } catch (err) {
+    if (getState().screen === "boot") {
+      patch({ screen: "accounts", accountsError: message(err) });
+    }
+    return;
+  }
+  const screen = getState().screen;
+  if (screen === "accounts") return;
+  if (screen === "sessions") {
     await loadSessions();
+    return;
+  }
+  // initial landing (or reconnect from setup)
+  if (!getState().profiles.some((p) => p.status === "authenticated")) {
+    patch({ screen: "accounts" });
     return;
   }
   try {
@@ -122,6 +143,140 @@ async function afterHello(): Promise<void> {
   } catch (err) {
     patch({ screen: "setup", imageError: message(err) });
   }
+}
+
+export async function refreshAccounts(): Promise<void> {
+  void refreshHostLogin();
+  try {
+    const es = await req<EngineStatus>("engine.status", { engine: "claude" });
+    applyProfiles(es.profiles);
+    patch({ accountsError: undefined });
+  } catch (err) {
+    patch({ accountsError: message(err) });
+  }
+}
+
+export async function showAccounts(): Promise<void> {
+  const sid = getState().active;
+  patch({ screen: "accounts", active: undefined });
+  if (sid) await detach(sid);
+  await refreshAccounts();
+}
+
+export function addAccount(name: string): string | undefined {
+  const s = getState();
+  if (!/^[a-z0-9-]+$/.test(name)) {
+    return "Use lowercase letters, digits, and dashes only.";
+  }
+  if (name.length > 32) return "Keep the name under 33 characters.";
+  if (s.profiles.some((p) => p.name === name) || s.drafts.includes(name)) {
+    return `An account named "${name}" already exists.`;
+  }
+  patch({ drafts: [...s.drafts, name] });
+  return undefined;
+}
+
+async function accountOp(name: string, op: () => Promise<void>): Promise<void> {
+  patch({ accountBusy: name, accountsError: undefined });
+  try {
+    await op();
+  } catch (err) {
+    patch({ accountsError: message(err) });
+  }
+  patch({ accountBusy: undefined });
+  await refreshAccounts();
+}
+
+export function importProfileLogin(name: string): Promise<void> {
+  return accountOp(name, async () => {
+    const r = await postJson<{ ok: boolean; error?: string }>(
+      `/api/login/import?profile=${encodeURIComponent(name)}`,
+    );
+    if (!r.ok) throw new Error(r.error ?? "import failed");
+  });
+}
+
+export function logoutProfile(name: string): Promise<void> {
+  return accountOp(name, async () => {
+    await postJson<{ ok: boolean }>(`/api/logout?profile=${encodeURIComponent(name)}`);
+  });
+}
+
+export function removeProfile(name: string): Promise<void> {
+  const s = getState();
+  if (s.drafts.includes(name)) {
+    patch({ drafts: s.drafts.filter((d) => d !== name) });
+    return Promise.resolve();
+  }
+  return accountOp(name, async () => {
+    await req("profile.delete", { engine: "claude", name });
+  });
+}
+
+export async function startLogin(profile: string): Promise<void> {
+  patch({
+    loginFlow: {
+      loginId: "",
+      engine: "claude",
+      profile,
+      instructions: "",
+      attempt: 0,
+      busy: true,
+      invalid: false,
+    },
+  });
+  try {
+    const r = await req<{ login_id: string }>("engine.login", {
+      engine: "claude",
+      profile,
+      method: "oauth",
+    });
+    update((s) =>
+      s.loginFlow && s.loginFlow.profile === profile && s.loginFlow.loginId === ""
+        ? { ...s, loginFlow: { ...s.loginFlow, loginId: r.login_id } }
+        : s,
+    );
+  } catch (err) {
+    update((s) =>
+      s.loginFlow && s.loginFlow.profile === profile
+        ? { ...s, loginFlow: { ...s.loginFlow, busy: false, error: message(err) } }
+        : s,
+    );
+  }
+}
+
+export async function submitLoginCode(value: string): Promise<void> {
+  const flow = getState().loginFlow;
+  if (!flow || !flow.loginId || flow.busy) return;
+  update((s) =>
+    s.loginFlow
+      ? { ...s, loginFlow: { ...s.loginFlow, busy: true, invalid: false, error: undefined } }
+      : s,
+  );
+  try {
+    await req("login.input", { login_id: flow.loginId, value });
+    // stays busy until login.done or a repeat login.prompt arrives
+  } catch (err) {
+    update((s) =>
+      s.loginFlow ? { ...s, loginFlow: { ...s.loginFlow, busy: false, error: message(err) } } : s,
+    );
+  }
+}
+
+export function cancelLogin(): void {
+  const flow = getState().loginFlow;
+  // Tell the server to tear down the flow so it does not leak a live sandbox.
+  // Fire and forget: a not_found just means the flow already ended, and the
+  // trailing login.done for a cancelled flow is a no-op once the dialog is gone.
+  if (flow && flow.loginId && !flow.done) {
+    void req("login.cancel", { login_id: flow.loginId }).catch(() => undefined);
+  }
+  patch({ loginFlow: undefined });
+}
+
+export function retryLogin(): void {
+  const flow = getState().loginFlow;
+  if (flow) void startLogin(flow.profile);
 }
 
 export async function refreshImage(): Promise<void> {
@@ -158,13 +313,14 @@ export async function createSession(form: {
   prompt: string;
   model: string;
   workspace: string;
+  profile: string;
   resultSchema?: Record<string, unknown>;
 }): Promise<void> {
   patch({ createBusy: true, createError: undefined });
   const data: Record<string, unknown> = {
     engine: "claude",
     prompt: form.prompt,
-    profiles: { claude: "default" },
+    profiles: { claude: form.profile },
     deltas: true,
   };
   if (form.model.trim()) data.model = form.model.trim();
@@ -199,16 +355,18 @@ async function attach(sid: string): Promise<void> {
   }
 }
 
+async function detach(sid: string): Promise<void> {
+  try {
+    await req("session.detach", { session: sid });
+  } catch {
+    /* detach is best-effort */
+  }
+}
+
 export async function backToList(): Promise<void> {
   const sid = getState().active;
   patch({ active: undefined, sendError: undefined });
-  if (sid) {
-    try {
-      await req("session.detach", { session: sid });
-    } catch {
-      /* detach is best-effort */
-    }
-  }
+  if (sid) await detach(sid);
   await loadSessions();
 }
 

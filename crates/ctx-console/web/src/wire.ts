@@ -63,6 +63,18 @@ export interface LoginStatus {
   host_login_available: boolean;
 }
 
+export type ProfileAuthStatus = "authenticated" | "unauthenticated" | "expired";
+
+export interface EngineProfile {
+  name: string;
+  status: ProfileAuthStatus;
+}
+
+export interface EngineStatus {
+  engine: string;
+  profiles: EngineProfile[];
+}
+
 export interface FileEntry {
   name: string;
   kind: "dir" | "file";
