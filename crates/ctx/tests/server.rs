@@ -912,6 +912,8 @@ async fn attach_to_a_broken_session_replays_backfill_then_the_seq_zero_broken_fr
         broken.data["reason"],
         json!("raw log open failed at turn start")
     );
+    // Exactly one broken frame: nothing more follows it.
+    assert_quiet(&mut second).await;
 }
 
 #[tokio::test]
@@ -958,6 +960,8 @@ async fn a_break_while_attached_delivers_the_seq_zero_broken_frame_live() {
         broken.data["reason"],
         json!("raw log open failed at turn start")
     );
+    // Exactly one broken frame reaches the already-attached connection.
+    assert_quiet(&mut watcher).await;
 }
 
 #[tokio::test]
