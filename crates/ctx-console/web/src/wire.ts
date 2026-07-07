@@ -75,6 +75,12 @@ export interface EngineStatus {
   profiles: EngineProfile[];
 }
 
+export interface SessionRunData {
+  session: string;
+  agent?: string;
+  messages: string[];
+}
+
 export interface FileEntry {
   name: string;
   kind: "dir" | "file";

@@ -271,7 +271,8 @@ export function TimelineItem({ sid, item }: { sid: string; item: Item }) {
           class={`tl-input-row${item.depth > 0 ? " tl-nested" : ""}`}
           style={item.depth > 0 ? { paddingLeft: `${item.depth * 20}px` } : undefined}
         >
-          <div class="tl-input-bubble">
+          <div class={`tl-input-bubble${item.pending ? " tl-input-queued" : ""}`}>
+            {item.pending && <span class="tl-input-state">queued</span>}
             <div class="tl-text">{item.text}</div>
           </div>
         </div>

@@ -13,6 +13,7 @@ import type {
   FileListing,
   ImageStatus,
   LoginStatus,
+  SessionRunData,
   SessionSummary,
 } from "./wire";
 import { WireClient } from "./ws";
@@ -392,6 +393,17 @@ export async function sendText(sid: string, text: string): Promise<void> {
   patch({ sendError: undefined });
   try {
     await req("session.send", { session: sid, text });
+  } catch (err) {
+    patch({ sendError: message(err) });
+    throw err;
+  }
+}
+
+export async function runQueued(sid: string, messages: string[]): Promise<void> {
+  patch({ sendError: undefined });
+  const data: SessionRunData = { session: sid, messages };
+  try {
+    await req("session.run", data);
   } catch (err) {
     patch({ sendError: message(err) });
     throw err;

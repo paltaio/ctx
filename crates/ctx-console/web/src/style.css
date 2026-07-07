@@ -1093,6 +1093,25 @@ select.input {
   border: 1px solid rgba(217, 119, 87, 0.3);
   border-radius: 8px 8px 2px 8px;
   padding: 7px 12px;
+  transition: background-color var(--dur) var(--ease), border-color var(--dur) var(--ease);
+}
+
+/* enqueued but no turn has picked it up yet */
+.tl-input-queued {
+  background: var(--surface-2);
+  border-style: dashed;
+  border-color: var(--border-strong);
+}
+
+.tl-input-state {
+  display: block;
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-faint);
+  margin-bottom: 3px;
 }
 
 .tl-input-bubble .tl-text {
@@ -1532,6 +1551,116 @@ select.input {
 
 .footer-error {
   margin-left: auto;
+}
+
+/* draft staging tray */
+
+.draft-tray {
+  flex: none;
+  width: 100%;
+  max-width: 892px;
+  margin: 0 auto;
+  padding: 10px 16px 0;
+}
+
+.draft-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--surface-1);
+  border: 1px dashed var(--border-strong);
+  border-radius: 6px;
+  padding: 8px 10px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.draft-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.draft-label {
+  flex: 1;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-faint);
+}
+
+.draft-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.draft-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: var(--radius);
+}
+
+.draft-row:hover {
+  background: var(--surface-2);
+}
+
+.draft-idx {
+  flex: none;
+  font-size: 11px;
+  color: var(--text-faint);
+  line-height: 20px;
+}
+
+.draft-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+
+.draft-remove {
+  flex: none;
+  background: none;
+  border: none;
+  color: var(--text-faint);
+  font-size: 14px;
+  line-height: 20px;
+  padding: 0 5px;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.draft-remove:hover {
+  color: var(--err);
+  background: var(--err-soft);
+}
+
+.draft-edit {
+  flex: 1;
+  resize: none;
+  background: var(--surface-2);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.5;
+  padding: 5px 8px;
+  min-height: 30px;
+  max-height: 160px;
+}
+
+.draft-edit:focus {
+  outline: none;
+}
+
+.composer-queue {
+  height: 36px;
 }
 
 .composer {

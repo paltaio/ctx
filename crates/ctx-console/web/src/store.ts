@@ -85,7 +85,7 @@ export type Item =
       error?: string;
     }
   | { kind: "notify"; seq: number; agentId: string; level: string; message: string }
-  | { kind: "input"; seq: number; agentId: string; depth: number; text: string }
+  | { kind: "input"; seq: number; agentId: string; depth: number; text: string; pending: boolean }
   | { kind: "profile"; seq: number; engine: string; profile: string }
   | {
       kind: "login";
@@ -346,7 +346,18 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
       break;
     }
     case "agent.input": {
-      t.items.push({ kind: "input", seq: ev.seq, agentId, depth, text: str(d.text) });
+      // Inputs enqueue; the agent's next turn.started marks them consumed.
+      t.items.push({ kind: "input", seq: ev.seq, agentId, depth, text: str(d.text), pending: true });
+      break;
+    }
+    case "turn.started": {
+      // A turn consumes every input queued for its agent before this point.
+      for (let i = 0; i < t.items.length; i++) {
+        const it = t.items[i];
+        if (it && it.kind === "input" && it.agentId === agentId && it.pending) {
+          t.items[i] = { ...it, pending: false };
+        }
+      }
       break;
     }
     case "session.profile": {

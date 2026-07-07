@@ -3,6 +3,7 @@ import {
   backToList,
   killSession,
   refreshProfiles,
+  runQueued,
   sendText,
   setSessionProfile,
   showAccounts,
@@ -94,9 +95,111 @@ function SessionAccount({
   );
 }
 
+interface Draft {
+  id: number;
+  text: string;
+}
+
+function DraftRow({
+  index,
+  text,
+  onCommit,
+  onRemove,
+}: {
+  index: number;
+  text: string;
+  onCommit: (value: string) => void;
+  onRemove: () => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [value, setValue] = useState("");
+  const editRef = useRef<HTMLTextAreaElement>(null);
+  // guards the commit against the unmount blur that follows Enter/Escape
+  const doneRef = useRef(false);
+
+  useEffect(() => {
+    if (!editing) return;
+    const el = editRef.current;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  }, [editing]);
+
+  const open = () => {
+    doneRef.current = false;
+    setValue(text);
+    setEditing(true);
+  };
+
+  const finish = (save: boolean) => {
+    if (doneRef.current) return;
+    doneRef.current = true;
+    setEditing(false);
+    if (!save) return;
+    const v = value.trim();
+    if (v) onCommit(v);
+    else onRemove();
+  };
+
+  if (editing) {
+    return (
+      <div class="draft-row draft-row-editing">
+        <span class="draft-idx num">{index + 1}</span>
+        <textarea
+          ref={editRef}
+          class="draft-edit mono"
+          rows={1}
+          value={value}
+          aria-label={`edit draft ${index + 1}`}
+          onInput={(e) => {
+            const el = e.target as HTMLTextAreaElement;
+            setValue(el.value);
+            el.style.height = "auto";
+            el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              finish(true);
+            } else if (e.key === "Escape") {
+              finish(false);
+            }
+          }}
+          onBlur={() => finish(true)}
+        />
+      </div>
+    );
+  }
+  return (
+    <div
+      class="draft-row"
+      tabIndex={0}
+      title="Double-click to edit"
+      onDblClick={open}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          open();
+        }
+      }}
+    >
+      <span class="draft-idx num">{index + 1}</span>
+      <div class="draft-text mono">{text}</div>
+      <button class="draft-remove" aria-label={`remove draft ${index + 1}`} onClick={onRemove}>
+        {"×"}
+      </button>
+    </div>
+  );
+}
+
 function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolean }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
+  const [drafts, setDrafts] = useState<Draft[]>([]);
+  const [runBusy, setRunBusy] = useState(false);
+  const nextDraft = useRef(1);
   const ref = useRef<HTMLTextAreaElement>(null);
 
   const questionOpen = t.state === "waiting_input" && hasOpenQuestion(t);
@@ -127,36 +230,101 @@ function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolea
       });
   };
 
+  // staging is client-side only, so a lost socket does not block it
+  const stage = () => {
+    const value = text.trim();
+    if (!value || killed || busy) return;
+    setDrafts((d) => [...d, { id: nextDraft.current++, text: value }]);
+    setText("");
+    const el = ref.current;
+    if (el) el.style.height = "auto";
+    el?.focus();
+  };
+
+  const run = () => {
+    if (drafts.length === 0 || runBusy || wsDown || killed) return;
+    setRunBusy(true);
+    runQueued(
+      sid,
+      drafts.map((d) => d.text),
+    )
+      .then(() => setDrafts([]))
+      .catch(() => undefined)
+      .finally(() => setRunBusy(false));
+  };
+
   return (
-    <div class="composer">
-      <span class="composer-prompt mono" aria-hidden="true">
-        {"\u203A"}
-      </span>
-      <textarea
-        ref={ref}
-        class="composer-input mono"
-        rows={1}
-        placeholder={hint ?? "Send a message to the session"}
-        aria-label="message to session"
-        value={text}
-        disabled={disabled}
-        onInput={(e) => {
-          const el = e.target as HTMLTextAreaElement;
-          setText(el.value);
-          el.style.height = "auto";
-          el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
-        }}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" && !e.shiftKey) {
-            e.preventDefault();
-            submit();
-          }
-        }}
-      />
-      <button class="btn btn-primary btn-sm composer-send" disabled={disabled || !text.trim()} onClick={submit}>
-        {busy ? <Spinner /> : "Send"}
-      </button>
-    </div>
+    <>
+      {drafts.length > 0 && (
+        <div class="draft-tray">
+          <div class="draft-box" role="group" aria-label="staged drafts">
+            <div class="draft-head">
+              <span class="draft-label">staged drafts</span>
+              <button class="btn btn-ghost btn-sm" disabled={runBusy} onClick={() => setDrafts([])}>
+                Clear
+              </button>
+              <button
+                class="btn btn-primary btn-sm"
+                disabled={runBusy || wsDown || killed}
+                onClick={run}
+              >
+                {runBusy ? <Spinner /> : `Run queued (${drafts.length})`}
+              </button>
+            </div>
+            <div class="draft-list">
+              {drafts.map((d, i) => (
+                <DraftRow
+                  key={d.id}
+                  index={i}
+                  text={d.text}
+                  onCommit={(v) =>
+                    setDrafts((ds) => ds.map((x) => (x.id === d.id ? { ...x, text: v } : x)))
+                  }
+                  onRemove={() => setDrafts((ds) => ds.filter((x) => x.id !== d.id))}
+                />
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+      <div class="composer">
+        <span class="composer-prompt mono" aria-hidden="true">
+          {"\u203A"}
+        </span>
+        <textarea
+          ref={ref}
+          class="composer-input mono"
+          rows={1}
+          placeholder={hint ?? "Send a message to the session"}
+          aria-label="message to session"
+          value={text}
+          disabled={disabled}
+          onInput={(e) => {
+            const el = e.target as HTMLTextAreaElement;
+            setText(el.value);
+            el.style.height = "auto";
+            el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              submit();
+            }
+          }}
+        />
+        <button
+          class="btn btn-ghost btn-sm composer-queue"
+          disabled={killed || busy || !text.trim()}
+          title="Stage this message; staged messages run together"
+          onClick={stage}
+        >
+          Queue
+        </button>
+        <button class="btn btn-primary btn-sm composer-send" disabled={disabled || !text.trim()} onClick={submit}>
+          {busy ? <Spinner /> : "Send"}
+        </button>
+      </div>
+    </>
   );
 }
 
@@ -325,7 +493,8 @@ export function SessionScreen({ s }: { s: AppState }) {
             {s.wsStatus !== "open" && <span class="ws-badge">reconnecting</span>}
             {s.sendError && <span class="form-error footer-error">{s.sendError}</span>}
           </div>
-          <Composer sid={sid} t={t} wsDown={s.wsStatus !== "open"} />
+          {/* keyed so drafts staged in one session never leak into another */}
+          <Composer key={sid} sid={sid} t={t} wsDown={s.wsStatus !== "open"} />
         </div>
         {filesOpen && (
           <FilesPanel key={sid} sid={sid} sessionState={t.state} onClose={() => setFilesOpen(false)} />
