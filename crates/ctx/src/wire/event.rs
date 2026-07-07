@@ -10,6 +10,7 @@ wire_enum! {
         "session.profile" => SessionProfile(SessionProfile),
         "agent.started" => AgentStarted(AgentStarted),
         "agent.input" => AgentInput(AgentInput),
+        "turn.started" => TurnStarted(TurnStarted),
         "agent.text" => AgentText(AgentText),
         "agent.reasoning" => AgentReasoning(AgentReasoning),
         "tool.started" => ToolStarted(ToolStarted),
@@ -83,6 +84,14 @@ pub struct AgentStarted {
 pub struct AgentInput {
     pub agent_id: String,
     pub text: String,
+}
+
+/// An agent's turn began: queued input drained into one prompt and the
+/// engine invocation is underway. The consume counterpart to
+/// [`AgentInput`]; synthetic nudge turns fire it too.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnStarted {
+    pub agent_id: String,
 }
 
 /// Assistant output text; delta frames are opt-in at session creation.

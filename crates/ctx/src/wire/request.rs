@@ -13,6 +13,7 @@ wire_enum! {
         "hello" => Hello(Hello),
         "session.create" => SessionCreate(Box<SessionCreate>),
         "session.send" => SessionSend(SessionSend),
+        "session.run" => SessionRun(SessionRun),
         "session.attach" => SessionAttach(SessionAttach),
         "session.detach" => SessionDetach(SessionDetach),
         "session.list" => SessionList(SessionList),
@@ -84,6 +85,17 @@ pub struct SessionSend {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+}
+
+/// Queues a batch of user turns for one agent, one queue entry per
+/// message, and starts a turn on the queued input when the agent is
+/// idle; an empty batch runs input already queued.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRun {
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    pub messages: Vec<String>,
 }
 
 /// Replays persisted events with `seq > after_seq`, then streams live.

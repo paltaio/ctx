@@ -739,7 +739,42 @@ impl SessionManager {
         tracing::debug!(sid, ?agent, reopen, "user message queued");
         self.command(sid, |reply| Cmd::Send {
             agent: agent.map(str::to_owned),
-            text: text.to_owned(),
+            texts: vec![text.to_owned()],
+            reopen,
+            reply,
+        })
+        .await
+    }
+
+    /// Queues a batch of user messages for an agent (the root agent by
+    /// default), one queue entry per message; they batch into one turn
+    /// at the agent's next turn boundary, immediately when it is idle.
+    /// An empty batch runs input already queued and is a no-op when
+    /// there is none. Revival and `reopen` semantics match
+    /// [`Self::send`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session or agent, a killed or
+    /// cap-exceeded agent, a killed session, or a finished root agent
+    /// without `reopen`.
+    pub async fn run(
+        &self,
+        sid: &str,
+        agent: Option<&str>,
+        messages: Vec<String>,
+        reopen: bool,
+    ) -> Result<(), SessionError> {
+        tracing::debug!(
+            sid,
+            ?agent,
+            count = messages.len(),
+            reopen,
+            "user batch queued"
+        );
+        self.command(sid, |reply| Cmd::Send {
+            agent: agent.map(str::to_owned),
+            texts: messages,
             reopen,
             reply,
         })

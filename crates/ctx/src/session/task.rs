@@ -28,7 +28,7 @@ use crate::wire::{
     ContextBudgetPolicy, ContextStep, ContextUsage, EngineAttempt, Event, LockConflict, Log,
     Notify, Policies, QuestionAsked, RateLimitAction, RateLimitPolicy, RateLimited,
     RateLimitedAction, SessionCreate, SessionProfile, SessionResult, SessionState,
-    SessionStateChange, ToolCallback, ToolFinished, ToolSpec, ToolStarted, Usage,
+    SessionStateChange, ToolCallback, ToolFinished, ToolSpec, ToolStarted, TurnStarted, Usage,
 };
 
 /// The root agent's id; agents are numbered in spawn order.
@@ -79,7 +79,10 @@ type Reply<T> = oneshot::Sender<Result<T, SessionError>>;
 pub(super) enum Cmd {
     Send {
         agent: Option<String>,
-        text: String,
+        /// The messages to queue, each its own queue entry; they batch
+        /// into one turn at the boundary. Empty runs input already
+        /// queued.
+        texts: Vec<String>,
         /// Whether a root send may reopen a completed or failed session;
         /// only the wire path passes true.
         reopen: bool,
@@ -829,11 +832,11 @@ impl SessionTask {
         match cmd {
             Cmd::Send {
                 agent,
-                text,
+                texts,
                 reopen,
                 reply,
             } => {
-                let result = self.handle_send(agent.as_deref(), text, reopen).await;
+                let result = self.handle_send(agent.as_deref(), texts, reopen).await;
                 let _ = reply.send(result);
             }
             Cmd::Spawn {
@@ -993,7 +996,7 @@ impl SessionTask {
     async fn handle_send(
         &mut self,
         agent: Option<&str>,
-        text: String,
+        texts: Vec<String>,
         reopen: bool,
     ) -> Result<(), SessionError> {
         self.guard_killed()?;
@@ -1019,6 +1022,12 @@ impl SessionTask {
                         agent: ROOT_AGENT.to_owned(),
                     });
                 }
+                // A finished agent's queue is empty, so an empty batch
+                // has nothing to run; reviving would leave the agent
+                // idle with no input.
+                if texts.is_empty() {
+                    return Ok(());
+                }
                 let reason = if target == ROOT_AGENT {
                     "reopened by send"
                 } else {
@@ -1029,7 +1038,7 @@ impl SessionTask {
             None => {}
         }
         let queued = if let Some(entry) = self.agents.get_mut(target) {
-            entry.queue.push_back(text.clone());
+            entry.queue.extend(texts.iter().cloned());
             self.kick.push(target.to_owned());
             true
         } else {
@@ -1037,12 +1046,14 @@ impl SessionTask {
         };
         if queued {
             // External input to the agent's turn, threaded to the agent
-            // it was queued to.
-            self.emit(Event::AgentInput(AgentInput {
-                agent_id: target.to_owned(),
-                text,
-            }))
-            .await;
+            // it was queued to, one event per message.
+            for text in texts {
+                self.emit(Event::AgentInput(AgentInput {
+                    agent_id: target.to_owned(),
+                    text,
+                }))
+                .await;
+            }
         }
         // A live agent taking work returns a finished session to running
         // just as a revival does.
@@ -2645,19 +2656,7 @@ impl SessionTask {
         };
         self.next_turn += 1;
         let turn_name = format!("t{:04}-{id}", self.next_turn);
-        let store = Arc::clone(&self.store);
-        let sid = self.sid.clone();
-        let raw = {
-            let turn_name = turn_name.clone();
-            tokio::task::spawn_blocking(move || store.create_raw_turn(&sid, &turn_name))
-                .await
-                .map_err(|_| StoreError::Corrupt {
-                    path: std::path::PathBuf::new(),
-                    detail: "raw log task failed".to_owned(),
-                })
-                .and_then(|r| r)
-        };
-        let Ok(raw) = raw else {
+        let Ok(raw) = self.create_raw(&turn_name).await else {
             // The store cannot even open a raw log; nothing durable
             // can be recorded, so stop emitting rather than run blind.
             self.broken = true;
@@ -2681,7 +2680,27 @@ impl SessionTask {
             tx: self.turn_tx.clone(),
         };
         self.turns.spawn(run_turn(job));
+        // The consume signal: queued agent.input drained into this turn
+        // and is being processed.
+        self.emit(Event::TurnStarted(TurnStarted {
+            agent_id: id.to_owned(),
+        }))
+        .await;
         self.recompute("turn started").await;
+    }
+
+    /// Opens a turn's raw log through the blocking store.
+    async fn create_raw(&self, turn_name: &str) -> Result<RawTurn, StoreError> {
+        let store = Arc::clone(&self.store);
+        let sid = self.sid.clone();
+        let turn_name = turn_name.to_owned();
+        tokio::task::spawn_blocking(move || store.create_raw_turn(&sid, &turn_name))
+            .await
+            .map_err(|_| StoreError::Corrupt {
+                path: std::path::PathBuf::new(),
+                detail: "raw log task failed".to_owned(),
+            })
+            .and_then(|r| r)
     }
 
     /// Whether the sandbox is idle: no turn executes, and no pending wait

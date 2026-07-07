@@ -175,6 +175,16 @@ fn inputs(events: &[Event]) -> Vec<(String, String)> {
         .collect()
 }
 
+fn turn_starts(events: &[Event]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::TurnStarted(t) => Some(t.agent_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn a_single_quiet_turn_completes_the_session() {
     let rig = rig(&[lines(&[
@@ -543,6 +553,170 @@ async fn sends_during_a_turn_batch_into_one_follow_up() {
     let specs = rig.engine.specs();
     assert_eq!(specs.len(), 2, "two messages, one follow-up turn");
     assert_eq!(specs[1].prompt, "alpha\n\nbeta");
+}
+
+#[tokio::test]
+async fn session_run_enqueues_all_messages_and_runs_one_turn() {
+    let rig = rig(&[
+        lines(&[final_line("seeded"), EXIT_OK.to_owned()]),
+        lines(&[final_line("ran"), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("seed"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    rig.manager
+        .run(&sid, None, vec!["a".into(), "b".into(), "c".into()], true)
+        .await
+        .unwrap();
+    let events = wait_until(&rig.store, &sid, |e| results(e).len() == 2).await;
+    assert_eq!(
+        inputs(&events),
+        vec![
+            ("a1".to_owned(), "seed".to_owned()),
+            ("a1".to_owned(), "a".to_owned()),
+            ("a1".to_owned(), "b".to_owned()),
+            ("a1".to_owned(), "c".to_owned()),
+        ],
+        "one input event per message, in order"
+    );
+    assert_eq!(turn_starts(&events), vec!["a1".to_owned(); 2]);
+
+    // Every input lands ahead of the turn that consumes the batch.
+    let last_input = events
+        .iter()
+        .rposition(|e| matches!(e, Event::AgentInput(_)))
+        .unwrap();
+    let consuming_start = events
+        .iter()
+        .rposition(|e| matches!(e, Event::TurnStarted(_)))
+        .unwrap();
+    assert!(last_input < consuming_start);
+
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2, "the batch ran as one turn");
+    assert_eq!(specs[1].prompt, "a\n\nb\n\nc");
+}
+
+#[tokio::test]
+async fn session_run_while_busy_defers_to_the_turn_boundary() {
+    let rig = rig(&[
+        lines(&[sleep_line(400), final_line("busy"), EXIT_OK.to_owned()]),
+        lines(&[final_line("caught up"), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+
+    rig.manager
+        .run(&sid, None, vec!["alpha".into(), "beta".into()], true)
+        .await
+        .unwrap();
+    // The batch queued while the turn runs: inputs recorded, no new turn.
+    let events = decode(&rig.store.events_after(&sid, 0).unwrap());
+    assert_eq!(inputs(&events).len(), 3, "create prompt plus the batch");
+    assert_eq!(
+        turn_starts(&events).len(),
+        1,
+        "the running turn is the only one started"
+    );
+
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let events = decode(&rig.store.events_after(&sid, 0).unwrap());
+    assert_eq!(
+        turn_starts(&events).len(),
+        2,
+        "exactly one turn consumed the queued batch"
+    );
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[1].prompt, "alpha\n\nbeta");
+}
+
+#[tokio::test]
+async fn turn_started_fires_for_every_turn_and_persists() {
+    // The first turn's stream ends mid-turn (EOF, exit 0, no turn end),
+    // so the default engine-death policy resumes it with a continuation
+    // nudge; a later send reopens the session for a third turn.
+    let rig = rig(&[
+        lines(&[session_line("es-1")]),
+        lines(&[final_line("recovered"), EXIT_OK.to_owned()]),
+        lines(&[final_line("again"), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("fragile"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    rig.manager
+        .send(&sid, None, "one more", true)
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |e| results(e).len() == 2).await;
+
+    assert_eq!(rig.engine.specs().len(), 3);
+    // A fresh replay from the persisted log carries a turn start for the
+    // create prompt's turn, the nudge turn, and the send's turn, while
+    // only the external inputs pair with agent.input events.
+    let replay = decode(&rig.store.events_after(&sid, 0).unwrap());
+    assert_eq!(turn_starts(&replay), vec!["a1".to_owned(); 3]);
+    assert_eq!(inputs(&replay).len(), 2);
+}
+
+#[tokio::test]
+async fn session_run_with_empty_messages_is_a_noop_when_nothing_is_queued() {
+    let rig = rig(&[lines(&[final_line("done"), EXIT_OK.to_owned()])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("quick"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let before = rig.store.events_after(&sid, 0).unwrap().len();
+
+    rig.manager.run(&sid, None, vec![], true).await.unwrap();
+
+    let after = decode(&rig.store.events_after(&sid, 0).unwrap());
+    assert_eq!(after.len(), before, "an empty run emitted nothing");
+    assert_eq!(states_only(&after).pop(), Some(SessionState::Completed));
+    assert_eq!(rig.engine.specs().len(), 1, "no turn ran");
+}
+
+#[tokio::test]
+async fn session_run_reopens_a_completed_session_like_a_send() {
+    let rig = rig(&[
+        lines(&[session_line("es2"), final_line("first"), EXIT_OK.to_owned()]),
+        lines(&[final_line("second"), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("answer"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    rig.manager
+        .run(&sid, None, vec!["one more thing".into()], true)
+        .await
+        .unwrap();
+    let events = wait_until(&rig.store, &sid, |e| results(e).len() == 2).await;
+    assert_eq!(state_seq(&events)[3].1.as_deref(), Some("reopened by send"));
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(
+        specs[1].engine_session.as_deref(),
+        Some("es2"),
+        "the reopening turn resumes the stored engine session"
+    );
+    assert_eq!(specs[1].prompt, "one more thing");
 }
 
 #[tokio::test]

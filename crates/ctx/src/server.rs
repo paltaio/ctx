@@ -567,6 +567,12 @@ impl Server {
                     Err(e) => ctx_res(id, &e),
                 }
             }
+            Request::SessionRun(run) => {
+                match run_routed(core, &run.session, run.agent.as_deref(), run.messages).await {
+                    Ok(()) => ResFrame::ok_empty(id),
+                    Err(e) => ctx_res(id, &e),
+                }
+            }
             Request::SessionKill(kill) => match kill_routed(core, &kill.session).await {
                 Ok(()) => ResFrame::ok_empty(id),
                 Err(e) => ctx_res(id, &e),
@@ -851,6 +857,25 @@ async fn send_routed(
         Err(SessionError::NotFound { .. }) => {
             core.adopt_session(sid).await?;
             Ok(manager.send(sid, agent, text, true).await?)
+        }
+        result => Ok(result?),
+    }
+}
+
+/// Routes a wire batch run the same way as a send: adoption first when
+/// the session has no live task, then the manager queues every message
+/// and starts a turn on the queued input when the agent is idle.
+async fn run_routed(
+    core: &Ctx,
+    sid: &str,
+    agent: Option<&str>,
+    messages: Vec<String>,
+) -> Result<(), CtxError> {
+    let manager = core.manager();
+    match manager.run(sid, agent, messages.clone(), true).await {
+        Err(SessionError::NotFound { .. }) => {
+            core.adopt_session(sid).await?;
+            Ok(manager.run(sid, agent, messages, true).await?)
         }
         result => Ok(result?),
     }
