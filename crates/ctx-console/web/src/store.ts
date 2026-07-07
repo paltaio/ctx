@@ -15,6 +15,18 @@ export interface AgentInfo {
   status?: string;
 }
 
+// Live per-turn throughput for the header readout. Input is exact from the
+// start: the `turn.usage` event delivers the full uploaded input (including
+// cache-read context) as the response begins. Output ticks client-side from
+// streamed deltas as a ceil(chars/4) estimate and is reconciled to the exact
+// count by the end-of-turn `usage` event.
+export interface LiveTurn {
+  input: number;
+  outputChars: number;
+  outputExact?: number;
+  running: boolean;
+}
+
 export type Item =
   | { kind: "divider"; seq: number; state: WireSessionState; reason?: string }
   | { kind: "interrupted"; seq: number; agentId: string }
@@ -139,6 +151,8 @@ export interface Timeline {
   resultIdx: number;
   totals: { input: number; output: number; cost: number };
   context?: { tokens: number; window: number; ceiling: number };
+  // live throughput of the in-flight turn, keyed by agent id
+  liveTurns: Record<string, LiveTurn>;
   // account the session runs under, updated by the latest session.profile event
   profile?: string;
 }
@@ -155,6 +169,7 @@ export function emptyTimeline(sid: string): Timeline {
     loginIdx: {},
     resultIdx: -1,
     totals: { input: 0, output: 0, cost: 0 },
+    liveTurns: {},
   };
 }
 
@@ -212,6 +227,13 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
       const openIdx = t.openText[agentId];
       const open = openIdx === undefined ? undefined : (t.items[openIdx] as TextItem);
       if (d.final === false) {
+        const lv = t.liveTurns[agentId];
+        if (lv && lv.running) {
+          t.liveTurns = {
+            ...t.liveTurns,
+            [agentId]: { ...lv, outputChars: lv.outputChars + str(d.text).length },
+          };
+        }
         if (open && openIdx !== undefined) {
           t.items[openIdx] = { ...open, text: open.text + str(d.text) };
         } else {
@@ -359,6 +381,14 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
           t.items[i] = { ...it, pending: false };
         }
       }
+      // a new turn begins: restart the live readout for this agent
+      t.liveTurns = { ...t.liveTurns, [agentId]: { input: 0, outputChars: 0, running: true } };
+      break;
+    }
+    case "turn.usage": {
+      // exact input tokens, delivered as the response begins
+      const lv = t.liveTurns[agentId] ?? { input: 0, outputChars: 0, running: true };
+      t.liveTurns = { ...t.liveTurns, [agentId]: { ...lv, input: num(d.input_tokens) } };
       break;
     }
     case "turn.interrupted": {
@@ -444,6 +474,17 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
         output: t.totals.output + output,
         cost: t.totals.cost + (cost ?? 0),
       };
+      // turn ended: snap output from the chars/4 estimate to the exact count and
+      // mark the turn done. Input stays as turn.usage set it (the full uploaded
+      // input); only fall back to this event's billed-delta input if turn.usage
+      // never landed a value.
+      const lv = t.liveTurns[agentId];
+      if (lv) {
+        t.liveTurns = {
+          ...t.liveTurns,
+          [agentId]: { ...lv, input: lv.input || input, outputExact: output, running: false },
+        };
+      }
       t.items.push({ kind: "usage", seq: ev.seq, agentId, depth, input, output, cost });
       break;
     }

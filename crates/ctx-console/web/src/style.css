@@ -375,6 +375,65 @@ code {
   white-space: nowrap;
 }
 
+/* live per-turn throughput readout (distinct from the cumulative totals) */
+
+.turn-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 22px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--surface-2);
+  white-space: nowrap;
+}
+
+.turn-meter-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-faint);
+  flex: none;
+}
+
+.turn-meter-label {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--text-faint);
+}
+
+.turn-meter-io {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+}
+
+.turn-meter-arrow {
+  font-size: 10px;
+  color: var(--text-faint);
+}
+
+.turn-meter-val {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.turn-meter-live {
+  border-color: rgba(217, 119, 87, 0.4);
+  background: var(--accent-soft);
+}
+
+.turn-meter-live .turn-meter-dot {
+  background: var(--accent);
+  animation: pulse 1.4s var(--ease) infinite;
+}
+
+.turn-meter-live .turn-meter-out {
+  color: var(--accent);
+}
+
 /* wordmark */
 
 .wordmark {
@@ -1747,7 +1806,8 @@ select.input {
   .g-pulse,
   .stream-cursor,
   .wordmark-cursor,
-  .chip-dot {
+  .chip-dot,
+  .turn-meter-dot {
     animation: none;
   }
 

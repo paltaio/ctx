@@ -49,6 +49,43 @@ export function ContextGauge({
   );
 }
 
+export function TurnMeter({
+  input,
+  output,
+  running,
+}: {
+  input: number;
+  output: number;
+  running: boolean;
+}) {
+  return (
+    <span
+      class={`turn-meter${running ? " turn-meter-live" : ""}`}
+      aria-label={`${running ? "current" : "last"} turn: ${input} tokens in, ${output} tokens out`}
+      title={
+        running
+          ? "current turn - input tokens and live output estimate"
+          : "last turn - exact input and output tokens"
+      }
+    >
+      <span class="turn-meter-dot" aria-hidden="true" />
+      <span class="turn-meter-label">turn</span>
+      <span class="turn-meter-io">
+        <span class="turn-meter-arrow" aria-hidden="true">
+          {"↑"}
+        </span>
+        <span class="num turn-meter-val turn-meter-in">{fmtTokens(input)}</span>
+      </span>
+      <span class="turn-meter-io">
+        <span class="turn-meter-arrow" aria-hidden="true">
+          {"↓"}
+        </span>
+        <span class="num turn-meter-val turn-meter-out">{fmtTokens(output)}</span>
+      </span>
+    </span>
+  );
+}
+
 export function Wordmark({ cursor = false }: { cursor?: boolean }) {
   return (
     <span class="wordmark">

@@ -13,7 +13,7 @@ import { fmtCost, fmtTokens } from "../format";
 import type { AppState, Item, Timeline } from "../store";
 import { getState, patch } from "../store";
 import type { EngineProfile } from "../wire";
-import { ContextGauge, Spinner, StateChip } from "./bits";
+import { ContextGauge, Spinner, StateChip, TurnMeter } from "./bits";
 import { FilesPanel } from "./files";
 import { TimelineItem } from "./items";
 
@@ -419,7 +419,9 @@ export function SessionScreen({ s }: { s: AppState }) {
 
   if (!t) return null;
 
-  const root = Object.values(t.agents).find((a) => a.depth === 0);
+  const rootEntry = Object.entries(t.agents).find(([, a]) => a.depth === 0);
+  const root = rootEntry?.[1];
+  const live = rootEntry ? t.liveTurns[rootEntry[0]] : undefined;
   const hiddenLogs = t.items.filter(
     (it) => it.kind === "system" && it.isLog && it.sev === "dim",
   ).length;
@@ -468,6 +470,13 @@ export function SessionScreen({ s }: { s: AppState }) {
               tokens={t.context.tokens}
               window={t.context.window}
               ceiling={t.context.ceiling}
+            />
+          )}
+          {live && (
+            <TurnMeter
+              input={live.input}
+              output={live.outputExact ?? Math.ceil(live.outputChars / 4)}
+              running={live.running}
             />
           )}
           <span class="topbar-stat num" title="total tokens in / out and cost">

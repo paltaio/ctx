@@ -35,6 +35,13 @@ export interface EventFrame {
 
 export type ServerFrame = Response | EventFrame;
 
+// `turn.usage` event data: exact input tokens emitted as a turn's response begins.
+export interface TurnUsageData {
+  agent_id: string;
+  input_tokens: number;
+  output_tokens: number;
+}
+
 export type WireSessionState =
   | "created"
   | "running"
