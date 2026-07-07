@@ -439,14 +439,16 @@ fn on_stream_event(record: &Map<String, Value>, line: &str) -> Vec<Event> {
     };
     match event.get("type").and_then(Value::as_str) {
         Some("content_block_delta") => on_delta(event, line),
-        // Message and block framing carries no content of its own; the
-        // assistant snapshots that follow are the truth.
+        // Message and block framing carries no content of its own (the
+        // assistant snapshots that follow are the truth), and ping is
+        // the streaming API's empty keepalive.
         Some(
             "message_start"
             | "content_block_start"
             | "content_block_stop"
             | "message_delta"
-            | "message_stop",
+            | "message_stop"
+            | "ping",
         ) => Vec::new(),
         _ => vec![degraded(line)],
     }

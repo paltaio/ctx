@@ -473,6 +473,15 @@ fn background_task_lifecycle_lines_are_dropped() {
 }
 
 #[test]
+fn streaming_keepalive_pings_are_dropped() {
+    let mut parser = ClaudeParser::default();
+    let events = parser.feed_line(
+        r#"{"type":"stream_event","event":{"type":"ping"},"session_id":"06861d95-a1db-4336-ad58-5fa4cdec80d3","parent_tool_use_id":null,"uuid":"9df25921-def8-4d7c-b085-ffedce0cb58e"}"#,
+    );
+    assert!(events.is_empty(), "expected no events, got {events:?}");
+}
+
+#[test]
 fn a_snapshot_backfills_text_the_delta_stream_dropped() {
     let mut parser = ClaudeParser::default();
     let events = parser.feed_line(
