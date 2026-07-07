@@ -11,6 +11,7 @@ wire_enum! {
         "agent.started" => AgentStarted(AgentStarted),
         "agent.input" => AgentInput(AgentInput),
         "turn.started" => TurnStarted(TurnStarted),
+        "turn.interrupted" => TurnInterrupted(TurnInterrupted),
         "agent.text" => AgentText(AgentText),
         "agent.reasoning" => AgentReasoning(AgentReasoning),
         "tool.started" => ToolStarted(ToolStarted),
@@ -91,6 +92,14 @@ pub struct AgentInput {
 /// [`AgentInput`]; synthetic nudge turns fire it too.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnStarted {
+    pub agent_id: String,
+}
+
+/// An operator interrupt cancelled an agent's running turn; the agent
+/// goes idle with the session, sandbox, and conversation intact, so the
+/// next message resumes the same conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnInterrupted {
     pub agent_id: String,
 }
 

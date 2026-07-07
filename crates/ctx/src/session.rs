@@ -838,6 +838,25 @@ impl SessionManager {
         .await
     }
 
+    /// Interrupts running turns without ending the session: a named
+    /// agent's running turn, or every agent's running turn when none is
+    /// named. The session, its sandbox, and each agent's conversation
+    /// stay intact, so the next message resumes where the turn stopped.
+    /// A target with no running turn is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing or killed session, or a named agent
+    /// the session does not have.
+    pub async fn interrupt(&self, sid: &str, agent: Option<&str>) -> Result<(), SessionError> {
+        tracing::info!(sid, ?agent, "turn interrupt requested");
+        self.command(sid, |reply| Cmd::Interrupt {
+            agent: agent.map(str::to_owned),
+            reply,
+        })
+        .await
+    }
+
     /// Kills a session: running turn processes are terminated, live agents
     /// finish as killed, and the session enters its terminal state.
     ///

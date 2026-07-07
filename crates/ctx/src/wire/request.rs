@@ -14,6 +14,7 @@ wire_enum! {
         "session.create" => SessionCreate(Box<SessionCreate>),
         "session.send" => SessionSend(SessionSend),
         "session.run" => SessionRun(SessionRun),
+        "session.interrupt" => SessionInterrupt(SessionInterrupt),
         "session.attach" => SessionAttach(SessionAttach),
         "session.detach" => SessionDetach(SessionDetach),
         "session.list" => SessionList(SessionList),
@@ -96,6 +97,17 @@ pub struct SessionRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     pub messages: Vec<String>,
+}
+
+/// Cancels a running turn while keeping the session, sandbox, and
+/// conversation alive: a named agent's turn, or every agent's running
+/// turn when `agent` is omitted. A target with no running turn is a
+/// no-op.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInterrupt {
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 /// Replays persisted events with `seq > after_seq`, then streams live.

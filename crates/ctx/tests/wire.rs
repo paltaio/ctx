@@ -11,8 +11,8 @@ use ctx::wire::{
     ContextBudget, ContextBudgetPolicy, ContextStep, DecodeError, EngineDeathPolicy, ErrorCode,
     Event, EventFrame, Frame, FrameCodec, FrameReader, FrameWriter, Hello, Policies, QuestionAsked,
     QuestionPolicy, RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction, ReqFrame,
-    Request, ResFrame, SessionCreate, SessionState, SessionStateChange, ToolRegister, ToolSpec,
-    ToolStarted, Usage,
+    Request, ResFrame, SessionCreate, SessionInterrupt, SessionState, SessionStateChange,
+    ToolRegister, ToolSpec, ToolStarted, TurnInterrupted, Usage,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -365,6 +365,9 @@ fn event_payload_round_trips() {
             reset_at: None,
             action: RateLimitedAction::Failover,
         }),
+        Event::TurnInterrupted(TurnInterrupted {
+            agent_id: "a1".into(),
+        }),
     ];
     for (seq, event) in events.iter().enumerate() {
         let frame = EventFrame::new("s1", seq as u64, event).unwrap();
@@ -400,6 +403,10 @@ fn request_payload_round_trips() {
                 json_schema: json!({"type":"object"}),
                 ask_first: Some(false),
             }],
+        }),
+        Request::SessionInterrupt(SessionInterrupt {
+            session: "s1".into(),
+            agent: Some("a2".into()),
         }),
         Request::Shutdown(ctx::wire::Shutdown {}),
     ];

@@ -75,7 +75,7 @@ pub use event::{
     ApprovalRequested, ContextUsage, EngineAttempt, Event, LockConflict, Log, LoginDone,
     LoginPrompt, Notify, QuestionAsked, RateLimited, RateLimitedAction, SessionProfile,
     SessionResult, SessionState, SessionStateChange, ToolCallback, ToolFinished, ToolOutput,
-    ToolStarted, TurnStarted, Usage,
+    ToolStarted, TurnInterrupted, TurnStarted, Usage,
 };
 pub use framing::{FrameCodec, FrameReader, FrameWriter, FramingError};
 pub use request::{
@@ -84,8 +84,8 @@ pub use request::{
     EngineModels, EngineStatus, EngineUsage, Hello, ImageBuild, ImageFetch, ImageStatus,
     LoginCancel, LoginInput, Policies, ProfileDelete, ProfileList, QuestionAnswer, QuestionPolicy,
     RateLimitAction, RateLimitPolicy, Request, SessionAttach, SessionCreate, SessionDelete,
-    SessionDetach, SessionKill, SessionList, SessionRun, SessionSend, SessionSetProfile, Shutdown,
-    ToolRegister, ToolResult, ToolSpec,
+    SessionDetach, SessionInterrupt, SessionKill, SessionList, SessionRun, SessionSend,
+    SessionSetProfile, Shutdown, ToolRegister, ToolResult, ToolSpec,
 };
 pub use response::{
     EngineBinaryStatus, EngineLoginOk, EngineStatusOk, FetchedBinary, HelloOk, ImageFetchOk,

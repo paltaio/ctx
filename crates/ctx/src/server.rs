@@ -573,6 +573,12 @@ impl Server {
                     Err(e) => ctx_res(id, &e),
                 }
             }
+            Request::SessionInterrupt(interrupt) => {
+                match interrupt_routed(core, &interrupt.session, interrupt.agent.as_deref()).await {
+                    Ok(()) => ResFrame::ok_empty(id),
+                    Err(e) => ctx_res(id, &e),
+                }
+            }
             Request::SessionKill(kill) => match kill_routed(core, &kill.session).await {
                 Ok(()) => ResFrame::ok_empty(id),
                 Err(e) => ctx_res(id, &e),
@@ -876,6 +882,20 @@ async fn run_routed(
         Err(SessionError::NotFound { .. }) => {
             core.adopt_session(sid).await?;
             Ok(manager.run(sid, agent, messages, true).await?)
+        }
+        result => Ok(result?),
+    }
+}
+
+/// Routes a wire interrupt to the session task, adopting a stored
+/// session without a live task first so a known session answers ok
+/// (nothing runs to interrupt) rather than `not_found`.
+async fn interrupt_routed(core: &Ctx, sid: &str, agent: Option<&str>) -> Result<(), CtxError> {
+    let manager = core.manager();
+    match manager.interrupt(sid, agent).await {
+        Err(SessionError::NotFound { .. }) => {
+            core.adopt_session(sid).await?;
+            Ok(manager.interrupt(sid, agent).await?)
         }
         result => Ok(result?),
     }

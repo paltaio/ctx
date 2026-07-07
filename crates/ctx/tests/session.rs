@@ -185,6 +185,16 @@ fn turn_starts(events: &[Event]) -> Vec<String> {
         .collect()
 }
 
+fn interrupts(events: &[Event]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::TurnInterrupted(t) => Some(t.agent_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn a_single_quiet_turn_completes_the_session() {
     let rig = rig(&[lines(&[
@@ -531,6 +541,211 @@ async fn kill_terminates_a_running_turn_and_later_sends_error() {
     // Killed is terminal: no reopen, no further transitions.
     let after = decode(&rig.store.events_after(&sid, 0).unwrap());
     assert_eq!(states_only(&after).pop(), Some(SessionState::Killed));
+}
+
+#[tokio::test]
+async fn interrupt_cancels_the_running_turn_and_keeps_the_session_alive() {
+    let rig = rig(&[lines(&[
+        session_line("es1"),
+        sleep_line(30_000),
+        EXIT_OK.to_owned(),
+    ])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("long haul"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+
+    rig.manager.interrupt(&sid, None).await.unwrap();
+
+    // The turn is cut and the session settles to waiting-input, alive.
+    let events = wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
+    assert_eq!(interrupts(&events), vec!["a1".to_owned()]);
+    // The agent never finished and the session never went terminal.
+    assert!(finishes(&events).is_empty());
+    assert!(
+        !states_only(&events).iter().any(|s| matches!(
+            s,
+            SessionState::Killed | SessionState::Completed | SessionState::Failed
+        )),
+        "an interrupt keeps the session alive"
+    );
+    assert_eq!(
+        states_only(&events).last(),
+        Some(&SessionState::WaitingInput)
+    );
+
+    // The sandbox is never torn down and the engine session survives: no
+    // second turn was ever provisioned, and the resume reference is kept.
+    assert_eq!(rig.engine.specs().len(), 1, "no new turn was started");
+    let meta = rig.store.read_meta(&sid).unwrap();
+    assert_eq!(meta.state, SessionState::WaitingInput);
+    assert_eq!(
+        meta.agents["a1"].status, None,
+        "the agent stays live after an interrupt"
+    );
+    assert_eq!(
+        meta.agents["a1"].engine_session.as_deref(),
+        Some("es1"),
+        "the engine session survives for the resume"
+    );
+}
+
+#[tokio::test]
+async fn interrupt_with_no_running_turn_is_a_noop() {
+    let rig = rig(&[lines(&[
+        session_line("es1"),
+        final_line("done"),
+        EXIT_OK.to_owned(),
+    ])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("quick"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let before = decode(&rig.store.events_after(&sid, 0).unwrap());
+
+    // Neither a session-wide nor a named interrupt has anything to cut.
+    rig.manager.interrupt(&sid, None).await.unwrap();
+    rig.manager.interrupt(&sid, Some("a1")).await.unwrap();
+
+    let after = decode(&rig.store.events_after(&sid, 0).unwrap());
+    assert_eq!(
+        after.len(),
+        before.len(),
+        "an interrupt with no running turn emits nothing"
+    );
+    assert!(interrupts(&after).is_empty());
+    assert_eq!(
+        rig.store.read_meta(&sid).unwrap().state,
+        SessionState::Completed
+    );
+}
+
+#[tokio::test]
+async fn interrupt_does_not_count_as_engine_death() {
+    let rig = rig(&[lines(&[
+        session_line("es1"),
+        sleep_line(30_000),
+        EXIT_OK.to_owned(),
+    ])]);
+    // No resume budget: a real engine death would fail the agent at once.
+    let mut spec = create_spec("work");
+    spec.policies = death_policy(0);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+
+    rig.manager.interrupt(&sid, None).await.unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
+
+    // A death surfaces as engine.died/retrying/resumed and, with resumes
+    // spent, fails the agent; an interrupt does none of that.
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            Event::EngineDied(_) | Event::EngineRetrying(_) | Event::EngineResumed(_)
+        )),
+        "an interrupt is not an engine death"
+    );
+    assert!(finishes(&events).is_empty(), "the agent is not failed");
+}
+
+#[tokio::test]
+async fn interrupt_then_send_steers_the_same_conversation() {
+    let rig = rig(&[
+        // First turn: captures the engine session, then idles until cut.
+        lines(&[session_line("es1"), sleep_line(30_000), EXIT_OK.to_owned()]),
+        // Resume turn: the steer message runs on the same conversation.
+        lines(&[final_line("steered"), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("first direction"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+
+    rig.manager.interrupt(&sid, None).await.unwrap();
+    wait_until(&rig.store, &sid, |e| !interrupts(e).is_empty()).await;
+
+    rig.manager
+        .send(&sid, None, "new direction", true)
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2, "the interrupted turn and the steer turn");
+    assert_eq!(
+        specs[1].engine_session.as_deref(),
+        Some("es1"),
+        "the steer turn resumes the same conversation"
+    );
+    assert_eq!(specs[1].prompt, "new direction");
+}
+
+#[tokio::test]
+async fn interrupt_all_live_agents_when_no_agent_named() {
+    let rig = rig(&[
+        lines(&[session_line("es1"), sleep_line(30_000), EXIT_OK.to_owned()]),
+        lines(&[session_line("es2"), sleep_line(30_000), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("orchestrate"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("help out"))
+        .await
+        .unwrap();
+    // Both the root and the child have a running turn.
+    wait_until(&rig.store, &sid, |e| {
+        let started = turn_starts(e);
+        started.contains(&"a1".to_owned()) && started.contains(&"a2".to_owned())
+    })
+    .await;
+
+    rig.manager.interrupt(&sid, None).await.unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
+    let mut cut = interrupts(&events);
+    cut.sort();
+    assert_eq!(cut, vec!["a1".to_owned(), "a2".to_owned()]);
+    assert!(finishes(&events).is_empty(), "neither agent is finished");
+    assert_eq!(
+        states_only(&events).last(),
+        Some(&SessionState::WaitingInput)
+    );
+}
+
+#[tokio::test]
+async fn interrupt_rejects_unknown_and_killed_sessions() {
+    let rig = rig(&[lines(&[sleep_line(30_000), EXIT_OK.to_owned()])]);
+
+    let err = rig.manager.interrupt("nope", None).await.unwrap_err();
+    assert!(matches!(err, SessionError::NotFound { .. }), "got {err:?}");
+
+    let sid = rig
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+    // A named agent the session does not have is a not-found.
+    let err = rig.manager.interrupt(&sid, Some("a9")).await.unwrap_err();
+    assert!(
+        matches!(err, SessionError::AgentNotFound { .. }),
+        "got {err:?}"
+    );
+
+    rig.manager.kill(&sid).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Killed).await;
+    let err = rig.manager.interrupt(&sid, None).await.unwrap_err();
+    assert!(matches!(err, SessionError::Killed { .. }), "got {err:?}");
 }
 
 #[tokio::test]

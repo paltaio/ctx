@@ -28,7 +28,8 @@ use crate::wire::{
     ContextBudgetPolicy, ContextStep, ContextUsage, EngineAttempt, Event, LockConflict, Log,
     Notify, Policies, QuestionAsked, RateLimitAction, RateLimitPolicy, RateLimited,
     RateLimitedAction, SessionCreate, SessionProfile, SessionResult, SessionState,
-    SessionStateChange, ToolCallback, ToolFinished, ToolSpec, ToolStarted, TurnStarted, Usage,
+    SessionStateChange, ToolCallback, ToolFinished, ToolSpec, ToolStarted, TurnInterrupted,
+    TurnStarted, Usage,
 };
 
 /// The root agent's id; agents are numbered in spawn order.
@@ -96,6 +97,12 @@ pub(super) enum Cmd {
         reply: Reply<String>,
     },
     Kill {
+        reply: Reply<()>,
+    },
+    /// Cancel running turns without ending the session: a named agent's,
+    /// or every agent's when none is named.
+    Interrupt {
+        agent: Option<String>,
         reply: Reply<()>,
     },
     SetProfile {
@@ -853,6 +860,10 @@ impl SessionTask {
                 let result = self.handle_kill().await;
                 let _ = reply.send(result);
             }
+            Cmd::Interrupt { agent, reply } => {
+                let result = self.handle_interrupt(agent.as_deref());
+                let _ = reply.send(result);
+            }
             Cmd::SetProfile {
                 engine,
                 profile,
@@ -1222,6 +1233,49 @@ impl SessionTask {
         self.set_state(SessionState::Killed, "killed by caller")
             .await;
         Ok(())
+    }
+
+    /// Interrupts running turns without ending the session: a named
+    /// agent's running turn, or every agent's running turn when none is
+    /// named. Cancelling the turn's token lands it on the interrupt
+    /// branch of [`Self::on_turn_ended`], which neither finishes the
+    /// agent nor arms the backstop; the queue, sandbox binding, helper
+    /// token, and engine session all survive, so the next message
+    /// resumes the same conversation. A target with no running turn is a
+    /// no-op that still returns ok.
+    fn handle_interrupt(&mut self, agent: Option<&str>) -> Result<(), SessionError> {
+        self.guard_killed()?;
+        if let Some(target) = agent {
+            if !self.agents.contains_key(target) {
+                return Err(SessionError::AgentNotFound {
+                    agent: target.to_owned(),
+                });
+            }
+            self.interrupt_agent(target);
+        } else {
+            let running: Vec<String> = self
+                .agents
+                .iter()
+                .filter(|(_, a)| a.running.is_some())
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in running {
+                self.interrupt_agent(&id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Cancels one agent's running turn, if it has one. The cancel handle
+    /// stays in place until the turn task reports the process gone, so no
+    /// follow-up turn starts while the old process is still terminating;
+    /// [`Self::on_turn_ended`] clears it and settles the agent.
+    fn interrupt_agent(&mut self, id: &str) {
+        if let Some(agent) = self.agents.get(id)
+            && let Some(token) = &agent.running
+        {
+            token.cancel();
+        }
     }
 
     /// Records a credential-profile switch for one of the session's
@@ -2103,7 +2157,9 @@ impl SessionTask {
                     )
                     .await;
                 } else {
-                    self.recompute("turn cancelled").await;
+                    // The only cancel that neither finishes the agent nor
+                    // arms the backstop is an operator interrupt.
+                    self.on_operator_interrupt(id).await;
                 }
             }
             TurnEnded::NotRun { detail } => {
@@ -2169,6 +2225,34 @@ impl SessionTask {
         // it; a next turn instead lands it as it provisions.
         self.maybe_switch_profile().await;
         self.sync_meta().await;
+    }
+
+    /// Lands an operator-interrupted turn: the `turn.interrupted` event
+    /// fires for the agent, any work queued during the turn starts at
+    /// once, and an otherwise idle non-terminal session rests at
+    /// waiting-input so the next message resumes it. The agent stays
+    /// live and its engine session is kept.
+    async fn on_operator_interrupt(&mut self, id: &str) {
+        self.emit(Event::TurnInterrupted(TurnInterrupted {
+            agent_id: id.to_owned(),
+        }))
+        .await;
+        if self.agents.get(id).is_some_and(|a| !a.queue.is_empty()) {
+            self.kick.push(id.to_owned());
+            self.pump().await;
+        }
+        self.recompute("turn interrupted").await;
+        // recompute keeps a live, idle session at its prior state; an
+        // interrupt with nothing left outstanding rests it at
+        // waiting-input for the operator's next message.
+        if self.state == SessionState::Running
+            && !self.agents.values().any(|a| a.running.is_some())
+            && self.pendings.is_empty()
+            && self.agents.values().all(|a| a.queue.is_empty())
+        {
+            self.set_state(SessionState::WaitingInput, "turn interrupted")
+                .await;
+        }
     }
 
     /// Records a file write in the session's advisory lock map. Writing a
