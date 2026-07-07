@@ -279,6 +279,24 @@ export function retryLogin(): void {
   if (flow) void startLogin(flow.profile);
 }
 
+export async function refreshProfiles(): Promise<void> {
+  try {
+    const es = await req<EngineStatus>("engine.status", { engine: "claude" });
+    applyProfiles(es.profiles);
+  } catch {
+    /* keep the last known account list */
+  }
+}
+
+export async function setSessionProfile(sid: string, profile: string): Promise<string | undefined> {
+  try {
+    await req("session.set_profile", { session: sid, engine: "claude", profile });
+    return undefined;
+  } catch (err) {
+    return message(err);
+  }
+}
+
 export async function refreshImage(): Promise<void> {
   try {
     const img = await req<ImageStatus>("image.status", {});

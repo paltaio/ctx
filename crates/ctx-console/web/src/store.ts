@@ -85,6 +85,7 @@ export type Item =
       error?: string;
     }
   | { kind: "notify"; seq: number; agentId: string; level: string; message: string }
+  | { kind: "profile"; seq: number; engine: string; profile: string }
   | {
       kind: "login";
       seq: number;
@@ -136,6 +137,8 @@ export interface Timeline {
   resultIdx: number;
   totals: { input: number; output: number; cost: number };
   context?: { tokens: number; window: number; ceiling: number };
+  // account the session runs under, updated by the latest session.profile event
+  profile?: string;
 }
 
 export function emptyTimeline(sid: string): Timeline {
@@ -339,6 +342,11 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
         level: str(d.level),
         message: str(d.message),
       });
+      break;
+    }
+    case "session.profile": {
+      t.profile = str(d.profile);
+      t.items.push({ kind: "profile", seq: ev.seq, engine: str(d.engine), profile: str(d.profile) });
       break;
     }
     case "login.prompt": {
@@ -598,6 +606,12 @@ export function dispatchEvent(ev: EventFrame): void {
     if (ev.type === "session.state") {
       sessions = s.sessions.map((x) =>
         x.session === ev.sid ? { ...x, state: next.state } : x,
+      );
+    } else if (ev.type === "session.profile") {
+      const engine = str(ev.data.engine);
+      const profile = str(ev.data.profile);
+      sessions = s.sessions.map((x) =>
+        x.session === ev.sid ? { ...x, pins: { ...x.pins, [engine]: profile } } : x,
       );
     }
     return { ...s, sessions, timelines: { ...s.timelines, [ev.sid]: next } };

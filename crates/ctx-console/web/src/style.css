@@ -563,6 +563,84 @@ code {
   padding: 2px 8px;
 }
 
+/* session account switcher */
+
+.topbar-account {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-faint);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.topbar-account-label {
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.topbar-account-ctl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.topbar-account-select {
+  width: auto;
+  height: 26px;
+  padding: 0 24px 0 8px;
+  font-size: 12px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.topbar-account-select:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.topbar-account .spinner {
+  width: 11px;
+  height: 11px;
+}
+
+.account-error-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 16px;
+  font-size: 12px;
+  color: var(--err);
+  background: var(--err-soft);
+  border-bottom: 1px solid rgba(224, 101, 92, 0.4);
+}
+
+.account-error-bar span {
+  flex: 1;
+  min-width: 0;
+}
+
+.account-error-dismiss {
+  flex: none;
+  background: none;
+  border: none;
+  color: var(--err);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 3px;
+}
+
+.account-error-dismiss:hover {
+  background: rgba(224, 101, 92, 0.18);
+}
+
+.tl-divider-profile .tl-divider-label {
+  color: var(--accent);
+}
+
 .page-body {
   flex: 1;
   overflow-y: auto;

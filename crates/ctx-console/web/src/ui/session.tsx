@@ -1,8 +1,16 @@
-import { useLayoutEffect, useRef, useState } from "preact/hooks";
-import { backToList, killSession, sendText, showAccounts } from "../actions";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import {
+  backToList,
+  killSession,
+  refreshProfiles,
+  sendText,
+  setSessionProfile,
+  showAccounts,
+} from "../actions";
 import { fmtCost, fmtTokens } from "../format";
 import type { AppState, Item, Timeline } from "../store";
 import { patch } from "../store";
+import type { EngineProfile } from "../wire";
 import { ContextGauge, Spinner, StateChip } from "./bits";
 import { FilesPanel } from "./files";
 import { TimelineItem } from "./items";
@@ -36,6 +44,53 @@ function KillButton({ sid, disabled }: { sid: string; disabled: boolean }) {
     <button class="btn btn-ghost btn-sm" onClick={() => setArmed(true)}>
       Kill
     </button>
+  );
+}
+
+function SessionAccount({
+  current,
+  authed,
+  expired,
+  value,
+  busy,
+  disabled,
+  onPick,
+}: {
+  current: string;
+  authed: EngineProfile[];
+  expired: EngineProfile[];
+  value: string;
+  busy: boolean;
+  disabled: boolean;
+  onPick: (name: string) => void;
+}) {
+  const listed = new Set([...authed, ...expired].map((p) => p.name));
+  return (
+    <label class="topbar-account" title={`this session runs under ${current || "no account"}; pick another to switch`}>
+      <span class="topbar-account-label">account</span>
+      <span class="topbar-account-ctl">
+        <select
+          class="input mono topbar-account-select"
+          value={value}
+          disabled={disabled || busy}
+          aria-label="session account"
+          onChange={(e) => onPick((e.target as HTMLSelectElement).value)}
+        >
+          {current && !listed.has(current) && <option value={current}>{current}</option>}
+          {authed.map((p) => (
+            <option value={p.name} key={p.name}>
+              {p.name}
+            </option>
+          ))}
+          {expired.map((p) => (
+            <option value={p.name} key={p.name} disabled>
+              {p.name} (expired)
+            </option>
+          ))}
+        </select>
+        {busy && <Spinner />}
+      </span>
+    </label>
   );
 }
 
@@ -121,6 +176,35 @@ export function SessionScreen({ s }: { s: AppState }) {
     if (el && stuckRef.current) el.scrollTop = el.scrollHeight;
   }, [itemCount, lastSeq]);
 
+  // pins carry the account chosen at create time; a session.profile event
+  // (tracked on the timeline) supersedes it after a mid-session switch.
+  const pin = s.sessions.find((x) => x.session === sid)?.pins?.claude;
+  const current = s.timelines[sid]?.profile ?? pin ?? "";
+  const [pendingProfile, setPendingProfile] = useState<string | undefined>(undefined);
+  const [profileError, setProfileError] = useState<string | undefined>(undefined);
+
+  useEffect(() => {
+    void refreshProfiles();
+  }, []);
+
+  // the switch is confirmed once its session.profile event lands; drop the
+  // pending marker then so the control settles on the real current account.
+  useEffect(() => {
+    if (pendingProfile && current === pendingProfile) setPendingProfile(undefined);
+  }, [current, pendingProfile]);
+
+  const pickAccount = (name: string) => {
+    if (!name || name === current || name === pendingProfile) return;
+    setPendingProfile(name);
+    setProfileError(undefined);
+    void setSessionProfile(sid, name).then((err) => {
+      if (err) {
+        setPendingProfile(undefined);
+        setProfileError(err);
+      }
+    });
+  };
+
   if (!t) return null;
 
   const root = Object.values(t.agents).find((a) => a.depth === 0);
@@ -128,6 +212,11 @@ export function SessionScreen({ s }: { s: AppState }) {
     (it) => it.kind === "system" && it.isLog && it.sev === "dim",
   ).length;
   const items = visibleItems(t, s.showSystem);
+  const authed = s.profiles.filter((p) => p.status === "authenticated");
+  const expired = s.profiles.filter((p) => p.status === "expired");
+  const accountValue = pendingProfile ?? current;
+  // a killed session is terminal; a lost socket cannot deliver the switch
+  const accountLocked = s.wsStatus !== "open" || t.state === "killed";
 
   const onScroll = () => {
     const el = scrollRef.current;
@@ -153,6 +242,15 @@ export function SessionScreen({ s }: { s: AppState }) {
           </span>
         )}
         <div class="topbar-right">
+          <SessionAccount
+            current={current}
+            authed={authed}
+            expired={expired}
+            value={accountValue}
+            busy={pendingProfile !== undefined}
+            disabled={accountLocked}
+            onPick={pickAccount}
+          />
           {t.context && (
             <ContextGauge
               tokens={t.context.tokens}
@@ -177,6 +275,18 @@ export function SessionScreen({ s }: { s: AppState }) {
           <KillButton sid={sid} disabled={CLOSED.has(t.state)} />
         </div>
       </header>
+      {profileError && (
+        <div class="account-error-bar" role="alert">
+          <span>Account switch failed: {profileError}</span>
+          <button
+            class="account-error-dismiss"
+            aria-label="dismiss"
+            onClick={() => setProfileError(undefined)}
+          >
+            {"×"}
+          </button>
+        </div>
+      )}
       <div class="session-body">
         <div class="session-main">
           <div class="timeline-wrap">

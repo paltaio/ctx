@@ -265,6 +265,14 @@ export function TimelineItem({ sid, item }: { sid: string; item: Item }) {
           </span>
         </div>
       );
+    case "profile":
+      return (
+        <div class="tl-divider tl-divider-profile">
+          <span class="tl-divider-label">
+            switched to account {item.profile}
+          </span>
+        </div>
+      );
     case "agent-start":
       return (
         <Row glyph={G.agentStart} glyphClass="g-dim" depth={item.depth}>
