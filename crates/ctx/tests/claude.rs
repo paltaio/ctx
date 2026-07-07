@@ -746,15 +746,40 @@ async fn auth_status_reads_only_the_oauth_expiry() {
     let profile = profile_in(dir.path());
     let path = dir.path().join(".credentials.json");
 
-    let expired = serde_json::json!({"claudeAiOauth": {
+    // A lapsed access token with a refresh token is still usable: claude
+    // renews it in place on next use, so this is not a re-login.
+    let refreshable = serde_json::json!({"claudeAiOauth": {
         "accessToken": "x",
-        "refreshToken": "x",
+        "refreshToken": "r",
         "expiresAt": 1_000,
         "scopes": ["user:inference"],
         "subscriptionType": "max",
         "rateLimitTier": "default",
     }});
+    fs::write(&path, refreshable.to_string()).unwrap();
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        ctx::engine::AuthStatus::Authenticated
+    );
+
+    // A lapsed access token with no refresh token needs a fresh login.
+    let expired = serde_json::json!({"claudeAiOauth": {
+        "accessToken": "x",
+        "expiresAt": 1_000,
+    }});
     fs::write(&path, expired.to_string()).unwrap();
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        ctx::engine::AuthStatus::Expired
+    );
+
+    // An empty refresh token is not a usable refresh token.
+    let empty_refresh = serde_json::json!({"claudeAiOauth": {
+        "accessToken": "x",
+        "refreshToken": "",
+        "expiresAt": 1_000,
+    }});
+    fs::write(&path, empty_refresh.to_string()).unwrap();
     assert_eq!(
         engine.auth_status(&profile).await.unwrap(),
         ctx::engine::AuthStatus::Expired
@@ -763,7 +788,7 @@ async fn auth_status_reads_only_the_oauth_expiry() {
     // Unix ms in 2100.
     let valid = serde_json::json!({"claudeAiOauth": {
         "accessToken": "x",
-        "refreshToken": "x",
+        "refreshToken": "r",
         "expiresAt": 4_102_444_800_000_i64,
     }});
     fs::write(&path, valid.to_string()).unwrap();

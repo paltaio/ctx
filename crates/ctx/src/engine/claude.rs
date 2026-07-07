@@ -336,8 +336,13 @@ impl Engine for ClaudeEngine {
         let Some(oauth) = creds.claude_ai_oauth else {
             return Ok(AuthStatus::Unauthenticated);
         };
-        Ok(match oauth.expires_at {
-            Some(expires_at) if expires_at <= now_unix_ms() => AuthStatus::Expired,
+        let lapsed = matches!(oauth.expires_at, Some(expires_at) if expires_at <= now_unix_ms());
+        // A lapsed access token is still usable when a refresh token is
+        // present: claude renews it in place on next use. Only a lapsed
+        // token with no refresh token needs a fresh login.
+        let has_refresh = oauth.refresh_token.is_some_and(|t| !t.is_empty());
+        Ok(match (lapsed, has_refresh) {
+            (true, false) => AuthStatus::Expired,
             _ => AuthStatus::Authenticated,
         })
     }
@@ -649,6 +654,10 @@ struct OauthExpiry {
     /// Expiry as unix milliseconds.
     #[serde(rename = "expiresAt")]
     expires_at: Option<i64>,
+    /// Present when the access token can be renewed in place; its value is
+    /// never read, only tested for presence.
+    #[serde(rename = "refreshToken")]
+    refresh_token: Option<String>,
 }
 
 fn now_unix_ms() -> i64 {
