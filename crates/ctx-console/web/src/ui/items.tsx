@@ -265,6 +265,17 @@ export function TimelineItem({ sid, item }: { sid: string; item: Item }) {
           </span>
         </div>
       );
+    case "input":
+      return (
+        <div
+          class={`tl-input-row${item.depth > 0 ? " tl-nested" : ""}`}
+          style={item.depth > 0 ? { paddingLeft: `${item.depth * 20}px` } : undefined}
+        >
+          <div class="tl-input-bubble">
+            <div class="tl-text">{item.text}</div>
+          </div>
+        </div>
+      );
     case "profile":
       return (
         <div class="tl-divider tl-divider-profile">

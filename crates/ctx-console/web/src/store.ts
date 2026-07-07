@@ -85,6 +85,7 @@ export type Item =
       error?: string;
     }
   | { kind: "notify"; seq: number; agentId: string; level: string; message: string }
+  | { kind: "input"; seq: number; agentId: string; depth: number; text: string }
   | { kind: "profile"; seq: number; engine: string; profile: string }
   | {
       kind: "login";
@@ -342,6 +343,10 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
         level: str(d.level),
         message: str(d.message),
       });
+      break;
+    }
+    case "agent.input": {
+      t.items.push({ kind: "input", seq: ev.seq, agentId, depth, text: str(d.text) });
       break;
     }
     case "session.profile": {

@@ -1080,6 +1080,26 @@ select.input {
   padding-top: 1px;
 }
 
+/* operator (user-side) message */
+
+.tl-input-row {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.tl-input-bubble {
+  max-width: 82%;
+  background: var(--accent-soft);
+  border: 1px solid rgba(217, 119, 87, 0.3);
+  border-radius: 8px 8px 2px 8px;
+  padding: 7px 12px;
+}
+
+.tl-input-bubble .tl-text {
+  color: var(--text);
+  padding-top: 0;
+}
+
 .stream-cursor {
   display: inline-block;
   width: 7px;
