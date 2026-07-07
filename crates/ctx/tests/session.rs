@@ -165,6 +165,16 @@ fn finishes(events: &[Event]) -> Vec<(String, AgentStatus, Option<String>)> {
         .collect()
 }
 
+fn inputs(events: &[Event]) -> Vec<(String, String)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::AgentInput(i) => Some((i.agent_id.clone(), i.text.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn a_single_quiet_turn_completes_the_session() {
     let rig = rig(&[lines(&[
@@ -1055,4 +1065,94 @@ async fn the_failover_policy_switches_profile_and_resumes_the_turn() {
 
     // The engine ran a second turn: the resume under the fallback.
     assert_eq!(rig.engine.specs().len(), 2, "the turn was not resumed");
+}
+
+#[tokio::test]
+async fn the_create_prompt_is_persisted_as_agent_input_before_the_first_turn() {
+    let rig = rig(&[lines(&[
+        text_line("done"),
+        final_line("done"),
+        EXIT_OK.to_owned(),
+    ])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("count the machines"))
+        .await
+        .unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(
+        inputs(&events),
+        vec![("a1".to_owned(), "count the machines".to_owned())]
+    );
+
+    // The input lands ahead of the first turn's output.
+    let input_at = events
+        .iter()
+        .position(|e| matches!(e, Event::AgentInput(_)))
+        .expect("an agent.input event");
+    let text_at = events
+        .iter()
+        .position(|e| matches!(e, Event::AgentText(_)))
+        .expect("an agent.text event");
+    assert!(input_at < text_at, "the input did not precede the output");
+
+    // It survives a fresh replay from the persisted log.
+    let replay = decode(&rig.store.events_after(&sid, 0).unwrap());
+    assert_eq!(
+        inputs(&replay),
+        vec![("a1".to_owned(), "count the machines".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn a_send_is_persisted_as_agent_input_for_its_target_agent() {
+    let rig = rig(&[
+        lines(&[final_line("first"), EXIT_OK.to_owned()]),
+        lines(&[final_line("second"), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("open"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    rig.manager
+        .send(&sid, None, "one more thing", true)
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(
+        inputs(&events),
+        vec![
+            ("a1".to_owned(), "open".to_owned()),
+            ("a1".to_owned(), "one more thing".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_continuation_nudge_is_not_emitted_as_agent_input() {
+    // The first turn's stream ends mid-turn (EOF, exit 0, no turn end),
+    // so the default engine-death policy resumes it with a continuation
+    // nudge; the second turn completes.
+    let rig = rig(&[
+        lines(&[session_line("es-1")]),
+        lines(&[final_line("recovered"), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("fragile"))
+        .await
+        .unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    // Two turns ran, but only the create prompt is external input; the
+    // synthetic nudge is not.
+    assert_eq!(rig.engine.specs().len(), 2, "the turn was not resumed");
+    assert_eq!(
+        inputs(&events),
+        vec![("a1".to_owned(), "fragile".to_owned())]
+    );
 }

@@ -9,6 +9,7 @@ wire_enum! {
         "session.state" => SessionState(SessionStateChange),
         "session.profile" => SessionProfile(SessionProfile),
         "agent.started" => AgentStarted(AgentStarted),
+        "agent.input" => AgentInput(AgentInput),
         "agent.text" => AgentText(AgentText),
         "agent.reasoning" => AgentReasoning(AgentReasoning),
         "tool.started" => ToolStarted(ToolStarted),
@@ -72,6 +73,16 @@ pub struct AgentStarted {
     pub engine: String,
     pub model: String,
     pub depth: u32,
+}
+
+/// External input accepted into an agent's turn queue: the session's
+/// create prompt, an operator or agent `send`, or a child's spawn
+/// prompt. The input counterpart to [`AgentText`]; synthetic engine
+/// nudges are not reported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentInput {
+    pub agent_id: String,
+    pub text: String,
 }
 
 /// Assistant output text; delta frames are opt-in at session creation.

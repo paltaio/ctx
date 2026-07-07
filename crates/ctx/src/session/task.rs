@@ -24,7 +24,7 @@ use crate::engine::{
 use crate::server::EventHub;
 use crate::store::{AgentMeta, RawTurn, SessionMeta, Store, StoreError};
 use crate::wire::{
-    AgentFinished, AgentStarted, AgentStatus, ApprovalRequested, ContextBudget,
+    AgentFinished, AgentInput, AgentStarted, AgentStatus, ApprovalRequested, ContextBudget,
     ContextBudgetPolicy, ContextStep, ContextUsage, EngineAttempt, Event, LockConflict, Log,
     Notify, Policies, QuestionAsked, RateLimitAction, RateLimitPolicy, RateLimited,
     RateLimitedAction, SessionCreate, SessionProfile, SessionResult, SessionState,
@@ -732,7 +732,7 @@ impl SessionTask {
             effort: None,
             token: self.tokens.mint(&self.sid, ROOT_AGENT),
             engine_session: None,
-            queue: VecDeque::from([prompt]),
+            queue: VecDeque::from([prompt.clone()]),
             running: None,
             turns_used: 0,
             spent_usd: 0.0,
@@ -751,6 +751,14 @@ impl SessionTask {
             engine: engine_name,
             model,
             depth: 0,
+        }))
+        .await;
+        // The create prompt is external input to the root agent, so it
+        // rides the timeline like any send, before the first turn's
+        // output.
+        self.emit(Event::AgentInput(AgentInput {
+            agent_id: ROOT_AGENT.to_owned(),
+            text: prompt,
         }))
         .await;
         self.kick.push(ROOT_AGENT.to_owned());
@@ -1020,9 +1028,21 @@ impl SessionTask {
             }
             None => {}
         }
-        if let Some(entry) = self.agents.get_mut(target) {
-            entry.queue.push_back(text);
+        let queued = if let Some(entry) = self.agents.get_mut(target) {
+            entry.queue.push_back(text.clone());
             self.kick.push(target.to_owned());
+            true
+        } else {
+            false
+        };
+        if queued {
+            // External input to the agent's turn, threaded to the agent
+            // it was queued to.
+            self.emit(Event::AgentInput(AgentInput {
+                agent_id: target.to_owned(),
+                text,
+            }))
+            .await;
         }
         // A live agent taking work returns a finished session to running
         // just as a revival does.
@@ -1138,7 +1158,7 @@ impl SessionTask {
             effort: spec.effort,
             token: self.tokens.mint(&self.sid, &id),
             engine_session: None,
-            queue: VecDeque::from([spec.prompt]),
+            queue: VecDeque::from([spec.prompt.clone()]),
             running: None,
             turns_used: 0,
             spent_usd: 0.0,
@@ -1157,6 +1177,13 @@ impl SessionTask {
             engine: spec.engine,
             model,
             depth,
+        }))
+        .await;
+        // The spawn prompt is the child's opening instruction, external
+        // input to its first turn.
+        self.emit(Event::AgentInput(AgentInput {
+            agent_id: id.clone(),
+            text: spec.prompt,
         }))
         .await;
         self.kick.push(id.clone());
