@@ -16,6 +16,7 @@ wire_enum! {
         "session.attach" => SessionAttach(SessionAttach),
         "session.detach" => SessionDetach(SessionDetach),
         "session.list" => SessionList(SessionList),
+        "session.set_profile" => SessionSetProfile(SessionSetProfile),
         "session.kill" => SessionKill(SessionKill),
         "session.delete" => SessionDelete(SessionDelete),
         "question.answer" => QuestionAnswer(QuestionAnswer),
@@ -103,6 +104,15 @@ pub struct SessionDetach {
 pub struct SessionList {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<Value>,
+}
+
+/// Switches the credential profile one of the session's engines runs
+/// under; the change takes effect at the next turn boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSetProfile {
+    pub session: String,
+    pub engine: String,
+    pub profile: String,
 }
 
 /// Destroys the sandbox and marks the session killed.

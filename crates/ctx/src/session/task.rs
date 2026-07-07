@@ -27,8 +27,8 @@ use crate::wire::{
     AgentFinished, AgentStarted, AgentStatus, ApprovalRequested, ContextBudget,
     ContextBudgetPolicy, ContextStep, ContextUsage, EngineAttempt, Event, LockConflict, Log,
     Notify, Policies, QuestionAsked, RateLimitAction, RateLimitPolicy, RateLimited,
-    RateLimitedAction, SessionCreate, SessionResult, SessionState, SessionStateChange,
-    ToolCallback, ToolFinished, ToolSpec, ToolStarted, Usage,
+    RateLimitedAction, SessionCreate, SessionProfile, SessionResult, SessionState,
+    SessionStateChange, ToolCallback, ToolFinished, ToolSpec, ToolStarted, Usage,
 };
 
 /// The root agent's id; agents are numbered in spawn order.
@@ -93,6 +93,11 @@ pub(super) enum Cmd {
         reply: Reply<String>,
     },
     Kill {
+        reply: Reply<()>,
+    },
+    SetProfile {
+        engine: String,
+        profile: String,
         reply: Reply<()>,
     },
     /// Verify the session is finished and end the task for good, as one
@@ -419,6 +424,9 @@ struct SessionTask {
     next_turn: u32,
     /// Agents to consider for a new turn; drained by [`Self::pump`].
     kick: Vec<String>,
+    /// A requested credential-profile switch (engine, profile name)
+    /// awaiting a turn boundary; applied the moment no turn runs.
+    pending_profile: Option<(String, String)>,
     /// Set when an append fails: the log is no longer trustworthy, so no
     /// further events are emitted.
     broken: bool,
@@ -478,6 +486,7 @@ pub(super) async fn run(seed: SessionSeed) {
         next_agent: 1,
         next_turn,
         kick: Vec::new(),
+        pending_profile: None,
         broken: false,
         closed: false,
         turns: JoinSet::new(),
@@ -833,6 +842,14 @@ impl SessionTask {
                 let result = self.handle_kill().await;
                 let _ = reply.send(result);
             }
+            Cmd::SetProfile {
+                engine,
+                profile,
+                reply,
+            } => {
+                let result = self.handle_set_profile(engine, profile).await;
+                let _ = reply.send(result);
+            }
             Cmd::Close { reply } => {
                 let result = self.handle_close();
                 let _ = reply.send(result);
@@ -1167,6 +1184,60 @@ impl SessionTask {
         self.set_state(SessionState::Killed, "killed by caller")
             .await;
         Ok(())
+    }
+
+    /// Records a credential-profile switch for one of the session's
+    /// engines and applies it the moment no turn is running: an idle
+    /// session recreates its sandbox at once, a running one after its
+    /// turns end. The switch changes only the credential mount; the
+    /// engine session, transcript, and per-agent counters carry over,
+    /// so the next turn resumes the same conversation under the new
+    /// account.
+    async fn handle_set_profile(
+        &mut self,
+        engine: String,
+        profile: String,
+    ) -> Result<(), SessionError> {
+        if self.state == SessionState::Killed {
+            return Err(SessionError::Killed {
+                sid: self.sid.clone(),
+            });
+        }
+        if !self.meta.config.profiles.contains_key(&engine) {
+            return Err(SessionError::EngineNotInSession { engine });
+        }
+        // A switch to the mounted profile is a no-op; still record it so
+        // a pending switch to that profile is superseded.
+        self.pending_profile = Some((engine, profile));
+        self.maybe_switch_profile().await;
+        Ok(())
+    }
+
+    /// Applies a pending profile switch once no turn is running: persists
+    /// the new mount into the session meta, discards the live container
+    /// so the next turn reprovisions with the new credential mount, and
+    /// records the switch on the timeline. A no-op while a turn runs or
+    /// when the mounted profile already matches.
+    async fn maybe_switch_profile(&mut self) {
+        if self.agents.values().any(|a| a.running.is_some()) {
+            return;
+        }
+        let Some((engine, profile)) = self.pending_profile.take() else {
+            return;
+        };
+        if self.meta.config.profiles.get(&engine) == Some(&profile) {
+            return;
+        }
+        self.meta
+            .config
+            .profiles
+            .insert(engine.clone(), profile.clone());
+        // Persist the new mount before dropping the container, so a
+        // reprovision (even after a crash) reads the switched profile.
+        self.sync_meta().await;
+        self.runner.recycle(&self.sid).await;
+        self.emit(Event::SessionProfile(SessionProfile { engine, profile }))
+            .await;
     }
 
     /// Ends the task of a finished session for good, so a session being
@@ -2055,6 +2126,10 @@ impl SessionTask {
                 }
             }
         }
+        // A switch requested mid-turn applies now the turn has ended, so
+        // a session that goes quiet without more queued work still lands
+        // it; a next turn instead lands it as it provisions.
+        self.maybe_switch_profile().await;
         self.sync_meta().await;
     }
 
@@ -2271,9 +2346,9 @@ impl SessionTask {
     /// Applies the session's rate-limit policy to a turn that died while
     /// rate limited. `wait` retries at the reported reset, bounded by the
     /// manager's wait budget; `fail` fails the turn immediately;
-    /// `failover` needs the sandbox recreated with the fallback profile's
-    /// mounts, which nothing owns yet, so it reports the action and fails
-    /// the turn.
+    /// `failover` records the fallback profile as a pending switch and
+    /// resumes the agent, so the next turn recreates the sandbox under
+    /// the fallback credential mount on the same engine session.
     async fn on_rate_limited(&mut self, id: &str, signal: RateLimitSignal) {
         let Some(agent) = self.agents.get(id) else {
             return;
@@ -2303,11 +2378,17 @@ impl SessionTask {
             }
             RateLimitAction::Failover(fallback) => {
                 self.emit(limited(RateLimitedAction::Failover)).await;
-                let detail = format!(
-                    "rate limited: {}; failover to profile {fallback} is not available",
-                    signal.detail
-                );
-                self.fail_agent(id, &detail.clone(), detail).await;
+                // Recreate the sandbox under the fallback credential
+                // mount at the turn boundary, then resume the same engine
+                // session in place with a continuation nudge.
+                self.pending_profile = Some((engine.clone(), fallback.clone()));
+                self.emit(Event::EngineResumed(EngineAttempt {
+                    agent_id: id.to_owned(),
+                    attempt: 1,
+                    detail: format!("failover to profile {fallback}"),
+                }))
+                .await;
+                self.start_turn(id, CONTINUATION_NUDGE.to_owned()).await;
             }
             RateLimitAction::Wait => {
                 let wait_s = wait_seconds(signal.reset_unix);
@@ -2474,6 +2555,9 @@ impl SessionTask {
     /// Runs one engine invocation for an agent: builds the spec with the
     /// remaining allowances, opens the raw log, and spawns the turn task.
     async fn start_turn(&mut self, id: &str, prompt: String) {
+        // No turn is running at this boundary, so a pending profile
+        // switch lands before this turn provisions its sandbox.
+        self.maybe_switch_profile().await;
         self.ensure_steer(id).await;
         let caps = self.meta.config.caps.clone().unwrap_or_default();
         let prologue = {

@@ -12,14 +12,15 @@ use std::time::Duration;
 
 use ctx::config::Config;
 use ctx::engine::fake::{self, FakeEngine};
-use ctx::sandbox::{SandboxDriver, SandboxId, SandboxInfo};
+use ctx::sandbox::{SandboxDriver, SandboxId, SandboxInfo, SandboxSpec};
 use ctx::server::{ServeError, Server};
 use ctx::store::{AgentMeta, FsStore, SessionMeta, Store};
 use ctx::wire::{
     EngineLogin, EngineModels, EngineStatus, ErrorCode, Event, EventFrame, Frame, FrameCodec,
     Hello, ImageBuild, ImageFetch, Log, LoginCancel, LoginInput, ProfileList, QuestionAnswer,
     ReqFrame, Request, ResFrame, SessionAttach, SessionCreate, SessionDelete, SessionDetach,
-    SessionList, SessionSend, SessionState, Shutdown, ToolRegister, ToolResult, ToolSpec,
+    SessionList, SessionSend, SessionSetProfile, SessionState, Shutdown, ToolRegister, ToolResult,
+    ToolSpec,
 };
 use ctx::{Ctx, SessionSpec};
 use futures_util::{SinkExt, StreamExt};
@@ -1458,4 +1459,189 @@ async fn dropping_the_connection_cancels_a_live_login_flow() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// A fake turn that records an engine session id, then completes.
+const SWITCH_SCRIPT: &str =
+    "{\"session\":\"es-1\"}\n{\"final\":\"done\"}\n{\"exit\":\"completed\"}\n";
+
+/// Marks a fake profile authenticated by planting its credential file,
+/// which the fake engine's `auth_status` keys on.
+fn authenticate(d: &CoreDaemon, engine: &str, name: &str) {
+    let dir = d.dir.path().join("state/profiles").join(engine).join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(fake::CREDENTIALS_FILE), b"ok").unwrap();
+}
+
+/// The host path bound at a container mount point in a recorded spec.
+fn mount_host(spec: &SandboxSpec, container: &str) -> String {
+    spec.mounts
+        .iter()
+        .find(|m| m.container == container)
+        .unwrap_or_else(|| panic!("no mount at {container}"))
+        .host
+        .display()
+        .to_string()
+}
+
+async fn set_profile<T: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut Client<T>,
+    id: &str,
+    session: &str,
+    engine: &str,
+    profile: &str,
+    events: &mut Vec<EventFrame>,
+) -> ResFrame {
+    send_req(
+        client,
+        id,
+        &Request::SessionSetProfile(SessionSetProfile {
+            session: session.into(),
+            engine: engine.into(),
+            profile: profile.into(),
+        }),
+    )
+    .await;
+    next_res_collecting(client, events).await
+}
+
+#[tokio::test]
+async fn set_profile_switches_the_mount_and_resumes_the_same_conversation() {
+    let d = core_daemon(SWITCH_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+    let sid = create_session(&mut client).await;
+    wait_state_frame(&mut client, "completed").await;
+
+    // The first turn provisioned one container mounting the default
+    // credential profile.
+    let first = d.driver.created.lock().unwrap().clone();
+    assert_eq!(first.len(), 1);
+    assert!(mount_host(&first[0], "/ctx/profile/fake").ends_with("profiles/fake/default"));
+
+    authenticate(&d, "fake", "acct2");
+    let mut events = Vec::new();
+    let res = set_profile(&mut client, "sp", &sid, "fake", "acct2", &mut events).await;
+    assert!(res.ok, "set_profile failed: {res:?}");
+
+    // The switch persisted into meta, destroyed the live container, and
+    // recorded a session.profile timeline event.
+    let switched = match events.iter().find(|e| e.r#type == "session.profile") {
+        Some(e) => e.clone(),
+        None => next_event_of(&mut client, "session.profile").await,
+    };
+    assert_eq!(switched.data, json!({"engine": "fake", "profile": "acct2"}));
+    let meta = d.ctx.store().read_meta(&sid).unwrap();
+    assert_eq!(meta.config.profiles["fake"], "acct2");
+    assert!(
+        !d.driver.destroyed_ids().is_empty(),
+        "the live container survived the switch"
+    );
+    // The engine session is untouched: the conversation carries over.
+    assert_eq!(meta.agents["a1"].engine_session.as_deref(), Some("es-1"));
+
+    // The next turn reprovisions under the new profile and resumes the
+    // same engine session.
+    send_req(
+        &mut client,
+        "go",
+        &Request::SessionSend(SessionSend {
+            session: sid.clone(),
+            text: "carry on".into(),
+            agent: None,
+        }),
+    )
+    .await;
+    let res = next_res_collecting(&mut client, &mut events).await;
+    assert!(res.ok, "send failed: {res:?}");
+    wait_state_frame(&mut client, "completed").await;
+
+    let created = d.driver.created.lock().unwrap().clone();
+    assert_eq!(created.len(), 2, "the next turn should reprovision");
+    assert!(mount_host(&created[1], "/ctx/profile/fake").ends_with("profiles/fake/acct2"));
+    assert_eq!(
+        d.driver.exec_argvs("sb2")[0],
+        vec!["ctx-fake-engine", "--resume", "es-1"]
+    );
+
+    // The session-owned engine-state dir is not touched by the switch.
+    assert!(
+        d.dir
+            .path()
+            .join("state/sessions")
+            .join(&sid)
+            .join("engine/fake")
+            .is_dir()
+    );
+}
+
+#[tokio::test]
+async fn set_profile_rejects_unauthenticated_unknown_and_invalid_targets() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+    let sid = create_session(&mut client).await;
+    wait_state_frame(&mut client, "completed").await;
+    let mut events = Vec::new();
+
+    // A profile with no credentials is signed out: denied.
+    let res = set_profile(&mut client, "e1", &sid, "fake", "signedout", &mut events).await;
+    assert_eq!(error_code(&res), ErrorCode::Denied);
+
+    // An unknown session is not_found.
+    let res = set_profile(&mut client, "e2", "nope", "fake", "acct", &mut events).await;
+    assert_eq!(error_code(&res), ErrorCode::NotFound);
+
+    // An unregistered engine is invalid.
+    let res = set_profile(&mut client, "e3", &sid, "ghost", "acct", &mut events).await;
+    assert_eq!(error_code(&res), ErrorCode::Invalid);
+
+    // A path-ish profile name is invalid.
+    let res = set_profile(&mut client, "e4", &sid, "fake", "../evil", &mut events).await;
+    assert_eq!(error_code(&res), ErrorCode::Invalid);
+
+    // The session never switched.
+    assert_eq!(
+        d.ctx.store().read_meta(&sid).unwrap().config.profiles["fake"],
+        "default"
+    );
+}
+
+#[tokio::test]
+async fn set_profile_while_running_applies_at_the_turn_boundary() {
+    let d = core_daemon(SLOW_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+    let sid = create_session(&mut client).await;
+    wait_state_frame(&mut client, "running").await;
+    authenticate(&d, "fake", "acct2");
+
+    let mut events = Vec::new();
+    let res = set_profile(&mut client, "sp", &sid, "fake", "acct2", &mut events).await;
+    assert!(res.ok, "set_profile failed: {res:?}");
+
+    // The running turn is not interrupted: its container stays up and no
+    // switch event has landed yet.
+    assert!(
+        d.driver.destroyed_ids().is_empty(),
+        "the switch destroyed the container mid-turn"
+    );
+    assert!(
+        !events.iter().any(|e| e.r#type == "session.profile"),
+        "the switch applied mid-turn"
+    );
+
+    // Once the turn ends, the boundary applies the switch. The switch
+    // event follows the completed transition, so reaching it proves the
+    // turn ran to its boundary first.
+    let switched = next_event_of(&mut client, "session.profile").await;
+    assert_eq!(switched.data, json!({"engine": "fake", "profile": "acct2"}));
+    assert!(
+        !d.driver.destroyed_ids().is_empty(),
+        "the container was not recycled at the boundary"
+    );
+    assert_eq!(
+        d.ctx.store().read_meta(&sid).unwrap().config.profiles["fake"],
+        "acct2"
+    );
 }

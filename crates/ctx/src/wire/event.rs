@@ -7,6 +7,7 @@ wire_enum! {
     /// Every event the protocol defines, keyed by its wire type.
     Event {
         "session.state" => SessionState(SessionStateChange),
+        "session.profile" => SessionProfile(SessionProfile),
         "agent.started" => AgentStarted(AgentStarted),
         "agent.text" => AgentText(AgentText),
         "agent.reasoning" => AgentReasoning(AgentReasoning),
@@ -38,6 +39,14 @@ pub struct SessionStateChange {
     pub state: SessionState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// The session switched an engine's credential profile; the next turn
+/// of that engine runs under it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionProfile {
+    pub engine: String,
+    pub profile: String,
 }
 
 /// The session lifecycle states.

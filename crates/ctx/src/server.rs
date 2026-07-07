@@ -34,7 +34,8 @@ use crate::wire::{
     HelloOk, ImageFetch, ImageFetchOk, ImageReport, ImageStatusOk, LoginCancel, LoginDone,
     LoginInput, LoginPrompt, PROTO_VERSION, ProfileAuth, ProfileAuthState, ProfileListOk,
     ProfileSummary, ReqFrame, Request, ResFrame, SessionAttach, SessionAttachOk, SessionCreate,
-    SessionCreateOk, SessionListOk, SessionSummary, ToolSpec, error_chain,
+    SessionCreateOk, SessionListOk, SessionSetProfile, SessionState, SessionSummary, ToolSpec,
+    error_chain,
 };
 
 mod hub;
@@ -570,6 +571,7 @@ impl Server {
                 Ok(()) => ResFrame::ok_empty(id),
                 Err(e) => ctx_res(id, &e),
             },
+            Request::SessionSetProfile(switch) => set_profile_res(core, id, switch).await,
             Request::SessionDelete(delete) => match core.delete_session(&delete.session).await {
                 Ok(()) => ResFrame::ok_empty(id),
                 Err(e) => ctx_res(id, &e),
@@ -868,6 +870,84 @@ async fn register_routed(
         Err(SessionError::NotFound { .. }) => {
             core.adopt_session(sid).await?;
             Ok(harness.register_tools(sid, owner, tools).await?)
+        }
+        result => Ok(result?),
+    }
+}
+
+/// Validates and applies a credential-profile switch: the engine must
+/// be registered, the profile name valid, and the target profile
+/// authenticated (never let the operator switch onto a signed-out or
+/// expired account), then the session records the switch for its next
+/// turn boundary.
+async fn set_profile_res(core: &Ctx, id: &str, switch: SessionSetProfile) -> ResFrame {
+    let SessionSetProfile {
+        session,
+        engine,
+        profile,
+    } = switch;
+    let Some(adapter) = core.manager().engine(&engine) else {
+        return ResFrame::error(id, ErrorCode::Invalid, format!("unknown engine {engine}"));
+    };
+    let resolved = match profiles::profile(core.state_dir(), &engine, &profile) {
+        Ok(resolved) => resolved,
+        Err(e) => return ResFrame::error(id, profile_code(&e), error_chain(&e)),
+    };
+    // The session must exist and be switchable before the target account
+    // is probed, so an unknown session reads as not_found rather than the
+    // profile's auth state.
+    let meta = {
+        let store = core.store();
+        let sid = session.clone();
+        match run_store(move || store.read_meta(&sid)).await {
+            Ok(meta) => meta,
+            Err(failure) => return failure.into_res(id),
+        }
+    };
+    if meta.state == SessionState::Killed {
+        return ResFrame::error(
+            id,
+            ErrorCode::Conflict,
+            format!("session {session} is killed"),
+        );
+    }
+    if !meta.config.profiles.contains_key(&engine) {
+        return ResFrame::error(
+            id,
+            ErrorCode::Invalid,
+            format!("session does not use engine {engine}"),
+        );
+    }
+    match adapter.auth_status(&resolved).await {
+        Ok(AuthStatus::Authenticated) => {}
+        Ok(_) => {
+            return ResFrame::error(
+                id,
+                ErrorCode::Denied,
+                format!("profile {profile} is not authenticated"),
+            );
+        }
+        Err(e) => return ResFrame::error(id, engine_code(&e), error_chain(&e)),
+    }
+    match set_profile_routed(core, &session, &engine, &profile).await {
+        Ok(()) => ResFrame::ok_empty(id),
+        Err(e) => ctx_res(id, &e),
+    }
+}
+
+/// Routes a validated switch to the session task, adopting a stored
+/// session that has no live task first.
+async fn set_profile_routed(
+    core: &Ctx,
+    sid: &str,
+    engine: &str,
+    profile: &str,
+) -> Result<(), CtxError> {
+    let manager = core.manager();
+    match manager.set_profile(sid, engine, profile).await {
+        Err(SessionError::NotFound { .. }) => {
+            core.adopt_session(sid).await?;
+            Ok(manager.set_profile(sid, engine, profile).await?)
         }
         result => Ok(result?),
     }

@@ -1016,28 +1016,43 @@ async fn the_fail_policy_fails_a_rate_limited_turn_immediately() {
 }
 
 #[tokio::test]
-async fn the_failover_policy_reports_the_action_and_fails_the_turn() {
+async fn the_failover_policy_switches_profile_and_resumes_the_turn() {
     let mut spec = create_spec("switch profiles");
     spec.policies = rate_policy(RateLimitAction::Failover("backup".to_owned()));
     let rig = rig_with(
-        &[lines(&[
-            rate_limit_line(None, "requests exhausted"),
-            EXIT_FAILED.to_owned(),
-        ])],
+        &[
+            lines(&[
+                rate_limit_line(None, "requests exhausted"),
+                EXIT_FAILED.to_owned(),
+            ]),
+            // The resume turn under the fallback profile completes.
+            lines(&[final_line("recovered"), EXIT_OK.to_owned()]),
+        ],
         fast_rate_config(),
     );
     let sid = rig.manager.create_session(spec).await.unwrap();
 
-    let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
     let limited = rate_limited(&events);
     assert_eq!(limited.len(), 1);
     assert_eq!(limited[0].0, RateLimitedAction::Failover);
-    let fins = finishes(&events);
-    assert!(
-        fins[0]
-            .2
-            .as_deref()
-            .is_some_and(|m| m.contains("failover to profile backup is not available")),
-        "got {fins:?}"
+
+    // The switch is recorded on the timeline and the fallback profile is
+    // now the engine's mount.
+    let switched = events
+        .iter()
+        .find_map(|e| match e {
+            Event::SessionProfile(p) => Some(p),
+            _ => None,
+        })
+        .expect("a session.profile event");
+    assert_eq!(switched.engine, "fake");
+    assert_eq!(switched.profile, "backup");
+    assert_eq!(
+        rig.store.read_meta(&sid).unwrap().config.profiles["fake"],
+        "backup"
     );
+
+    // The engine ran a second turn: the resume under the fallback.
+    assert_eq!(rig.engine.specs().len(), 2, "the turn was not resumed");
 }

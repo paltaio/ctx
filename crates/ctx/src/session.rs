@@ -58,6 +58,8 @@ pub enum SessionError {
     UnknownEngine { engine: String },
     #[error("no profile mounted for engine {engine}")]
     NoProfile { engine: String },
+    #[error("session does not use engine {engine}")]
+    EngineNotInSession { engine: String },
     #[error("no model for engine {engine}")]
     NoModel { engine: String },
     #[error("agent {agent} not found")]
@@ -133,6 +135,7 @@ impl SessionError {
             | Self::InvalidEgress { .. }
             | Self::InvalidWorkspace { .. }
             | Self::ResultInvalid { .. }
+            | Self::EngineNotInSession { .. }
             | Self::Store(StoreError::InvalidName { .. }) => ErrorCode::Invalid,
             Self::ResultSubmitted => ErrorCode::Stale,
             Self::BinaryFetch(e) => e.wire_code(),
@@ -738,6 +741,31 @@ impl SessionManager {
             agent: agent.map(str::to_owned),
             text: text.to_owned(),
             reopen,
+            reply,
+        })
+        .await
+    }
+
+    /// Switches the credential profile an engine of the session runs
+    /// under. The change is validated and recorded now and applied at
+    /// the next turn boundary: an idle session recreates its sandbox at
+    /// once, a running one after its turns finish. The engine session,
+    /// transcript, and per-agent counters carry over.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing or killed session or an engine the
+    /// session does not use.
+    pub async fn set_profile(
+        &self,
+        sid: &str,
+        engine: &str,
+        profile: &str,
+    ) -> Result<(), SessionError> {
+        tracing::info!(sid, engine, profile, "profile switch requested");
+        self.command(sid, |reply| Cmd::SetProfile {
+            engine: engine.to_owned(),
+            profile: profile.to_owned(),
             reply,
         })
         .await

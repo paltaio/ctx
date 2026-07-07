@@ -52,6 +52,16 @@ pub trait ProcessRunner: Send + Sync {
         sid: &str,
         spec: &ExecSpec,
     ) -> Result<Box<dyn RunningProcess>, ProcessError>;
+
+    /// Discards the session's execution environment so the next
+    /// [`Self::spawn`] rebuilds it. Runners with no per-session
+    /// environment do nothing; the sandbox runner destroys the bound
+    /// container, and the next turn reprovisions from fresh session
+    /// meta. Returns whether an environment was torn down.
+    async fn recycle(&self, sid: &str) -> bool {
+        let _ = sid;
+        false
+    }
 }
 
 /// One live turn process: a line-by-line stdout stream, an exit status,
@@ -280,6 +290,10 @@ impl ProcessRunner for SessionSandboxRunner {
             buffered: Vec::new(),
             eof: false,
         }))
+    }
+
+    async fn recycle(&self, sid: &str) -> bool {
+        self.registry.destroy_session(sid).await.unwrap_or(false)
     }
 }
 

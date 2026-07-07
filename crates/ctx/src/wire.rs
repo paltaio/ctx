@@ -73,8 +73,8 @@ mod response;
 pub use event::{
     AgentFinished, AgentReasoning, AgentStarted, AgentStatus, AgentText, ApprovalRequested,
     ContextUsage, EngineAttempt, Event, LockConflict, Log, LoginDone, LoginPrompt, Notify,
-    QuestionAsked, RateLimited, RateLimitedAction, SessionResult, SessionState, SessionStateChange,
-    ToolCallback, ToolFinished, ToolOutput, ToolStarted, Usage,
+    QuestionAsked, RateLimited, RateLimitedAction, SessionProfile, SessionResult, SessionState,
+    SessionStateChange, ToolCallback, ToolFinished, ToolOutput, ToolStarted, Usage,
 };
 pub use framing::{FrameCodec, FrameReader, FrameWriter, FramingError};
 pub use request::{
@@ -83,8 +83,8 @@ pub use request::{
     EngineModels, EngineStatus, EngineUsage, Hello, ImageBuild, ImageFetch, ImageStatus,
     LoginCancel, LoginInput, Policies, ProfileDelete, ProfileList, QuestionAnswer, QuestionPolicy,
     RateLimitAction, RateLimitPolicy, Request, SessionAttach, SessionCreate, SessionDelete,
-    SessionDetach, SessionKill, SessionList, SessionSend, Shutdown, ToolRegister, ToolResult,
-    ToolSpec,
+    SessionDetach, SessionKill, SessionList, SessionSend, SessionSetProfile, Shutdown,
+    ToolRegister, ToolResult, ToolSpec,
 };
 pub use response::{
     EngineBinaryStatus, EngineLoginOk, EngineStatusOk, FetchedBinary, HelloOk, ImageFetchOk,
