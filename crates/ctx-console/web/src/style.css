@@ -1160,6 +1160,10 @@ select.input {
   color: var(--ok);
 }
 
+.tl-divider-interrupted .tl-divider-label {
+  color: var(--warn);
+}
+
 .thinking summary {
   cursor: pointer;
   color: var(--text-faint);
@@ -1712,6 +1716,31 @@ select.input {
 
 .composer-send {
   height: 36px;
+}
+
+/* emergency stop: amber, distinct from Send (accent) and Kill (danger) */
+.composer-stop {
+  height: 36px;
+  gap: 6px;
+  color: var(--warn);
+  border-color: rgba(217, 160, 77, 0.5);
+  background: var(--warn-soft);
+}
+
+.composer-stop:hover:not(:disabled) {
+  border-color: var(--warn);
+  background: rgba(217, 160, 77, 0.2);
+}
+
+.kbd {
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 1;
+  padding: 2px 5px;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  color: var(--text-faint);
+  background: var(--surface-2);
 }
 
 @media (prefers-reduced-motion: reduce) {

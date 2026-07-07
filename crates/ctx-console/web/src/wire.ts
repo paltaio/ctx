@@ -81,6 +81,12 @@ export interface SessionRunData {
   messages: string[];
 }
 
+export interface SessionInterruptData {
+  session: string;
+  // omitted stops every running turn in the session
+  agent?: string;
+}
+
 export interface FileEntry {
   name: string;
   kind: "dir" | "file";

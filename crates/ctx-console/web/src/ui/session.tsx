@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
   backToList,
+  interruptSession,
   killSession,
   refreshProfiles,
   runQueued,
@@ -10,7 +11,7 @@ import {
 } from "../actions";
 import { fmtCost, fmtTokens } from "../format";
 import type { AppState, Item, Timeline } from "../store";
-import { patch } from "../store";
+import { getState, patch } from "../store";
 import type { EngineProfile } from "../wire";
 import { ContextGauge, Spinner, StateChip } from "./bits";
 import { FilesPanel } from "./files";
@@ -230,6 +231,35 @@ function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolea
       });
   };
 
+  const running = t.state === "running";
+
+  const stop = () => {
+    if (!running || wsDown) return;
+    void interruptSession(sid).catch(() => undefined);
+  };
+
+  // Esc while a turn runs: bare Esc emergency-stops it; Esc with text steers
+  // (stop the turn, then send the typed text so it becomes the next turn at
+  // once). Returns true when it acted, so the caller suppresses default Escape.
+  // Guarded so it never hijacks Escape with the socket down or a login dialog
+  // holding the key; when it returns false, normal textarea behavior stands.
+  const escInterrupt = (): boolean => {
+    if (!running || wsDown || getState().loginFlow) return false;
+    const steer = text.trim();
+    if (steer) {
+      setText("");
+      const el = ref.current;
+      if (el) el.style.height = "auto";
+      interruptSession(sid)
+        .then(() => sendText(sid, steer))
+        .catch(() => undefined)
+        .finally(() => ref.current?.focus());
+    } else {
+      void interruptSession(sid).catch(() => undefined);
+    }
+    return true;
+  };
+
   // staging is client-side only, so a lost socket does not block it
   const stage = () => {
     const value = text.trim();
@@ -306,12 +336,26 @@ function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolea
             el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
           }}
           onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              if (escInterrupt()) e.preventDefault();
+              return;
+            }
             if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();
               submit();
             }
           }}
         />
+        {running && (
+          <button
+            class="btn btn-sm composer-stop"
+            disabled={wsDown}
+            title="Stop the current response"
+            onClick={stop}
+          >
+            <span aria-hidden="true">{"\u25A0"}</span> Stop <kbd class="kbd">Esc</kbd>
+          </button>
+        )}
         <button
           class="btn btn-ghost btn-sm composer-queue"
           disabled={killed || busy || !text.trim()}

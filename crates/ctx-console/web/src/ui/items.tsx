@@ -277,6 +277,12 @@ export function TimelineItem({ sid, item }: { sid: string; item: Item }) {
           </div>
         </div>
       );
+    case "interrupted":
+      return (
+        <div class="tl-divider tl-divider-interrupted">
+          <span class="tl-divider-label">interrupted</span>
+        </div>
+      );
     case "profile":
       return (
         <div class="tl-divider tl-divider-profile">

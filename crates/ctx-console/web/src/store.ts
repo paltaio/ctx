@@ -17,6 +17,7 @@ export interface AgentInfo {
 
 export type Item =
   | { kind: "divider"; seq: number; state: WireSessionState; reason?: string }
+  | { kind: "interrupted"; seq: number; agentId: string }
   | {
       kind: "agent-start";
       seq: number;
@@ -358,6 +359,12 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
           t.items[i] = { ...it, pending: false };
         }
       }
+      break;
+    }
+    case "turn.interrupted": {
+      // an operator stopped this turn; the session settles to idle and the same
+      // conversation resumes on the next message.
+      t.items.push({ kind: "interrupted", seq: ev.seq, agentId });
       break;
     }
     case "session.profile": {

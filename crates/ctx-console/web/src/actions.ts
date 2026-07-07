@@ -13,6 +13,7 @@ import type {
   FileListing,
   ImageStatus,
   LoginStatus,
+  SessionInterruptData,
   SessionRunData,
   SessionSummary,
 } from "./wire";
@@ -404,6 +405,20 @@ export async function runQueued(sid: string, messages: string[]): Promise<void> 
   const data: SessionRunData = { session: sid, messages };
   try {
     await req("session.run", data);
+  } catch (err) {
+    patch({ sendError: message(err) });
+    throw err;
+  }
+}
+
+// Cancels the running turn(s) without killing the session: it settles to idle
+// and the same conversation resumes on the next message. agent omitted stops all.
+export async function interruptSession(sid: string, agent?: string): Promise<void> {
+  patch({ sendError: undefined });
+  const data: SessionInterruptData = { session: sid };
+  if (agent) data.agent = agent;
+  try {
+    await req("session.interrupt", data);
   } catch (err) {
     patch({ sendError: message(err) });
     throw err;
