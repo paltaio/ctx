@@ -716,6 +716,17 @@ impl SessionManager {
         self.command(sid, |reply| Cmd::State { reply }).await
     }
 
+    /// The reason the session's log broke, or `None` while it is healthy:
+    /// once the event log can make nothing further durable, the task holds
+    /// the `session.broken` reason so an attach can re-deliver it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a session without a live task.
+    pub async fn session_broken(&self, sid: &str) -> Result<Option<String>, SessionError> {
+        self.command(sid, |reply| Cmd::Broken { reply }).await
+    }
+
     /// Queues a user message for an agent (the root agent by default),
     /// delivered at the agent's next turn boundary. A send to a
     /// completed or failed child revives it: the message becomes the

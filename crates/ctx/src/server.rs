@@ -33,9 +33,9 @@ use crate::wire::{
     EventFrame, FetchedBinary, Frame, FrameCodec, FrameReader, FrameWriter, FramingError, Hello,
     HelloOk, ImageFetch, ImageFetchOk, ImageReport, ImageStatusOk, LoginCancel, LoginDone,
     LoginInput, LoginPrompt, PROTO_VERSION, ProfileAuth, ProfileAuthState, ProfileListOk,
-    ProfileSummary, ReqFrame, Request, ResFrame, SessionAttach, SessionAttachOk, SessionCreate,
-    SessionCreateOk, SessionListOk, SessionSetProfile, SessionState, SessionSummary, ToolSpec,
-    error_chain,
+    ProfileSummary, ReqFrame, Request, ResFrame, SessionAttach, SessionAttachOk, SessionBroken,
+    SessionCreate, SessionCreateOk, SessionListOk, SessionSetProfile, SessionState, SessionSummary,
+    ToolSpec, error_chain,
 };
 
 mod hub;
@@ -819,6 +819,24 @@ impl Server {
                 sink.send(&Frame::Event(frame)).await?;
             }
         }
+        // A session already broken at attach time re-delivers its seq-0
+        // `session.broken` after the backfill as a direct sink write. It
+        // never duplicates the live path: the one-shot publish fired when
+        // the session broke, before this attach subscribed, so this
+        // connection's forwarder feed cannot carry that frame. Direct
+        // re-delivery (already broken) and forwarder delivery (breaks while
+        // attached) are mutually exclusive per connection.
+        if let Some(core) = &self.core
+            && let Ok(Some(reason)) = core.manager().session_broken(&session).await
+            && let Ok(frame) = EventFrame::new(
+                session.as_str(),
+                0,
+                &Event::SessionBroken(SessionBroken { reason }),
+            )
+            && self.frame_visible(&conn.owner, &frame)
+        {
+            sink.send(&Frame::Event(frame)).await?;
+        }
         let generation = conn.next_generation;
         conn.next_generation += 1;
         let live_tx = conn.live_tx.clone();
@@ -1423,7 +1441,10 @@ async fn forward(
     tx: mpsc::Sender<LiveItem>,
 ) {
     while let Some(frame) = sub.recv().await {
-        if frame.seq <= threshold {
+        // seq 0 is the reserved, never-persisted `session.broken` frame; it
+        // can never be a backfill duplicate, so it bypasses the dedupe
+        // threshold that discards already-delivered persisted frames.
+        if frame.seq != 0 && frame.seq <= threshold {
             continue;
         }
         if tx.send(LiveItem::Event(generation, frame)).await.is_err() {

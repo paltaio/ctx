@@ -73,9 +73,9 @@ mod response;
 pub use event::{
     AgentFinished, AgentInput, AgentReasoning, AgentStarted, AgentStatus, AgentText,
     ApprovalRequested, ContextUsage, EngineAttempt, Event, LockConflict, Log, LoginDone,
-    LoginPrompt, Notify, QuestionAsked, RateLimited, RateLimitedAction, SessionProfile,
-    SessionResult, SessionState, SessionStateChange, ToolCallback, ToolFinished, ToolOutput,
-    ToolStarted, TurnInterrupted, TurnStarted, TurnUsage, Usage,
+    LoginPrompt, Notify, QuestionAsked, RateLimited, RateLimitedAction, SessionBroken,
+    SessionProfile, SessionResult, SessionState, SessionStateChange, ToolCallback, ToolFinished,
+    ToolOutput, ToolStarted, TurnInterrupted, TurnStarted, TurnUsage, Usage,
 };
 pub use framing::{FrameCodec, FrameReader, FrameWriter, FramingError};
 pub use request::{

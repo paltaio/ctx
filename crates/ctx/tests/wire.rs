@@ -11,8 +11,8 @@ use ctx::wire::{
     ContextBudget, ContextBudgetPolicy, ContextStep, DecodeError, EngineDeathPolicy, ErrorCode,
     Event, EventFrame, Frame, FrameCodec, FrameReader, FrameWriter, Hello, Policies, QuestionAsked,
     QuestionPolicy, RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction, ReqFrame,
-    Request, ResFrame, SessionCreate, SessionInterrupt, SessionState, SessionStateChange,
-    ToolRegister, ToolSpec, ToolStarted, TurnInterrupted, TurnUsage, Usage,
+    Request, ResFrame, SessionBroken, SessionCreate, SessionInterrupt, SessionState,
+    SessionStateChange, ToolRegister, ToolSpec, ToolStarted, TurnInterrupted, TurnUsage, Usage,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -384,6 +384,20 @@ fn event_payload_round_trips() {
         };
         assert_eq!(&Event::decode(&parsed.r#type, &parsed.data).unwrap(), event);
     }
+}
+
+#[test]
+fn session_broken_round_trips() {
+    let event = Event::SessionBroken(SessionBroken {
+        reason: "event log write failed".into(),
+    });
+    assert_eq!(event.wire_type(), "session.broken");
+    let frame = EventFrame::new("s1", 0, &event).unwrap();
+    let text = serde_json::to_string(&Frame::Event(frame)).unwrap();
+    let Frame::Event(parsed) = serde_json::from_str::<Frame>(&text).unwrap() else {
+        panic!("expected an event frame");
+    };
+    assert_eq!(Event::decode(&parsed.r#type, &parsed.data).unwrap(), event);
 }
 
 #[test]

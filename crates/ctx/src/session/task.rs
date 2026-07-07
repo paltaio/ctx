@@ -25,9 +25,9 @@ use crate::server::EventHub;
 use crate::store::{AgentMeta, RawTurn, SessionMeta, Store, StoreError};
 use crate::wire::{
     AgentFinished, AgentInput, AgentStarted, AgentStatus, ApprovalRequested, ContextBudget,
-    ContextBudgetPolicy, ContextStep, ContextUsage, EngineAttempt, Event, LockConflict, Log,
-    Notify, Policies, QuestionAsked, RateLimitAction, RateLimitPolicy, RateLimited,
-    RateLimitedAction, SessionCreate, SessionProfile, SessionResult, SessionState,
+    ContextBudgetPolicy, ContextStep, ContextUsage, EngineAttempt, Event, EventFrame, LockConflict,
+    Log, Notify, Policies, QuestionAsked, RateLimitAction, RateLimitPolicy, RateLimited,
+    RateLimitedAction, SessionBroken, SessionCreate, SessionProfile, SessionResult, SessionState,
     SessionStateChange, ToolCallback, ToolFinished, ToolSpec, ToolStarted, TurnInterrupted,
     TurnStarted, Usage,
 };
@@ -161,6 +161,10 @@ pub(super) enum Cmd {
     },
     State {
         reply: Reply<SessionState>,
+    },
+    /// The broken reason if the session's log has failed, else `None`.
+    Broken {
+        reply: Reply<Option<String>>,
     },
     QuestionBlock {
         reply: Reply<u64>,
@@ -443,9 +447,13 @@ struct SessionTask {
     /// A requested credential-profile switch (engine, profile name)
     /// awaiting a turn boundary; applied the moment no turn runs.
     pending_profile: Option<(String, String)>,
-    /// Set when an append fails: the log is no longer trustworthy, so no
-    /// further events are emitted.
+    /// Set when the event log can make nothing further durable (a failed
+    /// append or a raw-log open failure at turn start): the log is no
+    /// longer trustworthy, so no further events are emitted.
     broken: bool,
+    /// The reason the session broke, mirrored from the `session.broken`
+    /// frame so an attach to the broken session can re-deliver it.
+    broken_reason: Option<String>,
     /// Set by a close ahead of deletion: the run loop ends, so no later
     /// command can reach the session.
     closed: bool,
@@ -504,6 +512,7 @@ pub(super) async fn run(seed: SessionSeed) {
         kick: Vec::new(),
         pending_profile: None,
         broken: false,
+        broken_reason: None,
         closed: false,
         turns: JoinSet::new(),
         turn_tx,
@@ -903,6 +912,14 @@ impl SessionTask {
         reason = "flat dispatch match over every command"
     )]
     async fn handle_cmd(&mut self, cmd: Cmd) {
+        let cmd = if self.broken {
+            match Self::reject_when_broken(cmd) {
+                Some(cmd) => cmd,
+                None => return,
+            }
+        } else {
+            cmd
+        };
         match cmd {
             Cmd::Send {
                 agent,
@@ -1008,6 +1025,9 @@ impl SessionTask {
             Cmd::State { reply } => {
                 let _ = reply.send(Ok(self.state));
             }
+            Cmd::Broken { reply } => {
+                let _ = reply.send(Ok(self.broken_reason.clone()));
+            }
             Cmd::QuestionBlock { reply } => {
                 let _ = reply.send(Ok(self.question_block_s()));
             }
@@ -1068,6 +1088,54 @@ impl SessionTask {
                 }
                 let _ = reply.send(Ok(()));
             }
+        }
+    }
+
+    /// The broken-session request gate. A broken session's log can make
+    /// nothing further durable, so every mutating or wire request is
+    /// refused with an internal error; only kill, the pre-delete close,
+    /// and the internal liveness and read-only queries the manager's
+    /// list and reaper rely on pass through. Returns the command to run
+    /// for the allowed set, or `None` once a refused command's reply has
+    /// been answered.
+    fn reject_when_broken(cmd: Cmd) -> Option<Cmd> {
+        fn deny<T>(reply: Reply<T>) -> Option<Cmd> {
+            let _ = reply.send(Err(SessionError::Internal {
+                detail: "session event store is broken".to_owned(),
+            }));
+            None
+        }
+        match cmd {
+            // Kill records the terminal state and lets the caller free the
+            // sandbox; close is the atomic pre-delete step; state and idle
+            // are the manager's out-of-band liveness reads; the remaining
+            // read-only queries mutate nothing. All fall through to normal
+            // handling.
+            cmd @ (Cmd::Kill { .. }
+            | Cmd::Close { .. }
+            | Cmd::State { .. }
+            | Cmd::Broken { .. }
+            | Cmd::Idle { .. }
+            | Cmd::EgressExtra { .. }
+            | Cmd::Policies { .. }
+            | Cmd::QuestionBlock { .. }
+            | Cmd::ListAgents { .. }) => Some(cmd),
+            Cmd::Send { reply, .. }
+            | Cmd::Interrupt { reply, .. }
+            | Cmd::SetProfile { reply, .. }
+            | Cmd::SubmitResult { reply, .. }
+            | Cmd::HelperToolStarted { reply, .. }
+            | Cmd::HelperToolFinished { reply, .. }
+            | Cmd::Notify { reply, .. }
+            | Cmd::RequestApproval { reply, .. }
+            | Cmd::ToolCallback { reply, .. }
+            | Cmd::Stop { reply, .. }
+            | Cmd::RegisterPending { reply, .. }
+            | Cmd::DetachPending { reply, .. }
+            | Cmd::SetTools { reply, .. } => deny(reply),
+            Cmd::Spawn { reply, .. } => deny(reply),
+            Cmd::Ask { reply, .. } => deny(reply),
+            Cmd::ResolvePending { reply, .. } => deny(reply),
         }
     }
 
@@ -1297,8 +1365,18 @@ impl SessionTask {
             self.finish_agent(&id, AgentStatus::Killed, Some("session killed".to_owned()))
                 .await;
         }
-        self.set_state(SessionState::Killed, "killed by caller")
-            .await;
+        if self.broken {
+            // set_state is inert on a broken session and emission is dead,
+            // so the Killed transition cannot ride a session.state event;
+            // record it directly in memory and reproject the meta
+            // best-effort. The caller still tears the sandbox down.
+            self.state = SessionState::Killed;
+            self.meta.state = SessionState::Killed;
+            self.sync_meta().await;
+        } else {
+            self.set_state(SessionState::Killed, "killed by caller")
+                .await;
+        }
         Ok(())
     }
 
@@ -2806,6 +2884,11 @@ impl SessionTask {
     /// Runs one engine invocation for an agent: builds the spec with the
     /// remaining allowances, opens the raw log, and spawns the turn task.
     async fn start_turn(&mut self, id: &str, prompt: String) {
+        if self.broken {
+            // A broken session makes nothing durable; it must not run a
+            // turn it could never record.
+            return;
+        }
         // No turn is running at this boundary, so a pending profile
         // switch lands before this turn provisions its sandbox.
         self.maybe_switch_profile().await;
@@ -2870,9 +2953,10 @@ impl SessionTask {
         self.next_turn += 1;
         let turn_name = format!("t{:04}-{id}", self.next_turn);
         let Ok(raw) = self.create_raw(&turn_name).await else {
-            // The store cannot even open a raw log; nothing durable
-            // can be recorded, so stop emitting rather than run blind.
-            self.broken = true;
+            // The store cannot even open a raw log; nothing durable can be
+            // recorded, so the session fails rather than run blind.
+            self.go_broken("raw log open failed at turn start".to_owned())
+                .await;
             return;
         };
         let token = CancellationToken::new();
@@ -3084,6 +3168,11 @@ impl SessionTask {
     }
 
     async fn set_state(&mut self, state: SessionState, reason: &str) {
+        if self.broken {
+            // A broken session is terminally failed in memory; no later
+            // transition may move it, and none can be persisted anyway.
+            return;
+        }
         if self.state == state {
             return;
         }
@@ -3110,13 +3199,47 @@ impl SessionTask {
             Ok(Ok(frame)) => self.hub.publish(&frame),
             Ok(Err(e)) => {
                 tracing::warn!(sid = %self.sid, error = %e, "event append failed; emission stops");
-                self.broken = true;
+                self.go_broken("event append failed".to_owned()).await;
             }
             Err(e) => {
                 tracing::warn!(sid = %self.sid, error = %e, "event append task failed; emission stops");
-                self.broken = true;
+                self.go_broken("event append failed".to_owned()).await;
             }
         }
+    }
+
+    /// Fails the session in memory when the event log can make nothing
+    /// further durable, the single transition into the broken state. It is
+    /// idempotent: only the first call acts; later calls return at once.
+    ///
+    /// The log is the source of truth, so a session that can no longer
+    /// append does not run blind. Running turns are terminated and the
+    /// session moves to `Failed` in memory only - emission has stopped, so
+    /// this transition is deliberately not a persisted `session.state`
+    /// event. Attached connections learn of the failure from a single
+    /// `session.broken` frame published straight to the hub (seq 0, never
+    /// persisted, never backfilled), since it cannot ride the log that just
+    /// failed. The meta projection records the failed state best-effort.
+    async fn go_broken(&mut self, reason: String) {
+        if self.broken {
+            return;
+        }
+        self.broken = true;
+        self.broken_reason = Some(reason.clone());
+        self.cancel_all_turns();
+        self.state = SessionState::Failed;
+        self.meta.state = SessionState::Failed;
+        match EventFrame::new(
+            self.sid.as_str(),
+            0,
+            &Event::SessionBroken(SessionBroken { reason }),
+        ) {
+            Ok(frame) => self.hub.publish(&frame),
+            Err(e) => {
+                tracing::warn!(sid = %self.sid, error = %e, "session.broken frame failed to serialize");
+            }
+        }
+        self.sync_meta().await;
     }
 
     /// Rewrites the meta projection from the live agent table.

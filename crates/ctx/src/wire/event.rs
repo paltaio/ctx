@@ -33,6 +33,7 @@ wire_enum! {
         "engine.died" => EngineDied(EngineAttempt),
         "engine.resumed" => EngineResumed(EngineAttempt),
         "lock.conflict" => LockConflict(LockConflict),
+        "session.broken" => SessionBroken(SessionBroken),
         "log" => Log(Log),
     }
 }
@@ -309,6 +310,12 @@ pub struct LockConflict {
     pub agent_id: String,
     pub path: String,
     pub holder_agent: String,
+}
+
+/// The event store failed; the session can make nothing further durable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionBroken {
+    pub reason: String,
 }
 
 /// A diagnostic line.

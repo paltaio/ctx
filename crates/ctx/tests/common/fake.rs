@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,7 +21,7 @@ use ctx::session::{
     LocalProcessRunner, ManagerConfig, ProcessError, ProcessRunner, RunningProcess, SessionManager,
     SpawnSpec,
 };
-use ctx::store::{FsStore, Store};
+use ctx::store::{FsStore, RawTurn, SessionListing, SessionMeta, Store, StoreError};
 use ctx::wire::{Event, EventFrame, SessionCreate, SessionState};
 
 /// An engine whose turns play queued scripts through the fake engine CLI,
@@ -239,6 +240,139 @@ pub(crate) fn rig_with(
         store,
         engine,
         runner,
+        _dir: dir,
+    }
+}
+
+/// A [`Store`] decorator that forces the two event-log failures the broken
+/// path guards against: an event append and a raw-log open. Each is armed
+/// independently through an atomic toggle; every other method delegates to
+/// the inner filesystem store, so reads and meta writes stay real.
+pub(crate) struct FaultStore {
+    inner: Arc<FsStore>,
+    fail_append: AtomicBool,
+    fail_raw: AtomicBool,
+}
+
+impl FaultStore {
+    pub(crate) fn new(inner: Arc<FsStore>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            fail_append: AtomicBool::new(false),
+            fail_raw: AtomicBool::new(false),
+        })
+    }
+
+    /// Makes every later [`Store::append_event`] fail.
+    pub(crate) fn fail_appends(&self) {
+        self.fail_append.store(true, Ordering::SeqCst);
+    }
+
+    /// Makes every later [`Store::create_raw_turn`] fail.
+    pub(crate) fn fail_raw_turns(&self) {
+        self.fail_raw.store(true, Ordering::SeqCst);
+    }
+}
+
+fn injected_fault() -> StoreError {
+    StoreError::Io {
+        path: PathBuf::new(),
+        source: std::io::Error::other("injected store fault"),
+    }
+}
+
+impl Store for FaultStore {
+    fn create_session(&self, sid: &str, meta: &SessionMeta) -> Result<(), StoreError> {
+        self.inner.create_session(sid, meta)
+    }
+
+    fn read_meta(&self, sid: &str) -> Result<SessionMeta, StoreError> {
+        self.inner.read_meta(sid)
+    }
+
+    fn write_meta(&self, sid: &str, meta: &SessionMeta) -> Result<(), StoreError> {
+        self.inner.write_meta(sid, meta)
+    }
+
+    fn append_event(&self, sid: &str, event: &Event) -> Result<EventFrame, StoreError> {
+        if self.fail_append.load(Ordering::SeqCst) {
+            return Err(injected_fault());
+        }
+        self.inner.append_event(sid, event)
+    }
+
+    fn events_after(&self, sid: &str, after_seq: u64) -> Result<Vec<EventFrame>, StoreError> {
+        self.inner.events_after(sid, after_seq)
+    }
+
+    fn last_seq(&self, sid: &str) -> Result<u64, StoreError> {
+        self.inner.last_seq(sid)
+    }
+
+    fn list_sessions(&self) -> Result<SessionListing, StoreError> {
+        self.inner.list_sessions()
+    }
+
+    fn delete_session(&self, sid: &str) -> Result<(), StoreError> {
+        self.inner.delete_session(sid)
+    }
+
+    fn create_raw_turn(&self, sid: &str, turn: &str) -> Result<RawTurn, StoreError> {
+        if self.fail_raw.load(Ordering::SeqCst) {
+            return Err(injected_fault());
+        }
+        self.inner.create_raw_turn(sid, turn)
+    }
+
+    fn raw_turn_count(&self, sid: &str) -> Result<u32, StoreError> {
+        self.inner.raw_turn_count(sid)
+    }
+
+    fn run_dir(&self, sid: &str) -> Result<PathBuf, StoreError> {
+        self.inner.run_dir(sid)
+    }
+}
+
+/// A rig whose manager and harness share a [`FaultStore`], so a test can
+/// force an event-log failure and observe the broken path. The inner
+/// [`FsStore`] is exposed directly for reads, and the hub for live-frame
+/// subscription (the seq-0 `session.broken` frame never rides the log).
+pub(crate) struct FaultRig {
+    pub(crate) manager: Arc<SessionManager>,
+    pub(crate) harness: Arc<HarnessServer>,
+    pub(crate) store: Arc<FsStore>,
+    pub(crate) fault: Arc<FaultStore>,
+    pub(crate) hub: Arc<EventHub>,
+    pub(crate) engine: Arc<ScriptEngine>,
+    _dir: tempfile::TempDir,
+}
+
+pub(crate) fn rig_fault(scripts: &[String]) -> FaultRig {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+    let fault = FaultStore::new(Arc::clone(&store));
+    let hub = Arc::new(EventHub::default());
+    let runner = RecordingRunner::new();
+    let engine = ScriptEngine::new(scripts);
+    let manager = Arc::new(SessionManager::new(
+        Arc::clone(&fault) as Arc<dyn Store>,
+        Arc::clone(&hub),
+        Arc::clone(&runner) as Arc<dyn ProcessRunner>,
+        ManagerConfig::default(),
+    ));
+    manager.register_engine(Arc::clone(&engine) as Arc<dyn Engine>);
+    let harness = Arc::new(HarnessServer::new(
+        Arc::clone(&manager),
+        Arc::clone(&fault) as Arc<dyn Store>,
+        HarnessConfig::default(),
+    ));
+    FaultRig {
+        manager,
+        harness,
+        store,
+        fault,
+        hub,
+        engine,
         _dir: dir,
     }
 }

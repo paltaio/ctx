@@ -78,6 +78,7 @@ pub struct CtxBuilder {
     config: Config,
     engines: Vec<Arc<dyn Engine>>,
     driver: Option<Arc<dyn SandboxDriver>>,
+    store: Option<Arc<dyn Store>>,
 }
 
 impl CtxBuilder {
@@ -100,6 +101,14 @@ impl CtxBuilder {
     #[must_use]
     pub fn driver(mut self, driver: Arc<dyn SandboxDriver>) -> Self {
         self.driver = Some(driver);
+        self
+    }
+
+    /// Substitutes the session store; without one an [`FsStore`] under the
+    /// config's `state_dir` is opened.
+    #[must_use]
+    pub fn store(mut self, store: Arc<dyn Store>) -> Self {
+        self.store = Some(store);
         self
     }
 
@@ -134,12 +143,10 @@ impl CtxBuilder {
                 return Err(CtxError::Config { detail });
             }
         }
-        let store: Arc<dyn Store> = {
-            let dir = state_dir.clone();
-            let store = tokio::task::spawn_blocking(move || FsStore::open(&dir))
-                .await
-                .map_err(|_| CtxError::Task)??;
-            Arc::new(store)
+        let store: Arc<dyn Store> = if let Some(store) = self.store {
+            store
+        } else {
+            open_fs_store(state_dir.clone()).await?
         };
         let hub = Arc::new(EventHub::default());
         let driver = match self.driver {
@@ -214,6 +221,14 @@ impl CtxBuilder {
             }),
         })
     }
+}
+
+/// Opens the filesystem store under a state directory off the runtime.
+async fn open_fs_store(dir: PathBuf) -> Result<Arc<dyn Store>, CtxError> {
+    let store = tokio::task::spawn_blocking(move || FsStore::open(&dir))
+        .await
+        .map_err(|_| CtxError::Task)??;
+    Ok(Arc::new(store))
 }
 
 /// Installs the create-time binary ensurer: session creation blocks here
@@ -536,6 +551,7 @@ impl Ctx {
             config: Config::default(),
             engines: Vec::new(),
             driver: None,
+            store: None,
         }
     }
 

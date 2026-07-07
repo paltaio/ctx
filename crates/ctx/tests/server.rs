@@ -37,6 +37,9 @@ mod common_core;
 #[path = "common/driver.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_driver;
+#[path = "common/fake.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_fake;
 #[path = "common/helper.rs"]
 mod common_helper;
 #[path = "common/wire.rs"]
@@ -211,6 +214,62 @@ async fn core_daemon(script: &str) -> CoreDaemon {
         ctx,
         driver,
         _task: task,
+    }
+}
+
+/// A core daemon whose store is wrapped in a fault injector, so a test can
+/// force the event-log failure that breaks a session over the wire.
+async fn faulted_core_daemon(script: &str) -> (CoreDaemon, Arc<common_fake::FaultStore>) {
+    let dir = TempDir::new().unwrap();
+    let socket = dir.path().join("ctx.sock");
+    let state_dir = dir.path().join("state");
+    let config = Config {
+        state_dir: state_dir.clone(),
+        ..Config::default()
+    };
+    let inner = Arc::new(FsStore::open(&state_dir).unwrap());
+    let fault = common_fake::FaultStore::new(inner);
+    let driver = Arc::new(FakeDriver::new());
+    let ctx = Ctx::builder()
+        .config(config)
+        .store(Arc::clone(&fault) as Arc<dyn Store>)
+        .engine(Arc::new(
+            FakeEngine::new(script).with_login_code(LOGIN_CODE),
+        ))
+        .driver(Arc::clone(&driver) as Arc<dyn SandboxDriver>)
+        .build()
+        .await
+        .unwrap();
+    let server = Server::with_core(&ctx);
+    let task = {
+        let socket = socket.clone();
+        tokio::spawn(async move { server.serve_unix(&socket).await })
+    };
+    wait_for_socket(&socket).await;
+    (
+        CoreDaemon {
+            dir,
+            socket,
+            ctx,
+            driver,
+            _task: task,
+        },
+        fault,
+    )
+}
+
+/// Polls the manager until the session reports its broken reason.
+async fn wait_broken(ctx: &Ctx, sid: &str) -> String {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        if let Ok(Some(reason)) = ctx.manager().session_broken(sid).await {
+            return reason;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "session never broke"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -764,6 +823,141 @@ async fn send_reopens_a_completed_session() {
     // The session runs a fresh turn and completes again.
     wait_state_frame(&mut client, "running").await;
     wait_state_frame(&mut client, "completed").await;
+}
+
+#[tokio::test]
+async fn attach_to_a_broken_session_replays_backfill_then_the_seq_zero_broken_frame() {
+    let (d, fault) = faulted_core_daemon(FAST_SCRIPT).await;
+    let mut creator = connect(&d.socket).await;
+    hello(&mut creator).await;
+    let sid = create_session(&mut creator).await;
+    wait_state_frame(&mut creator, "completed").await;
+
+    // Arm the raw-log fault, then reopen: the reopening turn cannot open
+    // its raw log, so the session breaks.
+    fault.fail_raw_turns();
+    send_req(
+        &mut creator,
+        "c2",
+        &Request::SessionSend(SessionSend {
+            session: sid.clone(),
+            text: "again".into(),
+            agent: None,
+        }),
+    )
+    .await;
+    let reason = wait_broken(&d.ctx, &sid).await;
+    assert_eq!(reason, "raw log open failed at turn start");
+
+    // A fresh attach replays the persisted backfill in order, then one
+    // seq-0 session.broken carrying the same reason, then goes quiet.
+    let mut watcher = connect(&d.socket).await;
+    hello(&mut watcher).await;
+    send_req(
+        &mut watcher,
+        "a1",
+        &Request::SessionAttach(SessionAttach {
+            session: sid.clone(),
+            after_seq: 0,
+        }),
+    )
+    .await;
+    assert!(next_res(&mut watcher).await.ok);
+
+    let mut last_backfill = 0;
+    let broken = loop {
+        let event = next_event(&mut watcher).await;
+        if event.r#type == "session.broken" {
+            break event;
+        }
+        assert!(
+            event.seq > last_backfill,
+            "backfill must arrive in order before the broken frame"
+        );
+        last_backfill = event.seq;
+    };
+    assert!(last_backfill >= 1, "the backfill was empty");
+    assert_eq!(broken.seq, 0, "the broken signal reserves seq 0");
+    assert_eq!(
+        broken.data["reason"],
+        json!("raw log open failed at turn start")
+    );
+    assert_quiet(&mut watcher).await;
+
+    // The broken frame is re-delivered from the stored reason, never from
+    // the log: it is absent from the persisted events.
+    let persisted = d.ctx.store().events_after(&sid, 0).unwrap();
+    assert!(
+        persisted.iter().all(|f| f.r#type != "session.broken"),
+        "the broken frame is never persisted"
+    );
+
+    // A second fresh attach gets it too, proving re-delivery is per-attach
+    // and not a one-shot.
+    let mut second = connect(&d.socket).await;
+    hello(&mut second).await;
+    send_req(
+        &mut second,
+        "a1",
+        &Request::SessionAttach(SessionAttach {
+            session: sid,
+            after_seq: 0,
+        }),
+    )
+    .await;
+    assert!(next_res(&mut second).await.ok);
+    let broken = next_event_of(&mut second, "session.broken").await;
+    assert_eq!(broken.seq, 0);
+    assert_eq!(
+        broken.data["reason"],
+        json!("raw log open failed at turn start")
+    );
+}
+
+#[tokio::test]
+async fn a_break_while_attached_delivers_the_seq_zero_broken_frame_live() {
+    let (d, fault) = faulted_core_daemon(FAST_SCRIPT).await;
+    let mut creator = connect(&d.socket).await;
+    hello(&mut creator).await;
+    let sid = create_session(&mut creator).await;
+    wait_state_frame(&mut creator, "completed").await;
+
+    // A watcher attaches while the session is still healthy, so its live
+    // forwarder is the only source that can carry the break signal.
+    let mut watcher = connect(&d.socket).await;
+    hello(&mut watcher).await;
+    send_req(
+        &mut watcher,
+        "a1",
+        &Request::SessionAttach(SessionAttach {
+            session: sid.clone(),
+            after_seq: 0,
+        }),
+    )
+    .await;
+    assert!(next_res(&mut watcher).await.ok);
+
+    // Break the session: the reopening turn cannot open its raw log. The
+    // watcher is already attached, so it receives the seq-0 broken frame
+    // live over its forwarder without reattaching.
+    fault.fail_raw_turns();
+    send_req(
+        &mut creator,
+        "c2",
+        &Request::SessionSend(SessionSend {
+            session: sid,
+            text: "again".into(),
+            agent: None,
+        }),
+    )
+    .await;
+
+    let broken = next_event_of(&mut watcher, "session.broken").await;
+    assert_eq!(broken.seq, 0, "the broken signal reserves seq 0");
+    assert_eq!(
+        broken.data["reason"],
+        json!("raw log open failed at turn start")
+    );
 }
 
 #[tokio::test]
