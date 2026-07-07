@@ -2191,6 +2191,10 @@ impl SessionTask {
             })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one match dispatches every turn-end cause; splitting it scatters the classification"
+    )]
     async fn on_turn_ended(&mut self, id: &str, ended: TurnEnded) {
         let kind = match &ended {
             TurnEnded::Finished { .. } => "finished",
@@ -2200,17 +2204,25 @@ impl SessionTask {
             TurnEnded::NotRun { .. } => "not-run",
         };
         tracing::debug!(sid = %self.sid, agent = id, kind, "engine turn ended");
-        {
+        let interrupt_requested = {
             let Some(agent) = self.agents.get_mut(id) else {
                 return;
             };
+            // Whether this turn's cancel was requested, read before the
+            // handle is discarded: an interrupt can lose the race against
+            // the engine's own end report and still must classify the turn.
+            let requested = agent
+                .running
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled);
             agent.running = None;
             if agent.finished.is_some() {
                 // A straggler from a turn cancelled by kill or armed
                 // completion; the agent's story is already told.
                 return;
             }
-        }
+            requested
+        };
         let backstop = self.settle_backstop(id);
         self.emit_turn_end_usage(id).await;
         self.flush_undelivered_step(id).await;
@@ -2276,9 +2288,37 @@ impl SessionTask {
                         .await;
                     }
                     (true, Some(TurnEnd::Interrupted)) => {
-                        self.kick.push(id.to_owned());
-                        self.pump().await;
-                        self.recompute("turn interrupted").await;
+                        if backstop {
+                            self.on_turn_death(
+                                id,
+                                "context-budget backstop interrupted the turn".to_owned(),
+                                rate,
+                                true,
+                            )
+                            .await;
+                        } else if interrupt_requested {
+                            // The operator's interrupt lost the race
+                            // against the engine's own report; the stop
+                            // order still stands.
+                            self.on_operator_interrupt(id).await;
+                        } else if self.agents.get(id).is_some_and(|a| !a.queue.is_empty()) {
+                            self.kick.push(id.to_owned());
+                            self.pump().await;
+                            self.recompute("turn interrupted").await;
+                        } else if self.pendings.values().any(|p| p.agent == id) {
+                            // The pending answer will inject and drive
+                            // the resume; the agent rests on it.
+                            self.recompute("turn interrupted").await;
+                        } else {
+                            self.on_turn_death(
+                                id,
+                                "engine reported an interrupted turn with nothing queued"
+                                    .to_owned(),
+                                rate,
+                                false,
+                            )
+                            .await;
+                        }
                     }
                     (true, Some(TurnEnd::Completed)) => {
                         if let Some(agent) = self.agents.get_mut(id) {

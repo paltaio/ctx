@@ -116,6 +116,8 @@ fn rate_limit_line(reset_unix: Option<i64>, detail: &str) -> String {
 
 const EXIT_FAILED: &str = r#"{"exit":"failed"}"#;
 
+const EXIT_INTERRUPTED: &str = r#"{"exit":"interrupted"}"#;
+
 fn rate_limited(events: &[Event]) -> Vec<(RateLimitedAction, Option<String>, String, String)> {
     events
         .iter()
@@ -686,6 +688,119 @@ async fn interrupt_does_not_count_as_engine_death() {
         "an interrupt is not an engine death"
     );
     assert!(finishes(&events).is_empty(), "the agent is not failed");
+}
+
+#[tokio::test]
+async fn an_engine_interrupted_turn_with_nothing_queued_is_engine_death() {
+    // A clean, engine-self-reported interrupted end with an empty queue
+    // and no pending wait routes through engine death, never parking the
+    // session in running with no process. With no resume budget the death
+    // fails the agent and the session at once.
+    let mut spec = create_spec("interrupted and idle");
+    spec.policies = death_policy(0);
+    let rig = rig(&[lines(&[session_line("es1"), EXIT_INTERRUPTED.to_owned()])]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::EngineDied(d) if d.agent_id == "a1"
+            && d.detail == "engine reported an interrupted turn with nothing queued"
+    )));
+    assert_eq!(
+        finishes(&events),
+        vec![(
+            "a1".to_owned(),
+            AgentStatus::Failed,
+            Some("engine reported an interrupted turn with nothing queued".to_owned())
+        )]
+    );
+    assert!(
+        interrupts(&events).is_empty(),
+        "the death path emits no turn.interrupted"
+    );
+    let meta = rig.store.read_meta(&sid).unwrap();
+    assert_eq!(
+        meta.state,
+        SessionState::Failed,
+        "the session never stalls in running with no process"
+    );
+}
+
+#[tokio::test]
+async fn an_engine_interrupted_turn_with_queued_work_continues() {
+    // A clean interrupted end with work already queued is not a death:
+    // the queued follow-up runs on the same engine session.
+    let rig = rig(&[
+        lines(&[
+            session_line("es1"),
+            sleep_line(400),
+            EXIT_INTERRUPTED.to_owned(),
+        ]),
+        lines(&[final_line("caught up"), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("work then interrupt"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+    rig.manager
+        .send(&sid, None, "keep going", true)
+        .await
+        .unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::EngineDied(_))),
+        "a queued interrupted turn continues rather than dying"
+    );
+    assert_eq!(results(&events), vec![("caught up".to_owned(), None)]);
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2, "the queued work ran as a second turn");
+    assert_eq!(specs[1].engine_session.as_deref(), Some("es1"));
+    assert_eq!(specs[1].prompt, "keep going");
+}
+
+#[tokio::test]
+async fn an_engine_interrupted_turn_with_a_pending_wait_rests() {
+    // A clean interrupted end with an outstanding pending and an empty
+    // queue rests the agent on the pending: no death, no resume, and the
+    // detached wait suspends the session.
+    let rig = rig(&[lines(&[
+        session_line("es1"),
+        sleep_line(400),
+        EXIT_INTERRUPTED.to_owned(),
+    ])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("ask then interrupt"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+
+    rig.manager
+        .register_pending(&sid, "a1", PendingKind::Question, "q7")
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
+    rig.manager.detach_pending(&sid, "q7").await.unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Suspended).await;
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::EngineDied(_))),
+        "resting on a pending is not an engine death"
+    );
+    assert!(finishes(&events).is_empty(), "the agent stays live");
+    assert!(
+        interrupts(&events).is_empty(),
+        "the rest path emits no turn.interrupted"
+    );
+    assert_eq!(
+        rig.engine.specs().len(),
+        1,
+        "no resume turn was provisioned"
+    );
 }
 
 #[tokio::test]
