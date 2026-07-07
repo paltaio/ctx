@@ -675,6 +675,9 @@ pub struct ClaudeParser {
     /// The latest whole-conversation occupancy snapshot, from each
     /// assistant snapshot's `message.usage`.
     occupancy: Option<u64>,
+    /// Whether the turn's realtime `turn.usage` readout has been emitted;
+    /// it fires once, at the first `message_start` that carries usage.
+    turn_usage_emitted: bool,
 }
 
 impl TurnParser for ClaudeParser {
@@ -685,7 +688,7 @@ impl TurnParser for ClaudeParser {
         self.harvest_session(&record);
         match record.get("type").and_then(Value::as_str) {
             Some("system") => self.on_system(&record, line),
-            Some("stream_event") => on_stream_event(&record, line),
+            Some("stream_event") => self.on_stream_event(&record, line),
             Some("assistant") => self.on_assistant(&record),
             Some("user") => on_user(&record),
             Some("result") => self.on_result(&record),
@@ -858,24 +861,62 @@ impl ClaudeParser {
     }
 }
 
-fn on_stream_event(record: &Map<String, Value>, line: &str) -> Vec<Event> {
-    let Some(event) = record.get("event").and_then(Value::as_object) else {
-        return vec![degraded(line)];
-    };
-    match event.get("type").and_then(Value::as_str) {
-        Some("content_block_delta") => on_delta(event, line),
-        // Message and block framing carries no content of its own (the
-        // assistant snapshots that follow are the truth), and ping is
-        // the streaming API's empty keepalive.
-        Some(
-            "message_start"
-            | "content_block_start"
-            | "content_block_stop"
-            | "message_delta"
-            | "message_stop"
-            | "ping",
-        ) => Vec::new(),
-        _ => vec![degraded(line)],
+impl ClaudeParser {
+    fn on_stream_event(&mut self, record: &Map<String, Value>, line: &str) -> Vec<Event> {
+        let Some(event) = record.get("event").and_then(Value::as_object) else {
+            return vec![degraded(line)];
+        };
+        match event.get("type").and_then(Value::as_str) {
+            Some("content_block_delta") => on_delta(event, line),
+            Some("message_start") => self.on_message_start(event),
+            // Block framing and message close carry no content of their own
+            // (the assistant snapshots that follow are the truth), and ping
+            // is the streaming API's empty keepalive.
+            Some(
+                "content_block_start"
+                | "content_block_stop"
+                | "message_delta"
+                | "message_stop"
+                | "ping",
+            ) => Vec::new(),
+            _ => vec![degraded(line)],
+        }
+    }
+
+    /// The first `message_start` of the turn carries the input-side token
+    /// count the instant generation begins. It is emitted once as a
+    /// realtime `turn.usage` readout, summing the three input-side counters
+    /// like the occupancy snapshot; a `message_start` without a usage
+    /// object yields nothing and leaves the readout unarmed for a later one.
+    fn on_message_start(&mut self, event: &Map<String, Value>) -> Vec<Event> {
+        if self.turn_usage_emitted {
+            return Vec::new();
+        }
+        let Some(usage) = event
+            .get("message")
+            .and_then(|m| m.get("usage"))
+            .and_then(Value::as_object)
+        else {
+            return Vec::new();
+        };
+        let input_tokens = [
+            "input_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+        ]
+        .iter()
+        .map(|field| usage.get(*field).and_then(Value::as_u64).unwrap_or(0))
+        .sum();
+        let output_tokens = usage
+            .get("output_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        self.turn_usage_emitted = true;
+        vec![Event::TurnUsage(crate::wire::TurnUsage {
+            agent_id: String::new(),
+            input_tokens,
+            output_tokens,
+        })]
     }
 }
 

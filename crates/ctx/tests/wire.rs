@@ -12,7 +12,7 @@ use ctx::wire::{
     Event, EventFrame, Frame, FrameCodec, FrameReader, FrameWriter, Hello, Policies, QuestionAsked,
     QuestionPolicy, RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction, ReqFrame,
     Request, ResFrame, SessionCreate, SessionInterrupt, SessionState, SessionStateChange,
-    ToolRegister, ToolSpec, ToolStarted, TurnInterrupted, Usage,
+    ToolRegister, ToolSpec, ToolStarted, TurnInterrupted, TurnUsage, Usage,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -358,6 +358,11 @@ fn event_payload_round_trips() {
             input_tokens: 1200,
             output_tokens: 340,
             cost_usd: None,
+        }),
+        Event::TurnUsage(TurnUsage {
+            agent_id: "a1".into(),
+            input_tokens: 23106,
+            output_tokens: 4,
         }),
         Event::RateLimited(RateLimited {
             engine: "claude".into(),

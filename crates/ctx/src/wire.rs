@@ -75,7 +75,7 @@ pub use event::{
     ApprovalRequested, ContextUsage, EngineAttempt, Event, LockConflict, Log, LoginDone,
     LoginPrompt, Notify, QuestionAsked, RateLimited, RateLimitedAction, SessionProfile,
     SessionResult, SessionState, SessionStateChange, ToolCallback, ToolFinished, ToolOutput,
-    ToolStarted, TurnInterrupted, TurnStarted, Usage,
+    ToolStarted, TurnInterrupted, TurnStarted, TurnUsage, Usage,
 };
 pub use framing::{FrameCodec, FrameReader, FrameWriter, FramingError};
 pub use request::{

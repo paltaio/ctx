@@ -311,6 +311,37 @@ fn occupancy_sums_the_usage_fields_and_latest_wins() {
     );
 }
 
+#[test]
+fn message_start_emits_one_turn_usage_with_summed_input() {
+    let mut parser = ClaudeParser::default();
+    let line = r#"{"type":"stream_event","event":{"type":"message_start","message":{"model":"claude-haiku-4-5-20251001","id":"msg_01","type":"message","role":"assistant","content":[],"stop_reason":null,"usage":{"input_tokens":9,"cache_creation_input_tokens":22997,"cache_read_input_tokens":100,"output_tokens":4,"service_tier":"standard"}}},"session_id":"a77f10c8-797c-489d-81b8-e1a16d4eedf4","uuid":"effc0bac-ad5a-4b18-9fa5-74389b3ff645"}"#;
+    let events = parser.feed_line(line);
+    let [Event::TurnUsage(usage)] = events.as_slice() else {
+        panic!("one turn.usage and nothing else: {events:?}");
+    };
+    // 9 + 22997 + 100, the input side summed like the occupancy snapshot.
+    assert_eq!(usage.input_tokens, 23106);
+    assert_eq!(usage.output_tokens, 4);
+    assert!(usage.agent_id.is_empty(), "the runner stamps the agent id");
+    // The at-start readout is separate from the context ladder occupancy,
+    // which only tracks assistant snapshots.
+    assert_eq!(parser.occupancy(), None);
+    // A second message_start in the same turn does not re-emit.
+    let again = parser.feed_line(line);
+    assert!(
+        again.is_empty(),
+        "turn.usage fires once per turn: {again:?}"
+    );
+}
+
+#[test]
+fn message_start_without_usage_emits_nothing() {
+    let mut parser = ClaudeParser::default();
+    let line = r#"{"type":"stream_event","event":{"type":"message_start","message":{"model":"claude-haiku-4-5-20251001","id":"msg_02","type":"message","role":"assistant","content":[]}}}"#;
+    let events = parser.feed_line(line);
+    assert!(events.is_empty(), "no usage means no readout: {events:?}");
+}
+
 #[tokio::test]
 async fn management_operations_report_unsupported() {
     let engine = ClaudeEngine::new();
@@ -327,6 +358,7 @@ fn a_basic_turn_normalizes_to_reasoning_and_text() {
 
     let [
         Event::Log(init),
+        Event::TurnUsage(turn_usage),
         Event::AgentReasoning(reasoning),
         Event::AgentText(delta),
         Event::AgentText(full),
@@ -336,6 +368,10 @@ fn a_basic_turn_normalizes_to_reasoning_and_text() {
     };
     assert_eq!(init.level, "info");
     assert!(init.message.contains("claude-haiku-4-5-20251001"));
+    // The at-start readout sums the three input-side counters (9 + 22997
+    // + 0); output tokens are what the model had produced by message_start.
+    assert_eq!(turn_usage.input_tokens, 23006);
+    assert_eq!(turn_usage.output_tokens, 4);
     assert!(reasoning.summary.contains("magic word"));
     assert_eq!(delta.text, "MAGENTA-41");
     assert_eq!(delta.r#final, Some(false));
@@ -362,6 +398,7 @@ fn a_tool_turn_pairs_started_and_finished_with_normalized_names() {
         wire_types,
         vec![
             "log",
+            "turn.usage",
             "agent.reasoning",
             "tool.started",
             "tool.finished",

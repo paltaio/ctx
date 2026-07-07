@@ -26,6 +26,7 @@ wire_enum! {
         "agent.finished" => AgentFinished(AgentFinished),
         "session.result" => SessionResult(SessionResult),
         "usage" => Usage(Usage),
+        "turn.usage" => TurnUsage(TurnUsage),
         "context.usage" => ContextUsage(ContextUsage),
         "rate.limited" => RateLimited(RateLimited),
         "engine.retrying" => EngineRetrying(EngineAttempt),
@@ -244,6 +245,18 @@ pub struct Usage {
     pub output_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+}
+
+/// The turn's input-side token count, captured the instant the model
+/// begins responding. A realtime readout for a live "input tokens"
+/// figure, distinct from the end-of-turn [`Usage`] total: it carries the
+/// summed input side (prompt plus cache read and creation) known at turn
+/// start, and the output tokens produced so far (near zero at that point).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnUsage {
+    pub agent_id: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
 }
 
 /// A live context-occupancy snapshot for one agent, throttled by the
