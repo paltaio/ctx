@@ -47,6 +47,8 @@ async fn run(driver: &DockerDriver, id: &SandboxId, script: &str) -> (i64, Strin
         ],
         cwd: None,
         stdin: None,
+        interactive: false,
+        tty: false,
     };
     common_exec::run(driver, id, &spec).await
 }

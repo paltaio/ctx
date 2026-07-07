@@ -329,6 +329,11 @@ impl SessionManager {
         self.engines_lock().insert(id, engine);
     }
 
+    /// The registered engine adapter with this id.
+    pub fn engine(&self, engine: &str) -> Option<Arc<dyn Engine>> {
+        self.engines_lock().get(engine).cloned()
+    }
+
     /// Installs the ensurer session creation blocks on for each pinned
     /// engine binary; without one, creation records pins but fetches
     /// nothing.

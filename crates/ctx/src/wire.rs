@@ -81,14 +81,15 @@ pub use request::{
     ApprovalAnswer, ApprovalMode, ApprovalPolicy, ApprovalTimeout, Caps, ContextBudget,
     ContextBudgetPolicy, ContextStep, EngineDeathPolicy, EngineHealth, EngineLogin, EngineLogout,
     EngineModels, EngineStatus, EngineUsage, Hello, ImageBuild, ImageFetch, ImageStatus,
-    LoginInput, Policies, ProfileDelete, ProfileList, QuestionAnswer, QuestionPolicy,
+    LoginCancel, LoginInput, Policies, ProfileDelete, ProfileList, QuestionAnswer, QuestionPolicy,
     RateLimitAction, RateLimitPolicy, Request, SessionAttach, SessionCreate, SessionDelete,
     SessionDetach, SessionKill, SessionList, SessionSend, Shutdown, ToolRegister, ToolResult,
     ToolSpec,
 };
 pub use response::{
-    EngineBinaryStatus, FetchedBinary, HelloOk, ImageFetchOk, ImageReport, ImageStatusOk,
-    ProfileListOk, ProfileSummary, SessionAttachOk, SessionCreateOk, SessionListOk, SessionSummary,
+    EngineBinaryStatus, EngineLoginOk, EngineStatusOk, FetchedBinary, HelloOk, ImageFetchOk,
+    ImageReport, ImageStatusOk, ProfileAuth, ProfileAuthState, ProfileListOk, ProfileSummary,
+    SessionAttachOk, SessionCreateOk, SessionListOk, SessionSummary,
 };
 
 /// The protocol version carried in every frame's `v` field.

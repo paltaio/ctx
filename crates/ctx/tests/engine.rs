@@ -1,12 +1,23 @@
 //! The engine adapter seam: the scripted parser's normalization and
-//! metadata collection, and the fake engine's turn execs.
+//! metadata collection, the fake engine's turn execs, and the exec
+//! layer's interactive stdin.
 
-#![expect(clippy::panic, reason = "tests panic on failure")]
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "tests unwrap and panic on failure"
+)]
 
 use ctx::engine::fake::{FakeEngine, FakeParser, SCRIPT_ENV};
 use ctx::engine::{Engine, ExecSpec, TurnEnd, TurnParser, TurnSpec, TurnUsage};
+use ctx::sandbox::{SandboxDriver, SandboxError, SandboxSpec};
 use ctx::wire::{AgentReasoning, AgentText, Event, ToolFinished, ToolStarted};
 use serde_json::json;
+
+#[path = "common/driver.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_driver;
+use common_driver::FakeDriver;
 
 fn turn(engine_session: Option<&str>) -> TurnSpec {
     TurnSpec {
@@ -138,4 +149,61 @@ fn a_resume_spec_produces_the_resume_exec() {
     };
     assert_eq!(argv, vec!["ctx-fake-engine", "--resume", "es-9"]);
     assert_eq!(env.len(), 1);
+}
+
+/// An interactive exec spec playing the given fake-engine script.
+fn interactive_exec(script: &str) -> ExecSpec {
+    ExecSpec::Sandbox {
+        argv: vec!["ctx-fake-engine".to_owned()],
+        env: vec![(SCRIPT_ENV.to_owned(), script.to_owned())],
+        cwd: None,
+        stdin: None,
+        interactive: true,
+        tty: false,
+    }
+}
+
+#[tokio::test]
+async fn an_interactive_exec_echoes_written_stdin() {
+    let driver = FakeDriver::new();
+    let id = driver
+        .create(&SandboxSpec::new("img", "s1", "h"))
+        .await
+        .unwrap();
+    let mut handle = driver
+        .exec(&id, &interactive_exec("#stdin\n"))
+        .await
+        .unwrap();
+
+    handle.write_stdin(b"fed after start\n").await.unwrap();
+    let chunk = handle
+        .next_chunk()
+        .await
+        .unwrap()
+        .expect("the echoed line should arrive");
+    assert_eq!(chunk.bytes, b"fed after start\n");
+    assert_eq!(handle.wait().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn write_stdin_errors_on_a_non_interactive_exec() {
+    let driver = FakeDriver::new();
+    let id = driver
+        .create(&SandboxSpec::new("img", "s1", "h"))
+        .await
+        .unwrap();
+    let spec = ExecSpec::Sandbox {
+        argv: vec!["ctx-fake-engine".to_owned()],
+        env: vec![(SCRIPT_ENV.to_owned(), String::new())],
+        cwd: None,
+        stdin: None,
+        interactive: false,
+        tty: false,
+    };
+    let mut handle = driver.exec(&id, &spec).await.unwrap();
+    assert!(matches!(
+        handle.write_stdin(b"nope").await,
+        Err(SandboxError::NoStdin)
+    ));
+    assert_eq!(handle.wait().await.unwrap(), 0);
 }

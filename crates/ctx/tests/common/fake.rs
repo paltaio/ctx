@@ -101,6 +101,8 @@ impl Engine for ScriptEngine {
             env: vec![(SCRIPT_ENV.to_owned(), script)],
             cwd: None,
             stdin: None,
+            interactive: false,
+            tty: false,
         }
     }
 

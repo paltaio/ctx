@@ -21,6 +21,7 @@ wire_enum! {
         "question.answer" => QuestionAnswer(QuestionAnswer),
         "approval.answer" => ApprovalAnswer(ApprovalAnswer),
         "login.input" => LoginInput(LoginInput),
+        "login.cancel" => LoginCancel(LoginCancel),
         "tool.register" => ToolRegister(ToolRegister),
         "tool.result" => ToolResult(ToolResult),
         "engine.login" => EngineLogin(EngineLogin),
@@ -137,6 +138,12 @@ pub struct ApprovalAnswer {
 pub struct LoginInput {
     pub login_id: String,
     pub value: String,
+}
+
+/// Cancels a running login flow; it tears down its sandbox and ends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginCancel {
+    pub login_id: String,
 }
 
 /// Registers callback tools served by the requesting connection.

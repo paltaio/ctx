@@ -11,15 +11,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ctx::config::Config;
-use ctx::engine::fake::FakeEngine;
+use ctx::engine::fake::{self, FakeEngine};
 use ctx::sandbox::{SandboxDriver, SandboxId, SandboxInfo};
 use ctx::server::{ServeError, Server};
 use ctx::store::{AgentMeta, FsStore, SessionMeta, Store};
 use ctx::wire::{
-    EngineLogin, ErrorCode, Event, EventFrame, Frame, FrameCodec, Hello, ImageBuild, ImageFetch,
-    Log, LoginInput, ProfileList, QuestionAnswer, ReqFrame, Request, ResFrame, SessionAttach,
-    SessionCreate, SessionDelete, SessionDetach, SessionList, SessionSend, SessionState, Shutdown,
-    ToolRegister, ToolResult, ToolSpec,
+    EngineLogin, EngineModels, EngineStatus, ErrorCode, Event, EventFrame, Frame, FrameCodec,
+    Hello, ImageBuild, ImageFetch, Log, LoginCancel, LoginInput, ProfileList, QuestionAnswer,
+    ReqFrame, Request, ResFrame, SessionAttach, SessionCreate, SessionDelete, SessionDetach,
+    SessionList, SessionSend, SessionState, Shutdown, ToolRegister, ToolResult, ToolSpec,
 };
 use ctx::{Ctx, SessionSpec};
 use futures_util::{SinkExt, StreamExt};
@@ -169,6 +169,9 @@ fn publish_next(d: &Daemon, sid: &str, message: &str) -> EventFrame {
 /// One fake turn that finishes immediately.
 const FAST_SCRIPT: &str = "{\"final\":\"done\"}\n{\"exit\":\"completed\"}\n";
 
+/// The value the fake engine's login flow accepts.
+const LOGIN_CODE: &str = "sesame";
+
 /// A daemon over a full core: fake engine, fake driver, real store.
 struct CoreDaemon {
     dir: TempDir,
@@ -188,7 +191,9 @@ async fn core_daemon(script: &str) -> CoreDaemon {
     let driver = Arc::new(FakeDriver::new());
     let ctx = Ctx::builder()
         .config(config)
-        .engine(Arc::new(FakeEngine::new(script)))
+        .engine(Arc::new(
+            FakeEngine::new(script).with_login_code(LOGIN_CODE),
+        ))
         .driver(Arc::clone(&driver) as Arc<dyn SandboxDriver>)
         .build()
         .await
@@ -1144,18 +1149,19 @@ async fn profile_list_reports_materialized_profiles() {
 }
 
 #[tokio::test]
-async fn engine_management_ops_answer_unsupported_on_a_full_core() {
+async fn an_unsupported_login_answers_unsupported_and_unknown_flows_not_found() {
     let d = core_daemon(FAST_SCRIPT).await;
     let mut client = connect(&d.socket).await;
     hello(&mut client).await;
 
+    // The claude adapter supports only the oauth login method.
     send_req(
         &mut client,
         "c1",
         &Request::EngineLogin(EngineLogin {
-            engine: "fake".into(),
+            engine: "claude".into(),
             profile: "default".into(),
-            method: "oauth".into(),
+            method: "token".into(),
         }),
     )
     .await;
@@ -1166,11 +1172,290 @@ async fn engine_management_ops_answer_unsupported_on_a_full_core() {
         &mut client,
         "c2",
         &Request::LoginInput(LoginInput {
-            login_id: "l1".into(),
+            login_id: "l999".into(),
             value: "code".into(),
         }),
     )
     .await;
     let res = next_res(&mut client).await;
+    assert_eq!(error_code(&res), ErrorCode::NotFound);
+
+    send_req(
+        &mut client,
+        "c2b",
+        &Request::LoginCancel(LoginCancel {
+            login_id: "l999".into(),
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert_eq!(error_code(&res), ErrorCode::NotFound);
+
+    // The rest of the engine management family stays unsupported.
+    send_req(
+        &mut client,
+        "c3",
+        &Request::EngineModels(EngineModels {
+            engine: "fake".into(),
+            profile: None,
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
     assert_eq!(error_code(&res), ErrorCode::Unsupported);
+}
+
+#[tokio::test]
+async fn a_login_flow_streams_its_events_to_the_issuing_connection_only() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut issuer = connect(&d.socket).await;
+    hello(&mut issuer).await;
+    let mut bystander = connect(&d.socket).await;
+    hello(&mut bystander).await;
+
+    send_req(
+        &mut issuer,
+        "c1",
+        &Request::EngineLogin(EngineLogin {
+            engine: "fake".into(),
+            profile: "work".into(),
+            method: "oauth".into(),
+        }),
+    )
+    .await;
+    let res = next_res(&mut issuer).await;
+    assert!(res.ok, "engine.login failed: {res:?}");
+    let login_id = res.data.unwrap()["login_id"].as_str().unwrap().to_owned();
+
+    // The prompt rides the event envelope with sid = the flow id and
+    // seq counted per flow from 1.
+    let prompt = next_event(&mut issuer).await;
+    assert_eq!(prompt.sid, login_id);
+    assert_eq!(prompt.seq, 1);
+    assert_eq!(prompt.r#type, "login.prompt");
+    assert_eq!(prompt.data["login_id"], json!(login_id));
+    assert_eq!(prompt.data["engine"], json!("fake"));
+    assert_eq!(prompt.data["profile"], json!("work"));
+    assert_eq!(prompt.data["url"], json!(fake::LOGIN_URL));
+    assert_eq!(prompt.data["user_code"], json!(fake::LOGIN_USER_CODE));
+
+    send_req(
+        &mut issuer,
+        "c2",
+        &Request::LoginInput(LoginInput {
+            login_id: login_id.clone(),
+            value: LOGIN_CODE.into(),
+        }),
+    )
+    .await;
+    let res = next_res(&mut issuer).await;
+    assert!(res.ok, "login.input failed: {res:?}");
+    let done = next_event(&mut issuer).await;
+    assert_eq!(done.sid, login_id);
+    assert_eq!(done.seq, 2);
+    assert_eq!(done.r#type, "login.done");
+    assert_eq!(done.data["ok"], json!(true));
+
+    // The other connection saw none of it.
+    assert_quiet(&mut bystander).await;
+
+    // Nothing was persisted: the flow id is unknown to the store and
+    // cannot be attached.
+    assert!(d.ctx.store().last_seq(&login_id).is_err());
+    send_req(
+        &mut issuer,
+        "c3",
+        &Request::SessionAttach(SessionAttach {
+            session: login_id.clone(),
+            after_seq: 0,
+        }),
+    )
+    .await;
+    let res = next_res(&mut issuer).await;
+    assert_eq!(error_code(&res), ErrorCode::NotFound);
+
+    // The finished flow's registry entry is gone.
+    send_req(
+        &mut issuer,
+        "c4",
+        &Request::LoginInput(LoginInput {
+            login_id,
+            value: "again".into(),
+        }),
+    )
+    .await;
+    let res = next_res(&mut issuer).await;
+    assert_eq!(error_code(&res), ErrorCode::NotFound);
+
+    // engine.status reflects the credentials the flow wrote.
+    send_req(
+        &mut issuer,
+        "c5",
+        &Request::EngineStatus(EngineStatus {
+            engine: "fake".into(),
+            profile: Some("work".into()),
+        }),
+    )
+    .await;
+    let res = next_res(&mut issuer).await;
+    assert!(res.ok, "engine.status failed: {res:?}");
+    assert_eq!(
+        res.data.unwrap(),
+        json!({"engine": "fake", "profiles": [{"name": "work", "status": "authenticated"}]})
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_login_code_finishes_the_flow_not_ok() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    send_req(
+        &mut client,
+        "c1",
+        &Request::EngineLogin(EngineLogin {
+            engine: "fake".into(),
+            profile: "bad".into(),
+            method: "oauth".into(),
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "engine.login failed: {res:?}");
+    let login_id = res.data.unwrap()["login_id"].as_str().unwrap().to_owned();
+    let prompt = next_event(&mut client).await;
+    assert_eq!(prompt.r#type, "login.prompt");
+
+    send_req(
+        &mut client,
+        "c2",
+        &Request::LoginInput(LoginInput {
+            login_id,
+            value: "wrong".into(),
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok);
+    let done = next_event(&mut client).await;
+    assert_eq!(done.r#type, "login.done");
+    assert_eq!(done.data["ok"], json!(false));
+    assert!(done.data["detail"].is_string());
+
+    // No credentials landed; the profile-less status form lists every
+    // materialized profile of the engine.
+    send_req(
+        &mut client,
+        "c3",
+        &Request::EngineStatus(EngineStatus {
+            engine: "fake".into(),
+            profile: None,
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "engine.status failed: {res:?}");
+    assert_eq!(
+        res.data.unwrap(),
+        json!({"engine": "fake", "profiles": [{"name": "bad", "status": "unauthenticated"}]})
+    );
+}
+
+#[tokio::test]
+async fn login_cancel_ends_the_flow_and_its_registry_entry() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    send_req(
+        &mut client,
+        "c1",
+        &Request::EngineLogin(EngineLogin {
+            engine: "fake".into(),
+            profile: "halt".into(),
+            method: "oauth".into(),
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "engine.login failed: {res:?}");
+    let login_id = res.data.unwrap()["login_id"].as_str().unwrap().to_owned();
+    let prompt = next_event(&mut client).await;
+    assert_eq!(prompt.r#type, "login.prompt");
+
+    send_req(
+        &mut client,
+        "c2",
+        &Request::LoginCancel(LoginCancel {
+            login_id: login_id.clone(),
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "login.cancel failed: {res:?}");
+
+    // The cancelled flow still ends with its login.done.
+    let done = next_event(&mut client).await;
+    assert_eq!(done.r#type, "login.done");
+    assert_eq!(done.data["ok"], json!(false));
+
+    // The fake flow ran its cancellation path against the profile.
+    let marker = d
+        .dir
+        .path()
+        .join("state/profiles/fake/halt")
+        .join(fake::CANCELLED_FILE);
+    assert!(marker.exists(), "the flow was not cancelled");
+
+    // The registry entry is gone.
+    send_req(
+        &mut client,
+        "c3",
+        &Request::LoginInput(LoginInput {
+            login_id,
+            value: "late".into(),
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert_eq!(error_code(&res), ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn dropping_the_connection_cancels_a_live_login_flow() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut issuer = connect(&d.socket).await;
+    hello(&mut issuer).await;
+
+    send_req(
+        &mut issuer,
+        "c1",
+        &Request::EngineLogin(EngineLogin {
+            engine: "fake".into(),
+            profile: "gone".into(),
+            method: "oauth".into(),
+        }),
+    )
+    .await;
+    let res = next_res(&mut issuer).await;
+    assert!(res.ok, "engine.login failed: {res:?}");
+    let prompt = next_event(&mut issuer).await;
+    assert_eq!(prompt.r#type, "login.prompt");
+    drop(issuer);
+
+    // The cancelled fake flow leaves its marker in the profile.
+    let marker = d
+        .dir
+        .path()
+        .join("state/profiles/fake/gone")
+        .join(fake::CANCELLED_FILE);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !marker.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the flow was never cancelled"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }

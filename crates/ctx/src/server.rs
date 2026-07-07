@@ -19,6 +19,9 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::api::{Ctx, CtxError};
+use crate::engine::{
+    AuthStatus, EngineError, LoginCtx, LoginFlow, LoginInputs, LoginPromptDetail, LoginSink,
+};
 use crate::harness::AnswerError;
 use crate::image::cache::fetch_targets;
 use crate::image::{BuildRequest, ImageBuilder, ImageError, StatusReport};
@@ -26,11 +29,12 @@ use crate::profiles::{self, ProfileError};
 use crate::session::SessionError;
 use crate::store::{Store, StoreError};
 use crate::wire::{
-    EngineBinaryStatus, ErrorCode, EventFrame, FetchedBinary, Frame, FrameCodec, FrameReader,
-    FrameWriter, FramingError, Hello, HelloOk, ImageFetch, ImageFetchOk, ImageReport,
-    ImageStatusOk, PROTO_VERSION, ProfileListOk, ProfileSummary, ReqFrame, Request, ResFrame,
-    SessionAttach, SessionAttachOk, SessionCreate, SessionCreateOk, SessionListOk, SessionSummary,
-    ToolSpec, error_chain,
+    EngineBinaryStatus, EngineLogin, EngineLoginOk, EngineStatus, EngineStatusOk, ErrorCode, Event,
+    EventFrame, FetchedBinary, Frame, FrameCodec, FrameReader, FrameWriter, FramingError, Hello,
+    HelloOk, ImageFetch, ImageFetchOk, ImageReport, ImageStatusOk, LoginCancel, LoginDone,
+    LoginInput, LoginPrompt, PROTO_VERSION, ProfileAuth, ProfileAuthState, ProfileListOk,
+    ProfileSummary, ReqFrame, Request, ResFrame, SessionAttach, SessionAttachOk, SessionCreate,
+    SessionCreateOk, SessionListOk, SessionSummary, ToolSpec, error_chain,
 };
 
 mod hub;
@@ -48,6 +52,13 @@ const TOOL_CALLBACK_TYPE: &str = "tool.callback";
 /// Mints per-connection tool-owner ids. Process-wide, so owners stay
 /// unique even across servers sharing one core.
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+
+/// Mints login flow ids. Process-wide and prefixed `l`, disjoint from
+/// session ids (`s<n>`), so a flow id never resolves as a session.
+static NEXT_LOGIN: AtomicU64 = AtomicU64::new(1);
+
+/// How many prompts and inputs may queue per login flow.
+const LOGIN_QUEUE: usize = 16;
 
 /// A server-level failure. Per-connection failures end that connection and
 /// are not fatal to the daemon.
@@ -245,6 +256,7 @@ impl Server {
             owner: format!("conn{}", NEXT_OWNER.fetch_add(1, Ordering::Relaxed)),
             live_tx,
             attached: HashMap::new(),
+            logins: HashMap::new(),
             next_generation: 0,
             registered_tools: false,
         };
@@ -298,6 +310,16 @@ impl Server {
                         conn.attached.remove(&session);
                         break Ok(());
                     }
+                    // Login frames are bound to this connection, not an
+                    // attach generation; they always go out.
+                    Some(LiveItem::Login(frame)) => {
+                        if let Err(e) = sink.send(&Frame::Event(frame)).await {
+                            break Err(ServeError::Transport(e));
+                        }
+                    }
+                    Some(LiveItem::LoginEnded { login_id }) => {
+                        conn.logins.remove(&login_id);
+                    }
                     // A stale sentinel is dropped like any stale frame.
                     Some(LiveItem::Lagged { .. }) | None => {}
                 },
@@ -312,6 +334,29 @@ impl Server {
         }
         for attached in conn.attached.into_values() {
             attached.forwarder.abort();
+        }
+        // This connection's login flows are abandoned: cancel them, then
+        // give each driver the shutdown grace to run the adapter's
+        // teardown before aborting. The funnel receiver goes first so
+        // pending event sends fail fast instead of filling the queue.
+        let mut login_drivers = Vec::new();
+        for (_, entry) in conn.logins.drain() {
+            entry.cancel.cancel();
+            login_drivers.push(entry.driver);
+        }
+        drop(live_rx);
+        if !login_drivers.is_empty() {
+            let drained = tokio::time::timeout(SHUTDOWN_GRACE, async {
+                for driver in &mut login_drivers {
+                    let _ = driver.await;
+                }
+            })
+            .await;
+            if drained.is_err() {
+                for driver in &login_drivers {
+                    driver.abort();
+                }
+            }
         }
         result
     }
@@ -593,11 +638,85 @@ impl Server {
             Request::ProfileDelete(delete) => {
                 profile_delete_res(core, id, delete.engine, delete.name).await
             }
-            // The engine management family (engine.* and login.input) has
-            // no host-side implementation yet; the server answers every
-            // operation in it with unsupported.
+            Request::EngineLogin(login) => self.engine_login(core, id, login, conn).await,
+            Request::LoginInput(input) => login_input_res(id, input, conn).await,
+            Request::LoginCancel(cancel) => login_cancel_res(id, &cancel, conn),
+            Request::EngineStatus(status) => engine_status_res(core, id, status).await,
+            // The remaining engine management family (logout, models,
+            // usage, health) has no host-side implementation yet; the
+            // server answers each with unsupported.
             _ => ResFrame::error(id, ErrorCode::Unsupported, "not implemented"),
         }
+    }
+
+    /// Starts an engine login flow: the profile is materialized, the
+    /// adapter's flow is spawned, and its `login.prompt` / `login.done`
+    /// events stream to this connection only, with `sid` = the flow id
+    /// and `seq` counted per flow from 1, never persisted.
+    async fn engine_login(
+        &self,
+        core: &Ctx,
+        id: &str,
+        login: EngineLogin,
+        conn: &mut Connection,
+    ) -> ResFrame {
+        let Some(engine) = core.manager().engine(&login.engine) else {
+            return ResFrame::error(
+                id,
+                ErrorCode::Invalid,
+                format!("unknown engine {}", login.engine),
+            );
+        };
+        let profile = {
+            let state_dir = core.state_dir().to_owned();
+            let engine_id = login.engine.clone();
+            let name = login.profile.clone();
+            let joined = tokio::task::spawn_blocking(move || {
+                profiles::ensure(&state_dir, &engine_id, &name)
+            })
+            .await;
+            match joined {
+                Ok(Ok(profile)) => profile,
+                Ok(Err(e)) => return ResFrame::error(id, profile_code(&e), error_chain(&e)),
+                Err(_) => return ResFrame::error(id, ErrorCode::Internal, "profile task failed"),
+            }
+        };
+        let (prompt_tx, prompt_rx) = mpsc::channel(LOGIN_QUEUE);
+        let (input_tx, input_rx) = mpsc::channel(LOGIN_QUEUE);
+        let cancel = CancellationToken::new();
+        let flow = engine
+            .login(LoginCtx {
+                profile: &profile,
+                method: &login.method,
+                cancel: cancel.clone(),
+                events: LoginSink::new(prompt_tx),
+                input: LoginInputs::new(input_rx),
+            })
+            .await;
+        let flow = match flow {
+            Ok(flow) => flow,
+            Err(e) => return ResFrame::error(id, engine_code(&e), error_chain(&e)),
+        };
+        let login_id = format!("l{}", NEXT_LOGIN.fetch_add(1, Ordering::Relaxed));
+        let driver = tokio::spawn(drive_login(
+            LoginIdentity {
+                login_id: login_id.clone(),
+                engine: login.engine,
+                profile: profile.name,
+            },
+            flow,
+            prompt_rx,
+            conn.live_tx.clone(),
+        ));
+        conn.logins.insert(
+            login_id.clone(),
+            LoginEntry {
+                input: input_tx,
+                cancel,
+                driver,
+            },
+        );
+        ok_res(id, &EngineLoginOk { login_id })
     }
 
     /// Attaches the connection to a session with no gap and no duplicate
@@ -941,6 +1060,184 @@ fn answer_res(id: &str, result: Result<(), AnswerError>) -> ResFrame {
     }
 }
 
+/// Feeds a pasted value into a live login flow this connection issued.
+async fn login_input_res(id: &str, input: LoginInput, conn: &Connection) -> ResFrame {
+    let unknown = || {
+        ResFrame::error(
+            id,
+            ErrorCode::NotFound,
+            format!("no login flow {}", input.login_id),
+        )
+    };
+    let Some(entry) = conn.logins.get(&input.login_id) else {
+        return unknown();
+    };
+    // A closed feed means the flow just finished; to the caller that is
+    // the same unknown flow.
+    if entry.input.send(input.value).await.is_err() {
+        return unknown();
+    }
+    ResFrame::ok_empty(id)
+}
+
+/// Cancels a live login flow this connection issued: the flow's token
+/// fires, the adapter tears down what it holds, and the flow still ends
+/// with its `login.done` event.
+fn login_cancel_res(id: &str, cancel: &LoginCancel, conn: &Connection) -> ResFrame {
+    let Some(entry) = conn.logins.get(&cancel.login_id) else {
+        return ResFrame::error(
+            id,
+            ErrorCode::NotFound,
+            format!("no login flow {}", cancel.login_id),
+        );
+    };
+    entry.cancel.cancel();
+    ResFrame::ok_empty(id)
+}
+
+/// Answers `engine.status` from the adapter's token-free inspection:
+/// the named profile, or every materialized profile of the engine.
+async fn engine_status_res(core: &Ctx, id: &str, status: EngineStatus) -> ResFrame {
+    let Some(engine) = core.manager().engine(&status.engine) else {
+        return ResFrame::error(
+            id,
+            ErrorCode::Invalid,
+            format!("unknown engine {}", status.engine),
+        );
+    };
+    let names = if let Some(name) = status.profile {
+        vec![name]
+    } else {
+        let state_dir = core.state_dir().to_owned();
+        let engine_id = status.engine.clone();
+        let joined =
+            tokio::task::spawn_blocking(move || profiles::list(&state_dir, Some(&engine_id))).await;
+        match joined {
+            Ok(Ok(profiles)) => profiles.into_iter().map(|(_, name)| name).collect(),
+            Ok(Err(e)) => return ResFrame::error(id, profile_code(&e), error_chain(&e)),
+            Err(_) => return ResFrame::error(id, ErrorCode::Internal, "profile task failed"),
+        }
+    };
+    let mut rows = Vec::new();
+    for name in names {
+        let profile = match profiles::profile(core.state_dir(), &status.engine, &name) {
+            Ok(profile) => profile,
+            Err(e) => return ResFrame::error(id, profile_code(&e), error_chain(&e)),
+        };
+        match engine.auth_status(&profile).await {
+            Ok(auth) => rows.push(ProfileAuth {
+                name,
+                status: auth_state(auth),
+            }),
+            Err(e) => return ResFrame::error(id, engine_code(&e), error_chain(&e)),
+        }
+    }
+    ok_res(
+        id,
+        &EngineStatusOk {
+            engine: status.engine,
+            profiles: rows,
+        },
+    )
+}
+
+fn auth_state(auth: AuthStatus) -> ProfileAuthState {
+    match auth {
+        AuthStatus::Authenticated => ProfileAuthState::Authenticated,
+        AuthStatus::Unauthenticated => ProfileAuthState::Unauthenticated,
+        AuthStatus::Expired => ProfileAuthState::Expired,
+    }
+}
+
+fn engine_code(e: &EngineError) -> ErrorCode {
+    match e {
+        EngineError::Unsupported { .. } => ErrorCode::Unsupported,
+        EngineError::Failed { .. } => ErrorCode::Engine,
+    }
+}
+
+/// The identifiers stamped into one flow's `login.*` events.
+struct LoginIdentity {
+    login_id: String,
+    engine: String,
+    profile: String,
+}
+
+/// Streams one login flow: prompts as they arrive, then the completion,
+/// as `login.*` event frames with `sid` = the flow id and `seq` counted
+/// from 1, into the issuing connection's funnel only - never the store
+/// or the hub.
+async fn drive_login(
+    who: LoginIdentity,
+    flow: LoginFlow,
+    mut prompts: mpsc::Receiver<LoginPromptDetail>,
+    tx: mpsc::Sender<LiveItem>,
+) {
+    let mut task = flow.task;
+    let mut seq = 0;
+    let mut open = true;
+    let result = loop {
+        tokio::select! {
+            result = task.as_mut() => break result,
+            prompt = prompts.recv(), if open => match prompt {
+                Some(prompt) => {
+                    seq += 1;
+                    send_login_event(&tx, &who, seq, prompt_event(&who, prompt)).await;
+                }
+                None => open = false,
+            },
+        }
+    };
+    // The flow owned the prompt sender; dropping the finished task ends
+    // the stream so its queued tail drains before the done event.
+    drop(task);
+    while let Some(prompt) = prompts.recv().await {
+        seq += 1;
+        send_login_event(&tx, &who, seq, prompt_event(&who, prompt)).await;
+    }
+    let (ok, detail) = match result {
+        Ok(detail) => (true, detail),
+        Err(e) => (false, Some(error_chain(&e))),
+    };
+    seq += 1;
+    let done = Event::LoginDone(LoginDone {
+        login_id: who.login_id.clone(),
+        ok,
+        detail,
+    });
+    send_login_event(&tx, &who, seq, done).await;
+    let _ = tx
+        .send(LiveItem::LoginEnded {
+            login_id: who.login_id,
+        })
+        .await;
+}
+
+fn prompt_event(who: &LoginIdentity, prompt: LoginPromptDetail) -> Event {
+    Event::LoginPrompt(LoginPrompt {
+        login_id: who.login_id.clone(),
+        engine: who.engine.clone(),
+        profile: who.profile.clone(),
+        url: prompt.url,
+        user_code: prompt.user_code,
+        instructions: prompt.instructions,
+    })
+}
+
+/// Queues one `login.*` frame for the issuing connection. A failed send
+/// means the connection is gone; the flow is being cancelled and the
+/// remaining events have no audience.
+async fn send_login_event(
+    tx: &mpsc::Sender<LiveItem>,
+    who: &LoginIdentity,
+    seq: u64,
+    event: Event,
+) {
+    if let Ok(frame) = EventFrame::new(who.login_id.as_str(), seq, &event) {
+        let _ = tx.send(LiveItem::Login(frame)).await;
+    }
+}
+
 /// Per-connection routing state: the funnel live frames are written
 /// through, and one forwarder per attached session.
 struct Connection {
@@ -950,10 +1247,20 @@ struct Connection {
     owner: String,
     live_tx: mpsc::Sender<LiveItem>,
     attached: HashMap<String, Attached>,
+    /// Live login flows issued by this connection, by flow id.
+    logins: HashMap<String, LoginEntry>,
     next_generation: u64,
     /// Whether this connection registered callback tools, and so must be
     /// marked gone when it closes.
     registered_tools: bool,
+}
+
+/// One live login flow: the operator-input feed, the cancellation the
+/// flow reacts to, and the driver task streaming its events.
+struct LoginEntry {
+    input: mpsc::Sender<String>,
+    cancel: CancellationToken,
+    driver: JoinHandle<()>,
 }
 
 /// One attached session: its forwarder and the generation whose funnel
@@ -968,6 +1275,11 @@ struct Attached {
 enum LiveItem {
     /// A live frame to write to the caller.
     Event(u64, EventFrame),
+    /// A login flow's event frame, bound to this connection rather than
+    /// an attach generation.
+    Login(EventFrame),
+    /// A login flow ended; its registry entry can go.
+    LoginEnded { login_id: String },
     /// The forwarder's hub subscription ended without a detach: the hub
     /// dropped it for lag.
     Lagged { generation: u64, session: String },

@@ -18,6 +18,7 @@ use ctx::store::{AgentMeta, FsStore, SessionMeta, Store};
 use ctx::wire::{AgentStatus, Caps, Event, SessionState};
 
 #[path = "common/driver.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_driver;
 #[path = "common/fake.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]

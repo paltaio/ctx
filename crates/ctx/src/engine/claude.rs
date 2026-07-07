@@ -12,18 +12,33 @@
 //! that carries one, which is the authoritative source.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fmt::Write as _;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio_util::sync::CancellationToken;
 
 use super::{
     AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx, LoginFlow,
-    ModelInfo, Profile, RateLimitSignal, Sandbox, SteerFiles, TurnEnd, TurnOutcome, TurnParser,
-    TurnSpec, TurnUsage, UsageInfo, degraded, rfc3339_utc,
+    LoginInputs, LoginPromptDetail, LoginSink, ModelInfo, Profile, RateLimitSignal, Sandbox,
+    SteerFiles, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo, degraded,
+    rfc3339_utc,
+};
+use crate::egress::EgressPolicy;
+use crate::egress::proxy::EgressProxy;
+use crate::image::cache::BinaryCache;
+use crate::sandbox::{
+    BindMount, ExecChunk, ExecHandle, MountMode, SandboxDriver, SandboxError, SandboxId,
+    SandboxSpec,
 };
 use crate::wire::{
-    AgentReasoning, AgentText, EngineAttempt, Event, Log, ToolFinished, ToolStarted,
+    AgentReasoning, AgentText, EngineAttempt, Event, Log, ToolFinished, ToolStarted, error_chain,
 };
 
 /// The claude CLI's fixed path inside the sandbox: the pinned version's
@@ -47,6 +62,27 @@ const SHIM_BIN: &str = "/usr/local/bin/ctx-shim";
 /// in-container home.
 const SOCK_MOUNT: &str = "/ctx/sock";
 
+/// The credential artifact a login writes into the profile.
+const CREDENTIALS_FILE: &str = ".credentials.json";
+
+/// The hosts a login flow's OAuth exchange may reach: the disposable
+/// login sandbox's whole egress allowlist.
+const AUTH_DOMAINS: [&str; 5] = [
+    "claude.com",
+    "platform.claude.com",
+    "claude.ai",
+    "console.anthropic.com",
+    "api.anthropic.com",
+];
+
+/// The output line carrying a login URL, printed on startup and again
+/// after each rejected code, so every occurrence re-prompts the
+/// operator.
+const URL_MARKER: &str = "If the browser didn't open, visit: ";
+
+/// What the operator is told alongside each login URL.
+const LOGIN_INSTRUCTIONS: &str = "Open the link, authorize, then paste the code below.";
+
 /// The context window for `[1m]` model names.
 const WINDOW_1M: u64 = 1_000_000;
 
@@ -59,6 +95,9 @@ pub struct ClaudeEngine {
     /// Model string to context window in tokens, matched exactly; the
     /// `[1m]` rule covers unmatched names.
     windows: BTreeMap<String, u64>,
+    /// The wiring login flows run against; without it login is
+    /// unsupported.
+    login: Option<LoginEnv>,
 }
 
 impl ClaudeEngine {
@@ -70,7 +109,42 @@ impl ClaudeEngine {
     /// Builds the adapter with a model-to-window map from
     /// `[engines.claude].windows`.
     pub fn with_windows(windows: BTreeMap<String, u64>) -> Self {
-        Self { windows }
+        Self {
+            windows,
+            login: None,
+        }
+    }
+
+    /// Arms login flows with the core wiring they run against.
+    #[must_use]
+    pub fn with_login(mut self, env: LoginEnv) -> Self {
+        self.login = Some(env);
+        self
+    }
+}
+
+/// The core wiring a login flow's disposable sandbox is built from.
+#[derive(Clone)]
+pub struct LoginEnv {
+    pub driver: Arc<dyn SandboxDriver>,
+    /// The sandbox image tag.
+    pub image: String,
+    /// The host engine-binary cache.
+    pub binaries: Arc<BinaryCache>,
+    /// The pinned claude version.
+    pub version: String,
+    /// The egress proxy the flow's auth-domain listener binds through.
+    pub proxy: Arc<EgressProxy>,
+    /// The state directory per-flow run dirs are created under.
+    pub state_dir: PathBuf,
+}
+
+impl fmt::Debug for LoginEnv {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginEnv")
+            .field("image", &self.image)
+            .field("version", &self.version)
+            .finish_non_exhaustive()
     }
 }
 
@@ -148,21 +222,13 @@ impl Engine for ClaudeEngine {
             argv.push("--max-budget-usd".to_owned());
             argv.push(budget.to_string());
         }
-        let env = [
-            ("CLAUDE_CONFIG_DIR", "/ctx/profile/claude"),
-            ("HTTP_PROXY", PROXY_URL),
-            ("HTTPS_PROXY", PROXY_URL),
-            ("NO_PROXY", "127.0.0.1,localhost"),
-            ("DISABLE_AUTOUPDATER", "1"),
-            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
-        ]
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        .to_vec();
         ExecSpec::Sandbox {
             argv,
-            env,
+            env: claude_env(),
             cwd: Some("/workspace".to_owned()),
             stdin: Some(t.prompt.clone()),
+            interactive: false,
+            tty: false,
         }
     }
 
@@ -208,12 +274,72 @@ impl Engine for ClaudeEngine {
         })
     }
 
-    async fn login(&self, _l: LoginCtx<'_>) -> Result<LoginFlow, EngineError> {
-        Err(unsupported("login"))
+    async fn login(&self, l: LoginCtx<'_>) -> Result<LoginFlow, EngineError> {
+        if l.method != "oauth" {
+            return Err(unsupported(&format!("login method {}", l.method)));
+        }
+        let Some(env) = self.login.clone() else {
+            return Err(unsupported("login"));
+        };
+        // The sandbox mounts the pinned binary's cache directory, so a
+        // missing version is fetched here; a failed fetch fails the
+        // login request.
+        let binary_dir = env
+            .binaries
+            .ensure("claude", &env.version, |line| {
+                tracing::debug!(line, "login binary fetch");
+            })
+            .await
+            .map_err(|e| EngineError::Failed {
+                message: error_chain(&e),
+            })?;
+        let profile_dir = l.profile.dir.clone();
+        let events = l.events;
+        let mut input = l.input;
+        let cancel = l.cancel;
+        Ok(LoginFlow {
+            task: Box::pin(async move {
+                run_login_flow(
+                    &env,
+                    &binary_dir,
+                    &profile_dir,
+                    &events,
+                    &mut input,
+                    &cancel,
+                )
+                .await
+            }),
+        })
     }
 
-    async fn auth_status(&self, _p: &Profile) -> Result<AuthStatus, EngineError> {
-        Err(unsupported("auth_status"))
+    async fn auth_status(&self, p: &Profile) -> Result<AuthStatus, EngineError> {
+        let path = p.dir.join(CREDENTIALS_FILE);
+        let bytes = match tokio::fs::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(AuthStatus::Unauthenticated);
+            }
+            Err(_) => {
+                return Err(EngineError::Failed {
+                    message: format!("cannot read {}", path.display()),
+                });
+            }
+        };
+        // Only the expiry is parsed; token values never leave the file,
+        // and the parse error is not propagated because serde messages
+        // can quote file content.
+        let Ok(creds) = serde_json::from_slice::<CredentialsFile>(&bytes) else {
+            return Err(EngineError::Failed {
+                message: format!("{} is not valid json", path.display()),
+            });
+        };
+        let Some(oauth) = creds.claude_ai_oauth else {
+            return Ok(AuthStatus::Unauthenticated);
+        };
+        Ok(match oauth.expires_at {
+            Some(expires_at) if expires_at <= now_unix_ms() => AuthStatus::Expired,
+            _ => AuthStatus::Authenticated,
+        })
     }
 
     async fn models(&self) -> Result<Vec<ModelInfo>, EngineError> {
@@ -231,6 +357,305 @@ impl Engine for ClaudeEngine {
 
 fn unsupported(op: &str) -> EngineError {
     EngineError::Unsupported { op: op.to_owned() }
+}
+
+fn login_failed(message: impl Into<String>) -> EngineError {
+    EngineError::Failed {
+        message: message.into(),
+    }
+}
+
+/// The env every claude exec gets: the profile as home, the loopback
+/// proxy bridge, and the disabled autoupdater.
+fn claude_env() -> Vec<(String, String)> {
+    [
+        ("CLAUDE_CONFIG_DIR", "/ctx/profile/claude"),
+        ("HTTP_PROXY", PROXY_URL),
+        ("HTTPS_PROXY", PROXY_URL),
+        ("NO_PROXY", "127.0.0.1,localhost"),
+        ("DISABLE_AUTOUPDATER", "1"),
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+    ]
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .to_vec()
+}
+
+/// Runs one login flow end to end: an egress listener scoped to the
+/// auth domains, a disposable sandbox with the profile and pinned
+/// binary mounted, the interactive `claude auth login` exec, and
+/// unconditional teardown of all three on every path - including a
+/// caller that drops this future mid-flight.
+#[doc(hidden)]
+pub async fn run_login_flow(
+    env: &LoginEnv,
+    binary_dir: &Path,
+    profile_dir: &Path,
+    events: &LoginSink,
+    input: &mut LoginInputs,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, EngineError> {
+    let flow = format!("login-{}", uuid_v4());
+    let run_dir = env.state_dir.join("login").join(&flow);
+    tokio::fs::create_dir_all(&run_dir)
+        .await
+        .map_err(|e| login_failed(format!("cannot create {}: {e}", run_dir.display())))?;
+    // The production socket scheme: a world-connectable proxy socket
+    // confined by an owner-only run dir.
+    let _ = tokio::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).await;
+    let mut guard = FlowCleanup {
+        driver: Arc::clone(&env.driver),
+        proxy: Arc::clone(&env.proxy),
+        flow: flow.clone(),
+        run_dir: run_dir.clone(),
+        sandbox: None,
+        done: false,
+    };
+    let result = {
+        let guard = &mut guard;
+        async move {
+            let policy = EgressPolicy::new(AUTH_DOMAINS.map(str::to_owned));
+            env.proxy
+                .serve_session(&flow, &run_dir, policy)
+                .await
+                .map_err(|e| login_failed(error_chain(&e)))?;
+            let mut spec = SandboxSpec::new(&env.image, &flow, "login");
+            spec.memory_mib = 512;
+            spec.extra_labels
+                .push(("ctx.login".to_owned(), "claude".to_owned()));
+            spec.mounts = vec![
+                BindMount {
+                    host: profile_dir.to_owned(),
+                    container: "/ctx/profile/claude".to_owned(),
+                    mode: MountMode::ReadWrite,
+                },
+                BindMount {
+                    host: binary_dir.to_owned(),
+                    container: "/ctx/engine-bin/claude".to_owned(),
+                    mode: MountMode::ReadOnly,
+                },
+                BindMount {
+                    host: run_dir.clone(),
+                    container: SOCK_MOUNT.to_owned(),
+                    mode: MountMode::ReadWrite,
+                },
+            ];
+            let id = env
+                .driver
+                .create(&spec)
+                .await
+                .map_err(|e| login_failed(error_chain(&e)))?;
+            guard.sandbox = Some(id.clone());
+            login_exec(env, &id, profile_dir, events, input, cancel).await
+        }
+    }
+    .await;
+    guard.settle().await;
+    result
+}
+
+/// A login flow's host footprint, torn down exactly once: the graceful
+/// path awaits [`FlowCleanup::settle`], and a future dropped mid-flight
+/// (an aborted driver task) is caught by `Drop`.
+struct FlowCleanup {
+    driver: Arc<dyn SandboxDriver>,
+    proxy: Arc<EgressProxy>,
+    flow: String,
+    run_dir: PathBuf,
+    sandbox: Option<SandboxId>,
+    done: bool,
+}
+
+impl FlowCleanup {
+    /// The inline teardown: destroys the sandbox, stops the egress
+    /// listener, and removes the run dir, so the flow's result is only
+    /// returned once its footprint is gone. Every step is idempotent,
+    /// so a settle cut off mid-way is finished by `Drop`.
+    async fn settle(mut self) {
+        if let Some(id) = self.sandbox.clone() {
+            let _ = self.driver.destroy(&id).await;
+            self.sandbox = None;
+        }
+        self.proxy.stop_session(&self.flow).await;
+        let _ = tokio::fs::remove_dir_all(&self.run_dir).await;
+        self.done = true;
+    }
+}
+
+impl Drop for FlowCleanup {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        // Synchronous so it survives task abort; the dir holds only the
+        // proxy socket.
+        let _ = std::fs::remove_dir_all(&self.run_dir);
+        let driver = Arc::clone(&self.driver);
+        let proxy = Arc::clone(&self.proxy);
+        let flow = std::mem::take(&mut self.flow);
+        let sandbox = self.sandbox.take();
+        // Detached by necessity: Drop cannot await. Outside a runtime
+        // the process is exiting, and login containers stay discoverable
+        // by their labels.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Some(id) = sandbox {
+                    let _ = driver.destroy(&id).await;
+                }
+                proxy.stop_session(&flow).await;
+            });
+        }
+    }
+}
+
+/// Runs the interactive login process and judges its end: exit 0 with
+/// the credential file present is success, anything else fails with
+/// the last code-free output line as detail.
+async fn login_exec(
+    env: &LoginEnv,
+    id: &SandboxId,
+    profile_dir: &Path,
+    events: &LoginSink,
+    input: &mut LoginInputs,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, EngineError> {
+    let spec = ExecSpec::Sandbox {
+        argv: [BIN, "auth", "login"].map(str::to_owned).to_vec(),
+        env: claude_env(),
+        cwd: None,
+        stdin: None,
+        interactive: true,
+        tty: false,
+    };
+    let mut handle = env
+        .driver
+        .exec(id, &spec)
+        .await
+        .map_err(|e| login_failed(error_chain(&e)))?;
+    let outcome = drive_login_io(handle.as_mut(), events, input, cancel)
+        .await
+        .map_err(|e| login_failed(error_chain(&e)))?;
+    let Some(code) = outcome.exit else {
+        handle.kill().await;
+        return Err(login_failed("login cancelled"));
+    };
+    let authenticated = tokio::fs::try_exists(profile_dir.join(CREDENTIALS_FILE))
+        .await
+        .unwrap_or(false);
+    if code == 0 && authenticated {
+        return Ok(None);
+    }
+    let mut message = format!("claude login failed (exit {code})");
+    if let Some(line) = outcome.last_line {
+        let _ = write!(message, ": {line}");
+    }
+    Err(login_failed(message))
+}
+
+/// How the interactive login process ended.
+struct LoginIoOutcome {
+    /// The exit code; `None` when the flow was cancelled mid-run.
+    exit: Option<i64>,
+    /// The last output line worth reporting: non-empty and free of
+    /// every pasted code.
+    last_line: Option<String>,
+}
+
+/// One step of the interaction loop, decided by whichever side speaks
+/// first.
+enum IoStep {
+    Cancelled,
+    Input(Option<String>),
+    Chunk(Option<ExecChunk>),
+}
+
+/// Drives the login byte streams: scrapes each URL marker line into an
+/// operator prompt, writes each pasted value to the process, and ends
+/// at process EOF or cancellation. Pasted values never appear in the
+/// reported line.
+async fn drive_login_io(
+    handle: &mut dyn ExecHandle,
+    events: &LoginSink,
+    input: &mut LoginInputs,
+    cancel: &CancellationToken,
+) -> Result<LoginIoOutcome, SandboxError> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut last_line = None;
+    let mut submitted: Vec<String> = Vec::new();
+    let mut awaiting = false;
+    loop {
+        let step = tokio::select! {
+            () = cancel.cancelled() => IoStep::Cancelled,
+            value = input.recv(), if awaiting => IoStep::Input(value),
+            chunk = handle.next_chunk() => IoStep::Chunk(chunk?),
+        };
+        match step {
+            // A closed input feed means the caller is gone; that is a
+            // cancellation in all but name.
+            IoStep::Cancelled | IoStep::Input(None) => {
+                return Ok(LoginIoOutcome {
+                    exit: None,
+                    last_line,
+                });
+            }
+            IoStep::Input(Some(code)) => {
+                handle.write_stdin(format!("{code}\n").as_bytes()).await?;
+                submitted.push(code);
+                awaiting = false;
+            }
+            IoStep::Chunk(None) => {
+                let exit = handle.wait().await?;
+                return Ok(LoginIoOutcome {
+                    exit: Some(exit),
+                    last_line,
+                });
+            }
+            IoStep::Chunk(Some(chunk)) => {
+                buf.extend_from_slice(&chunk.bytes);
+                while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = buf.drain(..=pos).collect();
+                    let line = String::from_utf8_lossy(&line);
+                    let line = line.trim();
+                    if let Some(url) = line
+                        .find(URL_MARKER)
+                        .map(|at| &line[at + URL_MARKER.len()..])
+                    {
+                        events
+                            .prompt(LoginPromptDetail {
+                                url: Some(url.trim().to_owned()),
+                                user_code: None,
+                                instructions: LOGIN_INSTRUCTIONS.to_owned(),
+                            })
+                            .await;
+                        awaiting = true;
+                    }
+                    if !line.is_empty() && !submitted.iter().any(|code| line.contains(code)) {
+                        last_line = Some(line.to_owned());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The expiry field of `.credentials.json`, and nothing else.
+#[derive(Deserialize)]
+struct CredentialsFile {
+    #[serde(rename = "claudeAiOauth")]
+    claude_ai_oauth: Option<OauthExpiry>,
+}
+
+#[derive(Deserialize)]
+struct OauthExpiry {
+    /// Expiry as unix milliseconds.
+    #[serde(rename = "expiresAt")]
+    expires_at: Option<i64>,
+}
+
+fn now_unix_ms() -> i64 {
+    let since_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(since_epoch.as_millis()).unwrap_or(i64::MAX)
 }
 
 /// The claude stream-json normalizer; one per turn.

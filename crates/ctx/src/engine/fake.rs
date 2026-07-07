@@ -24,19 +24,40 @@
 //! which plays such a script to stdout: the script rides inline in the
 //! [`SCRIPT_ENV`] environment variable, `#sleep <ms>` lines pause
 //! playback, and a `#exit <code>` line sets the process exit code.
+//!
+//! The login flow is scripted too, armed by
+//! [`FakeEngine::with_login_code`]: it emits one prompt (url
+//! [`LOGIN_URL`], user code [`LOGIN_USER_CODE`]), awaits one input, and
+//! succeeds only on the armed code, writing [`CREDENTIALS_FILE`] into
+//! the profile; a cancelled flow writes [`CANCELLED_FILE`] instead.
+//! Without an armed code, login is unsupported. `auth_status` reports
+//! the profile authenticated iff [`CREDENTIALS_FILE`] exists.
 
 use async_trait::async_trait;
 use serde_json::Value;
 
 use super::{
     AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx, LoginFlow,
-    ModelInfo, Profile, Sandbox, TurnOutcome, TurnParser, TurnSpec, UsageInfo, degraded,
+    LoginPromptDetail, ModelInfo, Profile, Sandbox, TurnOutcome, TurnParser, TurnSpec, UsageInfo,
+    degraded,
 };
 use crate::wire::Event;
 
 /// The environment variable the fake engine CLI reads its inline script
 /// from.
 pub const SCRIPT_ENV: &str = "CTX_FAKE_SCRIPT";
+
+/// The url the fake login prompt carries.
+pub const LOGIN_URL: &str = "https://fake.test/device";
+
+/// The user code the fake login prompt carries.
+pub const LOGIN_USER_CODE: &str = "FAKE-1234";
+
+/// The file a successful fake login writes into the profile.
+pub const CREDENTIALS_FILE: &str = "credentials";
+
+/// The file a cancelled fake login writes into the profile.
+pub const CANCELLED_FILE: &str = "cancelled";
 
 /// The fake engine CLI's binary name.
 const BIN: &str = "ctx-fake-engine";
@@ -45,6 +66,9 @@ const BIN: &str = "ctx-fake-engine";
 #[derive(Debug, Clone)]
 pub struct FakeEngine {
     script: String,
+    /// The value the login flow accepts; `None` leaves login
+    /// unsupported.
+    login_code: Option<String>,
 }
 
 impl FakeEngine {
@@ -52,7 +76,16 @@ impl FakeEngine {
     pub fn new(script: impl Into<String>) -> Self {
         Self {
             script: script.into(),
+            login_code: None,
         }
+    }
+
+    /// Arms the scripted login flow: it succeeds only on this exact
+    /// input.
+    #[must_use]
+    pub fn with_login_code(mut self, code: impl Into<String>) -> Self {
+        self.login_code = Some(code.into());
+        self
     }
 }
 
@@ -77,6 +110,8 @@ impl Engine for FakeEngine {
             env: vec![(SCRIPT_ENV.to_owned(), self.script.clone())],
             cwd: None,
             stdin: None,
+            interactive: false,
+            tty: false,
         }
     }
 
@@ -85,13 +120,58 @@ impl Engine for FakeEngine {
     }
 
     async fn login(&self, l: LoginCtx<'_>) -> Result<LoginFlow, EngineError> {
+        let Some(expected) = self.login_code.clone() else {
+            return Err(EngineError::Unsupported {
+                op: "login".to_owned(),
+            });
+        };
+        let dir = l.profile.dir.clone();
+        let events = l.events;
+        let mut input = l.input;
+        let cancel = l.cancel;
         Ok(LoginFlow {
-            login_id: format!("fake-{}", l.profile.name),
+            task: Box::pin(async move {
+                events
+                    .prompt(LoginPromptDetail {
+                        url: Some(LOGIN_URL.to_owned()),
+                        user_code: Some(LOGIN_USER_CODE.to_owned()),
+                        instructions: "enter the code".to_owned(),
+                    })
+                    .await;
+                let value = tokio::select! {
+                    () = cancel.cancelled() => None,
+                    value = input.recv() => value,
+                };
+                let Some(value) = value else {
+                    let _ = tokio::fs::write(dir.join(CANCELLED_FILE), b"cancelled").await;
+                    return Err(EngineError::Failed {
+                        message: "login cancelled".to_owned(),
+                    });
+                };
+                if value != expected {
+                    return Err(EngineError::Failed {
+                        message: "code rejected".to_owned(),
+                    });
+                }
+                tokio::fs::write(dir.join(CREDENTIALS_FILE), b"ok")
+                    .await
+                    .map_err(|e| EngineError::Failed {
+                        message: format!("cannot write credentials: {e}"),
+                    })?;
+                Ok(Some("logged in".to_owned()))
+            }),
         })
     }
 
-    async fn auth_status(&self, _p: &Profile) -> Result<AuthStatus, EngineError> {
-        Ok(AuthStatus::Authenticated)
+    async fn auth_status(&self, p: &Profile) -> Result<AuthStatus, EngineError> {
+        let present = tokio::fs::try_exists(p.dir.join(CREDENTIALS_FILE))
+            .await
+            .unwrap_or(false);
+        Ok(if present {
+            AuthStatus::Authenticated
+        } else {
+            AuthStatus::Unauthenticated
+        })
     }
 
     async fn models(&self) -> Result<Vec<ModelInfo>, EngineError> {

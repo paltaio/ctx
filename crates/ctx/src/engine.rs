@@ -6,11 +6,15 @@
 //! approvals, caps, and locks.
 
 use std::fmt;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::sandbox::{ExecHandle, SandboxError};
 use crate::wire::{Event, Log};
@@ -86,9 +90,16 @@ pub trait Engine: Send + Sync {
 
     /// Starts a login flow for a profile.
     ///
+    /// This call only validates and prepares; the returned flow's task
+    /// runs the interaction, and the caller spawns it. The task emits
+    /// prompts through `l.events`, reads pasted values from `l.input`,
+    /// and must react to `l.cancel` by tearing down whatever it holds
+    /// (sandboxes included) and returning promptly.
+    ///
     /// # Errors
     ///
-    /// Returns an error when the flow cannot start.
+    /// Returns [`EngineError::Unsupported`] when the engine or method
+    /// has no login flow, and an error when the flow cannot start.
     async fn login(&self, l: LoginCtx<'_>) -> Result<LoginFlow, EngineError>;
 
     /// Reports a profile's authentication state without spending tokens.
@@ -185,9 +196,15 @@ pub enum ExecSpec {
         /// The working directory; the execution environment's default
         /// when `None`.
         cwd: Option<String>,
-        /// Written to the process's stdin, which is then closed; `None`
-        /// leaves stdin empty. Prompts ride here, never argv.
+        /// Written to the process's stdin once started; `None` leaves
+        /// stdin empty. Prompts ride here, never argv. Unless
+        /// `interactive` is set, stdin closes after the payload.
         stdin: Option<String>,
+        /// Keeps stdin open after the payload, fed through
+        /// [`ExecHandle::write_stdin`].
+        interactive: bool,
+        /// Allocates a pseudo-TTY for the process.
+        tty: bool,
     },
     /// A turn the engine runs host-side with no sandbox process, for an
     /// engine that speaks provider APIs directly instead of wrapping a
@@ -286,17 +303,71 @@ pub struct Profile {
     pub dir: PathBuf,
 }
 
-/// What a login flow starts from.
+/// What a login flow starts from and talks through.
 #[derive(Debug)]
 pub struct LoginCtx<'a> {
     pub profile: &'a Profile,
     pub method: &'a str,
+    /// Cancelled when the caller abandons the flow; the flow must then
+    /// tear down and return promptly.
+    pub cancel: CancellationToken,
+    /// Where the flow's prompts go, relayed as `login.prompt` events.
+    pub events: LoginSink,
+    /// Where the caller's `login.input` values arrive.
+    pub input: LoginInputs,
 }
 
 /// A started login flow.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginFlow {
-    pub login_id: String,
+    /// The interaction itself. The caller spawns it; its resolution
+    /// becomes the `login.done` event - `Ok(detail)` for a successful
+    /// login, `Err` for a failed one.
+    pub task: Pin<Box<dyn Future<Output = Result<Option<String>, EngineError>> + Send>>,
+}
+
+/// What one login prompt relays to a human; the caller wraps it in the
+/// wire `login.prompt` envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginPromptDetail {
+    pub url: Option<String>,
+    pub user_code: Option<String>,
+    pub instructions: String,
+}
+
+/// The sending side of a login flow's prompt stream.
+#[derive(Debug, Clone)]
+pub struct LoginSink {
+    tx: mpsc::Sender<LoginPromptDetail>,
+}
+
+impl LoginSink {
+    /// Wraps the sending half of a prompt channel.
+    pub fn new(tx: mpsc::Sender<LoginPromptDetail>) -> Self {
+        Self { tx }
+    }
+
+    /// Emits one prompt; a prompt whose caller is gone is dropped.
+    pub async fn prompt(&self, prompt: LoginPromptDetail) {
+        let _ = self.tx.send(prompt).await;
+    }
+}
+
+/// The receiving side of the caller's `login.input` values.
+#[derive(Debug)]
+pub struct LoginInputs {
+    rx: mpsc::Receiver<String>,
+}
+
+impl LoginInputs {
+    /// Wraps the receiving half of an input channel.
+    pub fn new(rx: mpsc::Receiver<String>) -> Self {
+        Self { rx }
+    }
+
+    /// The next pasted value, or `None` once the caller is gone.
+    pub async fn recv(&mut self) -> Option<String> {
+        self.rx.recv().await
+    }
 }
 
 /// A profile's authentication state.

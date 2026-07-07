@@ -48,6 +48,8 @@ async fn exec(driver: &DockerDriver, id: &SandboxId, argv: &[&str]) -> (i64, Str
         env: vec![("DISABLE_AUTOUPDATER".to_owned(), "1".to_owned())],
         cwd: None,
         stdin: None,
+        interactive: false,
+        tty: false,
     };
     common_exec::run(driver, id, &spec).await
 }

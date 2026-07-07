@@ -1,14 +1,31 @@
-//! The claude adapter seam: turn exec construction and stream-json
-//! normalization over captured CLI streams.
+//! The claude adapter seam: turn exec construction, stream-json
+//! normalization over captured CLI streams, credential-file auth
+//! status, and the scripted login flow.
 
 #![expect(clippy::unwrap_used, clippy::panic, reason = "tests fail loudly")]
 
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
-use ctx::engine::claude::{ClaudeEngine, ClaudeParser, is_uuid};
-use ctx::engine::{Engine, EngineError, ExecSpec, TurnEnd, TurnOutcome, TurnParser, TurnSpec};
+use ctx::egress::proxy::EgressProxy;
+use ctx::engine::claude::{ClaudeEngine, ClaudeParser, LoginEnv, is_uuid, run_login_flow};
+use ctx::engine::{
+    Engine, EngineError, ExecSpec, LoginInputs, LoginSink, TurnEnd, TurnOutcome, TurnParser,
+    TurnSpec,
+};
+use ctx::image::cache::BinaryCache;
+use ctx::sandbox::SandboxDriver;
 use ctx::wire::Event;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+
+#[path = "common/driver.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_driver;
+use common_driver::FakeDriver;
 
 fn fixture_lines(name: &str) -> Vec<String> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -56,6 +73,7 @@ fn sandbox_exec(exec: ExecSpec) -> TurnExec {
         env,
         cwd,
         stdin,
+        ..
     } = exec
     else {
         panic!("claude turns exec in the sandbox");
@@ -665,4 +683,268 @@ fn unknown_tool_names_lowercase() {
         panic!("unexpected events: {events:?}");
     };
     assert_eq!(started.tool, "notebookedit");
+}
+
+fn profile_in(dir: &Path) -> ctx::engine::Profile {
+    ctx::engine::Profile {
+        name: "default".to_owned(),
+        dir: dir.to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn auth_status_reports_a_missing_credentials_file_as_unauthenticated() {
+    let dir = tempfile::tempdir().unwrap();
+    let status = ClaudeEngine::new()
+        .auth_status(&profile_in(dir.path()))
+        .await
+        .unwrap();
+    assert_eq!(status, ctx::engine::AuthStatus::Unauthenticated);
+}
+
+#[tokio::test]
+async fn auth_status_reads_only_the_oauth_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = ClaudeEngine::new();
+    let profile = profile_in(dir.path());
+    let path = dir.path().join(".credentials.json");
+
+    let expired = serde_json::json!({"claudeAiOauth": {
+        "accessToken": "x",
+        "refreshToken": "x",
+        "expiresAt": 1_000,
+        "scopes": ["user:inference"],
+        "subscriptionType": "max",
+        "rateLimitTier": "default",
+    }});
+    fs::write(&path, expired.to_string()).unwrap();
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        ctx::engine::AuthStatus::Expired
+    );
+
+    // Unix ms in 2100.
+    let valid = serde_json::json!({"claudeAiOauth": {
+        "accessToken": "x",
+        "refreshToken": "x",
+        "expiresAt": 4_102_444_800_000_i64,
+    }});
+    fs::write(&path, valid.to_string()).unwrap();
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        ctx::engine::AuthStatus::Authenticated
+    );
+
+    // A file without the oauth blob carries no credentials.
+    fs::write(&path, "{}").unwrap();
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        ctx::engine::AuthStatus::Unauthenticated
+    );
+}
+
+const LOGIN_WAIT: Duration = Duration::from_secs(5);
+
+/// A scripted `auth login`: first URL, a rejected code, a fresh URL, an
+/// accepted code, clean exit.
+const LOGIN_SCRIPT_RETRY: &str = "If the browser didn't open, visit: https://claude.com/oauth/1\n\
+    #stdin\n\
+    Invalid code. Please make sure the full code was copied.\n\
+    If the browser didn't open, visit: https://claude.com/oauth/2\n\
+    #stdin\n\
+    #exit 0\n";
+
+/// A scripted `auth login` that rejects the code and exits nonzero.
+const LOGIN_SCRIPT_FAIL: &str = "If the browser didn't open, visit: https://claude.com/oauth/1\n\
+    #stdin\n\
+    Invalid code. Please make sure the full code was copied.\n\
+    #exit 1\n";
+
+/// A scripted `auth login` that blocks on the code forever.
+const LOGIN_SCRIPT_HANG: &str = "If the browser didn't open, visit: https://claude.com/oauth/1\n\
+    #stdin\n\
+    #exit 0\n";
+
+fn login_env(driver: Arc<dyn SandboxDriver>, state: &Path) -> LoginEnv {
+    LoginEnv {
+        driver,
+        image: "ctx-sandbox:test".to_owned(),
+        binaries: Arc::new(BinaryCache::new(state)),
+        version: "0".to_owned(),
+        proxy: Arc::new(EgressProxy::new()),
+        state_dir: state.to_owned(),
+    }
+}
+
+/// A scripted flow's fixed pieces: driver, state dir, profile dir, and
+/// the operator-side channel ends.
+struct LoginRig {
+    state: tempfile::TempDir,
+    profile: std::path::PathBuf,
+    driver: Arc<FakeDriver>,
+    env: LoginEnv,
+    prompts: mpsc::Receiver<ctx::engine::LoginPromptDetail>,
+    sink: LoginSink,
+    input_tx: mpsc::Sender<String>,
+    inputs: LoginInputs,
+    cancel: CancellationToken,
+}
+
+fn login_rig(script: &str) -> LoginRig {
+    let state = tempfile::tempdir().unwrap();
+    let profile = state.path().join("profile");
+    fs::create_dir_all(&profile).unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    driver.set_login_script(script);
+    let env = login_env(Arc::clone(&driver) as Arc<dyn SandboxDriver>, state.path());
+    let (prompt_tx, prompts) = mpsc::channel(4);
+    let (input_tx, input_rx) = mpsc::channel(4);
+    LoginRig {
+        state,
+        profile,
+        driver,
+        env,
+        prompts,
+        sink: LoginSink::new(prompt_tx),
+        input_tx,
+        inputs: LoginInputs::new(input_rx),
+        cancel: CancellationToken::new(),
+    }
+}
+
+/// The flow's per-run directory tree is gone once the flow returns.
+fn assert_run_dir_cleaned(state: &Path) {
+    let leftover = fs::read_dir(state.join("login")).map(Iterator::count);
+    assert_eq!(leftover.unwrap_or(0), 0, "the login run dir leaked");
+}
+
+#[tokio::test]
+async fn a_login_flow_prompts_per_url_and_succeeds_on_credentials() {
+    let mut rig = login_rig(LOGIN_SCRIPT_RETRY);
+    // The scripted stand-in cannot write into the profile itself; the
+    // pre-created file stands for the CLI's success artifact.
+    fs::write(rig.profile.join(".credentials.json"), b"{\"k\":\"x\"}").unwrap();
+
+    let flow = run_login_flow(
+        &rig.env,
+        Path::new("/nonexistent-bin"),
+        &rig.profile,
+        &rig.sink,
+        &mut rig.inputs,
+        &rig.cancel,
+    );
+    let feeder = async {
+        let first = timeout(LOGIN_WAIT, rig.prompts.recv())
+            .await
+            .expect("a first prompt in time")
+            .expect("a first prompt");
+        assert_eq!(first.url.as_deref(), Some("https://claude.com/oauth/1"));
+        assert!(!first.instructions.is_empty());
+        rig.input_tx.send("wrong-code".to_owned()).await.unwrap();
+        let second = timeout(LOGIN_WAIT, rig.prompts.recv())
+            .await
+            .expect("a retry prompt in time")
+            .expect("a retry prompt");
+        assert_eq!(second.url.as_deref(), Some("https://claude.com/oauth/2"));
+        rig.input_tx.send("right-code".to_owned()).await.unwrap();
+    };
+    let (result, ()) = tokio::join!(flow, feeder);
+    assert_eq!(result.unwrap(), None);
+    assert_eq!(rig.driver.destroyed_ids().len(), 1, "the sandbox leaked");
+    assert_run_dir_cleaned(rig.state.path());
+}
+
+#[tokio::test]
+async fn a_login_exit_without_credentials_fails_with_a_code_free_detail() {
+    let mut rig = login_rig(LOGIN_SCRIPT_FAIL);
+
+    let flow = run_login_flow(
+        &rig.env,
+        Path::new("/nonexistent-bin"),
+        &rig.profile,
+        &rig.sink,
+        &mut rig.inputs,
+        &rig.cancel,
+    );
+    let feeder = async {
+        let _ = timeout(LOGIN_WAIT, rig.prompts.recv())
+            .await
+            .expect("a prompt in time")
+            .expect("a prompt");
+        rig.input_tx.send("secret-code".to_owned()).await.unwrap();
+    };
+    let (result, ()) = tokio::join!(flow, feeder);
+    let Err(EngineError::Failed { message }) = result else {
+        panic!("expected a failed login, got {result:?}");
+    };
+    assert!(message.contains("exit 1"), "detail: {message}");
+    assert!(message.contains("Invalid code"), "detail: {message}");
+    assert!(
+        !message.contains("secret-code"),
+        "the pasted code leaked into the detail: {message}"
+    );
+    assert_eq!(rig.driver.destroyed_ids().len(), 1, "the sandbox leaked");
+    assert_run_dir_cleaned(rig.state.path());
+}
+
+#[tokio::test]
+async fn a_cancelled_login_flow_destroys_its_sandbox() {
+    let mut rig = login_rig(LOGIN_SCRIPT_HANG);
+
+    let flow = run_login_flow(
+        &rig.env,
+        Path::new("/nonexistent-bin"),
+        &rig.profile,
+        &rig.sink,
+        &mut rig.inputs,
+        &rig.cancel,
+    );
+    let feeder = async {
+        let _ = timeout(LOGIN_WAIT, rig.prompts.recv())
+            .await
+            .expect("a prompt in time")
+            .expect("a prompt");
+        rig.cancel.cancel();
+    };
+    let (result, ()) = tokio::join!(flow, feeder);
+    let Err(EngineError::Failed { message }) = result else {
+        panic!("expected a cancelled login, got {result:?}");
+    };
+    assert!(message.contains("cancelled"), "detail: {message}");
+    assert_eq!(rig.driver.destroyed_ids().len(), 1, "the sandbox leaked");
+    assert_run_dir_cleaned(rig.state.path());
+}
+
+#[tokio::test]
+async fn a_dropped_login_flow_still_cleans_up() {
+    let mut rig = login_rig(LOGIN_SCRIPT_HANG);
+
+    let mut flow = Box::pin(run_login_flow(
+        &rig.env,
+        Path::new("/nonexistent-bin"),
+        &rig.profile,
+        &rig.sink,
+        &mut rig.inputs,
+        &rig.cancel,
+    ));
+    let prompt = tokio::select! {
+        prompt = timeout(LOGIN_WAIT, rig.prompts.recv()) => {
+            prompt.expect("a prompt in time").expect("a prompt")
+        }
+        result = flow.as_mut() => panic!("the flow ended early: {result:?}"),
+    };
+    assert!(prompt.url.is_some());
+
+    // An aborted driver task drops the flow future mid-run; the host
+    // footprint must still go away.
+    drop(flow);
+    assert_run_dir_cleaned(rig.state.path());
+    let deadline = tokio::time::Instant::now() + LOGIN_WAIT;
+    while rig.driver.destroyed_ids().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the sandbox was never destroyed"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }

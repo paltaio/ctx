@@ -30,6 +30,8 @@ pub enum SandboxError {
     Detached,
     #[error("exec exit code unavailable")]
     NoExitCode,
+    #[error("exec has no writable stdin")]
+    NoStdin,
     #[error("no sandbox for session {sid}")]
     NoSandbox { sid: String },
     #[error("sandbox provisioning failed: {detail}")]
@@ -163,8 +165,21 @@ pub trait ExecHandle: Send {
     /// Returns an error when reading the stream fails.
     async fn next_chunk(&mut self) -> Result<Option<ExecChunk>, SandboxError>;
 
-    /// Waits for the process to exit and returns its exit code. Unread
-    /// output is drained and discarded.
+    /// Writes more bytes to an interactive exec's stdin. The write only
+    /// queues, so a slow process never blocks the caller's reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the exec is not interactive or its stdin
+    /// is gone.
+    async fn write_stdin(&mut self, bytes: &[u8]) -> Result<(), SandboxError> {
+        let _ = bytes;
+        Err(SandboxError::NoStdin)
+    }
+
+    /// Waits for the process to exit and returns its exit code. An
+    /// interactive exec's stdin is closed first, so a process reading
+    /// it sees EOF. Unread output is drained and discarded.
     ///
     /// # Errors
     ///

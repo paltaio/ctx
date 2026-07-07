@@ -163,6 +163,8 @@ impl SandboxRegistry {
             env: Vec::new(),
             cwd: None,
             stdin: None,
+            interactive: false,
+            tty: false,
         };
         let mut handle = self.driver.exec(&id, &spec).await?;
         handle.wait().await?;

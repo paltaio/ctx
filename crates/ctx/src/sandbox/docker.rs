@@ -16,6 +16,7 @@ use bollard::query_parameters::{
 };
 use futures_util::{Stream, StreamExt};
 use tokio::io::AsyncWriteExt;
+use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep};
 
 use super::{
@@ -36,6 +37,9 @@ const PID_WAIT: Duration = Duration::from_secs(5);
 
 /// The non-root uid every sandbox process runs as.
 const SANDBOX_USER: &str = "1000";
+
+/// How many stdin writes may queue on an interactive exec.
+const STDIN_QUEUE: usize = 16;
 
 /// Drives sandboxes through the Docker Engine API.
 pub struct DockerDriver {
@@ -106,17 +110,38 @@ impl SandboxDriver for DockerDriver {
         // Written concurrently with the output reads: a process that
         // emits output before draining its stdin must not stall the
         // stream. Shutting the writer down closes the exec's stdin.
-        let writer = stdin_payload(e).map(|payload| {
-            tokio::spawn(async move {
-                let _ = input.write_all(payload.as_bytes()).await;
+        let payload = stdin_payload(e);
+        let mut stdin_tx = None;
+        let writer = if is_interactive(e) {
+            let (tx, mut rx) = mpsc::channel::<Vec<u8>>(STDIN_QUEUE);
+            if let Some(payload) = payload {
+                // The queue is fresh, so this first send cannot block.
+                let _ = tx.send(payload.into_bytes()).await;
+            }
+            stdin_tx = Some(tx);
+            Some(tokio::spawn(async move {
+                while let Some(bytes) = rx.recv().await {
+                    if input.write_all(&bytes).await.is_err() {
+                        break;
+                    }
+                    let _ = input.flush().await;
+                }
                 let _ = input.shutdown().await;
+            }))
+        } else {
+            payload.map(|payload| {
+                tokio::spawn(async move {
+                    let _ = input.write_all(payload.as_bytes()).await;
+                    let _ = input.shutdown().await;
+                })
             })
-        });
+        };
         Ok(Box::new(DockerExec {
             docker: self.docker.clone(),
             exec_id: exec.id,
             output,
             writer,
+            stdin_tx,
         }))
     }
 
@@ -193,6 +218,8 @@ fn exec_config(spec: &ExecSpec) -> Result<ExecConfig, SandboxError> {
         env,
         cwd,
         stdin,
+        interactive,
+        tty,
     } = spec
     else {
         return Err(SandboxError::NoProcess);
@@ -201,9 +228,10 @@ fn exec_config(spec: &ExecSpec) -> Result<ExecConfig, SandboxError> {
         return Err(SandboxError::NoProcess);
     }
     Ok(ExecConfig {
-        attach_stdin: stdin.is_some().then_some(true),
+        attach_stdin: (stdin.is_some() || *interactive).then_some(true),
         attach_stdout: Some(true),
         attach_stderr: Some(true),
+        tty: (*tty).then_some(true),
         cmd: Some(argv.clone()),
         env: Some(env.iter().map(|(k, v)| format!("{k}={v}")).collect()),
         working_dir: cwd.clone(),
@@ -219,6 +247,17 @@ fn stdin_payload(spec: &ExecSpec) -> Option<String> {
     }
 }
 
+/// Whether a spec asks for an open, writable stdin.
+fn is_interactive(spec: &ExecSpec) -> bool {
+    matches!(
+        spec,
+        ExecSpec::Sandbox {
+            interactive: true,
+            ..
+        }
+    )
+}
+
 fn force_remove() -> bollard::query_parameters::RemoveContainerOptions {
     RemoveContainerOptionsBuilder::default().force(true).build()
 }
@@ -230,8 +269,11 @@ struct DockerExec {
     exec_id: String,
     output: Pin<Box<dyn Stream<Item = Result<LogOutput, bollard::errors::Error>> + Send>>,
     /// The stdin writer; it ends on its own once the payload is written
-    /// or the exec stream closes.
+    /// (interactive: once the write queue closes) or the exec stream
+    /// closes.
     writer: Option<tokio::task::JoinHandle<()>>,
+    /// The interactive write queue; dropping it closes the exec's stdin.
+    stdin_tx: Option<mpsc::Sender<Vec<u8>>>,
 }
 
 /// The exec process's pid while it runs, in the daemon host's pid
@@ -288,7 +330,19 @@ impl ExecHandle for DockerExec {
         }
     }
 
+    async fn write_stdin(&mut self, bytes: &[u8]) -> Result<(), SandboxError> {
+        let Some(tx) = &self.stdin_tx else {
+            return Err(SandboxError::NoStdin);
+        };
+        tx.send(bytes.to_vec())
+            .await
+            .map_err(|_| SandboxError::NoStdin)
+    }
+
     async fn wait(&mut self) -> Result<i64, SandboxError> {
+        // Close an interactive stdin first: a process blocked on it
+        // would otherwise never exit, and the writer never end.
+        drop(self.stdin_tx.take());
         while self.next_chunk().await?.is_some() {}
         if let Some(writer) = self.writer.take() {
             let _ = writer.await;
@@ -306,6 +360,7 @@ impl ExecHandle for DockerExec {
     // the daemon host's pid namespace and belongs to the same uid the exec
     // runs as, so a driver on that host signals it directly.
     async fn kill(&mut self) {
+        drop(self.stdin_tx.take());
         if let Some(writer) = self.writer.take() {
             writer.abort();
         }
@@ -406,11 +461,14 @@ mod tests {
             env: vec![("CTX_AGENT".to_owned(), "tok-1".to_owned())],
             cwd: Some("/workspace".to_owned()),
             stdin: None,
+            interactive: false,
+            tty: false,
         })
         .expect("a sandbox spec should translate");
         assert_eq!(config.attach_stdin, None);
         assert_eq!(config.attach_stdout, Some(true));
         assert_eq!(config.attach_stderr, Some(true));
+        assert_eq!(config.tty, None);
         assert_eq!(config.cmd, Some(vec!["claude".to_owned(), "-p".to_owned()]));
         assert_eq!(config.env, Some(vec!["CTX_AGENT=tok-1".to_owned()]));
         assert_eq!(config.working_dir.as_deref(), Some("/workspace"));
@@ -423,9 +481,26 @@ mod tests {
             env: vec![],
             cwd: None,
             stdin: Some("count the machines".to_owned()),
+            interactive: false,
+            tty: false,
         })
         .expect("a sandbox spec should translate");
         assert_eq!(config.attach_stdin, Some(true));
+    }
+
+    #[test]
+    fn an_interactive_exec_attaches_stdin_and_a_tty_when_asked() {
+        let config = exec_config(&ExecSpec::Sandbox {
+            argv: vec!["claude".to_owned(), "login".to_owned()],
+            env: vec![],
+            cwd: None,
+            stdin: None,
+            interactive: true,
+            tty: true,
+        })
+        .expect("a sandbox spec should translate");
+        assert_eq!(config.attach_stdin, Some(true));
+        assert_eq!(config.tty, Some(true));
     }
 
     #[test]
@@ -440,6 +515,8 @@ mod tests {
                 env: vec![],
                 cwd: None,
                 stdin: None,
+                interactive: false,
+                tty: false,
             }),
             Err(SandboxError::NoProcess)
         ));

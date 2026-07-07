@@ -43,6 +43,8 @@ fn sh(script: &str) -> ExecSpec {
         env: vec![],
         cwd: None,
         stdin: None,
+        interactive: false,
+        tty: false,
     }
 }
 
@@ -102,6 +104,8 @@ async fn an_exec_carries_its_env_and_working_dir() {
             env: vec![("CTX_AGENT".to_owned(), "tok-1".to_owned())],
             cwd: Some("/tmp".to_owned()),
             stdin: None,
+            interactive: false,
+            tty: false,
         };
         let mut handle = driver
             .exec(&id, &spec)
@@ -123,6 +127,8 @@ async fn an_exec_receives_its_stdin_payload_and_sees_eof() {
             env: vec![],
             cwd: None,
             stdin: Some("fed on stdin".to_owned()),
+            interactive: false,
+            tty: false,
         };
         let mut handle = driver
             .exec(&id, &spec)
@@ -132,6 +138,43 @@ async fn an_exec_receives_its_stdin_payload_and_sees_eof() {
         // payload arrived and the writer's shutdown closed stdin.
         let (stdout, _) = drain(handle.as_mut()).await;
         assert_eq!(stdout, b"fed on stdin");
+        assert_eq!(handle.wait().await.expect("the exit code should report"), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon"]
+async fn an_interactive_exec_accepts_stdin_writes_until_wait_closes_it() {
+    with_sandbox(|driver, id| async move {
+        let spec = ExecSpec::Sandbox {
+            argv: vec!["cat".to_owned()],
+            env: vec![],
+            cwd: None,
+            stdin: Some("first ".to_owned()),
+            interactive: true,
+            tty: false,
+        };
+        let mut handle = driver
+            .exec(&id, &spec)
+            .await
+            .expect("the exec should start");
+        handle
+            .write_stdin(b"second")
+            .await
+            .expect("an interactive stdin should accept writes");
+        let expected = b"first second";
+        let mut seen = Vec::new();
+        while seen.len() < expected.len() {
+            let chunk = handle
+                .next_chunk()
+                .await
+                .expect("the stream should read")
+                .expect("output should arrive before EOF");
+            seen.extend(chunk.bytes);
+        }
+        assert_eq!(seen, expected);
+        // wait closes the interactive stdin, so cat sees EOF and exits.
         assert_eq!(handle.wait().await.expect("the exit code should report"), 0);
     })
     .await;

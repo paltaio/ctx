@@ -109,6 +109,7 @@ impl ProcessRunner for LocalProcessRunner {
             env,
             cwd,
             stdin,
+            ..
         } = spec
         else {
             return Err(ProcessError::NoProcess);

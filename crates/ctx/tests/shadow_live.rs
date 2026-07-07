@@ -87,6 +87,8 @@ fn claude_exec(session_id: &str) -> ExecSpec {
             .collect(),
         cwd: Some("/workspace".to_owned()),
         stdin: Some(PROMPT.to_owned()),
+        interactive: false,
+        tty: false,
     }
 }
 

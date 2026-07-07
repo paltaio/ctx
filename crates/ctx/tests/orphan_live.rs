@@ -98,6 +98,8 @@ async fn cmdlines(driver: &DockerDriver, sandbox: &SandboxId) -> String {
         env: vec![],
         cwd: None,
         stdin: None,
+        interactive: false,
+        tty: false,
     };
     let (code, stdout, stderr) = run(driver, sandbox, &spec).await;
     assert_eq!(code, 0, "process listing failed: {stderr}");

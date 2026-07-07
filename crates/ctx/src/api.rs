@@ -16,7 +16,7 @@ use tokio_util::task::TaskTracker;
 use crate::config::{Config, SandboxConfig, SessionDefaults};
 use crate::egress::proxy::{EgressProxy, ProxyError};
 use crate::engine::Engine;
-use crate::engine::claude::ClaudeEngine;
+use crate::engine::claude::{ClaudeEngine, LoginEnv};
 use crate::harness::{AnswerError, HarnessConfig, HarnessError, HarnessServer};
 use crate::image::cache::{BinaryCache, FetchError, resolved_pins};
 use crate::profiles::{self, ProfileError};
@@ -165,11 +165,23 @@ impl CtxBuilder {
             Arc::new(SessionSandboxRunner::new(Arc::clone(&registry))),
             manager_config,
         ));
+        let proxy = Arc::new(EgressProxy::new());
         let claude_windows = engine_configs
             .get("claude")
             .map(|e| e.windows.clone())
             .unwrap_or_default();
-        manager.register_engine(Arc::new(ClaudeEngine::with_windows(claude_windows)));
+        let mut claude = ClaudeEngine::with_windows(claude_windows);
+        if let Some(version) = pins.get("claude") {
+            claude = claude.with_login(LoginEnv {
+                driver: Arc::clone(&driver),
+                image: sandbox.image.clone(),
+                binaries: Arc::clone(&binaries),
+                version: version.clone(),
+                proxy: Arc::clone(&proxy),
+                state_dir: state_dir.clone(),
+            });
+        }
+        manager.register_engine(Arc::new(claude));
         for engine in self.engines {
             manager.register_engine(engine);
         }
@@ -193,7 +205,7 @@ impl CtxBuilder {
                 manager,
                 registry,
                 harness,
-                proxy: Arc::new(EgressProxy::new()),
+                proxy,
                 defaults,
                 handlers: Arc::new(Mutex::new(HashMap::new())),
                 dispatchers: Mutex::new(HashMap::new()),

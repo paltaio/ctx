@@ -146,6 +146,8 @@ pub(crate) fn bridge_wait_exec() -> ExecSpec {
         env: vec![],
         cwd: None,
         stdin: None,
+        interactive: false,
+        tty: false,
     }
 }
 

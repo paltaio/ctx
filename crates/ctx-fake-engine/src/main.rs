@@ -3,14 +3,15 @@
 //!
 //! The script comes from a path argument, or inline from the
 //! `CTX_FAKE_SCRIPT` environment variable when no path is given. A
-//! `#sleep <ms>` line pauses playback and a `#exit <code>` line sets the
-//! process exit code; every other line is written to stdout verbatim. A
-//! `--resume <id>` argument is accepted and ignored, so resume invocations
-//! play their script the same way first turns do.
+//! `#sleep <ms>` line pauses playback, a `#exit <code>` line sets the
+//! process exit code, and a `#stdin` line reads one line from stdin and
+//! echoes it to stdout; every other line is written to stdout verbatim.
+//! A `--resume <id>` argument is accepted and ignored, so resume
+//! invocations play their script the same way first turns do.
 
 #![expect(clippy::print_stderr, reason = "CLI diagnostics go to stderr")]
 
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 use std::{env, fs, thread};
@@ -57,6 +58,14 @@ fn run() -> Result<ExitCode, String> {
                 .parse()
                 .map_err(|_| format!("bad sleep directive {line:?}"))?;
             thread::sleep(Duration::from_millis(ms));
+        } else if line == "#stdin" {
+            let mut echo = String::new();
+            io::stdin()
+                .lock()
+                .read_line(&mut echo)
+                .map_err(|e| format!("stdin: {e}"))?;
+            write!(stdout, "{echo}").map_err(|e| format!("stdout: {e}"))?;
+            stdout.flush().map_err(|e| format!("stdout: {e}"))?;
         } else if let Some(code) = line.strip_prefix("#exit ") {
             let code: u8 = code
                 .trim()

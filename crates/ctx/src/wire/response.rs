@@ -45,6 +45,37 @@ pub struct SessionAttachOk {
     pub last_seq: u64,
 }
 
+/// Successful `engine.login`: the flow id the `login.prompt` and
+/// `login.done` events carry as their `sid`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineLoginOk {
+    pub login_id: String,
+}
+
+/// Successful `engine.status`: one row per inspected profile - the
+/// named one, or every materialized profile of the engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineStatusOk {
+    pub engine: String,
+    pub profiles: Vec<ProfileAuth>,
+}
+
+/// One profile's authentication state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileAuth {
+    pub name: String,
+    pub status: ProfileAuthState,
+}
+
+/// The authentication states `engine.status` reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProfileAuthState {
+    Authenticated,
+    Unauthenticated,
+    Expired,
+}
+
 /// Successful `profile.list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileListOk {
