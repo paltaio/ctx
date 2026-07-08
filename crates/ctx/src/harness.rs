@@ -425,8 +425,17 @@ impl HarnessServer {
             self.approvals().remove(&id);
             return Gate::Failed(session_err(&e));
         }
-        let window = self.window(policy.block_s);
-        let answered = match tokio::time::timeout(window, rx.wait_for(Option::is_some)).await {
+        // The deny_after clock is anchored at the request and spans the
+        // blocking window and the detached wait alike.
+        let requested = Instant::now();
+        let deny_after_deadline = policy.deny_after_s.map(|s| requested + self.window(s));
+        let block_deadline = requested + self.window(policy.block_s);
+        // Block until the earlier of the block window and the deny_after
+        // ceiling.
+        let wait_deadline = deny_after_deadline.map_or(block_deadline, |d| d.min(block_deadline));
+        let answered = match tokio::time::timeout_at(wait_deadline, rx.wait_for(Option::is_some))
+            .await
+        {
             Ok(Ok(verdict)) => Some(verdict.clone().expect("waited for an answer")),
             Ok(Err(_)) => {
                 return Gate::Failed(Response::err(ErrorCode::Internal, "approval state dropped"));
@@ -436,34 +445,21 @@ impl HarnessServer {
         if let Some(verdict) = answered {
             return self.settle_approval(sid, &id, &verdict).await;
         }
+        // The deny_after ceiling lapsed inside (or at the end of) the
+        // blocking window: resolve as the standard timeout deny here, even
+        // under `wait`.
+        if deny_after_deadline.is_some_and(|d| d <= block_deadline) {
+            let verdict = self.claim_timeout_deny(&id);
+            return self.settle_approval(sid, &id, &verdict).await;
+        }
         match policy.on_timeout {
             ApprovalTimeout::Deny => {
-                let deny = Verdict {
-                    allow: false,
-                    reason: Some("approval timed out".to_owned()),
-                };
-                // Claim the deny so any later answer is stale; if an
-                // answer raced the window's end, it wins instead.
-                let verdict = {
-                    let approvals = self.approvals();
-                    match approvals.get(&id) {
-                        Some(approval) if approval.tx.borrow().is_none() => {
-                            approval.tx.send_replace(Some(deny.clone()));
-                            deny
-                        }
-                        Some(approval) => approval
-                            .tx
-                            .borrow()
-                            .clone()
-                            .expect("checked to be answered"),
-                        None => deny,
-                    }
-                };
+                let verdict = self.claim_timeout_deny(&id);
                 self.settle_approval(sid, &id, &verdict).await
             }
             ApprovalTimeout::Wait => {
                 if self.manager.detach_pending(sid, &id).await.is_ok() {
-                    self.spawn_approval_waiter(sid, &id, rx, action);
+                    self.spawn_approval_waiter(sid, &id, rx, action, deny_after_deadline);
                     Gate::Detached { id }
                 } else {
                     // The pending is already gone: an answer raced the
@@ -476,6 +472,30 @@ impl HarnessServer {
                     }
                 }
             }
+        }
+    }
+
+    /// Claims the standard timeout deny for an approval under the approvals
+    /// lock: if the watch is still unanswered this records the deny, making
+    /// any later answer stale; if an answer raced in, that answer wins
+    /// instead. Returns the winning verdict.
+    fn claim_timeout_deny(&self, id: &str) -> Verdict {
+        let deny = Verdict {
+            allow: false,
+            reason: Some("approval timed out".to_owned()),
+        };
+        let approvals = self.approvals();
+        match approvals.get(id) {
+            Some(approval) if approval.tx.borrow().is_none() => {
+                approval.tx.send_replace(Some(deny.clone()));
+                deny
+            }
+            Some(approval) => approval
+                .tx
+                .borrow()
+                .clone()
+                .expect("checked to be answered"),
+            None => deny,
         }
     }
 
@@ -494,18 +514,27 @@ impl HarnessServer {
     }
 
     /// Awaits a detached approval's answer, runs or denies the operation,
-    /// and resolves the pending wait so the outcome is injected.
+    /// and resolves the pending wait so the outcome is injected. A
+    /// `deadline` is the `deny_after_s` ceiling: when it passes with no
+    /// answer the waiter claims the standard timeout deny and injects it;
+    /// absent, the waiter holds open indefinitely.
     fn spawn_approval_waiter(
         self: &Arc<Self>,
         sid: &str,
         id: &str,
         mut rx: watch::Receiver<Option<Verdict>>,
         action: ApprovalAction,
+        deadline: Option<Instant>,
     ) {
         let server = Arc::clone(self);
         let sid = sid.to_owned();
         let id = id.to_owned();
         self.tasks.spawn(async move {
+            // With no deadline this yields `Ready(None)`, which the `Some(())`
+            // arm pattern rejects, so the ceiling arm stays disabled and the
+            // waiter holds open until an answer or cancellation.
+            let deny_after =
+                futures_util::future::OptionFuture::from(deadline.map(tokio::time::sleep_until));
             let verdict = tokio::select! {
                 biased;
                 () = server.cancel.cancelled() => return,
@@ -513,6 +542,7 @@ impl HarnessServer {
                     Ok(verdict) => verdict.clone().expect("waited for an answer"),
                     Err(_) => return,
                 },
+                Some(()) = deny_after => server.claim_timeout_deny(&id),
             };
             let outcome = if verdict.allow {
                 action().await

@@ -74,6 +74,16 @@ fn approval_policy(block_s: u64, on_timeout: ApprovalTimeout, ops: &[&str]) -> A
     ApprovalPolicy {
         block_s,
         on_timeout,
+        deny_after_s: None,
+        ops: ask_ops(ops),
+    }
+}
+
+fn approval_deny_after(block_s: u64, deny_after_s: u64, ops: &[&str]) -> ApprovalPolicy {
+    ApprovalPolicy {
+        block_s,
+        on_timeout: ApprovalTimeout::Wait,
+        deny_after_s: Some(deny_after_s),
         ops: ask_ops(ops),
     }
 }
@@ -1163,6 +1173,204 @@ async fn a_duplicate_approval_answer_is_stale_and_an_unknown_id_is_not_found() {
 
     let response = spawn.await.unwrap();
     assert!(is_ok(&response), "the first answer stands: {response}");
+}
+
+#[tokio::test]
+async fn deny_after_shorter_than_the_block_window_denies_in_window() {
+    let mut spec = create_spec("early ceiling");
+    // A wide block window the deny_after ceiling lapses well inside of.
+    spec.policies = policies(|p| {
+        p.approval = Some(approval_deny_after(1000, 2, &["spawn"]));
+    });
+    let rig = rig(&[long_turn()]);
+    let (sid, socket, token) = rig.start(spec).await;
+
+    // The helper blocks; the deny_after ceiling lapses inside the window,
+    // so the gate resolves as the standard timeout deny on this connection
+    // even though the policy is `wait`.
+    let response = call(
+        socket,
+        request("spawn", &token, json!({"engine": "fake", "prompt": "x"})),
+    )
+    .await;
+    assert_eq!(err_code(&response), "denied");
+    assert_eq!(err_message(&response), "denied: approval timed out");
+
+    // A later answer is stale: the deny claimed the approval first.
+    let events = decode(&rig.store.events_after(&sid, 0).unwrap());
+    let approval = approval_requests(&events).pop().unwrap();
+    let err = rig
+        .harness
+        .answer_approval(&approval.approval_id, true, None)
+        .unwrap_err();
+    assert!(matches!(err, AnswerError::Stale { .. }), "got {err:?}");
+}
+
+#[tokio::test]
+async fn deny_after_outliving_the_block_window_injects_the_denial() {
+    let mut spec = create_spec("late ceiling");
+    // A narrow block window that detaches, and a deny_after ceiling that
+    // lapses after it.
+    spec.policies = policies(|p| {
+        p.approval = Some(approval_deny_after(1, 8, &["spawn"]));
+    });
+    let rig = rig(&[
+        lines(&[sleep_line(500), final_line("asked"), EXIT_OK.to_owned()]),
+        lines(&[final_line("resumed"), EXIT_OK.to_owned()]),
+    ]);
+    let (sid, socket, token) = rig.start(spec).await;
+
+    let response = call(
+        socket.clone(),
+        request(
+            "spawn",
+            &token,
+            json!({"engine": "fake", "prompt": "help out"}),
+        ),
+    )
+    .await;
+    assert!(is_ok(&response), "got {response}");
+    let id = response["detached"].as_str().unwrap().to_owned();
+
+    // After the detach the ceiling lapses: the approval resolves as the
+    // standard timeout deny and the denial is injected as the next turn.
+    // No agent is spawned, so only the root's two turns run.
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(
+        specs[1].prompt,
+        format!("Answer to approval {id}: denied: approval timed out")
+    );
+
+    // A later answer is stale: the deny_after claimed the approval first.
+    let err = rig.harness.answer_approval(&id, true, None).unwrap_err();
+    assert!(matches!(err, AnswerError::Stale { .. }), "got {err:?}");
+}
+
+#[tokio::test]
+async fn an_answer_before_the_deny_after_wins_and_runs_the_operation() {
+    let mut spec = create_spec("answered before ceiling");
+    // Detach quickly, with a far-off deny_after the answer beats.
+    spec.policies = policies(|p| {
+        p.approval = Some(approval_deny_after(1, 1000, &["spawn"]));
+    });
+    let rig = rig(&[
+        lines(&[sleep_line(500), final_line("asked"), EXIT_OK.to_owned()]),
+        long_turn(),
+        lines(&[final_line("resumed"), EXIT_OK.to_owned()]),
+    ]);
+    let (sid, socket, token) = rig.start(spec).await;
+
+    let response = call(
+        socket.clone(),
+        request(
+            "spawn",
+            &token,
+            json!({"engine": "fake", "model": "fake-1", "prompt": "help out"}),
+        ),
+    )
+    .await;
+    assert!(is_ok(&response), "got {response}");
+    let id = response["detached"].as_str().unwrap().to_owned();
+
+    wait_state(&rig.store, &sid, SessionState::Suspended).await;
+    rig.harness.answer_approval(&id, true, None).unwrap();
+
+    // The answer beats the deny_after: the spawn runs and its outcome, not a
+    // denial, resumes the root agent.
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentStarted(a) if a.agent_id == "a2"))
+    })
+    .await;
+    wait_until(&rig.store, &sid, |_| rig.engine.specs().len() == 3).await;
+    assert_eq!(
+        rig.engine.specs()[2].prompt,
+        format!("Answer to approval {id}: spawned agent a2")
+    );
+}
+
+#[tokio::test]
+async fn an_approval_without_a_deny_after_waits_forever() {
+    let mut spec = create_spec("no ceiling");
+    // A narrow block window under wait, and no deny_after at all.
+    spec.policies = policies(|p| {
+        p.approval = Some(approval_policy(1, ApprovalTimeout::Wait, &["spawn"]));
+    });
+    let rig = rig(&[
+        lines(&[sleep_line(300), final_line("asked"), EXIT_OK.to_owned()]),
+        long_turn(),
+        lines(&[final_line("resumed"), EXIT_OK.to_owned()]),
+    ]);
+    let (sid, socket, token) = rig.start(spec).await;
+
+    let response = call(
+        socket.clone(),
+        request(
+            "spawn",
+            &token,
+            json!({"engine": "fake", "model": "fake-1", "prompt": "help out"}),
+        ),
+    )
+    .await;
+    let id = response["detached"].as_str().unwrap().to_owned();
+
+    // The detached approval suspends and, with no deny_after clock, never
+    // denies, however long past the block window it sits.
+    wait_state(&rig.store, &sid, SessionState::Suspended).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // The approval is still open: an answer arriving whenever still runs the
+    // operation, with no timeout deny having landed.
+    rig.harness.answer_approval(&id, true, None).unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentStarted(a) if a.agent_id == "a2"))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_zero_approval_deny_after_is_rejected_at_create() {
+    let rig = rig(&[]);
+    let mut spec = create_spec("bad deny_after");
+    spec.policies = policies(|p| {
+        p.approval = Some(ApprovalPolicy {
+            block_s: 120,
+            on_timeout: ApprovalTimeout::Wait,
+            deny_after_s: Some(0),
+            ops: BTreeMap::new(),
+        });
+    });
+    let err = rig.manager.create_session(spec).await.unwrap_err();
+    assert!(
+        matches!(&err, SessionError::InvalidPolicy { detail }
+            if detail == "approval deny_after_s must be positive"),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_deny_after_under_on_timeout_deny_is_rejected_at_create() {
+    let rig = rig(&[]);
+    let mut spec = create_spec("mismatched deny_after");
+    spec.policies = policies(|p| {
+        p.approval = Some(ApprovalPolicy {
+            block_s: 120,
+            on_timeout: ApprovalTimeout::Deny,
+            deny_after_s: Some(30),
+            ops: BTreeMap::new(),
+        });
+    });
+    let err = rig.manager.create_session(spec).await.unwrap_err();
+    assert!(
+        matches!(&err, SessionError::InvalidPolicy { detail }
+            if detail == "approval deny_after_s requires on_timeout: wait"),
+        "got {err:?}"
+    );
 }
 
 #[tokio::test]

@@ -496,6 +496,7 @@ async fn a_proxy_fetch_is_approval_gated_and_rides_the_proxy() {
         approval: Some(ApprovalPolicy {
             block_s: 1000,
             on_timeout: ApprovalTimeout::Deny,
+            deny_after_s: None,
             ops: BTreeMap::new(),
         }),
         ..Policies::default()
@@ -546,6 +547,7 @@ async fn an_ask_policy_gates_allowlisted_fetches_too() {
         approval: Some(ApprovalPolicy {
             block_s: 1000,
             on_timeout: ApprovalTimeout::Deny,
+            deny_after_s: None,
             ops: BTreeMap::from([("fetch".to_owned(), ApprovalMode::Ask)]),
         }),
         ..Policies::default()
@@ -651,6 +653,7 @@ async fn a_detached_fetch_injects_a_capped_body() {
         approval: Some(ApprovalPolicy {
             block_s: 2,
             on_timeout: ApprovalTimeout::Wait,
+            deny_after_s: None,
             ops: BTreeMap::from([("fetch".to_owned(), ApprovalMode::Ask)]),
         }),
         ..Policies::default()

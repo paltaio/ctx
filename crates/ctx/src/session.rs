@@ -26,7 +26,7 @@ use crate::sandbox::{SandboxError, SandboxRegistry};
 use crate::server::EventHub;
 use crate::store::{SessionMeta, Store, StoreError};
 use crate::wire::{
-    ContextBudgetPolicy, ErrorCode, Event, Policies, SessionCreate, SessionState,
+    ApprovalTimeout, ContextBudgetPolicy, ErrorCode, Event, Policies, SessionCreate, SessionState,
     SessionStateChange, ToolSpec, error_chain,
 };
 
@@ -1300,6 +1300,16 @@ fn validate_policies(spec: &SessionCreate) -> Result<(), SessionError> {
                     detail: format!("operation {op} cannot be approval-gated"),
                 });
             }
+        }
+        if approval.deny_after_s == Some(0) {
+            return Err(SessionError::InvalidPolicy {
+                detail: "approval deny_after_s must be positive".to_owned(),
+            });
+        }
+        if approval.deny_after_s.is_some() && approval.on_timeout == ApprovalTimeout::Deny {
+            return Err(SessionError::InvalidPolicy {
+                detail: "approval deny_after_s requires on_timeout: wait".to_owned(),
+            });
         }
     }
     if let Some(question) = &policies.question

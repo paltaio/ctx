@@ -104,6 +104,7 @@ fn full_session_create() -> Request {
             approval: Some(ApprovalPolicy {
                 block_s: 60,
                 on_timeout: ApprovalTimeout::Deny,
+                deny_after_s: None,
                 ops: BTreeMap::from([("spawn".to_owned(), ApprovalMode::Ask)]),
             }),
             rate_limit: Some(RateLimitPolicy::PerEngine(rate_limit)),
@@ -226,6 +227,34 @@ fn question_ttl_s_is_optional_and_omitted_when_absent() {
     assert_eq!(value, json!({"block_s": 120, "ttl_s": 900}));
     assert_eq!(
         serde_json::from_value::<QuestionPolicy>(value).unwrap(),
+        present
+    );
+}
+
+#[test]
+fn approval_deny_after_s_is_optional_and_omitted_when_absent() {
+    // Absent: the field never reaches the wire, so the shape is byte for
+    // byte today's shape.
+    let absent = ApprovalPolicy::default();
+    assert_eq!(
+        serde_json::to_value(&absent).unwrap(),
+        json!({"block_s": 120, "on_timeout": "deny"})
+    );
+
+    // Present: it round-trips both directions under wait.
+    let present = ApprovalPolicy {
+        block_s: 120,
+        on_timeout: ApprovalTimeout::Wait,
+        deny_after_s: Some(300),
+        ops: BTreeMap::new(),
+    };
+    let value = serde_json::to_value(&present).unwrap();
+    assert_eq!(
+        value,
+        json!({"block_s": 120, "on_timeout": "wait", "deny_after_s": 300})
+    );
+    assert_eq!(
+        serde_json::from_value::<ApprovalPolicy>(value).unwrap(),
         present
     );
 }

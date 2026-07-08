@@ -424,6 +424,12 @@ pub struct ApprovalPolicy {
     pub block_s: u64,
     #[serde(default = "default_approval_timeout")]
     pub on_timeout: ApprovalTimeout,
+    /// A wall-clock ceiling on the whole wait, counted from the request,
+    /// valid only under `on_timeout: wait`. Absent, `wait` holds the
+    /// request open with no further clock; when it lapses the approval
+    /// resolves as the standard timeout deny.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny_after_s: Option<u64>,
     /// Per-operation approval mode; an operation absent from the map is
     /// auto.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -435,6 +441,7 @@ impl Default for ApprovalPolicy {
         Self {
             block_s: default_block_s(),
             on_timeout: default_approval_timeout(),
+            deny_after_s: None,
             ops: BTreeMap::new(),
         }
     }
