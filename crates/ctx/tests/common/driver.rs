@@ -17,8 +17,10 @@ use ctx::sandbox::{
     ExecChunk, ExecHandle, ExecStream, SandboxDriver, SandboxError, SandboxId, SandboxInfo,
     SandboxSpec,
 };
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdout, Command};
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 
 pub(crate) struct FakeDriver {
@@ -34,6 +36,10 @@ pub(crate) struct FakeDriver {
     /// so engine login flows run hermetically; without one such execs
     /// exit instantly.
     login_script: Mutex<Option<String>>,
+    /// When set, `create` blocks on this semaphore, so a test can hold a
+    /// session in provisioning. Opt-in; unset creates return at once. The
+    /// gate has no permits, so creates wait until the test closes it.
+    create_gate: Mutex<Option<Arc<Semaphore>>>,
 }
 
 impl FakeDriver {
@@ -49,12 +55,22 @@ impl FakeDriver {
             execs: Mutex::new(Vec::new()),
             listing: Mutex::new(Vec::new()),
             login_script: Mutex::new(None),
+            create_gate: Mutex::new(None),
         }
     }
 
     /// Arms the script played for execs that name another binary.
     pub(crate) fn set_login_script(&self, script: &str) {
         *self.login_script.lock().unwrap() = Some(script.to_owned());
+    }
+
+    /// Makes `create` block until the returned gate is released, so a test
+    /// can hold a session in provisioning. Call [`Semaphore::close`] on the
+    /// handle to let blocked (and later) creates through.
+    pub(crate) fn gate_creates(&self) -> Arc<Semaphore> {
+        let gate = Arc::new(Semaphore::new(0));
+        *self.create_gate.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
     }
 
     pub(crate) fn destroyed_ids(&self) -> Vec<String> {
@@ -79,6 +95,12 @@ impl FakeDriver {
 #[async_trait]
 impl SandboxDriver for FakeDriver {
     async fn create(&self, spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
+        let gate = self.create_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            // Closing the gate wakes waiters and lets later creates through;
+            // the acquire result is irrelevant, only the blocking is.
+            let _ = gate.acquire().await;
+        }
         let id = format!("sb{}", self.next.fetch_add(1, Ordering::Relaxed));
         self.created.lock().unwrap().push(spec.clone());
         Ok(SandboxId::new(id))

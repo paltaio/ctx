@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
-use crate::api::{Ctx, CtxError};
+use crate::api::{Ctx, CtxError, Session};
 use crate::engine::{
     AuthStatus, EngineError, LoginCtx, LoginFlow, LoginInputs, LoginPromptDetail, LoginSink,
 };
@@ -34,8 +34,8 @@ use crate::wire::{
     HelloOk, ImageFetch, ImageFetchOk, ImageReport, ImageStatusOk, LoginCancel, LoginDone,
     LoginInput, LoginPrompt, PROTO_VERSION, ProfileAuth, ProfileAuthState, ProfileListOk,
     ProfileSummary, ReqFrame, Request, ResFrame, SessionAttach, SessionAttachOk, SessionBroken,
-    SessionCreate, SessionCreateOk, SessionListOk, SessionSetProfile, SessionState, SessionSummary,
-    ToolSpec, error_chain,
+    SessionCreateOk, SessionListOk, SessionSetProfile, SessionState, SessionSummary, ToolSpec,
+    error_chain,
 };
 
 mod hub;
@@ -261,6 +261,11 @@ impl Server {
             next_generation: 0,
             registered_tools: false,
         };
+        // Slow, connection-free handler prefixes run here so the loop keeps
+        // draining `live_rx`, serving later requests, and observing cancel
+        // while they run; each task returns an outcome the loop finalizes.
+        // Dropped on loop exit, which aborts anything still pending.
+        let mut tasks: JoinSet<HandlerOutcome> = JoinSet::new();
         let result = loop {
             tokio::select! {
                 biased;
@@ -275,7 +280,7 @@ impl Server {
                         }
                     }
                     Some(Ok(Ok(Frame::Req(req)))) => {
-                        if let Err(e) = self.handle_request(req, &mut sink, &mut conn).await {
+                        if let Err(e) = self.dispatch(req, &mut sink, &mut conn, &mut tasks).await {
                             break Err(e);
                         }
                     }
@@ -324,8 +329,31 @@ impl Server {
                     // A stale sentinel is dropped like any stale frame.
                     Some(LiveItem::Lagged { .. }) | None => {}
                 },
+                outcome = tasks.join_next(), if !tasks.is_empty() => match outcome {
+                    Some(Ok(outcome)) => {
+                        if let Err(e) = self.finalize_outcome(outcome, &mut sink, &mut conn).await {
+                            break Err(e);
+                        }
+                    }
+                    // A panicked task loses its id; log it and keep the
+                    // connection up rather than unwrap.
+                    Some(Err(join)) => {
+                        tracing::warn!(error = %join, "offloaded handler task failed");
+                    }
+                    None => {}
+                },
             }
         };
+        // Dropping `tasks` here aborts any still-pending offloaded prefix,
+        // so no spawned handler outlives the connection.
+        self.close_connection(conn, live_rx).await;
+        result
+    }
+
+    /// Tears a closed connection down: releases its tool owner, aborts its
+    /// attach forwarders, and cancels its login flows, giving each driver
+    /// the shutdown grace to run the adapter's teardown before aborting.
+    async fn close_connection(&self, mut conn: Connection, live_rx: mpsc::Receiver<LiveItem>) {
         // A dropped tool owner's pending callbacks run on the grace clock
         // until the tools are re-registered from a new connection.
         if conn.registered_tools
@@ -333,13 +361,11 @@ impl Server {
         {
             core.harness().mark_owner_gone(&conn.owner);
         }
-        for attached in conn.attached.into_values() {
+        for (_, attached) in conn.attached.drain() {
             attached.forwarder.abort();
         }
-        // This connection's login flows are abandoned: cancel them, then
-        // give each driver the shutdown grace to run the adapter's
-        // teardown before aborting. The funnel receiver goes first so
-        // pending event sends fail fast instead of filling the queue.
+        // The funnel receiver goes first so pending event sends fail fast
+        // instead of filling the queue.
         let mut login_drivers = Vec::new();
         for (_, entry) in conn.logins.drain() {
             entry.cancel.cancel();
@@ -359,7 +385,6 @@ impl Server {
                 }
             }
         }
-        result
     }
 
     /// Whether a frame may reach this connection: `tool.callback` events
@@ -418,11 +443,16 @@ impl Server {
         Ok(false)
     }
 
-    async fn handle_request<W>(
+    /// Decodes an inbound request and routes it: the slow, connection-free
+    /// prefixes (`session.create`, `image.build`, `image.fetch`, and the
+    /// `engine.login` setup) go to the `JoinSet` and are finalized on the
+    /// loop; everything else is answered inline.
+    async fn dispatch<W>(
         &self,
         req: ReqFrame,
         sink: &mut FrameWriter<W>,
         conn: &mut Connection,
+        tasks: &mut JoinSet<HandlerOutcome>,
     ) -> Result<(), ServeError>
     where
         W: AsyncWrite + Unpin,
@@ -439,18 +469,145 @@ impl Server {
                 return Ok(sink.send(&Frame::Res(res)).await?);
             }
         };
+        // The offloaded prefixes need only a cloned core; the loop returns
+        // to select right after spawning. A store-only server keeps the
+        // inline path, which answers these with `not implemented`.
+        match (&self.core, request) {
+            (Some(core), Request::SessionCreate(spec)) => {
+                let core = core.clone();
+                tasks.spawn(async move {
+                    let result = core.create_session(*spec).await;
+                    HandlerOutcome::Create { id, result }
+                });
+                Ok(())
+            }
+            (Some(core), Request::ImageBuild(_)) => {
+                let core = core.clone();
+                tasks.spawn(async move {
+                    HandlerOutcome::Simple {
+                        res: image_build_res(&core, &id).await,
+                    }
+                });
+                Ok(())
+            }
+            (Some(core), Request::ImageFetch(fetch)) => {
+                let core = core.clone();
+                tasks.spawn(async move {
+                    HandlerOutcome::Simple {
+                        res: image_fetch_res(&core, &id, fetch).await,
+                    }
+                });
+                Ok(())
+            }
+            (Some(core), Request::EngineLogin(login)) => {
+                let core = core.clone();
+                tasks.spawn(async move {
+                    let result = login_setup(&core, &id, login).await;
+                    HandlerOutcome::Login { id, result }
+                });
+                Ok(())
+            }
+            (_, request) => self.handle_request(id, request, sink, conn).await,
+        }
+    }
+
+    /// Finalizes an offloaded handler on the loop: writes its response and
+    /// mutates the connection, so the single-writer and within-request
+    /// ordering invariants hold across the async boundary.
+    async fn finalize_outcome<W>(
+        &self,
+        outcome: HandlerOutcome,
+        sink: &mut FrameWriter<W>,
+        conn: &mut Connection,
+    ) -> Result<(), ServeError>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        match outcome {
+            HandlerOutcome::Simple { res } => {
+                sink.send(&Frame::Res(res)).await?;
+            }
+            HandlerOutcome::Create { id, result } => match result {
+                Ok(session) => {
+                    let sid = session.id().to_owned();
+                    let res = ok_res(
+                        &id,
+                        &SessionCreateOk {
+                            session: sid.clone(),
+                        },
+                    );
+                    sink.send(&Frame::Res(res)).await?;
+                    match self.begin_stream(conn, &sid, 0).await {
+                        Ok(start) => self.stream_events(sid, 0, start, sink, conn).await?,
+                        Err(failure) => {
+                            tracing::warn!(
+                                sid,
+                                error = %error_chain(&failure),
+                                "created session's event stream failed"
+                            );
+                        }
+                    }
+                }
+                Err(e) => sink.send(&Frame::Res(ctx_res(&id, &e))).await?,
+            },
+            HandlerOutcome::Login { id, result } => match result {
+                Err(res) => sink.send(&Frame::Res(res)).await?,
+                Ok(setup) => {
+                    let LoginSetup {
+                        engine,
+                        profile,
+                        flow,
+                        prompts,
+                        input,
+                        cancel,
+                    } = setup;
+                    let login_id = format!("l{}", NEXT_LOGIN.fetch_add(1, Ordering::Relaxed));
+                    let driver = tokio::spawn(drive_login(
+                        LoginIdentity {
+                            login_id: login_id.clone(),
+                            engine,
+                            profile,
+                        },
+                        flow,
+                        prompts,
+                        conn.live_tx.clone(),
+                    ));
+                    conn.logins.insert(
+                        login_id.clone(),
+                        LoginEntry {
+                            input,
+                            cancel,
+                            driver,
+                        },
+                    );
+                    sink.send(&Frame::Res(ok_res(&id, &EngineLoginOk { login_id })))
+                        .await?;
+                }
+            },
+        }
+        Ok(())
+    }
+
+    async fn handle_request<W>(
+        &self,
+        id: String,
+        request: Request,
+        sink: &mut FrameWriter<W>,
+        conn: &mut Connection,
+    ) -> Result<(), ServeError>
+    where
+        W: AsyncWrite + Unpin,
+    {
         match request {
             Request::Hello(hello) => {
                 let res = hello_res(&id, &hello);
                 sink.send(&Frame::Res(res)).await?;
             }
-            Request::SessionCreate(spec) => {
-                if let Some(core) = &self.core {
-                    self.create(core, &id, *spec, sink, conn).await?;
-                } else {
-                    let res = ResFrame::error(&id, ErrorCode::Unsupported, "not implemented");
-                    sink.send(&Frame::Res(res)).await?;
-                }
+            // A core-backed create is offloaded before it reaches here, so
+            // only the store-only path remains.
+            Request::SessionCreate(_) => {
+                let res = ResFrame::error(&id, ErrorCode::Unsupported, "not implemented");
+                sink.send(&Frame::Res(res)).await?;
             }
             Request::SessionList(list) => {
                 if list.filter.is_some() {
@@ -511,45 +668,6 @@ impl Server {
         Ok(())
     }
 
-    /// Creates a session through the core and streams its events to the
-    /// creating connection, as an attach from seq 0 would, with no
-    /// separate attach.
-    async fn create<W>(
-        &self,
-        core: &Ctx,
-        id: &str,
-        spec: SessionCreate,
-        sink: &mut FrameWriter<W>,
-        conn: &mut Connection,
-    ) -> Result<(), ServeError>
-    where
-        W: AsyncWrite + Unpin,
-    {
-        let session = match core.create_session(spec).await {
-            Ok(session) => session,
-            Err(e) => return Ok(sink.send(&Frame::Res(ctx_res(id, &e))).await?),
-        };
-        let sid = session.id().to_owned();
-        let res = ok_res(
-            id,
-            &SessionCreateOk {
-                session: sid.clone(),
-            },
-        );
-        sink.send(&Frame::Res(res)).await?;
-        match self.begin_stream(conn, &sid, 0).await {
-            Ok(start) => self.stream_events(sid, 0, start, sink, conn).await,
-            Err(failure) => {
-                tracing::warn!(
-                    sid,
-                    error = %error_chain(&failure),
-                    "created session's event stream failed"
-                );
-                Ok(())
-            }
-        }
-    }
-
     /// Answers a core-backed request that replies with a single frame;
     /// the streaming requests are handled in
     /// [`Server::handle_request`] directly.
@@ -588,8 +706,6 @@ impl Server {
                 Ok(()) => ResFrame::ok_empty(id),
                 Err(e) => ctx_res(id, &e),
             },
-            Request::ImageBuild(_) => image_build_res(core, id).await,
-            Request::ImageFetch(fetch) => image_fetch_res(core, id, fetch).await,
             Request::ImageStatus(_) => image_status_res(core, id).await,
             Request::QuestionAnswer(answer) => {
                 let text = match &answer.answer {
@@ -652,7 +768,6 @@ impl Server {
             Request::ProfileDelete(delete) => {
                 profile_delete_res(core, id, delete.engine, delete.name).await
             }
-            Request::EngineLogin(login) => self.engine_login(core, id, login, conn).await,
             Request::LoginInput(input) => login_input_res(id, input, conn).await,
             Request::LoginCancel(cancel) => login_cancel_res(id, &cancel, conn),
             Request::EngineStatus(status) => engine_status_res(core, id, status).await,
@@ -661,76 +776,6 @@ impl Server {
             // server answers each with unsupported.
             _ => ResFrame::error(id, ErrorCode::Unsupported, "not implemented"),
         }
-    }
-
-    /// Starts an engine login flow: the profile is materialized, the
-    /// adapter's flow is spawned, and its `login.prompt` / `login.done`
-    /// events stream to this connection only, with `sid` = the flow id
-    /// and `seq` counted per flow from 1, never persisted.
-    async fn engine_login(
-        &self,
-        core: &Ctx,
-        id: &str,
-        login: EngineLogin,
-        conn: &mut Connection,
-    ) -> ResFrame {
-        let Some(engine) = core.manager().engine(&login.engine) else {
-            return ResFrame::error(
-                id,
-                ErrorCode::Invalid,
-                format!("unknown engine {}", login.engine),
-            );
-        };
-        let profile = {
-            let state_dir = core.state_dir().to_owned();
-            let engine_id = login.engine.clone();
-            let name = login.profile.clone();
-            let joined = tokio::task::spawn_blocking(move || {
-                profiles::ensure(&state_dir, &engine_id, &name)
-            })
-            .await;
-            match joined {
-                Ok(Ok(profile)) => profile,
-                Ok(Err(e)) => return ResFrame::error(id, profile_code(&e), error_chain(&e)),
-                Err(_) => return ResFrame::error(id, ErrorCode::Internal, "profile task failed"),
-            }
-        };
-        let (prompt_tx, prompt_rx) = mpsc::channel(LOGIN_QUEUE);
-        let (input_tx, input_rx) = mpsc::channel(LOGIN_QUEUE);
-        let cancel = CancellationToken::new();
-        let flow = engine
-            .login(LoginCtx {
-                profile: &profile,
-                method: &login.method,
-                cancel: cancel.clone(),
-                events: LoginSink::new(prompt_tx),
-                input: LoginInputs::new(input_rx),
-            })
-            .await;
-        let flow = match flow {
-            Ok(flow) => flow,
-            Err(e) => return ResFrame::error(id, engine_code(&e), error_chain(&e)),
-        };
-        let login_id = format!("l{}", NEXT_LOGIN.fetch_add(1, Ordering::Relaxed));
-        let driver = tokio::spawn(drive_login(
-            LoginIdentity {
-                login_id: login_id.clone(),
-                engine: login.engine,
-                profile: profile.name,
-            },
-            flow,
-            prompt_rx,
-            conn.live_tx.clone(),
-        ));
-        conn.logins.insert(
-            login_id.clone(),
-            LoginEntry {
-                input: input_tx,
-                cancel,
-                driver,
-            },
-        );
-        ok_res(id, &EngineLoginOk { login_id })
     }
 
     /// Attaches the connection to a session with no gap and no duplicate
@@ -1327,6 +1372,97 @@ fn engine_code(e: &EngineError) -> ErrorCode {
         EngineError::Unsupported { .. } => ErrorCode::Unsupported,
         EngineError::Failed { .. } => ErrorCode::Engine,
     }
+}
+
+/// The connection-free prefix of an engine login: materializes the
+/// profile and builds the adapter's flow. Runs off the loop; the loop
+/// finalizes the result. On success it hands back the built flow plus the
+/// channels, token, and identity the loop needs to start driving it; the
+/// error side is already the response frame to write.
+async fn login_setup(core: &Ctx, id: &str, login: EngineLogin) -> Result<LoginSetup, ResFrame> {
+    let Some(engine) = core.manager().engine(&login.engine) else {
+        return Err(ResFrame::error(
+            id,
+            ErrorCode::Invalid,
+            format!("unknown engine {}", login.engine),
+        ));
+    };
+    let profile = {
+        let state_dir = core.state_dir().to_owned();
+        let engine_id = login.engine.clone();
+        let name = login.profile.clone();
+        let joined =
+            tokio::task::spawn_blocking(move || profiles::ensure(&state_dir, &engine_id, &name))
+                .await;
+        match joined {
+            Ok(Ok(profile)) => profile,
+            Ok(Err(e)) => return Err(ResFrame::error(id, profile_code(&e), error_chain(&e))),
+            Err(_) => {
+                return Err(ResFrame::error(
+                    id,
+                    ErrorCode::Internal,
+                    "profile task failed",
+                ));
+            }
+        }
+    };
+    let (prompt_tx, prompt_rx) = mpsc::channel(LOGIN_QUEUE);
+    let (input_tx, input_rx) = mpsc::channel(LOGIN_QUEUE);
+    let cancel = CancellationToken::new();
+    let flow = engine
+        .login(LoginCtx {
+            profile: &profile,
+            method: &login.method,
+            cancel: cancel.clone(),
+            events: LoginSink::new(prompt_tx),
+            input: LoginInputs::new(input_rx),
+        })
+        .await;
+    let flow = match flow {
+        Ok(flow) => flow,
+        Err(e) => return Err(ResFrame::error(id, engine_code(&e), error_chain(&e))),
+    };
+    Ok(LoginSetup {
+        engine: login.engine,
+        profile: profile.name,
+        flow,
+        prompts: prompt_rx,
+        input: input_tx,
+        cancel,
+    })
+}
+
+/// The built login flow and everything the loop needs to start driving
+/// it. Discarded when the connection closes before finalize: dropping the
+/// unpolled [`LoginFlow`] runs none of its body, so no sandbox or proxy
+/// listener is ever provisioned.
+struct LoginSetup {
+    engine: String,
+    profile: String,
+    flow: LoginFlow,
+    prompts: mpsc::Receiver<LoginPromptDetail>,
+    input: mpsc::Sender<String>,
+    cancel: CancellationToken,
+}
+
+/// The result of an offloaded handler prefix, tagged with its request id
+/// so the loop can finalize it (write the sink, mutate the connection).
+enum HandlerOutcome {
+    /// A handler whose whole response, id and all, was computed off the
+    /// loop.
+    Simple { res: ResFrame },
+    /// A created session, to be answered then streamed from seq 0, or the
+    /// core failure to answer with.
+    Create {
+        id: String,
+        result: Result<Session, CtxError>,
+    },
+    /// A built login flow to answer then drive, or the response frame to
+    /// write on a setup failure.
+    Login {
+        id: String,
+        result: Result<LoginSetup, ResFrame>,
+    },
 }
 
 /// The identifiers stamped into one flow's `login.*` events.

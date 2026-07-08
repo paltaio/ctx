@@ -748,6 +748,87 @@ async fn create_streams_the_sessions_events_to_the_creator() {
     assert!(types.iter().any(|t| t == "session.result"), "{types:?}");
 }
 
+/// Appends and publishes one event on an already-stored session through
+/// the core's hub, as the session manager does after a persisted append.
+fn publish_core(d: &CoreDaemon, sid: &str, message: &str) -> EventFrame {
+    let frame = d
+        .ctx
+        .store()
+        .append_event(sid, &log_event(message))
+        .unwrap();
+    d.ctx.hub().publish(&frame);
+    frame
+}
+
+/// A `session.create` blocked in provisioning must not stall the rest of
+/// the connection: the loop keeps draining an attached session's live
+/// stream and keeps answering later fast requests while the create is
+/// outstanding, then finalizes the create from seq 0 once it completes.
+#[tokio::test]
+async fn a_slow_create_does_not_block_other_work_on_the_connection() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    // An already-running session to attach and stream live events from.
+    d.ctx
+        .store()
+        .create_session("sa", &meta(SessionState::Running))
+        .unwrap();
+
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+    send_req(
+        &mut client,
+        "att",
+        &Request::SessionAttach(SessionAttach {
+            session: "sa".into(),
+            after_seq: 0,
+        }),
+    )
+    .await;
+    assert!(next_res(&mut client).await.ok);
+
+    // Arm the provisioning gate, then create B: its handler parks in
+    // driver.create off the loop.
+    let gate = d.driver.gate_creates();
+    send_req(&mut client, "cb", &fake_create()).await;
+
+    // While the create is outstanding, the loop still drains A's live
+    // stream...
+    let published = publish_core(&d, "sa", "live during create");
+    let event = next_event(&mut client).await;
+    assert_eq!(event, published, "A's live event was blocked by the create");
+
+    // ...and still answers a later fast request on the same connection.
+    send_req(
+        &mut client,
+        "ls",
+        &Request::SessionList(SessionList { filter: None }),
+    )
+    .await;
+    let mut events = Vec::new();
+    let res = next_res_collecting(&mut client, &mut events).await;
+    assert_eq!(res.id, "ls");
+    assert!(res.ok, "session.list blocked behind the create: {res:?}");
+
+    // Releasing the gate lets B finish: its create response arrives, then
+    // its event stream from seq 0.
+    gate.close();
+    let res = next_res_collecting(&mut client, &mut events).await;
+    assert_eq!(res.id, "cb");
+    assert!(res.ok, "create failed: {res:?}");
+    let sid_b = res.data.unwrap()["session"].as_str().unwrap().to_owned();
+    assert_ne!(sid_b, "sa");
+
+    let first = loop {
+        let event = next_event(&mut client).await;
+        if event.sid == sid_b {
+            break event;
+        }
+        // Any trailing frame belongs to A's stream, never a third session.
+        assert_eq!(event.sid, "sa");
+    };
+    assert_eq!(first.seq, 1, "B must stream from seq 0 onward");
+}
+
 #[tokio::test]
 async fn question_answer_round_trips_and_a_duplicate_is_stale() {
     let d = core_daemon(SLOW_SCRIPT).await;
