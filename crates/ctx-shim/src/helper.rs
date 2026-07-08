@@ -71,6 +71,10 @@ pub(crate) fn run(op: &str, args: &[String]) -> ExitCode {
             println!("detached: {id} (poll with ctx wait {id})");
             ExitCode::SUCCESS
         }
+        Outcome::Expired(id) => {
+            eprintln!("ctx: question {id} expired with no answer; proceed on your own judgment");
+            ExitCode::FAILURE
+        }
         Outcome::Error(reason) => {
             eprintln!("ctx: {reason}");
             ExitCode::FAILURE
@@ -356,17 +360,22 @@ fn seconds(flag: &str, value: &str) -> Result<u64, String> {
         .map_err(|_| format!("{flag} needs a whole number of seconds"))
 }
 
-/// The three shapes a response line can take.
+/// The four shapes a response line can take.
 enum Outcome {
     /// `{"ok": true}`, with data when the op returns any.
     Data(Option<Value>),
     /// `{"ok": true, "detached": id}`: the blocking window lapsed.
     Detached(String),
+    /// `{"expired": id}`: the question's `ttl_s` lapsed unanswered.
+    Expired(String),
     /// `{"ok": false, "error": {...}}`, reduced to its readable reason.
     Error(String),
 }
 
 fn classify(mut response: Value) -> Outcome {
+    if let Some(id) = response["expired"].as_str() {
+        return Outcome::Expired(id.to_owned());
+    }
     if response["ok"].as_bool() == Some(true) {
         if let Some(id) = response["detached"].as_str() {
             return Outcome::Detached(id.to_owned());

@@ -394,17 +394,24 @@ fn default_callback_grace_s() -> u64 {
     60
 }
 
-/// How long a question blocks its helper before detaching.
+/// How long a question blocks its helper before detaching, and an
+/// optional wall-clock bound on the whole wait.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionPolicy {
     #[serde(default = "default_block_s")]
     pub block_s: u64,
+    /// A wall-clock ceiling on the whole wait, counted from the ask,
+    /// spanning the blocking window and the detached wait alike. Absent,
+    /// the question waits forever; expiry resolves it unanswered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_s: Option<u64>,
 }
 
 impl Default for QuestionPolicy {
     fn default() -> Self {
         Self {
             block_s: default_block_s(),
+            ttl_s: None,
         }
     }
 }

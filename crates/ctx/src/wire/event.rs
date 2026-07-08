@@ -20,6 +20,7 @@ wire_enum! {
         "tool.callback" => ToolCallback(ToolCallback),
         "approval.requested" => ApprovalRequested(ApprovalRequested),
         "question.asked" => QuestionAsked(QuestionAsked),
+        "question.expired" => QuestionExpired(QuestionExpired),
         "notify" => Notify(Notify),
         "login.prompt" => LoginPrompt(LoginPrompt),
         "login.done" => LoginDone(LoginDone),
@@ -178,6 +179,14 @@ pub struct QuestionAsked {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multi: Option<bool>,
     pub allow_other: bool,
+}
+
+/// A question's `ttl_s` lapsed unanswered; a later `question.answer`
+/// returns `stale`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionExpired {
+    pub question_id: String,
+    pub agent_id: String,
 }
 
 /// A notification from an agent.

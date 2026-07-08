@@ -110,12 +110,20 @@ pub enum AnswerError {
 }
 
 /// One question the harness has open: where it lives and the channel its
-/// answer is delivered through. The watch holds `None` until answered;
+/// outcome is delivered through. The watch holds `None` until resolved;
 /// blocking helpers and `wait` pollers subscribe to it.
 #[derive(Debug)]
 struct Question {
     sid: String,
-    tx: watch::Sender<Option<String>>,
+    tx: watch::Sender<Option<QuestionOutcome>>,
+}
+
+/// How an open question resolved: an answer, or a `ttl_s` expiry. Expiry
+/// never carries an answer value.
+#[derive(Debug, Clone)]
+enum QuestionOutcome {
+    Answer(String),
+    Expired,
 }
 
 /// An approval's answer.
@@ -342,7 +350,9 @@ impl HarnessServer {
             if question.tx.borrow().is_some() {
                 return Err(AnswerError::Stale { id: id.to_owned() });
             }
-            question.tx.send_replace(Some(answer.to_owned()));
+            question
+                .tx
+                .send_replace(Some(QuestionOutcome::Answer(answer.to_owned())));
             question.sid.clone()
         };
         // The manager's pending state decides blocking vs injected and
@@ -760,9 +770,12 @@ impl HarnessServer {
     }
 
     /// Asks the caller's question and blocks the connection for the
-    /// answer, up to the question blocking window; a lapsed window detaches
-    /// the wait and reports the question id instead.
-    async fn op_ask(&self, sid: &str, agent: &str, args: Value) -> Response {
+    /// outcome, up to the question blocking window; a lapsed window detaches
+    /// the wait and reports the question id instead. A `ttl_s` policy caps
+    /// the whole wait from the ask: a ttl that lapses inside the blocking
+    /// window expires the question here (nonzero), and a ttl outliving the
+    /// window is armed to expire the detached wait.
+    async fn op_ask(self: &Arc<Self>, sid: &str, agent: &str, args: Value) -> Response {
         let args: AskArgs = match parse(args) {
             Ok(args) => args,
             Err(response) => return response,
@@ -782,34 +795,116 @@ impl HarnessServer {
             multi: args.multi,
             allow_other: args.allow_other,
         };
-        let policy_block = match self.manager.ask_question(sid, agent, &id, spec).await {
-            Ok(policy_block) => policy_block,
+        let (policy_block, ttl_s) = match self.manager.ask_question(sid, agent, &id, spec).await {
+            Ok(policy) => policy,
             Err(e) => {
                 self.questions().remove(&id);
                 return session_err(&e);
             }
         };
+        // The ttl clock is anchored at the ask and spans the blocking
+        // window and the detached wait alike.
+        let started = Instant::now();
+        let ttl_deadline = ttl_s.map(|s| started + self.window(s));
         // The policy window is a ceiling: a request may shorten it, never
         // extend it.
-        let window = self.window(args.block_s.map_or(policy_block, |b| b.min(policy_block)));
-        let answered = match tokio::time::timeout(window, rx.wait_for(Option::is_some)).await {
-            Ok(Ok(answer)) => Some(answer.as_deref().unwrap_or_default().to_owned()),
-            Ok(Err(_)) => return Response::err(ErrorCode::Internal, "question state dropped"),
-            Err(_elapsed) => None,
-        };
-        if let Some(answer) = answered {
-            return Response::answer(&answer);
+        let block_deadline =
+            started + self.window(args.block_s.map_or(policy_block, |b| b.min(policy_block)));
+        // Block until the earlier of the block window and the ttl.
+        let wait_deadline = ttl_deadline.map_or(block_deadline, |ttl| ttl.min(block_deadline));
+        let outcome =
+            match tokio::time::timeout_at(wait_deadline, rx.wait_for(Option::is_some)).await {
+                Ok(Ok(outcome)) => Some(outcome.clone().expect("waited for an outcome")),
+                Ok(Err(_)) => return Response::err(ErrorCode::Internal, "question state dropped"),
+                Err(_elapsed) => None,
+            };
+        if let Some(outcome) = outcome {
+            return render_question_outcome(&id, outcome);
+        }
+        // The ttl lapsed inside (or at the end of) the blocking window:
+        // expire the question on this connection.
+        if ttl_deadline.is_some_and(|ttl| ttl <= block_deadline) {
+            return self.expire_in_window(sid, &id, &mut rx).await;
         }
         match self.manager.detach_pending(sid, &id).await {
-            Ok(()) => Response::detached(id),
+            Ok(()) => {
+                // The block window lapsed but the ttl (if any) has time
+                // left: arm the detached expiry for the remaining ttl.
+                if let Some(ttl) = ttl_deadline {
+                    self.spawn_question_expiry(sid, &id, ttl, rx);
+                }
+                Response::detached(id)
+            }
             // The pending is already gone: an answer raced the window's
             // end (deliver it), or the agent was finished (detach notice;
             // nothing will arrive, and the turn is over anyway).
             Err(_) => match rx.borrow().clone() {
-                Some(answer) => Response::answer(&answer),
+                Some(outcome) => render_question_outcome(&id, outcome),
                 None => Response::detached(id),
             },
         }
+    }
+
+    /// Claims a `ttl_s` expiry inside the blocking window: marks the watch
+    /// expired if still unclaimed, drives the manager expiry, and renders
+    /// the nonzero expiry notice. An answer that raced in first wins.
+    async fn expire_in_window(
+        &self,
+        sid: &str,
+        id: &str,
+        rx: &mut watch::Receiver<Option<QuestionOutcome>>,
+    ) -> Response {
+        if !self.claim_expiry(id) {
+            return match rx.borrow().clone() {
+                Some(outcome) => render_question_outcome(id, outcome),
+                None => Response::detached(id.to_owned()),
+            };
+        }
+        let _ = self.manager.expire_question(sid, id).await;
+        Response::expired(id)
+    }
+
+    /// Marks a still-open question expired under the questions lock,
+    /// returning whether this call won the single-winner claim.
+    fn claim_expiry(&self, id: &str) -> bool {
+        let questions = self.questions();
+        match questions.get(id) {
+            Some(question) if question.tx.borrow().is_none() => {
+                question.tx.send_replace(Some(QuestionOutcome::Expired));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Arms a detached question's `ttl_s` clock: when the deadline passes
+    /// with no answer, claims the expiry and drives the manager expiry so
+    /// the notice is injected. An answer resolving first stands down the
+    /// timer.
+    fn spawn_question_expiry(
+        self: &Arc<Self>,
+        sid: &str,
+        id: &str,
+        deadline: Instant,
+        mut rx: watch::Receiver<Option<QuestionOutcome>>,
+    ) {
+        let server = Arc::clone(self);
+        let sid = sid.to_owned();
+        let id = id.to_owned();
+        self.tasks.spawn(async move {
+            tokio::select! {
+                biased;
+                () = server.cancel.cancelled() => return,
+                resolved = rx.wait_for(Option::is_some) => {
+                    let _ = resolved;
+                    return;
+                }
+                () = tokio::time::sleep_until(deadline) => {}
+            }
+            if server.claim_expiry(&id) {
+                let _ = server.manager.expire_question(&sid, &id).await;
+            }
+        });
     }
 
     async fn op_notify(self: &Arc<Self>, sid: &str, agent: &str, args: Value) -> Response {
@@ -1042,7 +1137,10 @@ impl HarnessServer {
         };
         if let Some(mut rx) = question {
             return match tokio::time::timeout(window, rx.wait_for(Option::is_some)).await {
-                Ok(Ok(answer)) => Response::answer(answer.as_deref().unwrap_or_default()),
+                Ok(Ok(outcome)) => render_question_outcome(
+                    &args.id,
+                    outcome.clone().expect("waited for an outcome"),
+                ),
                 Ok(Err(_)) => Response::err(ErrorCode::Internal, "question state dropped"),
                 Err(_elapsed) => Response::detached(args.id),
             };
@@ -1525,6 +1623,15 @@ fn inject_view(mut data: Value) -> Value {
     data
 }
 
+/// Maps a question outcome onto the helper's response line: an answer
+/// prints and exits zero, an expiry renders the nonzero notice.
+fn render_question_outcome(id: &str, outcome: QuestionOutcome) -> Response {
+    match outcome {
+        QuestionOutcome::Answer(answer) => Response::answer(&answer),
+        QuestionOutcome::Expired => Response::expired(id),
+    }
+}
+
 /// Maps a callback outcome onto the helper's response line.
 fn deliver(outcome: CallbackOutcome) -> Response {
     match outcome {
@@ -1551,6 +1658,10 @@ struct Response {
     data: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     detached: Option<String>,
+    /// The id of a question whose `ttl_s` lapsed; the helper renders the
+    /// expiry notice and exits nonzero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expired: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<WireError>,
 }
@@ -1561,6 +1672,7 @@ impl Response {
             ok: true,
             data: Some(data),
             detached: None,
+            expired: None,
             error: None,
         }
     }
@@ -1570,6 +1682,7 @@ impl Response {
             ok: true,
             data: None,
             detached: None,
+            expired: None,
             error: None,
         }
     }
@@ -1585,6 +1698,19 @@ impl Response {
             ok: true,
             data: None,
             detached: Some(id),
+            expired: None,
+            error: None,
+        }
+    }
+
+    /// The expiry notice: the question's `ttl_s` lapsed unanswered, so the
+    /// helper exits nonzero and no answer is coming.
+    fn expired(id: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            data: None,
+            detached: None,
+            expired: Some(id.into()),
             error: None,
         }
     }
@@ -1594,6 +1720,7 @@ impl Response {
             ok: false,
             data: None,
             detached: None,
+            expired: None,
             error: Some(WireError {
                 code,
                 message: message.into(),

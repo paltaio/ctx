@@ -46,7 +46,10 @@ fn rig(scripts: &[String]) -> Rig {
 )]
 fn question_policy(block_s: u64) -> Option<Policies> {
     Some(Policies {
-        question: Some(QuestionPolicy { block_s }),
+        question: Some(QuestionPolicy {
+            block_s,
+            ttl_s: None,
+        }),
         ..Policies::default()
     })
 }
@@ -109,6 +112,25 @@ fn asked_ids(events: &[Event]) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+fn expired_ids(events: &[Event]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::QuestionExpired(q) => Some(q.question_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn ttl_policy(block_s: u64, ttl_s: u64) -> Option<Policies> {
+    policies(|p| {
+        p.question = Some(QuestionPolicy {
+            block_s,
+            ttl_s: Some(ttl_s),
+        });
+    })
 }
 
 fn notify_count(events: &[Event]) -> usize {
@@ -307,6 +329,195 @@ async fn a_duplicate_answer_is_stale_and_an_unknown_id_is_not_found() {
 
     let response = ask.await.unwrap();
     assert_eq!(response["data"]["answer"], "yes", "the first answer stands");
+}
+
+#[tokio::test]
+async fn a_ttl_shorter_than_the_block_window_expires_in_window() {
+    let mut spec = create_spec("quick expiry");
+    // A wide block window the ttl lapses well inside of.
+    spec.policies = ttl_policy(1000, 1);
+    let rig = rig(&[long_turn()]);
+    let (sid, socket, token) = rig.start(spec).await;
+
+    // The helper blocks, the ttl lapses inside the window, and the ask
+    // comes back as an expiry rather than an answer or a detach notice.
+    let response = call(
+        socket,
+        request("ask", &token, json!({"prompt": "Proceed?"})),
+    )
+    .await;
+    assert!(!is_ok(&response), "got {response}");
+    let id = response["expired"].as_str().unwrap().to_owned();
+
+    let events = wait_until(&rig.store, &sid, |e| !expired_ids(e).is_empty()).await;
+    assert_eq!(expired_ids(&events), vec![id.clone()]);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::QuestionExpired(q) if q.agent_id == "a1")),
+        "expected question.expired attributed to a1"
+    );
+
+    // A later answer to the expired question is stale: the expiry claimed
+    // it first.
+    let err = rig
+        .harness
+        .answer_question(&id, "too late")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AnswerError::Stale { .. }), "got {err:?}");
+}
+
+#[tokio::test]
+async fn a_ttl_outliving_the_block_window_expires_the_detached_wait() {
+    let mut spec = create_spec("detached expiry");
+    // A narrow block window that detaches, and a ttl that lapses after it.
+    spec.policies = ttl_policy(1, 8);
+    let rig = rig(&[
+        lines(&[sleep_line(500), final_line("asked"), EXIT_OK.to_owned()]),
+        lines(&[sleep_line(500), final_line("acted"), EXIT_OK.to_owned()]),
+    ]);
+    let (sid, socket, token) = rig.start(spec).await;
+
+    let response = call(
+        socket.clone(),
+        request("ask", &token, json!({"prompt": "Proceed?"})),
+    )
+    .await;
+    assert!(is_ok(&response), "got {response}");
+    let id = response["detached"].as_str().unwrap().to_owned();
+
+    // After the detach the ttl lapses: the question expires and the notice
+    // is injected as the agent's next turn.
+    let events = wait_until(&rig.store, &sid, |e| !expired_ids(e).is_empty()).await;
+    assert_eq!(expired_ids(&events), vec![id.clone()]);
+
+    let err = rig
+        .harness
+        .answer_question(&id, "too late")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AnswerError::Stale { .. }), "got {err:?}");
+
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(
+        specs[1].prompt,
+        format!(
+            "Question {id} expired with no answer; none is coming, proceed on your own judgment."
+        )
+    );
+}
+
+#[tokio::test]
+async fn wait_on_an_expired_question_yields_the_expiry_notice() {
+    let mut spec = create_spec("wait expiry");
+    spec.policies = ttl_policy(1000, 1);
+    let rig = rig(&[long_turn()]);
+    let (sid, socket, token) = rig.start(spec).await;
+
+    // Force the question to expire inside the block window.
+    let response = call(
+        socket.clone(),
+        request("ask", &token, json!({"prompt": "Proceed?"})),
+    )
+    .await;
+    let id = response["expired"].as_str().unwrap().to_owned();
+    wait_until(&rig.store, &sid, |e| !expired_ids(e).is_empty()).await;
+
+    // Polling the expired id returns the expiry, not an answer or a detach
+    // notice.
+    let response = call(
+        socket,
+        request("wait", &token, json!({"id": id, "timeout_s": 1})),
+    )
+    .await;
+    assert!(!is_ok(&response), "got {response}");
+    assert_eq!(response["expired"].as_str(), Some(id.as_str()));
+}
+
+#[tokio::test]
+async fn an_answer_before_the_ttl_wins_with_no_expiry() {
+    let mut spec = create_spec("answer wins");
+    // A ttl long enough that the answer lands well before it.
+    spec.policies = ttl_policy(1000, 1000);
+    let rig = rig(&[long_turn()]);
+    let (sid, socket, token) = rig.start(spec).await;
+
+    let ask = tokio::spawn(call(
+        socket,
+        request("ask", &token, json!({"prompt": "Sure?"})),
+    ));
+    let events = wait_until(&rig.store, &sid, |e| !asked_ids(e).is_empty()).await;
+    let id = asked_ids(&events).pop().unwrap();
+
+    let resolution = rig.harness.answer_question(&id, "yes").await.unwrap();
+    assert_eq!(resolution, PendingResolution::Blocking);
+    let response = ask.await.unwrap();
+    assert_eq!(response["data"]["answer"], "yes");
+
+    // The single winner is the answer: no expiry event ever fires.
+    let events = decode(&rig.store.events_after(&sid, 0).unwrap());
+    assert!(
+        expired_ids(&events).is_empty(),
+        "unexpected expiry: {events:#?}"
+    );
+}
+
+#[tokio::test]
+async fn a_question_without_a_ttl_waits_forever_with_no_expiry() {
+    let mut spec = create_spec("no ttl");
+    // A narrow block window, and no ttl at all.
+    spec.policies = question_policy(1);
+    let rig = rig(&[
+        lines(&[sleep_line(300), final_line("asked"), EXIT_OK.to_owned()]),
+        lines(&[sleep_line(300), final_line("acted"), EXIT_OK.to_owned()]),
+    ]);
+    let (sid, socket, token) = rig.start(spec).await;
+
+    let response = call(
+        socket.clone(),
+        request("ask", &token, json!({"prompt": "Proceed?"})),
+    )
+    .await;
+    let id = response["detached"].as_str().unwrap().to_owned();
+
+    // The detached wait suspends and, with no ttl clock, never expires,
+    // however long past the block window it sits.
+    wait_state(&rig.store, &sid, SessionState::Suspended).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let events = decode(&rig.store.events_after(&sid, 0).unwrap());
+    assert!(
+        expired_ids(&events).is_empty(),
+        "unexpected expiry: {events:#?}"
+    );
+
+    // The question is still open: an answer arriving whenever still lands.
+    let resolution = rig
+        .harness
+        .answer_question(&id, "eventually")
+        .await
+        .unwrap();
+    assert_eq!(resolution, PendingResolution::Injected);
+}
+
+#[tokio::test]
+async fn a_zero_question_ttl_is_rejected_at_create() {
+    let rig = rig(&[]);
+    let mut spec = create_spec("bad ttl");
+    spec.policies = policies(|p| {
+        p.question = Some(QuestionPolicy {
+            block_s: 120,
+            ttl_s: Some(0),
+        });
+    });
+    let err = rig.manager.create_session(spec).await.unwrap_err();
+    assert!(
+        matches!(&err, SessionError::InvalidPolicy { detail }
+            if detail == "question ttl_s must be positive"),
+        "got {err:?}"
+    );
 }
 
 #[tokio::test]
@@ -988,7 +1199,10 @@ async fn a_tool_call_resolved_in_window_prints_the_result() {
 async fn a_detached_tool_call_injects_its_late_result() {
     let mut spec = create_spec("slow tool");
     spec.policies = policies(|p| {
-        p.question = Some(QuestionPolicy { block_s: 2 });
+        p.question = Some(QuestionPolicy {
+            block_s: 2,
+            ttl_s: None,
+        });
         p.tool_timeout_s = 1000;
     });
     let rig = rig(&[
@@ -1061,7 +1275,10 @@ async fn a_tool_error_result_is_an_error_line_and_a_duplicate_is_stale() {
 async fn the_tool_timeout_fails_a_blocked_call_with_an_error_line() {
     let mut spec = create_spec("stuck tool");
     spec.policies = policies(|p| {
-        p.question = Some(QuestionPolicy { block_s: 1000 });
+        p.question = Some(QuestionPolicy {
+            block_s: 1000,
+            ttl_s: None,
+        });
         p.tool_timeout_s = 2;
     });
     let rig = rig(&[long_turn()]);
@@ -1089,7 +1306,10 @@ async fn the_tool_timeout_fails_a_blocked_call_with_an_error_line() {
 async fn the_tool_timeout_fails_a_detached_call_into_an_injected_message() {
     let mut spec = create_spec("stuck detached tool");
     spec.policies = policies(|p| {
-        p.question = Some(QuestionPolicy { block_s: 1 });
+        p.question = Some(QuestionPolicy {
+            block_s: 1,
+            ttl_s: None,
+        });
         p.tool_timeout_s = 10;
     });
     let rig = rig(&[
@@ -1116,7 +1336,10 @@ async fn the_tool_timeout_fails_a_detached_call_into_an_injected_message() {
 async fn a_gone_owners_grace_clock_caps_the_remaining_wait() {
     let mut spec = create_spec("abandoned tool");
     spec.policies = policies(|p| {
-        p.question = Some(QuestionPolicy { block_s: 1 });
+        p.question = Some(QuestionPolicy {
+            block_s: 1,
+            ttl_s: None,
+        });
         // The invocation deadline alone would keep this pending for far
         // longer than the test allows; only the grace clock can fail it
         // in time.
@@ -1148,7 +1371,10 @@ async fn a_gone_owners_grace_clock_caps_the_remaining_wait() {
 async fn the_invocation_deadline_still_governs_while_the_owner_is_gone() {
     let mut spec = create_spec("short tool, gone owner");
     spec.policies = policies(|p| {
-        p.question = Some(QuestionPolicy { block_s: 1 });
+        p.question = Some(QuestionPolicy {
+            block_s: 1,
+            ttl_s: None,
+        });
         // The grace clock alone would allow far more waiting than the
         // test window; only the invocation deadline can fail it in time.
         p.tool_timeout_s = 5;
@@ -1179,7 +1405,10 @@ async fn the_invocation_deadline_still_governs_while_the_owner_is_gone() {
 async fn re_registration_transfers_ownership_re_emits_and_cancels_the_grace_clock() {
     let mut spec = create_spec("handover");
     spec.policies = policies(|p| {
-        p.question = Some(QuestionPolicy { block_s: 1 });
+        p.question = Some(QuestionPolicy {
+            block_s: 1,
+            ttl_s: None,
+        });
         p.tool_timeout_s = 1_000_000;
         p.callback_grace_s = 50;
     });
@@ -1306,7 +1535,10 @@ async fn an_ask_first_tool_call_passes_the_approval_gate() {
 async fn stop_session_purges_tools_approvals_and_callbacks() {
     let mut spec = create_spec("full teardown");
     spec.policies = policies(|p| {
-        p.question = Some(QuestionPolicy { block_s: 1 });
+        p.question = Some(QuestionPolicy {
+            block_s: 1,
+            ttl_s: None,
+        });
         p.approval = Some(approval_policy(1, ApprovalTimeout::Wait, &["spawn"]));
         p.tool_timeout_s = 1_000_000;
     });
@@ -1350,7 +1582,10 @@ async fn stop_session_purges_tools_approvals_and_callbacks() {
 async fn wait_polls_a_detached_tool_call_and_picks_up_its_late_result() {
     let mut spec = create_spec("poll the tool");
     spec.policies = policies(|p| {
-        p.question = Some(QuestionPolicy { block_s: 2 });
+        p.question = Some(QuestionPolicy {
+            block_s: 2,
+            ttl_s: None,
+        });
         p.tool_timeout_s = 1000;
     });
     let rig = rig(&[long_turn()]);
@@ -1458,7 +1693,10 @@ async fn approval_ops_outside_the_gateable_set_are_rejected_at_create() {
 async fn owner_returned_cancels_the_grace_clock() {
     let mut spec = create_spec("owner comes back");
     spec.policies = policies(|p| {
-        p.question = Some(QuestionPolicy { block_s: 1 });
+        p.question = Some(QuestionPolicy {
+            block_s: 1,
+            ttl_s: None,
+        });
         p.tool_timeout_s = 1_000_000;
         p.callback_grace_s = 50;
     });

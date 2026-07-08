@@ -26,10 +26,10 @@ use crate::store::{AgentMeta, RawTurn, SessionMeta, Store, StoreError};
 use crate::wire::{
     AgentFinished, AgentInput, AgentStarted, AgentStatus, ApprovalRequested, ContextBudget,
     ContextBudgetPolicy, ContextStep, ContextUsage, EngineAttempt, Event, EventFrame, LockConflict,
-    Log, Notify, Policies, QuestionAsked, RateLimitAction, RateLimitPolicy, RateLimited,
-    RateLimitedAction, SessionBroken, SessionCreate, SessionProfile, SessionResult, SessionState,
-    SessionStateChange, ToolCallback, ToolFinished, ToolSpec, ToolStarted, TurnInterrupted,
-    TurnStarted, Usage,
+    Log, Notify, Policies, QuestionAsked, QuestionExpired, RateLimitAction, RateLimitPolicy,
+    RateLimited, RateLimitedAction, SessionBroken, SessionCreate, SessionProfile, SessionResult,
+    SessionState, SessionStateChange, ToolCallback, ToolFinished, ToolSpec, ToolStarted,
+    TurnInterrupted, TurnStarted, Usage,
 };
 
 /// The root agent's id; agents are numbered in spawn order.
@@ -145,7 +145,11 @@ pub(super) enum Cmd {
         agent: String,
         id: String,
         spec: AskSpec,
-        reply: Reply<u64>,
+        reply: Reply<(u64, Option<u64>)>,
+    },
+    ExpireQuestion {
+        id: String,
+        reply: Reply<PendingResolution>,
     },
     Notify {
         agent: String,
@@ -560,6 +564,7 @@ fn attribute(event: Event, agent: &str) -> Event {
         Event::ToolCallback(e) => Some(&mut e.agent_id),
         Event::ApprovalRequested(e) => Some(&mut e.agent_id),
         Event::QuestionAsked(e) => Some(&mut e.agent_id),
+        Event::QuestionExpired(e) => Some(&mut e.agent_id),
         Event::Notify(e) => Some(&mut e.agent_id),
         Event::Usage(e) => Some(&mut e.agent_id),
         Event::TurnUsage(e) => Some(&mut e.agent_id),
@@ -1019,6 +1024,10 @@ impl SessionTask {
                 let result = self.handle_ask(agent, id, spec).await;
                 let _ = reply.send(result);
             }
+            Cmd::ExpireQuestion { id, reply } => {
+                let result = self.handle_expire_question(&id).await;
+                let _ = reply.send(result);
+            }
             Cmd::Notify {
                 agent,
                 level,
@@ -1147,7 +1156,7 @@ impl SessionTask {
             | Cmd::SetTools { reply, .. } => deny(reply),
             Cmd::Spawn { reply, .. } => deny(reply),
             Cmd::Ask { reply, .. } => deny(reply),
-            Cmd::ResolvePending { reply, .. } => deny(reply),
+            Cmd::ExpireQuestion { reply, .. } | Cmd::ResolvePending { reply, .. } => deny(reply),
         }
     }
 
@@ -1732,13 +1741,14 @@ impl SessionTask {
 
     /// Registers a question's pending wait and emits `question.asked` in
     /// one step, so the event and the wait can never diverge. Returns the
-    /// session's question blocking window in policy seconds.
+    /// session's question blocking window in policy seconds and its `ttl_s`
+    /// wall-clock bound, if one is set.
     async fn handle_ask(
         &mut self,
         agent: String,
         id: String,
         spec: AskSpec,
-    ) -> Result<u64, SessionError> {
+    ) -> Result<(u64, Option<u64>), SessionError> {
         self.register_wait(&agent, PendingKind::Question, &id)?;
         self.emit(Event::QuestionAsked(QuestionAsked {
             question_id: id,
@@ -1750,7 +1760,38 @@ impl SessionTask {
         }))
         .await;
         self.recompute("question asked").await;
-        Ok(self.question_block_s())
+        Ok((self.question_block_s(), self.question_ttl_s()))
+    }
+
+    /// Expires an outstanding question: claims and removes its pending,
+    /// emits `question.expired`, and injects the expiry notice when the
+    /// wait had already detached. A blocking pending gets no injection; the
+    /// helper still on the connection receives the expiry directly.
+    async fn handle_expire_question(
+        &mut self,
+        id: &str,
+    ) -> Result<PendingResolution, SessionError> {
+        self.guard_killed()?;
+        let Some(pending) = self.pendings.remove(id) else {
+            return Err(SessionError::PendingNotFound { id: id.to_owned() });
+        };
+        let agent = pending.agent.clone();
+        self.emit(Event::QuestionExpired(QuestionExpired {
+            question_id: id.to_owned(),
+            agent_id: agent.clone(),
+        }))
+        .await;
+        if !pending.detached {
+            self.recompute("question expired").await;
+            return Ok(PendingResolution::Blocking);
+        }
+        let message = format!(
+            "Question {id} expired with no answer; none is coming, proceed on your own judgment."
+        );
+        self.inject(&agent, message).await;
+        self.pump().await;
+        self.recompute("question expiry injected").await;
+        Ok(PendingResolution::Injected)
     }
 
     /// Registers an approval's pending wait and emits `approval.requested`
@@ -1815,6 +1856,16 @@ impl SessionTask {
             .and_then(|p| p.question.clone())
             .unwrap_or_default()
             .block_s
+    }
+
+    /// The session's question `ttl_s` wall-clock bound, if one is set.
+    fn question_ttl_s(&self) -> Option<u64> {
+        self.meta
+            .config
+            .policies
+            .as_ref()
+            .and_then(|p| p.question.as_ref())
+            .and_then(|q| q.ttl_s)
     }
 
     async fn handle_notify(

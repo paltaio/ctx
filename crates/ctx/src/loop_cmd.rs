@@ -812,16 +812,28 @@ mod tests {
         let mut defaults = SessionDefaults::default();
         defaults.caps.max_depth = 2;
         defaults.caps.max_turns_per_agent = Some(10);
-        defaults.policies.question = Some(QuestionPolicy { block_s: 30 });
+        defaults.policies.question = Some(QuestionPolicy {
+            block_s: 30,
+            ttl_s: None,
+        });
         let over = LoopSessionConfig {
             max_turns_per_agent: Some(80),
-            question: Some(QuestionPolicy { block_s: 5 }),
+            question: Some(QuestionPolicy {
+                block_s: 5,
+                ttl_s: None,
+            }),
             ..LoopSessionConfig::default()
         };
         let (caps, policies) = session_knobs(&defaults, &over);
         assert_eq!(caps.max_depth, 2, "unset overrides keep the default");
         assert_eq!(caps.max_turns_per_agent, Some(80));
-        assert_eq!(policies.question, Some(QuestionPolicy { block_s: 5 }));
+        assert_eq!(
+            policies.question,
+            Some(QuestionPolicy {
+                block_s: 5,
+                ttl_s: None
+            })
+        );
     }
 
     /// A committed git repository holding a one-task ledger.

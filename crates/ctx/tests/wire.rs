@@ -10,9 +10,10 @@ use ctx::wire::{
     AgentFinished, AgentStatus, AgentText, ApprovalMode, ApprovalPolicy, ApprovalTimeout, Caps,
     ContextBudget, ContextBudgetPolicy, ContextStep, DecodeError, EngineDeathPolicy, ErrorCode,
     Event, EventFrame, Frame, FrameCodec, FrameReader, FrameWriter, Hello, Policies, QuestionAsked,
-    QuestionPolicy, RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction, ReqFrame,
-    Request, ResFrame, SessionBroken, SessionCreate, SessionInterrupt, SessionState,
-    SessionStateChange, ToolRegister, ToolSpec, ToolStarted, TurnInterrupted, TurnUsage, Usage,
+    QuestionExpired, QuestionPolicy, RateLimitAction, RateLimitPolicy, RateLimited,
+    RateLimitedAction, ReqFrame, Request, ResFrame, SessionBroken, SessionCreate, SessionInterrupt,
+    SessionState, SessionStateChange, ToolRegister, ToolSpec, ToolStarted, TurnInterrupted,
+    TurnUsage, Usage,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -96,7 +97,10 @@ fn full_session_create() -> Request {
             ..Caps::default()
         }),
         policies: Some(Policies {
-            question: Some(QuestionPolicy { block_s: 120 }),
+            question: Some(QuestionPolicy {
+                block_s: 120,
+                ttl_s: None,
+            }),
             approval: Some(ApprovalPolicy {
                 block_s: 60,
                 on_timeout: ApprovalTimeout::Deny,
@@ -193,10 +197,37 @@ fn caps_defaults_fill_missing_fields() {
     assert_eq!(death.resume_attempts, 2);
     let question: QuestionPolicy = serde_json::from_value(json!({})).unwrap();
     assert_eq!(question.block_s, 120);
+    assert_eq!(question.ttl_s, None);
     let approval: ApprovalPolicy = serde_json::from_value(json!({})).unwrap();
     assert_eq!(approval.block_s, 120);
     assert_eq!(approval.on_timeout, ApprovalTimeout::Deny);
     assert_eq!(ApprovalPolicy::default().on_timeout, ApprovalTimeout::Deny);
+}
+
+#[test]
+fn question_ttl_s_is_optional_and_omitted_when_absent() {
+    // Absent: the field never reaches the wire, so the shape is byte for
+    // byte today's shape.
+    let absent = QuestionPolicy {
+        block_s: 120,
+        ttl_s: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&absent).unwrap(),
+        json!({"block_s": 120})
+    );
+
+    // Present: it round-trips both directions.
+    let present = QuestionPolicy {
+        block_s: 120,
+        ttl_s: Some(900),
+    };
+    let value = serde_json::to_value(&present).unwrap();
+    assert_eq!(value, json!({"block_s": 120, "ttl_s": 900}));
+    assert_eq!(
+        serde_json::from_value::<QuestionPolicy>(value).unwrap(),
+        present
+    );
 }
 
 #[test]
@@ -349,6 +380,10 @@ fn event_payload_round_trips() {
             options: Some(vec!["yes".into(), "no".into()]),
             multi: None,
             allow_other: false,
+        }),
+        Event::QuestionExpired(QuestionExpired {
+            question_id: "q1".into(),
+            agent_id: "a1".into(),
         }),
         Event::AgentFinished(AgentFinished {
             agent_id: "a2".into(),

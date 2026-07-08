@@ -1033,7 +1033,8 @@ impl SessionManager {
 
     /// Registers a question for an agent and emits `question.asked`, both
     /// in one step so the event and the pending wait can never diverge.
-    /// Returns the session's question blocking window in policy seconds.
+    /// Returns the session's question blocking window in policy seconds and
+    /// its `ttl_s` wall-clock bound, if one is set.
     ///
     /// # Errors
     ///
@@ -1045,11 +1046,31 @@ impl SessionManager {
         agent: &str,
         id: &str,
         spec: AskSpec,
-    ) -> Result<u64, SessionError> {
+    ) -> Result<(u64, Option<u64>), SessionError> {
         self.command(sid, |reply| Cmd::Ask {
             agent: agent.to_owned(),
             id: id.to_owned(),
             spec,
+            reply,
+        })
+        .await
+    }
+
+    /// Expires an outstanding question whose `ttl_s` lapsed: claims and
+    /// removes the pending, emits `question.expired`, and injects the
+    /// expiry notice when the wait had already detached. A blocking pending
+    /// gets no injection; its helper receives the expiry directly.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session or a pending already gone.
+    pub async fn expire_question(
+        &self,
+        sid: &str,
+        id: &str,
+    ) -> Result<PendingResolution, SessionError> {
+        self.command(sid, |reply| Cmd::ExpireQuestion {
+            id: id.to_owned(),
             reply,
         })
         .await
@@ -1280,6 +1301,13 @@ fn validate_policies(spec: &SessionCreate) -> Result<(), SessionError> {
                 });
             }
         }
+    }
+    if let Some(question) = &policies.question
+        && question.ttl_s == Some(0)
+    {
+        return Err(SessionError::InvalidPolicy {
+            detail: "question ttl_s must be positive".to_owned(),
+        });
     }
     if let Some(ContextBudgetPolicy::On(budget)) = &policies.context_budget
         && let Err(detail) = budget.validate()
