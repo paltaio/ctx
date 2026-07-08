@@ -202,7 +202,12 @@ fn container_body(spec: &SandboxSpec) -> ContainerCreateBody {
         host_config: Some(HostConfig {
             network_mode: Some("none".to_owned()),
             binds: Some(binds),
-            tmpfs: Some(HashMap::from([("/tmp".to_owned(), String::new())])),
+            // exec because engines extract bundled native libraries into
+            // /tmp and dlopen them; Docker's default flags add noexec.
+            tmpfs: Some(HashMap::from([(
+                "/tmp".to_owned(),
+                "rw,exec,nosuid,nodev".to_owned(),
+            )])),
             memory: Some(i64::from(spec.memory_mib) * 1024 * 1024),
             pids_limit: Some(i64::from(spec.pids)),
             ..Default::default()
@@ -411,7 +416,7 @@ mod tests {
         assert_eq!(host.pids_limit, Some(512));
         assert_eq!(
             host.tmpfs.expect("tmpfs should be set").get("/tmp"),
-            Some(&String::new())
+            Some(&"rw,exec,nosuid,nodev".to_owned())
         );
         assert_eq!(host.cap_add, None);
     }
