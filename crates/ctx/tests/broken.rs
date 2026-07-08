@@ -72,7 +72,10 @@ async fn broken_session(rig: &FaultRig) -> String {
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Running).await;
     rig.fault.fail_appends();
-    rig.manager.send(&sid, None, "trigger", true).await.unwrap();
+    rig.manager
+        .send(&sid, None, "trigger", None, true)
+        .await
+        .unwrap();
     wait_meta_failed(&rig.store, &sid).await;
     sid
 }
@@ -95,7 +98,10 @@ async fn a_failed_event_append_breaks_the_session_and_signals_broken() {
     // Arm appends, then trigger one: the agent.input append fails and
     // breaks the session.
     rig.fault.fail_appends();
-    rig.manager.send(&sid, None, "another", true).await.unwrap();
+    rig.manager
+        .send(&sid, None, "another", None, true)
+        .await
+        .unwrap();
 
     let frame = recv_broken(&mut sub).await;
     assert_eq!(frame.seq, 0, "the broken signal reserves seq 0");
@@ -135,7 +141,7 @@ async fn a_broken_session_rejects_wire_mutations_with_internal() {
     // code the carve-out requires.
     let err = rig
         .manager
-        .send(&sid, None, "again", true)
+        .send(&sid, None, "again", None, true)
         .await
         .unwrap_err();
     assert!(
@@ -210,7 +216,10 @@ async fn a_raw_log_open_failure_at_turn_start_breaks_the_session() {
     // Arm raw-log opens, then reopen: the new turn's create_raw fails
     // before any TurnStarted is emitted.
     rig.fault.fail_raw_turns();
-    rig.manager.send(&sid, None, "again", true).await.unwrap();
+    rig.manager
+        .send(&sid, None, "again", None, true)
+        .await
+        .unwrap();
 
     let frame = recv_broken(&mut sub).await;
     assert_eq!(frame.seq, 0, "the broken signal reserves seq 0");

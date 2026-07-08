@@ -996,7 +996,7 @@ impl HarnessServer {
                     let text = args.text.clone();
                     Box::new(move || {
                         Box::pin(async move {
-                            match manager.send(&sid, Some(&target), &text, false).await {
+                            match manager.send(&sid, Some(&target), &text, None, false).await {
                                 Ok(()) => format!("message sent to agent {target}"),
                                 Err(e) => format!("send failed: {e}"),
                             }
@@ -1012,7 +1012,7 @@ impl HarnessServer {
         // own send must not resurrect its session.
         match self
             .manager
-            .send(sid, Some(&args.agent), &args.text, false)
+            .send(sid, Some(&args.agent), &args.text, None, false)
             .await
         {
             Ok(()) => Response::ok_empty(),

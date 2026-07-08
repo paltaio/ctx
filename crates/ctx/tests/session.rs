@@ -480,7 +480,7 @@ async fn send_reopens_a_completed_session_and_the_latest_result_wins() {
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
     rig.manager
-        .send(&sid, None, "one more thing", true)
+        .send(&sid, None, "one more thing", None, true)
         .await
         .unwrap();
     let events = wait_until(&rig.store, &sid, |e| results(e).len() == 2).await;
@@ -536,7 +536,7 @@ async fn send_reopens_a_failed_session_through_the_stored_engine_session() {
     );
 
     rig.manager
-        .send(&sid, None, "try again", true)
+        .send(&sid, None, "try again", None, true)
         .await
         .unwrap();
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
@@ -572,7 +572,7 @@ async fn kill_terminates_a_running_turn_and_later_sends_error() {
 
     let err = rig
         .manager
-        .send(&sid, None, "hello?", true)
+        .send(&sid, None, "hello?", None, true)
         .await
         .unwrap_err();
     assert!(matches!(err, SessionError::Killed { .. }), "got {err:?}");
@@ -746,7 +746,7 @@ async fn an_engine_interrupted_turn_with_queued_work_continues() {
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Running).await;
     rig.manager
-        .send(&sid, None, "keep going", true)
+        .send(&sid, None, "keep going", None, true)
         .await
         .unwrap();
 
@@ -822,7 +822,7 @@ async fn interrupt_then_send_steers_the_same_conversation() {
     wait_until(&rig.store, &sid, |e| !interrupts(e).is_empty()).await;
 
     rig.manager
-        .send(&sid, None, "new direction", true)
+        .send(&sid, None, "new direction", None, true)
         .await
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Completed).await;
@@ -912,8 +912,14 @@ async fn sends_during_a_turn_batch_into_one_follow_up() {
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Running).await;
 
-    rig.manager.send(&sid, None, "alpha", true).await.unwrap();
-    rig.manager.send(&sid, None, "beta", true).await.unwrap();
+    rig.manager
+        .send(&sid, None, "alpha", None, true)
+        .await
+        .unwrap();
+    rig.manager
+        .send(&sid, None, "beta", None, true)
+        .await
+        .unwrap();
 
     wait_state(&rig.store, &sid, SessionState::Completed).await;
     let specs = rig.engine.specs();
@@ -935,7 +941,13 @@ async fn session_run_enqueues_all_messages_and_runs_one_turn() {
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
     rig.manager
-        .run(&sid, None, vec!["a".into(), "b".into(), "c".into()], true)
+        .run(
+            &sid,
+            None,
+            vec!["a".into(), "b".into(), "c".into()],
+            None,
+            true,
+        )
         .await
         .unwrap();
     let events = wait_until(&rig.store, &sid, |e| results(e).len() == 2).await;
@@ -981,7 +993,7 @@ async fn session_run_while_busy_defers_to_the_turn_boundary() {
     wait_state(&rig.store, &sid, SessionState::Running).await;
 
     rig.manager
-        .run(&sid, None, vec!["alpha".into(), "beta".into()], true)
+        .run(&sid, None, vec!["alpha".into(), "beta".into()], None, true)
         .await
         .unwrap();
     // The batch queued while the turn runs: inputs recorded, no new turn.
@@ -1023,7 +1035,7 @@ async fn turn_started_fires_for_every_turn_and_persists() {
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
     rig.manager
-        .send(&sid, None, "one more", true)
+        .send(&sid, None, "one more", None, true)
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |e| results(e).len() == 2).await;
@@ -1048,7 +1060,10 @@ async fn session_run_with_empty_messages_is_a_noop_when_nothing_is_queued() {
     wait_state(&rig.store, &sid, SessionState::Completed).await;
     let before = rig.store.events_after(&sid, 0).unwrap().len();
 
-    rig.manager.run(&sid, None, vec![], true).await.unwrap();
+    rig.manager
+        .run(&sid, None, vec![], None, true)
+        .await
+        .unwrap();
 
     let after = decode(&rig.store.events_after(&sid, 0).unwrap());
     assert_eq!(after.len(), before, "an empty run emitted nothing");
@@ -1070,7 +1085,7 @@ async fn session_run_reopens_a_completed_session_like_a_send() {
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
     rig.manager
-        .run(&sid, None, vec!["one more thing".into()], true)
+        .run(&sid, None, vec!["one more thing".into()], None, true)
         .await
         .unwrap();
     let events = wait_until(&rig.store, &sid, |e| results(e).len() == 2).await;
@@ -1234,10 +1249,13 @@ async fn turn_allowance_passes_through_and_exhaustion_finishes_the_agent() {
     ]);
     let sid = rig.manager.create_session(spec).await.unwrap();
     wait_state(&rig.store, &sid, SessionState::Running).await;
-    rig.manager.send(&sid, None, "more", true).await.unwrap();
+    rig.manager
+        .send(&sid, None, "more", None, true)
+        .await
+        .unwrap();
     wait_until(&rig.store, &sid, |_| rig.engine.specs().len() == 2).await;
     rig.manager
-        .send(&sid, None, "even more", true)
+        .send(&sid, None, "even more", None, true)
         .await
         .unwrap();
 
@@ -1280,10 +1298,13 @@ async fn budget_allowance_passes_through_and_exhaustion_finishes_the_agent() {
     ]);
     let sid = rig.manager.create_session(spec).await.unwrap();
     wait_state(&rig.store, &sid, SessionState::Running).await;
-    rig.manager.send(&sid, None, "more", true).await.unwrap();
+    rig.manager
+        .send(&sid, None, "more", None, true)
+        .await
+        .unwrap();
     wait_until(&rig.store, &sid, |_| rig.engine.specs().len() == 2).await;
     rig.manager
-        .send(&sid, None, "even more", true)
+        .send(&sid, None, "even more", None, true)
         .await
         .unwrap();
 
@@ -1898,7 +1919,7 @@ async fn a_send_is_persisted_as_agent_input_for_its_target_agent() {
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
     rig.manager
-        .send(&sid, None, "one more thing", true)
+        .send(&sid, None, "one more thing", None, true)
         .await
         .unwrap();
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;

@@ -728,7 +728,7 @@ impl SessionManager {
         }
         registry.quiesce(sid).await?;
         self.adopt_session(sid).await?;
-        self.send(sid, None, text, false).await
+        self.send(sid, None, text, None, false).await
     }
 
     /// Drops a session's task handle: the task winds down and later
@@ -807,12 +807,14 @@ impl SessionManager {
         sid: &str,
         agent: Option<&str>,
         text: &str,
+        model: Option<&str>,
         reopen: bool,
     ) -> Result<(), SessionError> {
-        tracing::debug!(sid, ?agent, reopen, "user message queued");
+        tracing::debug!(sid, ?agent, ?model, reopen, "user message queued");
         self.command(sid, |reply| Cmd::Send {
             agent: agent.map(str::to_owned),
             texts: vec![text.to_owned()],
+            model: model.map(str::to_owned),
             reopen,
             reply,
         })
@@ -836,18 +838,21 @@ impl SessionManager {
         sid: &str,
         agent: Option<&str>,
         messages: Vec<String>,
+        model: Option<&str>,
         reopen: bool,
     ) -> Result<(), SessionError> {
         tracing::debug!(
             sid,
             ?agent,
             count = messages.len(),
+            ?model,
             reopen,
             "user batch queued"
         );
         self.command(sid, |reply| Cmd::Send {
             agent: agent.map(str::to_owned),
             texts: messages,
+            model: model.map(str::to_owned),
             reopen,
             reply,
         })

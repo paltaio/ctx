@@ -34,8 +34,8 @@ use crate::wire::{
     HelloOk, ImageFetch, ImageFetchOk, ImageReport, ImageStatusOk, LoginCancel, LoginDone,
     LoginInput, LoginPrompt, PROTO_VERSION, ProfileAuth, ProfileAuthState, ProfileListOk,
     ProfileSummary, ReqFrame, Request, ResFrame, SessionAttach, SessionAttachOk, SessionBroken,
-    SessionCreateOk, SessionListOk, SessionSetProfile, SessionState, SessionSummary, ToolSpec,
-    error_chain,
+    SessionCreateOk, SessionListOk, SessionRun, SessionSend, SessionSetProfile, SessionState,
+    SessionSummary, ToolSpec, error_chain,
 };
 
 mod hub;
@@ -679,18 +679,14 @@ impl Server {
         conn: &mut Connection,
     ) -> ResFrame {
         match request {
-            Request::SessionSend(send) => {
-                match send_routed(core, &send.session, send.agent.as_deref(), &send.text).await {
-                    Ok(()) => ResFrame::ok_empty(id),
-                    Err(e) => ctx_res(id, &e),
-                }
-            }
-            Request::SessionRun(run) => {
-                match run_routed(core, &run.session, run.agent.as_deref(), run.messages).await {
-                    Ok(()) => ResFrame::ok_empty(id),
-                    Err(e) => ctx_res(id, &e),
-                }
-            }
+            Request::SessionSend(send) => match send_routed(core, &send).await {
+                Ok(()) => ResFrame::ok_empty(id),
+                Err(e) => ctx_res(id, &e),
+            },
+            Request::SessionRun(run) => match run_routed(core, run).await {
+                Ok(()) => ResFrame::ok_empty(id),
+                Err(e) => ctx_res(id, &e),
+            },
             Request::SessionInterrupt(interrupt) => {
                 match interrupt_routed(core, &interrupt.session, interrupt.agent.as_deref()).await {
                     Ok(()) => ResFrame::ok_empty(id),
@@ -945,17 +941,16 @@ struct StreamStart {
 /// stored session without one (orphaned, or written by an earlier
 /// process) is adopted first - quiesced, re-tasked, sockets re-bound -
 /// and then sent to.
-async fn send_routed(
-    core: &Ctx,
-    sid: &str,
-    agent: Option<&str>,
-    text: &str,
-) -> Result<(), CtxError> {
+async fn send_routed(core: &Ctx, send: &SessionSend) -> Result<(), CtxError> {
     let manager = core.manager();
-    match manager.send(sid, agent, text, true).await {
+    let sid = &send.session;
+    let agent = send.agent.as_deref();
+    let text = &send.text;
+    let model = send.model.as_deref();
+    match manager.send(sid, agent, text, model, true).await {
         Err(SessionError::NotFound { .. }) => {
             core.adopt_session(sid).await?;
-            Ok(manager.send(sid, agent, text, true).await?)
+            Ok(manager.send(sid, agent, text, model, true).await?)
         }
         result => Ok(result?),
     }
@@ -964,17 +959,18 @@ async fn send_routed(
 /// Routes a wire batch run the same way as a send: adoption first when
 /// the session has no live task, then the manager queues every message
 /// and starts a turn on the queued input when the agent is idle.
-async fn run_routed(
-    core: &Ctx,
-    sid: &str,
-    agent: Option<&str>,
-    messages: Vec<String>,
-) -> Result<(), CtxError> {
+async fn run_routed(core: &Ctx, run: SessionRun) -> Result<(), CtxError> {
     let manager = core.manager();
-    match manager.run(sid, agent, messages.clone(), true).await {
+    let sid = &run.session;
+    let agent = run.agent.as_deref();
+    let model = run.model.as_deref();
+    match manager
+        .run(sid, agent, run.messages.clone(), model, true)
+        .await
+    {
         Err(SessionError::NotFound { .. }) => {
             core.adopt_session(sid).await?;
-            Ok(manager.run(sid, agent, messages, true).await?)
+            Ok(manager.run(sid, agent, run.messages, model, true).await?)
         }
         result => Ok(result?),
     }

@@ -138,7 +138,10 @@ async fn registered_tools_appear_in_later_prologues() {
         )
         .await
         .unwrap();
-    rig.manager.send(&sid, None, "go on", true).await.unwrap();
+    rig.manager
+        .send(&sid, None, "go on", None, true)
+        .await
+        .unwrap();
 
     let specs = wait_specs(&rig, 2).await;
     let first = specs[0].prologue.as_deref().unwrap();

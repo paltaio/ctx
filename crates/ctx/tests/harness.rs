@@ -838,7 +838,10 @@ async fn harness_send_cannot_reopen_a_finished_session() {
     );
 
     // The wire path still recovers it.
-    rig.manager.send(&sid, None, "recover", true).await.unwrap();
+    rig.manager
+        .send(&sid, None, "recover", None, true)
+        .await
+        .unwrap();
     wait_until(&rig.store, &sid, |events| {
         events.iter().any(|e| {
             matches!(

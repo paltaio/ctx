@@ -147,7 +147,7 @@ async fn resuming_an_orphaned_session_quiesces_the_container_first() {
     assert_eq!(orphaned, vec!["s-orph".to_owned()]);
     // Without adoption there is no session task to send to.
     let err = manager
-        .send("s-orph", None, "hello?", true)
+        .send("s-orph", None, "hello?", None, true)
         .await
         .unwrap_err();
     assert!(matches!(err, SessionError::NotFound { .. }), "got {err:?}");
@@ -222,7 +222,10 @@ async fn adoption_restores_cap_accounting() {
 
     // The stored turn count already exhausts the cap, so the send must
     // finish the agent instead of re-arming the allowance.
-    manager.send("s-cap", None, "one more", true).await.unwrap();
+    manager
+        .send("s-cap", None, "one more", None, true)
+        .await
+        .unwrap();
     wait_until(&store, "s-cap", |events| {
         events.iter().any(|e| {
             matches!(e, Event::AgentFinished(f)
@@ -291,7 +294,10 @@ async fn the_idle_reaper_destroys_the_sandbox_and_the_next_turn_recreates_it() {
     assert_eq!(registry.binding(&sid), None, "the binding is dropped");
 
     // The next turn lazily provisions a fresh container.
-    manager.send(&sid, None, "more work", true).await.unwrap();
+    manager
+        .send(&sid, None, "more work", None, true)
+        .await
+        .unwrap();
     wait_until(&store, &sid, |events| {
         events
             .iter()

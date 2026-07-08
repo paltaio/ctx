@@ -32,6 +32,11 @@ pub(crate) struct ScriptEngine {
     /// The context window reported for every model; `None` arms no
     /// context-budget ladder.
     window: Option<u64>,
+    /// Per-model window overrides. When set, `context_window` looks the
+    /// model up here (a miss reports no window) instead of `window`, so a
+    /// test can give two models different windows and watch a rebind
+    /// rescale the ladder.
+    model_windows: Option<BTreeMap<String, u64>>,
     /// Whether the engine claims a steer-file channel for mid-turn
     /// escalation delivery.
     steer: bool,
@@ -50,6 +55,7 @@ impl ScriptEngine {
             id: id.to_owned(),
             domains: domains.iter().map(|d| (*d).to_owned()).collect(),
             window: None,
+            model_windows: None,
             steer: false,
             scripts: Mutex::new(scripts.iter().cloned().collect()),
             specs: Mutex::new(Vec::new()),
@@ -63,6 +69,26 @@ impl ScriptEngine {
             id: "fake".to_owned(),
             domains: Vec::new(),
             window: Some(window),
+            model_windows: None,
+            steer,
+            scripts: Mutex::new(scripts.iter().cloned().collect()),
+            specs: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// An engine reporting a distinct context window per model, so a test
+    /// can watch a model rebind rescale the ladder. A model absent from
+    /// the map reports no window.
+    pub(crate) fn windowed_by_model(
+        windows: &[(&str, u64)],
+        steer: bool,
+        scripts: &[String],
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            id: "fake".to_owned(),
+            domains: Vec::new(),
+            window: None,
+            model_windows: Some(windows.iter().map(|(m, w)| ((*m).to_owned(), *w)).collect()),
             steer,
             scripts: Mutex::new(scripts.iter().cloned().collect()),
             specs: Mutex::new(Vec::new()),
@@ -111,8 +137,11 @@ impl Engine for ScriptEngine {
         Box::new(FakeParser::default())
     }
 
-    fn context_window(&self, _model: &str) -> Option<u64> {
-        self.window
+    fn context_window(&self, model: &str) -> Option<u64> {
+        match &self.model_windows {
+            Some(map) => map.get(model).copied(),
+            None => self.window,
+        }
     }
 
     fn steer_files(&self, agent: &str) -> Option<SteerFiles> {

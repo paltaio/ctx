@@ -841,7 +841,10 @@ impl Session {
     /// Returns an error for a killed session or one without a live task
     /// in this process.
     pub async fn send(&self, text: &str) -> Result<(), CtxError> {
-        self.inner.manager.send(&self.sid, None, text, true).await?;
+        self.inner
+            .manager
+            .send(&self.sid, None, text, None, true)
+            .await?;
         Ok(())
     }
 

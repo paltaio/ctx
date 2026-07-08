@@ -88,6 +88,9 @@ pub(super) enum Cmd {
         /// into one turn at the boundary. Empty runs input already
         /// queued.
         texts: Vec<String>,
+        /// Rebinds the target agent's model when set, taking effect at
+        /// its next turn boundary.
+        model: Option<String>,
         /// Whether a root send may reopen a completed or failed session;
         /// only the wire path passes true.
         reopen: bool,
@@ -320,6 +323,10 @@ struct Agent {
     /// The agent's context-budget ladder, when the policy is armed and
     /// the engine reports a window for its model.
     ladder: Option<Ladder>,
+    /// Set when a model rebind arrives while a turn is running: the live
+    /// ladder still tracks the running turn, so its rescale to the new
+    /// model's window is deferred to the next turn boundary.
+    ladder_stale: bool,
     finished: Option<AgentStatus>,
 }
 
@@ -849,6 +856,7 @@ impl SessionTask {
             last_raw: None,
             last_text: None,
             ladder,
+            ladder_stale: false,
             finished: None,
         };
         self.agents.insert(ROOT_AGENT.to_owned(), agent);
@@ -920,6 +928,7 @@ impl SessionTask {
                     last_raw: None,
                     last_text: None,
                     ladder,
+                    ladder_stale: false,
                     finished: stored.status,
                 },
             );
@@ -945,10 +954,13 @@ impl SessionTask {
             Cmd::Send {
                 agent,
                 texts,
+                model,
                 reopen,
                 reply,
             } => {
-                let result = self.handle_send(agent.as_deref(), texts, reopen).await;
+                let result = self
+                    .handle_send(agent.as_deref(), texts, model, reopen)
+                    .await;
                 let _ = reply.send(result);
             }
             Cmd::Spawn {
@@ -1168,6 +1180,7 @@ impl SessionTask {
         &mut self,
         agent: Option<&str>,
         texts: Vec<String>,
+        model: Option<String>,
         reopen: bool,
     ) -> Result<(), SessionError> {
         self.guard_killed()?;
@@ -1207,6 +1220,38 @@ impl SessionTask {
                 self.revive(target, reason).await;
             }
             None => {}
+        }
+        // Rebind the target's model when the send carries a new one. The
+        // next TurnSpec reads `agent.model` fresh, so a running turn keeps
+        // its already-built model and only the next turn switches. The
+        // ladder is window-scaled: rebuild it now when the target is idle,
+        // or defer the rescale to the next turn boundary when a turn is
+        // running so the live ladder is not dropped mid-flight. Ordered
+        // after revive so a just-revived agent picks up the new model over
+        // the old-model ladder revive built.
+        if let Some(new_model) = model {
+            let needs_rebind = self
+                .agents
+                .get(target)
+                .is_some_and(|a| a.model != new_model);
+            if needs_rebind {
+                let running = self.agents.get(target).is_some_and(|a| a.running.is_some());
+                let rebuilt = if running {
+                    None
+                } else {
+                    let engine = self.agents.get(target).map(|a| Arc::clone(&a.engine));
+                    engine.and_then(|e| self.build_ladder(e.as_ref(), &new_model))
+                };
+                if let Some(entry) = self.agents.get_mut(target) {
+                    entry.model = new_model;
+                    if running {
+                        entry.ladder_stale = true;
+                    } else {
+                        entry.ladder = rebuilt;
+                        entry.ladder_stale = false;
+                    }
+                }
+            }
         }
         let queued = if let Some(entry) = self.agents.get_mut(target) {
             entry.queue.extend(texts.iter().cloned());
@@ -1350,6 +1395,7 @@ impl SessionTask {
             last_raw: None,
             last_text: None,
             ladder,
+            ladder_stale: false,
             finished: None,
         };
         self.agents.insert(id.clone(), agent);
@@ -2027,6 +2073,30 @@ impl SessionTask {
     /// Arms an agent's context-budget ladder: the session's policy
     /// (defaults when unset) scaled to the agent's model window. `None`
     /// when the policy is off or the engine reports no static window.
+    /// Rescales a stale ladder to the agent's current (rebound) model at a
+    /// turn boundary. Carries the conversation's current occupancy across
+    /// the resize so context tracking continues, while re-arming the steps
+    /// and backstop against the new window.
+    fn rescale_ladder_if_stale(&mut self, id: &str) {
+        let Some(agent) = self.agents.get(id) else {
+            return;
+        };
+        if !agent.ladder_stale {
+            return;
+        }
+        let engine = Arc::clone(&agent.engine);
+        let model = agent.model.clone();
+        let occupancy = agent.ladder.as_ref().and_then(|l| l.occupancy);
+        let mut rebuilt = self.build_ladder(engine.as_ref(), &model);
+        if let Some(ladder) = rebuilt.as_mut() {
+            ladder.occupancy = occupancy;
+        }
+        if let Some(agent) = self.agents.get_mut(id) {
+            agent.ladder = rebuilt;
+            agent.ladder_stale = false;
+        }
+    }
+
     fn build_ladder(&self, engine: &dyn Engine, model: &str) -> Option<Ladder> {
         let budget = match self
             .meta
@@ -2959,6 +3029,10 @@ impl SessionTask {
         // No turn is running at this boundary, so a pending profile
         // switch lands before this turn provisions its sandbox.
         self.maybe_switch_profile().await;
+        // A model rebind that arrived mid-turn deferred its ladder rescale
+        // to this boundary; rebuild for the new window before steer files
+        // are authored against it.
+        self.rescale_ladder_if_stale(id);
         self.ensure_steer(id).await;
         let caps = self.meta.config.caps.clone().unwrap_or_default();
         let prologue = {

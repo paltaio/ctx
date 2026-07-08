@@ -518,6 +518,7 @@ fn unknown_fields_are_ignored() {
     assert_eq!(send.session, "s1");
     assert_eq!(send.text, "hi");
     assert_eq!(send.agent, None);
+    assert_eq!(send.model, None, "an absent model defaults to none");
 
     let line = r#"{"v":1,"kind":"event","sid":"s1","seq":3,"type":"log","shard":2,
         "data":{"level":"info","message":"ok","origin":"proxy"}}"#;
@@ -528,6 +529,19 @@ fn unknown_fields_are_ignored() {
         Event::decode(&frame.r#type, &frame.data),
         Ok(Event::Log(_))
     ));
+}
+
+#[test]
+fn a_session_send_carries_an_optional_model() {
+    let line = r#"{"v":1,"kind":"req","id":"c4","type":"session.send",
+        "data":{"session":"s1","text":"hi","model":"opus"}}"#;
+    let Frame::Req(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
+        panic!("expected a req frame");
+    };
+    let Request::SessionSend(send) = Request::decode(&frame.r#type, &frame.data).unwrap() else {
+        panic!("expected session.send");
+    };
+    assert_eq!(send.model.as_deref(), Some("opus"));
 }
 
 #[test]

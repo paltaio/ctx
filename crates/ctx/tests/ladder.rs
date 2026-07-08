@@ -223,7 +223,10 @@ async fn a_reopened_root_adopted_after_restart_rearms_the_ladder() {
     };
     rig.store.create_session(sid, &meta).unwrap();
     rig.manager.adopt_session(sid).await.unwrap();
-    rig.manager.send(sid, None, "go again", true).await.unwrap();
+    rig.manager
+        .send(sid, None, "go again", None, true)
+        .await
+        .unwrap();
 
     let events = wait_state(&rig.store, sid, SessionState::Completed).await;
     let specs = rig.engine.specs();
