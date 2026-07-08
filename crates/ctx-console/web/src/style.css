@@ -1773,6 +1773,31 @@ select.input {
   color: var(--text-faint);
 }
 
+.composer-model {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  flex: none;
+}
+
+.composer-model-label {
+  font-size: 11px;
+  color: var(--text-faint);
+  user-select: none;
+}
+
+.composer-model-input {
+  width: 9ch;
+  height: 36px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.composer-model-input:disabled {
+  opacity: 0.6;
+}
+
 .composer-send {
   height: 36px;
 }
@@ -1818,7 +1843,8 @@ select.input {
 
 @media (max-width: 700px) {
   .topbar-stat,
-  .topbar-engine {
+  .topbar-engine,
+  .composer-model-label {
     display: none;
   }
 

@@ -390,19 +390,22 @@ export async function backToList(): Promise<void> {
   await loadSessions();
 }
 
-export async function sendText(sid: string, text: string): Promise<void> {
+export async function sendText(sid: string, text: string, model?: string): Promise<void> {
   patch({ sendError: undefined });
+  const data: Record<string, unknown> = { session: sid, text };
+  if (model?.trim()) data.model = model.trim();
   try {
-    await req("session.send", { session: sid, text });
+    await req("session.send", data);
   } catch (err) {
     patch({ sendError: message(err) });
     throw err;
   }
 }
 
-export async function runQueued(sid: string, messages: string[]): Promise<void> {
+export async function runQueued(sid: string, messages: string[], model?: string): Promise<void> {
   patch({ sendError: undefined });
   const data: SessionRunData = { session: sid, messages };
+  if (model?.trim()) data.model = model.trim();
   try {
     await req("session.run", data);
   } catch (err) {

@@ -200,8 +200,17 @@ function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolea
   const [busy, setBusy] = useState(false);
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [runBusy, setRunBusy] = useState(false);
+  const [model, setModel] = useState("");
   const nextDraft = useRef(1);
   const ref = useRef<HTMLTextAreaElement>(null);
+
+  // the model the root agent runs on now; a blank override keeps it, a
+  // different one rebinds it on the next turn the composer starts
+  const rootModel = Object.values(t.agents).find((a) => a.depth === 0)?.model ?? "";
+  const rebind = () => {
+    const m = model.trim();
+    return m && m !== rootModel ? m : undefined;
+  };
 
   const questionOpen = t.state === "waiting_input" && hasOpenQuestion(t);
   // sending to a completed or failed session reopens it; only killed is terminal
@@ -222,7 +231,7 @@ function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolea
     const value = text.trim();
     if (!value || disabled) return;
     setBusy(true);
-    sendText(sid, value)
+    sendText(sid, value, rebind())
       .then(() => setText(""))
       .catch(() => undefined)
       .finally(() => {
@@ -251,7 +260,7 @@ function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolea
       const el = ref.current;
       if (el) el.style.height = "auto";
       interruptSession(sid)
-        .then(() => sendText(sid, steer))
+        .then(() => sendText(sid, steer, rebind()))
         .catch(() => undefined)
         .finally(() => ref.current?.focus());
     } else {
@@ -277,6 +286,7 @@ function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolea
     runQueued(
       sid,
       drafts.map((d) => d.text),
+      rebind(),
     )
       .then(() => setDrafts([]))
       .catch(() => undefined)
@@ -356,6 +366,20 @@ function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolea
             <span aria-hidden="true">{"\u25A0"}</span> Stop <kbd class="kbd">Esc</kbd>
           </button>
         )}
+        <label
+          class="composer-model"
+          title={`run the next message on this model; blank keeps the current model (${rootModel || "default"})`}
+        >
+          <span class="composer-model-label mono">model</span>
+          <input
+            class="input mono composer-model-input"
+            value={model}
+            placeholder={rootModel || "current"}
+            aria-label="model for the next message"
+            disabled={killed || wsDown}
+            onInput={(e) => setModel((e.target as HTMLInputElement).value)}
+          />
+        </label>
         <button
           class="btn btn-ghost btn-sm composer-queue"
           disabled={killed || busy || !text.trim()}

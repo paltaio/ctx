@@ -86,6 +86,8 @@ export interface SessionRunData {
   session: string;
   agent?: string;
   messages: string[];
+  // rebinds the target agent's model at its next turn boundary
+  model?: string;
 }
 
 export interface SessionInterruptData {
