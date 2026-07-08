@@ -536,6 +536,96 @@ async fn an_escaping_symlink_is_rejected() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+async fn post_bytes(app: &Router, uri: &str, body: &[u8]) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .body(Body::from(body.to_vec()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+        .await
+        .unwrap();
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
+}
+
+#[tokio::test]
+async fn uploads_land_in_the_workspace_uploads_dir() {
+    let console = console_with_workspace();
+    let (status, body) = post_bytes(
+        &console.app,
+        "/api/sessions/s1/files/upload?name=notes.txt",
+        b"dropped",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["path"], "uploads/notes.txt");
+    let ws = workspace_dir(console.state_dir(), "s1");
+    assert_eq!(
+        std::fs::read(ws.join("uploads/notes.txt")).unwrap(),
+        b"dropped"
+    );
+
+    // A second upload under the same name gets a numbered variant.
+    let (status, body) = post_bytes(
+        &console.app,
+        "/api/sessions/s1/files/upload?name=notes.txt",
+        b"again",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["path"], "uploads/notes-1.txt");
+    assert_eq!(
+        std::fs::read(ws.join("uploads/notes.txt")).unwrap(),
+        b"dropped"
+    );
+    assert_eq!(
+        std::fs::read(ws.join("uploads/notes-1.txt")).unwrap(),
+        b"again"
+    );
+}
+
+#[tokio::test]
+async fn upload_names_must_be_bare_filenames() {
+    let console = console_with_workspace();
+    for uri in [
+        "/api/sessions/s1/files/upload?name=..",
+        "/api/sessions/s1/files/upload?name=sub%2Fx.txt",
+        "/api/sessions/s1/files/upload?name=%2Fetc%2Fowned",
+        "/api/sessions/s1/files/upload?name=",
+    ] {
+        let (status, _) = post_bytes(&console.app, uri, b"x").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+    }
+    let (status, _) = post_bytes(
+        &console.app,
+        "/api/sessions/nope/files/upload?name=a.txt",
+        b"x",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_uploads_symlink_cannot_redirect_writes() {
+    let console = console_with_workspace();
+    let outside = console.state_dir().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let ws = workspace_dir(console.state_dir(), "s1");
+    std::os::unix::fs::symlink(&outside, ws.join("uploads")).unwrap();
+
+    let (status, _) = post_bytes(
+        &console.app,
+        "/api/sessions/s1/files/upload?name=a.txt",
+        b"x",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+}
+
 #[tokio::test]
 async fn an_explicit_workspace_session_resolves_the_recorded_path() {
     let missing = TempDir::new().unwrap();

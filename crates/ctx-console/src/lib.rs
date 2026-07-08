@@ -1,11 +1,12 @@
 //! The browser bridge for ctx: the wire protocol over WebSocket, claude
-//! credential management for the default profile, read-only session
-//! workspace browsing, and static serving of the web frontend.
+//! credential management for the default profile, session workspace
+//! browsing and uploads, and static serving of the web frontend.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 use ctx::server::Server;
 use tower_http::services::{ServeDir, ServeFile};
@@ -45,6 +46,10 @@ pub fn router(server: Server, login: LoginPaths, workspaces: Workspaces, web_dir
         .route("/api/logout", post(login::logout))
         .route("/api/sessions/{sid}/files", get(files::list))
         .route("/api/sessions/{sid}/files/raw", get(files::raw))
+        .route(
+            "/api/sessions/{sid}/files/upload",
+            post(files::upload).layer(DefaultBodyLimit::max(files::UPLOAD_BODY_LIMIT)),
+        )
         .with_state(state);
     let index = web_dir.join("index.html");
     if index.is_file() {

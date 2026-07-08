@@ -8,8 +8,10 @@ import {
   sendText,
   setSessionProfile,
   showAccounts,
+  uploadFile,
 } from "../actions";
-import { fmtCost, fmtTokens } from "../format";
+import { attachmentNote } from "../attachments";
+import { fmtBytes, fmtCost, fmtTokens } from "../format";
 import type { AppState, Item, Timeline } from "../store";
 import { getState, patch } from "../store";
 import type { EngineProfile } from "../wire";
@@ -99,6 +101,22 @@ function SessionAccount({
 interface Draft {
   id: number;
   text: string;
+}
+
+// A file dropped or picked into the composer: uploading until `path`
+// (its workspace-relative location) or `error` arrives. `preview` is a
+// local object URL for image thumbnails, revoked when the chip goes.
+interface Attachment {
+  id: number;
+  name: string;
+  size: number;
+  preview?: string;
+  path?: string;
+  error?: string;
+}
+
+function dropPreview(a: Attachment): void {
+  if (a.preview) URL.revokeObjectURL(a.preview);
 }
 
 function DraftRow({
@@ -201,8 +219,13 @@ function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolea
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [runBusy, setRunBusy] = useState(false);
   const [model, setModel] = useState("");
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [dragOver, setDragOver] = useState(false);
   const nextDraft = useRef(1);
+  const nextAttach = useRef(1);
+  const dragDepth = useRef(0);
   const ref = useRef<HTMLTextAreaElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
 
   // the model the root agent runs on now; a blank override keeps it, a
   // different one rebinds it on the next turn the composer starts
@@ -227,12 +250,61 @@ function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolea
           ? "Send a message to resume this session"
           : undefined;
 
+  // files upload as they arrive; a send consumes the ones that finished
+  const ready = attachments.filter((a): a is Attachment & { path: string } => a.path !== undefined);
+  const uploading = attachments.some((a) => !a.path && !a.error);
+
+  // chips can be gone before their revoke sites run (session switch
+  // unmounts the composer), so the leftovers are revoked on unmount
+  const attachRef = useRef(attachments);
+  attachRef.current = attachments;
+  useEffect(() => () => attachRef.current.forEach(dropPreview), []);
+
+  const addFiles = (list: ArrayLike<File>) => {
+    if (killed) return;
+    for (const file of Array.from(list)) {
+      const id = nextAttach.current++;
+      const preview = file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined;
+      setAttachments((a) => [...a, { id, name: file.name, size: file.size, preview }]);
+      uploadFile(sid, file)
+        .then((path) => setAttachments((a) => a.map((x) => (x.id === id ? { ...x, path } : x))))
+        .catch((err: unknown) => {
+          const error = err instanceof Error ? err.message : String(err);
+          setAttachments((a) => a.map((x) => (x.id === id ? { ...x, error } : x)));
+        });
+    }
+  };
+
+  // the sent message carries the uploaded files as workspace paths the
+  // agent reads with its own tools; the timeline parses the note back
+  // out and renders the files instead
+  const withAttachments = (value: string): string => {
+    if (ready.length === 0) return value;
+    const note = attachmentNote(ready.map((a) => a.path));
+    return value ? `${value}\n\n${note}` : note;
+  };
+
+  const removeAttachment = (id: number) =>
+    setAttachments((a) => {
+      a.filter((x) => x.id === id).forEach(dropPreview);
+      return a.filter((x) => x.id !== id);
+    });
+
+  const consumeAttachments = () =>
+    setAttachments((a) => {
+      a.filter((x) => x.path).forEach(dropPreview);
+      return a.filter((x) => !x.path);
+    });
+
   const submit = () => {
     const value = text.trim();
-    if (!value || disabled) return;
+    if ((!value && ready.length === 0) || disabled || uploading) return;
     setBusy(true);
-    sendText(sid, value, rebind())
-      .then(() => setText(""))
+    sendText(sid, withAttachments(value), rebind())
+      .then(() => {
+        setText("");
+        consumeAttachments();
+      })
       .catch(() => undefined)
       .finally(() => {
         setBusy(false);
@@ -254,9 +326,11 @@ function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolea
   // holding the key; when it returns false, normal textarea behavior stands.
   const escInterrupt = (): boolean => {
     if (!running || wsDown || getState().loginFlow) return false;
-    const steer = text.trim();
-    if (steer) {
+    const typed = text.trim();
+    if (typed) {
+      const steer = withAttachments(typed);
       setText("");
+      consumeAttachments();
       const el = ref.current;
       if (el) el.style.height = "auto";
       interruptSession(sid)
@@ -272,8 +346,9 @@ function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolea
   // staging is client-side only, so a lost socket does not block it
   const stage = () => {
     const value = text.trim();
-    if (!value || killed || busy) return;
-    setDrafts((d) => [...d, { id: nextDraft.current++, text: value }]);
+    if ((!value && ready.length === 0) || killed || busy || uploading) return;
+    setDrafts((d) => [...d, { id: nextDraft.current++, text: withAttachments(value) }]);
+    consumeAttachments();
     setText("");
     const el = ref.current;
     if (el) el.style.height = "auto";
@@ -327,7 +402,53 @@ function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolea
           </div>
         </div>
       )}
-      <div class="composer">
+      {attachments.length > 0 && (
+        <div class="attach-tray" role="group" aria-label="attached files">
+          {attachments.map((a) => (
+            <span
+              class={`attach-chip${a.error ? " attach-chip-error" : ""}`}
+              key={a.id}
+              title={a.error ?? (a.path ? `/workspace/${a.path}` : "uploading")}
+            >
+              {!a.path && !a.error && <Spinner />}
+              {a.preview && <img class="attach-thumb" src={a.preview} alt="" />}
+              <span class="attach-name">{a.name}</span>
+              <span class="attach-size num">{a.error ?? fmtBytes(a.size)}</span>
+              <button
+                class="draft-remove"
+                aria-label={`remove attachment ${a.name}`}
+                onClick={() => removeAttachment(a.id)}
+              >
+                {"\u00D7"}
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+      <div
+        class={`composer${dragOver ? " composer-dragover" : ""}`}
+        onDragEnter={(e) => {
+          if (killed || !e.dataTransfer?.types.includes("Files")) return;
+          e.preventDefault();
+          dragDepth.current += 1;
+          setDragOver(true);
+        }}
+        onDragOver={(e) => {
+          if (killed || !e.dataTransfer?.types.includes("Files")) return;
+          e.preventDefault();
+        }}
+        onDragLeave={() => {
+          if (dragDepth.current > 0) dragDepth.current -= 1;
+          if (dragDepth.current === 0) setDragOver(false);
+        }}
+        onDrop={(e) => {
+          if (killed || !e.dataTransfer?.files.length) return;
+          e.preventDefault();
+          dragDepth.current = 0;
+          setDragOver(false);
+          addFiles(e.dataTransfer.files);
+        }}
+      >
         <span class="composer-prompt mono" aria-hidden="true">
           {"\u203A"}
         </span>
@@ -344,6 +465,13 @@ function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolea
             setText(el.value);
             el.style.height = "auto";
             el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+          }}
+          onPaste={(e) => {
+            const files = e.clipboardData?.files;
+            if (files?.length) {
+              e.preventDefault();
+              addFiles(files);
+            }
           }}
           onKeyDown={(e) => {
             if (e.key === "Escape") {
@@ -380,15 +508,39 @@ function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolea
             onInput={(e) => setModel((e.target as HTMLInputElement).value)}
           />
         </label>
+        <input
+          ref={fileRef}
+          type="file"
+          multiple
+          hidden
+          aria-hidden="true"
+          onChange={(e) => {
+            const el = e.target as HTMLInputElement;
+            if (el.files?.length) addFiles(el.files);
+            el.value = "";
+          }}
+        />
+        <button
+          class="btn btn-ghost btn-sm composer-attach"
+          disabled={killed}
+          title="Attach files; they upload into the session workspace"
+          onClick={() => fileRef.current?.click()}
+        >
+          Attach
+        </button>
         <button
           class="btn btn-ghost btn-sm composer-queue"
-          disabled={killed || busy || !text.trim()}
+          disabled={killed || busy || uploading || (!text.trim() && ready.length === 0)}
           title="Stage this message; staged messages run together"
           onClick={stage}
         >
           Queue
         </button>
-        <button class="btn btn-primary btn-sm composer-send" disabled={disabled || !text.trim()} onClick={submit}>
+        <button
+          class="btn btn-primary btn-sm composer-send"
+          disabled={disabled || uploading || (!text.trim() && ready.length === 0)}
+          onClick={submit}
+        >
           {busy ? <Spinner /> : "Send"}
         </button>
       </div>

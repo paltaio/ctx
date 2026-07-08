@@ -1,13 +1,15 @@
-//! Read-only browsing of a session's workspace: directory listings and
-//! raw file bytes, resolved through the same mount table the session's
-//! sandbox uses.
+//! Browsing and uploads for a session's workspace: directory listings,
+//! raw file bytes, and file uploads into `uploads/`, resolved through
+//! the same mount table the session's sandbox uses.
 
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -22,6 +24,12 @@ use crate::AppState;
 /// The container path the session workspace mounts at; identifies the
 /// workspace row in the session's mount table.
 const WORKSPACE_MOUNT: &str = "/workspace";
+
+/// The workspace directory uploaded files land in.
+const UPLOAD_SUBDIR: &str = "uploads";
+
+/// Most bytes accepted for one uploaded file.
+pub(crate) const UPLOAD_BODY_LIMIT: usize = 100 * 1024 * 1024;
 
 /// Resolves session workspace roots from recorded session meta and
 /// serves read-only filesystem views under them.
@@ -167,6 +175,64 @@ impl Workspaces {
         }
         fs::read(&file).map_err(|_| FilesError::NotFound)
     }
+
+    /// Writes uploaded bytes into the workspace `uploads/` directory.
+    /// The name must be a bare filename; when it is already taken the
+    /// upload gets a numbered variant instead of clobbering. Returns
+    /// the workspace-relative path written.
+    fn save_upload(&self, sid: &str, name: &str, bytes: &[u8]) -> Result<String, FilesError> {
+        let mut components = Path::new(name).components();
+        if !matches!(components.next(), Some(Component::Normal(part)) if part == name)
+            || components.next().is_some()
+        {
+            return Err(FilesError::InvalidPath);
+        }
+        let root = self
+            .root(sid)?
+            .canonicalize()
+            .map_err(|_| FilesError::NotFound)?;
+        fs::create_dir_all(root.join(UPLOAD_SUBDIR))
+            .map_err(|e| FilesError::Internal(e.to_string()))?;
+        // Canonicalize after creation so an `uploads` symlink planted
+        // inside the workspace cannot redirect the write outside it.
+        let dir = root
+            .join(UPLOAD_SUBDIR)
+            .canonicalize()
+            .map_err(|e| FilesError::Internal(e.to_string()))?;
+        if !dir.starts_with(&root) {
+            return Err(FilesError::InvalidPath);
+        }
+        let (stem, ext) = match name.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() => (stem, Some(ext)),
+            _ => (name, None),
+        };
+        for attempt in 0..1000_u32 {
+            let candidate = match (attempt, ext) {
+                (0, _) => name.to_owned(),
+                (n, Some(ext)) => format!("{stem}-{n}.{ext}"),
+                (n, None) => format!("{stem}-{n}"),
+            };
+            let target = dir.join(&candidate);
+            let open = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target);
+            match open {
+                Ok(mut file) => {
+                    if let Err(e) = file.write_all(bytes) {
+                        let _ = fs::remove_file(&target);
+                        return Err(FilesError::Internal(e.to_string()));
+                    }
+                    return Ok(format!("{UPLOAD_SUBDIR}/{candidate}"));
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(FilesError::Internal(e.to_string())),
+            }
+        }
+        Err(FilesError::Internal(
+            "too many upload name collisions".to_owned(),
+        ))
+    }
 }
 
 #[derive(Deserialize)]
@@ -228,6 +294,27 @@ pub(crate) async fn raw(
             .insert(header::CONTENT_DISPOSITION, value);
     }
     response
+}
+
+#[derive(Deserialize)]
+pub(crate) struct UploadQuery {
+    name: String,
+}
+
+pub(crate) async fn upload(
+    State(state): State<AppState>,
+    UrlPath(sid): UrlPath<String>,
+    Query(query): Query<UploadQuery>,
+    body: Bytes,
+) -> Response {
+    let files = Arc::clone(&state.files);
+    let joined =
+        tokio::task::spawn_blocking(move || files.save_upload(&sid, &query.name, &body)).await;
+    match joined {
+        Ok(Ok(path)) => Json(json!({ "path": path })).into_response(),
+        Ok(Err(e)) => e.into_response(),
+        Err(_) => FilesError::Internal("files task failed".to_owned()).into_response(),
+    }
 }
 
 /// The response content type, from the requested name's extension.

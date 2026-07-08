@@ -1178,6 +1178,43 @@ select.input {
   padding-top: 0;
 }
 
+/* files attached to a sent message */
+
+.tl-attach-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.tl-text + .tl-attach-list {
+  margin-top: 8px;
+}
+
+.tl-attach-img {
+  display: block;
+  max-width: 320px;
+  max-height: 240px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+}
+
+.tl-attach-file {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  font-size: 12px;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  text-decoration: none;
+}
+
+.tl-attach-file:hover {
+  border-color: var(--accent);
+}
+
 .stream-cursor {
   display: inline-block;
   width: 7px;
@@ -1720,6 +1757,79 @@ select.input {
 
 .draft-edit:focus {
   outline: none;
+}
+
+/* composer attachments */
+
+.attach-tray {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: none;
+  width: 100%;
+  max-width: 892px;
+  margin: 0 auto;
+  padding: 8px 16px 0;
+}
+
+.attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 340px;
+  padding: 3px 4px 3px 9px;
+  font-size: 12px;
+  color: var(--text-muted);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.attach-chip-error {
+  color: var(--err);
+  border-color: var(--err);
+  background: var(--err-soft);
+}
+
+.attach-thumb {
+  width: 22px;
+  height: 22px;
+  object-fit: cover;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+}
+
+.attach-name {
+  font-family: var(--mono);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attach-chip-error .attach-name {
+  color: var(--err);
+}
+
+.attach-size {
+  font-size: 11px;
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attach-chip-error .attach-size {
+  color: var(--err);
+}
+
+.composer-attach {
+  height: 36px;
+}
+
+.composer-dragover .composer-input {
+  border-color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .composer-queue {

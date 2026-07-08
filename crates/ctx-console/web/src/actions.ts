@@ -445,6 +445,16 @@ export async function deleteSession(sid: string): Promise<void> {
   }
 }
 
+// Uploads a file into the session workspace; resolves to the
+// workspace-relative path it was written under.
+export async function uploadFile(sid: string, file: File): Promise<string> {
+  const url = `/api/sessions/${encodeURIComponent(sid)}/files/upload?name=${encodeURIComponent(file.name)}`;
+  const res = await fetch(url, { method: "POST", body: file });
+  const data = (await res.json().catch(() => ({}))) as { path?: string; error?: string };
+  if (!res.ok || !data.path) throw new Error(data.error ?? `upload returned ${res.status}`);
+  return data.path;
+}
+
 export function listFiles(sid: string, path: string): Promise<FileListing> {
   const q = path ? `?path=${encodeURIComponent(path)}` : "";
   return getJson<FileListing>(`/api/sessions/${encodeURIComponent(sid)}/files${q}`);

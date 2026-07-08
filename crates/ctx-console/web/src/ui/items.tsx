@@ -1,6 +1,7 @@
 import { useState } from "preact/hooks";
 import type { ComponentChildren } from "preact";
-import { answerApproval, answerQuestion } from "../actions";
+import { answerApproval, answerQuestion, rawFileUrl } from "../actions";
+import { fileName, isImagePath, splitAttachments } from "../attachments";
 import { argsCommand, argsPaths, compactJson, fmtCost, fmtTokens, prettyJson } from "../format";
 import type { Item } from "../store";
 import { Spinner } from "./bits";
@@ -265,7 +266,8 @@ export function TimelineItem({ sid, item }: { sid: string; item: Item }) {
           </span>
         </div>
       );
-    case "input":
+    case "input": {
+      const { text, attachments } = splitAttachments(item.text);
       return (
         <div
           class={`tl-input-row${item.depth > 0 ? " tl-nested" : ""}`}
@@ -273,10 +275,31 @@ export function TimelineItem({ sid, item }: { sid: string; item: Item }) {
         >
           <div class={`tl-input-bubble${item.pending ? " tl-input-queued" : ""}`}>
             {item.pending && <span class="tl-input-state">queued</span>}
-            <div class="tl-text">{item.text}</div>
+            {text && <div class="tl-text">{text}</div>}
+            {attachments.length > 0 && (
+              <div class="tl-attach-list">
+                {attachments.map((rel) =>
+                  isImagePath(rel) ? (
+                    <a key={rel} href={rawFileUrl(sid, rel)} target="_blank" rel="noreferrer">
+                      <img
+                        class="tl-attach-img"
+                        src={rawFileUrl(sid, rel)}
+                        alt={fileName(rel)}
+                        loading="lazy"
+                      />
+                    </a>
+                  ) : (
+                    <a key={rel} class="tl-attach-file mono" href={rawFileUrl(sid, rel, true)}>
+                      {fileName(rel)}
+                    </a>
+                  ),
+                )}
+              </div>
+            )}
           </div>
         </div>
       );
+    }
     case "interrupted":
       return (
         <div class="tl-divider tl-divider-interrupted">
