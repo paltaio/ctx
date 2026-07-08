@@ -33,4 +33,4 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 futures-util = { workspace = true, default-features = true }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "rt", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "test-util", "time"] }

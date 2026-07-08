@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use bollard::Docker;
 use bollard::query_parameters::BuildImageOptionsBuilder;
@@ -31,6 +32,10 @@ pub(crate) const SHIM_ENTRY: &str = "ctx-shim";
 /// excluded from context assembly.
 const CACHE_ENTRY: &str = "bin";
 
+/// Maximum silence between build-progress items before the build is
+/// aborted.
+const BUILD_IDLE_TIMEOUT: Duration = Duration::from_mins(5);
+
 /// A failure while building or inspecting the sandbox image.
 #[derive(Debug, thiserror::Error)]
 pub enum ImageError {
@@ -45,6 +50,8 @@ pub enum ImageError {
     ContextTask(#[from] tokio::task::JoinError),
     #[error("image build failed: {message}")]
     Build { message: String },
+    #[error("image build stalled: no progress for {0:?}")]
+    BuildStalled(Duration),
     #[error("docker engine api error")]
     Api(#[from] bollard::errors::Error),
 }
@@ -117,7 +124,7 @@ impl ImageBuilder {
     pub async fn build(
         &self,
         request: &BuildRequest,
-        mut progress: impl FnMut(&str),
+        progress: impl FnMut(&str),
     ) -> Result<(), ImageError> {
         let context_dir = request.context_dir.clone();
         let shim = request.shim.clone();
@@ -125,30 +132,10 @@ impl ImageBuilder {
             tokio::task::spawn_blocking(move || build_context(&context_dir, &shim)).await??;
 
         let options = BuildImageOptionsBuilder::default().t(&request.tag).build();
-        let mut stream =
+        let stream =
             self.docker
                 .build_image(options, None, Some(bollard::body_full(context.into())));
-        while let Some(item) = stream.next().await {
-            let info = item?;
-            if let Some(detail) = info.error_detail {
-                return Err(ImageError::Build {
-                    message: detail.message.unwrap_or_default(),
-                });
-            }
-            if let Some(line) = &info.stream {
-                let line = line.trim_end_matches('\n');
-                if !line.is_empty() {
-                    progress(line);
-                }
-            }
-            if let Some(status) = &info.status {
-                match &info.id {
-                    Some(id) => progress(&format!("{id}: {status}")),
-                    None => progress(status),
-                }
-            }
-        }
-        Ok(())
+        drain_build_stream(stream, BUILD_IDLE_TIMEOUT, progress).await
     }
 
     /// Inspects the local tag.
@@ -179,6 +166,43 @@ impl ImageBuilder {
             Err(err) => Err(err.into()),
         }
     }
+}
+
+/// Consumes a Docker build progress stream, feeding each daemon line to
+/// `progress`, and aborts if the daemon falls silent for longer than
+/// `idle` between items. bollard's client timeout covers response headers
+/// only, not the body stream, so this idle bound is what keeps a stalled
+/// build from hanging the caller forever.
+async fn drain_build_stream(
+    stream: impl futures_util::Stream<Item = Result<bollard::models::BuildInfo, bollard::errors::Error>>,
+    idle: Duration,
+    mut progress: impl FnMut(&str),
+) -> Result<(), ImageError> {
+    tokio::pin!(stream);
+    while let Some(item) = tokio::time::timeout(idle, stream.next())
+        .await
+        .map_err(|_| ImageError::BuildStalled(idle))?
+    {
+        let info = item?;
+        if let Some(detail) = info.error_detail {
+            return Err(ImageError::Build {
+                message: detail.message.unwrap_or_default(),
+            });
+        }
+        if let Some(line) = &info.stream {
+            let line = line.trim_end_matches('\n');
+            if !line.is_empty() {
+                progress(line);
+            }
+        }
+        if let Some(status) = &info.status {
+            match &info.id {
+                Some(id) => progress(&format!("{id}: {status}")),
+                None => progress(status),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Assembles the build context tar: every regular file under `dir` at its
@@ -245,8 +269,16 @@ mod tests {
     #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
     use std::io::Read;
+    use std::time::Duration;
 
-    use super::{ImageError, build_context};
+    use super::{ImageError, build_context, drain_build_stream};
+
+    fn info_line(stream: &str) -> bollard::models::BuildInfo {
+        bollard::models::BuildInfo {
+            stream: Some(stream.to_owned()),
+            ..Default::default()
+        }
+    }
 
     fn entries(archive: &[u8]) -> Vec<(String, u32, Vec<u8>)> {
         let mut out = Vec::new();
@@ -330,6 +362,38 @@ mod tests {
             .collect();
         assert_eq!(shims.len(), 1);
         assert_eq!(shims[0].2, b"fresh");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_build_stream_aborts_instead_of_hanging() {
+        let idle = Duration::from_secs(1);
+        let fake = futures_util::stream::unfold(0u32, move |n| async move {
+            match n {
+                0 => Some((Ok(info_line("step one\n")), 1)),
+                1 => {
+                    tokio::time::sleep(idle * 600).await;
+                    Some((Ok(info_line("too late\n")), 2))
+                }
+                _ => None,
+            }
+        });
+        let err = drain_build_stream(fake, idle, |_| {}).await.unwrap_err();
+        assert!(matches!(err, ImageError::BuildStalled(_)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_steady_build_stream_drains_to_completion() {
+        let mut lines = Vec::new();
+        let fake = futures_util::stream::iter(vec![
+            Ok(info_line("step one\n")),
+            Ok(info_line("step two\n")),
+        ]);
+        drain_build_stream(fake, Duration::from_secs(1), |line| {
+            lines.push(line.to_owned());
+        })
+        .await
+        .unwrap();
+        assert_eq!(lines, ["step one", "step two"]);
     }
 
     #[test]
