@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use ctx::Ctx;
 use ctx::config::Config;
@@ -279,6 +280,10 @@ async fn run(cmd: Cmd) -> Result<u8, Box<dyn std::error::Error>> {
             reattach_all,
         } => {
             let config = load_config(state_dir, config)?;
+            // The flag and the config key are twins: either turning it on
+            // adopts every orphan at start.
+            let reattach_all = reattach_all || config.daemon.reattach_all;
+            let orphan_ttl = config.daemon.orphan_ttl_s.map(Duration::from_secs);
             let ctx = Ctx::builder().config(config).build().await?;
             let server = Server::with_core(&ctx);
             let manager = ctx.manager();
@@ -300,7 +305,14 @@ async fn run(cmd: Cmd) -> Result<u8, Box<dyn std::error::Error>> {
                     }
                 }
             }
-            let reaper = IdleReaper::spawn(manager, registry, ReaperConfig::default());
+            let reaper = IdleReaper::spawn(
+                manager,
+                registry,
+                ReaperConfig {
+                    orphan_ttl,
+                    ..ReaperConfig::default()
+                },
+            );
             server.serve_unix(&socket).await?;
             reaper.stop().await;
         }

@@ -101,6 +101,10 @@ pub(super) enum Cmd {
         reply: Reply<String>,
     },
     Kill {
+        /// The reason recorded on the killed transition; `None` records
+        /// the default operator-kill reason. The orphan-TTL backstop
+        /// names its window here.
+        reason: Option<String>,
         reply: Reply<()>,
     },
     /// Cancel running turns without ending the session: a named agent's,
@@ -957,8 +961,8 @@ impl SessionTask {
                 let result = self.handle_spawn(&parent, spec, engine, model).await;
                 let _ = reply.send(result);
             }
-            Cmd::Kill { reply } => {
-                let result = self.handle_kill().await;
+            Cmd::Kill { reason, reply } => {
+                let result = self.handle_kill(reason).await;
                 let _ = reply.send(result);
             }
             Cmd::Interrupt { agent, reply } => {
@@ -1370,10 +1374,11 @@ impl SessionTask {
         Ok(id)
     }
 
-    async fn handle_kill(&mut self) -> Result<(), SessionError> {
+    async fn handle_kill(&mut self, reason: Option<String>) -> Result<(), SessionError> {
         if self.state == SessionState::Killed {
             return Ok(());
         }
+        let reason = reason.as_deref().unwrap_or("killed by caller");
         self.cancel_all_turns();
         self.pendings.clear();
         let live: Vec<String> = self
@@ -1395,8 +1400,7 @@ impl SessionTask {
             self.meta.state = SessionState::Killed;
             self.sync_meta().await;
         } else {
-            self.set_state(SessionState::Killed, "killed by caller")
-                .await;
+            self.set_state(SessionState::Killed, reason).await;
         }
         Ok(())
     }

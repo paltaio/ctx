@@ -132,6 +132,9 @@ impl CtxBuilder {
             // The loop table configures the `ctx loop` driver, not the
             // core.
             r#loop: _,
+            // The daemon table configures `ctx serve` at start (wholesale
+            // reattach and the orphan-TTL backstop), not the core.
+            daemon: _,
         } = self.config;
         if state_dir.as_os_str().is_empty() {
             return Err(CtxError::Config {

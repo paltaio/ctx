@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ctx::config::Config;
 use ctx::sandbox::{SandboxDriver, SandboxId, SandboxInfo, SandboxRegistry, SandboxSpec};
 use ctx::server::EventHub;
 use ctx::session::{
@@ -25,7 +26,9 @@ mod common_driver;
 mod common_fake;
 
 use common_driver::FakeDriver;
-use common_fake::{EXIT_OK, ScriptEngine, create_spec, final_line, lines, wait_state, wait_until};
+use common_fake::{
+    EXIT_OK, ScriptEngine, create_spec, decode, final_line, lines, wait_state, wait_until,
+};
 
 /// A stored session in the given state, with one live root agent bound
 /// to a resumable engine session.
@@ -274,6 +277,7 @@ async fn the_idle_reaper_destroys_the_sandbox_and_the_next_turn_recreates_it() {
         ReaperConfig {
             idle_sandbox: Duration::from_millis(40),
             poll: Duration::from_millis(10),
+            ..ReaperConfig::default()
         },
     );
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -302,4 +306,203 @@ async fn the_idle_reaper_destroys_the_sandbox_and_the_next_turn_recreates_it() {
         Some("ctx-fake-engine".to_owned())
     );
     reaper.stop().await;
+}
+
+/// A reconciled orphan: a stored `Running` session bound to a labeled
+/// container `c1`, marked `orphaned` by a reconcile pass, with its engine
+/// registered so it can be adopted. Returns the store, driver, registry,
+/// and manager. The caller owns `dir` to keep the store alive.
+async fn reconciled_orphan(
+    dir: &tempfile::TempDir,
+) -> (
+    Arc<FsStore>,
+    Arc<FakeDriver>,
+    Arc<SandboxRegistry>,
+    Arc<SessionManager>,
+) {
+    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+    store
+        .create_session(
+            "s-orph",
+            &stored_meta(SessionState::Running, Some("es-orph")),
+        )
+        .unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    *driver.listing.lock().unwrap() = vec![labeled("c1", Some("s-orph"))];
+    let registry = Arc::new(SandboxRegistry::new(Arc::clone(&driver) as _));
+    let engine = ScriptEngine::new(&[]);
+    let manager = Arc::new(SessionManager::new(
+        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::new(EventHub::default()),
+        Arc::new(SessionSandboxRunner::new(Arc::clone(&registry))),
+        ManagerConfig::default(),
+    ));
+    manager.register_engine(Arc::clone(&engine) as Arc<dyn ctx::engine::Engine>);
+    let orphaned = manager.reconcile_orphans(&registry).await.unwrap();
+    assert_eq!(orphaned, vec!["s-orph".to_owned()]);
+    (store, driver, registry, manager)
+}
+
+#[tokio::test]
+async fn the_reattach_all_config_twin_adopts_orphans_at_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_store, driver, _registry, manager) = reconciled_orphan(&dir).await;
+
+    // The daemon computes the effective flag as flag OR config; the config
+    // key alone turns wholesale adoption on, exactly as `--reattach-all`
+    // does.
+    let config: Config = toml::from_str("[daemon]\nreattach_all = true\n").unwrap();
+    let flag = false;
+    let reattach_all = flag || config.daemon.reattach_all;
+    assert!(reattach_all);
+
+    assert!(matches!(
+        manager.session_state("s-orph").await,
+        Err(SessionError::NotFound { .. })
+    ));
+    if reattach_all {
+        manager.adopt_session("s-orph").await.unwrap();
+    }
+    manager
+        .session_state("s-orph")
+        .await
+        .expect("the config twin adopted the orphan");
+    assert!(driver.destroyed_ids().is_empty());
+}
+
+#[tokio::test]
+async fn an_orphan_unadopted_past_the_ttl_is_killed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, driver, registry, manager) = reconciled_orphan(&dir).await;
+
+    let reaper = IdleReaper::spawn(
+        Arc::clone(&manager),
+        Arc::clone(&registry),
+        ReaperConfig {
+            orphan_ttl: Some(Duration::from_millis(40)),
+            poll: Duration::from_millis(10),
+            ..ReaperConfig::default()
+        },
+    );
+    // The orphan's container is destroyed once its window lapses.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !driver.destroyed_ids().contains(&"c1".to_owned()) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the orphan was never reaped"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    reaper.stop().await;
+
+    // Kill-equivalence: a Killed transition whose reason names the TTL,
+    // the session kept queryable in the store, the binding dropped.
+    let meta = store.read_meta("s-orph").unwrap();
+    assert_eq!(meta.state, SessionState::Killed);
+    let reason = decode(&store.events_after("s-orph", 0).unwrap())
+        .iter()
+        .find_map(|e| match e {
+            Event::SessionState(s) if s.state == SessionState::Killed => s.reason.clone(),
+            _ => None,
+        })
+        .expect("a killed transition is recorded");
+    assert!(
+        reason.contains("orphan_ttl_s"),
+        "the reason names the TTL: {reason}"
+    );
+    assert_eq!(registry.binding("s-orph"), None, "the binding is dropped");
+}
+
+#[tokio::test]
+async fn an_adopted_orphan_is_never_reaped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, driver, registry, manager) = reconciled_orphan(&dir).await;
+
+    // An embedder adopts before the window lapses; the orphan now has a
+    // live task, so the single-winner claim makes the reaper stand down.
+    manager.adopt_session("s-orph").await.unwrap();
+    manager.session_state("s-orph").await.unwrap();
+
+    let reaper = IdleReaper::spawn(
+        Arc::clone(&manager),
+        Arc::clone(&registry),
+        ReaperConfig {
+            orphan_ttl: Some(Duration::from_millis(20)),
+            poll: Duration::from_millis(5),
+            ..ReaperConfig::default()
+        },
+    );
+    // Many windows pass; none may fire against the adopted session.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    reaper.stop().await;
+
+    assert!(
+        driver.destroyed_ids().is_empty(),
+        "an adopted session is never reaped"
+    );
+    manager
+        .session_state("s-orph")
+        .await
+        .expect("the session stays live");
+    assert_ne!(
+        store.read_meta("s-orph").unwrap().state,
+        SessionState::Killed
+    );
+}
+
+#[tokio::test]
+async fn a_reaped_orphan_makes_a_later_adopt_fail_as_killed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_store, driver, registry, manager) = reconciled_orphan(&dir).await;
+
+    let reaper = IdleReaper::spawn(
+        Arc::clone(&manager),
+        Arc::clone(&registry),
+        ReaperConfig {
+            orphan_ttl: Some(Duration::from_millis(40)),
+            poll: Duration::from_millis(10),
+            ..ReaperConfig::default()
+        },
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !driver.destroyed_ids().contains(&"c1".to_owned()) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the orphan was never reaped"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Stopping the reaper drains its current poll, so the killed task has
+    // been forgotten before we adopt.
+    reaper.stop().await;
+
+    let err = manager.adopt_session("s-orph").await.unwrap_err();
+    assert!(matches!(err, SessionError::Killed { .. }), "got {err:?}");
+}
+
+#[tokio::test]
+async fn an_orphan_is_never_destroyed_without_a_ttl() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, driver, registry, manager) = reconciled_orphan(&dir).await;
+
+    let reaper = IdleReaper::spawn(
+        Arc::clone(&manager),
+        Arc::clone(&registry),
+        ReaperConfig {
+            orphan_ttl: None,
+            poll: Duration::from_millis(5),
+            ..ReaperConfig::default()
+        },
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    reaper.stop().await;
+
+    assert!(
+        driver.destroyed_ids().is_empty(),
+        "no ttl means orphans are never destroyed"
+    );
+    assert_eq!(
+        store.read_meta("s-orph").unwrap().state,
+        SessionState::Orphaned
+    );
 }

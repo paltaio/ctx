@@ -35,6 +35,8 @@ pub struct Config {
     /// under. Must be set; the binary fills in `~/.local/state/ctx` when
     /// neither flag nor file names one.
     pub state_dir: PathBuf,
+    /// `ctx serve` daemon behavior at start.
+    pub daemon: DaemonConfig,
     /// Sandbox container settings.
     pub sandbox: SandboxConfig,
     /// Per-engine settings, keyed by engine id.
@@ -72,6 +74,19 @@ impl Config {
         config.state_dir = expand_home(config.state_dir);
         Ok(config)
     }
+}
+
+/// `ctx serve` behavior at daemon start (`[daemon]`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DaemonConfig {
+    /// Adopt every orphan at daemon start, the config twin of the
+    /// `--reattach-all` flag; either one turning it on adopts.
+    pub reattach_all: bool,
+    /// Kill an orphan still unadopted this many seconds after a
+    /// reconciliation pass observes it, as `session.kill` would. Absent,
+    /// orphans are never destroyed.
+    pub orphan_ttl_s: Option<u64>,
 }
 
 /// Sandbox container settings (`[sandbox]`).
@@ -304,6 +319,30 @@ mod tests {
         assert_eq!(lp.session.max_depth, None);
 
         assert!(toml::from_str::<Config>("[loop]\nworker_mdoel = \"opus\"").is_err());
+    }
+
+    #[test]
+    fn the_daemon_table_parses() {
+        let config: Config = toml::from_str(
+            "
+            [daemon]
+            reattach_all = true
+            orphan_ttl_s = 86400
+            ",
+        )
+        .unwrap();
+        assert!(config.daemon.reattach_all);
+        assert_eq!(config.daemon.orphan_ttl_s, Some(86_400));
+
+        // Absent means today's semantics: no wholesale adopt, orphans
+        // never destroyed.
+        let bare: Config = toml::from_str("").unwrap();
+        assert!(!bare.daemon.reattach_all);
+        assert_eq!(bare.daemon.orphan_ttl_s, None);
+
+        // Unknown keys under [daemon] are rejected.
+        assert!(toml::from_str::<Config>("[daemon]\norphan_ttl = 10").is_err());
+        assert!(toml::from_str::<Config>("[daemon]\nreattach_al = true").is_err());
     }
 
     #[test]

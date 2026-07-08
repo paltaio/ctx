@@ -513,8 +513,18 @@ impl SessionManager {
     /// Returns an error for a missing or killed session, or when an
     /// engine its agent table names is not registered.
     pub async fn adopt_session(&self, sid: &str) -> Result<(), SessionError> {
+        self.spawn_adopted(sid).await.map(|_| ())
+    }
+
+    /// Rebuilds a stored session's task from `meta.json` and inserts it
+    /// under `sessions_lock`, returning whether this call created the
+    /// task. The insert is the single serialization point: two concurrent
+    /// adopts race on it and only the winner spawns a task, so "did I
+    /// create the task" equals "did I win the claim". A session a live
+    /// task already owns returns `Ok(false)` without spawning a second.
+    async fn spawn_adopted(&self, sid: &str) -> Result<bool, SessionError> {
         if self.sessions_lock().contains_key(sid) {
-            return Ok(());
+            return Ok(false);
         }
         let store = Arc::clone(&self.store);
         let owned = sid.to_owned();
@@ -560,13 +570,65 @@ impl SessionManager {
         {
             let mut sessions = self.sessions_lock();
             if sessions.contains_key(sid) {
-                return Ok(());
+                return Ok(false);
             }
             sessions.insert(sid.to_owned(), tx);
         }
         self.tasks.spawn(task::run(seed));
         tracing::info!(sid, "session adopted");
-        Ok(())
+        Ok(true)
+    }
+
+    /// Whether a stored session is a task-less orphan awaiting adoption:
+    /// no live task owns it and its stored state is `orphaned`. The
+    /// orphan-TTL backstop reaps such a session once its window lapses.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot be read.
+    pub async fn is_orphaned(&self, sid: &str) -> Result<bool, SessionError> {
+        if self.sessions_lock().contains_key(sid) {
+            return Ok(false);
+        }
+        let store = Arc::clone(&self.store);
+        let owned = sid.to_owned();
+        let meta = run_store(move || store.read_meta(&owned)).await?;
+        Ok(meta.state == SessionState::Orphaned)
+    }
+
+    /// The orphan-TTL backstop's claim-and-kill: adopts the orphan under
+    /// the same ownership an embedder's adopt takes, then kills it exactly
+    /// as `session.kill` does - but only when this call created the task.
+    /// Returns whether it killed the orphan.
+    ///
+    /// Adoption and this kill resolve to a single winner. When an
+    /// embedder's adopt lands first it owns the task, so this call gets
+    /// `Ok(false)` from the claim and stands down: an embedder whose adopt
+    /// returned ok never has its session killed here. When this call wins
+    /// the claim it kills the task it created; a later embedder adopt then
+    /// reads the killed meta and fails as killed. The container teardown
+    /// (destroying the sandbox, dropping the killed task) is the caller's,
+    /// mirroring how `session.kill` pairs the manager kill with teardown.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session or an engine its agent table
+    /// names that is not registered.
+    pub async fn reap_orphan(&self, sid: &str, reason: &str) -> Result<bool, SessionError> {
+        match self.spawn_adopted(sid).await {
+            Ok(true) => {
+                self.command(sid, |reply| Cmd::Kill {
+                    reason: Some(reason.to_owned()),
+                    reply,
+                })
+                .await?;
+                Ok(true)
+            }
+            // An embedder adopt won the claim, or a kill already landed:
+            // the orphan is no longer this backstop's to destroy.
+            Ok(false) | Err(SessionError::Killed { .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Reconciles the driver's `ctx.session`-labeled containers against
@@ -875,7 +937,11 @@ impl SessionManager {
     ///
     /// Returns an error for a missing session.
     pub async fn kill(&self, sid: &str) -> Result<(), SessionError> {
-        self.command(sid, |reply| Cmd::Kill { reply }).await?;
+        self.command(sid, |reply| Cmd::Kill {
+            reason: None,
+            reply,
+        })
+        .await?;
         tracing::info!(sid, "session killed");
         Ok(())
     }
