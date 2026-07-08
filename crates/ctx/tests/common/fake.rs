@@ -252,6 +252,7 @@ pub(crate) struct FaultStore {
     inner: Arc<FsStore>,
     fail_append: AtomicBool,
     fail_raw: AtomicBool,
+    cap_next_events_after: Mutex<Option<u64>>,
 }
 
 impl FaultStore {
@@ -260,6 +261,7 @@ impl FaultStore {
             inner,
             fail_append: AtomicBool::new(false),
             fail_raw: AtomicBool::new(false),
+            cap_next_events_after: Mutex::new(None),
         })
     }
 
@@ -271,6 +273,13 @@ impl FaultStore {
     /// Makes every later [`Store::create_raw_turn`] fail.
     pub(crate) fn fail_raw_turns(&self) {
         self.fail_raw.store(true, Ordering::SeqCst);
+    }
+
+    /// Truncates the next [`Store::events_after`] result to frames with
+    /// `seq <= max_seq`, then disarms. One-shot, so it caps only the read
+    /// that consumes it and leaves later reads unchanged.
+    pub(crate) fn cap_next_backfill(&self, max_seq: u64) {
+        *self.cap_next_events_after.lock().unwrap() = Some(max_seq);
     }
 }
 
@@ -302,7 +311,11 @@ impl Store for FaultStore {
     }
 
     fn events_after(&self, sid: &str, after_seq: u64) -> Result<Vec<EventFrame>, StoreError> {
-        self.inner.events_after(sid, after_seq)
+        let mut frames = self.inner.events_after(sid, after_seq)?;
+        if let Some(max_seq) = self.cap_next_events_after.lock().unwrap().take() {
+            frames.retain(|frame| frame.seq <= max_seq);
+        }
+        Ok(frames)
     }
 
     fn last_seq(&self, sid: &str) -> Result<u64, StoreError> {

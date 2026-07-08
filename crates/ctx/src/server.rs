@@ -813,31 +813,58 @@ impl Server {
             backfill,
             last_seq,
         } = start;
-        let threshold = after_seq.max(last_seq);
+        let mut threshold = after_seq.max(last_seq);
         for frame in backfill {
             if self.frame_visible(&conn.owner, &frame) {
                 sink.send(&Frame::Event(frame)).await?;
             }
         }
         // A session broken at attach time re-delivers its seq-0
-        // `session.broken` after the backfill as a direct sink write.
-        // Delivery is exactly-once across this write and the forwarder: the
-        // forwarder drops the seq-0 frame precisely when this write already
-        // delivered it (`broken_delivered`), and never zero because this
-        // write fires whenever the session is broken at query time while the
-        // forwarder carries a break that lands after the query.
+        // `session.broken` as the last frame, after every persisted event
+        // that preceded the break. The break froze the log (emission is
+        // gated once broken), so a single tail read past the backfill
+        // snapshot catches events that landed between the snapshot and the
+        // break, which the subscription would otherwise deliver out of order
+        // after the marker. Delivery is exactly-once across these direct
+        // writes and the forwarder: the advanced threshold drops the
+        // re-delivered tail, and `broken_delivered` drops the buffered
+        // seq-0. Never zero: a tail-read failure only skips the catch-up,
+        // the broken marker still goes out.
         let mut broken_delivered = false;
-        if let Some(core) = &self.core
-            && let Ok(Some(reason)) = core.manager().session_broken(&session).await
-            && let Ok(frame) = EventFrame::new(
+        let broken_reason = match &self.core {
+            Some(core) => core.manager().session_broken(&session).await.ok().flatten(),
+            None => None,
+        };
+        if let Some(reason) = broken_reason {
+            let store = Arc::clone(&self.store);
+            let sid = session.clone();
+            let bound = threshold;
+            match run_store(move || store.events_after(&sid, bound)).await {
+                Ok(tail) => {
+                    for frame in tail {
+                        threshold = threshold.max(frame.seq);
+                        if self.frame_visible(&conn.owner, &frame) {
+                            sink.send(&Frame::Event(frame)).await?;
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        session = %session,
+                        error = %e,
+                        "broken-attach tail read failed; skipping catch-up"
+                    );
+                }
+            }
+            if let Ok(frame) = EventFrame::new(
                 session.as_str(),
                 0,
                 &Event::SessionBroken(SessionBroken { reason }),
-            )
-            && self.frame_visible(&conn.owner, &frame)
-        {
-            sink.send(&Frame::Event(frame)).await?;
-            broken_delivered = true;
+            ) && self.frame_visible(&conn.owner, &frame)
+            {
+                sink.send(&Frame::Event(frame)).await?;
+                broken_delivered = true;
+            }
         }
         let generation = conn.next_generation;
         conn.next_generation += 1;

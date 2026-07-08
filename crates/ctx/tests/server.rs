@@ -849,6 +849,19 @@ async fn attach_to_a_broken_session_replays_backfill_then_the_seq_zero_broken_fr
     let reason = wait_broken(&d.ctx, &sid).await;
     assert_eq!(reason, "raw log open failed at turn start");
 
+    // The log is now frozen; every persisted seq must reach the attacher
+    // before the broken marker.
+    let persisted = d.ctx.store().events_after(&sid, 0).unwrap();
+    let persisted_seqs: Vec<u64> = persisted.iter().map(|f| f.seq).collect();
+    assert!(
+        !persisted_seqs.is_empty(),
+        "the log has no persisted events"
+    );
+    assert!(
+        persisted.iter().all(|f| f.r#type != "session.broken"),
+        "the broken frame is never persisted"
+    );
+
     // A fresh attach replays the persisted backfill in order, then one
     // seq-0 session.broken carrying the same reason, then goes quiet.
     let mut watcher = connect(&d.socket).await;
@@ -864,33 +877,26 @@ async fn attach_to_a_broken_session_replays_backfill_then_the_seq_zero_broken_fr
     .await;
     assert!(next_res(&mut watcher).await.ok);
 
-    let mut last_backfill = 0;
+    let mut received_seqs = Vec::new();
     let broken = loop {
         let event = next_event(&mut watcher).await;
         if event.r#type == "session.broken" {
             break event;
         }
-        assert!(
-            event.seq > last_backfill,
-            "backfill must arrive in order before the broken frame"
-        );
-        last_backfill = event.seq;
+        received_seqs.push(event.seq);
     };
-    assert!(last_backfill >= 1, "the backfill was empty");
+    // Broken is strictly last: it arrives only after every persisted event,
+    // in order.
+    assert_eq!(
+        received_seqs, persisted_seqs,
+        "the whole persisted log must precede the broken frame, in order"
+    );
     assert_eq!(broken.seq, 0, "the broken signal reserves seq 0");
     assert_eq!(
         broken.data["reason"],
         json!("raw log open failed at turn start")
     );
     assert_quiet(&mut watcher).await;
-
-    // The broken frame is re-delivered from the stored reason, never from
-    // the log: it is absent from the persisted events.
-    let persisted = d.ctx.store().events_after(&sid, 0).unwrap();
-    assert!(
-        persisted.iter().all(|f| f.r#type != "session.broken"),
-        "the broken frame is never persisted"
-    );
 
     // A second fresh attach gets it too, proving re-delivery is per-attach
     // and not a one-shot.
@@ -961,6 +967,97 @@ async fn a_break_while_attached_delivers_the_seq_zero_broken_frame_live() {
         json!("raw log open failed at turn start")
     );
     // Exactly one broken frame reaches the already-attached connection.
+    assert_quiet(&mut watcher).await;
+}
+
+#[tokio::test]
+async fn attach_to_a_broken_session_replays_the_full_log_past_a_stale_snapshot() {
+    let (d, fault) = faulted_core_daemon(FAST_SCRIPT).await;
+    let mut creator = connect(&d.socket).await;
+    hello(&mut creator).await;
+    let sid = create_session(&mut creator).await;
+    wait_state_frame(&mut creator, "completed").await;
+
+    // Grow the healthy log so its tail sits well past a truncated snapshot.
+    for _ in 0..5 {
+        if d.ctx.store().events_after(&sid, 0).unwrap().len() >= 7 {
+            break;
+        }
+        send_req(
+            &mut creator,
+            "grow",
+            &Request::SessionSend(SessionSend {
+                session: sid.clone(),
+                text: "again".into(),
+                agent: None,
+            }),
+        )
+        .await;
+        wait_state_frame(&mut creator, "completed").await;
+    }
+
+    // Break the session; the log freezes at its full tail.
+    fault.fail_raw_turns();
+    send_req(
+        &mut creator,
+        "brk",
+        &Request::SessionSend(SessionSend {
+            session: sid.clone(),
+            text: "boom".into(),
+            agent: None,
+        }),
+    )
+    .await;
+    let reason = wait_broken(&d.ctx, &sid).await;
+    assert_eq!(reason, "raw log open failed at turn start");
+
+    let persisted = d.ctx.store().events_after(&sid, 0).unwrap();
+    let persisted_seqs: Vec<u64> = persisted.iter().map(|f| f.seq).collect();
+    let tail = *persisted_seqs.last().unwrap();
+
+    // Cap the attach's backfill snapshot behind the true tail: begin_stream
+    // reads only 1..=cap, so its threshold is cap, and the frozen-log tail
+    // read must supply cap+1..=tail in order before the broken marker.
+    let cap = persisted_seqs[4];
+    assert!(cap < tail, "the cap must sit behind the true tail");
+    fault.cap_next_backfill(cap);
+
+    let mut watcher = connect(&d.socket).await;
+    hello(&mut watcher).await;
+    send_req(
+        &mut watcher,
+        "a1",
+        &Request::SessionAttach(SessionAttach {
+            session: sid,
+            after_seq: 0,
+        }),
+    )
+    .await;
+    assert!(next_res(&mut watcher).await.ok);
+
+    let mut received_seqs = Vec::new();
+    let broken = loop {
+        let event = next_event(&mut watcher).await;
+        if event.r#type == "session.broken" {
+            break event;
+        }
+        received_seqs.push(event.seq);
+    };
+    // The full frozen log arrives in order before the marker even though the
+    // backfill snapshot was capped at `cap`: the tail read carried the rest.
+    assert_eq!(
+        received_seqs, persisted_seqs,
+        "the tail read must supply the events past the capped snapshot"
+    );
+    assert!(
+        *received_seqs.last().unwrap() > cap,
+        "without the tail read the watcher would stop at the capped snapshot"
+    );
+    assert_eq!(broken.seq, 0, "the broken signal reserves seq 0");
+    assert_eq!(
+        broken.data["reason"],
+        json!("raw log open failed at turn start")
+    );
     assert_quiet(&mut watcher).await;
 }
 
