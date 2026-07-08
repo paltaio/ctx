@@ -737,15 +737,27 @@ async fn run_turn(job: TurnJob) {
         agent: agent.clone(),
         ended: e,
     };
-    let mut process = match runner.spawn(&sid, &exec).await {
-        Ok(process) => process,
-        Err(e) => {
-            let _ = tx
-                .send(ended(TurnEnded::NotRun {
-                    detail: e.to_string(),
-                }))
-                .await;
+    // Spawning provisions the sandbox on the lazy-recreation path, which
+    // can take minutes; watch for cancellation so a kill lands during
+    // provisioning instead of after it. Dropping the spawn future drops
+    // the in-flight provision, which is safe: a binding is recorded only
+    // after a provision fully succeeds, so a cancelled one leaves none.
+    let mut process = tokio::select! {
+        biased;
+        () = token.cancelled() => {
+            let _ = tx.send(ended(TurnEnded::Cancelled)).await;
             return;
+        }
+        spawned = runner.spawn(&sid, &exec) => match spawned {
+            Ok(process) => process,
+            Err(e) => {
+                let _ = tx
+                    .send(ended(TurnEnded::NotRun {
+                        detail: e.to_string(),
+                    }))
+                    .await;
+                return;
+            }
         }
     };
     let mut announced = Announced::default();

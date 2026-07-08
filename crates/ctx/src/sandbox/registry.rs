@@ -45,9 +45,11 @@ pub struct SandboxRegistry {
     driver: Arc<dyn SandboxDriver>,
     bindings: Mutex<HashMap<String, SandboxId>>,
     provisioner: Mutex<Option<SandboxProvisioner>>,
-    /// Serializes provisioning so concurrent turns of one session cannot
-    /// create two containers.
-    provision_gate: tokio::sync::Mutex<()>,
+    /// Per-session provisioning gates. Two concurrent turns of one
+    /// session contend on the same gate, so they cannot create two
+    /// containers; different sessions hold different gates and provision
+    /// concurrently.
+    provision_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl SandboxRegistry {
@@ -58,7 +60,7 @@ impl SandboxRegistry {
             driver,
             bindings: Mutex::new(HashMap::new()),
             provisioner: Mutex::new(None),
-            provision_gate: tokio::sync::Mutex::new(()),
+            provision_gates: Mutex::new(HashMap::new()),
         }
     }
 
@@ -108,7 +110,17 @@ impl SandboxRegistry {
         if let Some(id) = self.binding(sid) {
             return Ok(id);
         }
-        let _gate = self.provision_gate.lock().await;
+        // Take only this session's gate across the provision await. The
+        // std map lock is held just long enough to get or create the Arc,
+        // then dropped before any await.
+        let gate = {
+            let mut gates = self
+                .provision_gates
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(gates.entry(sid.to_owned()).or_default())
+        };
+        let _gate = gate.lock().await;
         if let Some(id) = self.binding(sid) {
             return Ok(id);
         }
@@ -185,6 +197,13 @@ impl SandboxRegistry {
         self.driver.destroy(&id).await?;
         tracing::info!(sid, sandbox = id.as_str(), "sandbox destroyed");
         self.lock().remove(sid);
+        // Best-effort prune so the gates map does not grow one entry per
+        // distinct sid forever. An in-flight `ensure` holding an Arc clone
+        // keeps its own gate alive past this prune, so it is safe.
+        self.provision_gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(sid);
         Ok(true)
     }
 
