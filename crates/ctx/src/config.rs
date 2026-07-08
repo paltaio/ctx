@@ -178,6 +178,9 @@ pub struct LoopConfig {
     pub max_iterations: Option<u64>,
     /// The cumulative spend cap across iterations.
     pub max_budget_usd: Option<f64>,
+    /// Bounds the synchronous wait on a pending operator question,
+    /// counted from the ask; absent means the wait never times out.
+    pub question_max_s: Option<u64>,
     /// Per-iteration session overrides of `[defaults]`.
     pub session: LoopSessionConfig,
 }
@@ -302,6 +305,7 @@ mod tests {
             ledger = "TASKS.md"
             max_iterations = 12
             max_budget_usd = 3.5
+            question_max_s = 900
             [loop.session]
             max_turns_per_agent = 80
             question = { block_s = 60 }
@@ -314,9 +318,19 @@ mod tests {
         assert_eq!(lp.ledger.as_deref(), Some("TASKS.md"));
         assert_eq!(lp.max_iterations, Some(12));
         assert_eq!(lp.max_budget_usd, Some(3.5));
+        assert_eq!(lp.question_max_s, Some(900));
         assert_eq!(lp.session.max_turns_per_agent, Some(80));
         assert_eq!(lp.session.question.as_ref().unwrap().block_s, 60);
         assert_eq!(lp.session.max_depth, None);
+
+        // Absent means today's semantics: the wait never times out.
+        assert_eq!(
+            toml::from_str::<Config>("[loop]\n")
+                .unwrap()
+                .r#loop
+                .question_max_s,
+            None
+        );
 
         assert!(toml::from_str::<Config>("[loop]\nworker_mdoel = \"opus\"").is_err());
     }

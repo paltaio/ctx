@@ -7,8 +7,9 @@
 //! lifecycle: running `ctx loop` against a state dir a live daemon or
 //! `ctx stdio` child serves is unsupported.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ctx::config::{Config, LoopSessionConfig, SessionDefaults};
 use ctx::wire::{Caps, Event, Policies, SessionState};
@@ -48,6 +49,7 @@ pub(crate) struct LoopArgs {
     pub(crate) until: Option<String>,
     pub(crate) max_iterations: Option<u64>,
     pub(crate) max_budget_usd: Option<f64>,
+    pub(crate) question_max_s: Option<u64>,
     pub(crate) state_dir: Option<PathBuf>,
     pub(crate) config: Option<PathBuf>,
     pub(crate) verbose: bool,
@@ -68,6 +70,7 @@ pub(crate) fn parse(args: &[String]) -> Result<LoopArgs, String> {
     let mut until = None;
     let mut max_iterations = None;
     let mut max_budget_usd = None;
+    let mut question_max_s = None;
     let mut state_dir = None;
     let mut config = None;
     crate::collect_flags(
@@ -83,6 +86,7 @@ pub(crate) fn parse(args: &[String]) -> Result<LoopArgs, String> {
             ("--until", &mut until),
             ("--max-iterations", &mut max_iterations),
             ("--max-budget-usd", &mut max_budget_usd),
+            ("--question-max-s", &mut question_max_s),
             ("--state-dir", &mut state_dir),
             ("--config", &mut config),
         ],
@@ -91,6 +95,12 @@ pub(crate) fn parse(args: &[String]) -> Result<LoopArgs, String> {
         .map(|v| {
             v.parse::<u64>()
                 .map_err(|_| format!("bad --max-iterations {v:?}"))
+        })
+        .transpose()?;
+    let question_max_s = question_max_s
+        .map(|v| {
+            v.parse::<u64>()
+                .map_err(|_| format!("bad --question-max-s {v:?}"))
         })
         .transpose()?;
     let max_budget_usd = max_budget_usd
@@ -110,6 +120,7 @@ pub(crate) fn parse(args: &[String]) -> Result<LoopArgs, String> {
         until,
         max_iterations,
         max_budget_usd,
+        question_max_s,
         state_dir: state_dir.map(PathBuf::from),
         config: config.map(PathBuf::from),
         verbose,
@@ -133,6 +144,9 @@ pub(crate) struct Plan {
     pub(crate) policies: Policies,
     pub(crate) max_iterations: Option<u64>,
     pub(crate) max_budget_usd: Option<f64>,
+    /// Bounds the synchronous wait on a pending operator question,
+    /// counted from the ask; absent means the wait never times out.
+    pub(crate) question_max_s: Option<Duration>,
     pub(crate) verbose: bool,
 }
 
@@ -202,6 +216,10 @@ pub(crate) async fn resolve(args: &LoopArgs, config: &Config) -> Result<Plan, St
         policies,
         max_iterations: args.max_iterations.or(cfg.max_iterations),
         max_budget_usd: args.max_budget_usd.or(cfg.max_budget_usd),
+        question_max_s: args
+            .question_max_s
+            .or(cfg.question_max_s)
+            .map(Duration::from_secs),
         verbose: args.verbose,
     })
 }
@@ -373,6 +391,9 @@ struct IterationEnd {
     result: Option<LoopResult>,
     /// An operator `stop` arrived mid-iteration.
     stopped: bool,
+    /// A pending operator question outlived `question_max_s`; the run
+    /// ends blocked.
+    blocked: bool,
 }
 
 fn emit(out: &mpsc::UnboundedSender<String>, value: &Value) {
@@ -452,6 +473,10 @@ pub(crate) async fn drive(
             finished(out, "operator_stop", iteration);
             return Ok(EXIT_COMPLETE);
         }
+        if end.blocked {
+            finished(out, "question_timeout", iteration);
+            return Ok(EXIT_BLOCKED);
+        }
         emit(
             out,
             &json!({
@@ -520,6 +545,28 @@ fn session_spec(plan: &Plan, handoff: Option<&str>) -> SessionSpec {
     }
 }
 
+/// The absolute instant at which the earliest still-pending question
+/// lapses, or `None` when no timeout is armed - the knob is unset or no
+/// question is pending. The earliest ask drives the deadline.
+fn question_deadline(
+    question_max: Option<Duration>,
+    pending: &HashMap<String, tokio::time::Instant>,
+) -> Option<tokio::time::Instant> {
+    let max = question_max?;
+    pending.values().min().map(|earliest| *earliest + max)
+}
+
+/// The blocked-run end for a question that outlived `question_max_s`.
+fn question_timeout_end() -> IterationEnd {
+    IterationEnd {
+        state: "blocked",
+        raw: None,
+        result: None,
+        stopped: false,
+        blocked: true,
+    }
+}
+
 /// Consumes one session's events until it completes or fails, relaying
 /// the stdio surface and applying operator commands as they arrive.
 async fn run_iteration(
@@ -533,34 +580,61 @@ async fn run_iteration(
     let mut raw: Option<Value> = None;
     let mut result: Option<LoopResult> = None;
     let mut stdin_open = true;
+    // Operator questions still awaiting an answer, keyed to the instant
+    // the loop observed the ask; the earliest arms the `question_max_s`
+    // deadline. Absent knob or empty map leaves the deadline arm inert.
+    let mut pending: HashMap<String, tokio::time::Instant> = HashMap::new();
     loop {
+        // With no armed deadline this yields `Ready(None)`, which the
+        // `Some(())` arm pattern rejects, so the arm stays disabled and
+        // the loop waits on events and stdin alone.
+        let lapse = futures_util::future::OptionFuture::from(
+            question_deadline(plan.question_max_s, &pending).map(tokio::time::sleep_until),
+        );
         let event = if stdin_open {
             tokio::select! {
                 event = events.next() => event,
+                Some(()) = lapse => return Ok(question_timeout_end()),
                 line = input.recv() => {
                     let Some(line) = line else {
                         stdin_open = false;
                         continue;
                     };
-                    if apply_command(sess, &line, out).await {
-                        return Ok(IterationEnd {
-                            state: "killed",
-                            raw: None,
-                            result: None,
-                            stopped: true,
-                        });
+                    match apply_command(sess, &line, out).await {
+                        Applied::Stop => {
+                            return Ok(IterationEnd {
+                                state: "killed",
+                                raw: None,
+                                result: None,
+                                stopped: true,
+                                blocked: false,
+                            });
+                        }
+                        Applied::Answered(question_id) => {
+                            pending.remove(&question_id);
+                        }
+                        Applied::Other => {}
                     }
                     continue;
                 }
             }
         } else {
-            events.next().await
+            tokio::select! {
+                event = events.next() => event,
+                Some(()) = lapse => return Ok(question_timeout_end()),
+            }
         };
         let Some(event) = event else {
             return Err("the session's event log became unreadable".to_owned());
         };
         relay(plan, out, &event);
         match event {
+            Event::QuestionAsked(q) => {
+                pending.insert(q.question_id, tokio::time::Instant::now());
+            }
+            Event::QuestionExpired(q) => {
+                pending.remove(&q.question_id);
+            }
             Event::Usage(usage) => *spent += usage.cost_usd.unwrap_or(0.0),
             Event::SessionResult(r) => {
                 // Latest wins, matching session.result semantics. A
@@ -585,6 +659,7 @@ async fn run_iteration(
                         raw,
                         result,
                         stopped: false,
+                        blocked: false,
                     });
                 }
                 SessionState::Failed => {
@@ -595,6 +670,7 @@ async fn run_iteration(
                         raw: None,
                         result: None,
                         stopped: false,
+                        blocked: false,
                     });
                 }
                 _ => {}
@@ -630,27 +706,44 @@ fn parse_command(line: &str) -> Option<Command> {
     }
 }
 
-/// Applies one stdin command against the active session; true means
-/// stop.
-async fn apply_command(sess: &Session, line: &str, out: &mpsc::UnboundedSender<String>) -> bool {
+/// The outcome of applying one stdin command against the active session.
+enum Applied {
+    /// An operator `stop`: the iteration halts and the session is killed.
+    Stop,
+    /// A successful `answer` for the given question id, which the caller
+    /// drops from its pending-question tracking so its lapse deadline
+    /// stands down. A failed answer leaves the question pending, so the
+    /// deadline keeps counting.
+    Answered(String),
+    /// Anything else (a `send`, or an unparseable line).
+    Other,
+}
+
+/// Applies one stdin command against the active session.
+async fn apply_command(sess: &Session, line: &str, out: &mpsc::UnboundedSender<String>) -> Applied {
     match parse_command(line) {
         Some(Command::Answer {
             question_id,
             answer,
-        }) => {
-            if let Err(e) = sess.answer(&question_id, &answer).await {
+        }) => match sess.answer(&question_id, &answer).await {
+            Ok(()) => Applied::Answered(question_id),
+            Err(e) => {
                 warn(out, &format!("answer {question_id} failed: {e}"));
+                Applied::Other
             }
-        }
+        },
         Some(Command::Send { text }) => {
             if let Err(e) = sess.send(&text).await {
                 warn(out, &format!("send failed: {e}"));
             }
+            Applied::Other
         }
-        Some(Command::Stop) => return true,
-        None => warn(out, &format!("unparseable stdin command: {line}")),
+        Some(Command::Stop) => Applied::Stop,
+        None => {
+            warn(out, &format!("unparseable stdin command: {line}"));
+            Applied::Other
+        }
     }
-    false
 }
 
 /// Relays one session event onto the loop's stdout surface: questions,
@@ -665,6 +758,14 @@ fn relay(plan: &Plan, out: &mpsc::UnboundedSender<String>, event: &Event) {
                 "question_id": q.question_id,
                 "prompt": q.prompt,
                 "options": q.options,
+            }),
+        ),
+        Event::QuestionExpired(q) => emit(
+            out,
+            &json!({
+                "event": "question.expired",
+                "question_id": q.question_id,
+                "agent_id": q.agent_id,
             }),
         ),
         Event::Notify(n) => emit(
@@ -740,6 +841,8 @@ mod tests {
             "4",
             "--max-budget-usd",
             "2.5",
+            "--question-max-s",
+            "900",
             "-v",
         ]))
         .unwrap();
@@ -749,13 +852,25 @@ mod tests {
         assert_eq!(parsed.until.as_deref(), Some("T3 done"));
         assert_eq!(parsed.max_iterations, Some(4));
         assert_eq!(parsed.max_budget_usd, Some(2.5));
+        assert_eq!(parsed.question_max_s, Some(900));
         assert!(parsed.verbose);
+
+        // Absent by default: the wait never times out.
+        assert_eq!(
+            parse(&args(&["--workspace", "/w"])).unwrap().question_max_s,
+            None
+        );
 
         assert!(parse(&args(&[])).unwrap_err().contains("--workspace"));
         assert!(
             parse(&args(&["--workspace", "/w", "--max-iterations", "soon"]))
                 .unwrap_err()
                 .contains("--max-iterations")
+        );
+        assert!(
+            parse(&args(&["--workspace", "/w", "--question-max-s", "later"]))
+                .unwrap_err()
+                .contains("--question-max-s")
         );
         assert!(
             parse(&args(&["--workspace", "/w", "--frobnicate", "x"]))
@@ -834,6 +949,76 @@ mod tests {
                 ttl_s: None
             })
         );
+    }
+
+    #[test]
+    fn the_question_deadline_is_the_earliest_ask_plus_the_knob() {
+        let base = tokio::time::Instant::now();
+        let mut pending = HashMap::new();
+
+        // No knob: never armed, whatever is pending.
+        pending.insert("q1".to_owned(), base);
+        assert_eq!(question_deadline(None, &pending), None);
+
+        // Knob set but nothing pending: never armed.
+        assert_eq!(
+            question_deadline(Some(Duration::from_secs(10)), &HashMap::new()),
+            None
+        );
+
+        // Armed: the earliest ask drives the deadline.
+        pending.insert("q2".to_owned(), base + Duration::from_secs(5));
+        assert_eq!(
+            question_deadline(Some(Duration::from_secs(10)), &pending),
+            Some(base + Duration::from_secs(10))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_question_max_flag_overrides_its_config_twin() {
+        let workspace = git_workspace().await;
+        let mut config = Config::default();
+        config.r#loop.question_max_s = Some(600);
+
+        // Config twin used when the flag is absent.
+        let from_config = LoopArgs {
+            workspace: workspace.path().to_owned(),
+            ..LoopArgs::default()
+        };
+        let plan = resolve(&from_config, &config).await.unwrap();
+        assert_eq!(plan.question_max_s, Some(Duration::from_mins(10)));
+
+        // Flag wins over the config twin.
+        let from_flag = LoopArgs {
+            workspace: workspace.path().to_owned(),
+            question_max_s: Some(30),
+            ..LoopArgs::default()
+        };
+        let plan = resolve(&from_flag, &config).await.unwrap();
+        assert_eq!(plan.question_max_s, Some(Duration::from_secs(30)));
+
+        // Absent everywhere: the wait never times out.
+        let plan = resolve(&from_config, &Config::default()).await.unwrap();
+        assert_eq!(plan.question_max_s, None);
+    }
+
+    #[test]
+    fn relay_surfaces_a_question_expiry() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        relay(
+            &plan(workspace.path()),
+            &tx,
+            &Event::QuestionExpired(ctx::wire::QuestionExpired {
+                question_id: "q7".to_owned(),
+                agent_id: "a1".to_owned(),
+            }),
+        );
+        let line = rx.try_recv().unwrap();
+        let value: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["event"], "question.expired");
+        assert_eq!(value["question_id"], "q7");
+        assert_eq!(value["agent_id"], "a1");
     }
 
     /// A committed git repository holding a one-task ledger.
@@ -931,6 +1116,7 @@ mod tests {
             policies: Policies::default(),
             max_iterations: None,
             max_budget_usd: None,
+            question_max_s: None,
             verbose: false,
         }
     }
@@ -1238,6 +1424,38 @@ mod tests {
 
         submit(&lp.ctx, &sid, done(true)).await;
         assert_eq!(lp.handle.await.unwrap().unwrap(), EXIT_COMPLETE);
+    }
+
+    #[tokio::test]
+    async fn a_question_left_unanswered_past_question_max_s_ends_the_run_blocked() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut driver_plan = plan(workspace.path());
+        driver_plan.question_max_s = Some(Duration::from_secs(1));
+        // The turn idles well past the deadline so the lapse, not the
+        // turn ending, resolves the iteration.
+        let script = lines(&[sleep_line(10_000), final_line("done"), EXIT_OK.to_owned()]);
+        let mut lp = start(driver_plan, &[script]).await;
+        let started = next_event(&mut lp.output, "iteration.started").await;
+        let sid = started["session"].as_str().unwrap().to_owned();
+
+        // The orchestrator asks and nobody answers.
+        let token = root_token(&lp.ctx, &sid).await;
+        let socket = lp.ctx.store().run_dir(&sid).unwrap().join("harness.sock");
+        let _ask = tokio::spawn(call(
+            socket,
+            request("ask", &token, json!({"prompt": "codeword?"})),
+        ));
+        next_event(&mut lp.output, "question.asked").await;
+
+        // The wait lapses: the run ends blocked, exit 2, the active
+        // session killed as on an operator stop.
+        let last = next_event(&mut lp.output, "loop.finished").await;
+        assert_eq!(last["cause"], "question_timeout");
+        assert_eq!(lp.handle.await.unwrap().unwrap(), EXIT_BLOCKED);
+        assert_eq!(
+            lp.ctx.manager().session_state(&sid).await.unwrap(),
+            SessionState::Killed
+        );
     }
 
     #[tokio::test]
