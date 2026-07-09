@@ -244,7 +244,10 @@ impl ClaudeEngine {
             .get(url)
             .bearer_auth(token)
             .header("anthropic-beta", OAUTH_BETA)
-            .header(reqwest::header::USER_AGENT, format!("claude-code/{version}"))
+            .header(
+                reqwest::header::USER_AGENT,
+                format!("claude-code/{version}"),
+            )
             .send()
             .await
             .map_err(|e| failed(format!("usage request failed: {e}")))?;
@@ -261,8 +264,8 @@ impl ClaudeEngine {
             .bytes()
             .await
             .map_err(|e| failed(format!("usage response failed: {e}")))?;
-        let detail: Value = serde_json::from_slice(&body)
-            .map_err(|_| failed("usage response is not json".to_owned()))?;
+        let detail: Value =
+            serde_json::from_slice(&body).map_err(|_| failed("usage response is not json"))?;
         Ok(UsageInfo {
             detail,
             fetched_at: now_unix_ms(),
@@ -532,8 +535,10 @@ fn unsupported(op: &str) -> EngineError {
     EngineError::Unsupported { op: op.to_owned() }
 }
 
-fn failed(message: String) -> EngineError {
-    EngineError::Failed { message }
+fn failed(message: impl Into<String>) -> EngineError {
+    EngineError::Failed {
+        message: message.into(),
+    }
 }
 
 /// Reads the profile's OAuth access token. The value goes only into the
@@ -564,12 +569,6 @@ async fn read_access_token(path: &Path) -> Result<String, EngineError> {
                 path.display()
             ))
         })
-}
-
-fn login_failed(message: impl Into<String>) -> EngineError {
-    EngineError::Failed {
-        message: message.into(),
-    }
 }
 
 /// The env every claude exec gets: the profile as home, the loopback
@@ -605,7 +604,7 @@ pub async fn run_login_flow(
     let run_dir = env.state_dir.join("login").join(&flow);
     tokio::fs::create_dir_all(&run_dir)
         .await
-        .map_err(|e| login_failed(format!("cannot create {}: {e}", run_dir.display())))?;
+        .map_err(|e| failed(format!("cannot create {}: {e}", run_dir.display())))?;
     // The production socket scheme: a world-connectable proxy socket
     // confined by an owner-only run dir.
     let _ = tokio::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).await;
@@ -624,7 +623,7 @@ pub async fn run_login_flow(
             env.proxy
                 .serve_session(&flow, &run_dir, policy)
                 .await
-                .map_err(|e| login_failed(error_chain(&e)))?;
+                .map_err(|e| failed(error_chain(&e)))?;
             let mut spec = SandboxSpec::new(&env.image, &flow, "login");
             spec.memory_mib = 512;
             spec.extra_labels
@@ -650,7 +649,7 @@ pub async fn run_login_flow(
                 .driver
                 .create(&spec)
                 .await
-                .map_err(|e| login_failed(error_chain(&e)))?;
+                .map_err(|e| failed(error_chain(&e)))?;
             guard.sandbox = Some(id.clone());
             login_exec(env, &id, profile_dir, events, input, cancel).await
         }
@@ -737,13 +736,13 @@ async fn login_exec(
         .driver
         .exec(id, &spec)
         .await
-        .map_err(|e| login_failed(error_chain(&e)))?;
+        .map_err(|e| failed(error_chain(&e)))?;
     let outcome = drive_login_io(handle.as_mut(), events, input, cancel)
         .await
-        .map_err(|e| login_failed(error_chain(&e)))?;
+        .map_err(|e| failed(error_chain(&e)))?;
     let Some(code) = outcome.exit else {
         handle.kill().await;
-        return Err(login_failed("login cancelled"));
+        return Err(failed("login cancelled"));
     };
     let authenticated = tokio::fs::try_exists(profile_dir.join(CREDENTIALS_FILE))
         .await
@@ -755,7 +754,7 @@ async fn login_exec(
     if let Some(line) = outcome.last_line {
         let _ = write!(message, ": {line}");
     }
-    Err(login_failed(message))
+    Err(failed(message))
 }
 
 /// How the interactive login process ended.

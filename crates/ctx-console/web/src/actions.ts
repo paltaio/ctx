@@ -34,7 +34,7 @@ async function postJson<T>(url: string): Promise<T> {
   return (await res.json()) as T;
 }
 
-function message(err: unknown): string {
+export function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
@@ -382,8 +382,7 @@ export async function fetchAccountQuota(profile: string): Promise<AccountQuota |
     if (windows.length === 0) windows.push(...flatWindows(r.usage));
     return windows.length > 0 ? { windows, fetchedAt: r.fetched_at } : undefined;
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    return message.includes("stale") ? { windows: [], stale: true } : undefined;
+    return message(err).includes("stale") ? { windows: [], stale: true } : undefined;
   }
 }
 

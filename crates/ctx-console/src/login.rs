@@ -22,11 +22,9 @@ use ctx::wire::error_chain;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::AppState;
+use crate::{AppState, CREDENTIALS_FILE, ENGINE};
 
-const ENGINE: &str = "claude";
 const PROFILE: &str = "default";
-const CREDENTIALS_FILE: &str = ".credentials.json";
 
 /// The profile a login operation targets. Names are validated by the
 /// profile layer, so path-ish values are rejected before any

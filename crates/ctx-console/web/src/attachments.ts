@@ -32,10 +32,16 @@ export function splitAttachments(text: string): { text: string; attachments: str
   return { text: text.slice(0, m.index), attachments };
 }
 
-const IMAGE_EXT = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg", "avif"]);
+const IMAGE_EXT = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "bmp", "ico"]);
+
+function fileExt(path: string): string {
+  const name = fileName(path);
+  const i = name.lastIndexOf(".");
+  return i < 0 ? "" : name.slice(i + 1).toLowerCase();
+}
 
 export function isImagePath(path: string): boolean {
-  return IMAGE_EXT.has(path.slice(path.lastIndexOf(".") + 1).toLowerCase());
+  return IMAGE_EXT.has(fileExt(path));
 }
 
 export function fileName(path: string): string {

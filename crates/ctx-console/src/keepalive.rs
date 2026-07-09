@@ -20,8 +20,7 @@ use ctx::wire::{Event, SessionState};
 use ctx::{Ctx, Session, SessionSpec};
 use serde_json::Value;
 
-const ENGINE: &str = "claude";
-const CREDENTIALS_FILE: &str = ".credentials.json";
+use crate::{CREDENTIALS_FILE, ENGINE};
 
 /// Model for the keepalive turn: the cheapest that still opens the
 /// window.
@@ -96,14 +95,20 @@ impl Keepalive {
                 if !is_stale(&message) {
                     return Err(format!("usage read failed: {message}"));
                 }
-                tracing::info!(profile, "keepalive: usage token stale; a turn will renew it");
+                tracing::info!(
+                    profile,
+                    "keepalive: usage token stale; a turn will renew it"
+                );
                 true
             }
         };
         if !idle {
             return Ok(());
         }
-        tracing::info!(profile, "keepalive: opening the five-hour window with a haiku turn");
+        tracing::info!(
+            profile,
+            "keepalive: opening the five-hour window with a haiku turn"
+        );
         let state = self.open_window(profile).await?;
         tracing::info!(profile, state, "keepalive: window opened");
         Ok(())
@@ -235,7 +240,9 @@ mod tests {
         assert!(!window_active(&json!({
             "five_hour": { "utilization": 0.0, "resets_at": serde_json::Value::Null }
         })));
-        assert!(!window_active(&json!({ "five_hour": serde_json::Value::Null })));
+        assert!(!window_active(
+            &json!({ "five_hour": serde_json::Value::Null })
+        ));
         assert!(!window_active(&json!({})));
     }
 }

@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { listFiles, rawFileUrl } from "../actions";
+import { listFiles, message, rawFileUrl } from "../actions";
+import { isImagePath } from "../attachments";
 import { fmtAgo, fmtBytes } from "../format";
 import type { FileEntry } from "../wire";
 import { Spinner } from "./bits";
 
-const IMAGE_EXT = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "bmp", "ico"]);
 const TEXT_FETCH_MAX = 512 * 1024;
 const TEXT_RENDER_MAX = 200_000;
 
@@ -16,11 +16,6 @@ interface Preview {
   text?: string;
   truncated?: boolean;
   error?: string;
-}
-
-function ext(name: string): string {
-  const i = name.lastIndexOf(".");
-  return i < 0 ? "" : name.slice(i + 1).toLowerCase();
 }
 
 function isTextType(contentType: string): boolean {
@@ -144,7 +139,7 @@ export function FilesPanel({
       })
       .catch((err) => {
         if (gen !== genRef.current) return;
-        setError(err instanceof Error ? err.message : String(err));
+        setError(message(err));
         setLoading(false);
       });
   };
@@ -168,7 +163,7 @@ export function FilesPanel({
     }
     const filePath = joinPath(path, entry.name);
     const base = { path: filePath, name: entry.name, size: entry.size };
-    if (IMAGE_EXT.has(ext(entry.name))) {
+    if (isImagePath(entry.name)) {
       setPreview({ ...base, state: "image" });
       return;
     }
@@ -194,7 +189,7 @@ export function FilesPanel({
         });
       })
       .catch((err) => {
-        setPreview({ ...base, state: "error", error: err instanceof Error ? err.message : String(err) });
+        setPreview({ ...base, state: "error", error: message(err) });
       });
   };
 

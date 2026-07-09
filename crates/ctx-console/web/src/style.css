@@ -1123,10 +1123,6 @@ select.input {
   white-space: nowrap;
 }
 
-.sess-pins {
-  color: var(--text-faint);
-}
-
 .sess-actions {
   display: flex;
   gap: 8px;
@@ -1555,14 +1551,6 @@ select.input {
   flex-direction: column;
   gap: 10px;
   background: var(--surface-1);
-}
-
-.ask-card {
-  border: 1px solid rgba(217, 160, 77, 0.55);
-  box-shadow: 0 0 0 3px var(--warn-soft);
-}
-
-.approve-card {
   border: 1px solid rgba(217, 160, 77, 0.55);
   box-shadow: 0 0 0 3px var(--warn-soft);
 }
@@ -1587,14 +1575,6 @@ select.input {
   letter-spacing: 0.08em;
   border-radius: 3px;
   padding: 2px 6px;
-}
-
-.ask-badge {
-  color: var(--warn);
-  border: 1px solid rgba(217, 160, 77, 0.5);
-}
-
-.approve-badge {
   color: var(--warn);
   border: 1px solid rgba(217, 160, 77, 0.5);
 }

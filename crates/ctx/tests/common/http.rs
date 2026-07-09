@@ -7,9 +7,12 @@ use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-/// An HTTP origin on the host loopback answering every request with
-/// `body`, returning the port it listens on.
-pub(crate) async fn origin(body: &'static str) -> u16 {
+/// Serves HTTP on a host loopback port, returning the port. Each
+/// connection is handled on its own task: the request head is read up to
+/// its blank line and passed to `status`, whose status-line tail (like
+/// `200 OK`) is answered with `body`, Content-Length, and
+/// `Connection: close`.
+async fn serve(body: &'static str, status: impl Fn(&str) -> String + Send + Sync + 'static) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("the origin should bind");
@@ -17,56 +20,13 @@ pub(crate) async fn origin(body: &'static str) -> u16 {
         .local_addr()
         .expect("the origin address should read")
         .port();
+    let status = Arc::new(status);
     tokio::spawn(async move {
         loop {
             let Ok((mut conn, _)) = listener.accept().await else {
                 break;
             };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let mut read = 0;
-                while !buf[..read].windows(4).any(|w| w == b"\r\n\r\n") {
-                    let Ok(n) = conn.read(&mut buf[read..]).await else {
-                        return;
-                    };
-                    if n == 0 {
-                        return;
-                    }
-                    read += n;
-                }
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = conn.write_all(response.as_bytes()).await;
-            });
-        }
-    });
-    port
-}
-
-/// An HTTP origin answering every request with `status` (a full status
-/// line tail like `200 OK`) and `body`, recording each request's head.
-/// Returns the port and the recorded heads.
-pub(crate) async fn recording_origin(
-    status: &'static str,
-    body: &'static str,
-) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("the recording origin should bind");
-    let port = listener
-        .local_addr()
-        .expect("the recording origin address should read")
-        .port();
-    let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let recorded = Arc::clone(&heads);
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut conn, _)) = listener.accept().await else {
-                break;
-            };
-            let recorded = Arc::clone(&recorded);
+            let status = Arc::clone(&status);
             tokio::spawn(async move {
                 let mut buf = [0u8; 8192];
                 let mut read = 0;
@@ -79,18 +39,42 @@ pub(crate) async fn recording_origin(
                     }
                     read += n;
                 }
-                recorded
-                    .lock()
-                    .expect("the head log should lock")
-                    .push(String::from_utf8_lossy(&buf[..read]).into_owned());
+                let head = String::from_utf8_lossy(&buf[..read]);
                 let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    status(&head),
                     body.len()
                 );
                 let _ = conn.write_all(response.as_bytes()).await;
             });
         }
     });
+    port
+}
+
+/// An HTTP origin on the host loopback answering every request with
+/// `body`, returning the port it listens on.
+pub(crate) async fn origin(body: &'static str) -> u16 {
+    serve(body, |_| "200 OK".to_owned()).await
+}
+
+/// An HTTP origin answering every request with `status` (a full status
+/// line tail like `200 OK`) and `body`, recording each request's head.
+/// Returns the port and the recorded heads.
+pub(crate) async fn recording_origin(
+    status: &'static str,
+    body: &'static str,
+) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&heads);
+    let port = serve(body, move |head: &str| {
+        recorded
+            .lock()
+            .expect("the head log should lock")
+            .push(head.to_owned());
+        status.to_owned()
+    })
+    .await;
     (port, heads)
 }
 
@@ -98,41 +82,12 @@ pub(crate) async fn recording_origin(
 /// status code held in the returned atomic (start 200) and `body`. Tests
 /// flip the atomic to change the status the next request sees.
 pub(crate) async fn switchable_origin(body: &'static str) -> (u16, Arc<AtomicU16>) {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("the origin should bind");
-    let port = listener
-        .local_addr()
-        .expect("the origin address should read")
-        .port();
     let status = Arc::new(AtomicU16::new(200));
     let shared = Arc::clone(&status);
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut conn, _)) = listener.accept().await else {
-                break;
-            };
-            let code = shared.load(Ordering::Relaxed);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let mut read = 0;
-                while !buf[..read].windows(4).any(|w| w == b"\r\n\r\n") {
-                    let Ok(n) = conn.read(&mut buf[read..]).await else {
-                        return;
-                    };
-                    if n == 0 {
-                        return;
-                    }
-                    read += n;
-                }
-                let response = format!(
-                    "HTTP/1.1 {code} S\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = conn.write_all(response.as_bytes()).await;
-            });
-        }
-    });
+    let port = serve(body, move |_| {
+        format!("{} S", shared.load(Ordering::Relaxed))
+    })
+    .await;
     (port, status)
 }
 

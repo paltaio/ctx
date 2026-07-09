@@ -3,6 +3,7 @@ import {
   backToList,
   interruptSession,
   killSession,
+  message,
   refreshProfiles,
   runQueued,
   sendText,
@@ -16,11 +17,10 @@ import { fmtBytes, fmtCost, fmtTokens } from "../format";
 import type { AppState, Item, Timeline } from "../store";
 import { getState, patch } from "../store";
 import type { EngineProfile } from "../wire";
+import { FINISHED_STATES } from "../wire";
 import { ContextGauge, QuotaChip, Spinner, StateChip, TurnMeter } from "./bits";
 import { FilesPanel } from "./files";
 import { TimelineItem } from "./items";
-
-const CLOSED = new Set(["completed", "failed", "killed"]);
 
 function visibleItems(t: Timeline, showSystem: boolean): Item[] {
   if (showSystem) return t.items;
@@ -208,7 +208,7 @@ function DraftRow({
       <span class="draft-idx num">{index + 1}</span>
       <div class="draft-text mono">{text}</div>
       <button class="draft-remove" aria-label={`remove draft ${index + 1}`} onClick={onRemove}>
-        {"×"}
+        {"\u00D7"}
       </button>
     </div>
   );
@@ -270,7 +270,7 @@ function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolea
       uploadFile(sid, file)
         .then((path) => setAttachments((a) => a.map((x) => (x.id === id ? { ...x, path } : x))))
         .catch((err: unknown) => {
-          const error = err instanceof Error ? err.message : String(err);
+          const error = message(err);
           setAttachments((a) => a.map((x) => (x.id === id ? { ...x, error } : x)));
         });
     }
@@ -682,7 +682,7 @@ export function SessionScreen({ s }: { s: AppState }) {
           <button class="btn btn-ghost btn-sm" onClick={() => void showAccounts()}>
             Accounts
           </button>
-          <KillButton sid={sid} disabled={CLOSED.has(t.state)} />
+          <KillButton sid={sid} disabled={FINISHED_STATES.has(t.state)} />
         </div>
       </header>
       {profileError && (
@@ -693,7 +693,7 @@ export function SessionScreen({ s }: { s: AppState }) {
             aria-label="dismiss"
             onClick={() => setProfileError(undefined)}
           >
-            {"×"}
+            {"\u00D7"}
           </button>
         </div>
       )}

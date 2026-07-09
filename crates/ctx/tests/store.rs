@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use ctx::store::{AgentMeta, FsStore, SessionMeta, Store, StoreError};
-use ctx::wire::{Event, Log, SessionCreate, SessionState, TurnUsage};
+use ctx::wire::{Event, Log, SessionCreate, SessionState};
 use tempfile::TempDir;
 
 fn meta() -> SessionMeta {
@@ -320,26 +320,6 @@ fn backfill_round_trips_event_payloads() {
     store.append_event("s1", &event).unwrap();
 
     let frames = store.events_after("s1", 0).unwrap();
-    let decoded = Event::decode(&frames[0].r#type, &frames[0].data).unwrap();
-    assert_eq!(decoded, event);
-}
-
-#[test]
-fn turn_usage_persists_across_reopen() {
-    let tmp = TempDir::new().unwrap();
-    let store = FsStore::open(tmp.path()).unwrap();
-    store.create_session("s1", &meta()).unwrap();
-    let event = Event::TurnUsage(TurnUsage {
-        agent_id: "root".into(),
-        input_tokens: 23106,
-        output_tokens: 4,
-    });
-    store.append_event("s1", &event).unwrap();
-
-    drop(store);
-    let store = FsStore::open(tmp.path()).unwrap();
-    let frames = store.events_after("s1", 0).unwrap();
-    assert_eq!(frames[0].r#type, "turn.usage");
     let decoded = Event::decode(&frames[0].r#type, &frames[0].data).unwrap();
     assert_eq!(decoded, event);
 }

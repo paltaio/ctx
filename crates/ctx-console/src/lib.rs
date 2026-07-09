@@ -19,6 +19,13 @@ mod ws;
 pub use files::Workspaces;
 pub use login::LoginPaths;
 
+/// The engine whose profiles the console manages credentials for.
+pub(crate) const ENGINE: &str = "claude";
+
+/// The credential file inside a profile directory, as the claude CLI
+/// names it.
+pub(crate) const CREDENTIALS_FILE: &str = ".credentials.json";
+
 /// Shared handler state: the wire server sockets bridge into, the paths
 /// login handlers operate on, and the workspace resolver file handlers
 /// read through.
@@ -29,11 +36,9 @@ struct AppState {
     files: Arc<Workspaces>,
 }
 
-/// Builds the console app: `/ws` bridges to the wire server, `/api/*`
-/// answers login and workspace file requests, and everything else serves
-/// the frontend from `web_dir` with an SPA fallback to its `index.html`.
-/// A `web_dir` without an `index.html` serves a plain-text build hint
-/// instead.
+/// Builds the console app. Unrouted paths serve the frontend from
+/// `web_dir` with an SPA fallback to its `index.html`; a `web_dir`
+/// without one serves a plain-text build hint instead.
 pub fn router(server: Server, login: LoginPaths, workspaces: Workspaces, web_dir: &Path) -> Router {
     let state = AppState {
         server,

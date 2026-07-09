@@ -275,7 +275,7 @@ async fn poll_usage(claude: Arc<ClaudeEngine>, state_dir: PathBuf, cancel: Cance
                 () = tokio::time::sleep(USAGE_WINDOW) => continue,
             }
         }
-        let n = u32::try_from(profiles.len()).unwrap_or(u32::MAX).max(1);
+        let n = u32::try_from(profiles.len()).unwrap_or(u32::MAX);
         let tick = USAGE_WINDOW / n;
         for (engine, name) in profiles {
             tokio::select! {

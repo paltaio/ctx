@@ -1,4 +1,4 @@
-import type { EventFrame, ServerFrame } from "./wire";
+import type { EventFrame, RequestFrame, ServerFrame } from "./wire";
 
 interface Handlers {
   onEvent: (ev: EventFrame) => void;
@@ -43,7 +43,8 @@ export class WireClient {
     const promise = new Promise<T>((resolve, reject) => {
       this.pending.set(id, { resolve: resolve as (d: unknown) => void, reject });
     });
-    ws.send(JSON.stringify({ kind: "req", v: 1, id, type, data }));
+    const frame: RequestFrame = { kind: "req", v: 1, id, type, data };
+    ws.send(JSON.stringify(frame));
     return promise;
   }
 

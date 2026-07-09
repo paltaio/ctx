@@ -3,14 +3,14 @@ import {
   createSession,
   deleteSession,
   loadSessions,
+  message,
   openSession,
   showAccounts,
 } from "../actions";
 import type { AppState } from "../store";
 import type { SessionSummary } from "../wire";
+import { FINISHED_STATES } from "../wire";
 import { Spinner, StateChip, Wordmark } from "./bits";
-
-const FINISHED = new Set(["completed", "failed", "killed"]);
 
 function SessionRow({ sess }: { sess: SessionSummary }) {
   const pins = Object.entries(sess.pins ?? {});
@@ -32,7 +32,7 @@ function SessionRow({ sess }: { sess: SessionSummary }) {
         <button class="btn btn-ghost btn-sm" onClick={() => void openSession(sess.session)}>
           Attach
         </button>
-        {FINISHED.has(sess.state) && (
+        {FINISHED_STATES.has(sess.state) && (
           <button class="btn btn-danger btn-sm" onClick={() => void deleteSession(sess.session)}>
             Delete
           </button>
@@ -70,7 +70,7 @@ export function SessionsScreen({ s }: { s: AppState }) {
       try {
         parsed = JSON.parse(schema);
       } catch (err) {
-        setSchemaError(`Not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
+        setSchemaError(`Not valid JSON: ${message(err)}`);
         document.getElementById("new-schema")?.focus();
         return;
       }

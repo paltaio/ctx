@@ -35,20 +35,6 @@ export interface EventFrame {
 
 export type ServerFrame = Response | EventFrame;
 
-// `turn.usage` event data: exact input tokens emitted as a turn's response begins.
-export interface TurnUsageData {
-  agent_id: string;
-  input_tokens: number;
-  output_tokens: number;
-}
-
-// `agent.model` event data: a send rebound the agent's model, effective at
-// its next turn boundary.
-export interface AgentModelData {
-  agent_id: string;
-  model: string;
-}
-
 export type WireSessionState =
   | "created"
   | "running"
@@ -58,6 +44,12 @@ export type WireSessionState =
   | "completed"
   | "failed"
   | "killed";
+
+export const FINISHED_STATES: ReadonlySet<WireSessionState> = new Set([
+  "completed",
+  "failed",
+  "killed",
+]);
 
 export interface SessionSummary {
   session: string;

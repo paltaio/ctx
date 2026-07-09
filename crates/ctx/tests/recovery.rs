@@ -352,27 +352,23 @@ async fn reconciled_orphan(
 #[tokio::test]
 async fn the_reattach_all_config_twin_adopts_orphans_at_start() {
     let dir = tempfile::tempdir().unwrap();
-    let (_store, driver, _registry, manager) = reconciled_orphan(&dir).await;
+    let (_store, driver, registry, manager) = reconciled_orphan(&dir).await;
 
-    // The daemon computes the effective flag as flag OR config; the config
-    // key alone turns wholesale adoption on, exactly as `--reattach-all`
-    // does.
+    // The config key alone turns wholesale adoption on at daemon start,
+    // exactly as `--reattach-all` does.
     let config: Config = toml::from_str("[daemon]\nreattach_all = true\n").unwrap();
-    let flag = false;
-    let reattach_all = flag || config.daemon.reattach_all;
-    assert!(reattach_all);
+    assert!(config.daemon.reattach_all);
 
     assert!(matches!(
         manager.session_state("s-orph").await,
         Err(SessionError::NotFound { .. })
     ));
-    if reattach_all {
-        manager.adopt_session("s-orph").await.unwrap();
-    }
+    manager.adopt_session("s-orph").await.unwrap();
     manager
         .session_state("s-orph")
         .await
-        .expect("the config twin adopted the orphan");
+        .expect("the adopted orphan is queryable");
+    assert_eq!(registry.binding("s-orph").unwrap().as_str(), "c1");
     assert!(driver.destroyed_ids().is_empty());
 }
 
