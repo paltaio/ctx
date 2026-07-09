@@ -9,14 +9,20 @@ use ctx::server::Server;
 use ctx::wire::error_chain;
 use ctx_console::{LoginPaths, Workspaces};
 
-const USAGE: &str = "usage: ctx-console [--config PATH] [--listen ADDR] [--web-dir DIR]";
+const USAGE: &str = "usage: ctx-console [--config PATH] [--listen ADDR] [--web-dir DIR] \
+[--no-keepalive] [--keepalive-interval SECS]";
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:8787";
+
+/// Default keepalive poll cadence, above the 5-minute usage cache window.
+const DEFAULT_KEEPALIVE_INTERVAL_S: u64 = 600;
 
 struct Args {
     config: Option<PathBuf>,
     listen: String,
     web_dir: Option<PathBuf>,
+    keepalive: bool,
+    keepalive_interval: u64,
 }
 
 fn main() -> ExitCode {
@@ -52,16 +58,26 @@ fn parse(args: &[String]) -> Result<Args, String> {
     let mut config = None;
     let mut listen = None;
     let mut web_dir = None;
+    let mut keepalive = true;
+    let mut keepalive_interval = None;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         let (flag, inline) = match arg.split_once('=') {
             Some((flag, value)) => (flag, Some(value.to_owned())),
             None => (arg.as_str(), None),
         };
+        if flag == "--no-keepalive" {
+            if inline.is_some() {
+                return Err("--no-keepalive takes no value".to_owned());
+            }
+            keepalive = false;
+            continue;
+        }
         let slot = match flag {
             "--config" => &mut config,
             "--listen" => &mut listen,
             "--web-dir" => &mut web_dir,
+            "--keepalive-interval" => &mut keepalive_interval,
             _ => return Err(format!("unknown argument {arg:?}")),
         };
         let value = match inline {
@@ -72,10 +88,18 @@ fn parse(args: &[String]) -> Result<Args, String> {
             return Err(format!("{flag} given twice"));
         }
     }
+    let keepalive_interval = match keepalive_interval {
+        Some(value) => value
+            .parse()
+            .map_err(|_| format!("--keepalive-interval must be seconds, got {value:?}"))?,
+        None => DEFAULT_KEEPALIVE_INTERVAL_S,
+    };
     Ok(Args {
         config: config.map(PathBuf::from),
         listen: listen.unwrap_or_else(|| DEFAULT_LISTEN.to_owned()),
         web_dir: web_dir.map(PathBuf::from),
+        keepalive,
+        keepalive_interval,
     })
 }
 
@@ -110,6 +134,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let orphans = ctx.manager().reconcile_orphans(&ctx.registry()).await?;
     for sid in &orphans {
         tracing::info!(sid, "session orphaned");
+    }
+    if args.keepalive {
+        let interval = std::time::Duration::from_secs(args.keepalive_interval);
+        tracing::info!(interval_s = args.keepalive_interval, "keepalive enabled");
+        ctx_console::keepalive::spawn(ctx.clone(), state_dir.clone(), interval);
     }
     let server = Server::with_core(&ctx);
     let web_dir = args
