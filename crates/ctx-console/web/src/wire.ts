@@ -42,6 +42,13 @@ export interface TurnUsageData {
   output_tokens: number;
 }
 
+// `agent.model` event data: a send rebound the agent's model, effective at
+// its next turn boundary.
+export interface AgentModelData {
+  agent_id: string;
+  model: string;
+}
+
 export type WireSessionState =
   | "created"
   | "running"
@@ -57,6 +64,8 @@ export interface SessionSummary {
   state: WireSessionState;
   engine: string;
   pins?: Record<string, string>;
+  // engine -> profile name from the session config
+  profiles?: Record<string, string>;
 }
 
 export interface ImageStatus {
@@ -80,6 +89,15 @@ export interface EngineProfile {
 export interface EngineStatus {
   engine: string;
   profiles: EngineProfile[];
+}
+
+// `engine.usage` response: the provider's quota payload, unnormalized,
+// plus when the server fetched it (unix milliseconds).
+export interface EngineUsage {
+  engine: string;
+  profile: string;
+  usage: Record<string, unknown>;
+  fetched_at: number;
 }
 
 export interface SessionRunData {

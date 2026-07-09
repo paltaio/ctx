@@ -223,6 +223,11 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
       });
       break;
     }
+    case "agent.model": {
+      const info = t.agents[agentId];
+      if (info) t.agents = { ...t.agents, [agentId]: { ...info, model: str(d.model) } };
+      break;
+    }
     case "agent.text": {
       const openIdx = t.openText[agentId];
       const open = openIdx === undefined ? undefined : (t.items[openIdx] as TextItem);

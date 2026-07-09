@@ -71,7 +71,7 @@ mod request;
 mod response;
 
 pub use event::{
-    AgentFinished, AgentInput, AgentReasoning, AgentStarted, AgentStatus, AgentText,
+    AgentFinished, AgentInput, AgentModel, AgentReasoning, AgentStarted, AgentStatus, AgentText,
     ApprovalRequested, ContextUsage, EngineAttempt, Event, LockConflict, Log, LoginDone,
     LoginPrompt, Notify, QuestionAsked, QuestionExpired, RateLimited, RateLimitedAction,
     SessionBroken, SessionProfile, SessionResult, SessionState, SessionStateChange, ToolCallback,
@@ -88,9 +88,9 @@ pub use request::{
     SessionSetProfile, Shutdown, ToolRegister, ToolResult, ToolSpec,
 };
 pub use response::{
-    EngineBinaryStatus, EngineLoginOk, EngineStatusOk, FetchedBinary, HelloOk, ImageFetchOk,
-    ImageReport, ImageStatusOk, ProfileAuth, ProfileAuthState, ProfileListOk, ProfileSummary,
-    SessionAttachOk, SessionCreateOk, SessionListOk, SessionSummary,
+    EngineBinaryStatus, EngineLoginOk, EngineStatusOk, EngineUsageOk, FetchedBinary, HelloOk,
+    ImageFetchOk, ImageReport, ImageStatusOk, ProfileAuth, ProfileAuthState, ProfileListOk,
+    ProfileSummary, SessionAttachOk, SessionCreateOk, SessionListOk, SessionSummary,
 };
 
 /// The protocol version carried in every frame's `v` field.

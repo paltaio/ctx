@@ -315,6 +315,7 @@ dependencies = [
  "axum",
  "ctx",
  "futures-util",
+ "nix",
  "serde",
  "serde_json",
  "tempfile",

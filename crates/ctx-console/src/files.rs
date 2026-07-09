@@ -3,7 +3,7 @@
 //! the same mount table the session's sandbox uses.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
@@ -16,6 +16,10 @@ use axum::response::{IntoResponse, Response};
 use ctx::profiles;
 use ctx::store::{Store, StoreError};
 use ctx::wire::error_chain;
+use nix::errno::Errno;
+use nix::fcntl::{OFlag, open, openat};
+use nix::sys::stat::Mode;
+use nix::unistd::{UnlinkatFlags, unlinkat};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -202,6 +206,15 @@ impl Workspaces {
         if !dir.starts_with(&root) {
             return Err(FilesError::InvalidPath);
         }
+        // The held fd pins the checked directory: files are created
+        // relative to it, so swapping `uploads` for a symlink after the
+        // check cannot steer the write elsewhere.
+        let dirfd = open(
+            &dir,
+            OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_RDONLY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| FilesError::Internal(e.to_string()))?;
         let (stem, ext) = match name.rsplit_once('.') {
             Some((stem, ext)) if !stem.is_empty() => (stem, Some(ext)),
             _ => (name, None),
@@ -212,20 +225,26 @@ impl Workspaces {
                 (n, Some(ext)) => format!("{stem}-{n}.{ext}"),
                 (n, None) => format!("{stem}-{n}"),
             };
-            let target = dir.join(&candidate);
-            let open = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&target);
-            match open {
-                Ok(mut file) => {
+            let opened = openat(
+                &dirfd,
+                Path::new(&candidate),
+                OFlag::O_CREAT
+                    | OFlag::O_EXCL
+                    | OFlag::O_WRONLY
+                    | OFlag::O_NOFOLLOW
+                    | OFlag::O_CLOEXEC,
+                Mode::from_bits_truncate(0o644),
+            );
+            match opened {
+                Ok(fd) => {
+                    let mut file = fs::File::from(fd);
                     if let Err(e) = file.write_all(bytes) {
-                        let _ = fs::remove_file(&target);
+                        let _ = unlinkat(&dirfd, Path::new(&candidate), UnlinkatFlags::NoRemoveDir);
                         return Err(FilesError::Internal(e.to_string()));
                     }
                     return Ok(format!("{UPLOAD_SUBDIR}/{candidate}"));
                 }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(Errno::EEXIST) => {}
                 Err(e) => return Err(FilesError::Internal(e.to_string())),
             }
         }

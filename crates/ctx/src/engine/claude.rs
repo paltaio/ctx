@@ -17,7 +17,7 @@ use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -83,6 +83,29 @@ const URL_MARKER: &str = "If the browser didn't open, visit: ";
 /// What the operator is told alongside each login URL.
 const LOGIN_INSTRUCTIONS: &str = "Open the link, authorize, then paste the code below.";
 
+/// The provider's OAuth usage endpoint: the quota source behind the
+/// CLI's own `/usage` screen. Undocumented; community-mapped and may
+/// change without notice, so callers get the payload unnormalized.
+const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+
+/// The beta header the OAuth endpoints require.
+const OAUTH_BETA: &str = "oauth-2025-04-20";
+
+/// Connect and total bounds on a usage request.
+const USAGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const USAGE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a fetched usage report is served from cache before a profile
+/// is refetched. The background poller refreshes each logged-in profile
+/// once per window, spreading the requests across it; `usage` reads serve
+/// the cached value within it. Also the console's refresh cadence.
+pub(crate) const USAGE_WINDOW: Duration = Duration::from_mins(5);
+
+/// Least gap between two outbound usage requests. All callers pass
+/// through one gate, so concurrent reads and the poller fetch one at a
+/// time, spaced, instead of hitting the rate-limited endpoint at once.
+const USAGE_MIN_SPACING: Duration = Duration::from_millis(750);
+
 /// The context window for `[1m]` model names.
 const WINDOW_1M: u64 = 1_000_000;
 
@@ -98,6 +121,29 @@ pub struct ClaudeEngine {
     /// The wiring login flows run against; without it login is
     /// unsupported.
     login: Option<LoginEnv>,
+    /// Overrides [`USAGE_URL`]; tests point it at a local origin.
+    usage_url: Option<String>,
+    /// Serializes and caches usage requests across all clones so the
+    /// endpoint is never hit concurrently or faster than it allows.
+    usage_gate: Arc<UsageGate>,
+}
+
+/// The shared throttle behind [`ClaudeEngine::usage`]: one request at a
+/// time, spaced by [`USAGE_MIN_SPACING`], with a per-profile cache read
+/// back within [`USAGE_WINDOW`]. The mutex is `tokio`'s because the
+/// guarded section awaits the network call - that is what serializes
+/// callers.
+#[derive(Debug, Default)]
+struct UsageGate {
+    inner: tokio::sync::Mutex<GateState>,
+}
+
+#[derive(Debug, Default)]
+struct GateState {
+    /// Last good report per profile key, with the instant it was fetched.
+    cache: std::collections::HashMap<String, (std::time::Instant, UsageInfo)>,
+    /// When the last outbound request started, for spacing.
+    last_call: Option<std::time::Instant>,
 }
 
 impl ClaudeEngine {
@@ -111,7 +157,7 @@ impl ClaudeEngine {
     pub fn with_windows(windows: BTreeMap<String, u64>) -> Self {
         Self {
             windows,
-            login: None,
+            ..Self::default()
         }
     }
 
@@ -120,6 +166,89 @@ impl ClaudeEngine {
     pub fn with_login(mut self, env: LoginEnv) -> Self {
         self.login = Some(env);
         self
+    }
+
+    /// Points usage requests at `url` instead of the provider endpoint.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_usage_url(mut self, url: String) -> Self {
+        self.usage_url = Some(url);
+        self
+    }
+
+    /// Refreshes one profile's usage regardless of cache freshness,
+    /// storing the result on success and leaving the cached value in
+    /// place on error. The background poller drives this; a rate-limited
+    /// profile therefore keeps its last good reading.
+    #[doc(hidden)]
+    pub async fn refresh_usage(&self, p: &Profile) -> Result<(), EngineError> {
+        let key = p.dir.to_string_lossy().into_owned();
+        let credentials = p.dir.join(CREDENTIALS_FILE);
+        let mut state = self.usage_gate.inner.lock().await;
+        self.spaced_fetch(&mut state, &key, &credentials)
+            .await
+            .map(|_| ())
+    }
+
+    /// Applies the min-spacing, fetches, and stores on success. The gate
+    /// lock is held (passed as `state`) so callers serialize; only a
+    /// success touches the cache.
+    async fn spaced_fetch(
+        &self,
+        state: &mut GateState,
+        key: &str,
+        credentials: &Path,
+    ) -> Result<UsageInfo, EngineError> {
+        if let Some(last) = state.last_call
+            && let Some(wait) = USAGE_MIN_SPACING.checked_sub(last.elapsed())
+        {
+            tokio::time::sleep(wait).await;
+        }
+        state.last_call = Some(std::time::Instant::now());
+        let info = self.fetch_usage(credentials).await?;
+        state
+            .cache
+            .insert(key.to_owned(), (std::time::Instant::now(), info.clone()));
+        Ok(info)
+    }
+
+    /// One usage request against the provider, uncached and ungated: the
+    /// gate in [`usage`](Engine::usage) owns caching and serialization.
+    async fn fetch_usage(&self, credentials: &Path) -> Result<UsageInfo, EngineError> {
+        let token = read_access_token(credentials).await?;
+        crate::harness::ensure_tls_provider();
+        let client = reqwest::Client::builder()
+            .connect_timeout(USAGE_CONNECT_TIMEOUT)
+            .timeout(USAGE_TIMEOUT)
+            .build()
+            .map_err(|e| failed(format!("http client failed: {e}")))?;
+        let url = self.usage_url.as_deref().unwrap_or(USAGE_URL);
+        let response = client
+            .get(url)
+            .bearer_auth(token)
+            .header("anthropic-beta", OAUTH_BETA)
+            .send()
+            .await
+            .map_err(|e| failed(format!("usage request failed: {e}")))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(failed(format!(
+                "usage request refused ({status}); the access token is stale - run a turn or log in again"
+            )));
+        }
+        if !status.is_success() {
+            return Err(failed(format!("usage request answered {status}")));
+        }
+        let body = response
+            .bytes()
+            .await
+            .map_err(|e| failed(format!("usage response failed: {e}")))?;
+        let detail: Value = serde_json::from_slice(&body)
+            .map_err(|_| failed("usage response is not json".to_owned()))?;
+        Ok(UsageInfo {
+            detail,
+            fetched_at: now_unix_ms(),
+        })
     }
 }
 
@@ -351,8 +480,26 @@ impl Engine for ClaudeEngine {
         Err(unsupported("models"))
     }
 
-    async fn usage(&self, _p: &Profile) -> Result<UsageInfo, EngineError> {
-        Err(unsupported("usage"))
+    async fn usage(&self, p: &Profile) -> Result<UsageInfo, EngineError> {
+        let key = p.dir.to_string_lossy().into_owned();
+        let credentials = p.dir.join(CREDENTIALS_FILE);
+        // Holding the gate across the fetch is deliberate: callers queue
+        // here instead of hitting the endpoint together.
+        let mut state = self.usage_gate.inner.lock().await;
+        if let Some((at, info)) = state.cache.get(&key)
+            && at.elapsed() < USAGE_WINDOW
+        {
+            return Ok(info.clone());
+        }
+        match self.spaced_fetch(&mut state, &key, &credentials).await {
+            Ok(info) => Ok(info),
+            // A rate-limited or stale refetch still serves the last good
+            // reading; the error surfaces only when nothing was cached.
+            Err(e) => match state.cache.get(&key) {
+                Some((_, info)) => Ok(info.clone()),
+                None => Err(e),
+            },
+        }
     }
 
     async fn health(&self, _s: &dyn Sandbox) -> Result<HealthReport, EngineError> {
@@ -362,6 +509,40 @@ impl Engine for ClaudeEngine {
 
 fn unsupported(op: &str) -> EngineError {
     EngineError::Unsupported { op: op.to_owned() }
+}
+
+fn failed(message: String) -> EngineError {
+    EngineError::Failed { message }
+}
+
+/// Reads the profile's OAuth access token. The value goes only into the
+/// Authorization header of a provider request; it is never logged, and
+/// parse errors are reported without serde detail because those messages
+/// can quote file content.
+async fn read_access_token(path: &Path) -> Result<String, EngineError> {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(failed(format!(
+                "no credentials at {}; log the profile in first",
+                path.display()
+            )));
+        }
+        Err(_) => return Err(failed(format!("cannot read {}", path.display()))),
+    };
+    let Ok(creds) = serde_json::from_slice::<CredentialsToken>(&bytes) else {
+        return Err(failed(format!("{} is not valid json", path.display())));
+    };
+    creds
+        .claude_ai_oauth
+        .and_then(|oauth| oauth.access_token)
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| {
+            failed(format!(
+                "{} carries no access token; log the profile in first",
+                path.display()
+            ))
+        })
 }
 
 fn login_failed(message: impl Into<String>) -> EngineError {
@@ -640,6 +821,19 @@ async fn drive_login_io(
             }
         }
     }
+}
+
+/// The access token of `.credentials.json`, and nothing else.
+#[derive(Deserialize)]
+struct CredentialsToken {
+    #[serde(rename = "claudeAiOauth")]
+    claude_ai_oauth: Option<OauthToken>,
+}
+
+#[derive(Deserialize)]
+struct OauthToken {
+    #[serde(rename = "accessToken")]
+    access_token: Option<String>,
 }
 
 /// The expiry field of `.credentials.json`, and nothing else.

@@ -102,10 +102,7 @@ async fn a_send_with_a_model_resumes_the_conversation_on_the_new_model() {
         .await;
 
         // The rebind rides the follow-up send: reopen the root on sonnet.
-        ctx.manager()
-            .send(&sid, None, RECALL_PROMPT, Some("sonnet"), true)
-            .await
-            .unwrap();
+        sess.send_with_model(RECALL_PROMPT, "sonnet").await.unwrap();
         wait_until(&reads, &sid, STAGE_WAIT, |events| {
             completed_turns(events) >= 2
         })

@@ -24,12 +24,12 @@ use crate::engine::{
 use crate::server::EventHub;
 use crate::store::{AgentMeta, RawTurn, SessionMeta, Store, StoreError};
 use crate::wire::{
-    AgentFinished, AgentInput, AgentStarted, AgentStatus, ApprovalRequested, ContextBudget,
-    ContextBudgetPolicy, ContextStep, ContextUsage, EngineAttempt, Event, EventFrame, LockConflict,
-    Log, Notify, Policies, QuestionAsked, QuestionExpired, RateLimitAction, RateLimitPolicy,
-    RateLimited, RateLimitedAction, SessionBroken, SessionCreate, SessionProfile, SessionResult,
-    SessionState, SessionStateChange, ToolCallback, ToolFinished, ToolSpec, ToolStarted,
-    TurnInterrupted, TurnStarted, Usage,
+    AgentFinished, AgentInput, AgentModel, AgentStarted, AgentStatus, ApprovalRequested,
+    ContextBudget, ContextBudgetPolicy, ContextStep, ContextUsage, EngineAttempt, Event,
+    EventFrame, LockConflict, Log, Notify, Policies, QuestionAsked, QuestionExpired,
+    RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction, SessionBroken, SessionCreate,
+    SessionProfile, SessionResult, SessionState, SessionStateChange, ToolCallback, ToolFinished,
+    ToolSpec, ToolStarted, TurnInterrupted, TurnStarted, Usage,
 };
 
 /// The root agent's id; agents are numbered in spawn order.
@@ -1243,7 +1243,7 @@ impl SessionTask {
                     engine.and_then(|e| self.build_ladder(e.as_ref(), &new_model))
                 };
                 if let Some(entry) = self.agents.get_mut(target) {
-                    entry.model = new_model;
+                    entry.model.clone_from(&new_model);
                     if running {
                         entry.ladder_stale = true;
                     } else {
@@ -1251,6 +1251,11 @@ impl SessionTask {
                         entry.ladder_stale = false;
                     }
                 }
+                self.emit(Event::AgentModel(AgentModel {
+                    agent_id: target.to_owned(),
+                    model: new_model,
+                }))
+                .await;
             }
         }
         let queued = if let Some(entry) = self.agents.get_mut(target) {
@@ -2070,9 +2075,6 @@ impl SessionTask {
         self.sync_meta().await;
     }
 
-    /// Arms an agent's context-budget ladder: the session's policy
-    /// (defaults when unset) scaled to the agent's model window. `None`
-    /// when the policy is off or the engine reports no static window.
     /// Rescales a stale ladder to the agent's current (rebound) model at a
     /// turn boundary. Carries the conversation's current occupancy across
     /// the resize so context tracking continues, while re-arming the steps
@@ -2097,6 +2099,9 @@ impl SessionTask {
         }
     }
 
+    /// Arms an agent's context-budget ladder: the session's policy
+    /// (defaults when unset) scaled to the agent's model window. `None`
+    /// when the policy is off or the engine reports no static window.
     fn build_ladder(&self, engine: &dyn Engine, model: &str) -> Option<Ladder> {
         let budget = match self
             .meta

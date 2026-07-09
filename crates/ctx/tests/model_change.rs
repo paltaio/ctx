@@ -76,6 +76,12 @@ async fn a_send_with_a_model_rebinds_it_and_rescales_the_idle_ladder() {
         specs[1].model, "fake-2",
         "the resume turn runs on the rebound model"
     );
+    assert!(
+        events.iter().any(
+            |e| matches!(e, Event::AgentModel(m) if m.agent_id == "a1" && m.model == "fake-2")
+        ),
+        "the rebind is logged as an agent.model event"
+    );
     let windows = usage_windows(&events);
     assert!(
         windows.contains(&(100, W1)),
@@ -124,6 +130,10 @@ async fn a_send_without_a_model_leaves_the_model_and_ladder_untouched() {
     for (_, window) in usage_windows(&events) {
         assert_eq!(window, W1, "the ladder stays on fake-1's window");
     }
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::AgentModel(_))),
+        "no rebind means no agent.model event"
+    );
 }
 
 #[tokio::test]
@@ -182,5 +192,11 @@ async fn a_model_send_during_a_running_turn_defers_the_rescale_to_the_boundary()
     assert_eq!(
         specs[1].model, "fake-2",
         "the rebind takes effect at the next turn"
+    );
+    assert!(
+        events.iter().any(
+            |e| matches!(e, Event::AgentModel(m) if m.agent_id == "a1" && m.model == "fake-2")
+        ),
+        "the mid-turn rebind is logged as an agent.model event"
     );
 }

@@ -36,6 +36,9 @@ pub struct SessionSummary {
     /// operator's check before deleting a cached version.
     #[serde(default)]
     pub pins: BTreeMap<String, String>,
+    /// The profile each engine runs under, from the session config.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, String>,
 }
 
 /// Successful `session.attach`: the last persisted seq at attach time.
@@ -65,6 +68,17 @@ pub struct EngineStatusOk {
 pub struct ProfileAuth {
     pub name: String,
     pub status: ProfileAuthState,
+}
+
+/// Successful `engine.usage`: the engine's account usage report for the
+/// inspected profile, passed through unnormalized.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EngineUsageOk {
+    pub engine: String,
+    pub profile: String,
+    pub usage: serde_json::Value,
+    /// When the report was fetched from the provider, unix milliseconds.
+    pub fetched_at: i64,
 }
 
 /// The authentication states `engine.status` reports.

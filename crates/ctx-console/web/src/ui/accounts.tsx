@@ -13,7 +13,7 @@ import {
 } from "../actions";
 import type { AppState, LoginFlow } from "../store";
 import type { EngineProfile, ProfileAuthStatus } from "../wire";
-import { Spinner, Wordmark } from "./bits";
+import { QuotaChip, Spinner, Wordmark } from "./bits";
 
 const AUTH_LABEL: Record<ProfileAuthStatus, string> = {
   authenticated: "signed in",
@@ -55,16 +55,19 @@ function AccountRow({
   acct,
   busy,
   hostImport,
+  wsUp,
 }: {
   acct: EngineProfile;
   busy: boolean;
   hostImport: boolean;
+  wsUp: boolean;
 }) {
   const signedOut = acct.status !== "authenticated";
   return (
     <li class="acct-row">
       <span class="mono acct-name">{acct.name}</span>
       <AuthChip status={acct.status} />
+      {!signedOut && <QuotaChip profile={acct.name} wsUp={wsUp} />}
       {busy && <Spinner />}
       <div class="acct-actions">
         {signedOut && (
@@ -174,6 +177,7 @@ export function AccountsScreen({ s }: { s: AppState }) {
                   acct={a}
                   busy={s.accountBusy === a.name}
                   hostImport={s.hostLoginAvailable}
+                  wsUp={s.wsStatus === "open"}
                 />
               ))}
             </ul>

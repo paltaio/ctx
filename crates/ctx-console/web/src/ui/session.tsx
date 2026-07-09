@@ -8,6 +8,7 @@ import {
   sendText,
   setSessionProfile,
   showAccounts,
+  startLogin,
   uploadFile,
 } from "../actions";
 import { attachmentNote } from "../attachments";
@@ -15,7 +16,7 @@ import { fmtBytes, fmtCost, fmtTokens } from "../format";
 import type { AppState, Item, Timeline } from "../store";
 import { getState, patch } from "../store";
 import type { EngineProfile } from "../wire";
-import { ContextGauge, Spinner, StateChip, TurnMeter } from "./bits";
+import { ContextGauge, QuotaChip, Spinner, StateChip, TurnMeter } from "./bits";
 import { FilesPanel } from "./files";
 import { TimelineItem } from "./items";
 
@@ -324,10 +325,12 @@ function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolea
   // once). Returns true when it acted, so the caller suppresses default Escape.
   // Guarded so it never hijacks Escape with the socket down or a login dialog
   // holding the key; when it returns false, normal textarea behavior stands.
+  // The steer shares the upload gate with submit and stage: mid-upload, Esc
+  // only stops the turn and the typed text stays put.
   const escInterrupt = (): boolean => {
     if (!running || wsDown || getState().loginFlow) return false;
     const typed = text.trim();
-    if (typed) {
+    if (typed && !uploading) {
       const steer = withAttachments(typed);
       setText("");
       consumeAttachments();
@@ -564,10 +567,11 @@ export function SessionScreen({ s }: { s: AppState }) {
     if (el && stuckRef.current) el.scrollTop = el.scrollHeight;
   }, [itemCount, lastSeq]);
 
-  // pins carry the account chosen at create time; a session.profile event
-  // (tracked on the timeline) supersedes it after a mid-session switch.
-  const pin = s.sessions.find((x) => x.session === sid)?.pins?.claude;
-  const current = s.timelines[sid]?.profile ?? pin ?? "";
+  // the session config carries the account chosen at create time; a
+  // session.profile event (tracked on the timeline) supersedes it after
+  // a mid-session switch.
+  const created = s.sessions.find((x) => x.session === sid)?.profiles?.claude;
+  const current = s.timelines[sid]?.profile ?? created ?? "";
   const [pendingProfile, setPendingProfile] = useState<string | undefined>(undefined);
   const [profileError, setProfileError] = useState<string | undefined>(undefined);
 
@@ -641,6 +645,15 @@ export function SessionScreen({ s }: { s: AppState }) {
             disabled={accountLocked}
             onPick={pickAccount}
           />
+          <button
+            class="btn btn-ghost btn-sm"
+            disabled={accountLocked || pendingProfile !== undefined || !current}
+            title={`start a fresh login for ${current || "the session account"}`}
+            onClick={() => void startLogin(current)}
+          >
+            Re-auth
+          </button>
+          {current && <QuotaChip profile={current} wsUp={s.wsStatus === "open"} />}
           {t.context && (
             <ContextGauge
               tokens={t.context.tokens}

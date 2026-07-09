@@ -10,6 +10,7 @@ wire_enum! {
         "session.profile" => SessionProfile(SessionProfile),
         "agent.started" => AgentStarted(AgentStarted),
         "agent.input" => AgentInput(AgentInput),
+        "agent.model" => AgentModel(AgentModel),
         "turn.started" => TurnStarted(TurnStarted),
         "turn.interrupted" => TurnInterrupted(TurnInterrupted),
         "agent.text" => AgentText(AgentText),
@@ -88,6 +89,14 @@ pub struct AgentStarted {
 pub struct AgentInput {
     pub agent_id: String,
     pub text: String,
+}
+
+/// A send rebound an agent's model; the agent's next turn runs on it,
+/// while a turn already running keeps its built model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentModel {
+    pub agent_id: String,
+    pub model: String,
 }
 
 /// An agent's turn began: queued input drained into one prompt and the

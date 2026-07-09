@@ -25,6 +25,9 @@ use tokio_util::sync::CancellationToken;
 #[path = "common/driver.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_driver;
+#[path = "common/http.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_http;
 use common_driver::FakeDriver;
 
 fn fixture_lines(name: &str) -> Vec<String> {
@@ -803,6 +806,111 @@ async fn auth_status_reads_only_the_oauth_expiry() {
         engine.auth_status(&profile).await.unwrap(),
         ctx::engine::AuthStatus::Unauthenticated
     );
+}
+
+#[tokio::test]
+async fn usage_sends_the_profile_token_and_passes_the_payload_through() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join(".credentials.json"),
+        r#"{"claudeAiOauth": {"accessToken": "tok-abc", "refreshToken": "r"}}"#,
+    )
+    .unwrap();
+    let payload = r#"{"five_hour":{"utilization":12.0},"seven_day":{"utilization":34.0}}"#;
+    let (port, heads) = common_http::recording_origin("200 OK", payload).await;
+    let engine =
+        ClaudeEngine::new().with_usage_url(format!("http://127.0.0.1:{port}/api/oauth/usage"));
+
+    let usage = engine.usage(&profile_in(dir.path())).await.unwrap();
+    assert_eq!(
+        usage.detail,
+        serde_json::from_str::<serde_json::Value>(payload).unwrap()
+    );
+    let heads = heads.lock().unwrap();
+    assert_eq!(heads.len(), 1);
+    let head = heads[0].to_ascii_lowercase();
+    assert!(head.contains("authorization: bearer tok-abc"), "{head}");
+    assert!(head.contains("anthropic-beta: oauth-2025-04-20"), "{head}");
+}
+
+#[tokio::test]
+async fn repeated_usage_within_the_window_hits_the_endpoint_once() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join(".credentials.json"),
+        r#"{"claudeAiOauth": {"accessToken": "tok-abc"}}"#,
+    )
+    .unwrap();
+    let (port, heads) = common_http::recording_origin("200 OK", r#"{"five_hour":{}}"#).await;
+    let engine =
+        ClaudeEngine::new().with_usage_url(format!("http://127.0.0.1:{port}/api/oauth/usage"));
+    let profile = profile_in(dir.path());
+
+    // Concurrent callers (the console's several chips) collapse onto one
+    // cached request rather than hitting the endpoint together.
+    let (a, b) = tokio::join!(engine.usage(&profile), engine.usage(&profile));
+    a.unwrap();
+    b.unwrap();
+    engine.usage(&profile).await.unwrap();
+    assert_eq!(heads.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_refused_refresh_keeps_the_last_good_reading() {
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join(".credentials.json"),
+        r#"{"claudeAiOauth": {"accessToken": "tok-abc"}}"#,
+    )
+    .unwrap();
+    let payload = r#"{"five_hour":{"utilization":5.0}}"#;
+    let (port, status) = common_http::switchable_origin(payload).await;
+    let engine =
+        ClaudeEngine::new().with_usage_url(format!("http://127.0.0.1:{port}/api/oauth/usage"));
+    let profile = profile_in(dir.path());
+    let expected = serde_json::from_str::<serde_json::Value>(payload).unwrap();
+
+    // Prime the cache with a good reading.
+    assert_eq!(engine.usage(&profile).await.unwrap().detail, expected);
+
+    // The poller's forced refresh is refused; the cached reading stands.
+    status.store(429, Ordering::Relaxed);
+    assert!(engine.refresh_usage(&profile).await.is_err());
+    assert_eq!(engine.usage(&profile).await.unwrap().detail, expected);
+}
+
+#[tokio::test]
+async fn usage_reports_a_refused_token_as_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join(".credentials.json"),
+        r#"{"claudeAiOauth": {"accessToken": "tok-old"}}"#,
+    )
+    .unwrap();
+    let (port, _) = common_http::recording_origin("401 Unauthorized", "{}").await;
+    let engine =
+        ClaudeEngine::new().with_usage_url(format!("http://127.0.0.1:{port}/api/oauth/usage"));
+
+    let err = engine.usage(&profile_in(dir.path())).await.unwrap_err();
+    let EngineError::Failed { message } = err else {
+        panic!("unexpected error {err:?}");
+    };
+    assert!(message.contains("stale"), "{message}");
+}
+
+#[tokio::test]
+async fn usage_without_credentials_names_the_missing_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = ClaudeEngine::new()
+        .usage(&profile_in(dir.path()))
+        .await
+        .unwrap_err();
+    let EngineError::Failed { message } = err else {
+        panic!("unexpected error {err:?}");
+    };
+    assert!(message.contains("log the profile in"), "{message}");
 }
 
 const LOGIN_WAIT: Duration = Duration::from_secs(5);

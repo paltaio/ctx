@@ -1,3 +1,6 @@
+import { useEffect, useState } from "preact/hooks";
+import { fetchAccountQuota } from "../actions";
+import type { AccountQuota, QuotaWindow } from "../actions";
 import type { WireSessionState } from "../wire";
 import { fmtTokens } from "../format";
 
@@ -82,6 +85,141 @@ export function TurnMeter({
         </span>
         <span class="num turn-meter-val turn-meter-out">{fmtTokens(output)}</span>
       </span>
+    </span>
+  );
+}
+
+// How often the chip re-reads usage while displayed, matching the
+// server's 5-minute refresh window; the wire call is a cheap cache read
+// that the background poller keeps warm.
+const QUOTA_REFRESH_MS = 5 * 60_000;
+
+// How often the popover's age label re-renders between fetches.
+const QUOTA_AGE_TICK_MS = 30_000;
+
+// The age of the displayed report, from the server's fetch time.
+function fmtAge(fetchedAt: number, now: number): string {
+  const mins = Math.floor((now - fetchedAt) / 60_000);
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins}m ago`;
+  return `${Math.floor(mins / 60)}h ago`;
+}
+
+// A countdown with the local clock time for near resets and the weekday
+// for far ones; recomputed only on chip re-render (the one-minute
+// refresh), so it can lag up to that long.
+function fmtReset(resetsAt: string): string | undefined {
+  const at = new Date(resetsAt);
+  if (Number.isNaN(at.getTime())) return undefined;
+  const diff = at.getTime() - Date.now();
+  if (diff <= 60_000) return "resets soon";
+  const mins = Math.round(diff / 60_000);
+  if (mins < 60) return `resets in ${mins}m`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 48) {
+    const rem = mins % 60;
+    const clock = at.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+    return `resets in ${hours}h${rem ? ` ${rem}m` : ""} (${clock})`;
+  }
+  const days = Math.round(hours / 24);
+  const when = at.toLocaleString(undefined, {
+    weekday: "short",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+  return `resets in ${days}d (${when})`;
+}
+
+function quotaTitle(windows: QuotaWindow[]): string {
+  const parts = windows
+    .map((w) => {
+      const reset = w.resetsAt ? fmtReset(w.resetsAt) : undefined;
+      return reset ? `${w.label} ${reset}` : undefined;
+    })
+    .filter(Boolean);
+  return ["account quota used", ...parts].join("; ");
+}
+
+export function QuotaChip({ profile, wsUp }: { profile: string; wsUp: boolean }) {
+  const [quota, setQuota] = useState<AccountQuota | undefined>(undefined);
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!profile || !wsUp) return;
+    let live = true;
+    // A fetch that produced nothing keeps the last reading on screen;
+    // the popover's age label says how old it is.
+    const load = () =>
+      void fetchAccountQuota(profile).then((q) => {
+        if (live && q) setQuota(q);
+      });
+    load();
+    const timer = setInterval(load, QUOTA_REFRESH_MS);
+    return () => {
+      live = false;
+      clearInterval(timer);
+    };
+  }, [profile, wsUp]);
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), QUOTA_AGE_TICK_MS);
+    return () => clearInterval(timer);
+  }, []);
+
+  if (!quota) return null;
+  if (quota.stale) {
+    return (
+      <span class="quota-chip-wrap">
+        <span
+          class="quota-chip quota-stale"
+          tabIndex={0}
+          aria-label="account quota unavailable; the access token is stale"
+        >
+          quota: token stale
+        </span>
+        <div class="quota-pop" role="tooltip">
+          <div class="quota-pop-title">account quota</div>
+          <p class="quota-pop-note">
+            The account's access token is stale. It renews when the account runs a turn or logs
+            in again.
+          </p>
+        </div>
+      </span>
+    );
+  }
+  const text = quota.windows.map((w) => `${w.label} ${Math.round(w.percent)}%`).join(" · ");
+  const worst = Math.max(...quota.windows.map((w) => w.percent));
+  const sev = worst >= 95 ? " quota-err" : worst >= 80 ? " quota-warn" : "";
+  return (
+    <span class="quota-chip-wrap">
+      <span class={`quota-chip num${sev}`} tabIndex={0} aria-label={quotaTitle(quota.windows)}>
+        {text}
+      </span>
+      <div class="quota-pop" role="tooltip">
+        <div class="quota-pop-title">account quota</div>
+        {quota.windows.map((w) => {
+          const level = w.percent >= 95 ? "quota-bar-err" : w.percent >= 80 ? "quota-bar-warn" : "";
+          const reset = w.resetsAt ? fmtReset(w.resetsAt) : undefined;
+          return (
+            <div class="quota-pop-row" key={w.label}>
+              <div class="quota-pop-head">
+                <span class="quota-pop-label mono">{w.label}</span>
+                <span class="quota-pop-pct num">{Math.round(w.percent)}%</span>
+              </div>
+              <span class="quota-bar">
+                <span
+                  class={`quota-bar-fill ${level}`}
+                  style={{ width: `${Math.min(w.percent, 100)}%` }}
+                />
+              </span>
+              {reset && <div class="quota-pop-reset">{reset}</div>}
+            </div>
+          );
+        })}
+        {quota.fetchedAt !== undefined && (
+          <div class="quota-pop-age">fetched {fmtAge(quota.fetchedAt, now)}</div>
+        )}
+      </div>
     </span>
   );
 }

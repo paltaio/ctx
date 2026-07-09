@@ -323,7 +323,7 @@ mod tests {
         assert_eq!(lp.session.question.as_ref().unwrap().block_s, 60);
         assert_eq!(lp.session.max_depth, None);
 
-        // Absent means today's semantics: the wait never times out.
+        // Absent: the wait never times out.
         assert_eq!(
             toml::from_str::<Config>("[loop]\n")
                 .unwrap()
@@ -348,8 +348,7 @@ mod tests {
         assert!(config.daemon.reattach_all);
         assert_eq!(config.daemon.orphan_ttl_s, Some(86_400));
 
-        // Absent means today's semantics: no wholesale adopt, orphans
-        // never destroyed.
+        // Absent: no wholesale adopt, orphans never destroyed.
         let bare: Config = toml::from_str("").unwrap();
         assert!(!bare.daemon.reattach_all);
         assert_eq!(bare.daemon.orphan_ttl_s, None);

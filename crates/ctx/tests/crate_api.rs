@@ -531,3 +531,23 @@ async fn kill_drops_crate_registered_tool_handlers() {
     sess.kill().await.unwrap();
     assert_eq!(Arc::strong_count(&marker), 1);
 }
+
+#[tokio::test]
+async fn engine_usage_answers_through_the_registered_adapter() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    let ctx = build_ctx(dir.path(), &driver).await;
+
+    // The fake engine reports an empty, unnormalized detail payload.
+    let usage = ctx.engine_usage("fake", "default").await.unwrap();
+    assert_eq!(usage.detail, Value::Null);
+
+    let err = ctx.engine_usage("nope", "default").await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CtxError::Session(SessionError::UnknownEngine { ref engine }) if engine == "nope"
+        ),
+        "unexpected error {err:?}"
+    );
+}

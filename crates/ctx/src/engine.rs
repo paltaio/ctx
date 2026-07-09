@@ -389,6 +389,8 @@ pub struct ModelInfo {
 pub struct UsageInfo {
     /// The engine's usage report, unnormalized.
     pub detail: Value,
+    /// When the report was fetched from the provider, unix milliseconds.
+    pub fetched_at: i64,
 }
 
 /// The result of an end-to-end engine health check.

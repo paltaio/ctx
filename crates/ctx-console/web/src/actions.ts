@@ -9,6 +9,7 @@ import {
 import type {
   EngineProfile,
   EngineStatus,
+  EngineUsage,
   EventFrame,
   FileListing,
   ImageStatus,
@@ -290,6 +291,102 @@ export async function refreshProfiles(): Promise<void> {
   }
 }
 
+export interface QuotaWindow {
+  label: string;
+  percent: number;
+  resetsAt?: string;
+}
+
+export interface AccountQuota {
+  windows: QuotaWindow[];
+  // when the server fetched the report from the provider, unix ms
+  fetchedAt?: number;
+  // the provider refused the profile's access token; it renews when the
+  // account runs a turn or logs in again
+  stale?: boolean;
+}
+
+const KIND_LABEL: Record<string, string> = { session: "5h", weekly_all: "7d" };
+
+// Every limit entry gets a label without knowing the model list: the
+// window base from its kind/group, plus the scoped model's display name
+// when the entry carries one.
+function windowLabel(entry: Record<string, unknown>): string {
+  const kind = typeof entry.kind === "string" ? entry.kind : "";
+  const group = typeof entry.group === "string" ? entry.group : "";
+  const base =
+    KIND_LABEL[kind] ??
+    (group === "session" ? "5h" : group === "weekly" ? "7d" : kind || group || "limit");
+  const scope = entry.scope as
+    | { model?: { display_name?: unknown; id?: unknown }; surface?: unknown }
+    | null
+    | undefined;
+  const model =
+    scope && typeof scope.model?.display_name === "string"
+      ? scope.model.display_name
+      : scope && typeof scope.model?.id === "string"
+        ? scope.model.id
+        : undefined;
+  return model ? `${base} ${model}` : base;
+}
+
+function limitWindows(limits: unknown): QuotaWindow[] {
+  if (!Array.isArray(limits)) return [];
+  const windows: QuotaWindow[] = [];
+  for (const entry of limits) {
+    if (!entry || typeof entry !== "object") continue;
+    const e = entry as Record<string, unknown>;
+    if (typeof e.percent !== "number") continue;
+    windows.push({
+      label: windowLabel(e),
+      percent: e.percent,
+      resetsAt: typeof e.resets_at === "string" ? e.resets_at : undefined,
+    });
+  }
+  return windows;
+}
+
+// The older payload shape: flat `five_hour` / `seven_day` / `seven_day_*`
+// objects, enumerated by key pattern rather than a known model list.
+function flatWindows(usage: Record<string, unknown>): QuotaWindow[] {
+  const windows: QuotaWindow[] = [];
+  for (const [key, value] of Object.entries(usage)) {
+    const label =
+      key === "five_hour"
+        ? "5h"
+        : key === "seven_day"
+          ? "7d"
+          : key.startsWith("seven_day_")
+            ? `7d ${key.slice("seven_day_".length).replace(/_/g, " ")}`
+            : undefined;
+    if (!label || !value || typeof value !== "object") continue;
+    const v = value as { utilization?: unknown; resets_at?: unknown };
+    if (typeof v.utilization !== "number") continue;
+    windows.push({
+      label,
+      percent: v.utilization,
+      resetsAt: typeof v.resets_at === "string" ? v.resets_at : undefined,
+    });
+  }
+  return windows;
+}
+
+// Reads every usage window out of the provider payload: the structured
+// limits array when present, the flat utilization fields as the fallback.
+// Resolves undefined when quota is unavailable; the display is
+// best-effort.
+export async function fetchAccountQuota(profile: string): Promise<AccountQuota | undefined> {
+  try {
+    const r = await req<EngineUsage>("engine.usage", { engine: "claude", profile });
+    const windows = limitWindows(r.usage.limits);
+    if (windows.length === 0) windows.push(...flatWindows(r.usage));
+    return windows.length > 0 ? { windows, fetchedAt: r.fetched_at } : undefined;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return message.includes("stale") ? { windows: [], stale: true } : undefined;
+  }
+}
+
 export async function setSessionProfile(sid: string, profile: string): Promise<string | undefined> {
   try {
     await req("session.set_profile", { session: sid, engine: "claude", profile });
@@ -450,9 +547,15 @@ export async function deleteSession(sid: string): Promise<void> {
 export async function uploadFile(sid: string, file: File): Promise<string> {
   const url = `/api/sessions/${encodeURIComponent(sid)}/files/upload?name=${encodeURIComponent(file.name)}`;
   const res = await fetch(url, { method: "POST", body: file });
-  const data = (await res.json().catch(() => ({}))) as { path?: string; error?: string };
-  if (!res.ok || !data.path) throw new Error(data.error ?? `upload returned ${res.status}`);
-  return data.path;
+  const raw: unknown = await res.json().catch(() => undefined);
+  let path: string | undefined;
+  let error: string | undefined;
+  if (raw && typeof raw === "object") {
+    if ("path" in raw && typeof raw.path === "string") path = raw.path;
+    if ("error" in raw && typeof raw.error === "string") error = raw.error;
+  }
+  if (!res.ok || !path) throw new Error(error ?? `upload returned ${res.status}`);
+  return path;
 }
 
 export function listFiles(sid: string, path: string): Promise<FileListing> {

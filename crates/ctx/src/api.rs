@@ -15,8 +15,8 @@ use tokio_util::task::TaskTracker;
 
 use crate::config::{Config, SandboxConfig, SessionDefaults};
 use crate::egress::proxy::{EgressProxy, ProxyError};
-use crate::engine::Engine;
-use crate::engine::claude::{ClaudeEngine, LoginEnv};
+use crate::engine::claude::{ClaudeEngine, LoginEnv, USAGE_WINDOW};
+use crate::engine::{Engine, EngineError, UsageInfo};
 use crate::harness::{AnswerError, HarnessConfig, HarnessError, HarnessServer};
 use crate::image::cache::{BinaryCache, FetchError, resolved_pins};
 use crate::profiles::{self, ProfileError};
@@ -49,6 +49,8 @@ pub enum CtxError {
     Proxy(#[from] ProxyError),
     #[error("profile setup failed")]
     Profile(#[from] ProfileError),
+    #[error(transparent)]
+    Engine(#[from] EngineError),
     #[error("answer failed")]
     Answer(#[from] AnswerError),
     #[error("blocking task failed")]
@@ -176,22 +178,16 @@ impl CtxBuilder {
             manager_config,
         ));
         let proxy = Arc::new(EgressProxy::new());
-        let claude_windows = engine_configs
-            .get("claude")
-            .map(|e| e.windows.clone())
-            .unwrap_or_default();
-        let mut claude = ClaudeEngine::with_windows(claude_windows);
-        if let Some(version) = pins.get("claude") {
-            claude = claude.with_login(LoginEnv {
-                driver: Arc::clone(&driver),
-                image: sandbox.image.clone(),
-                binaries: Arc::clone(&binaries),
-                version: version.clone(),
-                proxy: Arc::clone(&proxy),
-                state_dir: state_dir.clone(),
-            });
-        }
-        manager.register_engine(Arc::new(claude));
+        let claude = build_claude(
+            &engine_configs,
+            &pins,
+            &driver,
+            &sandbox,
+            &binaries,
+            &proxy,
+            &state_dir,
+        );
+        manager.register_engine(Arc::clone(&claude) as Arc<dyn Engine>);
         for engine in self.engines {
             manager.register_engine(engine);
         }
@@ -204,6 +200,9 @@ impl CtxBuilder {
             Arc::clone(&store),
             HarnessConfig::default(),
         ));
+        let cancel = CancellationToken::new();
+        let tasks = TaskTracker::new();
+        tasks.spawn(poll_usage(claude, state_dir.clone(), cancel.clone()));
         Ok(Ctx {
             inner: Arc::new(Inner {
                 state_dir,
@@ -219,10 +218,77 @@ impl CtxBuilder {
                 defaults,
                 handlers: Arc::new(Mutex::new(HashMap::new())),
                 dispatchers: Mutex::new(HashMap::new()),
-                cancel: CancellationToken::new(),
-                tasks: TaskTracker::new(),
+                cancel,
+                tasks,
             }),
         })
+    }
+}
+
+/// Assembles the claude adapter from config: the model-window map, and
+/// the login wiring when a claude binary is pinned.
+fn build_claude(
+    engine_configs: &BTreeMap<String, crate::config::EngineConfig>,
+    pins: &BTreeMap<String, String>,
+    driver: &Arc<dyn SandboxDriver>,
+    sandbox: &SandboxConfig,
+    binaries: &Arc<BinaryCache>,
+    proxy: &Arc<EgressProxy>,
+    state_dir: &Path,
+) -> Arc<ClaudeEngine> {
+    let windows = engine_configs
+        .get("claude")
+        .map(|e| e.windows.clone())
+        .unwrap_or_default();
+    let mut claude = ClaudeEngine::with_windows(windows);
+    if let Some(version) = pins.get("claude") {
+        claude = claude.with_login(LoginEnv {
+            driver: Arc::clone(driver),
+            image: sandbox.image.clone(),
+            binaries: Arc::clone(binaries),
+            version: version.clone(),
+            proxy: Arc::clone(proxy),
+            state_dir: state_dir.to_owned(),
+        });
+    }
+    Arc::new(claude)
+}
+
+/// Refreshes every claude profile's usage on a rolling schedule: one
+/// request every `USAGE_WINDOW / N` (N = profile count), so each profile
+/// is refreshed once per window and requests never bunch regardless of N.
+/// A profile without credentials fails locally with no network call and
+/// is skipped over. Errors never end the loop; a rate-limited profile
+/// keeps its last cached reading.
+async fn poll_usage(claude: Arc<ClaudeEngine>, state_dir: PathBuf, cancel: CancellationToken) {
+    loop {
+        let profiles = {
+            let dir = state_dir.clone();
+            match tokio::task::spawn_blocking(move || profiles::list(&dir, Some("claude"))).await {
+                Ok(Ok(list)) => list,
+                _ => Vec::new(),
+            }
+        };
+        if profiles.is_empty() {
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(USAGE_WINDOW) => continue,
+            }
+        }
+        let n = u32::try_from(profiles.len()).unwrap_or(u32::MAX).max(1);
+        let tick = USAGE_WINDOW / n;
+        for (engine, name) in profiles {
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(tick) => {}
+            }
+            let Ok(profile) = profiles::profile(&state_dir, &engine, &name) else {
+                continue;
+            };
+            if let Err(error) = claude.refresh_usage(&profile).await {
+                tracing::debug!(%name, error = %error, "usage refresh failed");
+            }
+        }
     }
 }
 
@@ -774,6 +840,25 @@ impl Ctx {
             sid: sid.to_owned(),
         })
     }
+
+    /// The engine's account usage report for one profile, unnormalized:
+    /// whatever the provider answers is passed through as
+    /// [`UsageInfo::detail`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown engine or profile name, an engine
+    /// without usage support, or a failed provider request (including a
+    /// stale access token).
+    pub async fn engine_usage(&self, engine: &str, profile: &str) -> Result<UsageInfo, CtxError> {
+        let adapter = self.manager().engine(engine).ok_or(CtxError::Session(
+            SessionError::UnknownEngine {
+                engine: engine.to_owned(),
+            },
+        ))?;
+        let profile = profiles::profile(self.state_dir(), engine, profile)?;
+        Ok(adapter.usage(&profile).await?)
+    }
 }
 
 /// A handle to one session. Cloning is cheap; every clone drives the same
@@ -844,6 +929,22 @@ impl Session {
         self.inner
             .manager
             .send(&self.sid, None, text, None, true)
+            .await?;
+        Ok(())
+    }
+
+    /// Like [`Session::send`], with a model override: the root agent is
+    /// rebound to `model` at its next turn boundary, so the queued
+    /// message runs on it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a killed session or one without a live task
+    /// in this process.
+    pub async fn send_with_model(&self, text: &str, model: &str) -> Result<(), CtxError> {
+        self.inner
+            .manager
+            .send(&self.sid, None, text, Some(model), true)
             .await?;
         Ok(())
     }

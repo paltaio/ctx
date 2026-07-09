@@ -29,13 +29,13 @@ use crate::profiles::{self, ProfileError};
 use crate::session::SessionError;
 use crate::store::{Store, StoreError};
 use crate::wire::{
-    EngineBinaryStatus, EngineLogin, EngineLoginOk, EngineStatus, EngineStatusOk, ErrorCode, Event,
-    EventFrame, FetchedBinary, Frame, FrameCodec, FrameReader, FrameWriter, FramingError, Hello,
-    HelloOk, ImageFetch, ImageFetchOk, ImageReport, ImageStatusOk, LoginCancel, LoginDone,
-    LoginInput, LoginPrompt, PROTO_VERSION, ProfileAuth, ProfileAuthState, ProfileListOk,
-    ProfileSummary, ReqFrame, Request, ResFrame, SessionAttach, SessionAttachOk, SessionBroken,
-    SessionCreateOk, SessionListOk, SessionRun, SessionSend, SessionSetProfile, SessionState,
-    SessionSummary, ToolSpec, error_chain,
+    EngineBinaryStatus, EngineLogin, EngineLoginOk, EngineStatus, EngineStatusOk, EngineUsage,
+    EngineUsageOk, ErrorCode, Event, EventFrame, FetchedBinary, Frame, FrameCodec, FrameReader,
+    FrameWriter, FramingError, Hello, HelloOk, ImageFetch, ImageFetchOk, ImageReport,
+    ImageStatusOk, LoginCancel, LoginDone, LoginInput, LoginPrompt, PROTO_VERSION, ProfileAuth,
+    ProfileAuthState, ProfileListOk, ProfileSummary, ReqFrame, Request, ResFrame, SessionAttach,
+    SessionAttachOk, SessionBroken, SessionCreateOk, SessionListOk, SessionRun, SessionSend,
+    SessionSetProfile, SessionState, SessionSummary, ToolSpec, error_chain,
 };
 
 mod hub;
@@ -624,6 +624,7 @@ impl Server {
                             .map(|(sid, meta)| SessionSummary {
                                 session: sid,
                                 state: meta.state,
+                                profiles: meta.config.profiles,
                                 engine: meta.config.engine,
                                 pins: meta.pins,
                             })
@@ -767,9 +768,10 @@ impl Server {
             Request::LoginInput(input) => login_input_res(id, input, conn).await,
             Request::LoginCancel(cancel) => login_cancel_res(id, &cancel, conn),
             Request::EngineStatus(status) => engine_status_res(core, id, status).await,
+            Request::EngineUsage(usage) => engine_usage_res(core, id, usage).await,
             // The remaining engine management family (logout, models,
-            // usage, health) has no host-side implementation yet; the
-            // server answers each with unsupported.
+            // health) has no host-side implementation yet; the server
+            // answers each with unsupported.
             _ => ResFrame::error(id, ErrorCode::Unsupported, "not implemented"),
         }
     }
@@ -1242,6 +1244,7 @@ fn ctx_res(id: &str, e: &CtxError) -> ResFrame {
         CtxError::Session(e) => e.wire_code(),
         CtxError::Sandbox(_) => ErrorCode::Sandbox,
         CtxError::Profile(e) => profile_code(e),
+        CtxError::Engine(e) => engine_code(e),
         CtxError::Answer(e) => answer_code(e),
         CtxError::Store(_) | CtxError::Harness(_) | CtxError::Proxy(_) | CtxError::Task => {
             ErrorCode::Internal
@@ -1353,6 +1356,29 @@ async fn engine_status_res(core: &Ctx, id: &str, status: EngineStatus) -> ResFra
             profiles: rows,
         },
     )
+}
+
+/// The profile inspected when `engine.usage` names none.
+const DEFAULT_PROFILE: &str = "default";
+
+async fn engine_usage_res(core: &Ctx, id: &str, usage: EngineUsage) -> ResFrame {
+    let profile = usage.profile.as_deref().unwrap_or(DEFAULT_PROFILE);
+    match core.engine_usage(&usage.engine, profile).await {
+        Ok(info) => ok_res(
+            id,
+            &EngineUsageOk {
+                engine: usage.engine,
+                profile: profile.to_owned(),
+                usage: info.detail,
+                fetched_at: info.fetched_at,
+            },
+        ),
+        // Invalid to match engine.status's unknown-engine answer.
+        Err(CtxError::Session(SessionError::UnknownEngine { engine })) => {
+            ResFrame::error(id, ErrorCode::Invalid, format!("unknown engine {engine}"))
+        }
+        Err(e) => ctx_res(id, &e),
+    }
 }
 
 fn auth_state(auth: AuthStatus) -> ProfileAuthState {

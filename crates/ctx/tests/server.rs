@@ -439,7 +439,7 @@ async fn session_list_returns_seeded_session_with_state() {
     assert!(res.ok);
     assert_eq!(
         res.data.unwrap(),
-        json!({"sessions": [{"session": "s1", "state": "running", "engine": "claude", "pins": {"claude": "2.1.201"}}]})
+        json!({"sessions": [{"session": "s1", "state": "running", "engine": "claude", "pins": {"claude": "2.1.201"}, "profiles": {"claude": "default"}}]})
     );
 }
 
@@ -712,7 +712,7 @@ async fn connection_handler_runs_over_an_in_memory_stream() {
     assert!(res.ok);
     assert_eq!(
         res.data.unwrap(),
-        json!({"sessions": [{"session": "s1", "state": "completed", "engine": "claude", "pins": {"claude": "2.1.201"}}]})
+        json!({"sessions": [{"session": "s1", "state": "completed", "engine": "claude", "pins": {"claude": "2.1.201"}, "profiles": {"claude": "default"}}]})
     );
 
     drop(client);
