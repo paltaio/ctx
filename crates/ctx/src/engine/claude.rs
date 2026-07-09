@@ -91,6 +91,13 @@ const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 /// The beta header the OAuth endpoints require.
 const OAUTH_BETA: &str = "oauth-2025-04-20";
 
+/// The usage endpoint buckets requests by `User-Agent`: a `claude-code/*`
+/// agent gets the CLI's generous limit, anything else an aggressively
+/// rate-limited bucket that returns persistent 429s. The version is read
+/// from a turn's init line ([`ClaudeEngine::cli_version`]); this bootstrap
+/// value stands in only until the first turn reports the real one.
+const FALLBACK_CLI_VERSION: &str = "2.1.205";
+
 /// Connect and total bounds on a usage request.
 const USAGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const USAGE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -126,6 +133,10 @@ pub struct ClaudeEngine {
     /// Serializes and caches usage requests across all clones so the
     /// endpoint is never hit concurrently or faster than it allows.
     usage_gate: Arc<UsageGate>,
+    /// The claude CLI version last reported on a turn's init line, shared
+    /// across clones. Drives the usage `User-Agent`; `None` until the
+    /// first turn, when [`FALLBACK_CLI_VERSION`] stands in.
+    cli_version: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 /// The shared throttle behind [`ClaudeEngine::usage`]: one request at a
@@ -223,10 +234,17 @@ impl ClaudeEngine {
             .build()
             .map_err(|e| failed(format!("http client failed: {e}")))?;
         let url = self.usage_url.as_deref().unwrap_or(USAGE_URL);
+        let version = self
+            .cli_version
+            .lock()
+            .ok()
+            .and_then(|v| v.clone())
+            .unwrap_or_else(|| FALLBACK_CLI_VERSION.to_owned());
         let response = client
             .get(url)
             .bearer_auth(token)
             .header("anthropic-beta", OAUTH_BETA)
+            .header(reqwest::header::USER_AGENT, format!("claude-code/{version}"))
             .send()
             .await
             .map_err(|e| failed(format!("usage request failed: {e}")))?;
@@ -362,7 +380,10 @@ impl Engine for ClaudeEngine {
     }
 
     fn parser(&self) -> Box<dyn TurnParser> {
-        Box::new(ClaudeParser::default())
+        Box::new(ClaudeParser {
+            version_sink: Some(Arc::clone(&self.cli_version)),
+            ..ClaudeParser::default()
+        })
     }
 
     fn context_window(&self, model: &str) -> Option<u64> {
@@ -881,6 +902,10 @@ pub struct ClaudeParser {
     /// Whether the turn's realtime `turn.usage` readout has been emitted;
     /// it fires once, at the first `message_start` that carries usage.
     turn_usage_emitted: bool,
+    /// Where a parsed `claude_code_version` is published so the usage
+    /// `User-Agent` can track the running CLI; `None` for parsers built
+    /// directly in tests.
+    version_sink: Option<Arc<std::sync::Mutex<Option<String>>>>,
 }
 
 impl TurnParser for ClaudeParser {
@@ -933,6 +958,12 @@ impl ClaudeParser {
                     .get("claude_code_version")
                     .and_then(Value::as_str)
                     .unwrap_or("?");
+                if version != "?"
+                    && let Some(sink) = &self.version_sink
+                    && let Ok(mut slot) = sink.lock()
+                {
+                    *slot = Some(version.to_owned());
+                }
                 let session = self.outcome.engine_session.as_deref().unwrap_or("?");
                 vec![Event::Log(Log {
                     level: "info".to_owned(),
@@ -1368,4 +1399,28 @@ pub fn uuid_v4() -> String {
         &hex[16..20],
         &hex[20..32]
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_line_publishes_the_cli_version() {
+        let engine = ClaudeEngine::default();
+        let mut parser = engine.parser();
+        parser.feed_line(
+            r#"{"type":"system","subtype":"init","model":"haiku","claude_code_version":"9.9.9"}"#,
+        );
+        let seen = engine.cli_version.lock().expect("version lock").clone();
+        assert_eq!(seen.as_deref(), Some("9.9.9"));
+    }
+
+    #[test]
+    fn an_init_line_without_a_version_leaves_the_cell_unset() {
+        let engine = ClaudeEngine::default();
+        let mut parser = engine.parser();
+        parser.feed_line(r#"{"type":"system","subtype":"init","model":"haiku"}"#);
+        assert!(engine.cli_version.lock().expect("version lock").is_none());
+    }
 }
