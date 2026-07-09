@@ -1,0 +1,4 @@
+{"type":"thread.started","thread_id":"019f4941-766b-7f41-9df9-1efdcb325846"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"I’m running `sleep 45` now and will respond once it finishes."}}
+{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"/usr/bin/zsh -lc 'sleep 45'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
