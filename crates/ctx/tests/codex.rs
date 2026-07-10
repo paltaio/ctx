@@ -1,11 +1,14 @@
 //! The codex adapter seam: turn exec construction, the session-owned
 //! `CODEX_HOME` files, stream normalization over captured CLI streams,
-//! and the stderr classification.
+//! the stderr classification, and the profile auth inspection.
 
 #![expect(clippy::unwrap_used, clippy::panic, reason = "tests fail loudly")]
 
+use std::fs;
+use std::path::Path;
+
 use ctx::engine::codex::{CodexEngine, CodexParser, stderr_event};
-use ctx::engine::{Engine, EngineError, TurnEnd, TurnOutcome, TurnParser, TurnSpec};
+use ctx::engine::{AuthStatus, Engine, EngineError, TurnEnd, TurnOutcome, TurnParser, TurnSpec};
 use ctx::wire::Event;
 
 #[path = "common/turn.rs"]
@@ -589,4 +592,154 @@ async fn management_operations_report_unsupported() {
         panic!("models is not routed yet");
     };
     assert_eq!(op, "models");
+}
+
+fn profile_in(dir: &Path) -> ctx::engine::Profile {
+    ctx::engine::Profile {
+        name: "default".to_owned(),
+        dir: dir.to_owned(),
+    }
+}
+
+/// A synthetic unsigned JWT whose payload is `{"exp":1000}`: long lapsed.
+const LAPSED_JWT: &str = "eyJhbGciOiJub25lIn0.eyJleHAiOjEwMDB9.sig";
+
+/// A synthetic unsigned JWT whose payload is `{"exp":4102444800}`: unix
+/// seconds in 2100.
+const VALID_JWT: &str = "eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDI0NDQ4MDB9.sig";
+
+#[tokio::test]
+async fn auth_status_reports_a_missing_auth_file_as_unauthenticated() {
+    let dir = tempfile::tempdir().unwrap();
+    let status = CodexEngine::new()
+        .auth_status(&profile_in(dir.path()))
+        .await
+        .unwrap();
+    assert_eq!(status, AuthStatus::Unauthenticated);
+}
+
+#[tokio::test]
+async fn auth_status_reads_the_chatgpt_token_shape() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = CodexEngine::new();
+    let profile = profile_in(dir.path());
+    let path = dir.path().join("auth.json");
+
+    let chatgpt = serde_json::json!({
+        "auth_mode": "chatgpt",
+        "tokens": {
+            "id_token": VALID_JWT,
+            "access_token": "a",
+            "refresh_token": "r",
+            "account_id": "acct",
+        },
+        "last_refresh": "2026-07-09T00:00:00Z",
+    });
+    fs::write(&path, chatgpt.to_string()).unwrap();
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        AuthStatus::Authenticated
+    );
+
+    // Lapsed tokens with a refresh token are still usable: codex renews
+    // them in place on next use, so this is not a re-login.
+    let refreshable = serde_json::json!({"tokens": {
+        "id_token": LAPSED_JWT,
+        "access_token": "a",
+        "refresh_token": "r",
+    }});
+    fs::write(&path, refreshable.to_string()).unwrap();
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        AuthStatus::Authenticated
+    );
+
+    // Lapsed tokens with no refresh token need a fresh login.
+    let expired = serde_json::json!({"tokens": {
+        "id_token": LAPSED_JWT,
+        "access_token": "a",
+    }});
+    fs::write(&path, expired.to_string()).unwrap();
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        AuthStatus::Expired
+    );
+
+    // An empty refresh token is not a usable refresh token.
+    let empty_refresh = serde_json::json!({"tokens": {
+        "id_token": LAPSED_JWT,
+        "access_token": "a",
+        "refresh_token": "",
+    }});
+    fs::write(&path, empty_refresh.to_string()).unwrap();
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        AuthStatus::Expired
+    );
+
+    // A file without credentials carries no auth.
+    fs::write(&path, "{}").unwrap();
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        AuthStatus::Unauthenticated
+    );
+}
+
+#[tokio::test]
+async fn auth_status_reports_an_api_key_as_authenticated() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = CodexEngine::new();
+    let profile = profile_in(dir.path());
+    let path = dir.path().join("auth.json");
+
+    let api_key = serde_json::json!({
+        "auth_mode": "apikey",
+        "OPENAI_API_KEY": "sk-synthetic",
+        "last_refresh": "2026-07-09T00:00:00Z",
+    });
+    fs::write(&path, api_key.to_string()).unwrap();
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        AuthStatus::Authenticated
+    );
+
+    // An API key does not expire; lapsed ChatGPT tokens alongside it do
+    // not demote the status.
+    let mixed = serde_json::json!({
+        "OPENAI_API_KEY": "sk-synthetic",
+        "tokens": {"id_token": LAPSED_JWT, "access_token": "a"},
+    });
+    fs::write(&path, mixed.to_string()).unwrap();
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        AuthStatus::Authenticated
+    );
+
+    // An empty API key is not a credential.
+    fs::write(&path, r#"{"OPENAI_API_KEY": ""}"#).unwrap();
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        AuthStatus::Unauthenticated
+    );
+}
+
+#[tokio::test]
+async fn a_malformed_auth_file_errors_without_quoting_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json");
+    fs::write(&path, r#"{"OPENAI_API_KEY": "sk-do-not-leak""#).unwrap();
+
+    let err = CodexEngine::new()
+        .auth_status(&profile_in(dir.path()))
+        .await
+        .unwrap_err();
+    let rendered = err.to_string();
+    assert!(
+        !rendered.contains("sk-do-not-leak"),
+        "file content leaked: {rendered}"
+    );
+    assert!(
+        rendered.contains(path.to_str().unwrap()),
+        "the error names the path: {rendered}"
+    );
 }

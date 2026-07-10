@@ -27,7 +27,7 @@ use super::{
     AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx, LoginEnv,
     LoginFlow, LoginInputs, LoginPromptDetail, LoginSink, ModelInfo, Profile, RateLimitSignal,
     Sandbox, SteerFiles, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
-    degraded, proxy_env, rfc3339_utc, unsupported,
+    degraded, oauth_status, proxy_env, read_credentials_json, rfc3339_utc, unsupported,
 };
 use crate::egress::EgressPolicy;
 use crate::egress::proxy::EgressProxy;
@@ -437,37 +437,14 @@ impl Engine for ClaudeEngine {
 
     async fn auth_status(&self, p: &Profile) -> Result<AuthStatus, EngineError> {
         let path = p.dir.join(CREDENTIALS_FILE);
-        let bytes = match tokio::fs::read(&path).await {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(AuthStatus::Unauthenticated);
-            }
-            Err(_) => {
-                return Err(EngineError::Failed {
-                    message: format!("cannot read {}", path.display()),
-                });
-            }
-        };
-        // Only the expiry is parsed; token values never leave the file,
-        // and the parse error is not propagated because serde messages
-        // can quote file content.
-        let Ok(creds) = serde_json::from_slice::<CredentialsFile>(&bytes) else {
-            return Err(EngineError::Failed {
-                message: format!("{} is not valid json", path.display()),
-            });
+        let Some(creds) = read_credentials_json::<CredentialsFile>(&path).await? else {
+            return Ok(AuthStatus::Unauthenticated);
         };
         let Some(oauth) = creds.claude_ai_oauth else {
             return Ok(AuthStatus::Unauthenticated);
         };
         let lapsed = matches!(oauth.expires_at, Some(expires_at) if expires_at <= now_unix_ms());
-        // A lapsed access token is still usable when a refresh token is
-        // present: claude renews it in place on next use. Only a lapsed
-        // token with no refresh token needs a fresh login.
-        let has_refresh = oauth.refresh_token.is_some_and(|t| !t.is_empty());
-        Ok(match (lapsed, has_refresh) {
-            (true, false) => AuthStatus::Expired,
-            _ => AuthStatus::Authenticated,
-        })
+        Ok(oauth_status(lapsed, oauth.refresh_token.as_deref()))
     }
 
     async fn models(&self) -> Result<Vec<ModelInfo>, EngineError> {
@@ -508,23 +485,16 @@ fn failed(message: impl Into<String>) -> EngineError {
 }
 
 /// Reads the profile's OAuth access token. The value goes only into the
-/// Authorization header of a provider request; it is never logged, and
-/// parse errors are reported without serde detail because those messages
-/// can quote file content.
+/// Authorization header of a provider request; it is never logged.
 async fn read_access_token(path: &Path) -> Result<String, EngineError> {
-    let bytes = match tokio::fs::read(path).await {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(failed(format!(
+    let creds = read_credentials_json::<CredentialsToken>(path)
+        .await?
+        .ok_or_else(|| {
+            failed(format!(
                 "no credentials at {}; log the profile in first",
                 path.display()
-            )));
-        }
-        Err(_) => return Err(failed(format!("cannot read {}", path.display()))),
-    };
-    let Ok(creds) = serde_json::from_slice::<CredentialsToken>(&bytes) else {
-        return Err(failed(format!("{} is not valid json", path.display())));
-    };
+            ))
+        })?;
     creds
         .claude_ai_oauth
         .and_then(|oauth| oauth.access_token)

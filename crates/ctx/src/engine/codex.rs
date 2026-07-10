@@ -11,13 +11,16 @@
 //! `AGENTS.md`. The turn caps in [`TurnSpec`] have no `codex exec`
 //! surface and stay off the argv.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use async_trait::async_trait;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{
     AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx, LoginFlow,
     ModelInfo, Profile, Sandbox, SessionFile, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
-    TurnUsage, UsageInfo, degraded, proxy_env, unsupported,
+    TurnUsage, UsageInfo, degraded, oauth_status, proxy_env, read_credentials_json, unsupported,
 };
 use crate::wire::{AgentReasoning, AgentText, Event, Log, ToolFinished, ToolStarted};
 
@@ -27,6 +30,9 @@ const BIN: &str = "/ctx/engine-bin/codex/codex";
 
 /// The pinned settings every turn reads from `CODEX_HOME/config.toml`.
 const CONFIG_TOML: &str = "web_search = \"cached\"\n";
+
+/// The credential artifact a login writes into the profile.
+const AUTH_FILE: &str = "auth.json";
 
 /// The codex engine adapter.
 #[derive(Debug, Clone, Default)]
@@ -110,8 +116,29 @@ impl Engine for CodexEngine {
         Err(unsupported("login"))
     }
 
-    async fn auth_status(&self, _p: &Profile) -> Result<AuthStatus, EngineError> {
-        Err(unsupported("auth status"))
+    async fn auth_status(&self, p: &Profile) -> Result<AuthStatus, EngineError> {
+        let path = p.dir.join(AUTH_FILE);
+        let Some(auth) = read_credentials_json::<AuthFile>(&path).await? else {
+            return Ok(AuthStatus::Unauthenticated);
+        };
+        // An API key does not expire; it authenticates even when stale
+        // ChatGPT tokens sit alongside it.
+        if auth
+            .openai_api_key
+            .as_deref()
+            .is_some_and(|k| !k.is_empty())
+        {
+            return Ok(AuthStatus::Authenticated);
+        }
+        let Some(tokens) = auth.tokens else {
+            return Ok(AuthStatus::Unauthenticated);
+        };
+        let lapsed = tokens
+            .id_token
+            .as_deref()
+            .and_then(jwt_expiry_secs)
+            .is_some_and(|exp| exp <= now_unix_secs());
+        Ok(oauth_status(lapsed, tokens.refresh_token.as_deref()))
     }
 
     async fn models(&self) -> Result<Vec<ModelInfo>, EngineError> {
@@ -133,6 +160,69 @@ fn codex_env() -> Vec<(String, String)> {
     let mut env = vec![("CODEX_HOME".to_owned(), "/ctx/profile/codex".to_owned())];
     env.extend(proxy_env());
     env
+}
+
+/// The credential fields of `auth.json`, and nothing else.
+#[derive(Deserialize)]
+struct AuthFile {
+    /// Present for API-key auth; its value is never read beyond an
+    /// emptiness test.
+    #[serde(rename = "OPENAI_API_KEY")]
+    openai_api_key: Option<String>,
+    /// Present for `ChatGPT` auth.
+    tokens: Option<AuthTokens>,
+}
+
+#[derive(Deserialize)]
+struct AuthTokens {
+    /// A JWT; only its `exp` claim is decoded, without verification.
+    id_token: Option<String>,
+    /// Present when the tokens can be renewed in place; its value is
+    /// never read, only tested for presence.
+    refresh_token: Option<String>,
+}
+
+/// The `exp` claim of a JWT payload, as unix seconds. The signature is
+/// not verified: the claim is an expiry signal for status reporting,
+/// not an authentication decision.
+fn jwt_expiry_secs(token: &str) -> Option<i64> {
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64url_decode(payload)?;
+    let claims: Value = serde_json::from_slice(&bytes).ok()?;
+    claims.get("exp")?.as_i64()
+}
+
+/// Decodes base64url, the JWT segment encoding; padding is tolerated.
+fn base64url_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits = 0u32;
+    for c in s.bytes() {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            b'=' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            let [byte, ..] = ((buf >> bits) & 0xff).to_le_bytes();
+            out.push(byte);
+        }
+    }
+    Some(out)
+}
+
+fn now_unix_secs() -> i64 {
+    let since_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(since_epoch.as_secs()).unwrap_or(i64::MAX)
 }
 
 /// The codex `--json` stream normalizer; one per turn.

@@ -7,12 +7,13 @@
 
 use std::fmt;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -469,6 +470,42 @@ pub(crate) fn proxy_env() -> [(String, String); 3] {
 /// The [`EngineError::Unsupported`] for the named management operation.
 pub(crate) fn unsupported(op: &str) -> EngineError {
     EngineError::Unsupported { op: op.to_owned() }
+}
+
+/// Reads a credential file and parses only the shape `T`; `Ok(None)`
+/// means the file does not exist. Token values never leave the file,
+/// and the parse error is not propagated because serde messages can
+/// quote file content.
+pub(crate) async fn read_credentials_json<T: DeserializeOwned>(
+    path: &Path,
+) -> Result<Option<T>, EngineError> {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(EngineError::Failed {
+                message: format!("cannot read {}", path.display()),
+            });
+        }
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(parsed) => Ok(Some(parsed)),
+        Err(_) => Err(EngineError::Failed {
+            message: format!("{} is not valid json", path.display()),
+        }),
+    }
+}
+
+/// The status of an OAuth credential from its expiry and refresh token.
+/// A lapsed token is still usable when a refresh token is present: the
+/// engine renews it in place on next use. Only a lapsed token with no
+/// refresh token needs a fresh login.
+pub(crate) fn oauth_status(lapsed: bool, refresh_token: Option<&str>) -> AuthStatus {
+    let has_refresh = refresh_token.is_some_and(|t| !t.is_empty());
+    match (lapsed, has_refresh) {
+        (true, false) => AuthStatus::Expired,
+        _ => AuthStatus::Authenticated,
+    }
 }
 
 /// The [`Event::Log`] an unrecognized engine output line degrades to,
