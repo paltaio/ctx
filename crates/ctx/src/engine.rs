@@ -23,6 +23,7 @@ use crate::sandbox::{ExecHandle, SandboxDriver, SandboxError};
 use crate::wire::{Event, Log};
 
 pub mod claude;
+pub mod codex;
 #[doc(hidden)]
 pub mod fake;
 
@@ -89,6 +90,16 @@ pub trait Engine: Send + Sync {
     fn steer_files(&self, agent: &str) -> Option<SteerFiles> {
         let _ = agent;
         None
+    }
+
+    /// The session-owned files an engine reads from its home, authored
+    /// into the session's engine-state dir before the engine's first
+    /// turn; the profile's shadow-home symlinks surface them under the
+    /// engine's home inside the sandbox. Empty for an engine that
+    /// carries everything on the turn exec.
+    fn session_files(&self, prologue: Option<&str>) -> Vec<SessionFile> {
+        let _ = prologue;
+        Vec::new()
     }
 
     /// Starts a login flow for a profile.
@@ -187,6 +198,14 @@ pub struct SteerFiles {
     /// The settings file's in-container path, passed on every exec via
     /// [`TurnSpec::steer_settings`].
     pub settings_container: String,
+}
+
+/// One session-owned file an engine reads from its home, named
+/// relative to the session's engine-state dir.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionFile {
+    pub name: String,
+    pub content: String,
 }
 
 /// How a turn executes.
@@ -426,6 +445,25 @@ pub struct UsageInfo {
 pub struct HealthReport {
     pub ok: bool,
     pub detail: Option<String>,
+}
+
+/// Where the shim's net bridge proxies egress inside the sandbox.
+const PROXY_URL: &str = "http://127.0.0.1:18080";
+
+/// The proxy env triple routing an exec's egress through the shim's net
+/// bridge, loopback exempt.
+pub(crate) fn proxy_env() -> [(String, String); 3] {
+    [
+        ("HTTP_PROXY", PROXY_URL),
+        ("HTTPS_PROXY", PROXY_URL),
+        ("NO_PROXY", "127.0.0.1,localhost"),
+    ]
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+}
+
+/// The [`EngineError::Unsupported`] for the named management operation.
+pub(crate) fn unsupported(op: &str) -> EngineError {
+    EngineError::Unsupported { op: op.to_owned() }
 }
 
 /// The [`Event::Log`] an unrecognized engine output line degrades to,

@@ -12,8 +12,8 @@ use std::time::Duration;
 use ctx::egress::proxy::EgressProxy;
 use ctx::engine::claude::{ClaudeEngine, ClaudeParser, is_uuid, run_login_flow};
 use ctx::engine::{
-    Engine, EngineError, ExecSpec, LoginEnv, LoginInputs, LoginSink, TurnEnd, TurnOutcome,
-    TurnParser, TurnSpec,
+    Engine, EngineError, LoginEnv, LoginInputs, LoginSink, TurnEnd, TurnOutcome, TurnParser,
+    TurnSpec,
 };
 use ctx::image::cache::BinaryCache;
 use ctx::sandbox::SandboxDriver;
@@ -28,7 +28,10 @@ mod common_driver;
 #[path = "common/http.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_http;
+#[path = "common/turn.rs"]
+mod common_turn;
 use common_driver::FakeDriver;
+use common_turn::{TurnExec, flag_value, sandbox_exec};
 
 fn fixture_lines(name: &str) -> Vec<String> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -51,48 +54,7 @@ fn parse_fixture(name: &str) -> (Vec<Event>, TurnOutcome) {
 }
 
 fn spec(engine_session: Option<&str>) -> TurnSpec {
-    TurnSpec {
-        engine_session: engine_session.map(str::to_owned),
-        prompt: "do the thing".to_owned(),
-        model: "haiku".to_owned(),
-        effort: None,
-        max_turns: None,
-        max_budget_usd: None,
-        prologue: None,
-        steer_settings: None,
-    }
-}
-
-struct TurnExec {
-    argv: Vec<String>,
-    env: Vec<(String, String)>,
-    cwd: Option<String>,
-    stdin: Option<String>,
-}
-
-fn sandbox_exec(exec: ExecSpec) -> TurnExec {
-    let ExecSpec::Sandbox {
-        argv,
-        env,
-        cwd,
-        stdin,
-        ..
-    } = exec
-    else {
-        panic!("claude turns exec in the sandbox");
-    };
-    TurnExec {
-        argv,
-        env,
-        cwd,
-        stdin,
-    }
-}
-
-fn flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
-    argv.iter()
-        .position(|a| a == flag)
-        .map(|i| argv[i + 1].as_str())
+    common_turn::spec("haiku", engine_session)
 }
 
 #[test]

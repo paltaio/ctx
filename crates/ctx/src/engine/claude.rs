@@ -27,7 +27,7 @@ use super::{
     AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx, LoginEnv,
     LoginFlow, LoginInputs, LoginPromptDetail, LoginSink, ModelInfo, Profile, RateLimitSignal,
     Sandbox, SteerFiles, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
-    degraded, rfc3339_utc,
+    degraded, proxy_env, rfc3339_utc, unsupported,
 };
 use crate::egress::EgressPolicy;
 use crate::egress::proxy::EgressProxy;
@@ -42,9 +42,6 @@ use crate::wire::{
 /// The claude CLI's fixed path inside the sandbox: the pinned version's
 /// cache directory mounts read-only at `/ctx/engine-bin/claude`.
 const BIN: &str = "/ctx/engine-bin/claude/claude";
-
-/// Where the shim's net bridge proxies egress inside the sandbox.
-const PROXY_URL: &str = "http://127.0.0.1:18080";
 
 /// Tools removed from the model's context outright.
 const DISALLOWED_TOOLS: &str = "Task,AskUserQuestion,ExitPlanMode";
@@ -504,10 +501,6 @@ impl Engine for ClaudeEngine {
     }
 }
 
-fn unsupported(op: &str) -> EngineError {
-    EngineError::Unsupported { op: op.to_owned() }
-}
-
 fn failed(message: impl Into<String>) -> EngineError {
     EngineError::Failed {
         message: message.into(),
@@ -547,16 +540,19 @@ async fn read_access_token(path: &Path) -> Result<String, EngineError> {
 /// The env every claude exec gets: the profile as home, the loopback
 /// proxy bridge, and the disabled autoupdater.
 fn claude_env() -> Vec<(String, String)> {
-    [
-        ("CLAUDE_CONFIG_DIR", "/ctx/profile/claude"),
-        ("HTTP_PROXY", PROXY_URL),
-        ("HTTPS_PROXY", PROXY_URL),
-        ("NO_PROXY", "127.0.0.1,localhost"),
-        ("DISABLE_AUTOUPDATER", "1"),
-        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
-    ]
-    .map(|(k, v)| (k.to_owned(), v.to_owned()))
-    .to_vec()
+    let mut env = vec![(
+        "CLAUDE_CONFIG_DIR".to_owned(),
+        "/ctx/profile/claude".to_owned(),
+    )];
+    env.extend(proxy_env());
+    env.extend(
+        [
+            ("DISABLE_AUTOUPDATER", "1"),
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned())),
+    );
+    env
 }
 
 /// Runs one login flow end to end: an egress listener scoped to the
