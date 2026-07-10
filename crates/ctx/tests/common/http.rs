@@ -91,16 +91,16 @@ pub(crate) async fn switchable_origin(body: &'static str) -> (u16, Arc<AtomicU16
     (port, status)
 }
 
-/// A mock engine release channel on the host loopback, shaped like
-/// claude's: `/{version}/manifest.json` answers with the given checksum
-/// under `platforms["linux-x64"]`, `/{version}/linux-x64/claude` serves
-/// the binary bytes, and everything else is 404. Returns the base URL
-/// and a counter of binary downloads served.
-pub(crate) async fn release_origin(
-    version: &str,
-    binary: Vec<u8>,
-    checksum: &str,
-) -> (String, Arc<AtomicUsize>) {
+/// A mock release channel on the host loopback: `meta_path` answers with
+/// the body `meta` builds from the bound port, `file_path` serves `file`
+/// and bumps the download counter, and everything else is 404. Returns
+/// the base URL, the download counter, and the recorded request heads.
+async fn channel_origin(
+    meta_path: String,
+    meta: impl FnOnce(u16) -> String,
+    file_path: String,
+    file: Vec<u8>,
+) -> (String, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("the release origin should bind");
@@ -108,21 +108,22 @@ pub(crate) async fn release_origin(
         .local_addr()
         .expect("the release origin address should read")
         .port();
-    let manifest = format!(r#"{{"platforms":{{"linux-x64":{{"checksum":"{checksum}"}}}}}}"#);
-    let manifest_path = format!("/{version}/manifest.json");
-    let binary_path = format!("/{version}/linux-x64/claude");
+    let meta = meta(port);
     let downloads = Arc::new(AtomicUsize::new(0));
+    let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
     let counter = Arc::clone(&downloads);
+    let recorded = Arc::clone(&heads);
     tokio::spawn(async move {
         loop {
             let Ok((mut conn, _)) = listener.accept().await else {
                 break;
             };
-            let manifest = manifest.clone();
-            let manifest_path = manifest_path.clone();
-            let binary_path = binary_path.clone();
-            let binary = binary.clone();
+            let meta = meta.clone();
+            let meta_path = meta_path.clone();
+            let file_path = file_path.clone();
+            let file = file.clone();
             let counter = Arc::clone(&counter);
+            let recorded = Arc::clone(&recorded);
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
                 let mut read = 0;
@@ -135,13 +136,17 @@ pub(crate) async fn release_origin(
                     }
                     read += n;
                 }
-                let request = String::from_utf8_lossy(&buf[..read]);
-                let path = request.split_whitespace().nth(1).unwrap_or("");
-                let (status, body) = if path == manifest_path {
-                    ("200 OK", manifest.into_bytes())
-                } else if path == binary_path {
+                let request = String::from_utf8_lossy(&buf[..read]).into_owned();
+                let path = request.split_whitespace().nth(1).unwrap_or("").to_owned();
+                recorded
+                    .lock()
+                    .expect("the head log should lock")
+                    .push(request);
+                let (status, body) = if path == meta_path {
+                    ("200 OK", meta.into_bytes())
+                } else if path == file_path {
                     counter.fetch_add(1, Ordering::Relaxed);
-                    ("200 OK", binary)
+                    ("200 OK", file)
                 } else {
                     ("404 Not Found", Vec::new())
                 };
@@ -154,5 +159,57 @@ pub(crate) async fn release_origin(
             });
         }
     });
-    (format!("http://127.0.0.1:{port}"), downloads)
+    (format!("http://127.0.0.1:{port}"), downloads, heads)
+}
+
+/// A mock engine release channel on the host loopback, shaped like
+/// claude's: `/{version}/manifest.json` answers with the given checksum
+/// under `platforms["linux-x64"]`, `/{version}/linux-x64/claude` serves
+/// the binary bytes, and everything else is 404. Returns the base URL
+/// and a counter of binary downloads served.
+pub(crate) async fn release_origin(
+    version: &str,
+    binary: Vec<u8>,
+    checksum: &str,
+) -> (String, Arc<AtomicUsize>) {
+    let manifest = format!(r#"{{"platforms":{{"linux-x64":{{"checksum":"{checksum}"}}}}}}"#);
+    let (base, downloads, _) = channel_origin(
+        format!("/{version}/manifest.json"),
+        |_| manifest,
+        format!("/{version}/linux-x64/claude"),
+        binary,
+    )
+    .await;
+    (base, downloads)
+}
+
+/// A mock codex release channel on the host loopback, shaped like the
+/// GitHub API: `/repos/openai/codex/releases/tags/rust-v{version}`
+/// answers with a release whose `asset_name` asset carries the digest
+/// and a download URL back on this origin,
+/// `/download/{asset_name}` serves the tarball bytes, and everything
+/// else is 404. Returns the base URL, a counter of tarball downloads
+/// served, and the recorded request heads.
+pub(crate) async fn codex_release_origin(
+    version: &str,
+    asset_name: &str,
+    tarball: Vec<u8>,
+    digest: &str,
+) -> (String, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
+    let download_path = format!("/download/{asset_name}");
+    let release = {
+        let download_path = download_path.clone();
+        move |port: u16| {
+            format!(
+                r#"{{"tag_name":"rust-v{version}","assets":[{{"name":"{asset_name}","digest":"sha256:{digest}","browser_download_url":"http://127.0.0.1:{port}{download_path}"}}]}}"#
+            )
+        }
+    };
+    channel_origin(
+        format!("/repos/openai/codex/releases/tags/rust-v{version}"),
+        release,
+        download_path,
+        tarball,
+    )
+    .await
 }

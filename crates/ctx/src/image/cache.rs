@@ -1,7 +1,9 @@
 //! The engine-binary cache: engine CLIs are fetched host-side from their
-//! official release channels, verified against the channel's manifest
-//! checksum, and published under `<state>/image/bin/<engine>/<version>/`
-//! for read-only mounting into sandboxes.
+//! official release channels, verified against the channel's checksum
+//! source, and published under `<state>/image/bin/<engine>/<version>/`
+//! for read-only mounting into sandboxes. Each engine's channel is one
+//! [`Source`]: where the checksum and artifact come from, and how the
+//! binary comes out of the download.
 //!
 //! Writes are atomic: the download lands in a temp file inside the
 //! version directory, the sidecar record is written first, and the rename
@@ -31,8 +33,26 @@ use crate::wire::ErrorCode;
 /// `[engines.claude] version` overrides it.
 pub const CLAUDE_PIN: &str = "2.1.201";
 
+/// The built-in codex binary pin, bumped with ctx releases;
+/// `[engines.codex] version` overrides it.
+pub const CODEX_PIN: &str = "0.144.0";
+
 /// claude's official release channel.
 const CLAUDE_BASE_URL: &str = "https://downloads.claude.ai/claude-code-releases";
+
+/// codex's official release channel: the GitHub API host carrying
+/// `openai/codex` release metadata and asset digests.
+const CODEX_BASE_URL: &str = "https://api.github.com";
+
+/// The codex release asset holding the linux binary.
+const CODEX_ASSET: &str = "codex-x86_64-unknown-linux-musl.tar.gz";
+
+/// The codex tarball's single entry, published as `codex`.
+const CODEX_ENTRY: &str = "codex-x86_64-unknown-linux-musl";
+
+/// The User-Agent on every channel request; the GitHub API rejects
+/// requests without one.
+const USER_AGENT: &str = concat!("ctx/", env!("CARGO_PKG_VERSION"));
 
 /// The cache root, relative to the state directory: inside the image
 /// build context, excluded from build-context assembly.
@@ -53,7 +73,11 @@ const PROGRESS_STEP: u64 = 64 * 1024 * 1024;
 /// The resolved binary pin per engine: the built-in pins, overridden by
 /// each engine's configured `version`.
 pub fn resolved_pins(engines: &BTreeMap<String, EngineConfig>) -> BTreeMap<String, String> {
-    let mut pins: BTreeMap<String, String> = [("claude".to_owned(), CLAUDE_PIN.to_owned())].into();
+    let mut pins: BTreeMap<String, String> = [
+        ("claude".to_owned(), CLAUDE_PIN.to_owned()),
+        ("codex".to_owned(), CODEX_PIN.to_owned()),
+    ]
+    .into();
     for (engine, config) in engines {
         if let Some(version) = &config.version {
             pins.insert(engine.clone(), version.clone());
@@ -117,14 +141,14 @@ pub enum FetchError {
     UnknownEngine { engine: String },
     #[error("invalid version {version:?}")]
     InvalidVersion { version: String },
-    #[error("engine {engine} has no release {version} (no upstream manifest)")]
+    #[error("engine {engine} has no release {version}")]
     VersionNotFound { engine: String, version: String },
     #[error("manifest fetch failed for {url}: {detail}")]
     Manifest { url: String, detail: String },
     #[error("download into {} failed: {detail}", path.display())]
     Download { path: PathBuf, detail: String },
     #[error(
-        "checksum mismatch for {}: manifest says {expected}, downloaded {actual}",
+        "checksum mismatch for {}: channel says {expected}, downloaded {actual}",
         path.display()
     )]
     Checksum {
@@ -132,6 +156,8 @@ pub enum FetchError {
         expected: String,
         actual: String,
     },
+    #[error("unpacking {} failed: {detail}", path.display())]
+    Archive { path: PathBuf, detail: String },
     #[error("io error at {}", path.display())]
     Io {
         path: PathBuf,
@@ -149,6 +175,7 @@ impl FetchError {
             Self::Manifest { .. }
             | Self::Download { .. }
             | Self::Checksum { .. }
+            | Self::Archive { .. }
             | Self::Io { .. } => ErrorCode::Engine,
         }
     }
@@ -171,11 +198,75 @@ struct Record {
     checksum: String,
 }
 
+/// One engine's release channel: where its pinned binary and checksum
+/// come from, and the shape the release artifact arrives in.
+enum Source {
+    /// claude's channel: `<base>/<version>/manifest.json` carries the
+    /// linux-x64 checksum and `<base>/<version>/linux-x64/claude` is the
+    /// bare binary.
+    Claude { base_url: String },
+    /// codex's channel: the GitHub release tagged `rust-v<version>`
+    /// carries the linux-musl tarball asset and its sha256 digest.
+    Codex { base_url: String },
+}
+
+impl Source {
+    fn set_base_url(&mut self, base_url: &str) {
+        match self {
+            Self::Claude { base_url: base } | Self::Codex { base_url: base } => {
+                base_url.clone_into(base);
+            }
+        }
+    }
+
+    /// Resolves one version's release artifact: its download URL, the
+    /// checksum the channel promises for it, and its layout.
+    async fn resolve(
+        &self,
+        client: &reqwest::Client,
+        engine: &str,
+        version: &str,
+    ) -> Result<Artifact, FetchError> {
+        match self {
+            Self::Claude { base_url } => {
+                let checksum = fetch_claude_checksum(client, base_url, engine, version).await?;
+                Ok(Artifact {
+                    url: format!("{base_url}/{version}/linux-x64/{engine}"),
+                    checksum,
+                    layout: Layout::Binary,
+                })
+            }
+            Self::Codex { base_url } => {
+                fetch_codex_artifact(client, base_url, engine, version).await
+            }
+        }
+    }
+}
+
+/// One resolved release artifact.
+struct Artifact {
+    /// The download URL.
+    url: String,
+    /// The sha256 hex digest the channel promises for the download.
+    checksum: String,
+    /// How the binary comes out of the download.
+    layout: Layout,
+}
+
+/// The shape a release artifact arrives in.
+enum Layout {
+    /// The artifact is the binary itself.
+    Binary,
+    /// A gzipped tarball whose single `entry` is the binary, published
+    /// under the engine's name.
+    TarGz { entry: &'static str },
+}
+
 /// The engine-binary cache under one state directory.
 pub struct BinaryCache {
     state_dir: PathBuf,
-    /// Release-channel base URL per engine.
-    sources: BTreeMap<String, String>,
+    /// Release channel per engine.
+    sources: BTreeMap<String, Source>,
 }
 
 impl BinaryCache {
@@ -184,7 +275,21 @@ impl BinaryCache {
     pub fn new(state_dir: impl Into<PathBuf>) -> Self {
         Self {
             state_dir: state_dir.into(),
-            sources: [("claude".to_owned(), CLAUDE_BASE_URL.to_owned())].into(),
+            sources: [
+                (
+                    "claude".to_owned(),
+                    Source::Claude {
+                        base_url: CLAUDE_BASE_URL.to_owned(),
+                    },
+                ),
+                (
+                    "codex".to_owned(),
+                    Source::Codex {
+                        base_url: CODEX_BASE_URL.to_owned(),
+                    },
+                ),
+            ]
+            .into(),
         }
     }
 
@@ -192,7 +297,10 @@ impl BinaryCache {
     #[doc(hidden)]
     #[must_use]
     pub fn with_base_url(mut self, engine: &str, base_url: &str) -> Self {
-        self.sources.insert(engine.to_owned(), base_url.to_owned());
+        self.sources
+            .get_mut(engine)
+            .expect("the engine should have a built-in channel")
+            .set_base_url(base_url);
         self
     }
 
@@ -230,15 +338,15 @@ impl BinaryCache {
 
     /// Ensures the version is cached: a complete entry succeeds as a
     /// no-op; anything else is downloaded from the engine's release
-    /// channel, checksum-verified against its manifest, and published
-    /// atomically. Returns the version directory. `progress` receives
-    /// human-readable fetch progress lines.
+    /// channel, checksum-verified against its checksum source, and
+    /// published atomically. Returns the version directory. `progress`
+    /// receives human-readable fetch progress lines.
     ///
     /// # Errors
     ///
     /// Returns [`FetchError::UnknownEngine`] for an engine with no
     /// release channel, [`FetchError::VersionNotFound`] for a version
-    /// with no upstream manifest, and download, checksum, and io errors
+    /// with no upstream release, and download, checksum, and io errors
     /// otherwise.
     pub async fn ensure(
         &self,
@@ -273,6 +381,7 @@ impl BinaryCache {
 
         crate::harness::ensure_tls_provider();
         let client = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(TOTAL_TIMEOUT)
             .build()
@@ -281,23 +390,24 @@ impl BinaryCache {
                 detail: format!("http client failed: {e}"),
             })?;
 
-        let base = &self.sources[engine];
-        let checksum = fetch_checksum(&client, base, engine, version).await?;
-        let url = format!("{base}/{version}/linux-x64/{engine}");
-        progress(format!("fetching {engine} {version} from {url}"));
+        let artifact = self.sources[engine]
+            .resolve(&client, engine, version)
+            .await?;
+        progress(format!("fetching {engine} {version} from {}", artifact.url));
 
         let temp = dir.join(format!(".{engine}.tmp-{}", random_suffix()));
-        let download = download_verified(&client, &url, &temp, &checksum, &mut |bytes| {
+        let download = download_verified(&client, &artifact, &temp, &mut |bytes| {
             progress(format!("fetching {engine} {version}: {bytes} bytes so far"));
         })
         .await;
-        let size = match download {
+        let downloaded = match download {
             Ok(size) => size,
             Err(e) => {
                 let _ = tokio::fs::remove_file(&temp).await;
                 return Err(e);
             }
         };
+        let (staged, size) = stage(&artifact.layout, engine, &dir, temp, downloaded).await?;
 
         // The sidecar goes first, then the rename that publishes the
         // binary; validity requires both, so a crash between the two
@@ -305,7 +415,7 @@ impl BinaryCache {
         let record = Record {
             version: version.to_owned(),
             size,
-            checksum,
+            checksum: artifact.checksum,
         };
         let record_temp = dir.join(format!(".{RECORD_FILE}.tmp-{}", random_suffix()));
         let publish = async {
@@ -319,13 +429,13 @@ impl BinaryCache {
             tokio::fs::rename(&record_temp, dir.join(RECORD_FILE))
                 .await
                 .map_err(|e| io_err(&dir, e))?;
-            tokio::fs::rename(&temp, &binary)
+            tokio::fs::rename(&staged, &binary)
                 .await
                 .map_err(|e| io_err(&binary, e))
         };
         if let Err(e) = publish.await {
             let _ = tokio::fs::remove_file(&record_temp).await;
-            let _ = tokio::fs::remove_file(&temp).await;
+            let _ = tokio::fs::remove_file(&staged).await;
             return Err(e);
         }
         progress(format!("fetched {engine} {version} ({size} bytes)"));
@@ -333,8 +443,8 @@ impl BinaryCache {
     }
 }
 
-/// Reads the release manifest and returns the linux-x64 checksum.
-async fn fetch_checksum(
+/// Reads claude's release manifest and returns the linux-x64 checksum.
+async fn fetch_claude_checksum(
     client: &reqwest::Client,
     base: &str,
     engine: &str,
@@ -374,13 +484,155 @@ async fn fetch_checksum(
         .ok_or_else(|| manifest_err("no platforms[\"linux-x64\"].checksum".to_owned()))
 }
 
-/// Streams the binary into `temp` (mode 0755), hashing as it goes, and
-/// returns its size once the digest matches `expected`.
+/// Resolves codex's release artifact from the GitHub API: the release
+/// tagged `rust-v<version>`, its linux-musl tarball asset, and that
+/// asset's sha256 digest.
+async fn fetch_codex_artifact(
+    client: &reqwest::Client,
+    base: &str,
+    engine: &str,
+    version: &str,
+) -> Result<Artifact, FetchError> {
+    let url = format!("{base}/repos/openai/codex/releases/tags/rust-v{version}");
+    let manifest_err = |detail: String| FetchError::Manifest {
+        url: url.clone(),
+        detail,
+    };
+    let response = client
+        .get(&url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .await
+        .map_err(|e| manifest_err(e.to_string()))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(FetchError::VersionNotFound {
+            engine: engine.to_owned(),
+            version: version.to_owned(),
+        });
+    }
+    if !response.status().is_success() {
+        return Err(manifest_err(format!("status {}", response.status())));
+    }
+    let body = response
+        .bytes()
+        .await
+        .map_err(|e| manifest_err(e.to_string()))?;
+    let release: serde_json::Value =
+        serde_json::from_slice(&body).map_err(|e| manifest_err(e.to_string()))?;
+    let Some(asset) = release
+        .get("assets")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|asset| asset.get("name").and_then(serde_json::Value::as_str) == Some(CODEX_ASSET))
+    else {
+        // A release without the linux tarball has nothing to fetch.
+        return Err(FetchError::VersionNotFound {
+            engine: engine.to_owned(),
+            version: version.to_owned(),
+        });
+    };
+    let digest = asset
+        .get("digest")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| manifest_err(format!("no digest on {CODEX_ASSET}")))?;
+    let checksum = digest
+        .strip_prefix("sha256:")
+        .ok_or_else(|| manifest_err(format!("digest {digest:?} is not sha256")))?;
+    let download = asset
+        .get("browser_download_url")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| manifest_err(format!("no browser_download_url on {CODEX_ASSET}")))?;
+    Ok(Artifact {
+        url: download.to_owned(),
+        checksum: checksum.to_owned(),
+        layout: Layout::TarGz { entry: CODEX_ENTRY },
+    })
+}
+
+/// Turns the verified download at `temp` into the binary staged for
+/// publication, per the artifact's layout, returning the staged path and
+/// the binary's size. `temp` is consumed either way.
+async fn stage(
+    layout: &Layout,
+    engine: &str,
+    dir: &Path,
+    temp: PathBuf,
+    downloaded: u64,
+) -> Result<(PathBuf, u64), FetchError> {
+    match layout {
+        Layout::Binary => Ok((temp, downloaded)),
+        Layout::TarGz { entry } => {
+            let out = dir.join(format!(".{engine}.tmp-{}", random_suffix()));
+            let unpack = {
+                let archive = temp.clone();
+                let out = out.clone();
+                let entry = *entry;
+                tokio::task::spawn_blocking(move || extract_tar_gz(&archive, entry, &out))
+            }
+            .await
+            .unwrap_or_else(|e| {
+                Err(FetchError::Archive {
+                    path: temp.clone(),
+                    detail: format!("unpack task failed: {e}"),
+                })
+            });
+            let _ = tokio::fs::remove_file(&temp).await;
+            match unpack {
+                Ok(size) => Ok((out, size)),
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&out).await;
+                    Err(e)
+                }
+            }
+        }
+    }
+}
+
+/// Extracts the tarball's single expected `entry` to `out` (mode 0755),
+/// returning its size; any other archive shape is rejected.
+fn extract_tar_gz(archive: &Path, entry_name: &str, out: &Path) -> Result<u64, FetchError> {
+    let archive_err = |detail: String| FetchError::Archive {
+        path: archive.to_owned(),
+        detail,
+    };
+    let file = std::fs::File::open(archive).map_err(|e| io_err(archive, e))?;
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    let mut entries = tar.entries().map_err(|e| archive_err(e.to_string()))?;
+    let mut entry = entries
+        .next()
+        .ok_or_else(|| archive_err("empty archive".to_owned()))?
+        .map_err(|e| archive_err(e.to_string()))?;
+    let path = entry.path().map_err(|e| archive_err(e.to_string()))?;
+    if &*path != Path::new(entry_name) || !entry.header().entry_type().is_file() {
+        return Err(archive_err(format!(
+            "expected the single entry {entry_name}, found {}",
+            path.display()
+        )));
+    }
+    let mut file = std::fs::File::create(out).map_err(|e| io_err(out, e))?;
+    let size = std::io::copy(&mut entry, &mut file).map_err(|e| archive_err(e.to_string()))?;
+    // The published record promises the bytes behind the size guard, so
+    // they must be durable before either rename.
+    file.sync_data().map_err(|e| io_err(out, e))?;
+    drop(file);
+    if entries.next().is_some() {
+        return Err(archive_err(format!(
+            "more than the single entry {entry_name}"
+        )));
+    }
+    std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| io_err(out, e))?;
+    Ok(size)
+}
+
+/// Streams the artifact into `temp` (mode 0755), hashing as it goes, and
+/// returns its size once the digest matches the artifact's checksum.
 async fn download_verified(
     client: &reqwest::Client,
-    url: &str,
+    artifact: &Artifact,
     temp: &Path,
-    expected: &str,
     progress: &mut impl FnMut(u64),
 ) -> Result<u64, FetchError> {
     let download_err = |detail: String| FetchError::Download {
@@ -388,7 +640,7 @@ async fn download_verified(
         detail,
     };
     let mut response = client
-        .get(url)
+        .get(&artifact.url)
         .send()
         .await
         .map_err(|e| download_err(e.to_string()))?;
@@ -419,10 +671,10 @@ async fn download_verified(
     file.sync_data().await.map_err(|e| io_err(temp, e))?;
     drop(file);
     let actual = hex(digest.finish().as_ref());
-    if !actual.eq_ignore_ascii_case(expected) {
+    if !actual.eq_ignore_ascii_case(&artifact.checksum) {
         return Err(FetchError::Checksum {
             path: temp.to_owned(),
-            expected: expected.to_owned(),
+            expected: artifact.checksum.clone(),
             actual,
         });
     }
@@ -451,7 +703,9 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
 
-    use super::{CLAUDE_PIN, FetchError, TargetError, fetch_targets, resolved_pins, version_dir};
+    use super::{
+        CLAUDE_PIN, CODEX_PIN, FetchError, TargetError, fetch_targets, resolved_pins, version_dir,
+    };
     use crate::config::EngineConfig;
     use crate::wire::ErrorCode;
 
@@ -477,14 +731,15 @@ mod tests {
         ]);
         let pins = resolved_pins(&engines);
         assert_eq!(pins.get("claude").map(String::as_str), Some("9.9.9"));
-        assert_eq!(pins.get("codex"), None);
+        assert_eq!(pins.get("codex").map(String::as_str), Some(CODEX_PIN));
     }
 
     #[test]
     fn an_empty_config_resolves_the_builtin_pins() {
         let pins = resolved_pins(&BTreeMap::new());
-        assert_eq!(pins.len(), 1);
+        assert_eq!(pins.len(), 2);
         assert_eq!(pins.get("claude").map(String::as_str), Some(CLAUDE_PIN));
+        assert_eq!(pins.get("codex").map(String::as_str), Some(CODEX_PIN));
     }
 
     #[test]

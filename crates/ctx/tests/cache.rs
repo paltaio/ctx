@@ -1,6 +1,6 @@
-//! The engine-binary cache against a local mock release channel: the
+//! The engine-binary cache against local mock release channels: the
 //! atomic publish protocol, checksum verification, corrupt-entry
-//! replacement, and concurrent fetchers.
+//! replacement, concurrent fetchers, and the codex tarball path.
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
@@ -14,14 +14,42 @@ use ctx::image::cache::{BinaryCache, FetchError};
 use ctx::wire::ErrorCode;
 
 #[path = "common/http.rs"]
-#[expect(dead_code, reason = "this binary uses only the release origin")]
+#[expect(dead_code, reason = "this binary uses only the release origins")]
 mod common_http;
-use common_http::release_origin;
+use common_http::{codex_release_origin, release_origin};
 
 const VERSION: &str = "9.9.9";
 
+const CODEX_ASSET: &str = "codex-x86_64-unknown-linux-musl.tar.gz";
+const CODEX_ENTRY: &str = "codex-x86_64-unknown-linux-musl";
+
 fn fake_binary() -> Vec<u8> {
     b"#!/bin/sh\necho fake-claude\n".to_vec()
+}
+
+fn codex_binary() -> Vec<u8> {
+    b"#!/bin/sh\necho fake-codex\n".to_vec()
+}
+
+/// A gzipped tarball holding the given entries at mode 0755.
+fn codex_tarball(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut builder = tar::Builder::new(gz);
+    for (name, contents) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(contents.len() as u64);
+        header.set_mode(0o755);
+        builder.append_data(&mut header, name, *contents).unwrap();
+    }
+    builder.into_inner().unwrap().finish().unwrap()
+}
+
+fn dotfiles(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with('.'))
+        .collect()
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -65,11 +93,7 @@ async fn a_fetch_publishes_the_verified_binary_and_its_sidecar() {
         "fetch progress names the version: {progress:?}"
     );
     // No temp file survives the publish.
-    let leftovers: Vec<_> = fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with('.'))
-        .collect();
+    let leftovers = dotfiles(&dir);
     assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
 }
 
@@ -173,7 +197,141 @@ async fn an_engine_without_a_channel_is_invalid() {
     let state = tempfile::tempdir().unwrap();
     let cache = BinaryCache::new(state.path());
 
-    let err = cache.ensure("codex", "1.0.0", |_| {}).await.unwrap_err();
+    let err = cache.ensure("nope", "1.0.0", |_| {}).await.unwrap_err();
     assert!(matches!(err, FetchError::UnknownEngine { .. }), "{err:?}");
     assert_eq!(err.wire_code(), ErrorCode::Invalid);
+}
+
+#[tokio::test]
+async fn a_codex_fetch_unpacks_the_tarball_and_publishes_the_binary() {
+    let binary = codex_binary();
+    let tarball = codex_tarball(&[(CODEX_ENTRY, &binary)]);
+    let digest = sha256_hex(&tarball);
+    let (base, downloads, heads) =
+        codex_release_origin(VERSION, CODEX_ASSET, tarball, &digest).await;
+    let state = tempfile::tempdir().unwrap();
+    let cache = BinaryCache::new(state.path()).with_base_url("codex", &base);
+
+    let mut progress = Vec::new();
+    let dir = cache
+        .ensure("codex", VERSION, |line| progress.push(line))
+        .await
+        .unwrap();
+    assert_eq!(dir, state.path().join("image/bin/codex").join(VERSION));
+    assert!(cache.valid("codex", VERSION).await);
+    assert_eq!(
+        fs::read(cache.binary_path("codex", VERSION)).unwrap(),
+        binary
+    );
+    let mode = fs::metadata(cache.binary_path("codex", VERSION))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o755, "the published binary is executable");
+    assert_eq!(downloads.load(Ordering::Relaxed), 1);
+    assert!(
+        progress.iter().any(|line| line.contains(VERSION)),
+        "fetch progress names the version: {progress:?}"
+    );
+    let leftovers = dotfiles(&dir);
+    assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+    // The release lookup carries the headers the GitHub API requires.
+    let heads = heads.lock().unwrap();
+    let api_head = heads
+        .iter()
+        .find(|head| head.contains("/releases/tags/"))
+        .unwrap();
+    assert!(
+        api_head.to_ascii_lowercase().contains("user-agent:"),
+        "the API request names a User-Agent: {api_head}"
+    );
+    assert!(
+        api_head.contains("application/vnd.github+json"),
+        "the API request accepts the GitHub media type: {api_head}"
+    );
+}
+
+#[tokio::test]
+async fn a_codex_checksum_mismatch_publishes_nothing() {
+    let tarball = codex_tarball(&[(CODEX_ENTRY, &codex_binary())]);
+    let (base, _, _) = codex_release_origin(
+        VERSION,
+        CODEX_ASSET,
+        tarball,
+        &sha256_hex(b"something else"),
+    )
+    .await;
+    let state = tempfile::tempdir().unwrap();
+    let cache = BinaryCache::new(state.path()).with_base_url("codex", &base);
+
+    let err = cache.ensure("codex", VERSION, |_| {}).await.unwrap_err();
+    assert!(matches!(err, FetchError::Checksum { .. }), "{err:?}");
+    assert_eq!(err.wire_code(), ErrorCode::Engine);
+    assert!(!cache.valid("codex", VERSION).await);
+    assert!(!cache.binary_path("codex", VERSION).exists());
+}
+
+#[tokio::test]
+async fn a_codex_version_without_an_upstream_release_is_not_found() {
+    let tarball = codex_tarball(&[(CODEX_ENTRY, &codex_binary())]);
+    let digest = sha256_hex(&tarball);
+    let (base, _, _) = codex_release_origin(VERSION, CODEX_ASSET, tarball, &digest).await;
+    let state = tempfile::tempdir().unwrap();
+    let cache = BinaryCache::new(state.path()).with_base_url("codex", &base);
+
+    let err = cache.ensure("codex", "0.0.0", |_| {}).await.unwrap_err();
+    assert!(matches!(err, FetchError::VersionNotFound { .. }), "{err:?}");
+    assert_eq!(err.wire_code(), ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn a_codex_release_missing_the_linux_asset_is_not_found() {
+    let tarball = codex_tarball(&[(CODEX_ENTRY, &codex_binary())]);
+    let digest = sha256_hex(&tarball);
+    let (base, _, _) = codex_release_origin(
+        VERSION,
+        "codex-aarch64-apple-darwin.tar.gz",
+        tarball,
+        &digest,
+    )
+    .await;
+    let state = tempfile::tempdir().unwrap();
+    let cache = BinaryCache::new(state.path()).with_base_url("codex", &base);
+
+    let err = cache.ensure("codex", VERSION, |_| {}).await.unwrap_err();
+    assert!(matches!(err, FetchError::VersionNotFound { .. }), "{err:?}");
+    assert_eq!(err.wire_code(), ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn a_malformed_codex_tarball_publishes_nothing() {
+    let junk = b"not a tarball at all".to_vec();
+    let digest = sha256_hex(&junk);
+    let (base, _, _) = codex_release_origin(VERSION, CODEX_ASSET, junk, &digest).await;
+    let state = tempfile::tempdir().unwrap();
+    let cache = BinaryCache::new(state.path()).with_base_url("codex", &base);
+
+    let err = cache.ensure("codex", VERSION, |_| {}).await.unwrap_err();
+    assert!(matches!(err, FetchError::Archive { .. }), "{err:?}");
+    assert_eq!(err.wire_code(), ErrorCode::Engine);
+    assert!(!cache.valid("codex", VERSION).await);
+    assert!(!cache.binary_path("codex", VERSION).exists());
+    let leftovers = dotfiles(&cache.version_dir("codex", VERSION));
+    assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+}
+
+#[tokio::test]
+async fn a_codex_tarball_with_extra_entries_is_rejected() {
+    let binary = codex_binary();
+    let tarball = codex_tarball(&[(CODEX_ENTRY, binary.as_slice()), ("README.md", b"docs")]);
+    let digest = sha256_hex(&tarball);
+    let (base, _, _) = codex_release_origin(VERSION, CODEX_ASSET, tarball, &digest).await;
+    let state = tempfile::tempdir().unwrap();
+    let cache = BinaryCache::new(state.path()).with_base_url("codex", &base);
+
+    let err = cache.ensure("codex", VERSION, |_| {}).await.unwrap_err();
+    assert!(matches!(err, FetchError::Archive { .. }), "{err:?}");
+    assert_eq!(err.wire_code(), ErrorCode::Engine);
+    assert!(!cache.valid("codex", VERSION).await);
 }
