@@ -287,6 +287,11 @@ pub struct TurnOutcome {
     /// or dies, the session applies its rate-limit policy instead of the
     /// engine-death policy.
     pub rate_limit: Option<RateLimitSignal>,
+    /// A failed turn whose engine error names a lost conversation: the
+    /// resumed engine session no longer exists engine-side. The session
+    /// layer clears the stored id, retries on a fresh conversation, and
+    /// logs the discontinuity.
+    pub lost_session: bool,
 }
 
 /// An adapter-detected rate limit on the turn's engine and profile.

@@ -33,24 +33,8 @@ mod common_turn;
 use common_driver::FakeDriver;
 use common_turn::{TurnExec, flag_value, sandbox_exec};
 
-fn fixture_lines(name: &str) -> Vec<String> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/claude")
-        .join(name);
-    fs::read_to_string(&path)
-        .unwrap()
-        .lines()
-        .map(str::to_owned)
-        .collect()
-}
-
 fn parse_fixture(name: &str) -> (Vec<Event>, TurnOutcome) {
-    let mut parser = ClaudeParser::default();
-    let mut events = Vec::new();
-    for line in fixture_lines(name) {
-        events.extend(parser.feed_line(&line));
-    }
-    (events, Box::new(parser).finish())
+    common_turn::parse_fixture(Box::new(ClaudeParser::default()), "claude", name)
 }
 
 fn spec(engine_session: Option<&str>) -> TurnSpec {

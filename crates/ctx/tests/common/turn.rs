@@ -1,7 +1,30 @@
-//! Shared adapter turn-exec scaffolding: the baseline turn spec and the
-//! sandbox-exec destructuring the argv assertions read from.
+//! Shared adapter turn scaffolding: the baseline turn spec, the
+//! sandbox-exec destructuring the argv assertions read from, and the
+//! fixture-stream parse driver.
 
-use ctx::engine::{ExecSpec, TurnSpec};
+use std::fs;
+use std::path::Path;
+
+use ctx::engine::{ExecSpec, TurnOutcome, TurnParser, TurnSpec};
+use ctx::wire::Event;
+
+/// Runs a captured CLI stream from `tests/fixtures/<dir>/<name>` through
+/// the parser and returns the events with the finished outcome.
+pub(crate) fn parse_fixture(
+    mut parser: Box<dyn TurnParser>,
+    dir: &str,
+    name: &str,
+) -> (Vec<Event>, TurnOutcome) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(dir)
+        .join(name);
+    let mut events = Vec::new();
+    for line in fs::read_to_string(&path).unwrap().lines() {
+        events.extend(parser.feed_line(line));
+    }
+    (events, parser.finish())
+}
 
 /// A baseline turn spec on the given model; tests override the rest via
 /// struct update.

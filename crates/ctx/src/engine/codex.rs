@@ -12,13 +12,14 @@
 //! surface and stay off the argv.
 
 use async_trait::async_trait;
+use serde_json::{Map, Value, json};
 
 use super::{
     AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx, LoginFlow,
-    ModelInfo, Profile, Sandbox, SessionFile, TurnOutcome, TurnParser, TurnSpec, UsageInfo,
-    degraded, proxy_env, unsupported,
+    ModelInfo, Profile, Sandbox, SessionFile, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
+    TurnUsage, UsageInfo, degraded, proxy_env, unsupported,
 };
-use crate::wire::Event;
+use crate::wire::{AgentReasoning, AgentText, Event, Log, ToolFinished, ToolStarted};
 
 /// The codex CLI's fixed path inside the sandbox: the pinned version's
 /// cache directory mounts read-only at `/ctx/engine-bin/codex`.
@@ -88,7 +89,7 @@ impl Engine for CodexEngine {
     }
 
     fn parser(&self) -> Box<dyn TurnParser> {
-        Box::new(CodexParser)
+        Box::new(CodexParser::default())
     }
 
     fn session_files(&self, prologue: Option<&str>) -> Vec<SessionFile> {
@@ -134,22 +135,379 @@ fn codex_env() -> Vec<(String, String)> {
     env
 }
 
-/// The codex stream normalizer, one per turn: a skeleton that degrades
-/// every line to a log event and harvests nothing; the raw turn log
-/// carries the stream verbatim.
+/// The codex `--json` stream normalizer; one per turn.
+///
+/// Items arrive as `item.started`/`item.completed` envelopes, with
+/// `item.updated` tolerated as a started refresh. Agent messages and
+/// reasoning surface once, from the completed item; command executions,
+/// file changes, and web searches map onto normalized tool events, a
+/// completed item backfilling the started event when the stream never
+/// announced one. `turn.completed` ends the turn with its usage;
+/// `turn.failed` and top-level `error` events end it failed. Codex
+/// reports an interrupt by silently truncating the stream, so once
+/// `turn.started` has been seen, a stream that ends without a terminal
+/// event classifies interrupted rather than engine death.
 #[derive(Debug, Default)]
-pub struct CodexParser;
+pub struct CodexParser {
+    outcome: TurnOutcome,
+    /// Tool calls already announced, by call id.
+    tools_started: Vec<String>,
+    /// The last fatal error message logged, so a `turn.failed` restating
+    /// the top-level `error` does not log twice.
+    fatal_logged: Option<String>,
+}
+
+/// Which item envelope a line carried; `item.updated` reads as a
+/// started refresh.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ItemPhase {
+    Started,
+    Completed,
+}
 
 impl TurnParser for CodexParser {
     fn feed_line(&mut self, line: &str) -> Vec<Event> {
-        vec![degraded(line)]
+        let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line) else {
+            return vec![degraded(line)];
+        };
+        match record.get("type").and_then(Value::as_str) {
+            Some("thread.started") => {
+                // The thread id is the engine session; a resume re-emits
+                // the same id, so every occurrence is harvested.
+                if let Some(id) = record
+                    .get("thread_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    self.outcome.engine_session = Some(id.to_owned());
+                }
+                Vec::new()
+            }
+            Some("turn.started") => {
+                if self.outcome.end.is_none() {
+                    self.outcome.end = Some(TurnEnd::Interrupted);
+                }
+                Vec::new()
+            }
+            Some("turn.completed") => {
+                self.outcome.usage =
+                    record
+                        .get("usage")
+                        .and_then(Value::as_object)
+                        .map(|usage| TurnUsage {
+                            input_tokens: usage
+                                .get("input_tokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                            output_tokens: usage
+                                .get("output_tokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                            cost_usd: None,
+                        });
+                self.outcome.end = Some(TurnEnd::Completed);
+                Vec::new()
+            }
+            Some("turn.failed") => {
+                let message = record
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .map(decode_error_message);
+                self.fail(message)
+            }
+            Some("error") => {
+                let message = record
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(decode_error_message);
+                self.fail(message)
+            }
+            Some("item.started" | "item.updated") => {
+                self.on_item(&record, line, ItemPhase::Started)
+            }
+            Some("item.completed") => self.on_item(&record, line, ItemPhase::Completed),
+            _ => vec![degraded(line)],
+        }
     }
 
     fn engine_session(&self) -> Option<String> {
-        None
+        self.outcome.engine_session.clone()
     }
 
     fn finish(self: Box<Self>) -> TurnOutcome {
-        TurnOutcome::default()
+        self.outcome
     }
+}
+
+impl CodexParser {
+    /// Ends the turn failed on an engine-reported error: logs the decoded
+    /// message once across the `error`/`turn.failed` pair, and flags a
+    /// failure whose text names a lost engine session.
+    fn fail(&mut self, message: Option<String>) -> Vec<Event> {
+        self.outcome.end = Some(TurnEnd::Failed);
+        let Some(message) = message else {
+            return Vec::new();
+        };
+        if is_lost_session(&message) {
+            self.outcome.lost_session = true;
+        }
+        if self.fatal_logged.as_deref() == Some(message.as_str()) {
+            return Vec::new();
+        }
+        let event = Event::Log(Log {
+            level: "error".to_owned(),
+            message: format!("codex turn failed: {message}"),
+        });
+        self.fatal_logged = Some(message);
+        vec![event]
+    }
+
+    fn on_item(&mut self, record: &Map<String, Value>, line: &str, phase: ItemPhase) -> Vec<Event> {
+        let Some(item) = record.get("item").and_then(Value::as_object) else {
+            return vec![degraded(line)];
+        };
+        let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+        match item.get("type").and_then(Value::as_str) {
+            Some("agent_message") => {
+                if phase == ItemPhase::Started {
+                    return Vec::new();
+                }
+                let text = item.get("text").and_then(Value::as_str).unwrap_or("");
+                if text.is_empty() {
+                    return Vec::new();
+                }
+                self.outcome.final_text = Some(text.to_owned());
+                vec![Event::AgentText(AgentText {
+                    agent_id: String::new(),
+                    text: text.to_owned(),
+                    r#final: Some(true),
+                })]
+            }
+            Some("reasoning") => {
+                if phase == ItemPhase::Started {
+                    return Vec::new();
+                }
+                let summary = item
+                    .get("text")
+                    .or_else(|| item.get("summary"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if summary.is_empty() {
+                    return Vec::new();
+                }
+                vec![Event::AgentReasoning(AgentReasoning {
+                    agent_id: String::new(),
+                    summary: summary.to_owned(),
+                })]
+            }
+            Some("command_execution") => {
+                let mut events = self.start_tool(
+                    id,
+                    "bash",
+                    json!({"command": item.get("command").cloned().unwrap_or(Value::Null)}),
+                );
+                if phase == ItemPhase::Completed && !id.is_empty() {
+                    events.push(Event::ToolFinished(ToolFinished {
+                        call_id: id.to_owned(),
+                        ok: item.get("exit_code").and_then(Value::as_i64) == Some(0),
+                        result: Some(json!({
+                            "aggregated_output":
+                                item.get("aggregated_output").cloned().unwrap_or(Value::Null),
+                            "exit_code": item.get("exit_code").cloned().unwrap_or(Value::Null),
+                        })),
+                        error: None,
+                    }));
+                }
+                events
+            }
+            Some("file_change") => self.on_file_change(item, id, phase),
+            Some("web_search") => {
+                let query = item.get("query").cloned().unwrap_or(Value::Null);
+                let action = item.get("action").cloned().unwrap_or(Value::Null);
+                let mut events =
+                    self.start_tool(id, "web_search", json!({"query": query, "action": action}));
+                if phase == ItemPhase::Completed && !id.is_empty() {
+                    events.push(Event::ToolFinished(ToolFinished {
+                        call_id: id.to_owned(),
+                        ok: true,
+                        result: Some(json!({"query": query, "action": action})),
+                        error: None,
+                    }));
+                }
+                events
+            }
+            // A non-fatal engine complaint riding the item stream; the
+            // fatal form is the top-level `error` event.
+            Some("error") => {
+                if phase == ItemPhase::Started {
+                    return Vec::new();
+                }
+                let message = item.get("message").and_then(Value::as_str).unwrap_or("");
+                if message.is_empty() {
+                    return Vec::new();
+                }
+                vec![Event::Log(Log {
+                    level: "warn".to_owned(),
+                    message: format!("codex: {message}"),
+                })]
+            }
+            _ => vec![degraded(line)],
+        }
+    }
+
+    /// One edit event per changed path, in the claude edit shape
+    /// (`file_path` in args), so the lock observer sees every write.
+    fn on_file_change(
+        &mut self,
+        item: &Map<String, Value>,
+        id: &str,
+        phase: ItemPhase,
+    ) -> Vec<Event> {
+        // The base id keys every call id: an id-less item cannot mint
+        // matchable ones, `:idx` variants included, so it emits nothing.
+        if id.is_empty() {
+            return Vec::new();
+        }
+        let changes = item.get("changes").and_then(Value::as_array);
+        let status = item.get("status").and_then(Value::as_str);
+        let mut events = Vec::new();
+        for (idx, change) in changes.into_iter().flatten().enumerate() {
+            let call_id = if idx == 0 {
+                id.to_owned()
+            } else {
+                format!("{id}:{idx}")
+            };
+            let path = change.get("path").cloned().unwrap_or(Value::Null);
+            let kind = change.get("kind").cloned().unwrap_or(Value::Null);
+            events.extend(self.start_tool(
+                &call_id,
+                "edit",
+                json!({"file_path": path, "kind": kind}),
+            ));
+            if phase == ItemPhase::Completed {
+                events.push(Event::ToolFinished(ToolFinished {
+                    call_id,
+                    ok: status != Some("failed"),
+                    result: Some(json!({
+                        "file_path": path,
+                        "kind": kind,
+                        "status": status,
+                    })),
+                    error: None,
+                }));
+            }
+        }
+        events
+    }
+
+    /// Announces one tool call, once: a repeat of an already-started call
+    /// id yields nothing, and a completed item whose start the stream
+    /// never carried is backfilled here.
+    fn start_tool(&mut self, call_id: &str, tool: &str, args: Value) -> Vec<Event> {
+        if call_id.is_empty() || self.tools_started.iter().any(|seen| seen == call_id) {
+            return Vec::new();
+        }
+        self.tools_started.push(call_id.to_owned());
+        vec![Event::ToolStarted(ToolStarted {
+            agent_id: String::new(),
+            call_id: call_id.to_owned(),
+            tool: tool.to_owned(),
+            args,
+        })]
+    }
+}
+
+/// The human-readable text of a codex error payload. Top-level error
+/// messages arrive as JSON-encoded strings carrying the provider error
+/// (`{"error":{"message":...}}` serialized whole into the field); the
+/// inner text is used when it decodes, and the raw string stands when it
+/// does not.
+fn decode_error_message(raw: &str) -> String {
+    let Ok(decoded) = serde_json::from_str::<Value>(raw) else {
+        return raw.to_owned();
+    };
+    decoded
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .or_else(|| decoded.get("message"))
+        .and_then(Value::as_str)
+        .map_or_else(|| raw.to_owned(), str::to_owned)
+}
+
+/// Whether a failed turn's error text names a lost engine session, the
+/// signal for the resume fallback onto a fresh conversation. Codex
+/// reports one as `no rollout found for thread id ...`; the generic
+/// `not found`/`does not exist` wordings count only when the message
+/// also names a thread, so provider errors such as an unknown model do
+/// not trip the fallback.
+fn is_lost_session(message: &str) -> bool {
+    let message = message.to_lowercase();
+    if [
+        "no rollout found",
+        "missing thread",
+        "no such thread",
+        "unknown thread",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+    {
+        return true;
+    }
+    message.contains("thread")
+        && ["not found", "does not exist"]
+            .iter()
+            .any(|needle| message.contains(needle))
+}
+
+/// Codex stderr lines that carry no information: prompt-plumbing notes
+/// printed on every stdin-fed exec.
+const BENIGN_STDERR: [&str; 2] = ["Reading prompt from stdin", "No prompt provided via stdin."];
+
+/// Classifies one line of codex stderr, ANSI-stripped: known-benign
+/// notes are suppressed, everything else surfaces as a log event. The
+/// turn driver feeds stderr lines here; stdout goes through the parser.
+pub fn stderr_event(line: &str) -> Option<Event> {
+    let stripped = strip_ansi(line);
+    let line = stripped.trim();
+    if line.is_empty() || BENIGN_STDERR.iter().any(|prefix| line.starts_with(prefix)) {
+        return None;
+    }
+    Some(Event::Log(Log {
+        level: "warn".to_owned(),
+        message: format!("codex stderr: {line}"),
+    }))
+}
+
+/// Drops ANSI escape sequences: CSI runs through their final byte, OSC
+/// runs through BEL or ST, and lone two-byte escapes.
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('[') => {
+                for c in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                let mut last = '\0';
+                for c in chars.by_ref() {
+                    if c == '\u{7}' || (last == '\u{1b}' && c == '\\') {
+                        break;
+                    }
+                    last = c;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }

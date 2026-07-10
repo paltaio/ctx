@@ -1,10 +1,11 @@
 //! The codex adapter seam: turn exec construction, the session-owned
-//! `CODEX_HOME` files, and the skeleton parser's degradation rule.
+//! `CODEX_HOME` files, stream normalization over captured CLI streams,
+//! and the stderr classification.
 
-#![expect(clippy::panic, reason = "tests fail loudly")]
+#![expect(clippy::unwrap_used, clippy::panic, reason = "tests fail loudly")]
 
-use ctx::engine::codex::CodexEngine;
-use ctx::engine::{Engine, EngineError, TurnOutcome, TurnSpec};
+use ctx::engine::codex::{CodexEngine, CodexParser, stderr_event};
+use ctx::engine::{Engine, EngineError, TurnEnd, TurnOutcome, TurnParser, TurnSpec};
 use ctx::wire::Event;
 
 #[path = "common/turn.rs"]
@@ -13,6 +14,19 @@ use common_turn::{TurnExec, flag_value, sandbox_exec};
 
 fn spec(engine_session: Option<&str>) -> TurnSpec {
     common_turn::spec("gpt-5.1-codex", engine_session)
+}
+
+fn parse_fixture(name: &str) -> (Vec<Event>, TurnOutcome) {
+    common_turn::parse_fixture(Box::new(CodexParser::default()), "codex", name)
+}
+
+fn parse_lines(lines: &[&str]) -> (Vec<Event>, TurnOutcome) {
+    let mut parser = CodexParser::default();
+    let mut events = Vec::new();
+    for line in lines {
+        events.extend(parser.feed_line(line));
+    }
+    (events, Box::new(parser).finish())
 }
 
 #[test]
@@ -141,11 +155,13 @@ fn no_prologue_means_no_agents_file() {
 }
 
 #[test]
-fn every_line_degrades_to_log_without_failing_the_turn() {
+fn unknown_stream_shapes_degrade_to_log_without_failing_the_turn() {
     let mut parser = CodexEngine::new().parser();
     for line in [
         "not json at all",
-        r#"{"type":"thread.started","thread_id":"0f2c1b8e-6d0f-4a4e-9b34-b81c1f0a3a77"}"#,
+        r#"{"type":"brand.new.thing","data":1}"#,
+        r#"{"type":"item.started","item":{"id":"item_9","type":"novel_item"}}"#,
+        r#"{"type":"item.completed","payload":"no item object"}"#,
     ] {
         let events = parser.feed_line(line);
         let [Event::Log(log)] = events.as_slice() else {
@@ -156,6 +172,413 @@ fn every_line_degrades_to_log_without_failing_the_turn() {
     }
     assert_eq!(parser.engine_session(), None, "nothing is harvested yet");
     assert_eq!(parser.finish(), TurnOutcome::default());
+}
+
+#[test]
+fn a_basic_turn_normalizes_to_final_text_and_usage() {
+    let (events, outcome) = parse_fixture("basic.jsonl");
+
+    let [Event::AgentText(text)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(text.text, "OK");
+    assert_eq!(text.r#final, Some(true));
+
+    assert_eq!(
+        outcome.engine_session.as_deref(),
+        Some("019f493f-0396-7b13-8f9b-8aa235ada9ef")
+    );
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.final_text.as_deref(), Some("OK"));
+    assert!(!outcome.lost_session);
+    let usage = outcome.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (9147, 15));
+    assert_eq!(usage.cost_usd, None, "codex reports no cost");
+}
+
+#[test]
+fn a_command_execution_maps_to_bash_tool_events() {
+    let (events, outcome) = parse_fixture("command-execution.jsonl");
+
+    let [
+        Event::AgentText(_),
+        Event::ToolStarted(started),
+        Event::ToolFinished(finished),
+        Event::AgentText(last),
+    ] = events.as_slice()
+    else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(started.tool, "bash");
+    assert_eq!(started.call_id, "item_1");
+    assert_eq!(
+        started.args["command"],
+        "/usr/bin/zsh -c 'echo fixture-cmd-out'"
+    );
+    assert_eq!(finished.call_id, "item_1");
+    assert!(finished.ok, "exit 0 is ok");
+    let result = finished.result.as_ref().unwrap();
+    assert_eq!(result["aggregated_output"], "fixture-cmd-out\n");
+    assert_eq!(result["exit_code"], 0);
+    assert!(last.text.contains("fixture-cmd-out"));
+
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.final_text.as_deref(), Some(last.text.as_str()));
+    assert_eq!(
+        outcome.engine_session.as_deref(),
+        Some("019f493f-55e6-7330-ad46-9fc4a836247a")
+    );
+    let usage = outcome.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (18956, 91));
+}
+
+#[test]
+fn a_file_change_maps_to_edit_tool_events_with_the_path() {
+    let (events, outcome) = parse_fixture("file-change.jsonl");
+
+    let [
+        Event::AgentText(_),
+        Event::ToolStarted(started),
+        Event::ToolFinished(finished),
+        Event::AgentText(_),
+    ] = events.as_slice()
+    else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(started.tool, "edit");
+    assert_eq!(started.call_id, "item_1");
+    // The lock observer keys on the claude edit shape: `file_path` in args.
+    assert_eq!(
+        started.args["file_path"],
+        "/home/debian/project/ctx/scratchpad/probe-0.5b/workspace/note.txt"
+    );
+    assert_eq!(started.args["kind"], "add");
+    assert_eq!(finished.call_id, "item_1");
+    assert!(finished.ok);
+    assert_eq!(finished.result.as_ref().unwrap()["status"], "completed");
+
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    let usage = outcome.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (18349, 124));
+}
+
+#[test]
+fn web_searches_map_to_paired_tool_events_with_queries() {
+    let (events, outcome) = parse_fixture("web-search.jsonl");
+
+    let [
+        Event::AgentText(_),
+        Event::ToolStarted(first),
+        Event::ToolFinished(first_done),
+        Event::ToolStarted(second),
+        Event::ToolFinished(second_done),
+        Event::AgentText(last),
+    ] = events.as_slice()
+    else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    // The item's duplicated `id` key parses last-wins, so the ws_ id is
+    // the call id, stable across the started/completed pair.
+    assert_eq!(
+        first.call_id,
+        "ws_0a9dd3b0e85064e1016a50314059648191b16b9fd815e9aa87"
+    );
+    assert_eq!(first.tool, "web_search");
+    assert_eq!(first.args["query"], "", "the started query is empty");
+    assert_eq!(first_done.call_id, first.call_id);
+    assert!(first_done.ok);
+    assert_eq!(
+        first_done.result.as_ref().unwrap()["query"],
+        "site:github.com/openai/codex Codex CLI version latest release"
+    );
+    assert_eq!(
+        first_done.result.as_ref().unwrap()["action"]["type"],
+        "search"
+    );
+    assert_eq!(
+        second.call_id,
+        "ws_0a9dd3b0e85064e1016a5031447d1081918f7149e09ac51dc8"
+    );
+    assert_eq!(
+        second_done.result.as_ref().unwrap()["query"],
+        "https://github.com/openai/codex/releases"
+    );
+    assert!(last.text.contains("0.143.0"));
+
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    let usage = outcome.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (18430, 332));
+}
+
+#[test]
+fn a_resume_re_emits_the_same_thread_id() {
+    let (_, first) = parse_fixture("file-change.jsonl");
+    let (_, resumed) = parse_fixture("resume.jsonl");
+
+    assert_eq!(first.end, Some(TurnEnd::Completed));
+    assert_eq!(resumed.end, Some(TurnEnd::Completed));
+    assert_eq!(
+        first.engine_session.as_deref(),
+        Some("019f493f-9479-7e90-95a0-95ddbd01918a")
+    );
+    assert_eq!(first.engine_session, resumed.engine_session);
+    assert_eq!(resumed.final_text.as_deref(), Some("note.txt"));
+    let usage = resumed.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (27912, 141));
+}
+
+#[test]
+fn a_silently_truncated_stream_classifies_interrupted() {
+    let (events, outcome) = parse_fixture("interrupt.jsonl");
+
+    // The stream ends on a dangling in_progress command: started, never
+    // finished, no terminal event.
+    let [Event::AgentText(_), Event::ToolStarted(started)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(started.tool, "bash");
+    assert_eq!(started.args["command"], "/usr/bin/zsh -lc 'sleep 45'");
+
+    assert_eq!(outcome.end, Some(TurnEnd::Interrupted));
+    assert_eq!(outcome.usage, None, "no turn.completed, no usage");
+    assert_eq!(
+        outcome.engine_session.as_deref(),
+        Some("019f4941-766b-7f41-9df9-1efdcb325846"),
+        "the thread id is harvested before the truncation"
+    );
+}
+
+#[test]
+fn a_failing_turn_logs_the_decoded_error_once_and_fails() {
+    let (events, outcome) = parse_fixture("failing-turn.jsonl");
+
+    let [Event::Log(item_error), Event::Log(fatal)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(item_error.level, "warn");
+    assert!(item_error.message.contains("Model metadata"));
+    // The fatal message is double-decoded: the JSON-encoded provider
+    // error gives up its inner text, and `turn.failed` restating the
+    // same message does not log a second time.
+    assert_eq!(fatal.level, "error");
+    assert!(
+        fatal
+            .message
+            .contains("The 'zzz-not-a-model' model is not supported"),
+        "not the raw encoded payload: {}",
+        fatal.message
+    );
+    assert!(!fatal.message.contains("invalid_request_error\\\""));
+
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert!(!outcome.lost_session, "a model error is not a lost thread");
+    assert_eq!(outcome.usage, None);
+    assert_eq!(outcome.final_text, None);
+}
+
+#[test]
+fn no_fixture_line_degrades() {
+    for name in [
+        "basic.jsonl",
+        "command-execution.jsonl",
+        "failing-turn.jsonl",
+        "file-change.jsonl",
+        "interrupt.jsonl",
+        "reasoning.jsonl",
+        "resume-after-interrupt.jsonl",
+        "resume.jsonl",
+        "web-search.jsonl",
+    ] {
+        let (events, _) = parse_fixture(name);
+        for event in &events {
+            if let Event::Log(log) = event {
+                assert!(
+                    !log.message.contains("unrecognized engine output"),
+                    "a line in {name} degraded: {log:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_thread_id_is_readable_after_the_first_line() {
+    let mut parser = CodexParser::default();
+    assert_eq!(parser.engine_session(), None);
+    parser.feed_line(
+        r#"{"type":"thread.started","thread_id":"019f493f-0396-7b13-8f9b-8aa235ada9ef"}"#,
+    );
+    assert_eq!(
+        parser.engine_session().as_deref(),
+        Some("019f493f-0396-7b13-8f9b-8aa235ada9ef"),
+        "the id is available before the turn ends"
+    );
+}
+
+#[test]
+fn lost_thread_failures_raise_the_lost_session_signal() {
+    // The wording codex 0.144.0 prints on stderr when resuming an
+    // unknown thread, as it would read carried on the stream.
+    let (_, outcome) = parse_lines(&[
+        r#"{"type":"turn.started"}"#,
+        r#"{"type":"error","message":"Error: thread/resume: thread/resume failed: no rollout found for thread id 019f0000-0000-7000-8000-000000000000 (code -32600)"}"#,
+    ]);
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert!(outcome.lost_session);
+
+    // Generic `not found` wording classifies when it names a thread.
+    let (_, outcome) = parse_lines(&[
+        r#"{"type":"turn.started"}"#,
+        r#"{"type":"turn.failed","error":{"message":"Thread 019f4941-766b-7f41-9df9-1efdcb325846 not found"}}"#,
+    ]);
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert!(outcome.lost_session);
+
+    // OpenAI's invalid-model wording says `does not exist` with no
+    // thread in sight: the turn fails without raising the signal.
+    let (_, outcome) = parse_lines(&[
+        r#"{"type":"turn.started"}"#,
+        r#"{"type":"error","message":"The model `zzz` does not exist or you do not have access to it"}"#,
+    ]);
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert!(!outcome.lost_session);
+
+    // An unrelated fatal error still ends the turn failed, logged once,
+    // without raising the signal.
+    let (events, outcome) = parse_lines(&[
+        r#"{"type":"turn.started"}"#,
+        r#"{"type":"error","message":"stream error: connection reset"}"#,
+    ]);
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(log.level, "error");
+    assert!(log.message.contains("connection reset"));
+    assert_eq!(
+        outcome.end,
+        Some(TurnEnd::Failed),
+        "the fatal error overrides the truncation reading"
+    );
+    assert!(!outcome.lost_session);
+}
+
+#[test]
+fn reasoning_items_surface_as_agent_reasoning() {
+    let mut parser = CodexParser::default();
+    let events = parser.feed_line(
+        r#"{"type":"item.completed","item":{"id":"item_0","type":"reasoning","text":"weighing the options"}}"#,
+    );
+    let [Event::AgentReasoning(reasoning)] = events.as_slice() else {
+        panic!("unexpected events: {events:?}");
+    };
+    assert_eq!(reasoning.summary, "weighing the options");
+
+    // The summary field stands in when text is absent.
+    let events = parser.feed_line(
+        r#"{"type":"item.completed","item":{"id":"item_1","type":"reasoning","summary":"a summary form"}}"#,
+    );
+    let [Event::AgentReasoning(reasoning)] = events.as_slice() else {
+        panic!("unexpected events: {events:?}");
+    };
+    assert_eq!(reasoning.summary, "a summary form");
+
+    // Neither field present degrades to nothing, not a failure.
+    let events =
+        parser.feed_line(r#"{"type":"item.completed","item":{"id":"item_2","type":"reasoning"}}"#);
+    assert!(events.is_empty(), "unexpected events: {events:?}");
+}
+
+#[test]
+fn item_updated_reads_as_a_started_refresh() {
+    let mut parser = CodexParser::default();
+    let updated = r#"{"type":"item.updated","item":{"id":"item_1","type":"command_execution","command":"ls","aggregated_output":"","exit_code":null,"status":"in_progress"}}"#;
+    let events = parser.feed_line(updated);
+    let [Event::ToolStarted(started)] = events.as_slice() else {
+        panic!("unexpected events: {events:?}");
+    };
+    assert_eq!(started.tool, "bash");
+
+    // A refresh of an already-started item announces nothing new.
+    assert!(parser.feed_line(updated).is_empty());
+    let events = parser.feed_line(
+        r#"{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"ls","status":"in_progress"}}"#,
+    );
+    assert!(events.is_empty(), "no duplicate start: {events:?}");
+
+    let events = parser.feed_line(
+        r#"{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"ls","aggregated_output":"a b\n","exit_code":0,"status":"completed"}}"#,
+    );
+    let [Event::ToolFinished(finished)] = events.as_slice() else {
+        panic!("unexpected events: {events:?}");
+    };
+    assert!(finished.ok);
+}
+
+#[test]
+fn a_completed_item_backfills_a_start_the_stream_never_carried() {
+    let mut parser = CodexParser::default();
+    let events = parser.feed_line(
+        r#"{"type":"item.completed","item":{"id":"item_3","type":"command_execution","command":"false","aggregated_output":"","exit_code":1,"status":"failed"}}"#,
+    );
+    let [Event::ToolStarted(started), Event::ToolFinished(finished)] = events.as_slice() else {
+        panic!("unexpected events: {events:?}");
+    };
+    assert_eq!(started.call_id, "item_3");
+    assert_eq!(finished.call_id, "item_3");
+    assert!(!finished.ok, "a nonzero exit is not ok");
+    assert_eq!(finished.result.as_ref().unwrap()["exit_code"], 1);
+}
+
+#[test]
+fn a_multi_change_file_item_emits_one_edit_per_path() {
+    let mut parser = CodexParser::default();
+    let events = parser.feed_line(
+        r#"{"type":"item.completed","item":{"id":"item_4","type":"file_change","changes":[{"path":"/workspace/a.txt","kind":"add"},{"path":"/workspace/b.txt","kind":"update"}],"status":"completed"}}"#,
+    );
+    let paths: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolStarted(t) => t.args["file_path"].as_str(),
+            Event::ToolFinished(_) => None,
+            _ => panic!("unexpected event: {e:?}"),
+        })
+        .collect();
+    assert_eq!(paths, vec!["/workspace/a.txt", "/workspace/b.txt"]);
+    let call_ids: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolStarted(t) => Some(t.call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(call_ids, vec!["item_4", "item_4:1"]);
+}
+
+#[test]
+fn benign_stderr_is_suppressed_and_the_rest_surfaces() {
+    assert_eq!(stderr_event("Reading prompt from stdin..."), None);
+    assert_eq!(stderr_event("No prompt provided via stdin."), None);
+    assert_eq!(stderr_event(""), None);
+    assert_eq!(stderr_event("   "), None);
+    // ANSI decoration does not defeat the benign match.
+    assert_eq!(
+        stderr_event("\u{1b}[2mReading prompt from stdin...\u{1b}[0m"),
+        None
+    );
+
+    let Some(Event::Log(log)) = stderr_event("Error loading config.toml: unknown key `web_serch`")
+    else {
+        panic!("a config complaint must surface");
+    };
+    assert_eq!(log.level, "warn");
+    assert!(log.message.contains("Error loading config.toml"));
+
+    // Unrecognized lines surface ANSI-stripped.
+    let Some(Event::Log(log)) = stderr_event("\u{1b}[31msomething went sideways\u{1b}[0m") else {
+        panic!("an unrecognized line must surface");
+    };
+    assert!(log.message.contains("something went sideways"));
+    assert!(!log.message.contains('\u{1b}'), "ANSI stays out of the log");
 }
 
 #[tokio::test]
