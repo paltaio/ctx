@@ -6,21 +6,12 @@
 
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
-use ctx::egress::proxy::EgressProxy;
 use ctx::engine::claude::{ClaudeEngine, ClaudeParser, is_uuid, run_login_flow};
-use ctx::engine::{
-    Engine, EngineError, LoginEnv, LoginInputs, LoginSink, TurnEnd, TurnOutcome, TurnParser,
-    TurnSpec,
-};
-use ctx::image::cache::BinaryCache;
-use ctx::sandbox::SandboxDriver;
+use ctx::engine::{Engine, EngineError, TurnEnd, TurnOutcome, TurnParser, TurnSpec};
 use ctx::wire::Event;
-use tokio::sync::mpsc;
 use tokio::time::timeout;
-use tokio_util::sync::CancellationToken;
 
 #[path = "common/driver.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
@@ -28,9 +19,11 @@ mod common_driver;
 #[path = "common/http.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_http;
+#[path = "common/login.rs"]
+mod common_login;
 #[path = "common/turn.rs"]
 mod common_turn;
-use common_driver::FakeDriver;
+use common_login::{LOGIN_WAIT, assert_run_dir_cleaned, login_rig};
 use common_turn::{TurnExec, flag_value, sandbox_exec};
 
 fn parse_fixture(name: &str) -> (Vec<Event>, TurnOutcome) {
@@ -859,8 +852,6 @@ async fn usage_without_credentials_names_the_missing_login() {
     assert!(message.contains("log the profile in"), "{message}");
 }
 
-const LOGIN_WAIT: Duration = Duration::from_secs(5);
-
 /// A scripted `auth login`: first URL, a rejected code, a fresh URL, an
 /// accepted code, clean exit.
 const LOGIN_SCRIPT_RETRY: &str = "If the browser didn't open, visit: https://claude.com/oauth/1\n\
@@ -881,58 +872,11 @@ const LOGIN_SCRIPT_HANG: &str = "If the browser didn't open, visit: https://clau
     #stdin\n\
     #exit 0\n";
 
-fn login_env(driver: Arc<dyn SandboxDriver>, state: &Path) -> LoginEnv {
-    LoginEnv {
-        driver,
-        image: "ctx-sandbox:test".to_owned(),
-        binaries: Arc::new(BinaryCache::new(state)),
-        version: "0".to_owned(),
-        proxy: Arc::new(EgressProxy::new()),
-        state_dir: state.to_owned(),
-    }
-}
-
-/// A scripted flow's fixed pieces: driver, state dir, profile dir, and
-/// the operator-side channel ends.
-struct LoginRig {
-    state: tempfile::TempDir,
-    profile: std::path::PathBuf,
-    driver: Arc<FakeDriver>,
-    env: LoginEnv,
-    prompts: mpsc::Receiver<ctx::engine::LoginPromptDetail>,
-    sink: LoginSink,
-    input_tx: mpsc::Sender<String>,
-    inputs: LoginInputs,
-    cancel: CancellationToken,
-}
-
-fn login_rig(script: &str) -> LoginRig {
-    let state = tempfile::tempdir().unwrap();
-    let profile = state.path().join("profile");
-    fs::create_dir_all(&profile).unwrap();
-    let driver = Arc::new(FakeDriver::new());
-    driver.set_login_script(script);
-    let env = login_env(Arc::clone(&driver) as Arc<dyn SandboxDriver>, state.path());
-    let (prompt_tx, prompts) = mpsc::channel(4);
-    let (input_tx, input_rx) = mpsc::channel(4);
-    LoginRig {
-        state,
-        profile,
-        driver,
-        env,
-        prompts,
-        sink: LoginSink::new(prompt_tx),
-        input_tx,
-        inputs: LoginInputs::new(input_rx),
-        cancel: CancellationToken::new(),
-    }
-}
-
-/// The flow's per-run directory tree is gone once the flow returns.
-fn assert_run_dir_cleaned(state: &Path) {
-    let leftover = fs::read_dir(state.join("login")).map(Iterator::count);
-    assert_eq!(leftover.unwrap_or(0), 0, "the login run dir leaked");
-}
+/// A scripted `auth login` that echoes the pasted code as its last
+/// output line, then exits nonzero.
+const LOGIN_SCRIPT_ECHO: &str = "If the browser didn't open, visit: https://claude.com/oauth/1\n\
+    #stdin\n\
+    #exit 1\n";
 
 #[tokio::test]
 async fn a_login_flow_prompts_per_url_and_succeeds_on_credentials() {
@@ -1001,6 +945,41 @@ async fn a_login_exit_without_credentials_fails_with_a_code_free_detail() {
     );
     assert_eq!(rig.driver.destroyed_ids().len(), 1, "the sandbox leaked");
     assert_run_dir_cleaned(rig.state.path());
+}
+
+#[tokio::test]
+async fn a_whitespace_padded_code_stays_out_of_the_detail() {
+    let mut rig = login_rig(LOGIN_SCRIPT_ECHO);
+
+    let flow = run_login_flow(
+        &rig.env,
+        Path::new("/nonexistent-bin"),
+        &rig.profile,
+        &rig.sink,
+        &mut rig.inputs,
+        &rig.cancel,
+    );
+    let feeder = async {
+        let _ = timeout(LOGIN_WAIT, rig.prompts.recv())
+            .await
+            .expect("a prompt in time")
+            .expect("a prompt");
+        // The echoed line is read back trimmed, so the exclusion must
+        // normalize the submitted value too.
+        rig.input_tx
+            .send("  secret-code \n".to_owned())
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(flow, feeder);
+    let Err(EngineError::Failed { message }) = result else {
+        panic!("expected a failed login, got {result:?}");
+    };
+    assert!(message.contains("exit 1"), "detail: {message}");
+    assert!(
+        !message.contains("secret-code"),
+        "the pasted code leaked into the detail: {message}"
+    );
 }
 
 #[tokio::test]

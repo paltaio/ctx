@@ -13,8 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -24,17 +23,13 @@ use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx, LoginEnv,
-    LoginFlow, LoginInputs, LoginPromptDetail, LoginSink, ModelInfo, Profile, RateLimitSignal,
-    Sandbox, SteerFiles, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
-    degraded, oauth_status, proxy_env, read_credentials_json, rfc3339_utc, unsupported,
+    AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, IoStep, LoginCtx, LoginEnv,
+    LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo, Profile,
+    RateLimitSignal, Sandbox, SteerFiles, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage,
+    UsageInfo, degraded, failed, line_echoes_value, oauth_status, proxy_env, read_credentials_json,
+    rfc3339_utc, run_login_scaffold, unsupported,
 };
-use crate::egress::EgressPolicy;
-use crate::egress::proxy::EgressProxy;
-use crate::sandbox::{
-    BindMount, ExecChunk, ExecHandle, MountMode, SandboxDriver, SandboxError, SandboxId,
-    SandboxSpec,
-};
+use crate::sandbox::{ExecHandle, SandboxError, SandboxId};
 use crate::wire::{
     AgentReasoning, AgentText, EngineAttempt, Event, Log, ToolFinished, ToolStarted, error_chain,
 };
@@ -478,12 +473,6 @@ impl Engine for ClaudeEngine {
     }
 }
 
-fn failed(message: impl Into<String>) -> EngineError {
-    EngineError::Failed {
-        message: message.into(),
-    }
-}
-
 /// Reads the profile's OAuth access token. The value goes only into the
 /// Authorization header of a provider request; it is never logged.
 async fn read_access_token(path: &Path) -> Result<String, EngineError> {
@@ -525,11 +514,9 @@ fn claude_env() -> Vec<(String, String)> {
     env
 }
 
-/// Runs one login flow end to end: an egress listener scoped to the
-/// auth domains, a disposable sandbox with the profile and pinned
-/// binary mounted, the interactive `claude auth login` exec, and
-/// unconditional teardown of all three on every path - including a
-/// caller that drops this future mid-flight.
+/// Runs one login flow end to end on the shared scaffold: the
+/// disposable sandbox is scoped to the Anthropic auth domains and runs
+/// the interactive `claude auth login`.
 #[doc(hidden)]
 pub async fn run_login_flow(
     env: &LoginEnv,
@@ -539,117 +526,16 @@ pub async fn run_login_flow(
     input: &mut LoginInputs,
     cancel: &CancellationToken,
 ) -> Result<Option<String>, EngineError> {
-    let flow = format!("login-{}", uuid_v4());
-    let run_dir = env.state_dir.join("login").join(&flow);
-    tokio::fs::create_dir_all(&run_dir)
-        .await
-        .map_err(|e| failed(format!("cannot create {}: {e}", run_dir.display())))?;
-    // The production socket scheme: a world-connectable proxy socket
-    // confined by an owner-only run dir.
-    let _ = tokio::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).await;
-    let mut guard = FlowCleanup {
-        driver: Arc::clone(&env.driver),
-        proxy: Arc::clone(&env.proxy),
-        flow: flow.clone(),
-        run_dir: run_dir.clone(),
-        sandbox: None,
-        done: false,
-    };
-    let result = {
-        let guard = &mut guard;
-        async move {
-            let policy = EgressPolicy::new(AUTH_DOMAINS.map(str::to_owned));
-            env.proxy
-                .serve_session(&flow, &run_dir, policy)
-                .await
-                .map_err(|e| failed(error_chain(&e)))?;
-            let mut spec = SandboxSpec::new(&env.image, &flow, "login");
-            spec.memory_mib = 512;
-            spec.extra_labels
-                .push(("ctx.login".to_owned(), "claude".to_owned()));
-            spec.mounts = vec![
-                BindMount {
-                    host: profile_dir.to_owned(),
-                    container: "/ctx/profile/claude".to_owned(),
-                    mode: MountMode::ReadWrite,
-                },
-                BindMount {
-                    host: binary_dir.to_owned(),
-                    container: "/ctx/engine-bin/claude".to_owned(),
-                    mode: MountMode::ReadOnly,
-                },
-                BindMount {
-                    host: run_dir.clone(),
-                    container: SOCK_MOUNT.to_owned(),
-                    mode: MountMode::ReadWrite,
-                },
-            ];
-            let id = env
-                .driver
-                .create(&spec)
-                .await
-                .map_err(|e| failed(error_chain(&e)))?;
-            guard.sandbox = Some(id.clone());
-            login_exec(env, &id, profile_dir, events, input, cancel).await
-        }
-    }
-    .await;
-    guard.settle().await;
-    result
-}
-
-/// A login flow's host footprint, torn down exactly once: the graceful
-/// path awaits [`FlowCleanup::settle`], and a future dropped mid-flight
-/// (an aborted driver task) is caught by `Drop`.
-struct FlowCleanup {
-    driver: Arc<dyn SandboxDriver>,
-    proxy: Arc<EgressProxy>,
-    flow: String,
-    run_dir: PathBuf,
-    sandbox: Option<SandboxId>,
-    done: bool,
-}
-
-impl FlowCleanup {
-    /// The inline teardown: destroys the sandbox, stops the egress
-    /// listener, and removes the run dir, so the flow's result is only
-    /// returned once its footprint is gone. Every step is idempotent,
-    /// so a settle cut off mid-way is finished by `Drop`.
-    async fn settle(mut self) {
-        if let Some(id) = self.sandbox.clone() {
-            let _ = self.driver.destroy(&id).await;
-            self.sandbox = None;
-        }
-        self.proxy.stop_session(&self.flow).await;
-        let _ = tokio::fs::remove_dir_all(&self.run_dir).await;
-        self.done = true;
-    }
-}
-
-impl Drop for FlowCleanup {
-    fn drop(&mut self) {
-        if self.done {
-            return;
-        }
-        // Synchronous so it survives task abort; the dir holds only the
-        // proxy socket.
-        let _ = std::fs::remove_dir_all(&self.run_dir);
-        let driver = Arc::clone(&self.driver);
-        let proxy = Arc::clone(&self.proxy);
-        let flow = std::mem::take(&mut self.flow);
-        let sandbox = self.sandbox.take();
-        // Detached by necessity: Drop cannot await. Outside a runtime
-        // the process is exiting, and login containers stay discoverable
-        // by their labels.
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                if let Some(id) = sandbox {
-                    let _ = driver.destroy(&id).await;
-                }
-                proxy.stop_session(&flow).await;
-            });
-        }
-    }
+    run_login_scaffold(
+        env,
+        "claude",
+        "/ctx/profile/claude",
+        &AUTH_DOMAINS,
+        binary_dir,
+        profile_dir,
+        async |id| login_exec(env, id, profile_dir, events, input, cancel).await,
+    )
+    .await
 }
 
 /// Runs the interactive login process and judges its end: exit 0 with
@@ -694,23 +580,6 @@ async fn login_exec(
         let _ = write!(message, ": {line}");
     }
     Err(failed(message))
-}
-
-/// How the interactive login process ended.
-struct LoginIoOutcome {
-    /// The exit code; `None` when the flow was cancelled mid-run.
-    exit: Option<i64>,
-    /// The last output line worth reporting: non-empty and free of
-    /// every pasted code.
-    last_line: Option<String>,
-}
-
-/// One step of the interaction loop, decided by whichever side speaks
-/// first.
-enum IoStep {
-    Cancelled,
-    Input(Option<String>),
-    Chunk(Option<ExecChunk>),
 }
 
 /// Drives the login byte streams: scrapes each URL marker line into an
@@ -773,7 +642,9 @@ async fn drive_login_io(
                             .await;
                         awaiting = true;
                     }
-                    if !line.is_empty() && !submitted.iter().any(|code| line.contains(code)) {
+                    if !line.is_empty()
+                        && !submitted.iter().any(|code| line_echoes_value(line, code))
+                    {
                         last_line = Some(line.to_owned());
                     }
                 }

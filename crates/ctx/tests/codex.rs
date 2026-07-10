@@ -1,18 +1,34 @@
 //! The codex adapter seam: turn exec construction, the session-owned
 //! `CODEX_HOME` files, stream normalization over captured CLI streams,
-//! the stderr classification, and the profile auth inspection.
+//! the stderr classification, the profile auth inspection, and the
+//! scripted login flows.
 
 #![expect(clippy::unwrap_used, clippy::panic, reason = "tests fail loudly")]
 
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
-use ctx::engine::codex::{CodexEngine, CodexParser, stderr_event};
-use ctx::engine::{AuthStatus, Engine, EngineError, TurnEnd, TurnOutcome, TurnParser, TurnSpec};
+use ctx::engine::codex::{CodexEngine, CodexParser, LoginMethod, run_login_flow, stderr_event};
+use ctx::engine::{
+    AuthStatus, Engine, EngineError, LoginCtx, LoginInputs, LoginSink, TurnEnd, TurnOutcome,
+    TurnParser, TurnSpec,
+};
+use ctx::sandbox::SandboxDriver;
 use ctx::wire::Event;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 
+#[path = "common/driver.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_driver;
+#[path = "common/login.rs"]
+mod common_login;
 #[path = "common/turn.rs"]
 mod common_turn;
+use common_driver::FakeDriver;
+use common_login::{LOGIN_WAIT, assert_run_dir_cleaned, login_env, login_rig};
 use common_turn::{TurnExec, flag_value, sandbox_exec};
 
 fn spec(engine_session: Option<&str>) -> TurnSpec {
@@ -721,6 +737,298 @@ async fn auth_status_reports_an_api_key_as_authenticated() {
         engine.auth_status(&profile).await.unwrap(),
         AuthStatus::Unauthenticated
     );
+}
+
+/// A scripted `login --device-auth`: ANSI-colored banner, verification
+/// URL and one-time code, immediate approval, clean exit.
+const DEVICE_SCRIPT_OK: &str = "\u{1b}[1mSign in to ChatGPT\u{1b}[0m\n\
+    1. Visit \u{1b}[36mhttps://auth.openai.com/codex/device\u{1b}[0m\n\
+    2. Enter code \u{1b}[1mCDXK-7PQRS\u{1b}[0m (expires in 15 minutes)\n\
+    Successfully logged in\n\
+    #exit 0\n";
+
+/// A scripted `login --device-auth` whose code expires unapproved.
+const DEVICE_SCRIPT_EXPIRED: &str = "1. Visit https://auth.openai.com/codex/device\n\
+    2. Enter code CDXK-7PQRS (expires in 15 minutes)\n\
+    Error logging in with device code: device auth timed out after 15 minutes\n\
+    #exit 1\n";
+
+/// A scripted `login --device-auth` that polls forever.
+const DEVICE_SCRIPT_POLLING: &str = "1. Visit https://auth.openai.com/codex/device\n\
+    2. Enter code CDXK-7PQRS (expires in 15 minutes)\n\
+    #sleep 600000\n\
+    #exit 0\n";
+
+/// A scripted `login --with-api-key`: blocks reading the key from
+/// stdin, echoes it, exits clean.
+const API_KEY_SCRIPT_OK: &str = "#stdin\nSuccessfully logged in\n#exit 0\n";
+
+/// A scripted `login --with-api-key` that rejects the key.
+const API_KEY_SCRIPT_REJECTED: &str = "#stdin\nInvalid API key\n#exit 1\n";
+
+/// A scripted `login --with-api-key` that echoes the pasted key as its
+/// last output line, then exits nonzero.
+const API_KEY_SCRIPT_ECHO: &str = "#stdin\n#exit 1\n";
+
+#[tokio::test]
+async fn a_device_auth_flow_prompts_url_and_code_and_succeeds_on_exit() {
+    let mut rig = login_rig(DEVICE_SCRIPT_OK);
+    // The scripted stand-in cannot write into the profile itself; the
+    // pre-created file stands for the CLI's success artifact.
+    fs::write(rig.profile.join("auth.json"), b"{\"k\":\"x\"}").unwrap();
+
+    let flow = run_login_flow(
+        &rig.env,
+        LoginMethod::DeviceAuth,
+        Path::new("/nonexistent-bin"),
+        &rig.profile,
+        &rig.sink,
+        &mut rig.inputs,
+        &rig.cancel,
+    );
+    let feeder = async {
+        let prompt = timeout(LOGIN_WAIT, rig.prompts.recv())
+            .await
+            .expect("a prompt in time")
+            .expect("a prompt");
+        assert_eq!(
+            prompt.url.as_deref(),
+            Some("https://auth.openai.com/codex/device"),
+            "the URL is parsed out of the colored banner"
+        );
+        assert_eq!(prompt.user_code.as_deref(), Some("CDXK-7PQRS"));
+        assert!(!prompt.instructions.is_empty());
+    };
+    let (result, ()) = tokio::join!(flow, feeder);
+    assert_eq!(result.unwrap(), None);
+    let argvs = rig.driver.exec_argvs("sb1");
+    assert_eq!(
+        argvs,
+        vec![
+            ["/ctx/engine-bin/codex/codex", "login", "--device-auth"]
+                .map(str::to_owned)
+                .to_vec()
+        ]
+    );
+    assert_eq!(rig.driver.destroyed_ids().len(), 1, "the sandbox leaked");
+    assert_run_dir_cleaned(rig.state.path());
+}
+
+#[tokio::test]
+async fn an_expired_device_auth_fails_with_the_engine_error() {
+    let mut rig = login_rig(DEVICE_SCRIPT_EXPIRED);
+
+    let flow = run_login_flow(
+        &rig.env,
+        LoginMethod::DeviceAuth,
+        Path::new("/nonexistent-bin"),
+        &rig.profile,
+        &rig.sink,
+        &mut rig.inputs,
+        &rig.cancel,
+    );
+    let feeder = async {
+        let _ = timeout(LOGIN_WAIT, rig.prompts.recv())
+            .await
+            .expect("a prompt in time")
+            .expect("a prompt");
+    };
+    let (result, ()) = tokio::join!(flow, feeder);
+    let Err(EngineError::Failed { message }) = result else {
+        panic!("expected a failed login, got {result:?}");
+    };
+    assert!(message.contains("exit 1"), "detail: {message}");
+    assert!(
+        message.contains("device auth timed out after 15 minutes"),
+        "detail: {message}"
+    );
+    assert_eq!(rig.driver.destroyed_ids().len(), 1, "the sandbox leaked");
+    assert_run_dir_cleaned(rig.state.path());
+}
+
+#[tokio::test]
+async fn an_api_key_login_feeds_the_key_to_stdin_and_succeeds() {
+    let mut rig = login_rig(API_KEY_SCRIPT_OK);
+    fs::write(rig.profile.join("auth.json"), b"{\"k\":\"x\"}").unwrap();
+
+    let flow = run_login_flow(
+        &rig.env,
+        LoginMethod::ApiKey,
+        Path::new("/nonexistent-bin"),
+        &rig.profile,
+        &rig.sink,
+        &mut rig.inputs,
+        &rig.cancel,
+    );
+    let feeder = async {
+        let prompt = timeout(LOGIN_WAIT, rig.prompts.recv())
+            .await
+            .expect("a prompt in time")
+            .expect("a prompt");
+        assert_eq!(prompt.url, None, "an API-key prompt carries no URL");
+        assert_eq!(prompt.user_code, None);
+        assert!(!prompt.instructions.is_empty());
+        rig.input_tx
+            .send("sk-synthetic-key".to_owned())
+            .await
+            .unwrap();
+    };
+    // The scripted CLI blocks reading the key line, so completion
+    // proves the pasted value reached the child's stdin.
+    let (result, ()) = tokio::join!(flow, feeder);
+    assert_eq!(result.unwrap(), None);
+    let argvs = rig.driver.exec_argvs("sb1");
+    assert_eq!(
+        argvs,
+        vec![
+            ["/ctx/engine-bin/codex/codex", "login", "--with-api-key"]
+                .map(str::to_owned)
+                .to_vec()
+        ]
+    );
+    assert_eq!(rig.driver.destroyed_ids().len(), 1, "the sandbox leaked");
+    assert_run_dir_cleaned(rig.state.path());
+}
+
+#[tokio::test]
+async fn a_rejected_api_key_fails_without_leaking_the_key() {
+    let mut rig = login_rig(API_KEY_SCRIPT_REJECTED);
+
+    let flow = run_login_flow(
+        &rig.env,
+        LoginMethod::ApiKey,
+        Path::new("/nonexistent-bin"),
+        &rig.profile,
+        &rig.sink,
+        &mut rig.inputs,
+        &rig.cancel,
+    );
+    let feeder = async {
+        let _ = timeout(LOGIN_WAIT, rig.prompts.recv())
+            .await
+            .expect("a prompt in time")
+            .expect("a prompt");
+        rig.input_tx.send("sk-secret-key".to_owned()).await.unwrap();
+    };
+    let (result, ()) = tokio::join!(flow, feeder);
+    let Err(EngineError::Failed { message }) = result else {
+        panic!("expected a failed login, got {result:?}");
+    };
+    assert!(message.contains("exit 1"), "detail: {message}");
+    assert!(message.contains("Invalid API key"), "detail: {message}");
+    assert!(
+        !message.contains("sk-secret-key"),
+        "the pasted key leaked into the detail: {message}"
+    );
+    assert_eq!(rig.driver.destroyed_ids().len(), 1, "the sandbox leaked");
+    assert_run_dir_cleaned(rig.state.path());
+}
+
+#[tokio::test]
+async fn a_whitespace_padded_key_stays_out_of_the_detail() {
+    let mut rig = login_rig(API_KEY_SCRIPT_ECHO);
+
+    let flow = run_login_flow(
+        &rig.env,
+        LoginMethod::ApiKey,
+        Path::new("/nonexistent-bin"),
+        &rig.profile,
+        &rig.sink,
+        &mut rig.inputs,
+        &rig.cancel,
+    );
+    let feeder = async {
+        let _ = timeout(LOGIN_WAIT, rig.prompts.recv())
+            .await
+            .expect("a prompt in time")
+            .expect("a prompt");
+        // The echoed line is read back trimmed, so the exclusion must
+        // normalize the submitted value too.
+        rig.input_tx
+            .send("  sk-secret-key \n".to_owned())
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(flow, feeder);
+    let Err(EngineError::Failed { message }) = result else {
+        panic!("expected a failed login, got {result:?}");
+    };
+    assert!(message.contains("exit 1"), "detail: {message}");
+    assert!(
+        !message.contains("sk-secret-key"),
+        "the pasted key leaked into the detail: {message}"
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_device_auth_flow_destroys_its_sandbox() {
+    let mut rig = login_rig(DEVICE_SCRIPT_POLLING);
+
+    let flow = run_login_flow(
+        &rig.env,
+        LoginMethod::DeviceAuth,
+        Path::new("/nonexistent-bin"),
+        &rig.profile,
+        &rig.sink,
+        &mut rig.inputs,
+        &rig.cancel,
+    );
+    let feeder = async {
+        let _ = timeout(LOGIN_WAIT, rig.prompts.recv())
+            .await
+            .expect("a prompt in time")
+            .expect("a prompt");
+        rig.cancel.cancel();
+    };
+    let (result, ()) = tokio::join!(flow, feeder);
+    let Err(EngineError::Failed { message }) = result else {
+        panic!("expected a cancelled login, got {result:?}");
+    };
+    assert!(message.contains("cancelled"), "detail: {message}");
+    assert_eq!(rig.driver.destroyed_ids().len(), 1, "the sandbox leaked");
+    assert_run_dir_cleaned(rig.state.path());
+}
+
+#[tokio::test]
+async fn login_rejects_unknown_methods_and_stays_unsupported_unarmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = profile_in(dir.path());
+
+    // No login wiring: every method is unsupported.
+    let (prompt_tx, _prompts) = mpsc::channel(1);
+    let (_input_tx, input_rx) = mpsc::channel(1);
+    let result = CodexEngine::new()
+        .login(LoginCtx {
+            profile: &profile,
+            method: "device-auth",
+            cancel: CancellationToken::new(),
+            events: LoginSink::new(prompt_tx),
+            input: LoginInputs::new(input_rx),
+        })
+        .await;
+    let Err(EngineError::Unsupported { op }) = result else {
+        panic!("expected an unsupported login");
+    };
+    assert_eq!(op, "login");
+
+    // Armed wiring still rejects a method codex does not offer.
+    let driver = Arc::new(FakeDriver::new()) as Arc<dyn SandboxDriver>;
+    let engine = CodexEngine::new().with_login(login_env(driver, dir.path()));
+    let (prompt_tx, _prompts) = mpsc::channel(1);
+    let (_input_tx, input_rx) = mpsc::channel(1);
+    let result = engine
+        .login(LoginCtx {
+            profile: &profile,
+            method: "oauth",
+            cancel: CancellationToken::new(),
+            events: LoginSink::new(prompt_tx),
+            input: LoginInputs::new(input_rx),
+        })
+        .await;
+    let Err(EngineError::Unsupported { op }) = result else {
+        panic!("expected an unsupported login method");
+    };
+    assert_eq!(op, "login method oauth");
 }
 
 #[tokio::test]

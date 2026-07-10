@@ -11,18 +11,24 @@
 //! `AGENTS.md`. The turn caps in [`TurnSpec`] have no `codex exec`
 //! surface and stay off the argv.
 
+use std::fmt::Write as _;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio_util::sync::CancellationToken;
 
 use super::{
-    AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx, LoginFlow,
-    ModelInfo, Profile, Sandbox, SessionFile, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
-    TurnUsage, UsageInfo, degraded, oauth_status, proxy_env, read_credentials_json, unsupported,
+    AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, IoStep, LoginCtx, LoginEnv,
+    LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo, Profile,
+    Sandbox, SessionFile, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
+    degraded, failed, line_echoes_value, oauth_status, proxy_env, read_credentials_json,
+    run_login_scaffold, unsupported,
 };
-use crate::wire::{AgentReasoning, AgentText, Event, Log, ToolFinished, ToolStarted};
+use crate::sandbox::{ExecHandle, SandboxError, SandboxId};
+use crate::wire::{AgentReasoning, AgentText, Event, Log, ToolFinished, ToolStarted, error_chain};
 
 /// The codex CLI's fixed path inside the sandbox: the pinned version's
 /// cache directory mounts read-only at `/ctx/engine-bin/codex`.
@@ -34,14 +40,36 @@ const CONFIG_TOML: &str = "web_search = \"cached\"\n";
 /// The credential artifact a login writes into the profile.
 const AUTH_FILE: &str = "auth.json";
 
+/// The hosts a login flow's device or key exchange may reach: the
+/// disposable login sandbox's whole egress allowlist.
+const AUTH_DOMAINS: [&str; 3] = ["auth.openai.com", "api.openai.com", "chatgpt.com"];
+
+/// What the operator is told alongside the device-auth URL and code.
+const DEVICE_INSTRUCTIONS: &str =
+    "Open the link, enter the code, and approve the login in the browser.";
+
+/// What the operator is told on an API-key login.
+const API_KEY_INSTRUCTIONS: &str = "Paste the API key below.";
+
 /// The codex engine adapter.
 #[derive(Debug, Clone, Default)]
-pub struct CodexEngine;
+pub struct CodexEngine {
+    /// The wiring login flows run against; without it login is
+    /// unsupported.
+    login: Option<LoginEnv>,
+}
 
 impl CodexEngine {
     /// Builds the codex adapter.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Arms login flows with the core wiring they run against.
+    #[must_use]
+    pub fn with_login(mut self, env: LoginEnv) -> Self {
+        self.login = Some(env);
+        self
     }
 }
 
@@ -112,8 +140,43 @@ impl Engine for CodexEngine {
         files
     }
 
-    async fn login(&self, _l: LoginCtx<'_>) -> Result<LoginFlow, EngineError> {
-        Err(unsupported("login"))
+    async fn login(&self, l: LoginCtx<'_>) -> Result<LoginFlow, EngineError> {
+        let method = match l.method {
+            "device-auth" => LoginMethod::DeviceAuth,
+            "api-key" => LoginMethod::ApiKey,
+            other => return Err(unsupported(&format!("login method {other}"))),
+        };
+        let Some(env) = self.login.clone() else {
+            return Err(unsupported("login"));
+        };
+        // The sandbox mounts the pinned binary's cache directory, so a
+        // missing version is fetched here; a failed fetch fails the
+        // login request.
+        let binary_dir = env
+            .binaries
+            .ensure("codex", &env.version, |line| {
+                tracing::debug!(line, "login binary fetch");
+            })
+            .await
+            .map_err(|e| failed(error_chain(&e)))?;
+        let profile_dir = l.profile.dir.clone();
+        let events = l.events;
+        let mut input = l.input;
+        let cancel = l.cancel;
+        Ok(LoginFlow {
+            task: Box::pin(async move {
+                run_login_flow(
+                    &env,
+                    method,
+                    &binary_dir,
+                    &profile_dir,
+                    &events,
+                    &mut input,
+                    &cancel,
+                )
+                .await
+            }),
+        })
     }
 
     async fn auth_status(&self, p: &Profile) -> Result<AuthStatus, EngineError> {
@@ -160,6 +223,251 @@ fn codex_env() -> Vec<(String, String)> {
     let mut env = vec![("CODEX_HOME".to_owned(), "/ctx/profile/codex".to_owned())];
     env.extend(proxy_env());
     env
+}
+
+/// Which codex login command a flow runs.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginMethod {
+    /// `codex login --device-auth`: the CLI prints a verification URL
+    /// and one-time code, then polls until the browser approval.
+    DeviceAuth,
+    /// `codex login --with-api-key`: the key is fed over stdin.
+    ApiKey,
+}
+
+/// Runs one login flow end to end on the shared scaffold: the
+/// disposable sandbox is scoped to the OpenAI auth domains and runs the
+/// chosen `codex login` variant.
+#[doc(hidden)]
+pub async fn run_login_flow(
+    env: &LoginEnv,
+    method: LoginMethod,
+    binary_dir: &Path,
+    profile_dir: &Path,
+    events: &LoginSink,
+    input: &mut LoginInputs,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, EngineError> {
+    run_login_scaffold(
+        env,
+        "codex",
+        "/ctx/profile/codex",
+        &AUTH_DOMAINS,
+        binary_dir,
+        profile_dir,
+        async |id| login_exec(env, id, method, profile_dir, events, input, cancel).await,
+    )
+    .await
+}
+
+/// Runs the login process and judges its end: exit 0 with the
+/// credential file present is success, anything else fails with the
+/// last key-free output line as detail.
+async fn login_exec(
+    env: &LoginEnv,
+    id: &SandboxId,
+    method: LoginMethod,
+    profile_dir: &Path,
+    events: &LoginSink,
+    input: &mut LoginInputs,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, EngineError> {
+    // Device-auth is one-way: nothing is ever typed back, so its stdin
+    // stays closed. Only the API-key exec keeps stdin open for the key.
+    let (flag, interactive) = match method {
+        LoginMethod::DeviceAuth => ("--device-auth", false),
+        LoginMethod::ApiKey => ("--with-api-key", true),
+    };
+    let spec = ExecSpec::Sandbox {
+        argv: [BIN, "login", flag].map(str::to_owned).to_vec(),
+        env: codex_env(),
+        cwd: None,
+        stdin: None,
+        interactive,
+        tty: false,
+    };
+    let mut handle = env
+        .driver
+        .exec(id, &spec)
+        .await
+        .map_err(|e| failed(error_chain(&e)))?;
+    let outcome = match method {
+        LoginMethod::DeviceAuth => drive_device_auth(handle.as_mut(), events, cancel).await,
+        LoginMethod::ApiKey => drive_api_key(handle.as_mut(), events, input, cancel).await,
+    }
+    .map_err(|e| failed(error_chain(&e)))?;
+    let Some(code) = outcome.exit else {
+        handle.kill().await;
+        return Err(failed("login cancelled"));
+    };
+    let authenticated = tokio::fs::try_exists(profile_dir.join(AUTH_FILE))
+        .await
+        .unwrap_or(false);
+    if code == 0 && authenticated {
+        return Ok(None);
+    }
+    let mut message = format!("codex login failed (exit {code})");
+    if let Some(line) = outcome.last_line {
+        let _ = write!(message, ": {line}");
+    }
+    Err(failed(message))
+}
+
+/// Drives the device-auth output stream: harvests the verification URL
+/// and one-time code from the ANSI-colored banner, emits one prompt
+/// once both are known, and waits for process EOF - the CLI polls
+/// silently until the browser approval, and nothing is typed back.
+async fn drive_device_auth(
+    handle: &mut dyn ExecHandle,
+    events: &LoginSink,
+    cancel: &CancellationToken,
+) -> Result<LoginIoOutcome, SandboxError> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut last_line = None;
+    let mut url: Option<String> = None;
+    let mut user_code: Option<String> = None;
+    let mut prompted = false;
+    loop {
+        let chunk = tokio::select! {
+            () = cancel.cancelled() => {
+                return Ok(LoginIoOutcome {
+                    exit: None,
+                    last_line,
+                });
+            }
+            chunk = handle.next_chunk() => chunk?,
+        };
+        let Some(chunk) = chunk else {
+            let exit = handle.wait().await?;
+            return Ok(LoginIoOutcome {
+                exit: Some(exit),
+                last_line,
+            });
+        };
+        buf.extend_from_slice(&chunk.bytes);
+        for line in drain_lines(&mut buf) {
+            if url.is_none() {
+                url = verification_url(&line);
+            }
+            if user_code.is_none() {
+                user_code = device_code(&line);
+            }
+            if !prompted && let (Some(url), Some(code)) = (url.as_deref(), user_code.as_deref()) {
+                events
+                    .prompt(LoginPromptDetail {
+                        url: Some(url.to_owned()),
+                        user_code: Some(code.to_owned()),
+                        instructions: DEVICE_INSTRUCTIONS.to_owned(),
+                    })
+                    .await;
+                prompted = true;
+            }
+            if !line.is_empty() {
+                last_line = Some(line);
+            }
+        }
+    }
+}
+
+/// Drives the API-key login: prompts for the key, writes the one pasted
+/// value to the process's stdin, and waits for process EOF. The key
+/// never appears in the reported line.
+async fn drive_api_key(
+    handle: &mut dyn ExecHandle,
+    events: &LoginSink,
+    input: &mut LoginInputs,
+    cancel: &CancellationToken,
+) -> Result<LoginIoOutcome, SandboxError> {
+    events
+        .prompt(LoginPromptDetail {
+            url: None,
+            user_code: None,
+            instructions: API_KEY_INSTRUCTIONS.to_owned(),
+        })
+        .await;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut last_line = None;
+    let mut submitted: Option<String> = None;
+    loop {
+        let step = tokio::select! {
+            () = cancel.cancelled() => IoStep::Cancelled,
+            value = input.recv(), if submitted.is_none() => IoStep::Input(value),
+            chunk = handle.next_chunk() => IoStep::Chunk(chunk?),
+        };
+        match step {
+            // A closed input feed means the caller is gone; that is a
+            // cancellation in all but name.
+            IoStep::Cancelled | IoStep::Input(None) => {
+                return Ok(LoginIoOutcome {
+                    exit: None,
+                    last_line,
+                });
+            }
+            IoStep::Input(Some(key)) => {
+                handle.write_stdin(format!("{key}\n").as_bytes()).await?;
+                submitted = Some(key);
+            }
+            IoStep::Chunk(None) => {
+                let exit = handle.wait().await?;
+                return Ok(LoginIoOutcome {
+                    exit: Some(exit),
+                    last_line,
+                });
+            }
+            IoStep::Chunk(Some(chunk)) => {
+                buf.extend_from_slice(&chunk.bytes);
+                for line in drain_lines(&mut buf) {
+                    if !line.is_empty()
+                        && submitted
+                            .as_deref()
+                            .is_none_or(|key| !line_echoes_value(&line, key))
+                    {
+                        last_line = Some(line);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Splits complete lines off an exec output buffer, ANSI-stripped and
+/// trimmed.
+fn drain_lines(buf: &mut Vec<u8>) -> Vec<String> {
+    let mut lines = Vec::new();
+    while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+        let line: Vec<u8> = buf.drain(..=pos).collect();
+        let line = String::from_utf8_lossy(&line);
+        let line = strip_ansi(line.trim());
+        lines.push(line.trim().to_owned());
+    }
+    lines
+}
+
+/// The verification URL on one banner line: the first `https://` token.
+fn verification_url(line: &str) -> Option<String> {
+    let at = line.find("https://")?;
+    let url = line[at..].split_whitespace().next()?;
+    Some(url.trim_end_matches(['.', ',', ')']).to_owned())
+}
+
+/// The one-time code on one banner line: the first `XXXX-XXXXX` token.
+fn device_code(line: &str) -> Option<String> {
+    line.split_whitespace()
+        .map(|token| token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-'))
+        .find(|token| is_device_code(token))
+        .map(str::to_owned)
+}
+
+/// Whether a token has the `XXXX-XXXXX` device-code shape: uppercase
+/// alphanumerics around one dash.
+fn is_device_code(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() == 10
+        && bytes.iter().enumerate().all(|(i, b)| match i {
+            4 => *b == b'-',
+            _ => b.is_ascii_uppercase() || b.is_ascii_digit(),
+        })
 }
 
 /// The credential fields of `auth.json`, and nothing else.

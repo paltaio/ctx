@@ -7,6 +7,7 @@
 
 use std::fmt;
 use std::future::Future;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -18,10 +19,14 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::egress::EgressPolicy;
 use crate::egress::proxy::EgressProxy;
 use crate::image::cache::BinaryCache;
-use crate::sandbox::{ExecHandle, SandboxDriver, SandboxError};
-use crate::wire::{Event, Log};
+use crate::sandbox::{
+    BindMount, ExecChunk, ExecHandle, MountMode, SandboxDriver, SandboxError, SandboxId,
+    SandboxSpec,
+};
+use crate::wire::{Event, Log, error_chain};
 
 pub mod claude;
 pub mod codex;
@@ -378,6 +383,167 @@ impl fmt::Debug for LoginEnv {
     }
 }
 
+/// Where a login flow's run dir mounts in the sandbox: the proxy
+/// socket's in-container home.
+const LOGIN_SOCK_MOUNT: &str = "/ctx/sock";
+
+/// Runs one login flow end to end: an egress listener scoped to the
+/// auth domains, a disposable sandbox with the profile and pinned
+/// binary mounted, the engine's login exec, and unconditional teardown
+/// of all three on every path - including a caller that drops this
+/// future mid-flight.
+pub(crate) async fn run_login_scaffold(
+    env: &LoginEnv,
+    engine: &str,
+    profile_mount: &str,
+    auth_domains: &[&str],
+    binary_dir: &Path,
+    profile_dir: &Path,
+    login_exec: impl AsyncFnOnce(&SandboxId) -> Result<Option<String>, EngineError>,
+) -> Result<Option<String>, EngineError> {
+    let flow = format!("login-{}", claude::uuid_v4());
+    let run_dir = env.state_dir.join("login").join(&flow);
+    tokio::fs::create_dir_all(&run_dir)
+        .await
+        .map_err(|e| failed(format!("cannot create {}: {e}", run_dir.display())))?;
+    // The production socket scheme: a world-connectable proxy socket
+    // confined by an owner-only run dir.
+    let _ = tokio::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).await;
+    let mut guard = FlowCleanup {
+        driver: Arc::clone(&env.driver),
+        proxy: Arc::clone(&env.proxy),
+        flow: flow.clone(),
+        run_dir: run_dir.clone(),
+        sandbox: None,
+        done: false,
+    };
+    let result = {
+        let guard = &mut guard;
+        async move {
+            let policy = EgressPolicy::new(auth_domains.iter().map(|d| (*d).to_owned()));
+            env.proxy
+                .serve_session(&flow, &run_dir, policy)
+                .await
+                .map_err(|e| failed(error_chain(&e)))?;
+            let mut spec = SandboxSpec::new(&env.image, &flow, "login");
+            spec.memory_mib = 512;
+            spec.extra_labels
+                .push(("ctx.login".to_owned(), engine.to_owned()));
+            spec.mounts = vec![
+                BindMount {
+                    host: profile_dir.to_owned(),
+                    container: profile_mount.to_owned(),
+                    mode: MountMode::ReadWrite,
+                },
+                BindMount {
+                    host: binary_dir.to_owned(),
+                    container: format!("/ctx/engine-bin/{engine}"),
+                    mode: MountMode::ReadOnly,
+                },
+                BindMount {
+                    host: run_dir.clone(),
+                    container: LOGIN_SOCK_MOUNT.to_owned(),
+                    mode: MountMode::ReadWrite,
+                },
+            ];
+            let id = env
+                .driver
+                .create(&spec)
+                .await
+                .map_err(|e| failed(error_chain(&e)))?;
+            guard.sandbox = Some(id.clone());
+            login_exec(&id).await
+        }
+    }
+    .await;
+    guard.settle().await;
+    result
+}
+
+/// A login flow's host footprint, torn down exactly once: the graceful
+/// path awaits [`FlowCleanup::settle`], and a future dropped mid-flight
+/// (an aborted driver task) is caught by `Drop`.
+struct FlowCleanup {
+    driver: Arc<dyn SandboxDriver>,
+    proxy: Arc<EgressProxy>,
+    flow: String,
+    run_dir: PathBuf,
+    sandbox: Option<SandboxId>,
+    done: bool,
+}
+
+impl FlowCleanup {
+    /// The inline teardown: destroys the sandbox, stops the egress
+    /// listener, and removes the run dir, so the flow's result is only
+    /// returned once its footprint is gone. Every step is idempotent,
+    /// so a settle cut off mid-way is finished by `Drop`.
+    async fn settle(mut self) {
+        if let Some(id) = self.sandbox.clone() {
+            let _ = self.driver.destroy(&id).await;
+            self.sandbox = None;
+        }
+        self.proxy.stop_session(&self.flow).await;
+        let _ = tokio::fs::remove_dir_all(&self.run_dir).await;
+        self.done = true;
+    }
+}
+
+impl Drop for FlowCleanup {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        // Synchronous so it survives task abort; the dir holds only the
+        // proxy socket.
+        let _ = std::fs::remove_dir_all(&self.run_dir);
+        let driver = Arc::clone(&self.driver);
+        let proxy = Arc::clone(&self.proxy);
+        let flow = std::mem::take(&mut self.flow);
+        let sandbox = self.sandbox.take();
+        // Detached by necessity: Drop cannot await. Outside a runtime
+        // the process is exiting, and login containers stay discoverable
+        // by their labels.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Some(id) = sandbox {
+                    let _ = driver.destroy(&id).await;
+                }
+                proxy.stop_session(&flow).await;
+            });
+        }
+    }
+}
+
+/// How a login process ended.
+pub(crate) struct LoginIoOutcome {
+    /// The exit code; `None` when the flow was cancelled mid-run.
+    pub(crate) exit: Option<i64>,
+    /// The last output line worth reporting: non-empty and free of
+    /// every submitted value.
+    pub(crate) last_line: Option<String>,
+}
+
+/// One step of a login interaction loop, decided by whichever side
+/// speaks first.
+pub(crate) enum IoStep {
+    Cancelled,
+    Input(Option<String>),
+    Chunk(Option<ExecChunk>),
+}
+
+/// Whether an output line echoes a submitted login value. The value is
+/// normalized for the comparison: a line counts as echoing it when it
+/// contains any nonempty trimmed line of the value, so a secret pasted
+/// with surrounding whitespace or embedded newlines still matches the
+/// line that echoes it back.
+pub(crate) fn line_echoes_value(line: &str, value: &str) -> bool {
+    value
+        .lines()
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .any(|part| line.contains(part))
+}
+
 /// What one login prompt relays to a human; the caller wraps it in the
 /// wire `login.prompt` envelope.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -472,6 +638,13 @@ pub(crate) fn unsupported(op: &str) -> EngineError {
     EngineError::Unsupported { op: op.to_owned() }
 }
 
+/// The [`EngineError::Failed`] with the given message.
+pub(crate) fn failed(message: impl Into<String>) -> EngineError {
+    EngineError::Failed {
+        message: message.into(),
+    }
+}
+
 /// Reads a credential file and parses only the shape `T`; `Ok(None)`
 /// means the file does not exist. Token values never leave the file,
 /// and the parse error is not propagated because serde messages can
@@ -543,4 +716,22 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     (yoe + era * 400 + i64::from(month <= 2), month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::line_echoes_value;
+
+    #[test]
+    fn line_echoes_value_normalizes_the_submitted_value() {
+        assert!(line_echoes_value("sk-key", "sk-key"));
+        assert!(line_echoes_value("sk-key", "  sk-key \n"));
+        assert!(line_echoes_value("prefix sk-key suffix", "sk-key"));
+        assert!(line_echoes_value(
+            "part-two echoed",
+            "part-one\n part-two \n"
+        ));
+        assert!(!line_echoes_value("Invalid API key", "sk-key"));
+        assert!(!line_echoes_value("anything", "  \n\t\n"));
+    }
 }
