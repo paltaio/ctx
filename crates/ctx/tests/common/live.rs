@@ -260,10 +260,18 @@ pub(crate) async fn build_test_image() {
 /// profile directory.
 pub(crate) async fn seed_state(engine: &LiveEngine) -> (tempfile::TempDir, PathBuf) {
     let state = tempfile::tempdir().unwrap();
-    let profile = profiles::ensure(state.path(), engine.id, "default").unwrap();
+    let profile_dir = seed_engine(state.path(), engine).await;
+    (state, profile_dir)
+}
+
+/// Seeds one engine's default profile, credentials, and pinned binary
+/// into an existing state dir, returning the profile directory; a
+/// cross-engine session seeds every engine it names this way.
+pub(crate) async fn seed_engine(state: &Path, engine: &LiveEngine) -> PathBuf {
+    let profile = profiles::ensure(state, engine.id, "default").unwrap();
     seed_credentials(&engine.login, &profile.dir);
-    seed_engine_cache(state.path(), engine.id, engine.pin).await;
-    (state, profile.dir)
+    seed_engine_cache(state, engine.id, engine.pin).await;
+    profile.dir
 }
 
 /// Restricts the run dir to its owner and binds the session's egress

@@ -1,13 +1,18 @@
-//! Live Milestone 1 demo, ignored by default: a claude root agent spawns
-//! a second claude agent through `ctx spawn`, both write the shared
-//! workspace file and one advisory lock conflict is observed, `ctx ask`
-//! round-trips twice (one answer inside the blocking window, one after a
-//! detach), and the session ends with a schema-validated `ctx result`.
-//! The same flow runs twice: once through the public crate API, once
-//! through a JSONL wire client against the real `ctx serve` binary.
+//! Live Milestone 1 demo, ignored by default: a root agent spawns a
+//! second agent of the same engine through `ctx spawn`, both write the
+//! shared workspace file and one advisory lock conflict is observed,
+//! `ctx ask` round-trips twice (one answer inside the blocking window,
+//! one after a detach), and the session ends with a schema-validated
+//! `ctx result`. The claude demo runs twice - once through the public
+//! crate API, once through a JSONL wire client against the real
+//! `ctx serve` binary - and the codex demo re-runs the same narrative
+//! through the crate API, phrased for codex's native tool names. A
+//! fourth test crosses engines: a claude root spawns a codex child and
+//! reads the file it wrote into the shared workspace.
 //!
-//! Run explicitly (needs a logged-in host claude and the sandbox image
-//! build context):
+//! Run explicitly (needs a logged-in host claude, a logged-in host
+//! codex - `CODEX_HOME` is honored - and the sandbox image build
+//! context):
 //! `cargo test -p ctx --test milestone_live -- --ignored --test-threads 1`
 //!
 //! The tests build only the dedicated `ctx-sandbox-test:latest` tag and
@@ -63,7 +68,7 @@ mod common_shim;
 #[path = "common/wire.rs"]
 mod common_wire;
 use common_image::TEST_TAG;
-use common_live::{LiveEngine, build_test_image, seed_state};
+use common_live::{LiveEngine, build_test_image, seed_engine, seed_state};
 use common_wire::{connect, send_req};
 
 const ANSWER_ONE: &str = "ember-falcon-42";
@@ -71,36 +76,123 @@ const ANSWER_TWO: &str = "granite-otter-7";
 const SHARED_PATH: &str = "/workspace/shared.txt";
 
 /// How long one narrative stage may take; each stage is at most a couple
-/// of haiku turns.
+/// of cheap-model turns.
 const STAGE_WAIT: Duration = Duration::from_mins(5);
 
-const ROOT_PROMPT: &str = "\
-You drive a scripted integration run. Follow the numbered steps exactly and in order. \
-Run each ctx command as its own separate Bash tool call and wait for its output before \
-the next step. Never run `ctx wait`.\n\
-\n\
-1. Use your Write tool to create the file /workspace/shared.txt containing exactly this \
-single line: root-was-here\n\
-2. Use your Bash tool to run exactly: ctx ask \"What is the first codeword?\"\n\
-The command prints the first codeword; remember it.\n\
-3. Use your Bash tool to run the following command, after replacing FIRST with the first \
-codeword from step 2:\n\
-ctx spawn --engine claude --model haiku --prompt \"First use your Read tool to read \
-/workspace/shared.txt, then use your Edit tool to replace root-was-here with FIRST in that \
-file. Then stop working. If any further message arrives later, reply with only the word \
-acknowledged and run no tools.\"\n\
-4. End your turn with the single word: spawned\n\
-\n\
-Handle every later message by its content:\n\
-- A message about an advisory lock conflict: reply with only the word noted; run no tools.\n\
-- A message starting with \"Agent a2 completed\": use your Bash tool to run exactly: \
-ctx ask \"What is the second codeword?\" --block 5\n\
-If it prints a detach notice, end your turn with the single word: waiting\n\
-- A message starting with \"Answer to question\": the text after the colon is the second \
-codeword. Use your Bash tool to run the following command, after replacing FIRST and SECOND \
-with the first and second codewords:\n\
-echo '{\"first_codeword\":\"FIRST\",\"second_codeword\":\"SECOND\",\"child_done\":true}' | ctx result\n\
-Then end your turn with the single word: done\n";
+/// The engine-specific strings the shared demo is assembled from: every
+/// engine runs the same numbered narrative, phrased for its native tool
+/// names and pinning its cheap model (and, for codex, low effort) on
+/// both the root and the spawned child.
+struct Demo {
+    engine: &'static str,
+    model: &'static str,
+    effort: Option<&'static str>,
+    /// The engine's file-creation tool, as the prompt names it.
+    write_tool: &'static str,
+    /// The engine's shell tool, as the prompt names it.
+    shell_tool: &'static str,
+    /// The child's whole prompt, phrased for the engine's tools; the
+    /// root replaces FIRST with the delivered codeword.
+    child_prompt: &'static str,
+}
+
+impl Demo {
+    fn claude() -> Self {
+        Self {
+            engine: "claude",
+            model: "haiku",
+            effort: None,
+            write_tool: "Write tool",
+            shell_tool: "Bash tool",
+            child_prompt: "First use your Read tool to read /workspace/shared.txt, then use \
+                your Edit tool to replace root-was-here with FIRST in that file. Then stop \
+                working. If any further message arrives later, reply with only the word \
+                acknowledged and run no tools.",
+        }
+    }
+
+    fn codex() -> Self {
+        Self {
+            engine: "codex",
+            model: "gpt-5.4-mini",
+            effort: Some("low"),
+            write_tool: "apply_patch tool",
+            shell_tool: "shell tool",
+            child_prompt: "First read /workspace/shared.txt, then use your apply_patch tool \
+                to replace root-was-here with FIRST in that file. Then stop working. If any \
+                further message arrives later, reply with only the word acknowledged and run \
+                no tools.",
+        }
+    }
+
+    fn live(&self) -> LiveEngine {
+        match self.engine {
+            "claude" => LiveEngine::claude(),
+            _ => LiveEngine::codex(),
+        }
+    }
+
+    /// The spawn flags the root is told to pass, pinning the child's
+    /// engine, model, and effort.
+    fn spawn_flags(&self) -> String {
+        match self.effort {
+            Some(effort) => format!(
+                "--engine {} --model {} --effort {effort}",
+                self.engine, self.model
+            ),
+            None => format!("--engine {} --model {}", self.engine, self.model),
+        }
+    }
+
+    fn root_prompt(&self) -> String {
+        let Self {
+            write_tool,
+            shell_tool,
+            child_prompt,
+            ..
+        } = self;
+        format!(
+            "You drive a scripted integration run. Follow the numbered steps exactly and in \
+             order. Run each ctx command as its own separate {shell_tool} call and wait for \
+             its output before the next step. Never run `ctx wait`.\n\
+             \n\
+             1. Use your {write_tool} to create the file /workspace/shared.txt containing \
+             exactly this single line: root-was-here\n\
+             2. Use your {shell_tool} to run exactly: ctx ask \"What is the first codeword?\"\n\
+             The command prints the first codeword; remember it.\n\
+             3. Use your {shell_tool} to run the following command, after replacing FIRST \
+             with the first codeword from step 2:\n\
+             ctx spawn {flags} --prompt \"{child_prompt}\"\n\
+             4. End your turn with the single word: spawned\n\
+             \n\
+             Handle every later message by its content:\n\
+             - A message about an advisory lock conflict: reply with only the word noted; \
+             run no tools.\n\
+             - A message starting with \"Agent a2 completed\": use your {shell_tool} to run \
+             exactly: ctx ask \"What is the second codeword?\" --block 5\n\
+             If it prints a detach notice, end your turn with the single word: waiting\n\
+             - A message starting with \"Answer to question\": the text after the colon is \
+             the second codeword. Use your {shell_tool} to run the following command, after \
+             replacing FIRST and SECOND with the first and second codewords:\n\
+             echo '{{\"first_codeword\":\"FIRST\",\"second_codeword\":\"SECOND\",\
+             \"child_done\":true}}' | ctx result\n\
+             Then end your turn with the single word: done\n",
+            flags = self.spawn_flags(),
+        )
+    }
+
+    fn spec(&self) -> SessionSpec {
+        SessionSpec {
+            engine: self.engine.to_owned(),
+            model: Some(self.model.to_owned()),
+            effort: self.effort.map(str::to_owned),
+            prompt: self.root_prompt(),
+            profiles: BTreeMap::from([(self.engine.to_owned(), "default".to_owned())]),
+            result_schema: Some(result_schema()),
+            ..SessionSpec::default()
+        }
+    }
+}
 
 fn result_schema() -> Value {
     json!({
@@ -113,18 +205,6 @@ fn result_schema() -> Value {
         "required": ["first_codeword", "second_codeword", "child_done"],
         "additionalProperties": false,
     })
-}
-
-fn session_spec() -> SessionSpec {
-    SessionSpec {
-        engine: "claude".to_owned(),
-        model: Some("haiku".to_owned()),
-        effort: None,
-        prompt: ROOT_PROMPT.to_owned(),
-        profiles: BTreeMap::from([("claude".to_owned(), "default".to_owned())]),
-        result_schema: Some(result_schema()),
-        ..SessionSpec::default()
-    }
 }
 
 /// One way of consuming a session's events and answering its questions:
@@ -195,25 +275,101 @@ fn question_about(event: &Event, needle: &str) -> Option<QuestionAsked> {
     }
 }
 
-/// Drives the whole milestone narrative over one flow and returns the
-/// session result.
-async fn run_milestone(flow: &mut impl Flow) -> SessionResult {
-    let mut cursor = Cursor::default();
-    let root = expect(flow, &mut cursor, "the root agent start", |e| match e {
-        Event::AgentStarted(a) if a.agent_id == "a1" => Some(a.clone()),
+/// Consumes events until the agent's start and asserts its identity:
+/// parentage, depth, and the demo's engine and model.
+async fn expect_agent_started(
+    flow: &mut impl Flow,
+    cursor: &mut Cursor,
+    demo: &Demo,
+    agent_id: &str,
+    parent_id: Option<&str>,
+    depth: u32,
+) {
+    let what = format!("the {agent_id} agent start");
+    let started = expect(flow, cursor, &what, |e| match e {
+        Event::AgentStarted(a) if a.agent_id == agent_id => Some(a.clone()),
         _ => None,
     })
     .await;
     assert_eq!(
-        root,
+        started,
         AgentStarted {
-            agent_id: "a1".to_owned(),
-            parent_id: None,
-            engine: "claude".to_owned(),
-            model: "haiku".to_owned(),
-            depth: 0,
+            agent_id: agent_id.to_owned(),
+            parent_id: parent_id.map(str::to_owned),
+            engine: demo.engine.to_owned(),
+            model: demo.model.to_owned(),
+            depth,
         }
     );
+}
+
+/// The two observations proving one spawn: the root's `ctx spawn`
+/// command and the child's start.
+enum SpawnObs {
+    Command(String),
+    Child(AgentStarted),
+}
+
+/// Consumes events until both the root's `ctx spawn` command and the
+/// child agent's start are seen, then asserts the demo's pins on both.
+/// The pair arrives in either order: claude announces the tool call
+/// before the command runs, while codex reports a command item only
+/// once the command finished, after the spawn took effect.
+async fn expect_spawn(flow: &mut impl Flow, cursor: &mut Cursor, demo: &Demo) {
+    let mut spawn_command = None;
+    let mut child = None;
+    while spawn_command.is_none() || child.is_none() {
+        let seen = expect(
+            flow,
+            cursor,
+            "the spawn command and the child start",
+            |e| match e {
+                Event::ToolStarted(t) if t.tool == "bash" => t.args["command"]
+                    .as_str()
+                    .filter(|c| c.contains("ctx spawn"))
+                    .map(|c| SpawnObs::Command(c.to_owned())),
+                Event::AgentStarted(a) if a.agent_id == "a2" => Some(SpawnObs::Child(a.clone())),
+                _ => None,
+            },
+        )
+        .await;
+        match seen {
+            SpawnObs::Command(command) => spawn_command = Some(command),
+            SpawnObs::Child(started) => child = Some(started),
+        }
+    }
+    let spawn_command = spawn_command.unwrap();
+    assert!(
+        spawn_command.contains(ANSWER_ONE),
+        "the in-window answer reaches the root mid-turn: {spawn_command}"
+    );
+    assert!(
+        spawn_command.contains(&format!("--model {}", demo.model)),
+        "the spawn pins the cheap model: {spawn_command}"
+    );
+    if let Some(effort) = demo.effort {
+        assert!(
+            spawn_command.contains(&format!("--effort {effort}")),
+            "the spawn pins the effort: {spawn_command}"
+        );
+    }
+    assert_eq!(
+        child.unwrap(),
+        AgentStarted {
+            agent_id: "a2".to_owned(),
+            parent_id: Some("a1".to_owned()),
+            engine: demo.engine.to_owned(),
+            model: demo.model.to_owned(),
+            depth: 1,
+        }
+    );
+}
+
+/// Drives the whole milestone narrative over one flow and returns the
+/// session result.
+async fn run_milestone(flow: &mut impl Flow, demo: &Demo) -> SessionResult {
+    let mut cursor = Cursor::default();
+    expect_agent_started(flow, &mut cursor, demo, "a1", None, 0).await;
 
     // Ask one: answered inside the blocking window, so the root reads the
     // answer from the helper's stdout mid-turn.
@@ -227,38 +383,7 @@ async fn run_milestone(flow: &mut impl Flow) -> SessionResult {
 
     // The spawn command carries the delivered answer: proof the blocking
     // ask round-tripped inside the same turn.
-    let spawn_command = expect(flow, &mut cursor, "the spawn command", |e| match e {
-        Event::ToolStarted(t) if t.tool == "bash" => t.args["command"]
-            .as_str()
-            .filter(|c| c.contains("ctx spawn"))
-            .map(str::to_owned),
-        _ => None,
-    })
-    .await;
-    assert!(
-        spawn_command.contains(ANSWER_ONE),
-        "the in-window answer reaches the root mid-turn: {spawn_command}"
-    );
-    assert!(
-        spawn_command.contains("--model haiku"),
-        "the spawn pins haiku: {spawn_command}"
-    );
-
-    let child = expect(flow, &mut cursor, "the child agent start", |e| match e {
-        Event::AgentStarted(a) if a.agent_id == "a2" => Some(a.clone()),
-        _ => None,
-    })
-    .await;
-    assert_eq!(
-        child,
-        AgentStarted {
-            agent_id: "a2".to_owned(),
-            parent_id: Some("a1".to_owned()),
-            engine: "claude".to_owned(),
-            model: "haiku".to_owned(),
-            depth: 1,
-        }
-    );
+    expect_spawn(flow, &mut cursor, demo).await;
 
     // The child edits the file the root wrote: one observed lock conflict.
     let conflict = expect(flow, &mut cursor, "the lock conflict", |e| match e {
@@ -312,7 +437,22 @@ async fn run_milestone(flow: &mut impl Flow) -> SessionResult {
         state_change(e, SessionState::Completed)
     })
     .await;
+    print_usage(&cursor.seen);
     result
+}
+
+/// Sums the engine-reported usage events consumed so far and prints the
+/// totals to the test log.
+fn print_usage(seen: &[Event]) {
+    let mut input = 0u64;
+    let mut output = 0u64;
+    for event in seen {
+        if let Event::Usage(u) = event {
+            input += u.input_tokens;
+            output += u.output_tokens;
+        }
+    }
+    eprintln!("live usage: {input} in / {output} out tokens");
 }
 
 /// Asserts the schema-validated result carries both delivered answers.
@@ -372,30 +512,37 @@ impl Flow for CrateFlow {
     }
 }
 
-#[tokio::test]
-#[ignore = "requires the local docker daemon and claude credentials"]
-async fn milestone_via_crate() {
-    build_test_image().await;
-    let (state, _profile_dir) = seed_state(&LiveEngine::claude()).await;
-    let config = Config {
-        state_dir: state.path().to_owned(),
+fn test_config(state: &Path) -> Config {
+    Config {
+        state_dir: state.to_owned(),
         sandbox: SandboxConfig {
             image: TEST_TAG.to_owned(),
             ..SandboxConfig::default()
         },
         ..Config::default()
-    };
-    let ctx = Ctx::builder().config(config).build().await.unwrap();
-    let sess = ctx.create_session(session_spec()).await.unwrap();
+    }
+}
+
+/// Runs the whole milestone narrative on one engine through the public
+/// crate API.
+async fn milestone_crate(demo: &Demo) {
+    build_test_image().await;
+    let (state, _profile_dir) = seed_state(&demo.live()).await;
+    let ctx = Ctx::builder()
+        .config(test_config(state.path()))
+        .build()
+        .await
+        .unwrap();
+    let sess = ctx.create_session(demo.spec()).await.unwrap();
     let sid = sess.id().to_owned();
-    eprintln!("crate session {sid} created");
+    eprintln!("crate session {sid} created on {}", demo.engine);
 
     let mut flow = CrateFlow {
         sess: sess.clone(),
         stream: sess.events(),
     };
     let outcome = AssertUnwindSafe(async {
-        let result = run_milestone(&mut flow).await;
+        let result = run_milestone(&mut flow, demo).await;
         assert_result(&result);
         assert_shared_file(state.path(), &sid);
     })
@@ -407,6 +554,18 @@ async fn milestone_via_crate() {
         std::panic::resume_unwind(panic);
     }
     killed.expect("the session sandbox should be destroyed");
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon and claude credentials"]
+async fn milestone_via_crate() {
+    milestone_crate(&Demo::claude()).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon and codex credentials"]
+async fn milestone_codex_via_crate() {
+    milestone_crate(&Demo::codex()).await;
 }
 
 type Client = common_wire::Client<UnixStream>;
@@ -609,12 +768,13 @@ async fn milestone_via_wire() {
         .unwrap();
     wait_for_socket(&socket, &mut daemon).await;
 
+    let demo = Demo::claude();
     let mut client = connect(&socket).await;
     hello(&mut client).await;
     let res = request(
         &mut client,
         "c1",
-        &Request::SessionCreate(Box::new(session_spec())),
+        &Request::SessionCreate(Box::new(demo.spec())),
     )
     .await;
     assert!(res.ok, "create failed: {res:?}");
@@ -627,7 +787,7 @@ async fn milestone_via_wire() {
         next_req: 0,
     };
     let outcome = AssertUnwindSafe(async {
-        let result = run_milestone(&mut flow).await;
+        let result = run_milestone(&mut flow, &demo).await;
         assert_result(&result);
         assert_shared_file(state.path(), &sid);
         assert_attach_backfill(&socket, &sid).await;
@@ -656,4 +816,139 @@ async fn milestone_via_wire() {
         status.success(),
         "the daemon should exit cleanly: {status:?}"
     );
+}
+
+const CROSS_LINE: &str = "codex-crossed-over";
+const CROSS_PATH: &str = "/workspace/from-codex.txt";
+
+const CROSS_PROMPT: &str = "\
+You drive a scripted integration run. Follow the numbered steps exactly and in order. Run \
+each ctx command as its own separate Bash tool call and wait for its output before the \
+next step. Never run `ctx wait`.\n\
+\n\
+1. Use your Bash tool to run exactly: ctx spawn --engine codex --model gpt-5.4-mini \
+--effort low --prompt \"Create the file /workspace/from-codex.txt and then stop working. \
+The file's single line must be exactly: codex-crossed-over\"\n\
+2. End your turn with the single word: spawned\n\
+\n\
+When a message starting with \"Agent a2 completed\" arrives: use your Read tool to read \
+/workspace/from-codex.txt, then use your Bash tool to run the following command, after \
+replacing LINE with that file's single line of text:\n\
+echo '{\"child_line\":\"LINE\"}' | ctx result\n\
+Then end your turn with the single word: done\n";
+
+fn cross_spec() -> SessionSpec {
+    SessionSpec {
+        engine: "claude".to_owned(),
+        model: Some("haiku".to_owned()),
+        effort: None,
+        prompt: CROSS_PROMPT.to_owned(),
+        profiles: BTreeMap::from([
+            ("claude".to_owned(), "default".to_owned()),
+            ("codex".to_owned(), "default".to_owned()),
+        ]),
+        result_schema: Some(json!({
+            "type": "object",
+            "properties": {"child_line": {"type": "string"}},
+            "required": ["child_line"],
+            "additionalProperties": false,
+        })),
+        ..SessionSpec::default()
+    }
+}
+
+/// Drives the cross-engine narrative - a claude root spawns a codex
+/// child into the shared workspace - and returns the session result.
+async fn run_cross_engine(flow: &mut impl Flow) -> SessionResult {
+    let mut cursor = Cursor::default();
+    expect_agent_started(flow, &mut cursor, &Demo::claude(), "a1", None, 0).await;
+
+    let spawn_command = expect(flow, &mut cursor, "the spawn command", |e| match e {
+        Event::ToolStarted(t) if t.tool == "bash" => t.args["command"]
+            .as_str()
+            .filter(|c| c.contains("ctx spawn"))
+            .map(str::to_owned),
+        _ => None,
+    })
+    .await;
+    for flag in ["--engine codex", "--model gpt-5.4-mini", "--effort low"] {
+        assert!(
+            spawn_command.contains(flag),
+            "the spawn pins the codex child with {flag}: {spawn_command}"
+        );
+    }
+
+    expect_agent_started(flow, &mut cursor, &Demo::codex(), "a2", Some("a1"), 1).await;
+
+    let finished = expect(flow, &mut cursor, "the child finish", |e| match e {
+        Event::AgentFinished(f) if f.agent_id == "a2" => Some(f.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(finished.status, AgentStatus::Completed, "{finished:?}");
+
+    let result = expect(flow, &mut cursor, "the session result", |e| match e {
+        Event::SessionResult(r) => Some(r.clone()),
+        _ => None,
+    })
+    .await;
+    expect(flow, &mut cursor, "the completed session", |e| {
+        state_change(e, SessionState::Completed)
+    })
+    .await;
+    print_usage(&cursor.seen);
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon plus claude and codex credentials"]
+async fn cross_engine_spawn_via_crate() {
+    build_test_image().await;
+    let (state, _claude_profile) = seed_state(&LiveEngine::claude()).await;
+    seed_engine(state.path(), &LiveEngine::codex()).await;
+    let ctx = Ctx::builder()
+        .config(test_config(state.path()))
+        .build()
+        .await
+        .unwrap();
+    let sess = ctx.create_session(cross_spec()).await.unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("cross-engine session {sid} created");
+
+    let mut flow = CrateFlow {
+        sess: sess.clone(),
+        stream: sess.events(),
+    };
+    let outcome = AssertUnwindSafe(async {
+        let result = run_cross_engine(&mut flow).await;
+        let structured = result
+            .structured
+            .as_ref()
+            .expect("the result validated against the schema");
+        let line = structured["child_line"].as_str().unwrap();
+        assert!(
+            line.contains(CROSS_LINE),
+            "the root read the codex child's file back: {line:?}"
+        );
+        let host_path = state
+            .path()
+            .join("sessions")
+            .join(&sid)
+            .join("workspace/from-codex.txt");
+        let content =
+            std::fs::read_to_string(&host_path).expect("the child's file lands on the host");
+        assert!(
+            content.contains(CROSS_LINE),
+            "the codex child wrote the shared workspace at {CROSS_PATH}: {content:?}"
+        );
+        eprintln!("cross-engine result: {structured}");
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
 }
