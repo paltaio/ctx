@@ -98,11 +98,35 @@ const CLAUDE_SHADOW: &[ShadowEntry] = &[
     file(".last-cleanup"),
 ];
 
+/// Everything codex writes under `CODEX_HOME` besides the profile-owned
+/// credential artifacts (`auth.json`, `models_cache.json`,
+/// `installation_id`).
+///
+/// The sqlite `-wal`/`-shm` sidecars need no entries: sqlite resolves
+/// the main db symlink and creates its journals next to the resolved
+/// file, so shadowing the main db is sufficient. The sqlite basenames
+/// carry a schema-version suffix tied to codex 0.144.0; a codex version
+/// bump must re-verify these names.
+const CODEX_SHADOW: &[ShadowEntry] = &[
+    dir("sessions"),
+    dir("shell_snapshots"),
+    dir("skills"),
+    dir("log"),
+    dir("tmp"),
+    file("config.toml"),
+    file("AGENTS.md"),
+    file("state_5.sqlite"),
+    file("goals_1.sqlite"),
+    file("logs_2.sqlite"),
+    file("memories_1.sqlite"),
+];
+
 /// The engine-home entries redirected into session-owned state; empty
 /// for engines with no shadow scheme.
 pub fn shadow_entries(engine: &str) -> &'static [ShadowEntry] {
     match engine {
         "claude" => CLAUDE_SHADOW,
+        "codex" => CODEX_SHADOW,
         _ => &[],
     }
 }

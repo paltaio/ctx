@@ -24,13 +24,24 @@ const CLAUDE_DIRS: &[&str] = &[
 ];
 const CLAUDE_FILES: &[&str] = &["history.jsonl", ".last-cleanup"];
 
-fn assert_shadow_link(profile_dir: &Path, entry: &str) {
+/// The engine-home entries codex redirects into session-owned state.
+const CODEX_DIRS: &[&str] = &["sessions", "shell_snapshots", "skills", "log", "tmp"];
+const CODEX_FILES: &[&str] = &[
+    "config.toml",
+    "AGENTS.md",
+    "state_5.sqlite",
+    "goals_1.sqlite",
+    "logs_2.sqlite",
+    "memories_1.sqlite",
+];
+
+fn assert_shadow_link(profile_dir: &Path, engine: &str, entry: &str) {
     let link = profile_dir.join(entry);
     let meta = fs::symlink_metadata(&link).unwrap();
     assert!(meta.file_type().is_symlink(), "{entry} should be a symlink");
     assert_eq!(
         fs::read_link(&link).unwrap(),
-        PathBuf::from("/ctx/engine/claude").join(entry),
+        PathBuf::from("/ctx/engine").join(engine).join(entry),
         "{entry} should target the container-absolute engine state"
     );
 }
@@ -46,8 +57,23 @@ fn ensure_plants_the_claude_shadow_home() {
     assert_eq!(mode & 0o777, 0o700);
 
     for entry in CLAUDE_DIRS.iter().chain(CLAUDE_FILES) {
-        assert_shadow_link(&profile.dir, entry);
+        assert_shadow_link(&profile.dir, "claude", entry);
     }
+}
+
+#[test]
+fn ensure_plants_the_codex_shadow_home() {
+    let tmp = TempDir::new().unwrap();
+    let profile = profiles::ensure(tmp.path(), "codex", "work").unwrap();
+
+    assert_eq!(profile.dir, tmp.path().join("profiles/codex/work"));
+    for entry in CODEX_DIRS.iter().chain(CODEX_FILES) {
+        assert_shadow_link(&profile.dir, "codex", entry);
+    }
+    // auth.json, models_cache.json, and installation_id stay real
+    // profile-owned files, never symlinked.
+    let planted = fs::read_dir(&profile.dir).unwrap().count();
+    assert_eq!(planted, CODEX_DIRS.len() + CODEX_FILES.len());
 }
 
 #[test]
@@ -62,7 +88,7 @@ fn ensure_is_idempotent_and_retargets_a_stray_symlink() {
     let again = profiles::ensure(tmp.path(), "claude", "default").unwrap();
     assert_eq!(again, profile);
     for entry in CLAUDE_DIRS.iter().chain(CLAUDE_FILES) {
-        assert_shadow_link(&profile.dir, entry);
+        assert_shadow_link(&profile.dir, "claude", entry);
     }
 }
 
@@ -86,7 +112,7 @@ fn ensure_refuses_a_real_path_where_a_shadow_link_belongs() {
 #[test]
 fn an_unknown_engine_gets_no_symlinks() {
     let tmp = TempDir::new().unwrap();
-    let profile = profiles::ensure(tmp.path(), "codex", "work").unwrap();
+    let profile = profiles::ensure(tmp.path(), "fake", "work").unwrap();
     assert_eq!(fs::read_dir(&profile.dir).unwrap().count(), 0);
 }
 
@@ -231,7 +257,10 @@ fn session_creation_pre_creates_the_shadow_target_dirs() {
             engine: "claude".into(),
             model: Some("haiku".into()),
             prompt: "count the machines".into(),
-            profiles: BTreeMap::from([("claude".into(), "default".into())]),
+            profiles: BTreeMap::from([
+                ("claude".into(), "default".into()),
+                ("codex".into(), "work".into()),
+            ]),
             workspace: None,
             caps: None,
             policies: None,
@@ -247,12 +276,14 @@ fn session_creation_pre_creates_the_shadow_target_dirs() {
     };
     store.create_session("s1", &meta).unwrap();
 
-    let engine_dir = tmp.path().join("sessions/s1/engine/claude");
-    for entry in profiles::shadow_entries("claude") {
-        let path = engine_dir.join(entry.name);
-        match entry.kind {
-            ShadowKind::Dir => assert!(path.is_dir(), "{} should be a real dir", entry.name),
-            ShadowKind::File => assert!(!path.exists(), "{} needs no target", entry.name),
+    for engine in ["claude", "codex"] {
+        let engine_dir = tmp.path().join("sessions/s1/engine").join(engine);
+        for entry in profiles::shadow_entries(engine) {
+            let path = engine_dir.join(entry.name);
+            match entry.kind {
+                ShadowKind::Dir => assert!(path.is_dir(), "{} should be a real dir", entry.name),
+                ShadowKind::File => assert!(!path.exists(), "{} needs no target", entry.name),
+            }
         }
     }
 }
