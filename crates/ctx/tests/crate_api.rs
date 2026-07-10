@@ -198,13 +198,13 @@ async fn an_external_workspace_rides_the_mount_table() {
     );
 }
 
-/// Seeds a valid cache entry for a claude version: sidecar plus a fake
+/// Seeds a valid cache entry for an engine version: sidecar plus a fake
 /// binary whose size matches the record, so no real fetch runs.
-fn seed_cache_entry(state: &Path, version: &str) {
-    let dir = state.join("image/bin/claude").join(version);
+fn seed_engine_cache(state: &Path, engine: &str, version: &str) {
+    let dir = state.join("image/bin").join(engine).join(version);
     std::fs::create_dir_all(&dir).unwrap();
     let binary = format!("#!/bin/sh\necho {version}\n");
-    std::fs::write(dir.join("claude"), &binary).unwrap();
+    std::fs::write(dir.join(engine), &binary).unwrap();
     std::fs::write(
         dir.join("meta.json"),
         format!(
@@ -213,6 +213,10 @@ fn seed_cache_entry(state: &Path, version: &str) {
         ),
     )
     .unwrap();
+}
+
+fn seed_cache_entry(state: &Path, version: &str) {
+    seed_engine_cache(state, "claude", version);
 }
 
 /// A spec on the fake engine whose profiles also name claude, so the
@@ -530,6 +534,251 @@ async fn kill_drops_crate_registered_tool_handlers() {
     // released as soon as the call returns.
     sess.kill().await.unwrap();
     assert_eq!(Arc::strong_count(&marker), 1);
+}
+
+/// A spec on the built-in codex engine.
+fn codex_spec(prompt: &str, model: Option<&str>) -> SessionSpec {
+    SessionSpec {
+        engine: "codex".to_owned(),
+        model: model.map(str::to_owned),
+        prompt: prompt.to_owned(),
+        profiles: BTreeMap::from([("codex".to_owned(), "default".to_owned())]),
+        ..SessionSpec::default()
+    }
+}
+
+/// A config pinning codex to a seeded cache entry, with an optional
+/// default model.
+fn codex_config(dir: &Path, default_model: Option<&str>) -> Config {
+    seed_engine_cache(dir, "codex", "7.7.7");
+    let mut config = config(dir);
+    config.engines.insert(
+        "codex".to_owned(),
+        ctx::config::EngineConfig {
+            default_model: default_model.map(str::to_owned),
+            version: Some("7.7.7".to_owned()),
+            ..ctx::config::EngineConfig::default()
+        },
+    );
+    config
+}
+
+async fn build_codex_ctx(config: Config, driver: &Arc<FakeDriver>) -> Ctx {
+    Ctx::builder()
+        .config(config)
+        .driver(Arc::clone(driver) as Arc<dyn SandboxDriver>)
+        .build()
+        .await
+        .unwrap()
+}
+
+/// The root `agent.started` event, carrying the resolved engine and
+/// model.
+async fn root_started(sess: &ctx::Session) -> ctx::wire::AgentStarted {
+    let mut events = sess.events();
+    wait_event(&mut events, |e| match e {
+        Event::AgentStarted(a) if a.agent_id == "a1" => Some(a),
+        _ => None,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn codex_sessions_resolve_the_configured_default_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    let ctx = build_codex_ctx(codex_config(dir.path(), Some("gpt-5.5-codex")), &driver).await;
+
+    let sess = ctx
+        .create_session(codex_spec("use the default", None))
+        .await
+        .unwrap();
+    let started = root_started(&sess).await;
+    assert_eq!(started.engine, "codex");
+    assert_eq!(started.model, "gpt-5.5-codex");
+
+    // An explicit model beats the configured default.
+    let sess = ctx
+        .create_session(codex_spec("override the model", Some("gpt-6-codex")))
+        .await
+        .unwrap();
+    assert_eq!(root_started(&sess).await.model, "gpt-6-codex");
+}
+
+#[tokio::test]
+async fn a_codex_session_without_any_model_fails_as_no_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    // No [engines.codex] table: nothing configures a default model.
+    let ctx = build_codex_ctx(config(dir.path()), &driver).await;
+
+    let err = ctx
+        .create_session(codex_spec("no model anywhere", None))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            &err,
+            CtxError::Session(SessionError::NoModel { engine }) if engine == "codex"
+        ),
+        "got {err}"
+    );
+
+    // The same clean refusal claude produces.
+    let claude = SessionSpec {
+        engine: "claude".to_owned(),
+        model: None,
+        prompt: "no model anywhere".to_owned(),
+        profiles: BTreeMap::from([("claude".to_owned(), "default".to_owned())]),
+        ..SessionSpec::default()
+    };
+    let err = ctx.create_session(claude).await.err().unwrap();
+    assert!(
+        matches!(
+            &err,
+            CtxError::Session(SessionError::NoModel { engine }) if engine == "claude"
+        ),
+        "got {err}"
+    );
+}
+
+#[tokio::test]
+async fn codex_session_files_land_at_creation_and_rewrite_on_tool_register() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    let ctx = build_codex_ctx(codex_config(dir.path(), Some("gpt-5.5-codex")), &driver).await;
+
+    let mut spec = codex_spec("write your home files", None);
+    spec.caps = Some(ctx::wire::Caps {
+        max_depth: 2,
+        max_live_agents: 4,
+        max_total_spawns: 7,
+        ..ctx::wire::Caps::default()
+    });
+    spec.result_schema = Some(json!({"type": "object"}));
+    let sess = ctx.create_session(spec).await.unwrap();
+    root_started(&sess).await;
+
+    let engine_dir = dir
+        .path()
+        .join("sessions")
+        .join(sess.id())
+        .join("engine/codex");
+    assert_eq!(
+        std::fs::read_to_string(engine_dir.join("config.toml")).unwrap(),
+        "web_search = \"cached\"\n"
+    );
+    let agents = std::fs::read_to_string(engine_dir.join("AGENTS.md")).unwrap();
+    assert!(
+        agents.contains("Session caps: 7 total spawns, 4 live agent slots, max depth 2"),
+        "the static prologue carries the configured caps, got:\n{agents}"
+    );
+    assert!(agents.contains("engines available: codex"));
+    assert!(
+        agents.contains("Only the root agent's `ctx result` is accepted."),
+        "the result contract is scoped to the root agent, got:\n{agents}"
+    );
+    assert!(
+        !agents.contains("Remaining caps"),
+        "no per-agent counters may leak into the static prologue"
+    );
+
+    // Registering a tool replaces the session's callback tool list, a
+    // session-level prologue input: the files rewrite in place.
+    sess.register_tool(
+        ToolSpec {
+            name: "lookup".to_owned(),
+            description: "echoes its arguments".to_owned(),
+            json_schema: json!({"type": "object"}),
+            ask_first: None,
+        },
+        |args: Value| async move { Ok(args) },
+    )
+    .await
+    .unwrap();
+    let agents = std::fs::read_to_string(engine_dir.join("AGENTS.md")).unwrap();
+    assert!(
+        agents.contains("- lookup: echoes its arguments"),
+        "the rewrite must list the registered tool, got:\n{agents}"
+    );
+    // The rewrite is atomic: no temp file remains.
+    let leftovers: Vec<PathBuf> = std::fs::read_dir(&engine_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "tmp"))
+        .collect();
+    assert_eq!(leftovers, Vec::<PathBuf>::new());
+
+    // Tool registrations live only in the running process; a fresh core
+    // adopting the stored session rewrites the files from its empty
+    // tool list, so the on-disk prologue never advertises tools that no
+    // longer resolve.
+    let sid = sess.id().to_owned();
+    drop(sess);
+    drop(ctx);
+    let driver = Arc::new(FakeDriver::new());
+    let ctx = build_codex_ctx(codex_config(dir.path(), Some("gpt-5.5-codex")), &driver).await;
+    ctx.adopt_session(&sid).await.unwrap();
+    // Any task round-trip orders the read after the adopt's startup
+    // rewrite.
+    ctx.manager().session_idle(&sid).await.unwrap();
+    let agents = std::fs::read_to_string(engine_dir.join("AGENTS.md")).unwrap();
+    assert!(
+        !agents.contains("- lookup: echoes its arguments"),
+        "the adopt rewrite must drop the previous process's tools, got:\n{agents}"
+    );
+    assert!(
+        agents.contains("Session caps: 7 total spawns, 4 live agent slots, max depth 2"),
+        "the adopt rewrite keeps the session-static prologue, got:\n{agents}"
+    );
+}
+
+#[tokio::test]
+async fn claude_sessions_write_no_session_files() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_cache_entry(dir.path(), "9.9.9");
+    let mut config = config(dir.path());
+    config.engines.insert(
+        "claude".to_owned(),
+        ctx::config::EngineConfig {
+            default_model: None,
+            version: Some("9.9.9".to_owned()),
+            ..ctx::config::EngineConfig::default()
+        },
+    );
+    let driver = Arc::new(FakeDriver::new());
+    let ctx = Ctx::builder()
+        .config(config)
+        .engine(Arc::new(FakeEngine::new(SLOW_SCRIPT)))
+        .driver(Arc::clone(&driver) as Arc<dyn SandboxDriver>)
+        .build()
+        .await
+        .unwrap();
+
+    let sess = ctx
+        .create_session(spec_with_claude_profile("write nothing"))
+        .await
+        .unwrap();
+    root_started(&sess).await;
+
+    // The engine-state dirs hold only the pre-created shadow
+    // directories; neither claude nor the fake engine authors files.
+    for engine in ["claude", "fake"] {
+        let engine_dir = dir
+            .path()
+            .join("sessions")
+            .join(sess.id())
+            .join("engine")
+            .join(engine);
+        let files: Vec<String> = std::fs::read_dir(&engine_dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| !e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files, Vec::<String>::new(), "engine {engine}");
+    }
 }
 
 #[tokio::test]

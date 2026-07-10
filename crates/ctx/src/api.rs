@@ -16,6 +16,7 @@ use tokio_util::task::TaskTracker;
 use crate::config::{Config, SandboxConfig, SessionDefaults};
 use crate::egress::proxy::{EgressProxy, ProxyError};
 use crate::engine::claude::{ClaudeEngine, USAGE_WINDOW};
+use crate::engine::codex::CodexEngine;
 use crate::engine::{Engine, EngineError, LoginEnv, UsageInfo};
 use crate::harness::{AnswerError, HarnessConfig, HarnessError, HarnessServer};
 use crate::image::cache::{BinaryCache, FetchError, resolved_pins};
@@ -185,6 +186,9 @@ impl CtxBuilder {
             ),
         );
         manager.register_engine(Arc::clone(&claude) as Arc<dyn Engine>);
+        manager.register_engine(build_codex(login_env(
+            "codex", &pins, &driver, &sandbox, &binaries, &proxy, &state_dir,
+        )));
         for engine in self.engines {
             manager.register_engine(engine);
         }
@@ -259,6 +263,15 @@ fn build_claude(
         claude = claude.with_login(env);
     }
     Arc::new(claude)
+}
+
+/// Assembles the codex adapter: the login wiring when one is built.
+fn build_codex(login: Option<LoginEnv>) -> Arc<dyn Engine> {
+    let mut codex = CodexEngine::new();
+    if let Some(env) = login {
+        codex = codex.with_login(env);
+    }
+    Arc::new(codex)
 }
 
 /// Refreshes every claude profile's usage on a rolling schedule: one

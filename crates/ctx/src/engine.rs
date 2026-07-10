@@ -242,11 +242,12 @@ pub enum ExecSpec {
 
 /// A stateful normalizer for one turn's engine output stream.
 ///
-/// The caller reads the engine process's stdout line by line, writes each
-/// line verbatim to the session's raw turn log, and feeds the same line
-/// here. Raw persistence is the caller's job: the parser only normalizes,
-/// so the raw log stays complete even where normalization drops or
-/// rewrites content.
+/// The caller reads the engine process's stdout and stderr line by line,
+/// writes each line verbatim to the session's raw turn log, and feeds the
+/// same line here - stdout through [`TurnParser::feed_line`], stderr
+/// through [`TurnParser::feed_stderr_line`]. Raw persistence is the
+/// caller's job: the parser only normalizes, so the raw log stays
+/// complete even where normalization drops or rewrites content.
 ///
 /// Two rules bind every implementation:
 ///
@@ -260,6 +261,14 @@ pub trait TurnParser: Send {
     /// Consumes one stdout line and returns the normalized events it
     /// yields, possibly none.
     fn feed_line(&mut self, line: &str) -> Vec<Event>;
+
+    /// Consumes one stderr line and returns the normalized events it
+    /// yields. The default consumes nothing, for engines whose stderr
+    /// carries no signal.
+    fn feed_stderr_line(&mut self, line: &str) -> Vec<Event> {
+        let _ = line;
+        Vec::new()
+    }
 
     /// The engine-native session id as harvested so far. Callers persist
     /// it as soon as it appears, so a turn severed mid-flight stays

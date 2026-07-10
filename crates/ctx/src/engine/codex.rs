@@ -629,6 +629,17 @@ impl TurnParser for CodexParser {
         }
     }
 
+    fn feed_stderr_line(&mut self, line: &str) -> Vec<Event> {
+        // The lost-thread failure of a `codex exec resume` rides stderr,
+        // not the JSON stream: `Error: thread/resume: thread/resume
+        // failed: no rollout found for thread id <id> (code -32600)`,
+        // then exit 1 with no terminal stdout event.
+        if is_lost_session(&strip_ansi(line)) {
+            self.outcome.lost_session = true;
+        }
+        stderr_event(line).into_iter().collect()
+    }
+
     fn engine_session(&self) -> Option<String> {
         self.outcome.engine_session.clone()
     }
@@ -863,8 +874,8 @@ fn is_lost_session(message: &str) -> bool {
 const BENIGN_STDERR: [&str; 2] = ["Reading prompt from stdin", "No prompt provided via stdin."];
 
 /// Classifies one line of codex stderr, ANSI-stripped: known-benign
-/// notes are suppressed, everything else surfaces as a log event. The
-/// turn driver feeds stderr lines here; stdout goes through the parser.
+/// notes are suppressed, everything else surfaces as a log event.
+/// [`CodexParser::feed_stderr_line`] routes every stderr line here.
 pub fn stderr_event(line: &str) -> Option<Event> {
     let stripped = strip_ansi(line);
     let line = stripped.trim();

@@ -11,13 +11,19 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdout, Command};
+use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 
 use crate::engine::ExecSpec;
 use crate::sandbox::{ExecHandle, ExecStream, SandboxDriver, SandboxId, SandboxRegistry};
 
 /// The grace a terminated process gets between SIGTERM and SIGKILL.
 const TERM_GRACE: Duration = Duration::from_secs(2);
+
+/// The total time stderr is drained after stdout EOF ends a local turn
+/// stream. An exiting engine's final stderr lines are already in the
+/// pipe by the time its stdout closes; the bound keeps a process that
+/// parks holding stderr open from wedging the turn.
+const STDERR_DRAIN: Duration = Duration::from_millis(100);
 
 /// A failure to start or drive a turn process.
 #[derive(Debug, thiserror::Error)]
@@ -64,16 +70,27 @@ pub trait ProcessRunner: Send + Sync {
     }
 }
 
-/// One live turn process: a line-by-line stdout stream, an exit status,
+/// One line of a turn process's output, tagged with the stream it came
+/// from. Stdout carries the engine's event stream; stderr is recorded
+/// and normalized separately.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputLine {
+    pub stream: ExecStream,
+    pub text: String,
+}
+
+/// One live turn process: a line-by-line output stream, an exit status,
 /// and escalating termination.
 #[async_trait]
 pub trait RunningProcess: Send {
-    /// The next stdout line, or `None` at EOF. Cancel-safe.
+    /// The next output line, stdout and stderr interleaved in arrival
+    /// order, or `None` once the stream is over: stdout EOF ends it,
+    /// after already-written stderr drains. Cancel-safe.
     ///
     /// # Errors
     ///
-    /// Returns an error when reading the stream fails.
-    async fn next_line(&mut self) -> io::Result<Option<String>>;
+    /// Returns an error when reading the streams fails.
+    async fn next_line(&mut self) -> io::Result<Option<OutputLine>>;
 
     /// Waits for the process to exit and reports whether it succeeded.
     /// Cancel-safe: dropping the future leaves the process running, and
@@ -146,7 +163,7 @@ impl ProcessRunner for LocalProcessRunner {
                 Stdio::null()
             })
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .map_err(|source| ProcessError::Spawn {
@@ -163,19 +180,30 @@ impl ProcessRunner for LocalProcessRunner {
             })
         });
         let stdout = child.stdout.take().ok_or(ProcessError::NoProcess)?;
-        let lines = BufReader::new(stdout).lines();
+        let stderr = child.stderr.take().ok_or(ProcessError::NoProcess)?;
         Ok(Box::new(LocalProcess {
             child,
-            lines,
+            out: BufReader::new(stdout).lines(),
+            err: BufReader::new(stderr).lines(),
+            out_eof: false,
+            err_eof: false,
+            drain_deadline: None,
             writer,
         }))
     }
 }
 
-/// A local child process and its stdout line stream.
+/// A local child process and its output line streams.
 struct LocalProcess {
     child: Child,
-    lines: Lines<BufReader<ChildStdout>>,
+    out: Lines<BufReader<ChildStdout>>,
+    err: Lines<BufReader<ChildStderr>>,
+    out_eof: bool,
+    err_eof: bool,
+    /// When the post-stdout-EOF stderr drain gives up, set as the drain
+    /// starts; one deadline bounds the whole drain, however many lines
+    /// trickle in under it.
+    drain_deadline: Option<tokio::time::Instant>,
     /// The stdin writer; it ends on its own once the payload is written
     /// or the child closes the pipe.
     writer: Option<tokio::task::JoinHandle<()>>,
@@ -183,8 +211,54 @@ struct LocalProcess {
 
 #[async_trait]
 impl RunningProcess for LocalProcess {
-    async fn next_line(&mut self) -> io::Result<Option<String>> {
-        self.lines.next_line().await
+    async fn next_line(&mut self) -> io::Result<Option<OutputLine>> {
+        loop {
+            if self.out_eof {
+                // Stdout EOF ends the turn stream; what stderr already
+                // carries still drains, inside the bound.
+                if self.err_eof {
+                    return Ok(None);
+                }
+                let deadline = *self
+                    .drain_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + STDERR_DRAIN);
+                let Ok(line) = tokio::time::timeout_at(deadline, self.err.next_line()).await else {
+                    return Ok(None);
+                };
+                match line? {
+                    Some(text) => {
+                        return Ok(Some(OutputLine {
+                            stream: ExecStream::Stderr,
+                            text,
+                        }));
+                    }
+                    None => self.err_eof = true,
+                }
+                continue;
+            }
+            // next_line is cancel-safe, so whichever branch loses the
+            // race leaves its stream intact for the next call.
+            tokio::select! {
+                line = self.out.next_line() => match line? {
+                    Some(text) => {
+                        return Ok(Some(OutputLine {
+                            stream: ExecStream::Stdout,
+                            text,
+                        }));
+                    }
+                    None => self.out_eof = true,
+                },
+                line = self.err.next_line(), if !self.err_eof => match line? {
+                    Some(text) => {
+                        return Ok(Some(OutputLine {
+                            stream: ExecStream::Stderr,
+                            text,
+                        }));
+                    }
+                    None => self.err_eof = true,
+                },
+            }
+        }
     }
 
     async fn wait(&mut self) -> io::Result<bool> {
@@ -246,11 +320,7 @@ impl ProcessRunner for SandboxProcessRunner {
                 argv0,
                 source: io::Error::other(source),
             })?;
-        Ok(Box::new(SandboxProcess {
-            handle,
-            buffered: Vec::new(),
-            eof: false,
-        }))
+        Ok(Box::new(SandboxProcess::new(handle)))
     }
 }
 
@@ -287,11 +357,7 @@ impl ProcessRunner for SessionSandboxRunner {
                 argv0,
                 source: io::Error::other(source),
             })?;
-        Ok(Box::new(SandboxProcess {
-            handle,
-            buffered: Vec::new(),
-            eof: false,
-        }))
+        Ok(Box::new(SandboxProcess::new(handle)))
     }
 
     async fn recycle(&self, sid: &str) -> bool {
@@ -299,51 +365,89 @@ impl ProcessRunner for SessionSandboxRunner {
     }
 }
 
-/// One sandbox exec adapted to a line stream: stdout chunks buffer until
-/// a line boundary, stderr chunks are dropped.
+/// One sandbox exec adapted to a line stream: stdout and stderr chunks
+/// buffer per stream until a line boundary.
 struct SandboxProcess {
     handle: Box<dyn ExecHandle>,
     /// Stdout bytes received but not yet consumed as complete lines.
-    buffered: Vec<u8>,
+    out: Vec<u8>,
+    /// Stderr bytes received but not yet consumed as complete lines.
+    err: Vec<u8>,
     eof: bool,
 }
 
 impl SandboxProcess {
-    /// Takes the next buffered line, without its terminator.
-    fn take_line(&mut self) -> Option<String> {
-        let pos = self.buffered.iter().position(|b| *b == b'\n')?;
-        let rest = self.buffered.split_off(pos + 1);
-        let mut line = std::mem::replace(&mut self.buffered, rest);
-        line.pop();
-        if line.last() == Some(&b'\r') {
-            line.pop();
+    fn new(handle: Box<dyn ExecHandle>) -> Self {
+        Self {
+            handle,
+            out: Vec::new(),
+            err: Vec::new(),
+            eof: false,
         }
-        Some(String::from_utf8_lossy(&line).into_owned())
     }
+
+    /// The next buffered line from either stream, stdout first.
+    fn buffered_line(&mut self) -> Option<OutputLine> {
+        if let Some(text) = take_line(&mut self.out) {
+            return Some(OutputLine {
+                stream: ExecStream::Stdout,
+                text,
+            });
+        }
+        take_line(&mut self.err).map(|text| OutputLine {
+            stream: ExecStream::Stderr,
+            text,
+        })
+    }
+
+    /// Drains an unterminated remainder at EOF, stdout first.
+    fn remainder(&mut self) -> Option<OutputLine> {
+        for (buf, stream) in [
+            (&mut self.out, ExecStream::Stdout),
+            (&mut self.err, ExecStream::Stderr),
+        ] {
+            if !buf.is_empty() {
+                let line = std::mem::take(buf);
+                return Some(OutputLine {
+                    stream,
+                    text: String::from_utf8_lossy(&line).into_owned(),
+                });
+            }
+        }
+        None
+    }
+}
+
+/// Splits the next complete line off a chunk buffer, without its
+/// terminator.
+fn take_line(buf: &mut Vec<u8>) -> Option<String> {
+    let pos = buf.iter().position(|b| *b == b'\n')?;
+    let rest = buf.split_off(pos + 1);
+    let mut line = std::mem::replace(buf, rest);
+    line.pop();
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    Some(String::from_utf8_lossy(&line).into_owned())
 }
 
 #[async_trait]
 impl RunningProcess for SandboxProcess {
-    async fn next_line(&mut self) -> io::Result<Option<String>> {
+    async fn next_line(&mut self) -> io::Result<Option<OutputLine>> {
         loop {
-            if let Some(line) = self.take_line() {
+            if let Some(line) = self.buffered_line() {
                 return Ok(Some(line));
             }
             if self.eof {
-                if self.buffered.is_empty() {
-                    return Ok(None);
-                }
-                let line = std::mem::take(&mut self.buffered);
-                return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+                return Ok(self.remainder());
             }
             // Chunks land in the buffer before any further await, so a
             // cancelled read loses nothing.
             match self.handle.next_chunk().await {
-                Ok(Some(chunk)) => {
-                    if chunk.stream == ExecStream::Stdout {
-                        self.buffered.extend(chunk.bytes);
-                    }
-                }
+                Ok(Some(chunk)) => match chunk.stream {
+                    ExecStream::Stdout => self.out.extend(chunk.bytes),
+                    ExecStream::Stderr => self.err.extend(chunk.bytes),
+                },
                 Ok(None) => self.eof = true,
                 Err(source) => return Err(io::Error::other(source)),
             }
@@ -357,5 +461,71 @@ impl RunningProcess for SandboxProcess {
 
     async fn terminate(&mut self) {
         self.handle.kill().await;
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
+mod tests {
+    use std::collections::VecDeque;
+
+    use super::*;
+    use crate::sandbox::{ExecChunk, SandboxError};
+
+    /// An exec handle playing a fixed chunk sequence.
+    struct ScriptedExec {
+        chunks: VecDeque<ExecChunk>,
+    }
+
+    #[async_trait]
+    impl ExecHandle for ScriptedExec {
+        async fn next_chunk(&mut self) -> Result<Option<ExecChunk>, SandboxError> {
+            Ok(self.chunks.pop_front())
+        }
+
+        async fn wait(&mut self) -> Result<i64, SandboxError> {
+            Ok(0)
+        }
+
+        async fn kill(&mut self) {}
+    }
+
+    fn chunk(stream: ExecStream, bytes: &str) -> ExecChunk {
+        ExecChunk {
+            stream,
+            bytes: bytes.as_bytes().to_vec(),
+        }
+    }
+
+    fn line(stream: ExecStream, text: &str) -> OutputLine {
+        OutputLine {
+            stream,
+            text: text.to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn sandbox_lines_tag_both_streams_with_the_same_framing() {
+        let mut process = SandboxProcess::new(Box::new(ScriptedExec {
+            chunks: VecDeque::from([
+                chunk(ExecStream::Stdout, "a\nb"),
+                chunk(ExecStream::Stderr, "e1\r\ne2"),
+                chunk(ExecStream::Stdout, "c\n"),
+            ]),
+        }));
+        let mut lines = Vec::new();
+        while let Some(next) = process.next_line().await.unwrap() {
+            lines.push(next);
+        }
+        assert_eq!(
+            lines,
+            vec![
+                line(ExecStream::Stdout, "a"),
+                line(ExecStream::Stderr, "e1"),
+                line(ExecStream::Stdout, "bc"),
+                // Unterminated remainders drain at EOF.
+                line(ExecStream::Stderr, "e2"),
+            ]
+        );
     }
 }

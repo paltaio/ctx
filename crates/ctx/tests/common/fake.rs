@@ -40,6 +40,8 @@ pub(crate) struct ScriptEngine {
     /// Whether the engine claims a steer-file channel for mid-turn
     /// escalation delivery.
     steer: bool,
+    /// Builds each turn's parser; `None` uses the fake parser.
+    parser: Option<fn() -> Box<dyn TurnParser>>,
     scripts: Mutex<VecDeque<String>>,
     specs: Mutex<Vec<TurnSpec>>,
 }
@@ -57,6 +59,23 @@ impl ScriptEngine {
             window: None,
             model_windows: None,
             steer: false,
+            parser: None,
+            scripts: Mutex::new(scripts.iter().cloned().collect()),
+            specs: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// An engine whose turns parse through the codex normalizer, so
+    /// codex stream and stderr shapes drive the session layer end to
+    /// end; the scripts must play codex-shaped output.
+    pub(crate) fn codex_parsed(scripts: &[String]) -> Arc<Self> {
+        Arc::new(Self {
+            id: "fake".to_owned(),
+            domains: Vec::new(),
+            window: None,
+            model_windows: None,
+            steer: false,
+            parser: Some(|| Box::new(ctx::engine::codex::CodexParser::default())),
             scripts: Mutex::new(scripts.iter().cloned().collect()),
             specs: Mutex::new(Vec::new()),
         })
@@ -71,6 +90,7 @@ impl ScriptEngine {
             window: Some(window),
             model_windows: None,
             steer,
+            parser: None,
             scripts: Mutex::new(scripts.iter().cloned().collect()),
             specs: Mutex::new(Vec::new()),
         })
@@ -90,6 +110,7 @@ impl ScriptEngine {
             window: None,
             model_windows: Some(windows.iter().map(|(m, w)| ((*m).to_owned(), *w)).collect()),
             steer,
+            parser: None,
             scripts: Mutex::new(scripts.iter().cloned().collect()),
             specs: Mutex::new(Vec::new()),
         })
@@ -134,7 +155,10 @@ impl Engine for ScriptEngine {
     }
 
     fn parser(&self) -> Box<dyn TurnParser> {
-        Box::new(FakeParser::default())
+        match self.parser {
+            Some(build) => build(),
+            None => Box::new(FakeParser::default()),
+        }
     }
 
     fn context_window(&self, model: &str) -> Option<u64> {
@@ -229,7 +253,7 @@ pub(crate) struct Rig {
     pub(crate) store: Arc<FsStore>,
     pub(crate) engine: Arc<ScriptEngine>,
     pub(crate) runner: Arc<RecordingRunner>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 /// One policy second in test blocking windows.
@@ -269,7 +293,7 @@ pub(crate) fn rig_with(
         store,
         engine,
         runner,
-        _dir: dir,
+        dir,
     }
 }
 
@@ -373,6 +397,10 @@ impl Store for FaultStore {
     fn run_dir(&self, sid: &str) -> Result<PathBuf, StoreError> {
         self.inner.run_dir(sid)
     }
+
+    fn engine_state_dir(&self, sid: &str, engine: &str) -> Result<PathBuf, StoreError> {
+        self.inner.engine_state_dir(sid, engine)
+    }
 }
 
 /// A rig whose manager and harness share a [`FaultStore`], so a test can
@@ -420,6 +448,11 @@ pub(crate) fn rig_fault(scripts: &[String]) -> FaultRig {
 }
 
 impl Rig {
+    /// The rig's state directory.
+    pub(crate) fn state_dir(&self) -> &std::path::Path {
+        self.dir.path()
+    }
+
     /// Creates a session, waits for its first turn, binds its harness
     /// socket, and returns the session id, socket path, and root token.
     pub(crate) async fn start(&self, spec: SessionCreate) -> (String, PathBuf, String) {

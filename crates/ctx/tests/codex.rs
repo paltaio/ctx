@@ -600,6 +600,38 @@ fn benign_stderr_is_suppressed_and_the_rest_surfaces() {
     assert!(!log.message.contains('\u{1b}'), "ANSI stays out of the log");
 }
 
+#[test]
+fn the_stderr_feed_classifies_lines_and_raises_the_lost_signal() {
+    let mut parser = CodexParser::default();
+
+    // Benign plumbing notes yield nothing.
+    assert_eq!(parser.feed_stderr_line("Reading prompt from stdin..."), []);
+
+    // Meaningful lines surface as log events, ANSI-stripped.
+    let events = parser.feed_stderr_line("\u{1b}[31msomething went sideways\u{1b}[0m");
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("a meaningful line must surface, got {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert_eq!(log.message, "codex stderr: something went sideways");
+
+    // The lost-thread failure of a resume rides stderr and raises the
+    // lost-session signal alongside its log event.
+    let events = parser.feed_stderr_line(
+        "Error: thread/resume: thread/resume failed: no rollout found for thread id \
+         019f0000-0000-7000-8000-000000000000 (code -32600)",
+    );
+    assert!(
+        matches!(events.as_slice(), [Event::Log(_)]),
+        "the failure line still logs, got {events:?}"
+    );
+    let outcome = Box::new(parser).finish();
+    assert!(outcome.lost_session);
+    // Stderr alone reports no terminal event; the exit status classifies
+    // the turn.
+    assert_eq!(outcome.end, None);
+}
+
 #[tokio::test]
 async fn management_operations_report_unsupported() {
     let engine = CodexEngine::new();

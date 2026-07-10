@@ -38,8 +38,8 @@ mod task;
 
 pub use reaper::{IdleReaper, ReaperConfig};
 pub use runner::{
-    LocalProcessRunner, ProcessError, ProcessRunner, RunningProcess, SandboxProcessRunner,
-    SessionSandboxRunner,
+    LocalProcessRunner, OutputLine, ProcessError, ProcessRunner, RunningProcess,
+    SandboxProcessRunner, SessionSandboxRunner,
 };
 
 use task::{Cmd, SessionSeed, Start};
@@ -429,6 +429,7 @@ impl SessionManager {
             self.fail_created(&sid, &spec, &pins, &e).await;
             return Err(e);
         }
+        let profile_engines = self.profile_engines(spec.profiles.keys());
         let (tx, rx) = mpsc::channel(64);
         let seed = SessionSeed {
             sid: sid.clone(),
@@ -438,6 +439,7 @@ impl SessionManager {
                 model,
                 pins,
             },
+            profile_engines,
             store: Arc::clone(&self.store),
             hub: Arc::clone(&self.hub),
             runner: Arc::clone(&self.runner),
@@ -552,6 +554,7 @@ impl SessionManager {
             }
             engines
         };
+        let profile_engines = self.profile_engines(meta.config.profiles.keys());
         let (tx, rx) = mpsc::channel(64);
         let seed = SessionSeed {
             sid: sid.to_owned(),
@@ -560,6 +563,7 @@ impl SessionManager {
                 engines,
                 raw_turns,
             },
+            profile_engines,
             store: Arc::clone(&self.store),
             hub: Arc::clone(&self.hub),
             runner: Arc::clone(&self.runner),
@@ -1296,6 +1300,22 @@ impl SessionManager {
     /// The token carried in an agent's exec env, once the agent exists.
     pub fn agent_token(&self, sid: &str, agent: &str) -> Option<String> {
         self.tokens.find(sid, agent)
+    }
+
+    /// The registered adapter for each named engine, for the engines a
+    /// session's profiles map names; unregistered names are skipped.
+    fn profile_engines<'a>(
+        &self,
+        names: impl Iterator<Item = &'a String>,
+    ) -> HashMap<String, Arc<dyn Engine>> {
+        let engines = self.engines_lock();
+        names
+            .filter_map(|name| {
+                engines
+                    .get(name)
+                    .map(|engine| (name.clone(), Arc::clone(engine)))
+            })
+            .collect()
     }
 
     fn resolve_engine(

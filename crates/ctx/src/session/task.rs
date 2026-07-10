@@ -13,14 +13,16 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use super::runner::{ProcessRunner, RunningProcess};
+use super::runner::{OutputLine, ProcessRunner, RunningProcess};
 use super::{
     AGENT_TOKEN_ENV, AgentInfo, AgentTokens, AskSpec, ManagerConfig, PendingKind,
     PendingResolution, SessionError, SpawnSpec, locks, prologue,
 };
 use crate::engine::{
-    Engine, ExecSpec, RateLimitSignal, TurnEnd, TurnOutcome, TurnParser, TurnSpec, rfc3339_utc,
+    Engine, ExecSpec, RateLimitSignal, SessionFile, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
+    rfc3339_utc,
 };
+use crate::sandbox::ExecStream;
 use crate::server::EventHub;
 use crate::store::{AgentMeta, RawTurn, SessionMeta, Store, StoreError};
 use crate::wire::{
@@ -228,6 +230,9 @@ pub(super) enum Cmd {
 pub(super) struct SessionSeed {
     pub sid: String,
     pub start: Start,
+    /// The registered adapter for each engine the session's profiles
+    /// name; their session-owned files are authored from here.
+    pub profile_engines: HashMap<String, Arc<dyn Engine>>,
     pub store: Arc<dyn Store>,
     pub hub: Arc<EventHub>,
     pub runner: Arc<dyn ProcessRunner>,
@@ -259,7 +264,7 @@ pub(super) enum Start {
 
 /// A message from a turn task back to its session.
 enum TurnMsg {
-    /// One stdout line's normalized events; the raw line is already
+    /// One output line's normalized events; the raw line is already
     /// persisted.
     Line { agent: String, events: Vec<Event> },
     /// The stream reported the agent's engine session id; persisted as
@@ -316,6 +321,10 @@ struct Agent {
     /// The cancel handle of a scheduled rate-limit retry, when one is
     /// pending.
     retry: Option<CancellationToken>,
+    /// Whether the agent's latest turn resumed a stored engine session,
+    /// set as each turn starts: only a resume can honor a lost-session
+    /// signal.
+    turn_resumed: bool,
     /// The raw log name of the agent's latest turn.
     last_raw: Option<String>,
     /// The agent's last final message.
@@ -437,6 +446,9 @@ struct SessionTask {
     runner: Arc<dyn ProcessRunner>,
     manager: ManagerConfig,
     tokens: Arc<AgentTokens>,
+    /// The registered adapter for each engine the session's profiles
+    /// name.
+    profile_engines: HashMap<String, Arc<dyn Engine>>,
     meta: SessionMeta,
     state: SessionState,
     agents: HashMap<String, Agent>,
@@ -482,6 +494,7 @@ pub(super) async fn run(seed: SessionSeed) {
     let SessionSeed {
         sid,
         start,
+        profile_engines,
         store,
         hub,
         runner,
@@ -512,6 +525,7 @@ pub(super) async fn run(seed: SessionSeed) {
         runner,
         manager,
         tokens,
+        profile_engines,
         meta,
         state,
         agents: HashMap::new(),
@@ -534,7 +548,13 @@ pub(super) async fn run(seed: SessionSeed) {
     };
     match start {
         Start::Fresh { engine, model, .. } => task.start_root(engine, model).await,
-        Start::Adopt { meta, engines, .. } => task.adopt(&meta, &engines),
+        Start::Adopt { meta, engines, .. } => {
+            task.adopt(&meta, &engines);
+            // Tool registrations do not survive the previous process, so
+            // the session-owned files rewrite from the now-empty tool
+            // list; a reattaching caller's tool.register rewrites again.
+            task.write_session_files().await;
+        }
     }
     loop {
         tokio::select! {
@@ -562,6 +582,36 @@ pub(super) async fn run(seed: SessionSeed) {
             }
         }
     }
+}
+
+/// Writes one engine's session-owned files into its engine-state dir,
+/// each through a sibling temp file and an atomic rename.
+fn write_engine_files(
+    store: &dyn Store,
+    sid: &str,
+    engine: &str,
+    files: &[SessionFile],
+) -> Result<(), String> {
+    use std::io::Write as _;
+
+    let dir = store
+        .engine_state_dir(sid, engine)
+        .map_err(|e| e.to_string())?;
+    for file in files {
+        let path = dir.join(&file.name);
+        let tmp = dir.join(format!("{}.tmp", file.name));
+        let written = (|| {
+            let mut out = std::fs::File::create(&tmp)?;
+            out.write_all(file.content.as_bytes())?;
+            // Synced before the rename so the rename can never publish a
+            // partial file under the real name.
+            out.sync_data()?;
+            drop(out);
+            std::fs::rename(&tmp, &path)
+        })();
+        written.map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Stamps the turn's real agent id onto events parsed from its stream:
@@ -637,23 +687,25 @@ async fn announce(
     true
 }
 
-/// Persists one stdout line, announces any newly seen engine session or
-/// occupancy, and forwards the line's parsed events. Returns the raw
+/// Persists one output line, announces any newly seen engine session or
+/// occupancy, and forwards the line's parsed events - stdout through the
+/// parser's line feed, stderr through its stderr feed. Returns the raw
 /// handle to keep streaming, or `Err` when the turn must bail: carrying
 /// how the turn ended (a raw-log failure), or `None` when the session
 /// task is gone and nothing can be reported.
 async fn forward_line(
     agent: &str,
-    line: String,
+    line: OutputLine,
     mut raw: RawTurn,
     parser: &mut dyn TurnParser,
     announced: &mut Announced,
     tx: &mpsc::Sender<TurnMsg>,
 ) -> Result<RawTurn, Option<TurnEnded>> {
     // The raw log gets the line before the parser does, so the verbatim
-    // stream is complete whatever normalization drops.
+    // stream - stderr included - is complete whatever normalization
+    // drops.
     let appended = tokio::task::spawn_blocking(move || {
-        let result = raw.append_line(&line);
+        let result = raw.append_line(&line.text);
         (raw, line, result)
     })
     .await;
@@ -662,7 +714,10 @@ async fn forward_line(
             detail: "raw log task failed".to_owned(),
         }));
     };
-    let events = parser.feed_line(&line);
+    let events = match line.stream {
+        ExecStream::Stdout => parser.feed_line(&line.text),
+        ExecStream::Stderr => parser.feed_stderr_line(&line.text),
+    };
     if !announce(
         agent,
         parser.engine_session(),
@@ -733,9 +788,9 @@ struct TurnJob {
     tx: mpsc::Sender<TurnMsg>,
 }
 
-/// Drives one engine process: streams stdout lines, persists each raw
-/// line before parsing it, forwards normalized events, and reports how
-/// the turn ended. Cancellation and stalls terminate the process.
+/// Drives one engine process: streams its output lines, persists each
+/// raw line before parsing it, forwards normalized events, and reports
+/// how the turn ended. Cancellation and stalls terminate the process.
 async fn run_turn(job: TurnJob) {
     let TurnJob {
         sid,
@@ -826,9 +881,70 @@ async fn run_turn(job: TurnJob) {
 }
 
 impl SessionTask {
+    /// The session-static prologue: built from the session's configured
+    /// caps and shared inputs, never any agent's remaining counters, so
+    /// the same text serves every agent reading the session-owned files.
+    fn static_prologue(&self) -> String {
+        let caps = self.meta.config.caps.clone().unwrap_or_default();
+        prologue::build_static(&prologue::StaticPrologueInput {
+            engines: self
+                .meta
+                .config
+                .profiles
+                .keys()
+                .map(String::as_str)
+                .collect(),
+            max_spawns: caps.max_total_spawns,
+            max_live_agents: caps.max_live_agents,
+            max_depth: caps.max_depth,
+            tools: &self.tools,
+            result_schema: self.meta.config.result_schema.as_ref(),
+            extra: self.meta.config.system_prompt_extra.as_deref(),
+        })
+    }
+
+    /// Authors every profile engine's session-owned files in its
+    /// engine-state dir, from the session-static prologue. Each file
+    /// lands via a temp file and an atomic rename, so an engine reading
+    /// mid-rewrite never sees a torn file. Runs at creation ahead of the
+    /// first turn, and again whenever a session-level prologue input
+    /// changes; a failure is logged and the engine runs without the
+    /// update.
+    async fn write_session_files(&mut self) {
+        let prologue = self.static_prologue();
+        let jobs: Vec<(String, Vec<SessionFile>)> = self
+            .profile_engines
+            .iter()
+            .map(|(name, engine)| (name.clone(), engine.session_files(Some(&prologue))))
+            .filter(|(_, files)| !files.is_empty())
+            .collect();
+        for (engine, files) in jobs {
+            let store = Arc::clone(&self.store);
+            let sid = self.sid.clone();
+            let name = engine.clone();
+            let written = tokio::task::spawn_blocking(move || {
+                write_engine_files(store.as_ref(), &sid, &name, &files)
+            })
+            .await;
+            let failure = match written {
+                Ok(Ok(())) => continue,
+                Ok(Err(detail)) => detail,
+                Err(_) => "session-files task failed".to_owned(),
+            };
+            self.emit(Event::Log(Log {
+                level: "warn".to_owned(),
+                message: format!("engine {engine} session files not written: {failure}"),
+            }))
+            .await;
+        }
+    }
+
     /// Announces the session and its root agent and starts the first
     /// turn.
     async fn start_root(&mut self, engine: Arc<dyn Engine>, model: String) {
+        // The engines' session-owned files must be in place before the
+        // first turn's process can read them through its home.
+        self.write_session_files().await;
         self.emit(Event::SessionState(SessionStateChange {
             state: SessionState::Created,
             reason: Some("session created".to_owned()),
@@ -853,6 +969,7 @@ impl SessionTask {
             deaths: 0,
             rate_waited_s: 0,
             retry: None,
+            turn_resumed: false,
             last_raw: None,
             last_text: None,
             ladder,
@@ -925,6 +1042,7 @@ impl SessionTask {
                     deaths: 0,
                     rate_waited_s: 0,
                     retry: None,
+                    turn_resumed: false,
                     last_raw: None,
                     last_text: None,
                     ladder,
@@ -1123,6 +1241,9 @@ impl SessionTask {
                 for spec in specs {
                     self.tools.insert(spec.name.clone(), spec);
                 }
+                // The tool list is a session-level prologue input, so the
+                // session-owned files carrying it rewrite now.
+                self.write_session_files().await;
                 let _ = reply.send(Ok(()));
             }
         }
@@ -1397,6 +1518,7 @@ impl SessionTask {
             deaths: 0,
             rate_waited_s: 0,
             retry: None,
+            turn_resumed: false,
             last_raw: None,
             last_text: None,
             ladder,
@@ -2424,7 +2546,7 @@ impl SessionTask {
             TurnEnded::NotRun { .. } => "not-run",
         };
         tracing::debug!(sid = %self.sid, agent = id, kind, "engine turn ended");
-        let interrupt_requested = {
+        let (interrupt_requested, was_resume) = {
             let Some(agent) = self.agents.get_mut(id) else {
                 return;
             };
@@ -2441,7 +2563,7 @@ impl SessionTask {
                 // completion; the agent's story is already told.
                 return;
             }
-            requested
+            (requested, agent.turn_resumed)
         };
         let backstop = self.settle_backstop(id);
         self.emit_turn_end_usage(id).await;
@@ -2479,8 +2601,19 @@ impl SessionTask {
             TurnEnded::Finished { outcome, exit_ok } => {
                 self.harvest(id, &outcome).await;
                 let rate = outcome.rate_limit;
+                // A lost-session signal counts only on a resume: the
+                // engine says the resumed conversation is gone, so the
+                // stored id is cleared and the ordinary engine-death
+                // resume starts a fresh one. It surfaces on both failure
+                // shapes: an exit failure with no terminal event (the
+                // stderr-reported form) and an engine-reported failed
+                // turn.
+                let lost = outcome.lost_session && was_resume;
                 match (exit_ok, outcome.end) {
                     (false, _) => {
+                        if lost {
+                            self.clear_lost_session(id).await;
+                        }
                         self.on_turn_death(
                             id,
                             "engine process exited with failure".to_owned(),
@@ -2499,6 +2632,9 @@ impl SessionTask {
                         .await;
                     }
                     (true, Some(TurnEnd::Failed)) => {
+                        if lost {
+                            self.clear_lost_session(id).await;
+                        }
                         self.on_turn_death(
                             id,
                             "engine reported a failed turn".to_owned(),
@@ -2649,6 +2785,29 @@ impl SessionTask {
             }))
             .await;
         }
+    }
+
+    /// A resumed turn failed because its engine session no longer exists
+    /// engine-side: drops the stored id so the engine-death resume path
+    /// starts a fresh conversation, and logs the discontinuity. The
+    /// death itself is counted by the caller, against the normal retry
+    /// budget.
+    async fn clear_lost_session(&mut self, id: &str) {
+        let Some(session) = self
+            .agents
+            .get_mut(id)
+            .and_then(|a| a.engine_session.take())
+        else {
+            return;
+        };
+        self.emit(Event::Log(Log {
+            level: "warn".to_owned(),
+            message: format!(
+                "agent {id}: engine session {session} no longer exists engine-side; \
+                 the next turn starts a fresh conversation"
+            ),
+        }))
+        .await;
     }
 
     /// A turn ended cleanly. For the root agent this is where completion
@@ -3089,6 +3248,7 @@ impl SessionTask {
                     .and_then(|ladder| ladder.steer.as_ref())
                     .map(|paths| paths.settings.clone()),
             };
+            agent.turn_resumed = spec.engine_session.is_some();
             agent.turns_used += 1;
             let mut exec = agent.engine.turn_command(&spec);
             if let ExecSpec::Sandbox { env, .. } = &mut exec {

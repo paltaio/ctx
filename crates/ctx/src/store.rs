@@ -220,6 +220,16 @@ pub trait Store: Send + Sync {
     ///
     /// Returns [`StoreError::NotFound`] when the session does not exist.
     fn run_dir(&self, sid: &str) -> Result<PathBuf, StoreError>;
+
+    /// The session's engine-state directory for one engine - the target
+    /// of the engine's shadow-home symlinks, where its session-owned
+    /// files are authored; recreated when missing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the session does not exist
+    /// and [`StoreError::InvalidName`] for an unsafe engine name.
+    fn engine_state_dir(&self, sid: &str, engine: &str) -> Result<PathBuf, StoreError>;
 }
 
 /// The filesystem store under a state directory.
@@ -459,6 +469,16 @@ impl Store for FsStore {
     fn run_dir(&self, sid: &str) -> Result<PathBuf, StoreError> {
         let dir = self.existing_session_dir(sid)?.join(RUN_DIR);
         ensure_run_dir(&dir)?;
+        Ok(dir)
+    }
+
+    fn engine_state_dir(&self, sid: &str, engine: &str) -> Result<PathBuf, StoreError> {
+        check_name(engine)?;
+        let dir = self
+            .existing_session_dir(sid)?
+            .join(ENGINE_DIR)
+            .join(engine);
+        fs::create_dir_all(&dir).map_err(|e| io_err(&dir, e))?;
         Ok(dir)
     }
 }

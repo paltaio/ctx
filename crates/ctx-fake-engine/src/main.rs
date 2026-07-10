@@ -5,8 +5,9 @@
 //! `CTX_FAKE_SCRIPT` environment variable when no path is given. A
 //! `#sleep <ms>` line pauses playback, a `#exit <code>` line sets the
 //! process exit code, a `#stdin` line reads one line from stdin and
-//! echoes it to stdout, and a `#hang` line closes stdout and parks the
-//! process without ever exiting; every other line is written to stdout
+//! echoes it to stdout, a `#stderr <text>` line writes the text to
+//! stderr, and a `#hang` line closes stdout and parks the process
+//! without ever exiting; every other line is written to stdout
 //! verbatim.
 //! A `--resume <id>` argument is accepted and ignored, so resume
 //! invocations play their script the same way first turns do.
@@ -60,6 +61,8 @@ fn run() -> Result<ExitCode, String> {
                 .parse()
                 .map_err(|_| format!("bad sleep directive {line:?}"))?;
             thread::sleep(Duration::from_millis(ms));
+        } else if let Some(text) = line.strip_prefix("#stderr ") {
+            eprintln!("{text}");
         } else if line == "#stdin" {
             let mut echo = String::new();
             io::stdin()

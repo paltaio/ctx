@@ -41,49 +41,115 @@ const COMMANDS: &str = "\
 - `ctx tool <name> --json '<args>'`: invoke a registered tool.
 - `ctx wait <id> [--timeout S]`: poll a detached ask or tool call.";
 
+/// What a session-static prologue is built from: the session's
+/// configured caps and shared inputs, never any agent's remaining
+/// counters, so the text can live in session-owned files every agent of
+/// the session reads.
+pub(super) struct StaticPrologueInput<'a> {
+    /// The engines the session may spawn onto.
+    pub engines: Vec<&'a str>,
+    /// The session's configured `max_total_spawns`.
+    pub max_spawns: u32,
+    /// The session's configured `max_live_agents`.
+    pub max_live_agents: u32,
+    /// The session's configured `max_depth`.
+    pub max_depth: u32,
+    /// Registered callback tools, by name.
+    pub tools: &'a BTreeMap<String, ToolSpec>,
+    /// The session result schema.
+    pub result_schema: Option<&'a Value>,
+    /// The embedder's `system_prompt_extra`, appended verbatim.
+    pub extra: Option<&'a str>,
+}
+
 /// Assembles the prologue text for one agent's turn.
 pub(super) fn build(input: &PrologueInput<'_>) -> String {
+    let mut text = header();
+    let _ = write!(
+        text,
+        "\n\nSpawning: engines available: {}. Remaining caps: {} spawns, {} live agent slots, \
+         depth {} below you. {PARTITION}",
+        input.engines.join(", "),
+        input.spawns_left,
+        input.live_slots_left,
+        input.depth_left,
+    );
+    push_tools(&mut text, input.tools);
+    if let Some(schema) = input.result_schema {
+        push_result_contract(&mut text, schema);
+    }
+    push_extra(&mut text, input.extra);
+    text
+}
+
+/// Assembles the session-static prologue: the [`build`] text with the
+/// configured caps in place of per-agent remaining counters, and the
+/// result contract scoped to the root agent, since every agent of the
+/// session reads the same text.
+pub(super) fn build_static(input: &StaticPrologueInput<'_>) -> String {
+    let mut text = header();
+    let _ = write!(
+        text,
+        "\n\nSpawning: engines available: {}. Session caps: {} total spawns, {} live agent \
+         slots, max depth {}. {PARTITION}",
+        input.engines.join(", "),
+        input.max_spawns,
+        input.max_live_agents,
+        input.max_depth,
+    );
+    push_tools(&mut text, input.tools);
+    if let Some(schema) = input.result_schema {
+        push_result_contract(&mut text, schema);
+        text.push_str(" Only the root agent's `ctx result` is accepted.");
+    }
+    push_extra(&mut text, input.extra);
+    text
+}
+
+/// The parallel-work rule closing both spawning sections.
+const PARTITION: &str = "When children work in parallel, partition the files between them: \
+     give each child its own set of paths, and never let two agents edit the same file.";
+
+fn header() -> String {
     let mut text = String::from(
         "ctx harness instructions.\n\n\
          The shared session workspace is /workspace; do all file work there.\n\n\
          The `ctx` CLI handles everything outside your native tools; run it with your shell tool:\n",
     );
     text.push_str(COMMANDS);
-    let _ = write!(
-        text,
-        "\n\nSpawning: engines available: {}. Remaining caps: {} spawns, {} live agent slots, \
-         depth {} below you. When children work in parallel, partition the files between them: \
-         give each child its own set of paths, and never let two agents edit the same file.",
-        input.engines.join(", "),
-        input.spawns_left,
-        input.live_slots_left,
-        input.depth_left,
-    );
-    if !input.tools.is_empty() {
-        text.push_str("\n\nRegistered tools, invoked as `ctx tool <name> --json '<args>'`:");
-        for tool in input.tools.values() {
-            let schema = serde_json::to_string(&tool.json_schema).unwrap_or_default();
-            let _ = write!(
-                text,
-                "\n- {}: {} (args schema: {schema})",
-                tool.name, tool.description
-            );
-        }
+    text
+}
+
+fn push_tools(text: &mut String, tools: &BTreeMap<String, ToolSpec>) {
+    if tools.is_empty() {
+        return;
     }
-    if let Some(schema) = input.result_schema {
-        let schema = serde_json::to_string(schema).unwrap_or_default();
+    text.push_str("\n\nRegistered tools, invoked as `ctx tool <name> --json '<args>'`:");
+    for tool in tools.values() {
+        let schema = serde_json::to_string(&tool.json_schema).unwrap_or_default();
         let _ = write!(
             text,
-            "\n\nResult contract: when the task is done, submit your final answer as JSON \
-             through `ctx result` - pipe it to stdin (for example `echo '<json>' | ctx result`) \
-             or pass `--file <path>`. The payload must validate against this schema:\n{schema}\n\
-             A rejected submit prints the validation errors on stderr; fix the payload and \
-             submit again. Wait for your child agents to finish before submitting."
+            "\n- {}: {} (args schema: {schema})",
+            tool.name, tool.description
         );
     }
-    if let Some(extra) = input.extra {
+}
+
+fn push_result_contract(text: &mut String, schema: &Value) {
+    let schema = serde_json::to_string(schema).unwrap_or_default();
+    let _ = write!(
+        text,
+        "\n\nResult contract: when the task is done, submit your final answer as JSON \
+         through `ctx result` - pipe it to stdin (for example `echo '<json>' | ctx result`) \
+         or pass `--file <path>`. The payload must validate against this schema:\n{schema}\n\
+         A rejected submit prints the validation errors on stderr; fix the payload and \
+         submit again. Wait for your child agents to finish before submitting."
+    );
+}
+
+fn push_extra(text: &mut String, extra: Option<&str>) {
+    if let Some(extra) = extra {
         text.push_str("\n\n");
         text.push_str(extra);
     }
-    text
 }
