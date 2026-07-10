@@ -89,6 +89,7 @@ fn full_session_create() -> Request {
     Request::SessionCreate(Box::new(SessionCreate {
         engine: "claude".into(),
         model: Some("haiku".into()),
+        effort: Some("high".into()),
         prompt: "do the thing".into(),
         profiles,
         workspace: None,
@@ -139,6 +140,7 @@ fn session_create_frame_shape() {
             "data":{
                 "engine":"claude",
                 "model":"haiku",
+                "effort":"high",
                 "prompt":"do the thing",
                 "profiles":{"claude":"default","codex":"work"},
                 "caps":{

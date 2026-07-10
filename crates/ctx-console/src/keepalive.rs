@@ -121,6 +121,7 @@ impl Keepalive {
         let spec = SessionSpec {
             engine: ENGINE.to_owned(),
             model: Some(KEEPALIVE_MODEL.to_owned()),
+            effort: None,
             prompt: KEEPALIVE_PROMPT.to_owned(),
             profiles: [(ENGINE.to_owned(), profile.to_owned())].into(),
             workspace: Some(workspace),

@@ -161,6 +161,7 @@ async fn the_prologue_alone_drives_ask_and_result_through_the_sandbox() {
         .create_session(SessionCreate {
             engine: "claude".to_owned(),
             model: Some("haiku".to_owned()),
+            effort: None,
             prompt: PROMPT.to_owned(),
             profiles: profile_map.clone(),
             workspace: None,

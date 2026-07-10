@@ -468,6 +468,7 @@ pub(crate) fn create_spec(prompt: &str) -> SessionCreate {
     SessionCreate {
         engine: "fake".to_owned(),
         model: Some("fake-1".to_owned()),
+        effort: None,
         prompt: prompt.to_owned(),
         profiles: BTreeMap::from([("fake".to_owned(), "default".to_owned())]),
         workspace: None,

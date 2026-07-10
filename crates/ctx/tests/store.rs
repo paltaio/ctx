@@ -15,6 +15,7 @@ fn meta() -> SessionMeta {
         config: SessionCreate {
             engine: "claude".into(),
             model: Some("haiku".into()),
+            effort: None,
             prompt: "count the machines".into(),
             profiles: BTreeMap::from([("claude".into(), "default".into())]),
             workspace: None,
@@ -121,6 +122,7 @@ fn meta_rewrite_on_state_change_is_atomic() {
             parent_id: None,
             engine: "claude".into(),
             model: "haiku".into(),
+            effort: Some("high".into()),
             depth: 0,
             status: None,
             engine_session: Some("11111111-2222-3333-4444-555555555555".into()),
@@ -148,6 +150,38 @@ fn meta_written_before_pins_existed_deserializes_with_none() {
     let read = store.read_meta("s1").unwrap();
     assert!(read.pins.is_empty());
     assert_eq!(read.config, meta().config);
+}
+
+#[test]
+fn agent_meta_without_effort_deserializes_with_none() {
+    let tmp = TempDir::new().unwrap();
+    let store = FsStore::open(tmp.path()).unwrap();
+    let mut meta = meta();
+    meta.agents.insert(
+        "a1".into(),
+        AgentMeta {
+            parent_id: None,
+            engine: "claude".into(),
+            model: "haiku".into(),
+            effort: Some("high".into()),
+            depth: 0,
+            status: None,
+            engine_session: None,
+            turns_used: 0,
+            spent_usd: 0.0,
+        },
+    );
+    store.create_session("s1", &meta).unwrap();
+
+    let path = tmp.path().join("sessions/s1/meta.json");
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    value["agents"]["a1"]
+        .as_object_mut()
+        .unwrap()
+        .remove("effort");
+    fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+
+    assert_eq!(store.read_meta("s1").unwrap().agents["a1"].effort, None);
 }
 
 #[test]

@@ -138,6 +138,7 @@ fn session_meta(
         config: SessionCreate {
             engine: engine.id.into(),
             model: Some(engine.model.into()),
+            effort: None,
             prompt: prompt.into(),
             profiles: profiles.clone(),
             workspace: None,

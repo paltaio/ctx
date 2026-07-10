@@ -129,6 +129,7 @@ fn meta(state: SessionState) -> SessionMeta {
         config: SessionCreate {
             engine: "claude".into(),
             model: Some("haiku".into()),
+            effort: None,
             prompt: "count the machines".into(),
             profiles: BTreeMap::from([("claude".into(), "default".into())]),
             workspace: None,
@@ -277,6 +278,7 @@ fn fake_create() -> Request {
     Request::SessionCreate(Box::new(SessionSpec {
         engine: "fake".into(),
         model: Some("fake-1".into()),
+        effort: None,
         prompt: "do the thing".into(),
         profiles: BTreeMap::from([("fake".into(), "default".into())]),
         ..SessionSpec::default()
@@ -1249,6 +1251,7 @@ async fn send_resumes_an_orphaned_session_and_rebinds_its_sockets() {
         config: SessionSpec {
             engine: "fake".into(),
             model: Some("fake-1".into()),
+            effort: None,
             prompt: "recover me".into(),
             profiles: BTreeMap::from([("fake".into(), "default".into())]),
             ..SessionSpec::default()
@@ -1260,6 +1263,7 @@ async fn send_resumes_an_orphaned_session_and_rebinds_its_sockets() {
                 parent_id: None,
                 engine: "fake".into(),
                 model: "fake-1".into(),
+                effort: None,
                 depth: 0,
                 status: None,
                 engine_session: Some("es-orph".into()),
@@ -1340,6 +1344,7 @@ async fn tool_register_adopts_a_stored_session() {
         config: SessionSpec {
             engine: "fake".into(),
             model: Some("fake-1".into()),
+            effort: None,
             prompt: "recover me".into(),
             profiles: BTreeMap::from([("fake".into(), "default".into())]),
             ..SessionSpec::default()
@@ -1351,6 +1356,7 @@ async fn tool_register_adopts_a_stored_session() {
                 parent_id: None,
                 engine: "fake".into(),
                 model: "fake-1".into(),
+                effort: None,
                 depth: 0,
                 status: None,
                 engine_session: Some("es-reg".into()),

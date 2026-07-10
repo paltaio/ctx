@@ -358,6 +358,43 @@ async fn an_invalid_external_workspace_is_refused_at_create() {
 }
 
 #[tokio::test]
+async fn a_create_effort_binds_the_root_agent_and_survives_a_model_rebind() {
+    let rig = rig(&[
+        lines(&[final_line("one"), EXIT_OK.to_owned()]),
+        lines(&[final_line("two"), EXIT_OK.to_owned()]),
+    ]);
+    let mut spec = create_spec("think hard");
+    spec.effort = Some("high".to_owned());
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    rig.manager
+        .send(&sid, None, "keep going", Some("fake-2"), true)
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed))
+            .count()
+            == 2
+    })
+    .await;
+
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[0].effort.as_deref(), Some("high"));
+    assert_eq!(specs[1].model, "fake-2");
+    assert_eq!(
+        specs[1].effort.as_deref(),
+        Some("high"),
+        "a send rebinds model only; effort stays bound"
+    );
+    let meta = rig.store.read_meta(&sid).unwrap();
+    assert_eq!(meta.agents["a1"].effort.as_deref(), Some("high"));
+}
+
+#[tokio::test]
 async fn a_live_child_defers_completion_until_its_summary_round_trip() {
     let rig = rig(&[
         // Root turn 1: ends while the child still runs.
@@ -384,7 +421,7 @@ async fn a_live_child_defers_completion_until_its_summary_round_trip() {
             SpawnSpec {
                 engine: "fake".to_owned(),
                 model: Some("fake-1".to_owned()),
-                effort: None,
+                effort: Some("low".to_owned()),
                 prompt: "help out".to_owned(),
             },
         )
@@ -405,6 +442,15 @@ async fn a_live_child_defers_completion_until_its_summary_round_trip() {
     let specs = rig.engine.specs();
     assert_eq!(specs.len(), 3);
     assert_eq!(specs[2].prompt, "Agent a2 completed: child done");
+    assert_eq!(specs[0].effort, None, "no create effort stays none");
+    assert_eq!(
+        specs[1].effort.as_deref(),
+        Some("low"),
+        "the spawn effort rides the child's turn"
+    );
+    let meta = rig.store.read_meta(&sid).unwrap();
+    assert_eq!(meta.agents["a1"].effort, None);
+    assert_eq!(meta.agents["a2"].effort.as_deref(), Some("low"));
 }
 
 #[tokio::test]

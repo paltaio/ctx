@@ -84,6 +84,10 @@ pub struct AgentMeta {
     pub parent_id: Option<String>,
     pub engine: String,
     pub model: String,
+    /// The agent's engine-opaque reasoning effort, bound at creation;
+    /// restored on adoption so it survives a daemon restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub depth: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<AgentStatus>,

@@ -532,6 +532,7 @@ fn session_spec(plan: &Plan, handoff: Option<&str>) -> SessionSpec {
     SessionSpec {
         engine: plan.engine.clone(),
         model: Some(plan.orchestrator_model.clone()),
+        effort: None,
         prompt,
         profiles: BTreeMap::from([(plan.engine.clone(), plan.profile.clone())]),
         workspace: Some(plan.workspace.to_string_lossy().into_owned()),

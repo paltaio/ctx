@@ -289,6 +289,7 @@ fn running_meta() -> SessionMeta {
         config: SessionCreate {
             engine: "claude".into(),
             model: None,
+            effort: None,
             prompt: "p".into(),
             profiles: BTreeMap::from([("claude".into(), "default".into())]),
             workspace: None,

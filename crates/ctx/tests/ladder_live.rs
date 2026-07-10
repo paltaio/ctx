@@ -94,6 +94,7 @@ async fn a_threshold_message_reaches_the_live_agent_mid_turn() {
     let spec = SessionSpec {
         engine: "claude".to_owned(),
         model: Some("haiku".to_owned()),
+        effort: None,
         prompt: PROMPT.to_owned(),
         profiles: BTreeMap::from([("claude".to_owned(), "default".to_owned())]),
         policies: Some(ladder()),

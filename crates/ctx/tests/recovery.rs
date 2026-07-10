@@ -42,6 +42,7 @@ fn stored_meta(state: SessionState, engine_session: Option<&str>) -> SessionMeta
                 parent_id: None,
                 engine: "fake".to_owned(),
                 model: "fake-1".to_owned(),
+                effort: Some("low".to_owned()),
                 depth: 0,
                 status: None,
                 engine_session: engine_session.map(str::to_owned),
@@ -186,6 +187,11 @@ async fn resuming_an_orphaned_session_quiesces_the_container_first() {
     assert_eq!(specs.len(), 1);
     assert_eq!(specs[0].engine_session.as_deref(), Some("es-orph"));
     assert_eq!(specs[0].prompt, "carry on");
+    assert_eq!(
+        specs[0].effort.as_deref(),
+        Some("low"),
+        "adoption restores the stored effort"
+    );
 
     // A session that is no longer orphaned refuses the orphan resume.
     let err = manager

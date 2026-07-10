@@ -256,6 +256,7 @@ fn session_creation_pre_creates_the_shadow_target_dirs() {
         config: SessionCreate {
             engine: "claude".into(),
             model: Some("haiku".into()),
+            effort: None,
             prompt: "count the machines".into(),
             profiles: BTreeMap::from([
                 ("claude".into(), "default".into()),

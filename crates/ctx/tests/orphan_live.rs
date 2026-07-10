@@ -172,6 +172,7 @@ async fn start_severed_session(profile_map: &BTreeMap<String, String>) -> Severe
         .create_session(SessionCreate {
             engine: "claude".to_owned(),
             model: Some("haiku".to_owned()),
+            effort: None,
             prompt: PROMPT.to_owned(),
             profiles: profile_map.clone(),
             workspace: None,

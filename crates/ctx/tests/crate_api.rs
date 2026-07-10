@@ -43,6 +43,7 @@ fn spec(prompt: &str) -> SessionSpec {
     SessionSpec {
         engine: "fake".to_owned(),
         model: Some("fake-1".to_owned()),
+        effort: None,
         prompt: prompt.to_owned(),
         profiles: BTreeMap::from([("fake".to_owned(), "default".to_owned())]),
         ..SessionSpec::default()
@@ -541,6 +542,7 @@ fn codex_spec(prompt: &str, model: Option<&str>) -> SessionSpec {
     SessionSpec {
         engine: "codex".to_owned(),
         model: model.map(str::to_owned),
+        effort: None,
         prompt: prompt.to_owned(),
         profiles: BTreeMap::from([("codex".to_owned(), "default".to_owned())]),
         ..SessionSpec::default()
@@ -629,6 +631,7 @@ async fn a_codex_session_without_any_model_fails_as_no_model() {
     let claude = SessionSpec {
         engine: "claude".to_owned(),
         model: None,
+        effort: None,
         prompt: "no model anywhere".to_owned(),
         profiles: BTreeMap::from([("claude".to_owned(), "default".to_owned())]),
         ..SessionSpec::default()

@@ -212,6 +212,7 @@ async fn a_reopened_root_adopted_after_restart_rearms_the_ladder() {
                 parent_id: None,
                 engine: "fake".to_owned(),
                 model: "fake-1".to_owned(),
+                effort: None,
                 depth: 0,
                 status: Some(AgentStatus::Completed),
                 engine_session: Some("es-old".to_owned()),

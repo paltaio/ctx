@@ -119,6 +119,7 @@ fn session_spec() -> SessionSpec {
     SessionSpec {
         engine: "claude".to_owned(),
         model: Some("haiku".to_owned()),
+        effort: None,
         prompt: ROOT_PROMPT.to_owned(),
         profiles: BTreeMap::from([("claude".to_owned(), "default".to_owned())]),
         result_schema: Some(result_schema()),
