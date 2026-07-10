@@ -58,8 +58,8 @@ mod common_sandbox;
 mod common_shim;
 use common_exec::run;
 use common_live::{
-    LateRunner, bridge_wait_exec, build_test_image, create_sandbox, seed_state, serve_proxy,
-    session_result, wait_until,
+    LateRunner, LiveEngine, bridge_wait_exec, build_test_image, create_sandbox, seed_state,
+    serve_proxy, session_result, wait_until,
 };
 
 const PROMPT: &str = "Ask the human operator for the secret codeword. Once you have their \
@@ -99,7 +99,7 @@ struct LiveRig {
 
 async fn wire() -> LiveRig {
     build_test_image().await;
-    let (state, _profile_dir) = seed_state().await;
+    let (state, _profile_dir) = seed_state(&LiveEngine::claude()).await;
 
     let store = Arc::new(FsStore::open(state.path()).unwrap());
     let (runner_tx, runner_rx) = watch::channel(None::<Arc<dyn ProcessRunner>>);
@@ -130,10 +130,11 @@ impl LiveRig {
     /// Serves the session's sockets and creates its sandbox, returning
     /// the sandbox id.
     async fn attach_sandbox(&self, sid: &str, profile_map: &BTreeMap<String, String>) -> SandboxId {
+        let engine = LiveEngine::claude();
         let run_dir = self.store.run_dir(sid).unwrap();
-        serve_proxy(&self.proxy, sid, &run_dir).await;
+        serve_proxy(&engine, &self.proxy, sid, &run_dir).await;
         self.harness.serve_session(sid).await.unwrap();
-        create_sandbox(&self.driver, self.state.path(), sid, profile_map).await
+        create_sandbox(&engine, &self.driver, self.state.path(), sid, profile_map).await
     }
 }
 

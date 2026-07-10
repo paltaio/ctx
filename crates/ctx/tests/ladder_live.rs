@@ -47,7 +47,7 @@ mod common_sandbox;
 #[expect(dead_code, reason = "this binary uses only the shim builder")]
 mod common_shim;
 use common_image::TEST_TAG;
-use common_live::{build_test_image, seed_state, session_result, wait_until};
+use common_live::{LiveEngine, build_test_image, seed_state, session_result, wait_until};
 
 const CODEWORD: &str = "LADDER-ACK-7";
 
@@ -81,7 +81,7 @@ fn ladder() -> Policies {
 #[ignore = "requires the local docker daemon and claude credentials"]
 async fn a_threshold_message_reaches_the_live_agent_mid_turn() {
     build_test_image().await;
-    let (state, _profile_dir) = seed_state().await;
+    let (state, _profile_dir) = seed_state(&LiveEngine::claude()).await;
     let config = Config {
         state_dir: state.path().to_owned(),
         sandbox: SandboxConfig {

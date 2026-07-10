@@ -37,7 +37,7 @@ mod common_sandbox;
 #[path = "common/shim.rs"]
 #[expect(dead_code, reason = "this binary uses only the shim builder")]
 mod common_shim;
-use common_image::{TEST_TAG, seed_claude_cache};
+use common_image::{TEST_TAG, seed_engine_cache};
 use common_live::build_test_image;
 
 const WAIT: Duration = Duration::from_mins(2);
@@ -47,7 +47,7 @@ const WAIT: Duration = Duration::from_mins(2);
 async fn a_live_login_prompts_a_claude_url_and_cancel_removes_the_sandbox() {
     build_test_image().await;
     let state = tempfile::tempdir().unwrap();
-    seed_claude_cache(state.path()).await;
+    seed_engine_cache(state.path(), "claude", CLAUDE_PIN).await;
     let profile = profiles::ensure(state.path(), "claude", "default").unwrap();
 
     let driver: Arc<dyn SandboxDriver> =

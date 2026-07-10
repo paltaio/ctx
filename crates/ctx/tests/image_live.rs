@@ -32,12 +32,11 @@ use futures_util::FutureExt;
 #[path = "common/exec.rs"]
 mod common_exec;
 #[path = "common/image.rs"]
-#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_image;
 #[path = "common/sandbox.rs"]
 #[expect(dead_code, reason = "this binary uses only the sid helper")]
 mod common_sandbox;
-use common_image::{TEST_TAG, repo_root, seed_claude_cache};
+use common_image::{TEST_TAG, repo_root, seed_engine_cache};
 use common_sandbox::test_sid;
 
 /// Runs argv in the sandbox with the autoupdater disabled, returning the
@@ -81,7 +80,7 @@ async fn the_built_image_runs_the_shim_and_the_mounted_claude_binary() {
     eprintln!("image label -> {label}");
 
     let state = tempfile::tempdir().expect("the state dir should create");
-    seed_claude_cache(state.path()).await;
+    seed_engine_cache(state.path(), "claude", CLAUDE_PIN).await;
 
     let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
     let sid = test_sid();

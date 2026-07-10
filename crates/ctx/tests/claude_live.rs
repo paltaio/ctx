@@ -46,7 +46,7 @@ mod common_sandbox;
 #[expect(dead_code, reason = "this binary uses only the shim builder")]
 mod common_shim;
 use common_exec::run;
-use common_live::with_live_session;
+use common_live::{LiveEngine, with_live_session};
 
 const MARKER_PROMPT: &str = "Use your Write tool to create the file /workspace/marker.txt \
     containing exactly this single line: ctx-live-check\nThen reply with exactly: done";
@@ -92,7 +92,7 @@ async fn run_turn(
 #[tokio::test]
 #[ignore = "requires the local docker daemon and claude credentials"]
 async fn adapter_turns_run_tools_and_resume_in_the_sandbox() {
-    with_live_session(MARKER_PROMPT, async |live| {
+    with_live_session(&LiveEngine::claude(), MARKER_PROMPT, async |live| {
         let engine = ClaudeEngine::new();
         let (events, outcome) = run_turn(
             &live.driver,

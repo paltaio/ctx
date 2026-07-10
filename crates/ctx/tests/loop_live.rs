@@ -54,7 +54,7 @@ mod common_shim;
 #[path = "common/workspace.rs"]
 mod common_workspace;
 use common_image::TEST_TAG;
-use common_live::{build_test_image, seed_state};
+use common_live::{LiveEngine, build_test_image, seed_state};
 
 const CODEWORD: &str = "ember-lynx-9";
 const HANDOFF_MARK: &str = "continue-with-codeword-task";
@@ -439,7 +439,7 @@ fn assert_workspace(workspace: &Path) {
 async fn smoke_round(round: u32) {
     eprintln!("loop smoke round {round}");
     build_test_image().await;
-    let (state, _profile_dir) = seed_state().await;
+    let (state, _profile_dir) = seed_state(&LiveEngine::claude()).await;
     std::fs::write(
         state.path().join("config.toml"),
         format!("[sandbox]\nimage = \"{TEST_TAG}\"\n"),

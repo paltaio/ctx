@@ -61,8 +61,8 @@ mod common_sandbox;
 mod common_shim;
 use common_exec::run;
 use common_live::{
-    LateRunner, bridge_wait_exec, build_test_image, create_sandbox, seed_state, serve_proxy,
-    session_result, wait_until,
+    LateRunner, LiveEngine, bridge_wait_exec, build_test_image, create_sandbox, seed_state,
+    serve_proxy, session_result, wait_until,
 };
 
 const PROMPT: &str = "Use your Bash tool to run exactly this command in the foreground and \
@@ -148,8 +148,9 @@ fn a_dead_managers_session_is_orphaned_quiesced_and_resumed() {
 }
 
 async fn start_severed_session(profile_map: &BTreeMap<String, String>) -> Severed {
+    let engine = LiveEngine::claude();
     build_test_image().await;
-    let (state, _profile_dir) = seed_state().await;
+    let (state, _profile_dir) = seed_state(&engine).await;
     let store = Arc::new(FsStore::open(state.path()).unwrap());
     let (runner_tx, runner_rx) = watch::channel(None::<Arc<dyn ProcessRunner>>);
     let manager = Arc::new(SessionManager::new(
@@ -185,9 +186,9 @@ async fn start_severed_session(profile_map: &BTreeMap<String, String>) -> Severe
         .await
         .unwrap();
     let run_dir = store.run_dir(&sid).unwrap();
-    serve_proxy(&proxy, &sid, &run_dir).await;
+    serve_proxy(&engine, &proxy, &sid, &run_dir).await;
     harness.serve_session(&sid).await.unwrap();
-    let sandbox = create_sandbox(&driver, state.path(), &sid, profile_map).await;
+    let sandbox = create_sandbox(&engine, &driver, state.path(), &sid, profile_map).await;
 
     let result = AssertUnwindSafe(async {
         let (code, _, _) = run(&driver, &sandbox, &bridge_wait_exec()).await;
@@ -258,7 +259,7 @@ async fn recover(severed: &Severed) {
     ));
     let proxy = Arc::new(EgressProxy::new());
     let run_dir = store.run_dir(sid).unwrap();
-    serve_proxy(&proxy, sid, &run_dir).await;
+    serve_proxy(&LiveEngine::claude(), &proxy, sid, &run_dir).await;
     harness.serve_session(sid).await.unwrap();
 
     // The leftover engine process survived the manager's death.

@@ -47,7 +47,7 @@ mod common_sandbox;
 #[expect(dead_code, reason = "this binary uses only the shim builder")]
 mod common_shim;
 use common_image::TEST_TAG;
-use common_live::{build_test_image, seed_state, wait_until};
+use common_live::{LiveEngine, build_test_image, seed_state, wait_until};
 
 /// How long one turn may take; each is at most a couple of haiku turns.
 const STAGE_WAIT: Duration = Duration::from_mins(5);
@@ -79,7 +79,7 @@ fn completed_turns(events: &[Event]) -> usize {
 #[ignore = "requires the local docker daemon and claude credentials"]
 async fn a_send_with_a_model_resumes_the_conversation_on_the_new_model() {
     build_test_image().await;
-    let (state, _profile_dir) = seed_state().await;
+    let (state, _profile_dir) = seed_state(&LiveEngine::claude()).await;
     let config = Config {
         state_dir: state.path().to_owned(),
         sandbox: SandboxConfig {

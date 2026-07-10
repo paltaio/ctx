@@ -1,7 +1,8 @@
-//! Shared scaffold for live claude-in-sandbox tests: builds the sandbox
+//! Shared scaffold for live engine-in-sandbox tests: builds the sandbox
 //! image, wires a session's profile, credentials, store, egress proxy,
 //! and sandbox, waits for the shim's net bridge, and destroys the
-//! sandbox even when the test body panics.
+//! sandbox even when the test body panics. Everything engine-specific
+//! rides a [`LiveEngine`] descriptor.
 //!
 //! Including binaries must also declare the sibling `common_*` modules
 //! this scaffold builds on.
@@ -19,7 +20,9 @@ use async_trait::async_trait;
 use ctx::egress::EgressPolicy;
 use ctx::egress::proxy::EgressProxy;
 use ctx::engine::claude::ClaudeEngine;
+use ctx::engine::codex::CodexEngine;
 use ctx::engine::{Engine, ExecSpec};
+use ctx::image::cache::{CLAUDE_PIN, CODEX_PIN};
 use ctx::image::{BuildRequest, ImageBuilder};
 use ctx::profiles;
 use ctx::sandbox::{DockerDriver, SandboxDriver, SandboxId, SandboxSpec};
@@ -30,14 +33,66 @@ use futures_util::FutureExt;
 use serde_json::Value;
 use tokio::sync::watch;
 
-use crate::common_credentials::seed_claude_credentials;
+use crate::common_credentials::{HostLogin, seed_credentials};
 use crate::common_exec::run;
-use crate::common_image::{TEST_TAG, claude_pins, repo_root, seed_claude_cache};
+use crate::common_image::{TEST_TAG, repo_root, seed_engine_cache};
 use crate::common_sandbox::test_sid;
 use crate::common_shim::build_shim;
 
-/// One live claude session wired end to end: state dir, profile,
-/// egress proxy, and a running sandbox.
+/// The per-engine knobs the live scaffold turns on: the engine's id,
+/// the cheap model live turns pin, the adapter's provider domains, the
+/// binary pin, and where the host login's credentials come from.
+pub(crate) struct LiveEngine {
+    pub(crate) id: &'static str,
+    /// The model every live turn pins.
+    pub(crate) model: &'static str,
+    /// The provider domains seeding the session's egress allowlist.
+    pub(crate) domains: Vec<String>,
+    /// The engine binary version live sessions record and run.
+    pub(crate) pin: &'static str,
+    /// The host login the profile's credentials are copied from.
+    pub(crate) login: HostLogin,
+}
+
+impl LiveEngine {
+    /// The claude live descriptor.
+    pub(crate) fn claude() -> Self {
+        Self {
+            id: "claude",
+            model: "haiku",
+            domains: ClaudeEngine::new().provider_domains(),
+            pin: CLAUDE_PIN,
+            login: HostLogin {
+                dir_var: "CLAUDE_CONFIG_DIR",
+                default_dir: ".claude",
+                file: ".credentials.json",
+            },
+        }
+    }
+
+    /// The codex live descriptor.
+    pub(crate) fn codex() -> Self {
+        Self {
+            id: "codex",
+            model: "gpt-5.4-mini",
+            domains: CodexEngine::new().provider_domains(),
+            pin: CODEX_PIN,
+            login: HostLogin {
+                dir_var: "CODEX_HOME",
+                default_dir: ".codex",
+                file: "auth.json",
+            },
+        }
+    }
+
+    /// The pins a live session records.
+    pub(crate) fn pins(&self) -> BTreeMap<String, String> {
+        BTreeMap::from([(self.id.to_owned(), self.pin.to_owned())])
+    }
+}
+
+/// One live session wired end to end: state dir, profile, egress
+/// proxy, and a running sandbox.
 pub(crate) struct LiveSession {
     pub(crate) state: tempfile::TempDir,
     pub(crate) profile_dir: PathBuf,
@@ -47,11 +102,15 @@ pub(crate) struct LiveSession {
     proxy: Arc<EgressProxy>,
 }
 
-fn session_meta(prompt: &str, profiles: &BTreeMap<String, String>) -> SessionMeta {
+fn session_meta(
+    engine: &LiveEngine,
+    prompt: &str,
+    profiles: &BTreeMap<String, String>,
+) -> SessionMeta {
     SessionMeta {
         config: SessionCreate {
-            engine: "claude".into(),
-            model: Some("haiku".into()),
+            engine: engine.id.into(),
+            model: Some(engine.model.into()),
             prompt: prompt.into(),
             profiles: profiles.clone(),
             workspace: None,
@@ -65,7 +124,7 @@ fn session_meta(prompt: &str, profiles: &BTreeMap<String, String>) -> SessionMet
         },
         state: SessionState::Created,
         agents: BTreeMap::new(),
-        pins: claude_pins(),
+        pins: engine.pins(),
     }
 }
 
@@ -168,29 +227,30 @@ pub(crate) async fn build_test_image() {
         .expect("the image should build");
 }
 
-/// Creates a state dir holding a seeded default claude profile and the
-/// pinned claude binary in its engine-bin cache, returning the dir and
-/// the profile directory.
-pub(crate) async fn seed_state() -> (tempfile::TempDir, PathBuf) {
+/// Creates a state dir holding the engine's seeded default profile and
+/// its pinned binary in the engine-bin cache, returning the dir and the
+/// profile directory.
+pub(crate) async fn seed_state(engine: &LiveEngine) -> (tempfile::TempDir, PathBuf) {
     let state = tempfile::tempdir().unwrap();
-    let profile = profiles::ensure(state.path(), "claude", "default").unwrap();
-    seed_claude_credentials(&profile.dir);
-    seed_claude_cache(state.path()).await;
+    let profile = profiles::ensure(state.path(), engine.id, "default").unwrap();
+    seed_credentials(&engine.login, &profile.dir);
+    seed_engine_cache(state.path(), engine.id, engine.pin).await;
     (state, profile.dir)
 }
 
 /// Restricts the run dir to its owner and binds the session's egress
 /// proxy socket inside it.
-pub(crate) async fn serve_proxy(proxy: &Arc<EgressProxy>, sid: &str, run_dir: &Path) {
+pub(crate) async fn serve_proxy(
+    engine: &LiveEngine,
+    proxy: &Arc<EgressProxy>,
+    sid: &str,
+    run_dir: &Path,
+) {
     // The production scheme: world-connectable sockets confined by an
     // owner-only run dir.
     fs::set_permissions(run_dir, fs::Permissions::from_mode(0o700)).unwrap();
     proxy
-        .serve_session(
-            sid,
-            run_dir,
-            EgressPolicy::new(ClaudeEngine::new().provider_domains()),
-        )
+        .serve_session(sid, run_dir, EgressPolicy::new(engine.domains.clone()))
         .await
         .unwrap();
 }
@@ -198,6 +258,7 @@ pub(crate) async fn serve_proxy(proxy: &Arc<EgressProxy>, sid: &str, run_dir: &P
 /// Creates and starts a test-labeled sandbox wired with the session's
 /// profile mounts.
 pub(crate) async fn create_sandbox(
+    engine: &LiveEngine,
     driver: &DockerDriver,
     state: &Path,
     sid: &str,
@@ -206,30 +267,30 @@ pub(crate) async fn create_sandbox(
     let mut spec = SandboxSpec::new(TEST_TAG, sid, "test-state");
     spec.extra_labels
         .push(("ctx.test".to_owned(), "1".to_owned()));
-    spec.mounts = profiles::session_mounts(state, sid, None, profile_map, &claude_pins()).unwrap();
+    spec.mounts = profiles::session_mounts(state, sid, None, profile_map, &engine.pins()).unwrap();
     driver
         .create(&spec)
         .await
         .expect("the sandbox should create and start")
 }
 
-async fn create(prompt: &str) -> LiveSession {
+async fn create(engine: &LiveEngine, prompt: &str) -> LiveSession {
     build_test_image().await;
-    let (state, profile_dir) = seed_state().await;
+    let (state, profile_dir) = seed_state(engine).await;
 
-    let profile_map = BTreeMap::from([("claude".to_owned(), "default".to_owned())]);
+    let profile_map = BTreeMap::from([(engine.id.to_owned(), "default".to_owned())]);
     let sid = test_sid();
     let store = FsStore::open(state.path()).unwrap();
     store
-        .create_session(&sid, &session_meta(prompt, &profile_map))
+        .create_session(&sid, &session_meta(engine, prompt, &profile_map))
         .unwrap();
     let run_dir = store.run_dir(&sid).unwrap();
 
     let proxy = Arc::new(EgressProxy::new());
-    serve_proxy(&proxy, &sid, &run_dir).await;
+    serve_proxy(engine, &proxy, &sid, &run_dir).await;
 
     let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
-    let sandbox = create_sandbox(&driver, state.path(), &sid, &profile_map).await;
+    let sandbox = create_sandbox(engine, &driver, state.path(), &sid, &profile_map).await;
 
     LiveSession {
         state,
@@ -241,11 +302,15 @@ async fn create(prompt: &str) -> LiveSession {
     }
 }
 
-/// Wires one live claude session, runs the body against it once the
-/// shim bridge is up, and destroys the sandbox even when the body
+/// Wires one live session on the engine, runs the body against it once
+/// the shim bridge is up, and destroys the sandbox even when the body
 /// panics.
-pub(crate) async fn with_live_session(prompt: &str, body: impl AsyncFnOnce(&LiveSession)) {
-    let live = create(prompt).await;
+pub(crate) async fn with_live_session(
+    engine: &LiveEngine,
+    prompt: &str,
+    body: impl AsyncFnOnce(&LiveSession),
+) {
+    let live = create(engine, prompt).await;
     let result = AssertUnwindSafe(async {
         let (code, _, _) = run(&live.driver, &live.sandbox, &bridge_wait_exec()).await;
         assert_eq!(code, 0, "the shim bridge should come up");
