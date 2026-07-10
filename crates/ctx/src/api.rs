@@ -15,8 +15,8 @@ use tokio_util::task::TaskTracker;
 
 use crate::config::{Config, SandboxConfig, SessionDefaults};
 use crate::egress::proxy::{EgressProxy, ProxyError};
-use crate::engine::claude::{ClaudeEngine, LoginEnv, USAGE_WINDOW};
-use crate::engine::{Engine, EngineError, UsageInfo};
+use crate::engine::claude::{ClaudeEngine, USAGE_WINDOW};
+use crate::engine::{Engine, EngineError, LoginEnv, UsageInfo};
 use crate::harness::{AnswerError, HarnessConfig, HarnessError, HarnessServer};
 use crate::image::cache::{BinaryCache, FetchError, resolved_pins};
 use crate::profiles::{self, ProfileError};
@@ -180,12 +180,9 @@ impl CtxBuilder {
         let proxy = Arc::new(EgressProxy::new());
         let claude = build_claude(
             &engine_configs,
-            &pins,
-            &driver,
-            &sandbox,
-            &binaries,
-            &proxy,
-            &state_dir,
+            login_env(
+                "claude", &pins, &driver, &sandbox, &binaries, &proxy, &state_dir,
+            ),
         );
         manager.register_engine(Arc::clone(&claude) as Arc<dyn Engine>);
         for engine in self.engines {
@@ -225,31 +222,41 @@ impl CtxBuilder {
     }
 }
 
-/// Assembles the claude adapter from config: the model-window map, and
-/// the login wiring when a claude binary is pinned.
-fn build_claude(
-    engine_configs: &BTreeMap<String, crate::config::EngineConfig>,
+/// Builds one engine's login wiring when its binary is pinned; an
+/// unpinned engine gets none and its login stays unsupported.
+fn login_env(
+    engine: &str,
     pins: &BTreeMap<String, String>,
     driver: &Arc<dyn SandboxDriver>,
     sandbox: &SandboxConfig,
     binaries: &Arc<BinaryCache>,
     proxy: &Arc<EgressProxy>,
     state_dir: &Path,
+) -> Option<LoginEnv> {
+    let version = pins.get(engine)?;
+    Some(LoginEnv {
+        driver: Arc::clone(driver),
+        image: sandbox.image.clone(),
+        binaries: Arc::clone(binaries),
+        version: version.clone(),
+        proxy: Arc::clone(proxy),
+        state_dir: state_dir.to_owned(),
+    })
+}
+
+/// Assembles the claude adapter from config: the model-window map, and
+/// the login wiring when one is built.
+fn build_claude(
+    engine_configs: &BTreeMap<String, crate::config::EngineConfig>,
+    login: Option<LoginEnv>,
 ) -> Arc<ClaudeEngine> {
     let windows = engine_configs
         .get("claude")
         .map(|e| e.windows.clone())
         .unwrap_or_default();
     let mut claude = ClaudeEngine::with_windows(windows);
-    if let Some(version) = pins.get("claude") {
-        claude = claude.with_login(LoginEnv {
-            driver: Arc::clone(driver),
-            image: sandbox.image.clone(),
-            binaries: Arc::clone(binaries),
-            version: version.clone(),
-            proxy: Arc::clone(proxy),
-            state_dir: state_dir.to_owned(),
-        });
+    if let Some(env) = login {
+        claude = claude.with_login(env);
     }
     Arc::new(claude)
 }

@@ -10,10 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ctx::egress::proxy::EgressProxy;
-use ctx::engine::claude::{ClaudeEngine, ClaudeParser, LoginEnv, is_uuid, run_login_flow};
+use ctx::engine::claude::{ClaudeEngine, ClaudeParser, is_uuid, run_login_flow};
 use ctx::engine::{
-    Engine, EngineError, ExecSpec, LoginInputs, LoginSink, TurnEnd, TurnOutcome, TurnParser,
-    TurnSpec,
+    Engine, EngineError, ExecSpec, LoginEnv, LoginInputs, LoginSink, TurnEnd, TurnOutcome,
+    TurnParser, TurnSpec,
 };
 use ctx::image::cache::BinaryCache;
 use ctx::sandbox::SandboxDriver;

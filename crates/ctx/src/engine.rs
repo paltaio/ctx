@@ -9,6 +9,7 @@ use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -16,7 +17,9 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::sandbox::{ExecHandle, SandboxError};
+use crate::egress::proxy::EgressProxy;
+use crate::image::cache::BinaryCache;
+use crate::sandbox::{ExecHandle, SandboxDriver, SandboxError};
 use crate::wire::{Event, Log};
 
 pub mod claude;
@@ -323,6 +326,31 @@ pub struct LoginFlow {
     /// becomes the `login.done` event - `Ok(detail)` for a successful
     /// login, `Err` for a failed one.
     pub task: Pin<Box<dyn Future<Output = Result<Option<String>, EngineError>> + Send>>,
+}
+
+/// The core wiring a login flow's disposable sandbox is built from.
+#[derive(Clone)]
+pub struct LoginEnv {
+    pub driver: Arc<dyn SandboxDriver>,
+    /// The sandbox image tag.
+    pub image: String,
+    /// The host engine-binary cache.
+    pub binaries: Arc<BinaryCache>,
+    /// The pinned engine version.
+    pub version: String,
+    /// The egress proxy the flow's auth-domain listener binds through.
+    pub proxy: Arc<EgressProxy>,
+    /// The state directory per-flow run dirs are created under.
+    pub state_dir: PathBuf,
+}
+
+impl fmt::Debug for LoginEnv {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginEnv")
+            .field("image", &self.image)
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What one login prompt relays to a human; the caller wraps it in the

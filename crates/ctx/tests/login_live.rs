@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ctx::egress::proxy::EgressProxy;
-use ctx::engine::claude::{ClaudeEngine, LoginEnv};
-use ctx::engine::{Engine, LoginCtx, LoginInputs, LoginSink};
+use ctx::engine::claude::ClaudeEngine;
+use ctx::engine::{Engine, LoginCtx, LoginEnv, LoginInputs, LoginSink};
 use ctx::image::cache::{BinaryCache, CLAUDE_PIN};
 use ctx::profiles;
 use ctx::sandbox::{DockerDriver, SandboxDriver};
