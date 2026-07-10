@@ -20,11 +20,9 @@
 )]
 
 use std::fs;
-use std::time::Duration;
 
 use ctx::engine::claude::{ClaudeEngine, is_uuid};
-use ctx::engine::{Engine, TurnEnd, TurnOutcome, TurnSpec};
-use ctx::sandbox::{DockerDriver, SandboxId};
+use ctx::engine::{TurnEnd, TurnSpec};
 use ctx::wire::Event;
 
 #[path = "common/credentials.rs"]
@@ -45,14 +43,10 @@ mod common_sandbox;
 #[path = "common/shim.rs"]
 #[expect(dead_code, reason = "this binary uses only the shim builder")]
 mod common_shim;
-use common_exec::run;
-use common_live::{LiveEngine, with_live_session};
+use common_live::{LiveEngine, RECALL_PROMPT, run_turn, with_live_session};
 
 const MARKER_PROMPT: &str = "Use your Write tool to create the file /workspace/marker.txt \
     containing exactly this single line: ctx-live-check\nThen reply with exactly: done";
-
-const RECALL_PROMPT: &str = "What is the name of the file you created in /workspace earlier in this session? \
-    Reply with just the file name.";
 
 fn turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
     TurnSpec {
@@ -65,28 +59,6 @@ fn turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
         prologue: None,
         steer_settings: None,
     }
-}
-
-/// Runs one adapter-built turn to completion and feeds its stream
-/// through a fresh parser.
-async fn run_turn(
-    driver: &DockerDriver,
-    id: &SandboxId,
-    engine: &ClaudeEngine,
-    spec: &TurnSpec,
-) -> (Vec<Event>, TurnOutcome) {
-    let exec = engine.turn_command(spec);
-    let (code, stdout, stderr) =
-        tokio::time::timeout(Duration::from_mins(5), run(driver, id, &exec))
-            .await
-            .expect("the claude turn should finish within five minutes");
-    assert_eq!(code, 0, "claude should exit 0; stderr: {stderr}");
-    let mut parser = engine.parser();
-    let mut events = Vec::new();
-    for line in stdout.lines() {
-        events.extend(parser.feed_line(line));
-    }
-    (events, parser.finish())
 }
 
 #[tokio::test]

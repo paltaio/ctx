@@ -21,7 +21,7 @@ use ctx::egress::EgressPolicy;
 use ctx::egress::proxy::EgressProxy;
 use ctx::engine::claude::ClaudeEngine;
 use ctx::engine::codex::CodexEngine;
-use ctx::engine::{Engine, ExecSpec};
+use ctx::engine::{Engine, ExecSpec, TurnOutcome, TurnSpec};
 use ctx::image::cache::{CLAUDE_PIN, CODEX_PIN};
 use ctx::image::{BuildRequest, ImageBuilder};
 use ctx::profiles;
@@ -38,6 +38,33 @@ use crate::common_exec::run;
 use crate::common_image::{TEST_TAG, repo_root, seed_engine_cache};
 use crate::common_sandbox::test_sid;
 use crate::common_shim::build_shim;
+
+/// The resume-turn prompt proving context recall on the same engine
+/// session.
+pub(crate) const RECALL_PROMPT: &str = "What is the name of the file you created in /workspace \
+    earlier in this session? Reply with just the file name.";
+
+/// Runs one adapter-built turn to completion and feeds its stream
+/// through a fresh parser.
+pub(crate) async fn run_turn(
+    driver: &DockerDriver,
+    id: &SandboxId,
+    engine: &dyn Engine,
+    spec: &TurnSpec,
+) -> (Vec<Event>, TurnOutcome) {
+    let exec = engine.turn_command(spec);
+    let (code, stdout, stderr) =
+        tokio::time::timeout(Duration::from_mins(5), run(driver, id, &exec))
+            .await
+            .expect("the turn should finish within five minutes");
+    assert_eq!(code, 0, "the engine should exit 0; stderr: {stderr}");
+    let mut parser = engine.parser();
+    let mut events = Vec::new();
+    for line in stdout.lines() {
+        events.extend(parser.feed_line(line));
+    }
+    (events, parser.finish())
+}
 
 /// The per-engine knobs the live scaffold turns on: the engine's id,
 /// the cheap model live turns pin, the adapter's provider domains, the

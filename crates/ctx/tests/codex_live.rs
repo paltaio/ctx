@@ -1,0 +1,280 @@
+//! Live codex adapter test against the local daemon, ignored by
+//! default: the adapter's own turn commands run real codex turns in a
+//! sandbox, the parser normalizes the streams, a second turn resumes
+//! the harvested thread, and a mid-turn kill classifies interrupted.
+//!
+//! Run explicitly (needs a logged-in host codex - `CODEX_HOME` is
+//! honored - and the sandbox image build context):
+//! `cargo test -p ctx --test codex_live -- --ignored --test-threads 1`
+//!
+//! The test builds only the dedicated `ctx-sandbox-test:latest` tag,
+//! creates only containers labeled with its own random session id plus a
+//! `ctx.test` marker, and removes them even when an assertion fails.
+//! Credentials are copied as opaque bytes; their contents are never read
+//! or printed.
+
+#![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
+#![expect(
+    clippy::print_stderr,
+    reason = "build progress and probe observations go to the test log"
+)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use ctx::engine::codex::CodexEngine;
+use ctx::engine::{Engine, TurnEnd, TurnSpec};
+use ctx::sandbox::{ExecStream, SandboxDriver};
+use ctx::wire::Event;
+
+#[path = "common/credentials.rs"]
+mod common_credentials;
+#[path = "common/exec.rs"]
+mod common_exec;
+#[path = "common/image.rs"]
+mod common_image;
+#[path = "common/live.rs"]
+#[expect(
+    dead_code,
+    reason = "this binary reads only part of the scaffold's state"
+)]
+mod common_live;
+#[path = "common/sandbox.rs"]
+#[expect(dead_code, reason = "this binary uses only the sid helper")]
+mod common_sandbox;
+#[path = "common/shim.rs"]
+#[expect(dead_code, reason = "this binary uses only the shim builder")]
+mod common_shim;
+use common_live::{LiveEngine, RECALL_PROMPT, run_turn, with_live_session};
+
+/// The model every live turn pins, always at low reasoning effort.
+const MODEL: &str = "gpt-5.4-mini";
+
+const MARKER_PROMPT: &str = "Create the file /workspace/marker.txt containing exactly this \
+    single line: ctx-live-check\nThen reply with exactly: done";
+
+const SLEEP_PROMPT: &str = "Use your shell tool to run exactly this command: sleep 30\n\
+    Then reply with exactly: done";
+
+fn turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
+    TurnSpec {
+        engine_session: engine_session.map(str::to_owned),
+        prompt: prompt.to_owned(),
+        model: MODEL.to_owned(),
+        effort: Some("low".to_owned()),
+        max_turns: None,
+        max_budget_usd: None,
+        prologue: None,
+        steer_settings: None,
+    }
+}
+
+/// Authors the adapter's session-owned files into the session's
+/// engine-state dir, as the session manager does before the first turn,
+/// so codex reads its pinned config through the profile's shadow
+/// symlinks.
+fn author_session_files(state: &Path, sid: &str, engine: &CodexEngine) {
+    let dir = state.join("sessions").join(sid).join("engine/codex");
+    for file in engine.session_files(None) {
+        fs::write(dir.join(&file.name), file.content).unwrap();
+    }
+}
+
+/// The `rollout-*.jsonl` transcripts under a directory tree.
+fn rollout_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(rollout_files(&path));
+        } else if path.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy();
+            name.starts_with("rollout-") && name.ends_with(".jsonl")
+        }) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// Asserts the turn's rollout traveled through the profile's `sessions`
+/// symlink into session-owned state on the host.
+fn assert_rollout_landed(state: &Path, sid: &str, profile_dir: &Path) {
+    let sessions = state
+        .join("sessions")
+        .join(sid)
+        .join("engine/codex/sessions");
+    let rollouts = rollout_files(&sessions);
+    assert!(
+        !rollouts.is_empty(),
+        "a rollout should land under {}",
+        sessions.display()
+    );
+    let link = fs::symlink_metadata(profile_dir.join("sessions")).unwrap();
+    assert!(
+        link.file_type().is_symlink(),
+        "the profile's sessions entry should still be a symlink"
+    );
+    eprintln!("rollout landed: {}", rollouts[0].display());
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon and codex credentials"]
+async fn adapter_turns_run_tools_and_resume_in_the_sandbox() {
+    with_live_session(&LiveEngine::codex(), MARKER_PROMPT, async |live| {
+        let engine = CodexEngine::new();
+        author_session_files(live.state.path(), &live.sid, &engine);
+        let (events, outcome) = run_turn(
+            &live.driver,
+            &live.sandbox,
+            &engine,
+            &turn_spec(None, MARKER_PROMPT),
+        )
+        .await;
+        assert_eq!(outcome.end, Some(TurnEnd::Completed), "turn 1 succeeds");
+        let session = outcome
+            .engine_session
+            .expect("the stream should carry the thread id");
+        let usage = outcome
+            .usage
+            .expect("turn.completed should carry the usage");
+
+        let started: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ToolStarted(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !started.is_empty(),
+            "the turn should run a native tool; events: {events:?}"
+        );
+        let normalized = ["bash", "edit", "web_search"];
+        for tool in &started {
+            assert!(
+                normalized.contains(&tool.tool.as_str()),
+                "tool names normalize: {}",
+                tool.tool
+            );
+        }
+        let paired = started.iter().any(|start| {
+            events.iter().any(|e| match e {
+                Event::ToolFinished(finish) => finish.call_id == start.call_id && finish.ok,
+                _ => false,
+            })
+        });
+        assert!(paired, "a tool.started pairs with an ok tool.finished");
+
+        let marker = live
+            .state
+            .path()
+            .join("sessions")
+            .join(&live.sid)
+            .join("workspace/marker.txt");
+        let content = fs::read_to_string(&marker).expect("the file lands in the host workspace");
+        assert_eq!(content.trim(), "ctx-live-check");
+
+        assert_rollout_landed(live.state.path(), &live.sid, &live.profile_dir);
+        eprintln!(
+            "turn 1 ok: thread {session}, {} tool calls, {} in / {} out tokens",
+            started.len(),
+            usage.input_tokens,
+            usage.output_tokens
+        );
+
+        let (_, outcome) = run_turn(
+            &live.driver,
+            &live.sandbox,
+            &engine,
+            &turn_spec(Some(&session), RECALL_PROMPT),
+        )
+        .await;
+        assert_eq!(outcome.end, Some(TurnEnd::Completed), "turn 2 succeeds");
+        assert_eq!(
+            outcome.engine_session.as_deref(),
+            Some(session.as_str()),
+            "the resumed turn re-emits the same thread id"
+        );
+        let answer = outcome.final_text.unwrap_or_default();
+        assert!(
+            answer.contains("marker.txt"),
+            "the resumed turn remembers the file: {answer}"
+        );
+        eprintln!("turn 2 ok: answer {answer:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon and codex credentials"]
+async fn a_kill_mid_turn_classifies_interrupted() {
+    with_live_session(&LiveEngine::codex(), SLEEP_PROMPT, async |live| {
+        let engine = CodexEngine::new();
+        author_session_files(live.state.path(), &live.sid, &engine);
+        let exec = engine.turn_command(&turn_spec(None, SLEEP_PROMPT));
+        let mut handle = live
+            .driver
+            .exec(&live.sandbox, &exec)
+            .await
+            .expect("the turn exec should start");
+
+        // Read the stream until the sleep command is announced, so the
+        // kill lands mid-turn while the command runs.
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        loop {
+            let chunk = tokio::time::timeout(Duration::from_mins(5), handle.next_chunk())
+                .await
+                .expect("the stream should announce the command within five minutes")
+                .expect("the exec stream should read");
+            assert!(
+                chunk.is_some(),
+                "the turn ended before running the command; stdout: {}",
+                String::from_utf8_lossy(&stdout)
+            );
+            let chunk = chunk.unwrap();
+            match chunk.stream {
+                ExecStream::Stdout => stdout.extend(chunk.bytes),
+                ExecStream::Stderr => stderr.extend(chunk.bytes),
+            }
+            if String::from_utf8_lossy(&stdout).contains("command_execution") {
+                break;
+            }
+        }
+        handle.kill().await;
+        while let Ok(Some(chunk)) = handle.next_chunk().await {
+            if chunk.stream == ExecStream::Stdout {
+                stdout.extend(chunk.bytes);
+            }
+        }
+        let code = handle.wait().await.expect("the exit code should report");
+        assert_ne!(code, 0, "a killed turn does not exit clean");
+
+        let stdout = String::from_utf8_lossy(&stdout);
+        let mut parser = engine.parser();
+        for line in stdout.lines() {
+            parser.feed_line(line);
+        }
+        let outcome = parser.finish();
+        assert_eq!(
+            outcome.end,
+            Some(TurnEnd::Interrupted),
+            "a stream truncated mid-turn classifies interrupted; stdout: {stdout}"
+        );
+        assert!(
+            outcome.engine_session.is_some(),
+            "the thread id was harvested before the kill, so a resume stays possible"
+        );
+        eprintln!(
+            "kill ok: exit {code}, thread {:?}, stderr: {:?}",
+            outcome.engine_session,
+            String::from_utf8_lossy(&stderr)
+        );
+    })
+    .await;
+}
