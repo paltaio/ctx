@@ -1,4 +1,4 @@
-//! The browser bridge for ctx: the wire protocol over WebSocket, claude
+//! The browser bridge for ctx: the wire protocol over WebSocket, engine
 //! credential management for the default profile, session workspace
 //! browsing and uploads, and static serving of the web frontend.
 
@@ -18,13 +18,6 @@ mod ws;
 
 pub use files::Workspaces;
 pub use login::LoginPaths;
-
-/// The engine whose profiles the console manages credentials for.
-pub(crate) const ENGINE: &str = "claude";
-
-/// The credential file inside a profile directory, as the claude CLI
-/// names it.
-pub(crate) const CREDENTIALS_FILE: &str = ".credentials.json";
 
 /// Shared handler state: the wire server sockets bridge into, the paths
 /// login handlers operate on, and the workspace resolver file handlers

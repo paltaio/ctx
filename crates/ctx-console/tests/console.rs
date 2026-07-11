@@ -52,7 +52,7 @@ fn console(web_dir: &Path) -> Console {
     let server = Server::new(Arc::clone(&store) as Arc<dyn Store>);
     let login = ctx_console::LoginPaths {
         state_dir: state.path().to_owned(),
-        claude_config_dir: None,
+        config_dirs: BTreeMap::new(),
         home: Some(home.path().to_owned()),
     };
     let workspaces = ctx_console::Workspaces::new(
@@ -100,14 +100,27 @@ fn profile_credentials(state_dir: &Path) -> PathBuf {
         .join(".credentials.json")
 }
 
+/// The status entry for one engine.
+fn engine_status<'a>(status: &'a Value, engine: &str) -> &'a Value {
+    status["engines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["engine"] == engine)
+        .unwrap()
+}
+
 #[tokio::test]
 async fn login_status_starts_empty() {
     let missing = TempDir::new().unwrap();
     let console = console(&missing.path().join("dist"));
     let status = get_json(&console.app, "/api/login").await;
     assert_eq!(status["profile"], "default");
-    assert_eq!(status["logged_in"], false);
-    assert_eq!(status["host_login_available"], false);
+    for engine in ["claude", "codex"] {
+        let entry = engine_status(&status, engine);
+        assert_eq!(entry["logged_in"], false, "{engine}");
+        assert_eq!(entry["host_login_available"], false, "{engine}");
+    }
 }
 
 #[tokio::test]
@@ -119,8 +132,11 @@ async fn import_copies_the_host_credential_at_0600() {
     std::fs::write(host_dir.join(".credentials.json"), b"{\"k\":\"v\"}").unwrap();
 
     let status = get_json(&console.app, "/api/login").await;
-    assert_eq!(status["logged_in"], false);
-    assert_eq!(status["host_login_available"], true);
+    assert_eq!(engine_status(&status, "claude")["logged_in"], false);
+    assert_eq!(
+        engine_status(&status, "claude")["host_login_available"],
+        true
+    );
 
     let imported = post_json(&console.app, "/api/login/import").await;
     assert_eq!(imported["ok"], true);
@@ -130,7 +146,7 @@ async fn import_copies_the_host_credential_at_0600() {
     assert_eq!(mode & 0o777, 0o600);
 
     let status = get_json(&console.app, "/api/login").await;
-    assert_eq!(status["logged_in"], true);
+    assert_eq!(engine_status(&status, "claude")["logged_in"], true);
 }
 
 #[tokio::test]
@@ -142,7 +158,7 @@ async fn import_prefers_claude_config_dir() {
     let store = Arc::new(FsStore::open(state.path()).unwrap());
     let login = ctx_console::LoginPaths {
         state_dir: state.path().to_owned(),
-        claude_config_dir: Some(config_dir.path().to_owned()),
+        config_dirs: BTreeMap::from([("claude".to_owned(), config_dir.path().to_owned())]),
         home: None,
     };
     let store = store as Arc<dyn Store>;
@@ -155,7 +171,10 @@ async fn import_prefers_claude_config_dir() {
     );
 
     let status = get_json(&app, "/api/login").await;
-    assert_eq!(status["host_login_available"], true);
+    assert_eq!(
+        engine_status(&status, "claude")["host_login_available"],
+        true
+    );
     let imported = post_json(&app, "/api/login/import").await;
     assert_eq!(imported["ok"], true);
     assert_eq!(
@@ -170,7 +189,7 @@ async fn import_without_a_host_credential_reports_the_failure() {
     let console = console(&missing.path().join("dist"));
     let imported = post_json(&console.app, "/api/login/import").await;
     assert_eq!(imported["ok"], false);
-    assert_eq!(imported["error"], "no host credential to import");
+    assert_eq!(imported["error"], "no host claude credential to import");
 }
 
 #[tokio::test]
@@ -190,10 +209,8 @@ async fn logout_removes_only_the_credential_file() {
     let target = profile_credentials(console.state_dir());
     assert!(!target.exists());
     assert!(target.parent().unwrap().is_dir(), "profile dir survives");
-    assert_eq!(
-        get_json(&console.app, "/api/login").await["logged_in"],
-        false
-    );
+    let status = get_json(&console.app, "/api/login").await;
+    assert_eq!(engine_status(&status, "claude")["logged_in"], false);
 
     // A second logout is a no-op, not an error.
     assert_eq!(post_json(&console.app, "/api/logout").await["ok"], true);
@@ -240,6 +257,61 @@ async fn a_path_escaping_profile_name_is_rejected() {
     );
     let out = post_json(&console.app, "/api/logout?profile=..%2Fevil").await;
     assert_eq!(out["ok"], false);
+}
+
+#[tokio::test]
+async fn codex_import_status_and_logout_manage_auth_json() {
+    let missing = TempDir::new().unwrap();
+    let console = console(&missing.path().join("dist"));
+    let host_dir = console.home_dir().join(".codex");
+    std::fs::create_dir_all(&host_dir).unwrap();
+    std::fs::write(host_dir.join("auth.json"), b"{\"tokens\":{}}").unwrap();
+
+    let status = get_json(&console.app, "/api/login").await;
+    assert_eq!(engine_status(&status, "codex")["logged_in"], false);
+    assert_eq!(
+        engine_status(&status, "codex")["host_login_available"],
+        true
+    );
+    assert_eq!(
+        engine_status(&status, "claude")["host_login_available"],
+        false
+    );
+
+    let imported = post_json(&console.app, "/api/login/import?engine=codex").await;
+    assert_eq!(imported["ok"], true);
+    let target = console.state_dir().join("profiles/codex/default/auth.json");
+    assert_eq!(std::fs::read(&target).unwrap(), b"{\"tokens\":{}}");
+    let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(
+        !profile_credentials(console.state_dir()).exists(),
+        "the claude profile is untouched"
+    );
+
+    let status = get_json(&console.app, "/api/login").await;
+    assert_eq!(engine_status(&status, "codex")["logged_in"], true);
+    assert_eq!(engine_status(&status, "claude")["logged_in"], false);
+
+    let out = post_json(&console.app, "/api/logout?engine=codex").await;
+    assert_eq!(out["ok"], true);
+    assert!(!target.exists());
+    let status = get_json(&console.app, "/api/login").await;
+    assert_eq!(engine_status(&status, "codex")["logged_in"], false);
+}
+
+#[tokio::test]
+async fn an_unknown_engine_is_rejected() {
+    let missing = TempDir::new().unwrap();
+    let console = console(&missing.path().join("dist"));
+    for uri in [
+        "/api/login/import?engine=gemini",
+        "/api/logout?engine=gemini",
+    ] {
+        let out = post_json(&console.app, uri).await;
+        assert_eq!(out["ok"], false, "{uri}");
+        assert_eq!(out["error"], "unknown engine \"gemini\"", "{uri}");
+    }
 }
 
 async fn get_text(app: &Router, uri: &str) -> String {

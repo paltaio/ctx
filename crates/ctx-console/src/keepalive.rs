@@ -13,14 +13,20 @@
 //! It lives here in the console process, not in the ctx library: it is a
 //! consumer of the public `Ctx` API, not core session behaviour.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ctx::wire::{Event, SessionState};
 use ctx::{Ctx, Session, SessionSpec};
 use serde_json::Value;
 
-use crate::{CREDENTIALS_FILE, ENGINE};
+/// The one engine keepalive covers. The rolling five-hour window is a
+/// claude subscription mechanic, so the loop polls claude profiles
+/// only; profiles of other engines never enter it.
+const ENGINE: &str = "claude";
+
+/// The credential whose presence marks a claude profile logged in.
+const CREDENTIALS_FILE: &str = ".credentials.json";
 
 /// Model for the keepalive turn: the cheapest that still opens the
 /// window.
@@ -69,12 +75,7 @@ impl Keepalive {
     /// One poll across every logged-in claude profile. A failure on one
     /// profile is logged and does not stop the others.
     async fn tick(&self) -> Result<(), String> {
-        let profiles = ctx::profiles::list(&self.state_dir, Some(ENGINE))
-            .map_err(|e| format!("profile list failed: {e}"))?;
-        for (_, name) in profiles {
-            if !self.logged_in(&name) {
-                continue;
-            }
+        for name in eligible_profiles(&self.state_dir)? {
             if let Err(e) = self.keep_profile(&name).await {
                 tracing::warn!(profile = %name, error = %e, "keepalive: profile cycle failed");
             }
@@ -158,12 +159,6 @@ impl Keepalive {
         }
     }
 
-    /// Whether the named claude profile has a credential to keep alive.
-    fn logged_in(&self, profile: &str) -> bool {
-        ctx::profiles::profile(&self.state_dir, ENGINE, profile)
-            .is_ok_and(|p| p.dir.join(CREDENTIALS_FILE).is_file())
-    }
-
     /// An existing absolute directory to mount as the keepalive turn's
     /// workspace. ctx never creates it, so ensure it here.
     fn workspace(&self) -> Result<String, String> {
@@ -172,6 +167,24 @@ impl Keepalive {
             .map_err(|e| format!("keepalive workspace {}: {e}", dir.display()))?;
         Ok(dir.to_string_lossy().into_owned())
     }
+}
+
+/// The profiles one poll covers: every logged-in claude profile, and
+/// nothing from any other engine.
+fn eligible_profiles(state_dir: &Path) -> Result<Vec<String>, String> {
+    let profiles = ctx::profiles::list(state_dir, Some(ENGINE))
+        .map_err(|e| format!("profile list failed: {e}"))?;
+    Ok(profiles
+        .into_iter()
+        .filter(|(_, name)| logged_in(state_dir, name))
+        .map(|(_, name)| name)
+        .collect())
+}
+
+/// Whether the named claude profile has a credential to keep alive.
+fn logged_in(state_dir: &Path, profile: &str) -> bool {
+    ctx::profiles::profile(state_dir, ENGINE, profile)
+        .is_ok_and(|p| p.dir.join(CREDENTIALS_FILE).is_file())
 }
 
 /// True when the usage report shows a running five-hour window, i.e.
@@ -215,8 +228,23 @@ async fn wait_terminal(sess: &Session) -> Result<&'static str, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_stale, window_active};
+    #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
+
+    use super::{eligible_profiles, is_stale, window_active};
     use serde_json::json;
+
+    #[test]
+    fn only_logged_in_claude_profiles_are_eligible() {
+        let state = tempfile::TempDir::new().unwrap();
+        let dir = state.path();
+        let claude = ctx::profiles::ensure(dir, "claude", "default").unwrap();
+        std::fs::write(claude.dir.join(".credentials.json"), b"{}").unwrap();
+        ctx::profiles::ensure(dir, "claude", "empty").unwrap();
+        let codex = ctx::profiles::ensure(dir, "codex", "default").unwrap();
+        std::fs::write(codex.dir.join("auth.json"), b"{}").unwrap();
+
+        assert_eq!(eligible_profiles(dir).unwrap(), ["default"]);
+    }
 
     #[test]
     fn a_stale_token_triggers_but_a_rate_limit_does_not() {
