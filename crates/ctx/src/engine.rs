@@ -81,12 +81,32 @@ pub trait Engine: Send + Sync {
     /// A fresh parser for one turn's output stream.
     fn parser(&self) -> Box<dyn TurnParser>;
 
+    /// A fresh parser for one turn, built with the turn's spec. Engines
+    /// whose watched turns run under a driven control surface override
+    /// this to bind the drive's protocol state to the spec; the default
+    /// is the plain stream parser.
+    fn turn_parser(&self, t: &TurnSpec) -> Box<dyn TurnParser> {
+        let _ = t;
+        self.parser()
+    }
+
     /// The model's context window in tokens, when the engine derives it
     /// statically from the model name. `None` means no window is known
-    /// up front, and no context-budget ladder arms for the agent.
+    /// up front; unless the engine reports one at runtime
+    /// ([`Engine::runtime_window`]), no context-budget ladder arms for
+    /// the agent.
     fn context_window(&self, model: &str) -> Option<u64> {
         let _ = model;
         None
+    }
+
+    /// Whether the engine reports the model context window on the turn
+    /// stream at runtime ([`TurnParser::context_window`]) instead of
+    /// deriving it from the model name. For such an engine the
+    /// context-budget ladder arms unscaled and scales its thresholds on
+    /// the stream's first report.
+    fn runtime_window(&self) -> bool {
+        false
     }
 
     /// The per-agent files a context-budget ladder needs in the session
@@ -185,6 +205,10 @@ pub struct TurnSpec {
     /// The in-container path of the agent's steer settings file, when a
     /// context-budget ladder is armed for it.
     pub steer_settings: Option<String>,
+    /// Whether a context-budget ladder watches this turn. Engines with a
+    /// driven control surface run watched turns under it, so escalation
+    /// steps and the kill backstop reach the turn mid-flight.
+    pub watched: bool,
 }
 
 /// The per-agent context-steering files an engine is driven through,
@@ -280,6 +304,51 @@ pub trait TurnParser: Send {
     /// sum. `None` until the stream reports one.
     fn occupancy(&self) -> Option<u64> {
         None
+    }
+
+    /// The engine-reported model context window in tokens, as last seen
+    /// on the stream. `None` until the stream reports one, or for
+    /// engines whose windows derive statically from the model name.
+    fn context_window(&self) -> Option<u64> {
+        None
+    }
+
+    /// Queues a context-budget escalation for delivery into the running
+    /// turn, numbered by ladder step. `false` when the parser has no
+    /// mid-turn channel, or none yet; the step then falls back to a
+    /// turn-boundary injection.
+    fn steer(&mut self, step: u64, message: &str) -> bool {
+        let _ = (step, message);
+        false
+    }
+
+    /// The highest ladder step the engine acknowledged delivering
+    /// mid-turn. A step handed to [`TurnParser::steer`] but never
+    /// acknowledged re-delivers as a turn-boundary injection.
+    fn steered(&self) -> u64 {
+        0
+    }
+
+    /// Queues an engine-level interrupt of the running turn. `false`
+    /// when the parser has no channel for it; the caller then terminates
+    /// the turn process instead.
+    fn interrupt(&mut self) -> bool {
+        false
+    }
+
+    /// Frames the engine process must receive on stdin, each written
+    /// with a trailing newline; drained after every fed line and after
+    /// [`TurnParser::steer`] and [`TurnParser::interrupt`]. Empty for
+    /// engines whose turns take no mid-turn input.
+    fn take_stdin(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// True once the stream carried the turn's terminal signal but the
+    /// engine process will not end the stream on its own; the caller
+    /// then shuts the process down, closing its stdin first.
+    fn turn_over(&self) -> bool {
+        false
     }
 
     /// Ends the turn at stream EOF and returns the collected metadata.

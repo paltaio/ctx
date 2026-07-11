@@ -9,10 +9,12 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use ctx::engine::codex::{CodexEngine, CodexParser, LoginMethod, run_login_flow, stderr_event};
+use ctx::engine::codex::{
+    CodexAppServerParser, CodexEngine, CodexParser, LoginMethod, run_login_flow, stderr_event,
+};
 use ctx::engine::{
-    AuthStatus, Engine, EngineError, LoginCtx, LoginInputs, LoginSink, TurnEnd, TurnOutcome,
-    TurnParser, TurnSpec,
+    AuthStatus, Engine, EngineError, ExecSpec, LoginCtx, LoginInputs, LoginSink, TurnEnd,
+    TurnOutcome, TurnParser, TurnSpec,
 };
 use ctx::sandbox::SandboxDriver;
 use ctx::wire::Event;
@@ -1082,4 +1084,330 @@ async fn a_malformed_auth_file_errors_without_quoting_content() {
         rendered.contains(path.to_str().unwrap()),
         "the error names the path: {rendered}"
     );
+}
+
+// The app-server drive for watched turns.
+
+/// Drives a fresh app-server parser through the handshake responses up
+/// to a started turn, returning it with the pending turn/start frame
+/// already drained.
+fn started_drive() -> CodexAppServerParser {
+    let watched = TurnSpec {
+        effort: Some("low".to_owned()),
+        watched: true,
+        ..spec(None)
+    };
+    let mut parser = CodexAppServerParser::new(&watched);
+    assert!(
+        parser
+            .feed_line(r#"{"id":1,"result":{"userAgent":"codex"}}"#)
+            .is_empty()
+    );
+    assert!(
+        parser
+            .feed_line(r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#)
+            .is_empty()
+    );
+    let frames = parser.take_stdin();
+    assert_eq!(frames.len(), 1, "the thread response triggers turn/start");
+    let start: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(start["method"], "turn/start");
+    assert_eq!(start["id"], 3);
+    assert_eq!(start["params"]["threadId"], "th-1");
+    assert_eq!(start["params"]["model"], "gpt-5.1-codex");
+    assert_eq!(start["params"]["effort"], "low");
+    assert_eq!(start["params"]["input"][0]["text"], "do the thing");
+    assert!(
+        parser
+            .feed_line(r#"{"id":3,"result":{"turn":{"id":"tu-1","status":"inProgress"}}}"#)
+            .is_empty()
+    );
+    parser
+}
+
+#[test]
+fn a_watched_first_turn_execs_the_app_server_with_the_handshake_pipelined() {
+    let watched = TurnSpec {
+        watched: true,
+        ..spec(None)
+    };
+    let exec = CodexEngine::new().turn_command(&watched);
+    let ExecSpec::Sandbox {
+        argv,
+        cwd,
+        stdin,
+        interactive,
+        ..
+    } = exec
+    else {
+        panic!("watched turns exec in the sandbox");
+    };
+    assert_eq!(
+        argv,
+        ["/ctx/engine-bin/codex/codex", "app-server"].map(str::to_owned)
+    );
+    assert_eq!(cwd.as_deref(), Some("/workspace"));
+    assert!(interactive, "the drive keeps stdin open");
+    let frames: Vec<serde_json::Value> = stdin
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[0]["method"], "initialize");
+    assert_eq!(frames[1]["method"], "initialized");
+    assert_eq!(frames[2]["method"], "thread/start");
+    assert_eq!(frames[2]["params"]["cwd"], "/workspace");
+    assert_eq!(frames[2]["params"]["model"], "gpt-5.1-codex");
+    assert_eq!(frames[2]["params"]["approvalPolicy"], "never");
+    assert_eq!(frames[2]["params"]["sandbox"], "danger-full-access");
+}
+
+#[test]
+fn a_watched_resume_pipelines_thread_resume() {
+    let watched = TurnSpec {
+        watched: true,
+        ..spec(Some("th-9"))
+    };
+    let stdin = sandbox_exec(CodexEngine::new().turn_command(&watched))
+        .stdin
+        .unwrap();
+    let resume: serde_json::Value = serde_json::from_str(stdin.lines().nth(2).unwrap()).unwrap();
+    assert_eq!(resume["method"], "thread/resume");
+    assert_eq!(resume["params"]["threadId"], "th-9");
+    assert_eq!(resume["params"]["approvalPolicy"], "never");
+    assert_eq!(resume["params"]["sandbox"], "danger-full-access");
+}
+
+#[test]
+fn the_watched_parser_is_the_app_server_drive() {
+    let engine = CodexEngine::new();
+    let watched = TurnSpec {
+        watched: true,
+        ..spec(None)
+    };
+    let mut parser = engine.turn_parser(&watched);
+    // Only the drive answers the thread response with a turn/start frame.
+    parser.feed_line(r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#);
+    assert_eq!(parser.take_stdin().len(), 1);
+    let mut plain = engine.turn_parser(&spec(None));
+    plain.feed_line(r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#);
+    assert!(plain.take_stdin().is_empty());
+}
+
+#[test]
+fn the_drive_harvests_the_thread_id_as_the_engine_session() {
+    let parser = started_drive();
+    assert_eq!(parser.engine_session().as_deref(), Some("th-1"));
+}
+
+#[test]
+fn app_server_items_normalize_like_the_exec_stream() {
+    let mut parser = started_drive();
+    let mut events = Vec::new();
+    for line in [
+        // Our own input echoed back carries nothing new.
+        r#"{"method":"item/started","params":{"item":{"type":"userMessage","id":"um-1","content":[{"type":"text","text":"do the thing"}]}}}"#,
+        r#"{"method":"item/completed","params":{"item":{"type":"userMessage","id":"um-1","content":[]}}}"#,
+        r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"call_1","command":"echo hi","status":"inProgress","aggregatedOutput":null,"exitCode":null}}}"#,
+        r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","id":"call_1","command":"echo hi","status":"completed","aggregatedOutput":"hi\n","exitCode":0}}}"#,
+        r#"{"method":"item/completed","params":{"item":{"type":"fileChange","id":"fc-1","status":"completed","changes":[{"path":"/workspace/a.txt","kind":"add"}]}}}"#,
+        r#"{"method":"item/completed","params":{"item":{"type":"reasoning","id":"rs-1","summary":[{"type":"summary_text","text":"thinking"}],"content":[]}}}"#,
+        r#"{"method":"item/agentMessage/delta","params":{"itemId":"msg-1","delta":"PO"}}"#,
+        r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg-1","text":"PONG","phase":"final_answer"}}}"#,
+    ] {
+        events.extend(parser.feed_line(line));
+    }
+    let started: Vec<(&str, &str)> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolStarted(t) => Some((t.tool.as_str(), t.call_id.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started, vec![("bash", "call_1"), ("edit", "fc-1")]);
+    let finished: Vec<&Event> = events
+        .iter()
+        .filter(|e| matches!(e, Event::ToolFinished(_)))
+        .collect();
+    assert_eq!(finished.len(), 2);
+    let Event::ToolFinished(bash) = finished[0] else {
+        unreachable!()
+    };
+    assert_eq!(bash.result.as_ref().unwrap()["exit_code"], 0);
+    assert_eq!(bash.result.as_ref().unwrap()["aggregated_output"], "hi\n");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentReasoning(r) if r.summary == "thinking"))
+    );
+    assert!(
+        events.iter().any(
+            |e| matches!(e, Event::AgentText(t) if t.r#final == Some(false) && t.text == "PO")
+        )
+    );
+    assert!(
+        events.iter().any(
+            |e| matches!(e, Event::AgentText(t) if t.r#final == Some(true) && t.text == "PONG")
+        )
+    );
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"completed"}}}"#,
+    );
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.final_text.as_deref(), Some("PONG"));
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+}
+
+#[test]
+fn token_usage_feeds_occupancy_the_runtime_window_and_the_turn_usage() {
+    let mut parser = started_drive();
+    assert_eq!(parser.occupancy(), None);
+    assert_eq!(parser.context_window(), None);
+    assert!(parser.feed_line(
+        r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"th-1","turnId":"tu-1","tokenUsage":{"total":{"totalTokens":9889,"inputTokens":9873,"cachedInputTokens":4480,"outputTokens":16,"reasoningOutputTokens":8},"last":{"totalTokens":9889,"inputTokens":9873,"cachedInputTokens":4480,"outputTokens":16,"reasoningOutputTokens":8},"modelContextWindow":258400}}}"#,
+    ).is_empty());
+    assert_eq!(parser.occupancy(), Some(9889));
+    assert_eq!(parser.context_window(), Some(258_400));
+    assert!(!parser.turn_over());
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"completed","durationMs":3878}}}"#,
+    );
+    assert!(parser.turn_over(), "turn/completed ends the stream");
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    let usage = outcome.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (9873, 16));
+    assert_eq!(usage.cost_usd, None);
+}
+
+#[test]
+fn steer_targets_the_active_turn_and_the_ack_marks_delivery() {
+    let watched = TurnSpec {
+        watched: true,
+        ..spec(None)
+    };
+    let mut early = CodexAppServerParser::new(&watched);
+    assert!(
+        !early.steer(1, "wrap up"),
+        "no steer before the turn is known"
+    );
+
+    let mut parser = started_drive();
+    assert!(parser.steer(1, "wrap up"));
+    let frames = parser.take_stdin();
+    assert_eq!(frames.len(), 1);
+    let steer: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(steer["method"], "turn/steer");
+    assert_eq!(steer["id"], 101);
+    assert_eq!(steer["params"]["threadId"], "th-1");
+    assert_eq!(steer["params"]["expectedTurnId"], "tu-1");
+    assert_eq!(steer["params"]["input"][0]["text"], "wrap up");
+
+    assert_eq!(parser.steered(), 0);
+    parser.feed_line(r#"{"id":101,"result":{"turnId":"tu-1"}}"#);
+    assert_eq!(parser.steered(), 1, "the ack marks the step delivered");
+}
+
+#[test]
+fn a_rejected_steer_stays_unacknowledged() {
+    let mut parser = started_drive();
+    assert!(parser.steer(1, "wrap up"));
+    parser.take_stdin();
+    let events =
+        parser.feed_line(r#"{"id":101,"error":{"code":-32600,"message":"turn mismatch"}}"#);
+    assert!(events.is_empty(), "a failed steer is not an engine failure");
+    assert_eq!(parser.steered(), 0);
+    assert!(!parser.turn_over());
+}
+
+#[test]
+fn interrupt_writes_the_frame_and_the_interrupted_end_classifies() {
+    let mut parser = started_drive();
+    assert!(parser.interrupt());
+    let frames = parser.take_stdin();
+    let interrupt: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(interrupt["method"], "turn/interrupt");
+    assert_eq!(interrupt["params"]["threadId"], "th-1");
+    assert_eq!(interrupt["params"]["turnId"], "tu-1");
+    assert!(parser.feed_line(r#"{"id":9,"result":{}}"#).is_empty());
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"interrupted"}}}"#,
+    );
+    assert!(parser.turn_over());
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Interrupted));
+}
+
+#[test]
+fn a_lost_thread_resume_error_raises_the_lost_session_signal() {
+    let watched = TurnSpec {
+        watched: true,
+        ..spec(Some("th-gone"))
+    };
+    let mut parser = CodexAppServerParser::new(&watched);
+    let events = parser.feed_line(
+        r#"{"id":2,"error":{"code":-32600,"message":"thread/resume failed: no rollout found for thread id th-gone"}}"#,
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Log(l) if l.level == "error")),
+        "the failure is logged"
+    );
+    assert!(parser.turn_over(), "a dead handshake shuts the server down");
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert!(outcome.lost_session);
+}
+
+#[test]
+fn a_failed_turn_status_carries_the_engine_error() {
+    let mut parser = started_drive();
+    let events = parser.feed_line(
+        r#"{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"failed","error":{"message":"stream error: exceeded retry limit"}}}}"#,
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Log(l) if l.message.contains("exceeded retry limit")))
+    );
+    assert!(parser.turn_over());
+    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Failed));
+}
+
+#[test]
+fn benign_app_server_chatter_is_silent_and_unknown_shapes_degrade() {
+    let mut parser = started_drive();
+    for line in [
+        r#"{"method":"thread/status/changed","params":{"threadId":"th-1","status":{"type":"active"}}}"#,
+        r#"{"method":"mcpServer/startupStatus/updated","params":{"threadId":"th-1","name":"codex_apps","status":"ready"}}"#,
+        r#"{"method":"remoteControl/status/changed","params":{"status":"disabled"}}"#,
+        r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{}}}"#,
+        r#"{"method":"thread/started","params":{"thread":{"id":"th-1"}}}"#,
+    ] {
+        assert_eq!(parser.feed_line(line), Vec::new(), "benign: {line}");
+    }
+    let unknown = parser.feed_line(r#"{"method":"thread/somethingNew","params":{}}"#);
+    assert!(
+        matches!(&unknown[..], [Event::Log(l)] if l.level == "warn"),
+        "unknown notifications degrade to log"
+    );
+    let plain = parser.feed_line("not json");
+    assert!(matches!(&plain[..], [Event::Log(_)]));
+}
+
+#[test]
+fn a_refused_interrupt_still_ends_the_turn_interrupted() {
+    let mut parser = started_drive();
+    assert!(parser.interrupt());
+    parser.take_stdin();
+    let events = parser.feed_line(r#"{"id":9,"error":{"code":-32600,"message":"turn not found"}}"#);
+    assert!(
+        matches!(&events[..], [Event::Log(l)]
+            if l.level == "warn" && l.message.contains("turn not found")),
+        "the refusal is logged: {events:?}"
+    );
+    assert!(parser.turn_over(), "the backstop's decision stands");
+    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Interrupted));
 }

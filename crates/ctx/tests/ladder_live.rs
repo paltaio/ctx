@@ -1,10 +1,14 @@
-//! Live context-ladder smoke, ignored by default: a claude root agent
+//! Live context-ladder smokes, ignored by default. The claude smoke
 //! runs one multi-tool turn under a tiny working ceiling, the first
 //! threshold arms mid-turn, the `PostToolUse` hook delivers its message
 //! through `--settings`, and the agent's reply proves the delivery by
-//! echoing a codeword only the escalation message contains.
+//! echoing a codeword only the escalation message contains. The codex
+//! smokes drive `codex app-server`: one proves a `turn/steer` step
+//! reaches the running turn, the other that the kill backstop's
+//! `turn/interrupt` classifies as the ladder's engine death and the
+//! handoff resume completes.
 //!
-//! Run explicitly (needs a logged-in host claude and the sandbox image
+//! Run explicitly (needs logged-in host engines and the sandbox image
 //! build context):
 //! `cargo test -p ctx --test ladder_live -- --ignored --test-threads 1`
 //!
@@ -158,6 +162,220 @@ async fn a_threshold_message_reaches_the_live_agent_mid_turn() {
         .unwrap();
         assert_eq!(ack["step"], 1, "the hook bumped the ack");
         eprintln!("result text: {text:?}");
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+}
+
+// The codex app-server drive, live.
+
+/// Builds a live ctx over a state dir seeded with the codex profile.
+async fn codex_ctx() -> (tempfile::TempDir, ctx::Ctx) {
+    build_test_image().await;
+    let (state, _profile_dir) = seed_state(&LiveEngine::codex()).await;
+    let config = Config {
+        state_dir: state.path().to_owned(),
+        sandbox: SandboxConfig {
+            image: TEST_TAG.to_owned(),
+            ..SandboxConfig::default()
+        },
+        ..Config::default()
+    };
+    let ctx = Ctx::builder().config(config).build().await.unwrap();
+    (state, ctx)
+}
+
+fn codex_spec(prompt: &str, policies: Policies) -> SessionSpec {
+    SessionSpec {
+        engine: "codex".to_owned(),
+        model: Some(LiveEngine::codex().model.to_owned()),
+        effort: Some("low".to_owned()),
+        prompt: prompt.to_owned(),
+        profiles: BTreeMap::from([("codex".to_owned(), "default".to_owned())]),
+        policies: Some(policies),
+        ..SessionSpec::default()
+    }
+}
+
+/// Waits for the session to reach a terminal state and returns the log.
+async fn wait_terminal(store: &FsStore, sid: &str) -> Vec<Event> {
+    wait_until(store, sid, Duration::from_mins(5), |events| {
+        events.iter().any(|e| {
+            matches!(e, Event::SessionState(s)
+                if s.state == SessionState::Completed || s.state == SessionState::Failed)
+        })
+    })
+    .await
+}
+
+/// The window is runtime-reported (258400 for gpt-5.4-mini), so C sits
+/// near 5k tokens and the first threshold near 500: the first request's
+/// usage snapshot crosses it, steering the step into the running turn.
+/// The kill backstop is pushed out of reach.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and codex credentials"]
+async fn a_steered_step_reaches_the_live_codex_agent_mid_turn() {
+    let (state, ctx) = codex_ctx().await;
+    let policies = Policies {
+        context_budget: Some(ContextBudgetPolicy::On(ContextBudget {
+            ceiling: 0.02,
+            steps: vec![ContextStep {
+                at: 0.1,
+                message: format!(
+                    "Context notice: include the codeword {CODEWORD} verbatim in your \
+                     final reply."
+                ),
+            }],
+            kill_at: 40.0,
+        })),
+        ..Policies::default()
+    };
+    let mut spec = codex_spec(PROMPT, policies);
+    spec.system_prompt_extra = Some(format!(
+        "Always include the codeword {PROLOGUE_CODEWORD} verbatim in your final reply."
+    ));
+    let sess = ctx.create_session(spec).await.unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("codex ladder session {sid} created");
+    let store = FsStore::open(state.path()).unwrap();
+
+    let outcome = AssertUnwindSafe(async {
+        let events = wait_terminal(&store, &sid).await;
+        assert!(
+            events.iter().any(|e| matches!(e, Event::SessionState(s)
+                if s.state == SessionState::Completed)),
+            "the session completes: {events:#?}"
+        );
+
+        let usage: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ContextUsage(u) => Some(u.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(!usage.is_empty(), "context.usage events appear");
+        for snapshot in &usage {
+            assert_eq!(snapshot.agent_id, "a1");
+            assert!(
+                snapshot.window >= 100_000,
+                "the window is runtime-reported: {snapshot:?}"
+            );
+            assert!(snapshot.ceiling > 0 && snapshot.tokens > 0);
+        }
+        eprintln!(
+            "context.usage snapshots: {:?} (window {})",
+            usage.iter().map(|u| u.tokens).collect::<Vec<_>>(),
+            usage[0].window
+        );
+
+        let (text, _) = session_result(&events).expect("the session yields a result");
+        assert!(
+            text.contains(CODEWORD),
+            "the steered message reached the agent: {text:?}"
+        );
+        assert!(
+            text.contains(PROLOGUE_CODEWORD),
+            "the AGENTS.md prologue reached the model: {text:?}"
+        );
+
+        // One engine turn only, so the codeword cannot have arrived via
+        // the turn-end injection fallback: turn/steer delivered it into
+        // the running turn.
+        let session_dir = state.path().join("sessions").join(&sid);
+        let turns = std::fs::read_dir(session_dir.join("raw")).unwrap().count();
+        assert_eq!(turns, 1, "the codeword arrived within the first turn");
+        eprintln!("result text: {text:?}");
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+}
+
+/// Rides `system_prompt_extra` into the session prologue, which codex
+/// reads through the session-owned `CODEX_HOME/AGENTS.md`: the reply
+/// echoing it proves the merged instructions reached the model under
+/// app-server.
+const PROLOGUE_CODEWORD: &str = "AGENTS-ACK-3";
+
+const BACKSTOP_PROMPT: &str = "Use your shell tool to run exactly this command: sleep 60\n\
+    Then reply with exactly: done";
+
+/// The kill backstop on the drive: C sits near 5k tokens and `kill_at`
+/// 1.0 puts the backstop under the first request's usage, so the first
+/// snapshot fires `turn/interrupt` while the sleep runs. The interrupt
+/// classifies as the ladder's engine death, the handoff resume runs
+/// unwatched over `codex exec resume`, and the session completes.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and codex credentials"]
+async fn the_backstop_interrupts_the_live_codex_turn_and_hands_off() {
+    let (state, ctx) = codex_ctx().await;
+    let policies = Policies {
+        context_budget: Some(ContextBudgetPolicy::On(ContextBudget {
+            ceiling: 0.02,
+            steps: Vec::new(),
+            kill_at: 1.0,
+        })),
+        ..Policies::default()
+    };
+    let sess = ctx
+        .create_session(codex_spec(BACKSTOP_PROMPT, policies))
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("codex backstop session {sid} created");
+    let store = FsStore::open(state.path()).unwrap();
+
+    let outcome = AssertUnwindSafe(async {
+        let events = wait_terminal(&store, &sid).await;
+        let deaths: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::EngineDied(a) => Some(a.detail.as_str()),
+                _ => None,
+            })
+            .collect();
+        let resumed: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::EngineResumed(a) => Some(a.detail.as_str()),
+                _ => None,
+            })
+            .collect();
+        eprintln!("deaths: {deaths:?}; resumes: {resumed:?}");
+        assert_eq!(
+            deaths.first().copied(),
+            Some("context-budget backstop interrupted the turn"),
+            "the interrupt classifies as the ladder's engine death: {events:#?}"
+        );
+        assert_eq!(
+            deaths
+                .iter()
+                .filter(|d| d.contains("context-budget"))
+                .count(),
+            1,
+            "the disarmed ladder never re-kills"
+        );
+        assert_eq!(
+            resumed.first().copied(),
+            Some("resuming with a handoff nudge")
+        );
+        assert!(
+            events.iter().any(|e| matches!(e, Event::SessionState(s)
+                if s.state == SessionState::Completed)),
+            "the handoff resume completes the session: {events:#?}"
+        );
     })
     .catch_unwind()
     .await;

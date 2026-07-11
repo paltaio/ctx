@@ -92,9 +92,20 @@ pub trait RunningProcess: Send {
     /// Returns an error when reading the streams fails.
     async fn next_line(&mut self) -> io::Result<Option<OutputLine>>;
 
+    /// Writes bytes to an interactive process's stdin.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the process has no writable stdin.
+    async fn write_stdin(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let _ = bytes;
+        Err(io::Error::other("process stdin is not writable"))
+    }
+
     /// Waits for the process to exit and reports whether it succeeded.
-    /// Cancel-safe: dropping the future leaves the process running, and
-    /// [`Self::terminate`] still applies afterwards.
+    /// An interactive process's stdin is closed first, so a process
+    /// reading it sees EOF. Cancel-safe: dropping the future leaves the
+    /// process running, and [`Self::terminate`] still applies afterwards.
     ///
     /// # Errors
     ///
@@ -138,6 +149,7 @@ impl ProcessRunner for LocalProcessRunner {
             env,
             cwd,
             stdin,
+            interactive,
             ..
         } = spec
         else {
@@ -157,7 +169,7 @@ impl ProcessRunner for LocalProcessRunner {
         let mut child = command
             .args(&argv[1..])
             .envs(env.iter().map(|(k, v)| (k, v)))
-            .stdin(if stdin.is_some() {
+            .stdin(if stdin.is_some() || *interactive {
                 Stdio::piped()
             } else {
                 Stdio::null()
@@ -172,13 +184,36 @@ impl ProcessRunner for LocalProcessRunner {
             })?;
         // Written concurrently with the stdout reads: a child that emits
         // output before draining its stdin must not deadlock the spawn.
-        let writer = stdin.clone().map(|payload| {
+        // An interactive stdin stays open behind a write queue; dropping
+        // the queue closes it.
+        let mut stdin_tx = None;
+        let writer = if *interactive {
             let mut sink = child.stdin.take().expect("stdin was requested piped");
-            tokio::spawn(async move {
-                let _ = sink.write_all(payload.as_bytes()).await;
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+            stdin_tx = Some(tx);
+            let payload = stdin.clone();
+            Some(tokio::spawn(async move {
+                if let Some(payload) = payload
+                    && sink.write_all(payload.as_bytes()).await.is_err()
+                {
+                    return;
+                }
+                while let Some(bytes) = rx.recv().await {
+                    if sink.write_all(&bytes).await.is_err() {
+                        return;
+                    }
+                }
                 let _ = sink.shutdown().await;
+            }))
+        } else {
+            stdin.clone().map(|payload| {
+                let mut sink = child.stdin.take().expect("stdin was requested piped");
+                tokio::spawn(async move {
+                    let _ = sink.write_all(payload.as_bytes()).await;
+                    let _ = sink.shutdown().await;
+                })
             })
-        });
+        };
         let stdout = child.stdout.take().ok_or(ProcessError::NoProcess)?;
         let stderr = child.stderr.take().ok_or(ProcessError::NoProcess)?;
         Ok(Box::new(LocalProcess {
@@ -189,6 +224,7 @@ impl ProcessRunner for LocalProcessRunner {
             err_eof: false,
             drain_deadline: None,
             writer,
+            stdin_tx,
         }))
     }
 }
@@ -205,8 +241,12 @@ struct LocalProcess {
     /// trickle in under it.
     drain_deadline: Option<tokio::time::Instant>,
     /// The stdin writer; it ends on its own once the payload is written
-    /// or the child closes the pipe.
+    /// (interactive: once the write queue closes) or the child closes
+    /// the pipe.
     writer: Option<tokio::task::JoinHandle<()>>,
+    /// The interactive write queue; dropping it closes the child's
+    /// stdin.
+    stdin_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
 }
 
 #[async_trait]
@@ -261,7 +301,19 @@ impl RunningProcess for LocalProcess {
         }
     }
 
+    async fn write_stdin(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let Some(tx) = &self.stdin_tx else {
+            return Err(io::Error::other("process stdin is not writable"));
+        };
+        tx.send(bytes.to_vec())
+            .await
+            .map_err(|_| io::Error::other("process stdin is closed"))
+    }
+
     async fn wait(&mut self) -> io::Result<bool> {
+        // Close an interactive stdin first: a process blocked on it must
+        // see EOF to exit.
+        drop(self.stdin_tx.take());
         let status = self.child.wait().await?;
         if let Some(writer) = self.writer.take() {
             let _ = writer.await;
@@ -270,6 +322,7 @@ impl RunningProcess for LocalProcess {
     }
 
     async fn terminate(&mut self) {
+        drop(self.stdin_tx.take());
         if let Some(writer) = self.writer.take() {
             writer.abort();
         }
@@ -452,6 +505,13 @@ impl RunningProcess for SandboxProcess {
                 Err(source) => return Err(io::Error::other(source)),
             }
         }
+    }
+
+    async fn write_stdin(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.handle
+            .write_stdin(bytes)
+            .await
+            .map_err(io::Error::other)
     }
 
     async fn wait(&mut self) -> io::Result<bool> {

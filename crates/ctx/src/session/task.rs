@@ -26,7 +26,7 @@ use crate::sandbox::ExecStream;
 use crate::server::EventHub;
 use crate::store::{AgentMeta, RawTurn, SessionMeta, Store, StoreError};
 use crate::wire::{
-    AgentFinished, AgentInput, AgentModel, AgentStarted, AgentStatus, ApprovalRequested,
+    AgentFinished, AgentInput, AgentModel, AgentStarted, AgentStatus, ApprovalRequested, Caps,
     ContextBudget, ContextBudgetPolicy, ContextStep, ContextUsage, EngineAttempt, Event,
     EventFrame, LockConflict, Log, Notify, Policies, QuestionAsked, QuestionExpired,
     RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction, SessionBroken, SessionCreate,
@@ -270,12 +270,29 @@ enum TurnMsg {
     /// The stream reported the agent's engine session id; persisted as
     /// soon as it appears, so a turn severed mid-flight stays resumable.
     Session { agent: String, session: String },
-    /// The stream reported a new context-occupancy snapshot.
-    Occupancy { agent: String, tokens: u64 },
+    /// The stream reported a new context-occupancy snapshot, with the
+    /// runtime-reported model window when the engine carries one.
+    Occupancy {
+        agent: String,
+        tokens: u64,
+        window: Option<u64>,
+    },
+    /// The engine acknowledged delivering a ladder step mid-turn.
+    Steered { agent: String, step: u64 },
     /// The turn's process ended.
     Ended { agent: String, ended: TurnEnded },
     /// A rate-limit wait elapsed; the agent's turn retries now.
     RetryDue { agent: String },
+}
+
+/// A mid-turn control message from the session task to a running turn:
+/// a ladder step to steer into the turn, or the backstop's interrupt.
+/// The turn task hands both to the parser; a parser with no channel for
+/// them falls back to turn-boundary injection (steer) or process
+/// termination (interrupt).
+enum TurnCtl {
+    Steer { step: u64, message: String },
+    Interrupt,
 }
 
 /// How a turn's process run concluded.
@@ -309,6 +326,10 @@ struct Agent {
     queue: VecDeque<String>,
     /// The cancel handle of the running turn, when one executes.
     running: Option<CancellationToken>,
+    /// The running turn's control channel, alive exactly as long as
+    /// `running`: mid-turn ladder steps and the backstop interrupt ride
+    /// it into the turn task.
+    ctl: Option<mpsc::Sender<TurnCtl>>,
     /// Engine invocations used, counted against `max_turns_per_agent`.
     turns_used: u32,
     /// Cost accumulated across turns, counted against `max_budget_usd`.
@@ -347,23 +368,39 @@ impl Agent {
 
 /// One agent's armed context-budget ladder, scaled to its model window.
 struct Ladder {
-    /// The model's context window, in tokens.
-    window: u64,
-    /// The working ceiling C, in tokens.
+    /// The policy's ceiling fraction of the window.
+    ceiling_frac: f64,
+    /// The policy's kill fraction of the ceiling.
+    kill_frac: f64,
+    /// The model's context window, in tokens; `None` until an engine
+    /// that reports windows at runtime delivers the first one, which
+    /// scales `ceiling` and `kill`.
+    window: Option<u64>,
+    /// The working ceiling C, in tokens; meaningful iff `window` is set.
     ceiling: u64,
-    /// The kill backstop, in tokens.
+    /// The kill backstop, in tokens; meaningful iff `window` is set.
     kill: u64,
     steps: Vec<ContextStep>,
     /// Steps armed so far, counting from 1; forward only, once each.
     armed: usize,
+    /// The latest step handed to the running turn's control channel and
+    /// not yet acknowledged; injected at turn end when the ack never
+    /// comes, so channel delivery and queue delivery of one step never
+    /// both happen.
+    pending_turn_step: Option<usize>,
     /// The latest engine-reported occupancy snapshot.
     occupancy: Option<u64>,
+    /// Whether the running turn has reported an occupancy snapshot;
+    /// cleared by the turn-end emit, so a turn whose stream carries no
+    /// occupancy (a codex exec turn after the backstop disarmed) never
+    /// re-emits a stale snapshot as fresh.
+    reported: bool,
     /// Occupancy at the last `context.usage` emission.
     emitted: Option<u64>,
     /// Whether steer-file authoring has been attempted.
     steer_ready: bool,
-    /// Host paths of the authored steer files; `None` delivers steps as
-    /// turn-boundary injections instead.
+    /// Host paths of the authored steer files; `None` delivers steps
+    /// over the turn control channel, or as turn-boundary injections.
     steer: Option<SteerPaths>,
     backstop: Backstop,
 }
@@ -377,7 +414,7 @@ enum Backstop {
     /// an engine death.
     KillPending,
     /// Fired: no further steps arm and no later turn can re-kill;
-    /// occupancy keeps feeding `context.usage`.
+    /// snapshots the engine still reports keep feeding `context.usage`.
     Disarmed,
 }
 
@@ -398,8 +435,9 @@ enum Delivery {
         step: usize,
         message: String,
     },
-    /// Queue the message as a turn-boundary injection.
-    Inject(String),
+    /// Send the step down the running turn's control channel; an engine
+    /// that never acknowledges it gets the turn-end injection fallback.
+    Turn { step: usize, message: String },
 }
 
 /// Scales a token count by a policy fraction, saturating at the ends.
@@ -645,14 +683,18 @@ fn attribute(event: Event, agent: &str) -> Event {
 struct Announced {
     session: Option<String>,
     occupancy: Option<u64>,
+    window: Option<u64>,
+    steered: u64,
 }
 
-/// Forwards the parser's newly harvested engine session id and occupancy
-/// snapshot to the session task; false when the task is gone.
+/// Forwards the parser's newly harvested engine session id, occupancy
+/// snapshot (with any runtime-reported window), and steer acks to the
+/// session task; false when the task is gone.
 async fn announce(
     agent: &str,
     session: Option<String>,
-    tokens: Option<u64>,
+    usage: (Option<u64>, Option<u64>),
+    steered: u64,
     state: &mut Announced,
     tx: &mpsc::Sender<TurnMsg>,
 ) -> bool {
@@ -670,16 +712,32 @@ async fn announce(
             return false;
         }
     }
-    if tokens != state.occupancy {
+    let (tokens, window) = usage;
+    if tokens != state.occupancy || window != state.window {
         state.occupancy = tokens;
+        state.window = window;
         if let Some(tokens) = state.occupancy
             && tx
                 .send(TurnMsg::Occupancy {
                     agent: agent.to_owned(),
                     tokens,
+                    window,
                 })
                 .await
                 .is_err()
+        {
+            return false;
+        }
+    }
+    if steered > state.steered {
+        state.steered = steered;
+        if tx
+            .send(TurnMsg::Steered {
+                agent: agent.to_owned(),
+                step: steered,
+            })
+            .await
+            .is_err()
         {
             return false;
         }
@@ -721,7 +779,8 @@ async fn forward_line(
     if !announce(
         agent,
         parser.engine_session(),
-        parser.occupancy(),
+        (parser.occupancy(), parser.context_window()),
+        parser.steered(),
         announced,
         tx,
     )
@@ -786,11 +845,66 @@ struct TurnJob {
     turn_max: Duration,
     token: CancellationToken,
     tx: mpsc::Sender<TurnMsg>,
+    ctl: mpsc::Receiver<TurnCtl>,
+}
+
+/// Writes the parser's pending stdin frames to the turn process, each
+/// line-terminated; false when a write fails, which on a driven turn
+/// means the process is going away.
+async fn write_frames(process: &mut dyn RunningProcess, parser: &mut dyn TurnParser) -> bool {
+    for frame in parser.take_stdin() {
+        let mut bytes = frame.into_bytes();
+        bytes.push(b'\n');
+        if process.write_stdin(&bytes).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// What one applied control message means for the turn loop.
+enum CtlApplied {
+    /// Keep streaming.
+    Streaming,
+    /// The control channel closed; stop polling it.
+    Closed,
+    /// The interrupt had no engine-level channel; terminate the process.
+    Terminate,
+}
+
+/// Applies one mid-turn control message: ladder steps go to the parser
+/// (an unaccepted or unwritten step is simply left unacknowledged for
+/// the turn-end fallback), and an interrupt without an engine-level
+/// channel falls back to process termination.
+async fn apply_ctl(
+    msg: Option<TurnCtl>,
+    process: &mut dyn RunningProcess,
+    parser: &mut dyn TurnParser,
+) -> CtlApplied {
+    match msg {
+        Some(TurnCtl::Steer { step, message }) => {
+            if parser.steer(step, &message) {
+                write_frames(process, parser).await;
+            }
+            CtlApplied::Streaming
+        }
+        Some(TurnCtl::Interrupt) => {
+            if parser.interrupt() && write_frames(process, parser).await {
+                CtlApplied::Streaming
+            } else {
+                CtlApplied::Terminate
+            }
+        }
+        None => CtlApplied::Closed,
+    }
 }
 
 /// Drives one engine process: streams its output lines, persists each
 /// raw line before parsing it, forwards normalized events, and reports
-/// how the turn ended. Cancellation and stalls terminate the process.
+/// how the turn ended. Cancellation and stalls terminate the process;
+/// mid-turn control messages hand ladder steps and the backstop
+/// interrupt to the parser, and a parser that reports the turn over is
+/// shut down through the stdin-closing exit wait.
 async fn run_turn(job: TurnJob) {
     let TurnJob {
         sid,
@@ -803,6 +917,7 @@ async fn run_turn(job: TurnJob) {
         turn_max,
         token,
         tx,
+        mut ctl,
     } = job;
     let ended = |e: TurnEnded| TurnMsg::Ended {
         agent: agent.clone(),
@@ -832,6 +947,9 @@ async fn run_turn(job: TurnJob) {
         }
     };
     let mut announced = Announced::default();
+    // A drained control channel is disabled rather than re-polled: recv
+    // on a closed channel resolves immediately and would spin the loop.
+    let mut ctl_open = true;
     // The wall-clock ceiling on this invocation, anchored now and ticking
     // through the whole streaming phase regardless of line activity.
     let deadline = tokio::time::Instant::now() + turn_max;
@@ -848,6 +966,20 @@ async fn run_turn(job: TurnJob) {
                 let outcome = parser.finish();
                 let _ = tx.send(ended(TurnEnded::Overran { outcome })).await;
                 return;
+            }
+            msg = ctl.recv(), if ctl_open => {
+                match apply_ctl(msg, process.as_mut(), parser.as_mut()).await {
+                    CtlApplied::Streaming => {}
+                    CtlApplied::Closed => ctl_open = false,
+                    // The session classifies the end through its
+                    // backstop bookkeeping, terminated or steered alike.
+                    CtlApplied::Terminate => {
+                        process.terminate().await;
+                        let _ = tx.send(ended(TurnEnded::Cancelled)).await;
+                        return;
+                    }
+                }
+                continue;
             }
             next = tokio::time::timeout(stall, process.next_line()) => next,
         };
@@ -876,6 +1008,15 @@ async fn run_turn(job: TurnJob) {
                 }
                 return;
             }
+        }
+        write_frames(process.as_mut(), parser.as_mut()).await;
+        if parser.turn_over() {
+            // The terminal signal arrived but the process will not end
+            // its stream on its own; the exit wait closes stdin, and a
+            // process that still lingers is terminated.
+            let end = end_after_eof(process.as_mut(), &token, parser).await;
+            let _ = tx.send(ended(end)).await;
+            return;
         }
     }
 }
@@ -964,6 +1105,7 @@ impl SessionTask {
             engine_session: None,
             queue: VecDeque::from([prompt.clone()]),
             running: None,
+            ctl: None,
             turns_used: 0,
             spent_usd: 0.0,
             deaths: 0,
@@ -1037,6 +1179,7 @@ impl SessionTask {
                     engine_session: stored.engine_session.clone(),
                     queue: VecDeque::new(),
                     running: None,
+                    ctl: None,
                     turns_used: stored.turns_used,
                     spent_usd: stored.spent_usd,
                     deaths: 0,
@@ -1513,6 +1656,7 @@ impl SessionTask {
             engine_session: None,
             queue: VecDeque::from([spec.prompt.clone()]),
             running: None,
+            ctl: None,
             turns_used: 0,
             spent_usd: 0.0,
             deaths: 0,
@@ -2171,8 +2315,23 @@ impl SessionTask {
                     self.sync_meta().await;
                 }
             }
-            TurnMsg::Occupancy { agent, tokens } => {
-                self.on_occupancy(&agent, tokens).await;
+            TurnMsg::Occupancy {
+                agent,
+                tokens,
+                window,
+            } => {
+                self.on_occupancy(&agent, tokens, window).await;
+            }
+            TurnMsg::Steered { agent, step } => {
+                // The engine acknowledged the step mid-turn; the turn-end
+                // fallback must not re-inject it.
+                if let Some(ladder) = self.agents.get_mut(&agent).and_then(|a| a.ladder.as_mut())
+                    && ladder
+                        .pending_turn_step
+                        .is_some_and(|pending| u64::try_from(pending).unwrap_or(u64::MAX) <= step)
+                {
+                    ladder.pending_turn_step = None;
+                }
             }
             TurnMsg::Ended { agent, ended } => {
                 self.on_turn_ended(&agent, ended).await;
@@ -2223,7 +2382,10 @@ impl SessionTask {
 
     /// Arms an agent's context-budget ladder: the session's policy
     /// (defaults when unset) scaled to the agent's model window. `None`
-    /// when the policy is off or the engine reports no static window.
+    /// when the policy is off, or when the engine neither derives a
+    /// window from the model name nor reports one at runtime. A ladder
+    /// armed on a runtime-reported window starts unscaled and scales its
+    /// thresholds on the stream's first report.
     fn build_ladder(&self, engine: &dyn Engine, model: &str) -> Option<Ladder> {
         let budget = match self
             .meta
@@ -2236,15 +2398,22 @@ impl SessionTask {
             Some(ContextBudgetPolicy::On(budget)) => budget,
             None => ContextBudget::default(),
         };
-        let window = engine.context_window(model)?;
-        let ceiling = scale(window, budget.ceiling);
+        let window = engine.context_window(model);
+        if window.is_none() && !engine.runtime_window() {
+            return None;
+        }
+        let ceiling = window.map_or(0, |w| scale(w, budget.ceiling));
         Some(Ladder {
+            ceiling_frac: budget.ceiling,
+            kill_frac: budget.kill_at,
             window,
             ceiling,
             kill: scale(ceiling, budget.kill_at),
             steps: budget.steps,
             armed: 0,
+            pending_turn_step: None,
             occupancy: None,
+            reported: false,
             emitted: None,
             steer_ready: false,
             steer: None,
@@ -2252,11 +2421,13 @@ impl SessionTask {
         })
     }
 
-    /// A new occupancy snapshot for an agent: arms crossed steps in
-    /// order (state-file write for hook delivery, injection otherwise),
-    /// fires the kill backstop, and emits `context.usage` per the
-    /// throttle (threshold crossings, or a move of at least 5% of C).
-    async fn on_occupancy(&mut self, id: &str, tokens: u64) {
+    /// A new occupancy snapshot for an agent: scales a ladder waiting on
+    /// its runtime-reported window, arms crossed steps in order
+    /// (state-file write for hook delivery, the turn control channel
+    /// otherwise), fires the kill backstop, and emits `context.usage`
+    /// per the throttle (threshold crossings, or a move of at least 5%
+    /// of C).
+    async fn on_occupancy(&mut self, id: &str, tokens: u64, window: Option<u64>) {
         let mut deliveries = Vec::new();
         let mut kill = None;
         let mut emit = None;
@@ -2271,6 +2442,22 @@ impl SessionTask {
                 return;
             };
             ladder.occupancy = Some(tokens);
+            ladder.reported = true;
+            if let Some(window) = window
+                && ladder.window != Some(window)
+            {
+                // The engine reported the window at runtime; the ladder's
+                // token thresholds (re)scale to it, armed steps staying
+                // armed.
+                ladder.window = Some(window);
+                ladder.ceiling = scale(window, ladder.ceiling_frac);
+                ladder.kill = scale(ladder.ceiling, ladder.kill_frac);
+            }
+            // Without a window there is no ceiling to measure against;
+            // the snapshot is kept and the ladder waits for the report.
+            let Some(win) = ladder.window else {
+                return;
+            };
             let mut crossed = false;
             if ladder.backstop == Backstop::Armed {
                 while ladder.armed < ladder.steps.len()
@@ -2285,7 +2472,10 @@ impl SessionTask {
                             step: ladder.armed,
                             message,
                         },
-                        None => Delivery::Inject(message),
+                        None => Delivery::Turn {
+                            step: ladder.armed,
+                            message,
+                        },
                     });
                 }
                 if tokens >= ladder.kill {
@@ -2294,7 +2484,7 @@ impl SessionTask {
                     crossed = true;
                     ladder.backstop = match &agent.running {
                         Some(token) => {
-                            kill = Some((token.clone(), ladder.kill));
+                            kill = Some((agent.ctl.clone(), token.clone(), ladder.kill));
                             Backstop::KillPending
                         }
                         None => Backstop::Disarmed,
@@ -2304,7 +2494,7 @@ impl SessionTask {
             let moved = tokens.abs_diff(ladder.emitted.unwrap_or(0));
             if crossed || moved.saturating_mul(20) >= ladder.ceiling {
                 ladder.emitted = Some(tokens);
-                emit = Some((ladder.window, ladder.ceiling));
+                emit = Some((win, ladder.ceiling));
             }
         }
         for delivery in deliveries {
@@ -2314,7 +2504,7 @@ impl SessionTask {
                     step,
                     message,
                 } => self.write_steer_state(id, path, step, &message).await,
-                Delivery::Inject(message) => self.inject(id, message).await,
+                Delivery::Turn { step, message } => self.deliver_turn_step(id, step, message),
             }
         }
         if let Some((window, ceiling)) = emit {
@@ -2326,7 +2516,7 @@ impl SessionTask {
             }))
             .await;
         }
-        if let Some((token, kill_tokens)) = kill {
+        if let Some((ctl, token, kill_tokens)) = kill {
             self.emit(Event::Log(Log {
                 level: "warn".to_owned(),
                 message: format!(
@@ -2335,9 +2525,57 @@ impl SessionTask {
                 ),
             }))
             .await;
-            token.cancel();
+            self.route_backstop_kill(ctl, token);
         }
         self.pump().await;
+    }
+
+    /// Routes the fired backstop's kill: an engine with a driven turn
+    /// takes the interrupt on its control surface, anything else has
+    /// its process terminated outright. Both land on the backstop's
+    /// engine-death classification. The engine-level interrupt is
+    /// cooperative, so the cancel token backstops it after a grace: an
+    /// interrupt the engine refuses or never answers cannot leave the
+    /// turn burning at [`Backstop::KillPending`]. Cancelling an
+    /// already-ended turn's token is a no-op.
+    fn route_backstop_kill(
+        &mut self,
+        ctl: Option<mpsc::Sender<TurnCtl>>,
+        token: CancellationToken,
+    ) {
+        let sent = ctl.is_some_and(|ctl| ctl.try_send(TurnCtl::Interrupt).is_ok());
+        if sent {
+            let grace = self.manager.interrupt_grace;
+            self.turns.spawn(async move {
+                tokio::select! {
+                    () = token.cancelled() => {}
+                    () = tokio::time::sleep(grace) => token.cancel(),
+                }
+            });
+        } else {
+            token.cancel();
+        }
+    }
+
+    /// Hands a newly armed step to the running turn's control channel
+    /// and remembers it as the latest unacknowledged step, whether or
+    /// not the send lands: a refused send (the turn ending concurrently,
+    /// a full queue) just means no mid-turn delivery, and
+    /// [`Self::flush_undelivered_step`] injects the latest pending step
+    /// at the turn boundary. Per-turn messages are FIFO - the snapshot
+    /// that armed the step precedes the turn's end report - so the flush
+    /// always runs after this, and a multi-step jump delivers only the
+    /// latest message however the sends fare.
+    fn deliver_turn_step(&mut self, id: &str, step: usize, message: String) {
+        if let Some(ctl) = self.agents.get(id).and_then(|a| a.ctl.as_ref()) {
+            let _ = ctl.try_send(TurnCtl::Steer {
+                step: u64::try_from(step).unwrap_or(u64::MAX),
+                message,
+            });
+        }
+        if let Some(ladder) = self.agents.get_mut(id).and_then(|a| a.ladder.as_mut()) {
+            ladder.pending_turn_step = Some(step);
+        }
     }
 
     /// Authors an agent's steer files in the session run dir ahead of its
@@ -2438,27 +2676,53 @@ impl SessionTask {
     }
 
     /// The turn-end fallback: a step still undelivered when the agent's
-    /// turn ends is queued as a normal turn-boundary injection and the
-    /// ack is bumped past it, so hook delivery and queue delivery of one
-    /// step never both happen.
+    /// turn ends is queued as a normal turn-boundary injection - the
+    /// hook route bumps the ack past it, the turn-channel route drops
+    /// the unacknowledged pending - so mid-turn delivery and queue
+    /// delivery of one step never both happen.
     async fn flush_undelivered_step(&mut self, id: &str) {
-        let (paths, armed, message) = {
-            let Some(agent) = self.agents.get(id) else {
+        enum Flush {
+            /// The hook route: read the ack file, inject when it lags.
+            Hook(SteerPaths, usize, String),
+            /// The turn-channel route: the engine never acked the step.
+            Channel(String),
+        }
+        let flush = {
+            let Some(agent) = self.agents.get_mut(id) else {
                 return;
             };
-            let Some(ladder) = agent.ladder.as_ref() else {
+            let Some(ladder) = agent.ladder.as_mut() else {
                 return;
             };
             if ladder.backstop != Backstop::Armed || ladder.armed == 0 {
+                ladder.pending_turn_step = None;
                 return;
             }
-            let Some(paths) = &ladder.steer else { return };
-            (
-                paths.clone(),
-                ladder.armed,
-                ladder.steps[ladder.armed - 1].message.clone(),
-            )
+            if let Some(paths) = &ladder.steer {
+                Flush::Hook(
+                    paths.clone(),
+                    ladder.armed,
+                    ladder.steps[ladder.armed - 1].message.clone(),
+                )
+            } else {
+                let Some(step) = ladder.pending_turn_step.take() else {
+                    return;
+                };
+                Flush::Channel(ladder.steps[step - 1].message.clone())
+            }
         };
+        match flush {
+            Flush::Channel(message) => self.inject(id, message).await,
+            Flush::Hook(paths, armed, message) => {
+                self.flush_hook_step(id, paths, armed, &message).await;
+            }
+        }
+    }
+
+    /// The hook route's turn-end fallback: an ack file lagging the armed
+    /// step means the hook never delivered it, so the step injects and
+    /// the ack is bumped past it.
+    async fn flush_hook_step(&mut self, id: &str, paths: SteerPaths, armed: usize, message: &str) {
         let armed_step = u64::try_from(armed).unwrap_or(u64::MAX);
         let ack_path = paths.ack.clone();
         // The ack is untrusted sandbox input: the read is capped (legit
@@ -2489,7 +2753,7 @@ impl SessionTask {
         let content = serde_json::json!({"step": armed_step}).to_string();
         let ack_path = paths.ack;
         let _ = tokio::task::spawn_blocking(move || std::fs::write(&ack_path, content)).await;
-        self.inject(id, message).await;
+        self.inject(id, message.to_owned()).await;
     }
 
     /// Emits the turn-end `context.usage` snapshot for an agent whose
@@ -2501,11 +2765,23 @@ impl SessionTask {
         let Some(ladder) = agent.ladder.as_mut() else {
             return;
         };
+        // A turn whose stream reported no occupancy has nothing fresh to
+        // emit; re-reporting the previous turn's snapshot would present
+        // stale data as current.
+        if !ladder.reported {
+            return;
+        }
+        ladder.reported = false;
         let Some(tokens) = ladder.occupancy else {
             return;
         };
+        // A ladder still waiting on its runtime window has no ceiling to
+        // report against.
+        let Some(window) = ladder.window else {
+            return;
+        };
         ladder.emitted = Some(tokens);
-        let (window, ceiling) = (ladder.window, ladder.ceiling);
+        let ceiling = ladder.ceiling;
         self.emit(Event::ContextUsage(ContextUsage {
             agent_id: id.to_owned(),
             tokens,
@@ -2558,6 +2834,7 @@ impl SessionTask {
                 .as_ref()
                 .is_some_and(CancellationToken::is_cancelled);
             agent.running = None;
+            agent.ctl = None;
             if agent.finished.is_some() {
                 // A straggler from a turn cancelled by kill or armed
                 // completion; the agent's story is already told.
@@ -3225,36 +3502,8 @@ impl SessionTask {
                 extra: self.meta.config.system_prompt_extra.as_deref(),
             })
         };
-        let (engine, exec) = {
-            let Some(agent) = self.agents.get_mut(id) else {
-                return;
-            };
-            let spec = TurnSpec {
-                engine_session: agent.engine_session.clone(),
-                prompt,
-                model: agent.model.clone(),
-                effort: agent.effort.clone(),
-                max_turns: caps
-                    .max_turns_per_agent
-                    .map(|cap| cap.saturating_sub(agent.turns_used)),
-                max_budget_usd: caps
-                    .max_budget_usd
-                    .map(|budget| (budget - agent.spent_usd).max(0.0)),
-                prologue: Some(prologue),
-                steer_settings: agent
-                    .ladder
-                    .as_ref()
-                    .filter(|ladder| ladder.backstop == Backstop::Armed)
-                    .and_then(|ladder| ladder.steer.as_ref())
-                    .map(|paths| paths.settings.clone()),
-            };
-            agent.turn_resumed = spec.engine_session.is_some();
-            agent.turns_used += 1;
-            let mut exec = agent.engine.turn_command(&spec);
-            if let ExecSpec::Sandbox { env, .. } = &mut exec {
-                env.push((AGENT_TOKEN_ENV.to_owned(), agent.token.clone()));
-            }
-            (Arc::clone(&agent.engine), exec)
+        let Some((exec, parser)) = self.prepare_turn(id, prompt, &caps, prologue) else {
+            return;
         };
         self.next_turn += 1;
         let turn_name = format!("t{:04}-{id}", self.next_turn);
@@ -3266,8 +3515,13 @@ impl SessionTask {
             return;
         };
         let token = CancellationToken::new();
+        // A shallow control queue: at most a few ladder steps and one
+        // interrupt ride it per turn, and try_send never blocks the
+        // session task against the turn task.
+        let (ctl_tx, ctl_rx) = mpsc::channel(8);
         if let Some(agent) = self.agents.get_mut(id) {
             agent.running = Some(token.clone());
+            agent.ctl = Some(ctl_tx);
             agent.last_raw = Some(turn_name.clone());
         }
         tracing::debug!(sid = %self.sid, agent = id, turn = turn_name, "engine turn started");
@@ -3276,12 +3530,13 @@ impl SessionTask {
             agent: id.to_owned(),
             exec,
             runner: Arc::clone(&self.runner),
-            parser: engine.parser(),
+            parser,
             raw,
             stall: self.manager.stall_timeout,
             turn_max: Duration::from_secs(self.turn_max_s()),
             token,
             tx: self.turn_tx.clone(),
+            ctl: ctl_rx,
         };
         self.turns.spawn(run_turn(job));
         // The consume signal: queued agent.input drained into this turn
@@ -3291,6 +3546,52 @@ impl SessionTask {
         }))
         .await;
         self.recompute("turn started").await;
+    }
+
+    /// Builds an agent's next turn: the spec with its remaining
+    /// allowances and ladder surfaces, the adapter's exec (the agent's
+    /// harness token added), and the turn's parser. Counts the
+    /// invocation against the agent's turn allowance.
+    fn prepare_turn(
+        &mut self,
+        id: &str,
+        prompt: String,
+        caps: &Caps,
+        prologue: String,
+    ) -> Option<(ExecSpec, Box<dyn TurnParser>)> {
+        let agent = self.agents.get_mut(id)?;
+        let armed = agent
+            .ladder
+            .as_ref()
+            .is_some_and(|ladder| ladder.backstop == Backstop::Armed);
+        let spec = TurnSpec {
+            engine_session: agent.engine_session.clone(),
+            prompt,
+            model: agent.model.clone(),
+            effort: agent.effort.clone(),
+            max_turns: caps
+                .max_turns_per_agent
+                .map(|cap| cap.saturating_sub(agent.turns_used)),
+            max_budget_usd: caps
+                .max_budget_usd
+                .map(|budget| (budget - agent.spent_usd).max(0.0)),
+            prologue: Some(prologue),
+            steer_settings: agent
+                .ladder
+                .as_ref()
+                .filter(|ladder| ladder.backstop == Backstop::Armed)
+                .and_then(|ladder| ladder.steer.as_ref())
+                .map(|paths| paths.settings.clone()),
+            watched: armed,
+        };
+        agent.turn_resumed = spec.engine_session.is_some();
+        agent.turns_used += 1;
+        let mut exec = agent.engine.turn_command(&spec);
+        if let ExecSpec::Sandbox { env, .. } = &mut exec {
+            env.push((AGENT_TOKEN_ENV.to_owned(), agent.token.clone()));
+        }
+        let parser = agent.engine.turn_parser(&spec);
+        Some((exec, parser))
     }
 
     /// Opens a turn's raw log through the blocking store.

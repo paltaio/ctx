@@ -1,5 +1,6 @@
-//! The codex engine adapter: builds `codex exec` turn execs and the
-//! session-owned files codex reads from `CODEX_HOME`.
+//! The codex engine adapter: builds `codex exec` turn execs, the
+//! `codex app-server` drive for watched turns, and the session-owned
+//! files codex reads from `CODEX_HOME`.
 //!
 //! Turns run headless with `--dangerously-bypass-approvals-and-sandbox`;
 //! the ctx sandbox is the containment. The prompt rides on stdin behind
@@ -10,6 +11,12 @@
 //! which codex merges as global instructions ahead of any workspace
 //! `AGENTS.md`. The turn caps in [`TurnSpec`] have no `codex exec`
 //! surface and stay off the argv.
+//!
+//! A turn a context-budget ladder watches runs `codex app-server`
+//! instead: newline-delimited JSON-RPC 2.0 over stdio, spawned per turn
+//! and shut down by ctx at turn end, so the runtime-reported model
+//! window feeds the gauge, ladder steps steer into the running turn,
+//! and the kill backstop interrupts it (see [`CodexAppServerParser`]).
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -86,6 +93,9 @@ impl Engine for CodexEngine {
     }
 
     fn turn_command(&self, t: &TurnSpec) -> ExecSpec {
+        if t.watched {
+            return app_server_command(t);
+        }
         let mut argv = vec![BIN.to_owned(), "exec".to_owned()];
         match t.engine_session.as_deref() {
             // `exec resume` rejects `--cd`; the resumed session's
@@ -124,6 +134,18 @@ impl Engine for CodexEngine {
 
     fn parser(&self) -> Box<dyn TurnParser> {
         Box::new(CodexParser::default())
+    }
+
+    fn turn_parser(&self, t: &TurnSpec) -> Box<dyn TurnParser> {
+        if t.watched {
+            Box::new(CodexAppServerParser::new(t))
+        } else {
+            self.parser()
+        }
+    }
+
+    fn runtime_window(&self) -> bool {
+        true
     }
 
     fn session_files(&self, prologue: Option<&str>) -> Vec<SessionFile> {
@@ -223,6 +245,81 @@ fn codex_env() -> Vec<(String, String)> {
     let mut env = vec![("CODEX_HOME".to_owned(), "/ctx/profile/codex".to_owned())];
     env.extend(proxy_env());
     env
+}
+
+/// The JSON-RPC id of the `initialize` request.
+const INIT_ID: u64 = 1;
+
+/// The JSON-RPC id of the `thread/start` or `thread/resume` request.
+const THREAD_REQ_ID: u64 = 2;
+
+/// The JSON-RPC id of the `turn/start` request.
+const TURN_REQ_ID: u64 = 3;
+
+/// The JSON-RPC id of the `turn/interrupt` request.
+const INTERRUPT_REQ_ID: u64 = 9;
+
+/// `turn/steer` requests carry `STEER_ID_BASE + step`, so an ack maps
+/// back to the ladder step it delivered.
+const STEER_ID_BASE: u64 = 100;
+
+/// One newline-terminated JSON-RPC frame.
+fn frame(id: Option<u64>, method: &str, params: Option<Value>) -> String {
+    let mut msg = Map::new();
+    msg.insert("jsonrpc".to_owned(), json!("2.0"));
+    if let Some(id) = id {
+        msg.insert("id".to_owned(), json!(id));
+    }
+    msg.insert("method".to_owned(), json!(method));
+    if let Some(params) = params {
+        msg.insert("params".to_owned(), params);
+    }
+    Value::Object(msg).to_string()
+}
+
+/// The watched-turn exec: `codex app-server` on stdio, the handshake and
+/// thread request pipelined on stdin, stdin held open for the drive.
+/// The server never exits on its own; the turn task shuts it down by
+/// closing stdin once the parser reports the turn over.
+fn app_server_command(t: &TurnSpec) -> ExecSpec {
+    let handshake = frame(
+        Some(INIT_ID),
+        "initialize",
+        Some(json!({"clientInfo": {"name": "ctx", "version": env!("CARGO_PKG_VERSION")}})),
+    );
+    let initialized = frame(None, "initialized", None);
+    // Headless: approvals never surface and codex's own sandbox layer
+    // stays off - the ctx sandbox is the containment, exactly as on the
+    // exec path's bypass flag.
+    let thread = match t.engine_session.as_deref() {
+        Some(session) => frame(
+            Some(THREAD_REQ_ID),
+            "thread/resume",
+            Some(json!({
+                "threadId": session,
+                "approvalPolicy": "never",
+                "sandbox": "danger-full-access",
+            })),
+        ),
+        None => frame(
+            Some(THREAD_REQ_ID),
+            "thread/start",
+            Some(json!({
+                "cwd": "/workspace",
+                "model": t.model,
+                "approvalPolicy": "never",
+                "sandbox": "danger-full-access",
+            })),
+        ),
+    };
+    ExecSpec::Sandbox {
+        argv: vec![BIN.to_owned(), "app-server".to_owned()],
+        env: codex_env(),
+        cwd: Some("/workspace".to_owned()),
+        stdin: Some(format!("{handshake}\n{initialized}\n{thread}\n")),
+        interactive: true,
+        tty: false,
+    }
 }
 
 /// Which codex login command a flow runs.
@@ -622,9 +719,15 @@ impl TurnParser for CodexParser {
                 self.fail(message)
             }
             Some("item.started" | "item.updated") => {
-                self.on_item(&record, line, ItemPhase::Started)
+                match record.get("item").and_then(Value::as_object) {
+                    Some(item) => self.on_item(item, line, ItemPhase::Started),
+                    None => vec![degraded(line)],
+                }
             }
-            Some("item.completed") => self.on_item(&record, line, ItemPhase::Completed),
+            Some("item.completed") => match record.get("item").and_then(Value::as_object) {
+                Some(item) => self.on_item(item, line, ItemPhase::Completed),
+                None => vec![degraded(line)],
+            },
             _ => vec![degraded(line)],
         }
     }
@@ -672,10 +775,7 @@ impl CodexParser {
         vec![event]
     }
 
-    fn on_item(&mut self, record: &Map<String, Value>, line: &str, phase: ItemPhase) -> Vec<Event> {
-        let Some(item) = record.get("item").and_then(Value::as_object) else {
-            return vec![degraded(line)];
-        };
+    fn on_item(&mut self, item: &Map<String, Value>, line: &str, phase: ItemPhase) -> Vec<Event> {
         let id = item.get("id").and_then(Value::as_str).unwrap_or("");
         match item.get("type").and_then(Value::as_str) {
             Some("agent_message") => {
@@ -824,6 +924,465 @@ impl CodexParser {
             tool: tool.to_owned(),
             args,
         })]
+    }
+}
+
+/// The `codex app-server` drive for one watched turn: a stateful
+/// JSON-RPC client and stream normalizer in one, since steering needs
+/// the thread and turn ids only the stream carries.
+///
+/// The exec pipelines `initialize`, `initialized`, and the thread
+/// request on stdin; this parser answers the thread response with
+/// `turn/start`, maps the notification stream onto the same normalized
+/// events the exec path yields (items translate to the exec shapes and
+/// ride the shared mapper), feeds occupancy and the runtime model
+/// window from `thread/tokenUsage/updated`, and delivers ladder steps
+/// as `turn/steer` and the backstop as `turn/interrupt`. `turn/completed`
+/// is the terminal signal; the server never exits on its own, so the
+/// parser then reports the turn over and the caller closes stdin.
+pub struct CodexAppServerParser {
+    /// The shared exec-path normalizer: item mapping, stderr
+    /// classification, and the turn outcome live here.
+    exec: CodexParser,
+    prompt: String,
+    model: String,
+    effort: Option<String>,
+    /// The active turn id, from the `turn/start` response.
+    turn: Option<String>,
+    /// Frames awaiting a stdin write, drained via `take_stdin`.
+    pending_stdin: Vec<String>,
+    occupancy: Option<u64>,
+    window: Option<u64>,
+    /// The latest request's token usage (input, output), reported as the
+    /// turn's usage at its end.
+    last_usage: Option<(u64, u64)>,
+    steered: u64,
+    over: bool,
+}
+
+impl CodexAppServerParser {
+    /// The drive for one watched turn.
+    pub fn new(t: &TurnSpec) -> Self {
+        Self {
+            exec: CodexParser::default(),
+            prompt: t.prompt.clone(),
+            model: t.model.clone(),
+            effort: t.effort.clone(),
+            turn: None,
+            pending_stdin: Vec::new(),
+            occupancy: None,
+            window: None,
+            last_usage: None,
+            steered: 0,
+            over: false,
+        }
+    }
+
+    /// Ends the turn failed and over: the server stays up after an
+    /// error, so the caller must still shut it down.
+    fn fatal(&mut self, message: Option<String>) -> Vec<Event> {
+        self.over = true;
+        self.exec.fail(message)
+    }
+
+    /// One JSON-RPC response, matched to the request ctx wrote by its
+    /// deterministic id.
+    fn on_response(&mut self, id: u64, record: &Map<String, Value>, line: &str) -> Vec<Event> {
+        if let Some(error) = record.get("error") {
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .map(decode_error_message);
+            return match id {
+                // A failed steer leaves the step unacknowledged; the
+                // turn-end fallback injects it.
+                id if id > STEER_ID_BASE => Vec::new(),
+                // The engine refused the backstop's interrupt (a stale
+                // turn id, say), but the decision stands: the turn
+                // reports interrupted and over, so the caller shuts the
+                // server down instead of letting the turn burn on.
+                INTERRUPT_REQ_ID => {
+                    self.over = true;
+                    self.exec.outcome.end = Some(TurnEnd::Interrupted);
+                    vec![Event::Log(Log {
+                        level: "warn".to_owned(),
+                        message: format!(
+                            "codex turn/interrupt failed: {}; ending the turn",
+                            message.unwrap_or_default()
+                        ),
+                    })]
+                }
+                // Handshake, thread, and turn/start failures end the
+                // turn; a lost thread on resume rides the same text
+                // classifier as the exec path.
+                _ => self.fatal(message),
+            };
+        }
+        let result = record.get("result");
+        match id {
+            INIT_ID | INTERRUPT_REQ_ID => Vec::new(),
+            THREAD_REQ_ID => {
+                let Some(thread) = result
+                    .and_then(|r| r.get("thread"))
+                    .and_then(|t| t.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.is_empty())
+                else {
+                    return self.fatal(Some("thread response carried no id".to_owned()));
+                };
+                self.exec.outcome.engine_session = Some(thread.to_owned());
+                let mut params = Map::new();
+                params.insert("threadId".to_owned(), json!(thread));
+                params.insert(
+                    "input".to_owned(),
+                    json!([{"type": "text", "text": self.prompt}]),
+                );
+                params.insert("model".to_owned(), json!(self.model));
+                if let Some(effort) = &self.effort {
+                    params.insert("effort".to_owned(), json!(effort));
+                }
+                self.pending_stdin.push(frame(
+                    Some(TURN_REQ_ID),
+                    "turn/start",
+                    Some(Value::Object(params)),
+                ));
+                Vec::new()
+            }
+            TURN_REQ_ID => {
+                if let Some(turn) = result
+                    .and_then(|r| r.get("turn"))
+                    .and_then(|t| t.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    self.turn = Some(turn.to_owned());
+                }
+                Vec::new()
+            }
+            id if id > STEER_ID_BASE => {
+                self.steered = self.steered.max(id - STEER_ID_BASE);
+                Vec::new()
+            }
+            _ => vec![degraded(line)],
+        }
+    }
+
+    /// One server notification.
+    fn on_notification(
+        &mut self,
+        method: &str,
+        params: Option<&Map<String, Value>>,
+        line: &str,
+    ) -> Vec<Event> {
+        match method {
+            "thread/started" => {
+                if let Some(id) = params
+                    .and_then(|p| p.get("thread"))
+                    .and_then(|t| t.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    self.exec.outcome.engine_session = Some(id.to_owned());
+                }
+                Vec::new()
+            }
+            "turn/started" => {
+                if let Some(turn) = params
+                    .and_then(|p| p.get("turn"))
+                    .and_then(|t| t.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    self.turn = Some(turn.to_owned());
+                }
+                Vec::new()
+            }
+            "item/started" | "item/updated" => self.on_app_item(params, line, ItemPhase::Started),
+            "item/completed" => self.on_app_item(params, line, ItemPhase::Completed),
+            "item/agentMessage/delta" => {
+                let delta = params
+                    .and_then(|p| p.get("delta"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if delta.is_empty() {
+                    return Vec::new();
+                }
+                // Best-effort display data; the completed item's full
+                // snapshot is the truth.
+                vec![Event::AgentText(AgentText {
+                    agent_id: String::new(),
+                    text: delta.to_owned(),
+                    r#final: Some(false),
+                })]
+            }
+            "thread/tokenUsage/updated" => {
+                self.on_token_usage(params);
+                Vec::new()
+            }
+            "turn/completed" => self.on_turn_completed(params),
+            "turn/failed" => {
+                let message = params
+                    .and_then(|p| p.get("error"))
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .map(decode_error_message);
+                self.fatal(message)
+            }
+            // Known chatter carrying nothing the session needs.
+            "thread/status/changed"
+            | "mcpServer/startupStatus/updated"
+            | "remoteControl/status/changed"
+            | "account/rateLimits/updated" => Vec::new(),
+            _ => vec![degraded(line)],
+        }
+    }
+
+    /// An occupancy snapshot: the thread total is the conversation's
+    /// context, `modelContextWindow` the runtime window, and the last
+    /// request's tokens become the turn's usage at its end.
+    fn on_token_usage(&mut self, params: Option<&Map<String, Value>>) {
+        let Some(usage) = params
+            .and_then(|p| p.get("tokenUsage"))
+            .and_then(Value::as_object)
+        else {
+            return;
+        };
+        if let Some(turn) = params.and_then(|p| p.get("turnId")).and_then(Value::as_str) {
+            self.turn = Some(turn.to_owned());
+        }
+        if let Some(total) = usage
+            .get("total")
+            .and_then(|t| t.get("totalTokens"))
+            .and_then(Value::as_u64)
+        {
+            self.occupancy = Some(total);
+        }
+        if let Some(window) = usage.get("modelContextWindow").and_then(Value::as_u64) {
+            self.window = Some(window);
+        }
+        if let Some(last) = usage.get("last").and_then(Value::as_object) {
+            self.last_usage = Some((
+                last.get("inputTokens").and_then(Value::as_u64).unwrap_or(0),
+                last.get("outputTokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            ));
+        }
+    }
+
+    /// The terminal signal: classifies the turn from `turn.status` and
+    /// reports the stream over so the caller shuts the server down.
+    fn on_turn_completed(&mut self, params: Option<&Map<String, Value>>) -> Vec<Event> {
+        let turn = params.and_then(|p| p.get("turn"));
+        let status = turn
+            .and_then(|t| t.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        self.exec.outcome.usage = self.last_usage.map(|(input, output)| TurnUsage {
+            input_tokens: input,
+            output_tokens: output,
+            cost_usd: None,
+        });
+        match status {
+            "completed" => {
+                self.over = true;
+                self.exec.outcome.end = Some(TurnEnd::Completed);
+                Vec::new()
+            }
+            "interrupted" => {
+                self.over = true;
+                self.exec.outcome.end = Some(TurnEnd::Interrupted);
+                Vec::new()
+            }
+            other => {
+                let message = turn
+                    .and_then(|t| t.get("error"))
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .map_or_else(
+                        || format!("turn ended with status {other:?}"),
+                        decode_error_message,
+                    );
+                self.fatal(Some(message))
+            }
+        }
+    }
+
+    /// One item notification, translated to the exec stream's shape and
+    /// run through the shared mapper so both paths normalize alike.
+    fn on_app_item(
+        &mut self,
+        params: Option<&Map<String, Value>>,
+        line: &str,
+        phase: ItemPhase,
+    ) -> Vec<Event> {
+        let Some(item) = params
+            .and_then(|p| p.get("item"))
+            .and_then(Value::as_object)
+        else {
+            return vec![degraded(line)];
+        };
+        // The turn's own input echoed back: the prompt and steered
+        // messages carry no new information.
+        if item.get("type").and_then(Value::as_str) == Some("userMessage") {
+            return Vec::new();
+        }
+        match exec_shaped_item(item) {
+            Some(mapped) => self.exec.on_item(&mapped, line, phase),
+            None => vec![degraded(line)],
+        }
+    }
+}
+
+impl TurnParser for CodexAppServerParser {
+    fn feed_line(&mut self, line: &str) -> Vec<Event> {
+        let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line) else {
+            return vec![degraded(line)];
+        };
+        if let Some(method) = record.get("method").and_then(Value::as_str) {
+            // A server-initiated request (approvals) cannot arrive under
+            // approvalPolicy "never"; one that does degrades visibly and
+            // the stall timer ends the turn.
+            if record.contains_key("id") {
+                return vec![degraded(line)];
+            }
+            let method = method.to_owned();
+            let params = record.get("params").and_then(Value::as_object).cloned();
+            return self.on_notification(&method, params.as_ref(), line);
+        }
+        if let Some(id) = record.get("id").and_then(Value::as_u64) {
+            return self.on_response(id, &record, line);
+        }
+        vec![degraded(line)]
+    }
+
+    fn feed_stderr_line(&mut self, line: &str) -> Vec<Event> {
+        self.exec.feed_stderr_line(line)
+    }
+
+    fn engine_session(&self) -> Option<String> {
+        self.exec.outcome.engine_session.clone()
+    }
+
+    fn occupancy(&self) -> Option<u64> {
+        self.occupancy
+    }
+
+    fn context_window(&self) -> Option<u64> {
+        self.window
+    }
+
+    fn steer(&mut self, step: u64, message: &str) -> bool {
+        if self.over {
+            return false;
+        }
+        let (Some(thread), Some(turn)) = (self.exec.outcome.engine_session.clone(), &self.turn)
+        else {
+            return false;
+        };
+        self.pending_stdin.push(frame(
+            Some(STEER_ID_BASE + step),
+            "turn/steer",
+            Some(json!({
+                "threadId": thread,
+                "expectedTurnId": turn,
+                "input": [{"type": "text", "text": message}],
+            })),
+        ));
+        true
+    }
+
+    fn steered(&self) -> u64 {
+        self.steered
+    }
+
+    fn interrupt(&mut self) -> bool {
+        if self.over {
+            return false;
+        }
+        let (Some(thread), Some(turn)) = (self.exec.outcome.engine_session.clone(), &self.turn)
+        else {
+            return false;
+        };
+        self.pending_stdin.push(frame(
+            Some(INTERRUPT_REQ_ID),
+            "turn/interrupt",
+            Some(json!({"threadId": thread, "turnId": turn})),
+        ));
+        true
+    }
+
+    fn take_stdin(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_stdin)
+    }
+
+    fn turn_over(&self) -> bool {
+        self.over
+    }
+
+    fn finish(self: Box<Self>) -> TurnOutcome {
+        self.exec.outcome
+    }
+}
+
+/// Translates an app-server item to the exec stream's shape -
+/// `snake_case` type and field names over identical payloads - so the
+/// shared mapper covers both. `None` means the item type is unknown and
+/// the caller degrades the line.
+fn exec_shaped_item(item: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let mapped_type = match item.get("type").and_then(Value::as_str)? {
+        "agentMessage" => "agent_message",
+        "reasoning" => "reasoning",
+        "commandExecution" => "command_execution",
+        "fileChange" => "file_change",
+        "webSearch" => "web_search",
+        "error" => "error",
+        _ => return None,
+    };
+    let mut out = Map::new();
+    out.insert("type".to_owned(), json!(mapped_type));
+    for (from, to) in [
+        ("id", "id"),
+        ("text", "text"),
+        ("command", "command"),
+        ("aggregatedOutput", "aggregated_output"),
+        ("exitCode", "exit_code"),
+        ("changes", "changes"),
+        ("status", "status"),
+        ("query", "query"),
+        ("action", "action"),
+        ("message", "message"),
+    ] {
+        if let Some(value) = item.get(from) {
+            out.insert(to.to_owned(), value.clone());
+        }
+    }
+    // App-server reasoning carries summary fragments where the exec
+    // stream carries one text field.
+    if mapped_type == "reasoning"
+        && !out.contains_key("text")
+        && let Some(text) = summary_text(item)
+    {
+        out.insert("text".to_owned(), json!(text));
+    }
+    Some(out)
+}
+
+/// Joins an item's summary fragments - plain strings or `{text}`
+/// objects - into one text; `None` when there is nothing to join.
+fn summary_text(item: &Map<String, Value>) -> Option<String> {
+    let parts: Vec<&str> = item
+        .get("summary")?
+        .as_array()?
+        .iter()
+        .filter_map(|part| {
+            part.as_str()
+                .or_else(|| part.get("text").and_then(Value::as_str))
+        })
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
     }
 }
 

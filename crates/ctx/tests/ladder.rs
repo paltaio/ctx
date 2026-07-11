@@ -133,9 +133,10 @@ async fn context_usage_emission_is_throttled_to_crossings_and_5_percent_moves() 
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
     // 100 moves >= 5% of C from nothing; 110 moves only 10 and is
     // swallowed; 130 moves 30; 420 moves 290; 430 moves 10 but crosses
-    // the first step; each turn end emits the latest snapshot.
+    // the first step; the first turn's end re-emits its latest snapshot,
+    // and the second turn reports nothing, so its end emits nothing.
     let tokens: Vec<u64> = context_usage(&events).iter().map(|u| u.0).collect();
-    assert_eq!(tokens, vec![100, 130, 420, 430, 430, 430]);
+    assert_eq!(tokens, vec![100, 130, 420, 430, 430]);
     for (_, window, ceiling) in context_usage(&events) {
         assert_eq!(window, WINDOW);
         assert_eq!(ceiling, 500);
@@ -539,4 +540,263 @@ async fn invalid_context_budgets_are_refused_at_create() {
             "{budget:?} should be refused, got {err:?}"
         );
     }
+}
+
+// The codex-shaped drive: the same ladder over an engine whose watched
+// turns run the app-server parser, the window arriving at runtime and
+// steps riding the turn control channel instead of hook files.
+
+/// The app-server handshake responses a driven turn's script opens with.
+fn app_handshake(thread: &str, turn: &str) -> Vec<String> {
+    vec![
+        r#"{"id":1,"result":{"userAgent":"codex"}}"#.to_owned(),
+        format!(r#"{{"id":2,"result":{{"thread":{{"id":"{thread}"}}}}}}"#),
+        format!(r#"{{"id":3,"result":{{"turn":{{"id":"{turn}","status":"inProgress"}}}}}}"#),
+    ]
+}
+
+/// A tokenUsage notification reporting the occupancy and runtime window.
+fn app_token_usage(thread: &str, turn: &str, total: u64, window: u64) -> String {
+    format!(
+        r#"{{"method":"thread/tokenUsage/updated","params":{{"threadId":"{thread}","turnId":"{turn}","tokenUsage":{{"total":{{"totalTokens":{total},"inputTokens":{total},"cachedInputTokens":0,"outputTokens":10,"reasoningOutputTokens":0}},"last":{{"totalTokens":{total},"inputTokens":{total},"cachedInputTokens":0,"outputTokens":10,"reasoningOutputTokens":0}},"modelContextWindow":{window}}}}}}}"#
+    )
+}
+
+fn app_turn_completed(turn: &str, status: &str) -> String {
+    format!(
+        r#"{{"method":"turn/completed","params":{{"turn":{{"id":"{turn}","status":"{status}"}}}}}}"#
+    )
+}
+
+/// One driven turn's script: handshake, a usage snapshot, an optional
+/// pause with extra lines, then the terminal signal.
+fn app_turn_script(total: u64, middle: &[String], status: &str) -> String {
+    let mut parts = app_handshake("th-1", "tu-1");
+    parts.push(app_token_usage("th-1", "tu-1", total, WINDOW));
+    parts.extend(middle.iter().cloned());
+    parts.push(app_turn_completed("tu-1", status));
+    lines(&parts)
+}
+
+#[tokio::test]
+async fn a_driven_turn_scales_the_ladder_from_the_runtime_window() {
+    let rig = rig(ScriptEngine::app_server(&[
+        // 430 crosses the first default step once the runtime window
+        // (1000 -> C = 500) lands with it; the engine acks the steer,
+        // so no injection turn follows.
+        app_turn_script(
+            430,
+            &[
+                sleep_line(500),
+                r#"{"id":101,"result":{"turnId":"tu-1"}}"#.to_owned(),
+            ],
+            "completed",
+        ),
+    ]));
+    let sid = rig
+        .manager
+        .create_session(create_spec("steer the drive"))
+        .await
+        .unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 1, "an acked steer needs no fallback turn");
+    assert!(specs[0].watched, "the armed ladder marks the turn watched");
+    assert_eq!(
+        specs[0].steer_settings, None,
+        "the drive rides no hook files"
+    );
+    let usage = context_usage(&events);
+    assert!(!usage.is_empty(), "the runtime window feeds the gauge");
+    assert_eq!(usage[0], (430, WINDOW, 500));
+}
+
+#[tokio::test]
+async fn an_unacked_steer_falls_back_to_a_turn_boundary_injection() {
+    let rig = rig(ScriptEngine::app_server(&[
+        // The steer frame is written but never acknowledged before the
+        // turn ends.
+        app_turn_script(430, &[sleep_line(300)], "completed"),
+        app_turn_script(10, &[], "completed"),
+    ]));
+    let sid = rig
+        .manager
+        .create_session(create_spec("drop the ack"))
+        .await
+        .unwrap();
+
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(
+        specs[1].prompt,
+        ContextBudget::default().steps[0].message,
+        "the unacked step arrives as a turn-boundary injection"
+    );
+    assert_eq!(
+        specs[1].engine_session.as_deref(),
+        Some("th-1"),
+        "the injection turn resumes the drive's thread"
+    );
+}
+
+#[tokio::test]
+async fn the_backstop_interrupts_the_drive_and_later_turns_leave_it() {
+    let mut spec = create_spec("overflow the drive");
+    spec.policies = Some(ladder_policy(backstop_only()));
+    let rig = rig(ScriptEngine::app_server(&[
+        // 520 crosses the kill backstop (C = 500, kill at 510); the
+        // interrupt rides the turn channel and the engine reports the
+        // interrupted end itself.
+        app_turn_script(
+            520,
+            &[sleep_line(500), r#"{"id":9,"result":{}}"#.to_owned()],
+            "interrupted",
+        ),
+        // The handoff resume runs unwatched, so it plays a plain fake
+        // script through the fake parser.
+        lines(&[final_line("handed off"), EXIT_OK.to_owned()]),
+    ]));
+    let sid = rig.manager.create_session(spec).await.unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let deaths: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::EngineDied(a) => Some(a.detail.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deaths, vec!["context-budget backstop interrupted the turn"]);
+    let resumed: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::EngineResumed(a) => Some(a.detail.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(resumed, vec!["resuming with a handoff nudge"]);
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2);
+    assert!(specs[0].watched);
+    assert_eq!(specs[1].prompt, HANDOFF_NUDGE);
+    assert!(
+        !specs[1].watched,
+        "the disarmed ladder returns turns to the plain path"
+    );
+    assert_eq!(
+        finishes(&events),
+        vec![("a1".to_owned(), AgentStatus::Completed)]
+    );
+}
+
+#[tokio::test]
+async fn a_refused_engine_interrupt_still_lands_the_backstop() {
+    let mut spec = create_spec("refuse the interrupt");
+    spec.policies = Some(ladder_policy(backstop_only()));
+    let rig = rig(ScriptEngine::app_server(&[
+        // The engine answers turn/interrupt with an error and never
+        // reports an interrupted end; the drive ends the turn itself.
+        {
+            let mut parts = app_handshake("th-1", "tu-1");
+            parts.push(app_token_usage("th-1", "tu-1", 520, WINDOW));
+            parts.push(sleep_line(400));
+            parts.push(r#"{"id":9,"error":{"code":-32600,"message":"turn not found"}}"#.to_owned());
+            lines(&parts)
+        },
+        lines(&[final_line("handed off"), EXIT_OK.to_owned()]),
+    ]));
+    let sid = rig.manager.create_session(spec).await.unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let deaths: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::EngineDied(a) => Some(a.detail.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deaths, vec!["context-budget backstop interrupted the turn"]);
+    assert_eq!(rig.engine.specs()[1].prompt, HANDOFF_NUDGE);
+}
+
+#[tokio::test]
+async fn an_unanswered_engine_interrupt_is_cancelled_after_the_grace() {
+    let mut spec = create_spec("ignore the interrupt");
+    spec.policies = Some(ladder_policy(backstop_only()));
+    let manager = ManagerConfig {
+        interrupt_grace: Duration::from_millis(200),
+        ..ManagerConfig::default()
+    };
+    let rig = rig_with(
+        ScriptEngine::app_server(&[
+            // The engine never answers turn/interrupt and keeps the turn
+            // running; the grace cancel terminates the process.
+            {
+                let mut parts = app_handshake("th-1", "tu-1");
+                parts.push(app_token_usage("th-1", "tu-1", 520, WINDOW));
+                parts.push(sleep_line(30_000));
+                lines(&parts)
+            },
+            lines(&[final_line("handed off"), EXIT_OK.to_owned()]),
+        ]),
+        manager,
+        HarnessConfig::default(),
+    );
+    let sid = rig.manager.create_session(spec).await.unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let deaths: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::EngineDied(a) => Some(a.detail.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        deaths,
+        vec!["context-budget backstop interrupted the turn"],
+        "the grace cancel keeps the kill guarantee"
+    );
+    let resumed: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::EngineResumed(a) => Some(a.detail.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(resumed, vec!["resuming with a handoff nudge"]);
+}
+
+#[tokio::test]
+async fn a_multi_step_jump_on_the_fallback_route_delivers_only_the_latest_step() {
+    // One snapshot crosses the first two default thresholds on an engine
+    // with neither hook files nor mid-turn acks: the turn-end fallback
+    // injects only the latest step's message, matching the hook route's
+    // single-slot flush.
+    let rig = rig(ScriptEngine::windowed(
+        WINDOW,
+        false,
+        &[
+            lines(&[occupancy_line(470), EXIT_OK.to_owned()]),
+            lines(&[EXIT_OK.to_owned()]),
+        ],
+    ));
+    let sid = rig
+        .manager
+        .create_session(create_spec("jump the fallback"))
+        .await
+        .unwrap();
+
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let steps = ContextBudget::default().steps;
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[1].prompt, steps[1].message);
+    assert!(
+        !specs.iter().any(|s| s.prompt.contains(&steps[0].message)),
+        "the superseded step at {} is never delivered",
+        steps[0].at
+    );
 }

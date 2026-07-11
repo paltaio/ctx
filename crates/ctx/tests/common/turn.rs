@@ -38,6 +38,7 @@ pub(crate) fn spec(model: &str, engine_session: Option<&str>) -> TurnSpec {
         max_budget_usd: None,
         prologue: None,
         steer_settings: None,
+        watched: false,
     }
 }
 

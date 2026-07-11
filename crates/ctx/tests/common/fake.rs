@@ -42,6 +42,11 @@ pub(crate) struct ScriptEngine {
     steer: bool,
     /// Builds each turn's parser; `None` uses the fake parser.
     parser: Option<fn() -> Box<dyn TurnParser>>,
+    /// Whether watched turns run the codex app-server drive: the engine
+    /// reports its window at runtime, watched turns parse through
+    /// [`CodexAppServerParser`], and the exec keeps stdin open for the
+    /// drive's frames.
+    app_server: bool,
     scripts: Mutex<VecDeque<String>>,
     specs: Mutex<Vec<TurnSpec>>,
 }
@@ -60,6 +65,7 @@ impl ScriptEngine {
             model_windows: None,
             steer: false,
             parser: None,
+            app_server: false,
             scripts: Mutex::new(scripts.iter().cloned().collect()),
             specs: Mutex::new(Vec::new()),
         })
@@ -76,6 +82,7 @@ impl ScriptEngine {
             model_windows: None,
             steer: false,
             parser: Some(|| Box::new(ctx::engine::codex::CodexParser::default())),
+            app_server: false,
             scripts: Mutex::new(scripts.iter().cloned().collect()),
             specs: Mutex::new(Vec::new()),
         })
@@ -91,6 +98,7 @@ impl ScriptEngine {
             model_windows: None,
             steer,
             parser: None,
+            app_server: false,
             scripts: Mutex::new(scripts.iter().cloned().collect()),
             specs: Mutex::new(Vec::new()),
         })
@@ -111,6 +119,24 @@ impl ScriptEngine {
             model_windows: Some(windows.iter().map(|(m, w)| ((*m).to_owned(), *w)).collect()),
             steer,
             parser: None,
+            app_server: false,
+            scripts: Mutex::new(scripts.iter().cloned().collect()),
+            specs: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// An engine mirroring the codex app-server drive: no static window,
+    /// a runtime-reported one instead, watched turns parsed through the
+    /// real [`CodexAppServerParser`] over app-server-shaped scripts.
+    pub(crate) fn app_server(scripts: &[String]) -> Arc<Self> {
+        Arc::new(Self {
+            id: "fake".to_owned(),
+            domains: Vec::new(),
+            window: None,
+            model_windows: None,
+            steer: false,
+            parser: None,
+            app_server: true,
             scripts: Mutex::new(scripts.iter().cloned().collect()),
             specs: Mutex::new(Vec::new()),
         })
@@ -149,7 +175,9 @@ impl Engine for ScriptEngine {
             env: vec![(SCRIPT_ENV.to_owned(), script)],
             cwd: None,
             stdin: None,
-            interactive: false,
+            // The drive's frames need a writable stdin; the fake CLI
+            // never reads it.
+            interactive: self.app_server,
             tty: false,
         }
     }
@@ -159,6 +187,18 @@ impl Engine for ScriptEngine {
             Some(build) => build(),
             None => Box::new(FakeParser::default()),
         }
+    }
+
+    fn turn_parser(&self, t: &TurnSpec) -> Box<dyn TurnParser> {
+        if self.app_server && t.watched {
+            Box::new(ctx::engine::codex::CodexAppServerParser::new(t))
+        } else {
+            self.parser()
+        }
+    }
+
+    fn runtime_window(&self) -> bool {
+        self.app_server
     }
 
     fn context_window(&self, model: &str) -> Option<u64> {

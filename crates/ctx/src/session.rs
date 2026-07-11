@@ -159,6 +159,12 @@ pub struct ManagerConfig {
     /// The most seconds an agent may spend in rate-limit waits under the
     /// `wait` policy before the turn fails; reset by a completed turn.
     pub rate_limit_wait_max_s: u64,
+    /// How long a turn may keep running after the context-budget
+    /// backstop hands its interrupt to the engine's control channel.
+    /// The engine-level interrupt is cooperative; when the grace lapses
+    /// the turn process is cancelled outright, so a refused or ignored
+    /// interrupt can never leave the turn burning.
+    pub interrupt_grace: Duration,
     /// Hosts added to every session's egress allowlist, alongside the
     /// engines' provider domains and each session's `egress_extra`.
     pub egress_extra: Vec<String>,
@@ -175,6 +181,7 @@ impl Default for ManagerConfig {
             default_models: HashMap::new(),
             rate_limit_unit: Duration::from_secs(1),
             rate_limit_wait_max_s: Duration::from_hours(6).as_secs(),
+            interrupt_grace: Duration::from_secs(10),
             egress_extra: Vec::new(),
             pins: crate::image::cache::resolved_pins(&BTreeMap::new()),
         }
