@@ -279,7 +279,8 @@ fn build_codex(login: Option<LoginEnv>) -> Arc<dyn Engine> {
 /// is refreshed once per window and requests never bunch regardless of N.
 /// A profile without credentials fails locally with no network call and
 /// is skipped over. Errors never end the loop; a rate-limited profile
-/// keeps its last cached reading.
+/// keeps its last cached reading, and one whose last attempt failed
+/// within the window is not re-fetched.
 async fn poll_usage(claude: Arc<ClaudeEngine>, state_dir: PathBuf, cancel: CancellationToken) {
     loop {
         let profiles = {

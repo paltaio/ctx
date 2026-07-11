@@ -821,6 +821,156 @@ async fn a_refused_refresh_keeps_the_last_good_reading() {
 }
 
 #[tokio::test]
+async fn a_failed_usage_within_the_window_is_served_from_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join(".credentials.json"),
+        r#"{"claudeAiOauth": {"accessToken": "tok-old"}}"#,
+    )
+    .unwrap();
+    let (port, heads) = common_http::recording_origin("401 Unauthorized", "{}").await;
+    let engine =
+        ClaudeEngine::new().with_usage_url(format!("http://127.0.0.1:{port}/api/oauth/usage"));
+    let profile = profile_in(dir.path());
+
+    let first = engine.usage(&profile).await.unwrap_err().to_string();
+    let second = engine.usage(&profile).await.unwrap_err().to_string();
+    // The stale marker survives the cache round trip: the console
+    // keepalive and the web quota chip both key on it.
+    assert!(first.contains("stale"), "{first}");
+    assert_eq!(second, first);
+    assert_eq!(heads.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn refresh_usage_does_not_retry_a_failure_within_the_window() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join(".credentials.json"),
+        r#"{"claudeAiOauth": {"accessToken": "tok-abc"}}"#,
+    )
+    .unwrap();
+    let (port, heads) = common_http::recording_origin("429 Too Many Requests", "{}").await;
+    let engine =
+        ClaudeEngine::new().with_usage_url(format!("http://127.0.0.1:{port}/api/oauth/usage"));
+    let profile = profile_in(dir.path());
+
+    assert!(engine.refresh_usage(&profile).await.is_err());
+    assert!(engine.refresh_usage(&profile).await.is_err());
+    assert_eq!(heads.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_cached_failure_still_yields_the_last_good_reading() {
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join(".credentials.json"),
+        r#"{"claudeAiOauth": {"accessToken": "tok-abc"}}"#,
+    )
+    .unwrap();
+    let payload = r#"{"five_hour":{"utilization":5.0}}"#;
+    let (port, status, heads) = common_http::switchable_recording_origin(payload).await;
+    let engine = ClaudeEngine::new()
+        .with_usage_url(format!("http://127.0.0.1:{port}/api/oauth/usage"))
+        .with_usage_window(Duration::from_secs(2));
+    let profile = profile_in(dir.path());
+    let expected = serde_json::from_str::<serde_json::Value>(payload).unwrap();
+
+    // Prime the cache with a good reading, then let it age past the
+    // window so the next read refetches.
+    assert_eq!(engine.usage(&profile).await.unwrap().detail, expected);
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    status.store(429, Ordering::Relaxed);
+
+    // The refetch fails and is remembered, yet both this read and the
+    // next serve the old good reading - the second without a request.
+    assert_eq!(engine.usage(&profile).await.unwrap().detail, expected);
+    assert_eq!(engine.usage(&profile).await.unwrap().detail, expected);
+    assert_eq!(heads.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_cached_failure_expires_after_the_window() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join(".credentials.json"),
+        r#"{"claudeAiOauth": {"accessToken": "tok-abc"}}"#,
+    )
+    .unwrap();
+    let (port, heads) = common_http::recording_origin("429 Too Many Requests", "{}").await;
+    let engine = ClaudeEngine::new()
+        .with_usage_url(format!("http://127.0.0.1:{port}/api/oauth/usage"))
+        .with_usage_window(Duration::from_secs(2));
+    let profile = profile_in(dir.path());
+
+    assert!(engine.usage(&profile).await.is_err());
+    assert!(engine.usage(&profile).await.is_err());
+    assert_eq!(heads.lock().unwrap().len(), 1);
+
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert!(engine.usage(&profile).await.is_err());
+    assert_eq!(heads.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn rewritten_credentials_expire_a_cached_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let credentials = dir.path().join(".credentials.json");
+    fs::write(
+        &credentials,
+        r#"{"claudeAiOauth": {"accessToken": "tok-old"}}"#,
+    )
+    .unwrap();
+    let (port, heads) = common_http::recording_origin("401 Unauthorized", "{}").await;
+    let engine =
+        ClaudeEngine::new().with_usage_url(format!("http://127.0.0.1:{port}/api/oauth/usage"));
+    let profile = profile_in(dir.path());
+
+    assert!(engine.usage(&profile).await.is_err());
+    assert!(engine.usage(&profile).await.is_err());
+    assert_eq!(heads.lock().unwrap().len(), 1);
+
+    // A login or a logged-in turn rewrites the credentials file; the
+    // moved mtime expires the remembered failure and the next read
+    // fetches fresh. The sleep keeps the two writes on distinct mtimes.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    fs::write(
+        &credentials,
+        r#"{"claudeAiOauth": {"accessToken": "tok-new"}}"#,
+    )
+    .unwrap();
+    assert!(engine.usage(&profile).await.is_err());
+    assert_eq!(heads.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn credentials_appearing_expire_a_cached_local_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = r#"{"five_hour":{"utilization":12.0}}"#;
+    let (port, heads) = common_http::recording_origin("200 OK", payload).await;
+    let engine =
+        ClaudeEngine::new().with_usage_url(format!("http://127.0.0.1:{port}/api/oauth/usage"));
+    let profile = profile_in(dir.path());
+
+    // With no credentials file the read fails locally, and the failure
+    // is cached like any other: no request goes out either time.
+    assert!(engine.usage(&profile).await.is_err());
+    assert!(engine.usage(&profile).await.is_err());
+    assert_eq!(heads.lock().unwrap().len(), 0);
+
+    // The file appearing expires the entry; the next read fetches.
+    fs::write(
+        dir.path().join(".credentials.json"),
+        r#"{"claudeAiOauth": {"accessToken": "tok-abc"}}"#,
+    )
+    .unwrap();
+    engine.usage(&profile).await.unwrap();
+    assert_eq!(heads.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn usage_reports_a_refused_token_as_stale() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(

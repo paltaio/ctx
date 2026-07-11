@@ -93,9 +93,12 @@ const USAGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const USAGE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long a fetched usage report is served from cache before a profile
-/// is refetched. The background poller refreshes each logged-in profile
-/// once per window, spreading the requests across it; `usage` reads serve
-/// the cached value within it. Also the console's refresh cadence.
+/// is refetched. A failed fetch is remembered for the same span: within
+/// it the profile is not re-fetched, and callers get the last good
+/// reading when one exists or the remembered error otherwise. The
+/// background poller refreshes each logged-in profile once per window,
+/// spreading the requests across it; `usage` reads serve the cached
+/// value within it. Also the console's refresh cadence.
 pub(crate) const USAGE_WINDOW: Duration = Duration::from_mins(5);
 
 /// Least gap between two outbound usage requests. All callers pass
@@ -120,6 +123,8 @@ pub struct ClaudeEngine {
     login: Option<LoginEnv>,
     /// Overrides [`USAGE_URL`]; tests point it at a local origin.
     usage_url: Option<String>,
+    /// Overrides [`USAGE_WINDOW`]; tests shrink it.
+    usage_window: Option<Duration>,
     /// Serializes and caches usage requests across all clones so the
     /// endpoint is never hit concurrently or faster than it allows.
     usage_gate: Arc<UsageGate>,
@@ -131,9 +136,10 @@ pub struct ClaudeEngine {
 
 /// The shared throttle behind [`ClaudeEngine::usage`]: one request at a
 /// time, spaced by [`USAGE_MIN_SPACING`], with a per-profile cache read
-/// back within [`USAGE_WINDOW`]. The mutex is `tokio`'s because the
-/// guarded section awaits the network call - that is what serializes
-/// callers.
+/// back within [`USAGE_WINDOW`]. Failed fetches are cached for the same
+/// window, so a profile that cannot be read is not hammered. The mutex
+/// is `tokio`'s because the guarded section awaits the network call -
+/// that is what serializes callers.
 #[derive(Debug, Default)]
 struct UsageGate {
     inner: tokio::sync::Mutex<GateState>,
@@ -143,8 +149,25 @@ struct UsageGate {
 struct GateState {
     /// Last good report per profile key, with the instant it was fetched.
     cache: std::collections::HashMap<String, (std::time::Instant, UsageInfo)>,
+    /// Last failed fetch per profile key. Cleared by the next successful
+    /// fetch.
+    errors: std::collections::HashMap<String, UsageFailure>,
     /// When the last outbound request started, for spacing.
     last_call: Option<std::time::Instant>,
+}
+
+/// One remembered usage-fetch failure.
+#[derive(Debug)]
+struct UsageFailure {
+    /// When the fetch failed.
+    at: std::time::Instant,
+    /// The credentials file's mtime when the fetch failed, `None` when
+    /// it was unreadable. A logged-in turn or a fresh login rewrites the
+    /// file, and the changed mtime expires the entry early: renewed
+    /// credentials deserve a fresh attempt.
+    credentials_mtime: Option<std::time::SystemTime>,
+    /// The failure message the error is rebuilt from.
+    message: String,
 }
 
 impl ClaudeEngine {
@@ -177,23 +200,63 @@ impl ClaudeEngine {
         self
     }
 
-    /// Refreshes one profile's usage regardless of cache freshness,
-    /// storing the result on success and leaving the cached value in
-    /// place on error. The background poller drives this; a rate-limited
+    /// Shrinks the usage cache window from [`USAGE_WINDOW`].
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_usage_window(mut self, window: Duration) -> Self {
+        self.usage_window = Some(window);
+        self
+    }
+
+    /// How long both good readings and failures are served from cache.
+    fn cache_window(&self) -> Duration {
+        self.usage_window.unwrap_or(USAGE_WINDOW)
+    }
+
+    /// The remembered failure for `key`, when its last fetch failed
+    /// within the cache window and the profile's credentials are
+    /// unchanged since. Credentials whose mtime moved (or appeared, or
+    /// vanished) expire the entry so the next read fetches fresh.
+    async fn cached_error(
+        &self,
+        state: &GateState,
+        key: &str,
+        credentials: &Path,
+    ) -> Option<String> {
+        let failure = state.errors.get(key)?;
+        if failure.at.elapsed() >= self.cache_window() {
+            return None;
+        }
+        if credentials_mtime(credentials).await != failure.credentials_mtime {
+            return None;
+        }
+        Some(failure.message.clone())
+    }
+
+    /// Refreshes one profile's usage regardless of how fresh its cached
+    /// reading is, storing the result on success and leaving the cached
+    /// value in place on error. A fetch that failed within the cache
+    /// window is not retried: the remembered error comes back without a
+    /// request. The background poller drives this; a rate-limited
     /// profile therefore keeps its last good reading.
     #[doc(hidden)]
     pub async fn refresh_usage(&self, p: &Profile) -> Result<(), EngineError> {
         let key = p.dir.to_string_lossy().into_owned();
         let credentials = p.dir.join(CREDENTIALS_FILE);
         let mut state = self.usage_gate.inner.lock().await;
+        if let Some(message) = self.cached_error(&state, &key, &credentials).await {
+            return Err(failed(message));
+        }
         self.spaced_fetch(&mut state, &key, &credentials)
             .await
             .map(|_| ())
     }
 
-    /// Applies the min-spacing, fetches, and stores on success. The gate
-    /// lock is held (passed as `state`) so callers serialize; only a
-    /// success touches the cache.
+    /// Applies the min-spacing, fetches, and stores the outcome either
+    /// way: a good reading replaces the profile's cached report and
+    /// clears its remembered failure, a failed fetch is remembered so
+    /// the profile is not retried within the window. The gate lock is
+    /// held (passed as `state`) so callers serialize.
     async fn spaced_fetch(
         &self,
         state: &mut GateState,
@@ -206,11 +269,24 @@ impl ClaudeEngine {
             tokio::time::sleep(wait).await;
         }
         state.last_call = Some(std::time::Instant::now());
-        let info = self.fetch_usage(credentials).await?;
-        state
-            .cache
-            .insert(key.to_owned(), (std::time::Instant::now(), info.clone()));
-        Ok(info)
+        match self.fetch_usage(credentials).await {
+            Ok(info) => {
+                state.errors.remove(key);
+                state
+                    .cache
+                    .insert(key.to_owned(), (std::time::Instant::now(), info.clone()));
+                Ok(info)
+            }
+            Err(e) => {
+                let failure = UsageFailure {
+                    at: std::time::Instant::now(),
+                    credentials_mtime: credentials_mtime(credentials).await,
+                    message: error_message(&e),
+                };
+                state.errors.insert(key.to_owned(), failure);
+                Err(e)
+            }
+        }
     }
 
     /// One usage request against the provider, uncached and ungated: the
@@ -453,9 +529,18 @@ impl Engine for ClaudeEngine {
         // here instead of hitting the endpoint together.
         let mut state = self.usage_gate.inner.lock().await;
         if let Some((at, info)) = state.cache.get(&key)
-            && at.elapsed() < USAGE_WINDOW
+            && at.elapsed() < self.cache_window()
         {
             return Ok(info.clone());
+        }
+        // A failure within the window is also served from cache: the
+        // last good reading when one exists, the remembered error
+        // otherwise. Either way no new request goes out.
+        if let Some(message) = self.cached_error(&state, &key, &credentials).await {
+            return match state.cache.get(&key) {
+                Some((_, info)) => Ok(info.clone()),
+                None => Err(failed(message)),
+            };
         }
         match self.spaced_fetch(&mut state, &key, &credentials).await {
             Ok(info) => Ok(info),
@@ -471,6 +556,26 @@ impl Engine for ClaudeEngine {
     async fn health(&self, _s: &dyn Sandbox) -> Result<HealthReport, EngineError> {
         Err(unsupported("health"))
     }
+}
+
+/// The message a usage failure is remembered by. The usage path only
+/// produces [`EngineError::Failed`], whose message rebuilds the error
+/// verbatim through [`failed`]; any other variant is remembered by its
+/// display text and comes back wrapped as `Failed`.
+fn error_message(e: &EngineError) -> String {
+    match e {
+        EngineError::Failed { message } => message.clone(),
+        other @ EngineError::Unsupported { .. } => other.to_string(),
+    }
+}
+
+/// The credentials file's mtime, `None` when the file or its metadata is
+/// unreadable.
+async fn credentials_mtime(path: &Path) -> Option<std::time::SystemTime> {
+    tokio::fs::metadata(path)
+        .await
+        .ok()
+        .and_then(|m| m.modified().ok())
 }
 
 /// Reads the profile's OAuth access token. The value goes only into the

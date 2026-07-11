@@ -91,6 +91,26 @@ pub(crate) async fn switchable_origin(body: &'static str) -> (u16, Arc<AtomicU16
     (port, status)
 }
 
+/// A switchable origin that also records each request's head. Returns
+/// the port, the status atomic (start 200), and the recorded heads.
+pub(crate) async fn switchable_recording_origin(
+    body: &'static str,
+) -> (u16, Arc<AtomicU16>, Arc<std::sync::Mutex<Vec<String>>>) {
+    let status = Arc::new(AtomicU16::new(200));
+    let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let shared = Arc::clone(&status);
+    let recorded = Arc::clone(&heads);
+    let port = serve(body, move |head: &str| {
+        recorded
+            .lock()
+            .expect("the head log should lock")
+            .push(head.to_owned());
+        format!("{} S", shared.load(Ordering::Relaxed))
+    })
+    .await;
+    (port, status, heads)
+}
+
 /// A mock release channel on the host loopback: `meta_path` answers with
 /// the body `meta` builds from the bound port, `file_path` serves `file`
 /// and bumps the download counter, and everything else is 404. Returns

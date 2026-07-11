@@ -14,6 +14,7 @@
 //! It lives here in the console process, not in the ctx library: it is a
 //! consumer of the public `Ctx` API, not core session behaviour.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -42,6 +43,10 @@ const KEEPALIVE_PROMPT: &str = "Respond with the single word: ok";
 /// torn down.
 const TURN_TIMEOUT: Duration = Duration::from_mins(4);
 
+/// Consecutive failed usage reads on one profile before keepalive stops
+/// waiting for a readable report and runs the renewal turn anyway.
+const ESCALATE_AFTER: u32 = 3;
+
 /// Spawns the keepalive loop. `interval` is the poll cadence; keeping it
 /// above the usage cache window (5 minutes) avoids re-reading a stale
 /// pre-open report and opening a second window needlessly.
@@ -50,6 +55,7 @@ pub fn spawn(ctx: Ctx, state_dir: PathBuf, interval: Duration) {
         ctx,
         state_dir,
         interval,
+        failures: FailureCounts::default(),
     };
     tokio::spawn(task.run());
 }
@@ -58,10 +64,38 @@ struct Keepalive {
     ctx: Ctx,
     state_dir: PathBuf,
     interval: Duration,
+    failures: FailureCounts,
+}
+
+/// Consecutive usage-read failures per profile, keyed by name. A profile
+/// whose report stays unreadable for [`ESCALATE_AFTER`] straight ticks
+/// escalates to a renewal turn; a successful read or a stale-token
+/// trigger clears its streak.
+#[derive(Default)]
+struct FailureCounts(HashMap<String, u32>);
+
+impl FailureCounts {
+    /// Records one failed read, returning whether the streak reached
+    /// [`ESCALATE_AFTER`]. The streak resets when it does.
+    fn record_failure(&mut self, profile: &str) -> bool {
+        let count = self.0.entry(profile.to_owned()).or_insert(0);
+        *count += 1;
+        if *count >= ESCALATE_AFTER {
+            self.0.remove(profile);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears the profile's streak.
+    fn reset(&mut self, profile: &str) {
+        self.0.remove(profile);
+    }
 }
 
 impl Keepalive {
-    async fn run(self) {
+    async fn run(mut self) {
         // The first tick fires immediately, so an idle window is opened at
         // startup rather than after one full interval.
         let mut ticker = tokio::time::interval(self.interval);
@@ -75,7 +109,7 @@ impl Keepalive {
 
     /// One poll across every logged-in claude profile. A failure on one
     /// profile is logged and does not stop the others.
-    async fn tick(&self) -> Result<(), String> {
+    async fn tick(&mut self) -> Result<(), String> {
         for name in eligible_profiles(&self.state_dir)? {
             if let Err(e) = self.keep_profile(&name).await {
                 tracing::warn!(profile = %name, error = %e, "keepalive: profile cycle failed");
@@ -88,19 +122,33 @@ impl Keepalive {
     /// is not running. A stale access token counts: it means no turn has
     /// run recently, so the window is idle, and a turn renews the token in
     /// place while opening the window. Other read failures (rate limit,
-    /// network) are not a trigger and are surfaced instead.
-    async fn keep_profile(&self, profile: &str) -> Result<(), String> {
+    /// network) are not a trigger and are surfaced instead - until they
+    /// persist: after [`ESCALATE_AFTER`] straight failed reads the turn
+    /// runs anyway, since it renews the token and is harmless when a
+    /// window is already open.
+    async fn keep_profile(&mut self, profile: &str) -> Result<(), String> {
         let idle = match self.ctx.engine_usage(ENGINE, profile).await {
-            Ok(usage) => !window_active(&usage.detail),
+            Ok(usage) => {
+                self.failures.reset(profile);
+                !window_active(&usage.detail)
+            }
             Err(e) => {
                 let message = e.to_string();
-                if !is_stale(&message) {
+                if is_stale(&message) {
+                    self.failures.reset(profile);
+                    tracing::info!(
+                        profile,
+                        "keepalive: usage token stale; a turn will renew it"
+                    );
+                } else if self.failures.record_failure(profile) {
+                    tracing::info!(
+                        profile,
+                        count = ESCALATE_AFTER,
+                        "keepalive: usage unreadable for consecutive polls; a turn will renew the token"
+                    );
+                } else {
                     return Err(format!("usage read failed: {message}"));
                 }
-                tracing::info!(
-                    profile,
-                    "keepalive: usage token stale; a turn will renew it"
-                );
                 true
             }
         };
@@ -344,8 +392,36 @@ async fn wait_terminal(sess: &Session) -> Result<&'static str, String> {
 mod tests {
     #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
-    use super::{eligible_profiles, is_stale, parse_rfc3339, window_active};
+    use super::{FailureCounts, eligible_profiles, is_stale, parse_rfc3339, window_active};
     use serde_json::json;
+
+    #[test]
+    fn the_third_straight_failure_escalates_and_clears_the_streak() {
+        let mut failures = FailureCounts::default();
+        assert!(!failures.record_failure("p"));
+        assert!(!failures.record_failure("p"));
+        assert!(failures.record_failure("p"));
+        // The streak restarts after an escalation.
+        assert!(!failures.record_failure("p"));
+    }
+
+    #[test]
+    fn a_reset_clears_the_streak() {
+        let mut failures = FailureCounts::default();
+        failures.record_failure("p");
+        failures.record_failure("p");
+        failures.reset("p");
+        assert!(!failures.record_failure("p"));
+    }
+
+    #[test]
+    fn streaks_are_tracked_per_profile() {
+        let mut failures = FailureCounts::default();
+        failures.record_failure("a");
+        failures.record_failure("a");
+        assert!(!failures.record_failure("b"));
+        assert!(failures.record_failure("a"));
+    }
 
     #[test]
     fn only_logged_in_claude_profiles_are_eligible() {
