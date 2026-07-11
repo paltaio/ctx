@@ -46,7 +46,8 @@ mod common_sandbox;
 #[path = "common/shim.rs"]
 #[expect(dead_code, reason = "this binary uses only the shim builder")]
 mod common_shim;
-use common_live::{LiveEngine, RECALL_PROMPT, run_turn, with_live_session};
+use common_live::{LiveEngine, RECALL_PROMPT, run_turn, seed_state, with_live_session};
+use ctx::image::cache::{BinaryCache, CODEX_PIN};
 
 /// The model every live turn pins, always at low reasoning effort.
 const MODEL: &str = "gpt-5.4-mini";
@@ -278,4 +279,33 @@ async fn a_kill_mid_turn_classifies_interrupted() {
         );
     })
     .await;
+}
+
+#[tokio::test]
+#[ignore = "requires codex credentials on the host"]
+async fn usage_answers_the_live_rate_limit_query() {
+    let (state, profile_dir) = seed_state(&LiveEngine::codex()).await;
+    let bin = BinaryCache::new(state.path()).binary_path("codex", CODEX_PIN);
+    let engine = CodexEngine::new().with_usage_binary(bin);
+
+    let usage = engine
+        .usage(&ctx::engine::Profile {
+            name: "default".to_owned(),
+            dir: profile_dir,
+        })
+        .await
+        .expect("the rate-limit query should answer");
+    // The payload carries account-financial values; only its key names
+    // are inspected or printed.
+    let keys: Vec<&String> = usage
+        .detail
+        .as_object()
+        .expect("the report is an object")
+        .keys()
+        .collect();
+    assert!(
+        keys.iter().any(|k| *k == "rateLimits"),
+        "the report carries rateLimits: {keys:?}"
+    );
+    eprintln!("usage ok: keys {keys:?}, fetched_at {}", usage.fetched_at);
 }

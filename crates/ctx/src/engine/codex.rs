@@ -19,20 +19,23 @@
 //! and the kill backstop interrupts it (see [`CodexAppServerParser`]).
 
 use std::fmt::Write as _;
-use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
 use super::{
     AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, IoStep, LoginCtx, LoginEnv,
     LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo, Profile,
     Sandbox, SessionFile, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
-    degraded, failed, line_echoes_value, oauth_status, proxy_env, read_credentials_json,
-    run_login_scaffold, unsupported,
+    degraded, failed, line_echoes_value, now_unix_ms, oauth_status, proxy_env,
+    read_credentials_json, run_login_scaffold, unsupported, uuid_v4,
 };
 use crate::sandbox::{ExecHandle, SandboxError, SandboxId};
 use crate::wire::{AgentReasoning, AgentText, Event, Log, ToolFinished, ToolStarted, error_chain};
@@ -58,12 +61,27 @@ const DEVICE_INSTRUCTIONS: &str =
 /// What the operator is told on an API-key login.
 const API_KEY_INSTRUCTIONS: &str = "Paste the API key below.";
 
+/// Total bound on one usage query, spawn to response.
+const USAGE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The grace an answered app-server gets to exit on stdin EOF before
+/// the kill.
+const USAGE_EXIT_GRACE: Duration = Duration::from_secs(2);
+
+/// Host env overrides that could reroute a usage query's auth away
+/// from the seeded credential copy; stripped from the app-server spawn
+/// so the disposable home's `auth.json` is the only credential source.
+const USAGE_ENV_STRIP: [&str; 3] = ["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"];
+
 /// The codex engine adapter.
 #[derive(Debug, Clone, Default)]
 pub struct CodexEngine {
-    /// The wiring login flows run against; without it login is
-    /// unsupported.
+    /// The wiring login flows run against, and where usage queries
+    /// resolve the pinned binary; without it both are unsupported.
     login: Option<LoginEnv>,
+    /// Overrides the pinned binary a usage query spawns; tests point it
+    /// at a scripted stand-in.
+    usage_bin: Option<PathBuf>,
 }
 
 impl CodexEngine {
@@ -77,6 +95,30 @@ impl CodexEngine {
     pub fn with_login(mut self, env: LoginEnv) -> Self {
         self.login = Some(env);
         self
+    }
+
+    /// Points usage queries at `bin` instead of the pinned binary.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_usage_binary(mut self, bin: PathBuf) -> Self {
+        self.usage_bin = Some(bin);
+        self
+    }
+
+    /// The pinned binary's host-cache path for a usage query, fetched
+    /// into the cache when missing; unsupported without the core wiring
+    /// that names the pin.
+    async fn pinned_binary(&self) -> Result<PathBuf, EngineError> {
+        let Some(env) = &self.login else {
+            return Err(unsupported("usage"));
+        };
+        env.binaries
+            .ensure("codex", &env.version, |line| {
+                tracing::debug!(line, "usage binary fetch");
+            })
+            .await
+            .map_err(|e| failed(error_chain(&e)))?;
+        Ok(env.binaries.binary_path("codex", &env.version))
     }
 }
 
@@ -230,8 +272,12 @@ impl Engine for CodexEngine {
         Err(unsupported("models"))
     }
 
-    async fn usage(&self, _p: &Profile) -> Result<UsageInfo, EngineError> {
-        Err(unsupported("usage"))
+    async fn usage(&self, p: &Profile) -> Result<UsageInfo, EngineError> {
+        let bin = match &self.usage_bin {
+            Some(bin) => bin.clone(),
+            None => self.pinned_binary().await?,
+        };
+        fetch_rate_limits(&bin, &p.dir).await
     }
 
     async fn health(&self, _s: &dyn Sandbox) -> Result<HealthReport, EngineError> {
@@ -258,6 +304,10 @@ const TURN_REQ_ID: u64 = 3;
 
 /// The JSON-RPC id of the `turn/interrupt` request.
 const INTERRUPT_REQ_ID: u64 = 9;
+
+/// The JSON-RPC id of the `account/rateLimits/read` request; a usage
+/// query rides its own app-server process, so the id space is fresh.
+const USAGE_REQ_ID: u64 = 2;
 
 /// `turn/steer` requests carry `STEER_ID_BASE + step`, so an ack maps
 /// back to the ladder step it delivered.
@@ -320,6 +370,248 @@ fn app_server_command(t: &TurnSpec) -> ExecSpec {
         interactive: true,
         tty: false,
     }
+}
+
+/// One usage query against `codex app-server`, spawned host-side: the
+/// handshake and the `account/rateLimits/read` request are pipelined on
+/// stdin, the matching response's result is the report, passed through
+/// unnormalized. The server never exits on its own; closing stdin shuts
+/// it down, and the kill is the backstop for one that ignores the EOF.
+///
+/// The profile cannot serve as `CODEX_HOME` here: its shadow-home
+/// symlinks resolve only inside a sandbox, and app-server refuses a
+/// home whose state files dangle. The query runs in a disposable home
+/// seeded with the profile's credential artifact, and a token refresh
+/// performed there is copied back into the profile. No error on this
+/// path ever quotes credential file contents.
+async fn fetch_rate_limits(bin: &Path, profile_dir: &Path) -> Result<UsageInfo, EngineError> {
+    let auth_path = profile_dir.join(AUTH_FILE);
+    let seeded = match tokio::fs::read(&auth_path).await {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(failed(format!(
+                "no credentials at {}; log the profile in first",
+                auth_path.display()
+            )));
+        }
+        Err(_) => return Err(failed(format!("cannot read {}", auth_path.display()))),
+    };
+    // The query body runs in its own task: a usage() future dropped
+    // mid-query must not skip the reap, the token-refresh copy-back, or
+    // the home removal, so cancellation merely stops waiting for it.
+    tokio::spawn(run_rate_limits_query(bin.to_owned(), auth_path, seeded))
+        .await
+        .map_err(|_| failed("usage query task panicked"))?
+}
+
+/// The query body behind [`fetch_rate_limits`]: disposable home, spawn,
+/// drive, reap, copy-back, removal.
+async fn run_rate_limits_query(
+    bin: PathBuf,
+    auth_path: PathBuf,
+    seeded: Vec<u8>,
+) -> Result<UsageInfo, EngineError> {
+    let home = UsageHome::create(&seeded).await?;
+    let mut command = tokio::process::Command::new(&bin);
+    for var in USAGE_ENV_STRIP {
+        command.env_remove(var);
+    }
+    let mut child = command
+        .arg("app-server")
+        .env("CODEX_HOME", home.dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| failed(format!("cannot spawn codex app-server: {e}")))?;
+    // A timed-out drive drops its stdin handle; the EOF still reaches
+    // the server, so the reap below stays short on every path.
+    let detail = match tokio::time::timeout(USAGE_TIMEOUT, drive_rate_limits(&mut child)).await {
+        Ok(result) => result,
+        Err(_) => Err(failed("usage query timed out")),
+    };
+    if tokio::time::timeout(USAGE_EXIT_GRACE, child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+    copy_back_credentials(&home.dir().join(AUTH_FILE), &auth_path, &seeded).await;
+    home.remove().await;
+    Ok(UsageInfo {
+        detail: detail?,
+        fetched_at: now_unix_ms(),
+    })
+}
+
+/// The disposable `CODEX_HOME` one usage query runs in: an owner-only
+/// temp directory holding a mode-0600 copy of the profile's credential
+/// artifact. The graceful path removes it through [`UsageHome::remove`];
+/// a future dropped mid-flight is caught by `Drop`.
+struct UsageHome {
+    dir: PathBuf,
+    removed: bool,
+}
+
+impl UsageHome {
+    async fn create(auth: &[u8]) -> Result<Self, EngineError> {
+        let dir = std::env::temp_dir().join(format!("ctx-usage-{}", uuid_v4()));
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(|e| failed(format!("cannot create {}: {e}", dir.display())))?;
+        // The guard exists before the credential copy, so every failure
+        // below still removes the directory.
+        let home = Self {
+            dir,
+            removed: false,
+        };
+        tokio::fs::set_permissions(&home.dir, std::fs::Permissions::from_mode(0o700))
+            .await
+            .map_err(|_| failed(format!("cannot restrict {}", home.dir.display())))?;
+        let path = home.dir.join(AUTH_FILE);
+        tokio::fs::write(&path, auth)
+            .await
+            .map_err(|_| failed(format!("cannot write {}", path.display())))?;
+        tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .await
+            .map_err(|_| failed(format!("cannot restrict {}", path.display())))?;
+        Ok(home)
+    }
+
+    fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    async fn remove(mut self) {
+        self.removed = true;
+        let _ = tokio::fs::remove_dir_all(&self.dir).await;
+    }
+}
+
+impl Drop for UsageHome {
+    fn drop(&mut self) {
+        // Synchronous so it survives task abort; the dir holds only the
+        // credential copy and whatever state the server minted.
+        if !self.removed {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+/// Preserves a token refresh performed in the disposable home: when the
+/// query rewrote its credential copy and the profile still holds the
+/// seeded bytes, the refreshed artifact replaces it, written adjacent
+/// with mode 0600 and renamed into place. A profile rewritten meanwhile
+/// (a turn's own refresh) wins and the copy is discarded, as is a copy
+/// that is not intact JSON - a server killed mid-write must never
+/// publish a truncated file. The contents are never retained, logged,
+/// or quoted.
+async fn copy_back_credentials(refreshed: &Path, profile_auth: &Path, seeded: &[u8]) {
+    let Ok(bytes) = tokio::fs::read(refreshed).await else {
+        return;
+    };
+    if bytes == seeded || serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_err() {
+        return;
+    }
+    match tokio::fs::read(profile_auth).await {
+        Ok(current) if current == seeded => {}
+        _ => return,
+    }
+    let staging = profile_auth.with_file_name(format!("{AUTH_FILE}.refreshed"));
+    let staged = async {
+        tokio::fs::write(&staging, &bytes).await?;
+        tokio::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o600)).await?;
+        tokio::fs::rename(&staging, profile_auth).await
+    }
+    .await;
+    if staged.is_err() {
+        let _ = tokio::fs::remove_file(&staging).await;
+        tracing::warn!(
+            profile = %profile_auth.display(),
+            "a usage query's token refresh could not be preserved"
+        );
+    }
+}
+
+/// Drives the query on a spawned app-server: writes the handshake and
+/// read frames, scans stdout for the read response, and returns its
+/// result payload. Returning drops the stdin handle, which is the
+/// server's shutdown signal.
+async fn drive_rate_limits(child: &mut tokio::process::Child) -> Result<Value, EngineError> {
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| failed("codex app-server stdin unavailable"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| failed("codex app-server stdout unavailable"))?;
+    let frames = format!(
+        "{}\n{}\n{}\n",
+        frame(
+            Some(INIT_ID),
+            "initialize",
+            Some(json!({"clientInfo": {"name": "ctx", "version": env!("CARGO_PKG_VERSION")}})),
+        ),
+        frame(None, "initialized", None),
+        frame(
+            Some(USAGE_REQ_ID),
+            "account/rateLimits/read",
+            Some(json!({}))
+        ),
+    );
+    stdin
+        .write_all(frames.as_bytes())
+        .await
+        .map_err(|e| failed(format!("codex app-server stdin failed: {e}")))?;
+    let mut lines = BufReader::new(stdout).lines();
+    while let Some(line) = lines
+        .next_line()
+        .await
+        .map_err(|e| failed(format!("codex app-server read failed: {e}")))?
+    {
+        let Ok(Value::Object(record)) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        // Notifications and server-initiated requests carry a method;
+        // only ctx's own responses matter here.
+        if record.contains_key("method") {
+            continue;
+        }
+        let message = |record: &Map<String, Value>| {
+            record
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .map_or_else(|| "unnamed error".to_owned(), decode_error_message)
+        };
+        match record.get("id").and_then(Value::as_u64) {
+            Some(INIT_ID) if record.contains_key("error") => {
+                return Err(failed(format!(
+                    "codex app-server initialize failed: {}",
+                    message(&record)
+                )));
+            }
+            Some(USAGE_REQ_ID) => {
+                if record.contains_key("error") {
+                    return Err(failed(format!(
+                        "rate-limit read failed: {}",
+                        message(&record)
+                    )));
+                }
+                return record
+                    .get("result")
+                    .cloned()
+                    .ok_or_else(|| failed("rate-limit response carried no result"));
+            }
+            _ => {}
+        }
+    }
+    Err(failed(
+        "codex app-server ended before answering the rate-limit read",
+    ))
 }
 
 /// Which codex login command a flow runs.

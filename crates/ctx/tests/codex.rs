@@ -1,7 +1,7 @@
 //! The codex adapter seam: turn exec construction, the session-owned
 //! `CODEX_HOME` files, stream normalization over captured CLI streams,
-//! the stderr classification, the profile auth inspection, and the
-//! scripted login flows.
+//! the stderr classification, the profile auth inspection, the usage
+//! query against a scripted app-server, and the scripted login flows.
 
 #![expect(clippy::unwrap_used, clippy::panic, reason = "tests fail loudly")]
 
@@ -649,6 +649,195 @@ fn profile_in(dir: &Path) -> ctx::engine::Profile {
         name: "default".to_owned(),
         dir: dir.to_owned(),
     }
+}
+
+/// Writes an executable stand-in for `codex app-server` next to the
+/// profile: it records its `CODEX_HOME`, the credential copy it was
+/// given, and everything it read on stdin into the profile directory
+/// (the disposable home it runs in is gone once the query ends), runs
+/// any extra shell first, and plays the given response lines on stdout.
+/// The trailing `cat` holds the process up until stdin EOF, the real
+/// server's shutdown signal.
+fn fake_app_server(dir: &Path, prelude: &str, responses: &[&str]) -> std::path::PathBuf {
+    use std::fmt::Write as _;
+
+    let record = dir.display();
+    let mut script = format!(
+        "#!/bin/sh\nprintf '%s' \"$CODEX_HOME\" > \"{record}/seen-home\"\n\
+         cp \"$CODEX_HOME/auth.json\" \"{record}/seen-auth\"\n{prelude}"
+    );
+    for response in responses {
+        let _ = writeln!(script, "printf '%s\\n' '{response}'");
+    }
+    let _ = writeln!(script, "cat > \"{record}/seen-stdin\"");
+    write_script(&dir.join("codex"), &script)
+}
+
+fn write_script(path: &Path, script: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_owned()
+}
+
+/// The probed shape of the `account/rateLimits/read` result.
+const RATE_LIMITS_RESULT: &str = r#"{"rateLimits":{"limitId":"codex","limitName":null,"primary":{"usedPercent":12.5,"windowDurationMins":300,"resetsAt":1785600105},"secondary":null,"credits":{"hasCredits":true,"unlimited":false,"balance":"0"},"individualLimit":null,"planType":"plus","rateLimitReachedType":null},"rateLimitsByLimitId":{}}"#;
+
+#[tokio::test]
+async fn usage_queries_the_app_server_and_passes_the_payload_through() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("auth.json"), r#"{"OPENAI_API_KEY":"k"}"#).unwrap();
+    let read_response = format!(r#"{{"id":2,"result":{RATE_LIMITS_RESULT}}}"#);
+    let bin = fake_app_server(
+        dir.path(),
+        "",
+        &[
+            r#"{"id":1,"result":{"userAgent":"codex"}}"#,
+            r#"{"method":"remoteControl/status/changed","params":{"status":"disabled"}}"#,
+            &read_response,
+        ],
+    );
+    let engine = CodexEngine::new().with_usage_binary(bin);
+
+    let usage = engine.usage(&profile_in(dir.path())).await.unwrap();
+    assert_eq!(
+        usage.detail,
+        serde_json::from_str::<serde_json::Value>(RATE_LIMITS_RESULT).unwrap()
+    );
+    assert!(usage.fetched_at > 0);
+
+    // The server ran in a disposable home seeded with the profile's
+    // credential artifact, removed once the query ended.
+    let seen_home = fs::read_to_string(dir.path().join("seen-home")).unwrap();
+    assert_ne!(Path::new(&seen_home), dir.path());
+    assert!(!Path::new(&seen_home).exists(), "{seen_home} lingers");
+    let seen_auth = fs::read_to_string(dir.path().join("seen-auth")).unwrap();
+    assert_eq!(seen_auth, r#"{"OPENAI_API_KEY":"k"}"#);
+
+    // The wire carried the handshake and the read, in order.
+    let stdin = fs::read_to_string(dir.path().join("seen-stdin")).unwrap();
+    let methods: Vec<String> = stdin
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["method"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        methods,
+        ["initialize", "initialized", "account/rateLimits/read"]
+    );
+}
+
+#[tokio::test]
+async fn usage_copies_a_token_refresh_back_into_the_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("auth.json"), r#"{"OPENAI_API_KEY":"k"}"#).unwrap();
+    let read_response = format!(r#"{{"id":2,"result":{RATE_LIMITS_RESULT}}}"#);
+    // The stand-in refreshes its credential copy before answering.
+    let bin = fake_app_server(
+        dir.path(),
+        "printf '%s' '{\"OPENAI_API_KEY\":\"k2\"}' > \"$CODEX_HOME/auth.json\"\n",
+        &[r#"{"id":1,"result":{}}"#, &read_response],
+    );
+    let engine = CodexEngine::new().with_usage_binary(bin);
+
+    engine.usage(&profile_in(dir.path())).await.unwrap();
+    let auth = fs::read_to_string(dir.path().join("auth.json")).unwrap();
+    assert_eq!(auth, r#"{"OPENAI_API_KEY":"k2"}"#);
+}
+
+#[tokio::test]
+async fn usage_never_clobbers_a_profile_refreshed_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("auth.json"), r#"{"OPENAI_API_KEY":"k"}"#).unwrap();
+    let read_response = format!(r#"{{"id":2,"result":{RATE_LIMITS_RESULT}}}"#);
+    // A concurrent turn rewrote the profile while the query refreshed
+    // its own copy; the profile's newer artifact wins.
+    let prelude = format!(
+        "printf '%s' '{{\"OPENAI_API_KEY\":\"k2\"}}' > \"$CODEX_HOME/auth.json\"\n\
+         printf '%s' '{{\"OPENAI_API_KEY\":\"k3\"}}' > \"{}/auth.json\"\n",
+        dir.path().display()
+    );
+    let bin = fake_app_server(
+        dir.path(),
+        &prelude,
+        &[r#"{"id":1,"result":{}}"#, &read_response],
+    );
+    let engine = CodexEngine::new().with_usage_binary(bin);
+
+    engine.usage(&profile_in(dir.path())).await.unwrap();
+    let auth = fs::read_to_string(dir.path().join("auth.json")).unwrap();
+    assert_eq!(auth, r#"{"OPENAI_API_KEY":"k3"}"#);
+}
+
+#[tokio::test]
+async fn usage_reports_a_rate_limit_read_error_as_an_engine_error() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("auth.json"), r#"{"OPENAI_API_KEY":"k"}"#).unwrap();
+    let bin = fake_app_server(
+        dir.path(),
+        "",
+        &[
+            r#"{"id":1,"result":{"userAgent":"codex"}}"#,
+            r#"{"id":2,"error":{"code":-32000,"message":"not signed in"}}"#,
+        ],
+    );
+    let engine = CodexEngine::new().with_usage_binary(bin);
+
+    let err = engine.usage(&profile_in(dir.path())).await.unwrap_err();
+    let EngineError::Failed { message } = err else {
+        panic!("unexpected error {err:?}");
+    };
+    assert!(message.contains("not signed in"), "{message}");
+}
+
+#[tokio::test]
+async fn usage_reports_a_server_that_ends_before_answering() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("auth.json"), r#"{"OPENAI_API_KEY":"k"}"#).unwrap();
+    // No trailing `cat`: the stand-in answers the handshake and exits.
+    let bin = write_script(
+        &dir.path().join("codex"),
+        "#!/bin/sh\nprintf '%s\\n' '{\"id\":1,\"result\":{}}'\n",
+    );
+    let engine = CodexEngine::new().with_usage_binary(bin);
+
+    let err = engine.usage(&profile_in(dir.path())).await.unwrap_err();
+    let EngineError::Failed { message } = err else {
+        panic!("unexpected error {err:?}");
+    };
+    assert!(message.contains("before answering"), "{message}");
+}
+
+#[tokio::test]
+async fn usage_without_credentials_names_the_missing_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = CodexEngine::new().with_usage_binary(dir.path().join("nonexistent"));
+
+    let err = engine.usage(&profile_in(dir.path())).await.unwrap_err();
+    let EngineError::Failed { message } = err else {
+        panic!("unexpected error {err:?}");
+    };
+    assert!(message.contains("log the profile in"), "{message}");
+}
+
+#[tokio::test]
+async fn usage_without_binary_wiring_stays_unsupported() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("auth.json"), r#"{"OPENAI_API_KEY":"k"}"#).unwrap();
+
+    let err = CodexEngine::new()
+        .usage(&profile_in(dir.path()))
+        .await
+        .unwrap_err();
+    let EngineError::Unsupported { op } = err else {
+        panic!("unexpected error {err:?}");
+    };
+    assert_eq!(op, "usage");
 }
 
 /// A synthetic unsigned JWT whose payload is `{"exp":1000}`: long lapsed.

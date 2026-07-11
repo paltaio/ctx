@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -26,8 +26,8 @@ use super::{
     AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, IoStep, LoginCtx, LoginEnv,
     LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo, Profile,
     RateLimitSignal, Sandbox, SteerFiles, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage,
-    UsageInfo, degraded, failed, line_echoes_value, oauth_status, proxy_env, read_credentials_json,
-    rfc3339_utc, run_login_scaffold, unsupported,
+    UsageInfo, degraded, failed, line_echoes_value, now_unix_ms, oauth_status, proxy_env,
+    read_credentials_json, rfc3339_utc, run_login_scaffold, unsupported, uuid_v4,
 };
 use crate::sandbox::{ExecHandle, SandboxError, SandboxId};
 use crate::wire::{
@@ -684,13 +684,6 @@ struct OauthExpiry {
     refresh_token: Option<String>,
 }
 
-fn now_unix_ms() -> i64 {
-    let since_epoch = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    i64::try_from(since_epoch.as_millis()).unwrap_or(i64::MAX)
-}
-
 /// The claude stream-json normalizer; one per turn.
 ///
 /// Text deltas are emitted as non-final [`Event::AgentText`] frames as
@@ -1187,27 +1180,6 @@ pub fn is_uuid(s: &str) -> bool {
             8 | 13 | 18 | 23 => *b == b'-',
             _ => b.is_ascii_hexdigit(),
         })
-}
-
-/// Mints a random version-4 UUID.
-#[doc(hidden)]
-pub fn uuid_v4() -> String {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).expect("the OS randomness source should be available");
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let mut hex = String::with_capacity(32);
-    for b in bytes {
-        let _ = write!(hex, "{b:02x}");
-    }
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[0..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..32]
-    )
 }
 
 #[cfg(test)]

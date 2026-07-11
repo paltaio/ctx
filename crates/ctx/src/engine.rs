@@ -479,7 +479,7 @@ pub(crate) async fn run_login_scaffold(
     profile_dir: &Path,
     login_exec: impl AsyncFnOnce(&SandboxId) -> Result<Option<String>, EngineError>,
 ) -> Result<Option<String>, EngineError> {
-    let flow = format!("login-{}", claude::uuid_v4());
+    let flow = format!("login-{}", uuid_v4());
     let run_dir = env.state_dir.join("login").join(&flow);
     tokio::fs::create_dir_all(&run_dir)
         .await
@@ -766,6 +766,38 @@ pub(crate) fn degraded(line: &str) -> Event {
         level: "warn".to_owned(),
         message: format!("unrecognized engine output: {line}"),
     })
+}
+
+/// Mints a random version-4 UUID.
+#[doc(hidden)]
+pub fn uuid_v4() -> String {
+    use std::fmt::Write as _;
+
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("the OS randomness source should be available");
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        let _ = write!(hex, "{b:02x}");
+    }
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+/// The current unix time in milliseconds, the [`UsageInfo::fetched_at`]
+/// shape.
+pub(crate) fn now_unix_ms() -> i64 {
+    let since_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(since_epoch.as_millis()).unwrap_or(i64::MAX)
 }
 
 /// Formats a unix timestamp as an RFC 3339 UTC instant, the shape the

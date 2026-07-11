@@ -25,7 +25,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use ctx::engine::ExecSpec;
-use ctx::engine::claude::uuid_v4;
+use ctx::engine::uuid_v4;
 
 #[path = "common/credentials.rs"]
 mod common_credentials;
