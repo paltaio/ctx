@@ -7,8 +7,9 @@
 //! poll reads every logged-in profile's OAuth usage report and, when a
 //! profile has no active window, runs one minimal haiku turn on it to open
 //! a fresh window, then tears the session down. The check keys on
-//! `five_hour.resets_at`: a timestamp while a window is running, absent
-//! when the countdown has not started.
+//! `five_hour.resets_at`: the window is active while that timestamp lies
+//! in the future; an absent, null, elapsed, or unreadable value reads as
+//! idle.
 //!
 //! It lives here in the console process, not in the ctx library: it is a
 //! consumer of the public `Ctx` API, not core session behaviour.
@@ -187,14 +188,127 @@ fn logged_in(state_dir: &Path, profile: &str) -> bool {
         .is_ok_and(|p| p.dir.join(CREDENTIALS_FILE).is_file())
 }
 
-/// True when the usage report shows a running five-hour window, i.e.
-/// `five_hour.resets_at` carries a timestamp. Absent or null means the
-/// countdown has not started.
+/// True when the usage report shows a running five-hour window: a
+/// `five_hour.resets_at` timestamp still in the future. Absent or null
+/// means the countdown has not started, and a timestamp in the past
+/// means it has since lapsed; both read as idle. An unreadable timestamp
+/// also reads as idle: the worst case is one spare turn per poll, while
+/// reading it as active would silence keepalive for the profile entirely.
 fn window_active(detail: &Value) -> bool {
-    detail
+    let Some(resets_at) = detail
         .get("five_hour")
         .and_then(|window| window.get("resets_at"))
-        .is_some_and(|resets_at| !resets_at.is_null())
+        .filter(|value| !value.is_null())
+    else {
+        return false;
+    };
+    if let Some(reset) = resets_at.as_str().and_then(parse_rfc3339) {
+        reset > now_unix_secs()
+    } else {
+        tracing::warn!(
+            %resets_at,
+            "keepalive: unreadable five_hour.resets_at; treating the window as idle"
+        );
+        false
+    }
+}
+
+/// The current unix time in seconds.
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Parses an RFC 3339 timestamp such as `2026-07-09T03:00:00+00:00` into
+/// unix seconds. Fractional seconds are accepted and ignored; the offset
+/// is `Z` (either case) or `+HH:MM`/`-HH:MM`.
+fn parse_rfc3339(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let year = digits(s.get(0..4)?)?;
+    let month = digits(s.get(5..7)?)?;
+    let day = digits(s.get(8..10)?)?;
+    let hour = digits(s.get(11..13)?)?;
+    let minute = digits(s.get(14..16)?)?;
+    let second = digits(s.get(17..19)?)?;
+    if !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let mut rest = s.get(19..)?;
+    if let Some(fraction) = rest.strip_prefix('.') {
+        let len = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        if len == 0 {
+            return None;
+        }
+        rest = fraction.get(len..)?;
+    }
+    let offset = match *rest.as_bytes() {
+        [b'Z' | b'z'] => 0,
+        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
+            let hours = digits(rest.get(1..3)?)?;
+            let minutes = digits(rest.get(4..6)?)?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            let magnitude = hours * 3600 + minutes * 60;
+            if sign == b'+' { magnitude } else { -magnitude }
+        }
+        _ => return None,
+    };
+    let clock = hour * 3600 + minute * 60 + second;
+    Some(days_from_civil(year, month, day) * 86_400 + clock - offset)
+}
+
+/// Folds a string of ASCII digits into a number; any other byte fails.
+fn digits(s: &str) -> Option<i64> {
+    if s.is_empty() {
+        return None;
+    }
+    s.bytes().try_fold(0i64, |acc, b| {
+        b.is_ascii_digit().then(|| acc * 10 + i64::from(b - b'0'))
+    })
+}
+
+/// A proleptic Gregorian date to days since 1970-01-01 (Howard Hinnant's
+/// `days_from_civil`).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The day count of a month in the proleptic Gregorian calendar. The
+/// month must already be validated to lie in `1..=12`.
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 => {
+            if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
 }
 
 /// Whether a usage read failure is a stale access token, the one failure a
@@ -230,7 +344,7 @@ async fn wait_terminal(sess: &Session) -> Result<&'static str, String> {
 mod tests {
     #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
-    use super::{eligible_profiles, is_stale, window_active};
+    use super::{eligible_profiles, is_stale, parse_rfc3339, window_active};
     use serde_json::json;
 
     #[test]
@@ -255,11 +369,25 @@ mod tests {
     }
 
     #[test]
-    fn a_running_window_carries_a_reset_timestamp() {
+    fn a_future_reset_marks_the_window_active() {
         let detail = json!({
-            "five_hour": { "utilization": 78.0, "resets_at": "2026-07-09T03:00:00+00:00" }
+            "five_hour": { "utilization": 78.0, "resets_at": "2100-01-01T00:00:00+00:00" }
         });
         assert!(window_active(&detail));
+        assert!(window_active(&json!({
+            "five_hour": { "resets_at": "2100-01-01T00:00:00Z" }
+        })));
+    }
+
+    #[test]
+    fn an_elapsed_reset_marks_the_window_idle() {
+        let detail = json!({
+            "five_hour": { "utilization": 78.0, "resets_at": "2000-01-01T00:00:00+00:00" }
+        });
+        assert!(!window_active(&detail));
+        assert!(!window_active(&json!({
+            "five_hour": { "resets_at": "2000-01-01T00:00:00Z" }
+        })));
     }
 
     #[test]
@@ -273,5 +401,56 @@ mod tests {
             &json!({ "five_hour": serde_json::Value::Null })
         ));
         assert!(!window_active(&json!({})));
+    }
+
+    #[test]
+    fn an_unreadable_reset_reads_as_idle() {
+        assert!(!window_active(&json!({
+            "five_hour": { "resets_at": "soon" }
+        })));
+        assert!(!window_active(&json!({
+            "five_hour": { "resets_at": 1_783_566_000 }
+        })));
+    }
+
+    #[test]
+    fn parse_rfc3339_handles_offsets_and_fractions() {
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339("2026-07-09T03:00:00+00:00"),
+            Some(1_783_566_000)
+        );
+        assert_eq!(
+            parse_rfc3339("2026-07-09T05:30:00+02:30"),
+            Some(1_783_566_000)
+        );
+        assert_eq!(
+            parse_rfc3339("2026-07-09T00:30:00-02:30"),
+            Some(1_783_566_000)
+        );
+        assert_eq!(
+            parse_rfc3339("2026-07-09T03:00:00.123456Z"),
+            Some(1_783_566_000)
+        );
+        assert_eq!(parse_rfc3339("2024-02-29T12:30:45z"), Some(1_709_209_845));
+    }
+
+    #[test]
+    fn parse_rfc3339_rejects_malformed_timestamps() {
+        for bad in [
+            "",
+            "soon",
+            "2026-07-09",
+            "2026-07-09T03:00:00",
+            "2026-13-01T00:00:00Z",
+            "2023-02-29T00:00:00Z",
+            "2026-07-09T24:00:00Z",
+            "2026-07-09T03:00:00.Z",
+            "2026-07-09T03:00:00+0200",
+            "2026-07-09T03:00:00+02:0x",
+            "2026-07-09T03:00:00Zx",
+        ] {
+            assert_eq!(parse_rfc3339(bad), None, "{bad}");
+        }
     }
 }
