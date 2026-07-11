@@ -51,7 +51,8 @@ pub struct Config {
 
 impl Config {
     /// Reads a config file. A file that does not exist yields the
-    /// defaults; a leading `~` in `state_dir` is expanded against `HOME`.
+    /// defaults; a leading `~` in `state_dir` or `sandbox.helpers_dir`
+    /// is expanded against `HOME`.
     ///
     /// # Errors
     ///
@@ -72,6 +73,7 @@ impl Config {
             source: Box::new(e),
         })?;
         config.state_dir = expand_home(config.state_dir);
+        config.sandbox.helpers_dir = config.sandbox.helpers_dir.map(expand_home);
         Ok(config)
     }
 }
@@ -102,6 +104,14 @@ pub struct SandboxConfig {
     pub memory_mb: u32,
     /// Container pid limit.
     pub pids: u32,
+    /// Host directory of embedder CLI helpers, bind-mounted read-only at
+    /// `/ctx/bin` in every session sandbox. Must be an absolute path to
+    /// an existing directory, checked at sandbox creation; read from the
+    /// live config there, never recorded in session meta. The directory
+    /// and its entries need world read and execute bits: rootless UID
+    /// remapping presents host-owned files as root-owned to the sandbox
+    /// user.
+    pub helpers_dir: Option<PathBuf>,
 }
 
 impl Default for SandboxConfig {
@@ -111,6 +121,7 @@ impl Default for SandboxConfig {
             image: crate::image::DEFAULT_TAG.to_owned(),
             memory_mb: 2048,
             pids: 512,
+            helpers_dir: None,
         }
     }
 }
@@ -235,6 +246,7 @@ mod tests {
             image = "ctx-sandbox:latest"
             memory_mb = 4096
             pids = 256
+            helpers_dir = "/opt/ctx-helpers"
 
             [engines.claude]
             default_model = "opus"
@@ -260,6 +272,10 @@ mod tests {
         assert_eq!(config.state_dir, PathBuf::from("/var/lib/ctx"));
         assert_eq!(config.sandbox.memory_mb, 4096);
         assert_eq!(config.sandbox.pids, 256);
+        assert_eq!(
+            config.sandbox.helpers_dir,
+            Some(PathBuf::from("/opt/ctx-helpers"))
+        );
         assert_eq!(
             config.engines["claude"].default_model.as_deref(),
             Some("opus")
@@ -364,6 +380,7 @@ mod tests {
         assert!(config.state_dir.as_os_str().is_empty());
         assert_eq!(config.sandbox.image, crate::image::DEFAULT_TAG);
         assert_eq!(config.sandbox.memory_mb, 2048);
+        assert_eq!(config.sandbox.helpers_dir, None);
         assert_eq!(config.defaults.caps.max_depth, 3);
         assert_eq!(config.defaults.policies.tool_timeout_s, 120);
         assert!(config.engines.is_empty());
@@ -380,6 +397,16 @@ mod tests {
         ] {
             assert!(toml::from_str::<Config>(text).is_err(), "accepted {text:?}");
         }
+    }
+
+    #[test]
+    fn a_leading_tilde_in_helpers_dir_expands_against_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[sandbox]\nhelpers_dir = \"~/helpers\"").unwrap();
+        let config = Config::load(&path).unwrap();
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert_eq!(config.sandbox.helpers_dir, Some(home.join("helpers")));
     }
 
     #[test]

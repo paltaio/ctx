@@ -429,7 +429,8 @@ fn install_provisioner(
 
 /// Creates one session's container: reads the session's profiles and
 /// pins from its meta, refetches any pinned binary the cache no longer
-/// holds valid, composes the mount table, and drives the sandbox driver.
+/// holds valid, validates the configured helpers directory, composes the
+/// mount table, and drives the sandbox driver.
 async fn provision(
     driver: &Arc<dyn SandboxDriver>,
     store: &Arc<dyn Store>,
@@ -457,12 +458,27 @@ async fn provision(
             return Err(fail(error_chain(&e)));
         }
     }
+    if let Some(dir) = &sandbox.helpers_dir {
+        if !dir.is_absolute() {
+            return Err(fail(format!(
+                "helpers_dir {} is not an absolute path",
+                dir.display()
+            )));
+        }
+        if !tokio::fs::metadata(dir).await.is_ok_and(|m| m.is_dir()) {
+            return Err(fail(format!(
+                "helpers_dir {} is not an existing directory",
+                dir.display()
+            )));
+        }
+    }
     let mounts = profiles::session_mounts(
         state_dir,
         sid,
         meta.config.workspace.as_deref().map(Path::new),
         &meta.config.profiles,
         &meta.pins,
+        sandbox.helpers_dir.as_deref(),
     )
     .map_err(|e| fail(e.to_string()))?;
     let mut spec = SandboxSpec::new(&sandbox.image, sid, state_label(sandbox, &mounts));

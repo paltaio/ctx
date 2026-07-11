@@ -30,6 +30,9 @@ const WORKSPACE_MOUNT: &str = "/workspace";
 /// Where the session run directory (sockets) mounts in the sandbox.
 const SOCK_MOUNT: &str = "/ctx/sock";
 
+/// Where the embedder helpers directory mounts in the sandbox.
+const HELPERS_MOUNT: &str = "/ctx/bin";
+
 /// A failure in a profile operation.
 #[derive(Debug, thiserror::Error)]
 pub enum ProfileError {
@@ -248,7 +251,8 @@ fn dir_names(dir: &Path) -> Result<Vec<String>, ProfileError> {
 /// directory otherwise), the run directory, and, per engine in the
 /// session's profiles map, one profile mount, one session-owned
 /// engine-state mount, and, when `pins` carries the engine, a read-only
-/// engine-binary mount of the pinned version's cache directory.
+/// engine-binary mount of the pinned version's cache directory. A
+/// `helpers_dir` adds a read-only mount of that directory at `/ctx/bin`.
 ///
 /// # Errors
 ///
@@ -260,6 +264,7 @@ pub fn session_mounts(
     workspace: Option<&Path>,
     profiles: &BTreeMap<String, String>,
     pins: &BTreeMap<String, String>,
+    helpers_dir: Option<&Path>,
 ) -> Result<Vec<BindMount>, ProfileError> {
     check_name(sid)?;
     let session = state_dir.join(SESSIONS_DIR).join(sid);
@@ -297,6 +302,13 @@ pub fn session_mounts(
                 mode: MountMode::ReadOnly,
             });
         }
+    }
+    if let Some(dir) = helpers_dir {
+        mounts.push(BindMount {
+            host: dir.to_owned(),
+            container: HELPERS_MOUNT.to_owned(),
+            mode: MountMode::ReadOnly,
+        });
     }
     Ok(mounts)
 }

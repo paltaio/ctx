@@ -1,5 +1,6 @@
 FROM debian:stable-slim
-LABEL ctx.image.version=1
+LABEL ctx.image.version=2
+ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/ctx/bin
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates git ripgrep jq \
     && rm -rf /var/lib/apt/lists/* \

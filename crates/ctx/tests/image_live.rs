@@ -21,6 +21,8 @@
     reason = "build progress and probe output go to the test log"
 )]
 
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::panic::AssertUnwindSafe;
 
 use ctx::engine::ExecSpec;
@@ -132,6 +134,77 @@ async fn the_built_image_runs_the_shim_and_the_mounted_claude_binary() {
         let (code, link, _) = exec(&driver, &id, &["readlink", "/usr/local/bin/ctx"]).await;
         assert_eq!(code, 0);
         assert_eq!(link.trim(), "/usr/local/bin/ctx-shim");
+    })
+    .catch_unwind()
+    .await;
+
+    let destroyed = driver.destroy(&id).await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+    destroyed.expect("the sandbox should be destroyed");
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon"]
+async fn a_helpers_dir_mount_resolves_by_bare_name_on_path() {
+    let root = repo_root();
+    let builder = ImageBuilder::connect().expect("the daemon endpoint should parse");
+    builder
+        .build(
+            &BuildRequest {
+                tag: TEST_TAG.to_owned(),
+                context_dir: root.join("image"),
+                shim: root.join("target/x86_64-unknown-linux-musl/release/ctx-shim"),
+            },
+            |line| eprintln!("{line}"),
+        )
+        .await
+        .expect("the image should build");
+
+    // Rootless UID remapping shows the host-owned dir as root-owned
+    // inside, so the sandbox user needs world traverse and exec bits.
+    let helpers = tempfile::tempdir().expect("the helpers dir should create");
+    fs::set_permissions(helpers.path(), fs::Permissions::from_mode(0o755))
+        .expect("the helpers dir permissions should set");
+    let script = helpers.path().join("ctx-hello");
+    fs::write(&script, "#!/bin/sh\necho helper-ok\n").expect("the helper should write");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
+        .expect("the helper permissions should set");
+
+    let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
+    let sid = test_sid();
+    let mut spec = SandboxSpec::new(TEST_TAG, &sid, "test-state");
+    spec.command = vec!["sleep".to_owned(), "300".to_owned()];
+    spec.extra_labels
+        .push(("ctx.test".to_owned(), "1".to_owned()));
+    spec.mounts = vec![BindMount {
+        host: helpers.path().to_owned(),
+        container: "/ctx/bin".to_owned(),
+        mode: MountMode::ReadOnly,
+    }];
+    let id = driver
+        .create(&spec)
+        .await
+        .expect("the sandbox should create and start");
+
+    let result = AssertUnwindSafe(async {
+        let (code, path, _) = exec(&driver, &id, &["sh", "-c", "printf %s \"$PATH\""]).await;
+        eprintln!("PATH -> {path} (exit {code})");
+        assert_eq!(code, 0);
+        assert!(
+            path.ends_with(":/ctx/bin"),
+            "/ctx/bin should sit at the end of the image PATH, got: {path}"
+        );
+
+        // The helper resolves by bare name through the image PATH.
+        let (code, out, stderr) = exec(&driver, &id, &["ctx-hello"]).await;
+        assert_eq!(code, 0, "the helper should run, stderr: {stderr}");
+        assert_eq!(out.trim(), "helper-ok");
+
+        // The mount is read-only from inside.
+        let (code, _, _) = exec(&driver, &id, &["touch", "/ctx/bin/x"]).await;
+        assert_ne!(code, 0, "the helpers mount should refuse writes");
     })
     .catch_unwind()
     .await;

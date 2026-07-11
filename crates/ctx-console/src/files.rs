@@ -1,6 +1,6 @@
 //! Browsing and uploads for a session's workspace: directory listings,
 //! raw file bytes, and file uploads into `uploads/`, resolved through
-//! the same mount table the session's sandbox uses.
+//! the same workspace resolution the session's sandbox uses.
 
 use std::fs;
 use std::io::Write;
@@ -86,9 +86,9 @@ impl Workspaces {
         Self { store, state_dir }
     }
 
-    /// The session's workspace host directory, taken from the same mount
-    /// table the sandbox is created with: an explicit `workspace` in the
-    /// recorded config wins, otherwise the session-owned directory.
+    /// The session's workspace host directory, resolved as the sandbox
+    /// resolves it: an explicit `workspace` in the recorded config wins,
+    /// otherwise the session-owned directory.
     fn root(&self, sid: &str) -> Result<PathBuf, FilesError> {
         let meta = match self.store.read_meta(sid) {
             Ok(meta) => meta,
@@ -103,6 +103,7 @@ impl Workspaces {
             meta.config.workspace.as_deref().map(Path::new),
             &meta.config.profiles,
             &meta.pins,
+            None,
         )
         .map_err(|e| FilesError::Internal(error_chain(&e)))?;
         mounts

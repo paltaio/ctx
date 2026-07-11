@@ -1,16 +1,25 @@
 //! The provisioning gate: different sessions provision concurrently while
 //! two turns of one session still dedup to a single container, and a kill
-//! during provisioning is observed instead of waiting it out.
+//! during provisioning is observed instead of waiting it out. The
+//! installed provisioner mounts the configured helpers directory
+//! read-only and fails on an invalid one.
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ctx::sandbox::{SandboxDriver, SandboxRegistry, SandboxSpec};
+use ctx::Ctx;
+use ctx::config::Config;
+use ctx::engine::fake::FakeEngine;
+use ctx::sandbox::{
+    BindMount, MountMode, SandboxDriver, SandboxError, SandboxRegistry, SandboxSpec,
+};
 use ctx::server::EventHub;
 use ctx::session::{ManagerConfig, SessionManager, SessionSandboxRunner};
-use ctx::store::{FsStore, Store};
+use ctx::store::{FsStore, SessionMeta, Store};
 use ctx::wire::SessionState;
 use tokio::sync::Semaphore;
 
@@ -135,4 +144,107 @@ async fn kill_during_provisioning_is_observed() {
         driver.created.lock().unwrap().is_empty(),
         "provisioning never completed; the container was never created"
     );
+}
+
+/// A core over the fake driver with the given helpers dir in its
+/// `[sandbox]` config.
+async fn ctx_with_helpers(state: &Path, helpers: PathBuf, driver: &Arc<FakeDriver>) -> Ctx {
+    let mut config = Config {
+        state_dir: state.to_owned(),
+        ..Config::default()
+    };
+    config.sandbox.helpers_dir = Some(helpers);
+    Ctx::builder()
+        .config(config)
+        .engine(Arc::new(FakeEngine::new(lines(&[
+            final_line("done"),
+            EXIT_OK.to_owned(),
+        ]))))
+        .driver(Arc::clone(driver) as Arc<dyn SandboxDriver>)
+        .build()
+        .await
+        .unwrap()
+}
+
+/// Polls until the fake driver has created a sandbox, returning its spec.
+async fn created_spec(driver: &FakeDriver) -> SandboxSpec {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(spec) = driver.created.lock().unwrap().first().cloned() {
+            return spec;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no sandbox was created"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_configured_helpers_dir_mounts_read_only_in_the_created_sandbox() {
+    let state = tempfile::tempdir().unwrap();
+    let helpers = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    let ctx = ctx_with_helpers(state.path(), helpers.path().to_owned(), &driver).await;
+
+    ctx.create_session(create_spec("mount the helpers"))
+        .await
+        .unwrap();
+    let spec = created_spec(&driver).await;
+    let mount = BindMount {
+        host: helpers.path().to_owned(),
+        container: "/ctx/bin".to_owned(),
+        mode: MountMode::ReadOnly,
+    };
+    assert!(
+        spec.mounts.contains(&mount),
+        "no helpers mount in {:?}",
+        spec.mounts
+    );
+    assert!(
+        spec.state_hash
+            .contains(&format!("mount={}:/ctx/bin", helpers.path().display())),
+        "the ctx.state label misses the helpers mount: {}",
+        spec.state_hash
+    );
+}
+
+#[tokio::test]
+async fn a_bad_helpers_dir_fails_provisioning_naming_the_path() {
+    let cases: [fn(&Path) -> PathBuf; 2] = [
+        |_| PathBuf::from("relative/helpers"),
+        |state| state.join("no-such-helpers"),
+    ];
+    for case in cases {
+        let state = tempfile::tempdir().unwrap();
+        let helpers = case(state.path());
+        let driver = Arc::new(FakeDriver::new());
+        let ctx = ctx_with_helpers(state.path(), helpers.clone(), &driver).await;
+        ctx.store()
+            .create_session(
+                "s1",
+                &SessionMeta {
+                    config: create_spec("unprovisionable"),
+                    state: SessionState::Created,
+                    agents: BTreeMap::new(),
+                    pins: BTreeMap::new(),
+                },
+            )
+            .unwrap();
+
+        let err = ctx.registry().ensure("s1").await.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                SandboxError::Provision { detail }
+                    if detail.contains(&helpers.display().to_string())
+            ),
+            "got {err}"
+        );
+        assert!(
+            driver.created.lock().unwrap().is_empty(),
+            "no container is created for a failed provision"
+        );
+    }
 }
