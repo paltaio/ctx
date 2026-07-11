@@ -65,10 +65,15 @@ export interface ImageStatus {
   engines: { engine: string; version?: string; present: boolean }[];
 }
 
-export interface LoginStatus {
-  profile: string;
+export interface LoginEngineStatus {
+  engine: string;
   logged_in: boolean;
   host_login_available: boolean;
+}
+
+export interface LoginStatus {
+  profile: string;
+  engines: LoginEngineStatus[];
 }
 
 export type ProfileAuthStatus = "authenticated" | "unauthenticated" | "expired";

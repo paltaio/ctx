@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import {
+  accountKey,
   addAccount,
   cancelLogin,
   importProfileLogin,
@@ -11,6 +12,8 @@ import {
   startLogin,
   submitLoginCode,
 } from "../actions";
+import type { EngineId } from "../engines";
+import { ENGINE_IDS, engineMeta } from "../engines";
 import type { AppState, LoginFlow } from "../store";
 import type { EngineProfile, ProfileAuthStatus } from "../wire";
 import { QuotaChip, Spinner, Wordmark } from "./bits";
@@ -30,7 +33,15 @@ export function AuthChip({ status }: { status: ProfileAuthStatus }) {
   );
 }
 
-function RemoveButton({ name, disabled }: { name: string; disabled: boolean }) {
+function RemoveButton({
+  engine,
+  name,
+  disabled,
+}: {
+  engine: EngineId;
+  name: string;
+  disabled: boolean;
+}) {
   const [armed, setArmed] = useState(false);
   return armed ? (
     <button
@@ -38,7 +49,7 @@ function RemoveButton({ name, disabled }: { name: string; disabled: boolean }) {
       disabled={disabled}
       onClick={() => {
         setArmed(false);
-        void removeProfile(name);
+        void removeProfile(engine, name);
       }}
       onBlur={() => setArmed(false)}
     >
@@ -52,11 +63,13 @@ function RemoveButton({ name, disabled }: { name: string; disabled: boolean }) {
 }
 
 function AccountRow({
+  engine,
   acct,
   busy,
   hostImport,
   wsUp,
 }: {
+  engine: EngineId;
   acct: EngineProfile;
   busy: boolean;
   hostImport: boolean;
@@ -67,14 +80,14 @@ function AccountRow({
     <li class="acct-row">
       <span class="mono acct-name">{acct.name}</span>
       <AuthChip status={acct.status} />
-      {!signedOut && <QuotaChip profile={acct.name} wsUp={wsUp} />}
+      {!signedOut && <QuotaChip engine={engine} profile={acct.name} wsUp={wsUp} />}
       {busy && <Spinner />}
       <div class="acct-actions">
         {signedOut && (
           <button
             class="btn btn-primary btn-sm"
             disabled={busy}
-            onClick={() => void startLogin(acct.name)}
+            onClick={() => void startLogin(engine, acct.name)}
           >
             Log in
           </button>
@@ -83,7 +96,7 @@ function AccountRow({
           <button
             class="btn btn-ghost btn-sm"
             disabled={busy}
-            onClick={() => void importProfileLogin(acct.name)}
+            onClick={() => void importProfileLogin(engine, acct.name)}
           >
             Import host login
           </button>
@@ -92,20 +105,21 @@ function AccountRow({
           <button
             class="btn btn-ghost btn-sm"
             disabled={busy}
-            onClick={() => void logoutProfile(acct.name)}
+            onClick={() => void logoutProfile(engine, acct.name)}
           >
             Sign out
           </button>
         )}
-        <RemoveButton name={acct.name} disabled={busy} />
+        <RemoveButton engine={engine} name={acct.name} disabled={busy} />
       </div>
     </li>
   );
 }
 
-function AddAccount() {
+function AddAccount({ engine }: { engine: EngineId }) {
   const [name, setName] = useState("");
   const [error, setError] = useState<string | undefined>(undefined);
+  const inputId = `acct-name-${engine}`;
   const submit = (e: Event) => {
     e.preventDefault();
     const trimmed = name.trim();
@@ -113,18 +127,18 @@ function AddAccount() {
       setError("Give the account a name.");
       return;
     }
-    const err = addAccount(trimmed);
+    const err = addAccount(engine, trimmed);
     setError(err);
     if (!err) setName("");
   };
   return (
     <form class="acct-add" onSubmit={submit}>
       <div class="acct-add-row">
-        <label class="visually-hidden" for="acct-name">
-          new account name
+        <label class="visually-hidden" for={inputId}>
+          new {engine} account name
         </label>
         <input
-          id="acct-name"
+          id={inputId}
           class="input mono"
           placeholder="account name (e.g. work)"
           value={name}
@@ -139,12 +153,37 @@ function AddAccount() {
   );
 }
 
-export function AccountsScreen({ s }: { s: AppState }) {
-  const drafts: EngineProfile[] = s.drafts.map((name) => ({
+function EngineAccounts({ s, engine }: { s: AppState; engine: EngineId }) {
+  const drafts: EngineProfile[] = s.drafts[engine].map((name) => ({
     name,
     status: "unauthenticated",
   }));
-  const accounts = [...s.profiles, ...drafts];
+  const accounts = [...s.profiles[engine], ...drafts];
+  return (
+    <div class="acct-engine">
+      <h3 class="acct-engine-title mono">{engine}</h3>
+      {accounts.length === 0 ? (
+        <p class="empty-note">No accounts yet. Add one below, then log it in.</p>
+      ) : (
+        <ul class="acct-list">
+          {accounts.map((a) => (
+            <AccountRow
+              key={a.name}
+              engine={engine}
+              acct={a}
+              busy={s.accountBusy === accountKey(engine, a.name)}
+              hostImport={s.hostLogin[engine]}
+              wsUp={s.wsStatus === "open"}
+            />
+          ))}
+        </ul>
+      )}
+      <AddAccount engine={engine} />
+    </div>
+  );
+}
+
+export function AccountsScreen({ s }: { s: AppState }) {
   return (
     <div class="page">
       <header class="topbar">
@@ -163,26 +202,13 @@ export function AccountsScreen({ s }: { s: AppState }) {
         <section class="panel">
           <h2 class="panel-title">Accounts</h2>
           <p class="panel-sub">
-            Sessions run under one of these Claude accounts. Each account is an isolated login
-            profile inside the sandbox.
+            Sessions run under one of these accounts, grouped by engine. Each account is an
+            isolated login profile inside the sandbox.
           </p>
           {s.accountsError && <p class="form-error">{s.accountsError}</p>}
-          {accounts.length === 0 ? (
-            <p class="empty-note">No accounts yet. Add one below, then log it in.</p>
-          ) : (
-            <ul class="acct-list">
-              {accounts.map((a) => (
-                <AccountRow
-                  key={a.name}
-                  acct={a}
-                  busy={s.accountBusy === a.name}
-                  hostImport={s.hostLoginAvailable}
-                  wsUp={s.wsStatus === "open"}
-                />
-              ))}
-            </ul>
-          )}
-          <AddAccount />
+          {ENGINE_IDS.map((engine) => (
+            <EngineAccounts key={engine} s={s} engine={engine} />
+          ))}
         </section>
       </main>
     </div>
@@ -211,6 +237,7 @@ function CopyButton({ text }: { text: string }) {
 export function LoginDialog({ flow }: { flow: LoginFlow }) {
   const [code, setCode] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
+  const codeEntry = engineMeta(flow.engine).codeEntry;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -223,8 +250,8 @@ export function LoginDialog({ flow }: { flow: LoginFlow }) {
   // each prompt (fresh or after a rejected code) starts a clean code entry
   useEffect(() => {
     setCode("");
-    if (flow.url) inputRef.current?.focus();
-  }, [flow.attempt, flow.url]);
+    if (flow.url && codeEntry) inputRef.current?.focus();
+  }, [flow.attempt, flow.url, codeEntry]);
 
   const submit = (e: Event) => {
     e.preventDefault();
@@ -249,7 +276,7 @@ export function LoginDialog({ flow }: { flow: LoginFlow }) {
           <h2 class="modal-title">
             Log in <span class="mono modal-profile">{flow.profile}</span>
           </h2>
-          <span class="modal-engine">claude</span>
+          <span class="modal-engine">{flow.engine}</span>
         </div>
         {broken ? (
           <>
@@ -299,39 +326,51 @@ export function LoginDialog({ flow }: { flow: LoginFlow }) {
               </a>
               <CopyButton text={flow.url} />
             </div>
-            {flow.userCode && (
-              <p class="mono login-code" title="confirm this code matches in the browser">
-                {flow.userCode}
+            {flow.userCode &&
+              (codeEntry ? (
+                <p class="mono login-code" title="confirm this code matches in the browser">
+                  {flow.userCode}
+                </p>
+              ) : (
+                <div class="login-link-row">
+                  <span class="mono login-code">{flow.userCode}</span>
+                  <CopyButton text={flow.userCode} />
+                </div>
+              ))}
+            {codeEntry ? (
+              <form class="field" onSubmit={submit}>
+                <label for="login-code-input">{codeEntry.label}</label>
+                <div class="login-code-row">
+                  <input
+                    id="login-code-input"
+                    ref={inputRef}
+                    class="input mono"
+                    autocomplete="off"
+                    spellcheck={false}
+                    value={code}
+                    disabled={flow.busy}
+                    onInput={(e) => setCode((e.target as HTMLInputElement).value)}
+                  />
+                  <button
+                    class="btn btn-primary"
+                    type="submit"
+                    disabled={flow.busy || !code.trim()}
+                  >
+                    {flow.busy ? (
+                      <>
+                        <Spinner /> Checking
+                      </>
+                    ) : (
+                      "Submit code"
+                    )}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <p class="modal-sub">
+                <Spinner /> Waiting for the sign-in to finish in the browser
               </p>
             )}
-            <form class="field" onSubmit={submit}>
-              <label for="login-code-input">Paste the code from Claude</label>
-              <div class="login-code-row">
-                <input
-                  id="login-code-input"
-                  ref={inputRef}
-                  class="input mono"
-                  autocomplete="off"
-                  spellcheck={false}
-                  value={code}
-                  disabled={flow.busy}
-                  onInput={(e) => setCode((e.target as HTMLInputElement).value)}
-                />
-                <button
-                  class="btn btn-primary"
-                  type="submit"
-                  disabled={flow.busy || !code.trim()}
-                >
-                  {flow.busy ? (
-                    <>
-                      <Spinner /> Checking
-                    </>
-                  ) : (
-                    "Submit code"
-                  )}
-                </button>
-              </div>
-            </form>
             <div class="modal-actions">
               <button class="btn btn-ghost" onClick={() => cancelLogin()}>
                 Cancel

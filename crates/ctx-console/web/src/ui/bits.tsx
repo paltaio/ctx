@@ -1,6 +1,8 @@
 import { useEffect, useState } from "preact/hooks";
 import { fetchAccountQuota } from "../actions";
-import type { AccountQuota, QuotaWindow } from "../actions";
+import type { AccountQuota } from "../actions";
+import type { EngineId, QuotaWindow } from "../engines";
+import { engineMeta } from "../engines";
 import type { WireSessionState } from "../wire";
 import { fmtTokens } from "../format";
 
@@ -89,11 +91,6 @@ export function TurnMeter({
   );
 }
 
-// How often the chip re-reads usage while displayed, matching the
-// server's 5-minute refresh window; the wire call is a cheap cache read
-// that the background poller keeps warm.
-const QUOTA_REFRESH_MS = 5 * 60_000;
-
 // How often the popover's age label re-renders between fetches.
 const QUOTA_AGE_TICK_MS = 30_000;
 
@@ -140,7 +137,15 @@ function quotaTitle(windows: QuotaWindow[]): string {
   return ["account quota used", ...parts].join("; ");
 }
 
-export function QuotaChip({ profile, wsUp }: { profile: string; wsUp: boolean }) {
+export function QuotaChip({
+  engine,
+  profile,
+  wsUp,
+}: {
+  engine: EngineId;
+  profile: string;
+  wsUp: boolean;
+}) {
   const [quota, setQuota] = useState<AccountQuota | undefined>(undefined);
   const [now, setNow] = useState(() => Date.now());
 
@@ -150,16 +155,19 @@ export function QuotaChip({ profile, wsUp }: { profile: string; wsUp: boolean })
     // A fetch that produced nothing keeps the last reading on screen;
     // the popover's age label says how old it is.
     const load = () =>
-      void fetchAccountQuota(profile).then((q) => {
+      void fetchAccountQuota(engine, profile).then((q) => {
         if (live && q) setQuota(q);
       });
     load();
-    const timer = setInterval(load, QUOTA_REFRESH_MS);
+    // the chip re-reads on the engine's cadence; engines without one
+    // read once per mount
+    const refresh = engineMeta(engine).quotaRefreshMs;
+    const timer = refresh === undefined ? undefined : setInterval(load, refresh);
     return () => {
       live = false;
-      clearInterval(timer);
+      if (timer !== undefined) clearInterval(timer);
     };
-  }, [profile, wsUp]);
+  }, [engine, profile, wsUp]);
 
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), QUOTA_AGE_TICK_MS);

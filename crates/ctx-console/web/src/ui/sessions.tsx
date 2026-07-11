@@ -7,6 +7,8 @@ import {
   openSession,
   showAccounts,
 } from "../actions";
+import type { EngineId } from "../engines";
+import { ENGINE_IDS, asEngineId, engineMeta } from "../engines";
 import type { AppState } from "../store";
 import type { SessionSummary } from "../wire";
 import { FINISHED_STATES } from "../wire";
@@ -43,17 +45,24 @@ function SessionRow({ sess }: { sess: SessionSummary }) {
 }
 
 export function SessionsScreen({ s }: { s: AppState }) {
+  const [engine, setEngine] = useState<EngineId>(ENGINE_IDS[0]);
   const [prompt, setPrompt] = useState("");
-  const [model, setModel] = useState("haiku");
+  const [model, setModel] = useState(engineMeta(ENGINE_IDS[0]).defaultModel);
   const [workspace, setWorkspace] = useState("");
   const [schema, setSchema] = useState("");
   const [profile, setProfile] = useState("");
   const [promptError, setPromptError] = useState<string | undefined>(undefined);
   const [schemaError, setSchemaError] = useState<string | undefined>(undefined);
 
-  const authed = s.profiles.filter((p) => p.status === "authenticated");
-  const expired = s.profiles.filter((p) => p.status === "expired");
+  const authed = s.profiles[engine].filter((p) => p.status === "authenticated");
+  const expired = s.profiles[engine].filter((p) => p.status === "expired");
   const picked = authed.some((p) => p.name === profile) ? profile : (authed[0]?.name ?? "");
+
+  // an untouched model field follows the engine's default
+  const pickEngine = (next: EngineId) => {
+    if (model === engineMeta(engine).defaultModel) setModel(engineMeta(next).defaultModel);
+    setEngine(next);
+  };
 
   const submit = (e: Event) => {
     e.preventDefault();
@@ -82,7 +91,7 @@ export function SessionsScreen({ s }: { s: AppState }) {
       resultSchema = parsed as Record<string, unknown>;
     }
     setSchemaError(undefined);
-    void createSession({ prompt, model, workspace, profile: picked, resultSchema });
+    void createSession({ engine, prompt, model, workspace, profile: picked, resultSchema });
   };
 
   return (
@@ -129,6 +138,24 @@ export function SessionsScreen({ s }: { s: AppState }) {
               {promptError && <p class="form-error">{promptError}</p>}
             </div>
             <div class="field-row">
+              <div class="field">
+                <label for="new-engine">Engine</label>
+                <select
+                  id="new-engine"
+                  class="input mono"
+                  value={engine}
+                  onChange={(e) => {
+                    const next = asEngineId((e.target as HTMLSelectElement).value);
+                    if (next) pickEngine(next);
+                  }}
+                >
+                  {ENGINE_IDS.map((id) => (
+                    <option value={id} key={id}>
+                      {id}
+                    </option>
+                  ))}
+                </select>
+              </div>
               <div class="field">
                 <label for="new-model">Model</label>
                 <input
@@ -200,7 +227,7 @@ export function SessionsScreen({ s }: { s: AppState }) {
               </div>
             ) : (
               <div class="no-account-note">
-                <span>No account is signed in, so sessions cannot start.</span>
+                <span>No {engine} account is signed in, so sessions cannot start.</span>
                 <button class="btn btn-primary" type="button" onClick={() => void showAccounts()}>
                   Go to accounts
                 </button>

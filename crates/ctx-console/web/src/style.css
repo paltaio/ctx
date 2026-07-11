@@ -863,6 +863,17 @@ code {
 
 /* accounts */
 
+.acct-engine + .acct-engine {
+  margin-top: 24px;
+}
+
+.acct-engine-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin-bottom: 8px;
+}
+
 /* rows are transparent, so the list's own radius clips its background
    and children may overflow (the quota popover needs to) */
 .acct-list {

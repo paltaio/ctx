@@ -1,4 +1,5 @@
 import { refreshImage, runImageAction, showAccounts } from "../actions";
+import { ENGINE_IDS } from "../engines";
 import type { AppState } from "../store";
 import { Spinner, Wordmark } from "./bits";
 
@@ -35,14 +36,15 @@ export function SetupScreen({ s }: { s: AppState }) {
               <Presence present={e.present} detail={e.version} />
             </li>
           ))}
-          {(img?.engines ?? []).length === 0 && (
-            <li class="setup-row">
-              <span>
-                Engine <span class="mono">claude</span>
-              </span>
-              <Presence present={false} />
-            </li>
-          )}
+          {(img?.engines ?? []).length === 0 &&
+            ENGINE_IDS.map((id) => (
+              <li class="setup-row" key={id}>
+                <span>
+                  Engine <span class="mono">{id}</span>
+                </span>
+                <Presence present={false} />
+              </li>
+            ))}
         </ul>
         <div class="setup-actions">
           <button

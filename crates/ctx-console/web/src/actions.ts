@@ -1,3 +1,5 @@
+import type { EngineId, QuotaWindow } from "./engines";
+import { ENGINE_IDS, engineMeta, perEngine } from "./engines";
 import {
   dispatchEvent,
   emptyTimeline,
@@ -94,18 +96,50 @@ function imageReady(img: ImageStatus): boolean {
   return img.engines.every((e) => e.present);
 }
 
-function applyProfiles(profiles: EngineProfile[]): void {
-  update((s) => ({
-    ...s,
-    profiles,
-    drafts: s.drafts.filter((d) => !profiles.some((p) => p.name === d)),
-  }));
+// Merges the fetched engine lists over the current record: an engine
+// absent from the fetch keeps its last-known accounts.
+function applyProfiles(fetched: Partial<Record<EngineId, EngineProfile[]>>): void {
+  update((s) => {
+    const profiles = { ...s.profiles, ...fetched };
+    return {
+      ...s,
+      profiles,
+      drafts: perEngine((id) =>
+        s.drafts[id].filter((d) => !profiles[id].some((p) => p.name === d)),
+      ),
+    };
+  });
+}
+
+// One engine.status call per managed engine; only engines that answered
+// appear in the result, and any failure contributes the error.
+async function fetchAllProfiles(): Promise<{
+  profiles: Partial<Record<EngineId, EngineProfile[]>>;
+  error?: string;
+}> {
+  const results = await Promise.allSettled(
+    ENGINE_IDS.map(async (engine) => {
+      const es = await req<EngineStatus>("engine.status", { engine });
+      return [engine, es.profiles] as const;
+    }),
+  );
+  const profiles: Partial<Record<EngineId, EngineProfile[]>> = {};
+  let error: string | undefined;
+  for (const r of results) {
+    if (r.status === "fulfilled") profiles[r.value[0]] = r.value[1];
+    else error = message(r.reason);
+  }
+  return { profiles, error };
 }
 
 async function refreshHostLogin(): Promise<void> {
   try {
     const login = await getJson<LoginStatus>("/api/login");
-    patch({ hostLoginAvailable: login.host_login_available });
+    patch({
+      hostLogin: perEngine((id) =>
+        login.engines.some((e) => e.engine === id && e.host_login_available),
+      ),
+    });
   } catch {
     /* host import stays hidden when the probe fails */
   }
@@ -118,15 +152,11 @@ async function afterHello(): Promise<void> {
     return;
   }
   void refreshHostLogin();
-  try {
-    const es = await req<EngineStatus>("engine.status", { engine: "claude" });
-    applyProfiles(es.profiles);
-  } catch (err) {
-    if (getState().screen === "boot") {
-      patch({ screen: "accounts", accountsError: message(err) });
-    }
-    return;
-  }
+  const { profiles, error } = await fetchAllProfiles();
+  applyProfiles(profiles);
+  // a failed engine surfaces on the accounts screen; routing continues
+  // on whatever answered
+  if (error) patch({ accountsError: error });
   const screen = getState().screen;
   if (screen === "accounts") return;
   if (screen === "sessions") {
@@ -134,7 +164,10 @@ async function afterHello(): Promise<void> {
     return;
   }
   // initial landing (or reconnect from setup)
-  if (!getState().profiles.some((p) => p.status === "authenticated")) {
+  const anyAuthed = Object.values(getState().profiles).some((list) =>
+    list.some((p) => p.status === "authenticated"),
+  );
+  if (!anyAuthed) {
     patch({ screen: "accounts" });
     return;
   }
@@ -150,13 +183,9 @@ async function afterHello(): Promise<void> {
 
 export async function refreshAccounts(): Promise<void> {
   void refreshHostLogin();
-  try {
-    const es = await req<EngineStatus>("engine.status", { engine: "claude" });
-    applyProfiles(es.profiles);
-    patch({ accountsError: undefined });
-  } catch (err) {
-    patch({ accountsError: message(err) });
-  }
+  const { profiles, error } = await fetchAllProfiles();
+  applyProfiles(profiles);
+  patch({ accountsError: error });
 }
 
 export async function showAccounts(): Promise<void> {
@@ -166,21 +195,30 @@ export async function showAccounts(): Promise<void> {
   await refreshAccounts();
 }
 
-export function addAccount(name: string): string | undefined {
+// The busy-marker key for one engine's account.
+export function accountKey(engine: EngineId, name: string): string {
+  return `${engine}/${name}`;
+}
+
+export function addAccount(engine: EngineId, name: string): string | undefined {
   const s = getState();
   if (!/^[a-z0-9-]+$/.test(name)) {
     return "Use lowercase letters, digits, and dashes only.";
   }
   if (name.length > 32) return "Keep the name under 33 characters.";
-  if (s.profiles.some((p) => p.name === name) || s.drafts.includes(name)) {
+  if (s.profiles[engine].some((p) => p.name === name) || s.drafts[engine].includes(name)) {
     return `An account named "${name}" already exists.`;
   }
-  patch({ drafts: [...s.drafts, name] });
+  patch({ drafts: { ...s.drafts, [engine]: [...s.drafts[engine], name] } });
   return undefined;
 }
 
-async function accountOp(name: string, op: () => Promise<void>): Promise<void> {
-  patch({ accountBusy: name, accountsError: undefined });
+async function accountOp(
+  engine: EngineId,
+  name: string,
+  op: () => Promise<void>,
+): Promise<void> {
+  patch({ accountBusy: accountKey(engine, name), accountsError: undefined });
   try {
     await op();
   } catch (err) {
@@ -190,37 +228,41 @@ async function accountOp(name: string, op: () => Promise<void>): Promise<void> {
   await refreshAccounts();
 }
 
-export function importProfileLogin(name: string): Promise<void> {
-  return accountOp(name, async () => {
+export function importProfileLogin(engine: EngineId, name: string): Promise<void> {
+  return accountOp(engine, name, async () => {
     const r = await postJson<{ ok: boolean; error?: string }>(
-      `/api/login/import?profile=${encodeURIComponent(name)}`,
+      `/api/login/import?engine=${encodeURIComponent(engine)}&profile=${encodeURIComponent(name)}`,
     );
     if (!r.ok) throw new Error(r.error ?? "import failed");
   });
 }
 
-export function logoutProfile(name: string): Promise<void> {
-  return accountOp(name, async () => {
-    await postJson<{ ok: boolean }>(`/api/logout?profile=${encodeURIComponent(name)}`);
+export function logoutProfile(engine: EngineId, name: string): Promise<void> {
+  return accountOp(engine, name, async () => {
+    await postJson<{ ok: boolean }>(
+      `/api/logout?engine=${encodeURIComponent(engine)}&profile=${encodeURIComponent(name)}`,
+    );
   });
 }
 
-export function removeProfile(name: string): Promise<void> {
+export function removeProfile(engine: EngineId, name: string): Promise<void> {
   const s = getState();
-  if (s.drafts.includes(name)) {
-    patch({ drafts: s.drafts.filter((d) => d !== name) });
+  if (s.drafts[engine].includes(name)) {
+    patch({
+      drafts: { ...s.drafts, [engine]: s.drafts[engine].filter((d) => d !== name) },
+    });
     return Promise.resolve();
   }
-  return accountOp(name, async () => {
-    await req("profile.delete", { engine: "claude", name });
+  return accountOp(engine, name, async () => {
+    await req("profile.delete", { engine, name });
   });
 }
 
-export async function startLogin(profile: string): Promise<void> {
+export async function startLogin(engine: EngineId, profile: string): Promise<void> {
   patch({
     loginFlow: {
       loginId: "",
-      engine: "claude",
+      engine,
       profile,
       instructions: "",
       attempt: 0,
@@ -228,20 +270,22 @@ export async function startLogin(profile: string): Promise<void> {
       invalid: false,
     },
   });
+  const mine = (f: { engine: EngineId; profile: string }) =>
+    f.engine === engine && f.profile === profile;
   try {
     const r = await req<{ login_id: string }>("engine.login", {
-      engine: "claude",
+      engine,
       profile,
-      method: "oauth",
+      method: engineMeta(engine).loginMethod,
     });
     update((s) =>
-      s.loginFlow && s.loginFlow.profile === profile && s.loginFlow.loginId === ""
+      s.loginFlow && mine(s.loginFlow) && s.loginFlow.loginId === ""
         ? { ...s, loginFlow: { ...s.loginFlow, loginId: r.login_id } }
         : s,
     );
   } catch (err) {
     update((s) =>
-      s.loginFlow && s.loginFlow.profile === profile
+      s.loginFlow && mine(s.loginFlow)
         ? { ...s, loginFlow: { ...s.loginFlow, busy: false, error: message(err) } }
         : s,
     );
@@ -279,22 +323,12 @@ export function cancelLogin(): void {
 
 export function retryLogin(): void {
   const flow = getState().loginFlow;
-  if (flow) void startLogin(flow.profile);
+  if (flow) void startLogin(flow.engine, flow.profile);
 }
 
 export async function refreshProfiles(): Promise<void> {
-  try {
-    const es = await req<EngineStatus>("engine.status", { engine: "claude" });
-    applyProfiles(es.profiles);
-  } catch {
-    /* keep the last known account list */
-  }
-}
-
-export interface QuotaWindow {
-  label: string;
-  percent: number;
-  resetsAt?: string;
+  const { profiles } = await fetchAllProfiles();
+  applyProfiles(profiles);
 }
 
 export interface AccountQuota {
@@ -306,89 +340,29 @@ export interface AccountQuota {
   stale?: boolean;
 }
 
-const KIND_LABEL: Record<string, string> = { session: "5h", weekly_all: "7d" };
-
-// Every limit entry gets a label without knowing the model list: the
-// window base from its kind/group, plus the scoped model's display name
-// when the entry carries one.
-function windowLabel(entry: Record<string, unknown>): string {
-  const kind = typeof entry.kind === "string" ? entry.kind : "";
-  const group = typeof entry.group === "string" ? entry.group : "";
-  const base =
-    KIND_LABEL[kind] ??
-    (group === "session" ? "5h" : group === "weekly" ? "7d" : kind || group || "limit");
-  const scope = entry.scope as
-    | { model?: { display_name?: unknown; id?: unknown }; surface?: unknown }
-    | null
-    | undefined;
-  const model =
-    scope && typeof scope.model?.display_name === "string"
-      ? scope.model.display_name
-      : scope && typeof scope.model?.id === "string"
-        ? scope.model.id
-        : undefined;
-  return model ? `${base} ${model}` : base;
-}
-
-function limitWindows(limits: unknown): QuotaWindow[] {
-  if (!Array.isArray(limits)) return [];
-  const windows: QuotaWindow[] = [];
-  for (const entry of limits) {
-    if (!entry || typeof entry !== "object") continue;
-    const e = entry as Record<string, unknown>;
-    if (typeof e.percent !== "number") continue;
-    windows.push({
-      label: windowLabel(e),
-      percent: e.percent,
-      resetsAt: typeof e.resets_at === "string" ? e.resets_at : undefined,
-    });
-  }
-  return windows;
-}
-
-// The older payload shape: flat `five_hour` / `seven_day` / `seven_day_*`
-// objects, enumerated by key pattern rather than a known model list.
-function flatWindows(usage: Record<string, unknown>): QuotaWindow[] {
-  const windows: QuotaWindow[] = [];
-  for (const [key, value] of Object.entries(usage)) {
-    const label =
-      key === "five_hour"
-        ? "5h"
-        : key === "seven_day"
-          ? "7d"
-          : key.startsWith("seven_day_")
-            ? `7d ${key.slice("seven_day_".length).replace(/_/g, " ")}`
-            : undefined;
-    if (!label || !value || typeof value !== "object") continue;
-    const v = value as { utilization?: unknown; resets_at?: unknown };
-    if (typeof v.utilization !== "number") continue;
-    windows.push({
-      label,
-      percent: v.utilization,
-      resetsAt: typeof v.resets_at === "string" ? v.resets_at : undefined,
-    });
-  }
-  return windows;
-}
-
-// Reads every usage window out of the provider payload: the structured
-// limits array when present, the flat utilization fields as the fallback.
-// Resolves undefined when quota is unavailable; the display is
-// best-effort.
-export async function fetchAccountQuota(profile: string): Promise<AccountQuota | undefined> {
+// Reads the usage windows out of the provider payload with the engine's
+// own parser. Resolves undefined when quota is unavailable; the display
+// is best-effort.
+export async function fetchAccountQuota(
+  engine: EngineId,
+  profile: string,
+): Promise<AccountQuota | undefined> {
   try {
-    const r = await req<EngineUsage>("engine.usage", { engine: "claude", profile });
-    const windows = limitWindows(r.usage.limits);
-    if (windows.length === 0) windows.push(...flatWindows(r.usage));
+    const r = await req<EngineUsage>("engine.usage", { engine, profile });
+    const windows = engineMeta(engine).quotaWindows(r.usage);
     return windows.length > 0 ? { windows, fetchedAt: r.fetched_at } : undefined;
   } catch (err) {
     return message(err).includes("stale") ? { windows: [], stale: true } : undefined;
   }
 }
 
-export async function setSessionProfile(sid: string, profile: string): Promise<string | undefined> {
+export async function setSessionProfile(
+  sid: string,
+  engine: EngineId,
+  profile: string,
+): Promise<string | undefined> {
   try {
-    await req("session.set_profile", { session: sid, engine: "claude", profile });
+    await req("session.set_profile", { session: sid, engine, profile });
     return undefined;
   } catch (err) {
     return message(err);
@@ -426,6 +400,7 @@ export async function loadSessions(): Promise<void> {
 }
 
 export async function createSession(form: {
+  engine: EngineId;
   prompt: string;
   model: string;
   workspace: string;
@@ -434,9 +409,9 @@ export async function createSession(form: {
 }): Promise<void> {
   patch({ createBusy: true, createError: undefined });
   const data: Record<string, unknown> = {
-    engine: "claude",
+    engine: form.engine,
     prompt: form.prompt,
-    profiles: { claude: form.profile },
+    profiles: { [form.engine]: form.profile },
     deltas: true,
   };
   if (form.model.trim()) data.model = form.model.trim();

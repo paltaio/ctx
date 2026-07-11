@@ -1,4 +1,6 @@
 import { useEffect, useReducer } from "preact/hooks";
+import type { EngineId } from "./engines";
+import { perEngine } from "./engines";
 import type {
   EngineProfile,
   EventFrame,
@@ -153,8 +155,8 @@ export interface Timeline {
   context?: { tokens: number; window: number; ceiling: number };
   // live throughput of the in-flight turn, keyed by agent id
   liveTurns: Record<string, LiveTurn>;
-  // account the session runs under, updated by the latest session.profile event
-  profile?: string;
+  // account per engine, updated by the latest session.profile event
+  profiles?: Record<string, string>;
 }
 
 export function emptyTimeline(sid: string): Timeline {
@@ -403,7 +405,7 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
       break;
     }
     case "session.profile": {
-      t.profile = str(d.profile);
+      t.profiles = { ...t.profiles, [str(d.engine)]: str(d.profile) };
       t.items.push({ kind: "profile", seq: ev.seq, engine: str(d.engine), profile: str(d.profile) });
       break;
     }
@@ -562,7 +564,7 @@ export type Screen = "boot" | "accounts" | "setup" | "sessions" | "session";
 
 export interface LoginFlow {
   loginId: string;
-  engine: string;
+  engine: EngineId;
   profile: string;
   url?: string;
   userCode?: string;
@@ -577,10 +579,11 @@ export interface LoginFlow {
 export interface AppState {
   screen: Screen;
   bootError?: string;
-  profiles: EngineProfile[];
-  drafts: string[];
-  hostLoginAvailable: boolean;
+  profiles: Record<EngineId, EngineProfile[]>;
+  drafts: Record<EngineId, string[]>;
+  hostLogin: Record<EngineId, boolean>;
   accountsError?: string;
+  // `engine/name` of the account an operation is running on
   accountBusy?: string;
   loginFlow?: LoginFlow;
   image?: ImageStatus;
@@ -599,9 +602,9 @@ export interface AppState {
 
 let state: AppState = {
   screen: "boot",
-  profiles: [],
-  drafts: [],
-  hostLoginAvailable: false,
+  profiles: perEngine(() => []),
+  drafts: perEngine(() => []),
+  hostLogin: perEngine(() => false),
   sessions: [],
   createBusy: false,
   timelines: {},

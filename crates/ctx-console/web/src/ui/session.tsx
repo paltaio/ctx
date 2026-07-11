@@ -13,6 +13,7 @@ import {
   uploadFile,
 } from "../actions";
 import { attachmentNote } from "../attachments";
+import { asEngineId } from "../engines";
 import { fmtBytes, fmtCost, fmtTokens } from "../format";
 import type { AppState, Item, Timeline } from "../store";
 import { getState, patch } from "../store";
@@ -567,11 +568,17 @@ export function SessionScreen({ s }: { s: AppState }) {
     if (el && stuckRef.current) el.scrollTop = el.scrollHeight;
   }, [itemCount, lastSeq]);
 
+  // The engine whose account this session runs under: from the session
+  // list entry, or the root agent when the entry has not landed yet
+  // (a session opened straight from create).
+  const sess = s.sessions.find((x) => x.session === sid);
+  const rootInfo = Object.values(s.timelines[sid]?.agents ?? {}).find((a) => a.depth === 0);
+  const engine = asEngineId(sess?.engine ?? "") ?? asEngineId(rootInfo?.engine ?? "");
   // the session config carries the account chosen at create time; a
   // session.profile event (tracked on the timeline) supersedes it after
   // a mid-session switch.
-  const created = s.sessions.find((x) => x.session === sid)?.profiles?.claude;
-  const current = s.timelines[sid]?.profile ?? created ?? "";
+  const created = engine ? sess?.profiles?.[engine] : undefined;
+  const current = (engine ? s.timelines[sid]?.profiles?.[engine] : undefined) ?? created ?? "";
   const [pendingProfile, setPendingProfile] = useState<string | undefined>(undefined);
   const [profileError, setProfileError] = useState<string | undefined>(undefined);
 
@@ -586,10 +593,10 @@ export function SessionScreen({ s }: { s: AppState }) {
   }, [current, pendingProfile]);
 
   const pickAccount = (name: string) => {
-    if (!name || name === current || name === pendingProfile) return;
+    if (!engine || !name || name === current || name === pendingProfile) return;
     setPendingProfile(name);
     setProfileError(undefined);
-    void setSessionProfile(sid, name).then((err) => {
+    void setSessionProfile(sid, engine, name).then((err) => {
       if (err) {
         setPendingProfile(undefined);
         setProfileError(err);
@@ -606,8 +613,8 @@ export function SessionScreen({ s }: { s: AppState }) {
     (it) => it.kind === "system" && it.isLog && it.sev === "dim",
   ).length;
   const items = visibleItems(t, s.showSystem);
-  const authed = s.profiles.filter((p) => p.status === "authenticated");
-  const expired = s.profiles.filter((p) => p.status === "expired");
+  const authed = engine ? s.profiles[engine].filter((p) => p.status === "authenticated") : [];
+  const expired = engine ? s.profiles[engine].filter((p) => p.status === "expired") : [];
   const accountValue = pendingProfile ?? current;
   // a killed session is terminal; a lost socket cannot deliver the switch
   const accountLocked = s.wsStatus !== "open" || t.state === "killed";
@@ -636,24 +643,30 @@ export function SessionScreen({ s }: { s: AppState }) {
           </span>
         )}
         <div class="topbar-right">
-          <SessionAccount
-            current={current}
-            authed={authed}
-            expired={expired}
-            value={accountValue}
-            busy={pendingProfile !== undefined}
-            disabled={accountLocked}
-            onPick={pickAccount}
-          />
-          <button
-            class="btn btn-ghost btn-sm"
-            disabled={accountLocked || pendingProfile !== undefined || !current}
-            title={`start a fresh login for ${current || "the session account"}`}
-            onClick={() => void startLogin(current)}
-          >
-            Re-auth
-          </button>
-          {current && <QuotaChip profile={current} wsUp={s.wsStatus === "open"} />}
+          {engine && (
+            <>
+              <SessionAccount
+                current={current}
+                authed={authed}
+                expired={expired}
+                value={accountValue}
+                busy={pendingProfile !== undefined}
+                disabled={accountLocked}
+                onPick={pickAccount}
+              />
+              <button
+                class="btn btn-ghost btn-sm"
+                disabled={accountLocked || pendingProfile !== undefined || !current}
+                title={`start a fresh login for ${current || "the session account"}`}
+                onClick={() => void startLogin(engine, current)}
+              >
+                Re-auth
+              </button>
+              {current && (
+                <QuotaChip engine={engine} profile={current} wsUp={s.wsStatus === "open"} />
+              )}
+            </>
+          )}
           {t.context && (
             <ContextGauge
               tokens={t.context.tokens}
