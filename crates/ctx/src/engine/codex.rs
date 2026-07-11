@@ -1228,6 +1228,20 @@ impl CodexParser {
                 }
                 events
             }
+            // The model viewing an image from the workspace.
+            Some("image_view") => {
+                let path = item.get("path").cloned().unwrap_or(Value::Null);
+                let mut events = self.start_tool(id, "image_view", json!({"path": path}));
+                if phase == ItemPhase::Completed && !id.is_empty() {
+                    events.push(Event::ToolFinished(ToolFinished {
+                        call_id: id.to_owned(),
+                        ok: true,
+                        result: Some(json!({"path": path})),
+                        error: None,
+                    }));
+                }
+                events
+            }
             // A non-fatal engine complaint riding the item stream; the
             // fatal form is the top-level `error` event.
             Some("error") => {
@@ -1508,8 +1522,29 @@ impl CodexAppServerParser {
                     .map(decode_error_message);
                 self.fatal(message)
             }
+            "configWarning" => {
+                let summary = params
+                    .and_then(|p| p.get("summary"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if summary.is_empty() {
+                    return vec![degraded(line)];
+                }
+                // The missing-bubblewrap complaint rides every startup;
+                // codex's own sandbox layer never engages under
+                // danger-full-access, so it carries nothing.
+                if summary.contains("bubblewrap") {
+                    return Vec::new();
+                }
+                vec![Event::Log(Log {
+                    level: "warn".to_owned(),
+                    message: summary.to_owned(),
+                })]
+            }
             // Known chatter carrying nothing the session needs.
             "thread/status/changed"
+            | "thread/goal/updated"
+            | "thread/goal/cleared"
             | "mcpServer/startupStatus/updated"
             | "remoteControl/status/changed"
             | "account/rateLimits/updated" => Vec::new(),
@@ -1716,6 +1751,7 @@ fn exec_shaped_item(item: &Map<String, Value>) -> Option<Map<String, Value>> {
         "commandExecution" => "command_execution",
         "fileChange" => "file_change",
         "webSearch" => "web_search",
+        "imageView" => "image_view",
         "error" => "error",
         _ => return None,
     };
@@ -1731,6 +1767,7 @@ fn exec_shaped_item(item: &Map<String, Value>) -> Option<Map<String, Value>> {
         ("status", "status"),
         ("query", "query"),
         ("action", "action"),
+        ("path", "path"),
         ("message", "message"),
     ] {
         if let Some(value) = item.get(from) {
@@ -1820,7 +1857,13 @@ const BENIGN_STDERR: [&str; 2] = ["Reading prompt from stdin", "No prompt provid
 pub fn stderr_event(line: &str) -> Option<Event> {
     let stripped = strip_ansi(line);
     let line = stripped.trim();
-    if line.is_empty() || BENIGN_STDERR.iter().any(|prefix| line.starts_with(prefix)) {
+    // The app-server's timestamped missing-bubblewrap complaint prints
+    // at every startup; codex's own sandbox layer never engages under
+    // danger-full-access, so it carries nothing.
+    if line.is_empty()
+        || BENIGN_STDERR.iter().any(|prefix| line.starts_with(prefix))
+        || line.contains("could not find bubblewrap")
+    {
         return None;
     }
     Some(Event::Log(Log {

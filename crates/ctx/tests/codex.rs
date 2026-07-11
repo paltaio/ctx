@@ -587,6 +587,18 @@ fn benign_stderr_is_suppressed_and_the_rest_surfaces() {
         stderr_event("\u{1b}[2mReading prompt from stdin...\u{1b}[0m"),
         None
     );
+    // The app-server's startup bubblewrap complaint is timestamped, so
+    // the benign match is a substring, not a prefix.
+    assert_eq!(
+        stderr_event(
+            "2026-07-11T03:45:19.258164Z ERROR codex_app_server: Codex could not find \
+             bubblewrap on PATH. Install bubblewrap with your OS package manager. See the \
+             sandbox prerequisites: \
+             https://developers.openai.com/codex/concepts/sandboxing#prerequisites. Codex \
+             will use the bundled bubblewrap in the meantime."
+        ),
+        None
+    );
 
     let Some(Event::Log(log)) = stderr_event("Error loading config.toml: unknown key `web_serch`")
     else {
@@ -1737,6 +1749,8 @@ fn benign_app_server_chatter_is_silent_and_unknown_shapes_degrade() {
         r#"{"method":"mcpServer/startupStatus/updated","params":{"threadId":"th-1","name":"codex_apps","status":"ready"}}"#,
         r#"{"method":"remoteControl/status/changed","params":{"status":"disabled"}}"#,
         r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{}}}"#,
+        r#"{"method":"thread/goal/cleared","params":{"threadId":"th-1"}}"#,
+        r#"{"method":"thread/goal/updated","params":{"threadId":"th-1","goal":"tidy up"}}"#,
         r#"{"method":"thread/started","params":{"thread":{"id":"th-1"}}}"#,
     ] {
         assert_eq!(parser.feed_line(line), Vec::new(), "benign: {line}");
@@ -1748,6 +1762,50 @@ fn benign_app_server_chatter_is_silent_and_unknown_shapes_degrade() {
     );
     let plain = parser.feed_line("not json");
     assert!(matches!(&plain[..], [Event::Log(_)]));
+}
+
+#[test]
+fn a_config_warning_surfaces_its_summary_and_the_bubblewrap_one_is_dropped() {
+    let mut parser = started_drive();
+    let dropped = parser.feed_line(
+        r#"{"method":"configWarning","params":{"summary":"Codex could not find bubblewrap on PATH. Install bubblewrap with your OS package manager. See the sandbox prerequisites: https://developers.openai.com/codex/concepts/sandboxing#prerequisites. Codex will use the bundled bubblewrap in the meantime.","details":null}}"#,
+    );
+    assert_eq!(
+        dropped,
+        Vec::new(),
+        "the bubblewrap complaint is moot in the ctx sandbox"
+    );
+    let events = parser.feed_line(
+        r#"{"method":"configWarning","params":{"summary":"unknown config key `web_serch`","details":null}}"#,
+    );
+    assert!(
+        matches!(&events[..], [Event::Log(l)]
+            if l.level == "warn" && l.message == "unknown config key `web_serch`"),
+        "other config warnings surface their summary, got {events:?}"
+    );
+}
+
+#[test]
+fn an_image_view_item_maps_to_paired_tool_events_with_the_path() {
+    let mut parser = started_drive();
+    let mut events = parser.feed_line(
+        r#"{"method":"item/started","params":{"item":{"type":"imageView","id":"call_img1","path":"/workspace/uploads/shot.png"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    events.extend(parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"imageView","id":"call_img1","path":"/workspace/uploads/shot.png"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    ));
+    let [Event::ToolStarted(started), Event::ToolFinished(finished)] = events.as_slice() else {
+        panic!("an image view maps to one started/finished pair, got {events:?}");
+    };
+    assert_eq!(started.tool, "image_view");
+    assert_eq!(started.call_id, "call_img1");
+    assert_eq!(started.args["path"], "/workspace/uploads/shot.png");
+    assert_eq!(finished.call_id, "call_img1");
+    assert!(finished.ok);
+    assert_eq!(
+        finished.result.as_ref().unwrap()["path"],
+        "/workspace/uploads/shot.png"
+    );
 }
 
 #[test]
