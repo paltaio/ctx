@@ -339,9 +339,8 @@ struct Agent {
     /// Seconds spent in rate-limit waits, counted against the manager's
     /// wait budget; reset by a completed turn.
     rate_waited_s: u64,
-    /// The cancel handle of a scheduled rate-limit retry, when one is
-    /// pending.
-    retry: Option<CancellationToken>,
+    /// A scheduled rate-limit retry, when one is pending.
+    retry: Option<PendingRetry>,
     /// Whether the agent's latest turn resumed a stored engine session,
     /// set as each turn starts: only a resume can honor a lost-session
     /// signal.
@@ -364,6 +363,17 @@ impl Agent {
     fn live(&self) -> bool {
         self.finished.is_none()
     }
+}
+
+/// A scheduled rate-limit retry, pending until its wait elapses or a
+/// cancel wins.
+struct PendingRetry {
+    /// Cancels the retry's sleeper before it fires.
+    token: CancellationToken,
+    /// The policy seconds charged to `rate_waited_s` when the retry was
+    /// scheduled; an operator interrupt refunds them, since the wait was
+    /// cut short.
+    wait_s: u64,
 }
 
 /// One agent's armed context-budget ladder, scaled to its model window.
@@ -1239,7 +1249,7 @@ impl SessionTask {
                 let _ = reply.send(result);
             }
             Cmd::Interrupt { agent, reply } => {
-                let result = self.handle_interrupt(agent.as_deref());
+                let result = self.handle_interrupt(agent.as_deref()).await;
                 let _ = reply.send(result);
             }
             Cmd::SetProfile {
@@ -1722,15 +1732,15 @@ impl SessionTask {
         Ok(())
     }
 
-    /// Interrupts running turns without ending the session: a named
-    /// agent's running turn, or every agent's running turn when none is
-    /// named. Cancelling the turn's token lands it on the interrupt
-    /// branch of [`Self::on_turn_ended`], which neither finishes the
-    /// agent nor arms the backstop; the queue, sandbox binding, helper
-    /// token, and engine session all survive, so the next message
-    /// resumes the same conversation. A target with no running turn is a
-    /// no-op that still returns ok.
-    fn handle_interrupt(&mut self, agent: Option<&str>) -> Result<(), SessionError> {
+    /// Interrupts work in flight without ending the session: a named
+    /// agent's running turn or pending rate-limit retry, or every
+    /// agent's when none is named. Cancelling a turn's token lands it on
+    /// the interrupt branch of [`Self::on_turn_ended`], which neither
+    /// finishes the agent nor arms the backstop; the queue, sandbox
+    /// binding, helper token, and engine session all survive, so the
+    /// next message resumes the same conversation. A target with
+    /// nothing running or pending is a no-op that still returns ok.
+    async fn handle_interrupt(&mut self, agent: Option<&str>) -> Result<(), SessionError> {
         self.guard_killed()?;
         if let Some(target) = agent {
             if !self.agents.contains_key(target) {
@@ -1738,30 +1748,45 @@ impl SessionTask {
                     agent: target.to_owned(),
                 });
             }
-            self.interrupt_agent(target);
+            self.interrupt_agent(target).await;
         } else {
-            let running: Vec<String> = self
+            let targets: Vec<String> = self
                 .agents
                 .iter()
-                .filter(|(_, a)| a.running.is_some())
+                .filter(|(_, a)| a.running.is_some() || a.retry.is_some())
                 .map(|(id, _)| id.clone())
                 .collect();
-            for id in running {
-                self.interrupt_agent(&id);
+            for id in targets {
+                self.interrupt_agent(&id).await;
             }
         }
         Ok(())
     }
 
-    /// Cancels one agent's running turn, if it has one. The cancel handle
-    /// stays in place until the turn task reports the process gone, so no
-    /// follow-up turn starts while the old process is still terminating;
-    /// [`Self::on_turn_ended`] clears it and settles the agent.
-    fn interrupt_agent(&mut self, id: &str) {
-        if let Some(agent) = self.agents.get(id)
-            && let Some(token) = &agent.running
-        {
+    /// Cancels one agent's running turn and pending rate-limit retry, if
+    /// it has either. A running turn's cancel handle stays in place until
+    /// the turn task reports the process gone, so no follow-up turn
+    /// starts while the old process is still terminating;
+    /// [`Self::on_turn_ended`] clears it and settles the agent. A
+    /// cancelled retry has no turn task to report back, so it settles
+    /// here: the up-front wait charge is refunded (the operator cut the
+    /// wait short) and the interrupt lands as it would for a running
+    /// turn - nothing auto-resumes.
+    async fn interrupt_agent(&mut self, id: &str) {
+        let Some(agent) = self.agents.get_mut(id) else {
+            return;
+        };
+        let retried = if let Some(retry) = agent.retry.take() {
+            retry.token.cancel();
+            agent.rate_waited_s = agent.rate_waited_s.saturating_sub(retry.wait_s);
+            true
+        } else {
+            false
+        };
+        if let Some(token) = &agent.running {
             token.cancel();
+        } else if retried {
+            self.on_operator_interrupt(id).await;
         }
     }
 
@@ -2343,12 +2368,16 @@ impl SessionTask {
     }
 
     /// A scheduled rate-limit retry came due: resume the engine session
-    /// with the continuation nudge, unless the agent is gone or busy.
+    /// with the continuation nudge, unless the agent is gone or busy. A
+    /// due message with no pending retry lost the race against a cancel
+    /// that landed after its timer fired; the stop order stands.
     async fn on_retry_due(&mut self, id: &str) {
         let Some(agent) = self.agents.get_mut(id) else {
             return;
         };
-        agent.retry = None;
+        if agent.retry.take().is_none() {
+            return;
+        }
         if !agent.live() || agent.running.is_some() || self.state == SessionState::Killed {
             return;
         }
@@ -2853,6 +2882,7 @@ impl SessionTask {
                         "context-budget backstop interrupted the turn".to_owned(),
                         None,
                         true,
+                        false,
                     )
                     .await;
                 } else {
@@ -2862,18 +2892,21 @@ impl SessionTask {
                 }
             }
             TurnEnded::NotRun { detail } => {
-                self.on_turn_death(id, detail, None, false).await;
+                self.on_turn_death(id, detail, None, false, interrupt_requested && !backstop)
+                    .await;
             }
             TurnEnded::Stalled { outcome } => {
                 let detail = format!(
                     "no output for {}s",
                     self.manager.stall_timeout.as_secs_f64()
                 );
-                self.outcome_death(id, outcome, detail).await;
+                self.outcome_death(id, outcome, detail, interrupt_requested && !backstop)
+                    .await;
             }
             TurnEnded::Overran { outcome } => {
                 let detail = format!("turn ran past {}s", self.turn_max_s());
-                self.outcome_death(id, outcome, detail).await;
+                self.outcome_death(id, outcome, detail, interrupt_requested && !backstop)
+                    .await;
             }
             TurnEnded::Finished { outcome, exit_ok } => {
                 self.harvest(id, &outcome).await;
@@ -2896,6 +2929,7 @@ impl SessionTask {
                             "engine process exited with failure".to_owned(),
                             rate,
                             false,
+                            interrupt_requested && !backstop,
                         )
                         .await;
                     }
@@ -2905,6 +2939,7 @@ impl SessionTask {
                             "engine stream ended mid-turn".to_owned(),
                             rate,
                             false,
+                            interrupt_requested && !backstop,
                         )
                         .await;
                     }
@@ -2917,6 +2952,7 @@ impl SessionTask {
                             "engine reported a failed turn".to_owned(),
                             rate,
                             false,
+                            interrupt_requested && !backstop,
                         )
                         .await;
                     }
@@ -2927,6 +2963,7 @@ impl SessionTask {
                                 "context-budget backstop interrupted the turn".to_owned(),
                                 rate,
                                 true,
+                                false,
                             )
                             .await;
                         } else if interrupt_requested {
@@ -2948,6 +2985,7 @@ impl SessionTask {
                                 "engine reported an interrupted turn with nothing queued"
                                     .to_owned(),
                                 rate,
+                                false,
                                 false,
                             )
                             .await;
@@ -3172,25 +3210,40 @@ impl SessionTask {
     /// Routes a turn cut with a parsed outcome (a stall or a `turn_max_s`
     /// overrun) through engine-death handling: harvest the stream, then
     /// resume or fail with the rate-limit signal honored.
-    async fn outcome_death(&mut self, id: &str, outcome: TurnOutcome, detail: String) {
+    async fn outcome_death(
+        &mut self,
+        id: &str,
+        outcome: TurnOutcome,
+        detail: String,
+        interrupted: bool,
+    ) {
         self.harvest(id, &outcome).await;
-        self.on_turn_death(id, detail, outcome.rate_limit, false)
+        self.on_turn_death(id, detail, outcome.rate_limit, false, interrupted)
             .await;
     }
 
     /// A turn died: nonzero exit, EOF mid-turn, a stall, a process that
-    /// could not run, or the context-budget backstop's interrupt. A turn
-    /// flagged as rate limited goes to the rate-limit policy; otherwise
-    /// the engine-death policy resumes with a continuation nudge (the
-    /// handoff nudge for a backstop death) until the attempts are spent,
-    /// then fails the agent (and the session, for the root agent).
+    /// could not run, or the context-budget backstop's interrupt. An
+    /// operator interrupt requested for the turn wins however its end
+    /// report arrived: `interrupted` settles every death classification
+    /// as the interrupt - no rate-limit retry, no resume, no death
+    /// count. Otherwise a turn flagged as rate limited goes to the
+    /// rate-limit policy, and the engine-death policy resumes with a
+    /// continuation nudge (the handoff nudge for a backstop death) until
+    /// the attempts are spent, then fails the agent (and the session,
+    /// for the root agent).
     async fn on_turn_death(
         &mut self,
         id: &str,
         detail: String,
         rate: Option<RateLimitSignal>,
         handoff: bool,
+        interrupted: bool,
     ) {
+        if interrupted {
+            self.on_operator_interrupt(id).await;
+            return;
+        }
         if let Some(signal) = rate {
             self.on_rate_limited(id, signal).await;
             return;
@@ -3288,6 +3341,16 @@ impl SessionTask {
                 self.start_turn(id, CONTINUATION_NUDGE.to_owned()).await;
             }
             RateLimitAction::Wait => {
+                // A retry already pending is superseded by this signal's
+                // reset: its sleeper is cancelled and its up-front charge
+                // refunded before the new wait is charged, so the budget
+                // never counts a wait that will not happen.
+                if let Some(agent) = self.agents.get_mut(id)
+                    && let Some(old) = agent.retry.take()
+                {
+                    old.token.cancel();
+                    agent.rate_waited_s = agent.rate_waited_s.saturating_sub(old.wait_s);
+                }
                 let wait_s = wait_seconds(signal.reset_unix);
                 let waited = self.agents.get(id).map_or(0, |a| a.rate_waited_s);
                 let budget = self.manager.rate_limit_wait_max_s;
@@ -3339,12 +3402,15 @@ impl SessionTask {
     }
 
     /// Schedules the rate-limit retry: after `wait_s` policy seconds the
-    /// turn resumes with the continuation nudge. Finishing the agent or
-    /// killing the session cancels it.
+    /// turn resumes with the continuation nudge. Finishing the agent,
+    /// killing the session, or an operator interrupt cancels it.
     fn schedule_retry(&mut self, id: &str, wait_s: u64) {
         let token = CancellationToken::new();
         if let Some(agent) = self.agents.get_mut(id) {
-            agent.retry = Some(token.clone());
+            agent.retry = Some(PendingRetry {
+                token: token.clone(),
+                wait_s,
+            });
         }
         let wait = self
             .manager
@@ -3681,7 +3747,7 @@ impl SessionTask {
                 token.cancel();
             }
             if let Some(retry) = agent.retry.take() {
-                retry.cancel();
+                retry.token.cancel();
             }
         }
         // A finished agent's helper token no longer authenticates.
@@ -3734,7 +3800,7 @@ impl SessionTask {
                 token.cancel();
             }
             if let Some(retry) = agent.retry.take() {
-                retry.cancel();
+                retry.token.cancel();
             }
         }
     }

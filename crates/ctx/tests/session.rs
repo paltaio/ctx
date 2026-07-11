@@ -1913,6 +1913,173 @@ async fn the_failover_policy_switches_profile_and_resumes_the_turn() {
     assert_eq!(rig.engine.specs().len(), 2, "the turn was not resumed");
 }
 
+/// A rig whose first turn rate-limits with the reset `offset_s` policy
+/// seconds out; the second script serves a later resume turn.
+fn retry_pending_rig(session: &str, offset_s: u64) -> Rig {
+    rig_with(
+        &[
+            lines(&[
+                session_line(session),
+                rate_limit_line(
+                    Some(unix_now() + i64::try_from(offset_s).unwrap()),
+                    "requests exhausted",
+                ),
+                EXIT_FAILED.to_owned(),
+            ]),
+            lines(&[final_line("resumed"), EXIT_OK.to_owned()]),
+        ],
+        fast_rate_config(),
+    )
+}
+
+#[tokio::test]
+async fn interrupt_cancels_a_pending_rate_limit_retry() {
+    // Under the wait policy an operator interrupt covers a pending
+    // retry, not just a running turn: turn.interrupted fires, the retry
+    // never fires at the reset, the session rests at waiting-input, and
+    // a later send resumes the same conversation.
+    //
+    // The reset sits 2000 policy seconds out - a 4s real window at the
+    // fast unit between rate.limited and the scheduled retry, so the
+    // interrupt always lands first.
+    let offset_s = 2000;
+    let rig = retry_pending_rig("es-rl-cut", offset_s);
+    let sid = rig
+        .manager
+        .create_session(create_spec("press on"))
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |e| !rate_limited(e).is_empty()).await;
+
+    rig.manager.interrupt(&sid, None).await.unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
+    assert_eq!(interrupts(&events), vec!["a1".to_owned()]);
+    assert!(finishes(&events).is_empty(), "the agent stays live");
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::EngineDied(_))),
+        "an interrupt is not an engine death"
+    );
+
+    // Well past the reset, the cancelled retry has fired nothing: the
+    // rejected attempt stays the only engine invocation and the session
+    // still rests. The retry's sleeper started no earlier than the
+    // observed rate.limited event, so its full window plus a margin,
+    // slept from here, is past its deadline.
+    let full_wait = fast_rate_config().rate_limit_unit * u32::try_from(offset_s).unwrap();
+    tokio::time::sleep(full_wait + Duration::from_millis(500)).await;
+    assert_eq!(rig.engine.specs().len(), 1, "the retry never fired");
+    let after = decode(&rig.store.events_after(&sid, 0).unwrap());
+    assert_eq!(
+        states_only(&after).last(),
+        Some(&SessionState::WaitingInput)
+    );
+
+    rig.manager
+        .send(&sid, None, "carry on", None, true)
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(results(&events), vec![("resumed".to_owned(), None)]);
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2, "the send ran as a resume turn");
+    assert_eq!(
+        specs[1].engine_session.as_deref(),
+        Some("es-rl-cut"),
+        "the resume rides the stored engine session"
+    );
+    assert_eq!(specs[1].prompt, "carry on");
+}
+
+#[tokio::test]
+async fn a_named_interrupt_cancels_that_agents_pending_retry() {
+    // The reset sits 10000 policy seconds out (20s real, inside the
+    // default wait budget): the retry cannot fire within the test, so
+    // no bounded sleep is needed and the pre-interrupt window is wide.
+    let rig = retry_pending_rig("es-rl-named", 10_000);
+    let sid = rig
+        .manager
+        .create_session(create_spec("press on"))
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |e| !rate_limited(e).is_empty()).await;
+
+    rig.manager.interrupt(&sid, Some("a1")).await.unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
+    assert_eq!(interrupts(&events), vec!["a1".to_owned()]);
+    assert!(finishes(&events).is_empty(), "the agent stays live");
+
+    rig.manager
+        .send(&sid, None, "carry on", None, true)
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2, "the send ran as a resume turn");
+    assert_eq!(specs[1].engine_session.as_deref(), Some("es-rl-named"));
+}
+
+#[tokio::test]
+async fn an_interrupt_racing_a_rate_limited_turn_leaves_no_retry() {
+    // The turn signals the rate limit mid-stream, then idles until the
+    // interrupt cuts it ahead of the scripted failure exit. The stop
+    // order wins: no rate.limited action, no scheduled retry, and the
+    // session rests for the next send. (The narrower interleaving - the
+    // interrupt command processed while the rate-limited turn end is
+    // already queued in the session mailbox - cannot be forced from
+    // outside the session task; this is the closest deterministic
+    // ordering.)
+    let rig = rig_with(
+        &[
+            lines(&[
+                session_line("es-race"),
+                rate_limit_line(Some(unix_now() + 10), "requests exhausted"),
+                text_line("limited"),
+                sleep_line(30_000),
+                EXIT_FAILED.to_owned(),
+            ]),
+            lines(&[final_line("resumed"), EXIT_OK.to_owned()]),
+        ],
+        fast_rate_config(),
+    );
+    let sid = rig
+        .manager
+        .create_session(create_spec("press on"))
+        .await
+        .unwrap();
+    // The text after the rate-limit line proves the signal was parsed
+    // before the interrupt lands.
+    wait_until(&rig.store, &sid, |e| {
+        e.iter()
+            .any(|ev| matches!(ev, Event::AgentText(t) if t.text == "limited"))
+    })
+    .await;
+
+    rig.manager.interrupt(&sid, None).await.unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
+    assert_eq!(interrupts(&events), vec!["a1".to_owned()]);
+    assert!(
+        rate_limited(&events).is_empty(),
+        "the interrupt wins over the rate-limit signal: no action is taken"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::EngineDied(_))),
+        "an interrupt is not an engine death"
+    );
+    assert!(finishes(&events).is_empty(), "the agent stays live");
+
+    rig.manager
+        .send(&sid, None, "carry on", None, true)
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2, "no retry fired; the send ran the resume");
+    assert_eq!(specs[1].engine_session.as_deref(), Some("es-race"));
+}
+
 #[tokio::test]
 async fn the_create_prompt_is_persisted_as_agent_input_before_the_first_turn() {
     let rig = rig(&[lines(&[
