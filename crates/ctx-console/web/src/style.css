@@ -233,6 +233,17 @@ code {
   flex: 1;
 }
 
+.model-custom {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.model-custom .input {
+  flex: 1;
+  min-width: 0;
+}
+
 .form-error {
   color: var(--err);
   font-size: 12px;

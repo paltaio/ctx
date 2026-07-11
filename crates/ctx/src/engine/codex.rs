@@ -268,7 +268,7 @@ impl Engine for CodexEngine {
         Ok(oauth_status(lapsed, tokens.refresh_token.as_deref()))
     }
 
-    async fn models(&self) -> Result<Vec<ModelInfo>, EngineError> {
+    async fn models(&self, _p: &Profile) -> Result<Vec<ModelInfo>, EngineError> {
         Err(unsupported("models"))
     }
 

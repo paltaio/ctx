@@ -88,6 +88,20 @@ export interface EngineStatus {
   profiles: EngineProfile[];
 }
 
+// One model row in an `engine.models` response.
+export interface ModelChoice {
+  id: string;
+  display_name?: string;
+}
+
+// `engine.models` response: the models the provider offers the
+// profile's account.
+export interface EngineModels {
+  engine: string;
+  profile: string;
+  models: ModelChoice[];
+}
+
 // `engine.usage` response: the provider's quota payload, unnormalized,
 // plus when the server fetched it (unix milliseconds).
 export interface EngineUsage {

@@ -243,7 +243,7 @@ pub struct EngineStatus {
     pub profile: Option<String>,
 }
 
-/// Lists the models an engine offers.
+/// Lists the models the engine's provider offers the profile's account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineModels {
     pub engine: String,

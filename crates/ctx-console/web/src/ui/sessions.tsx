@@ -1,9 +1,11 @@
-import { useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
 import {
   createSession,
   deleteSession,
+  loadModelList,
   loadSessions,
   message,
+  modelKey,
   openSession,
   showAccounts,
 } from "../actions";
@@ -13,6 +15,10 @@ import type { AppState } from "../store";
 import type { SessionSummary } from "../wire";
 import { FINISHED_STATES } from "../wire";
 import { Spinner, StateChip, Wordmark } from "./bits";
+
+// The select entry that swaps the model field to free-text entry; no
+// model id collides with it.
+const CUSTOM_MODEL = "__custom__";
 
 function SessionRow({ sess }: { sess: SessionSummary }) {
   const pins = Object.entries(sess.pins ?? {});
@@ -54,13 +60,25 @@ export function SessionsScreen({ s }: { s: AppState }) {
   const [promptError, setPromptError] = useState<string | undefined>(undefined);
   const [schemaError, setSchemaError] = useState<string | undefined>(undefined);
 
+  const [customModel, setCustomModel] = useState(false);
+
   const authed = s.profiles[engine].filter((p) => p.status === "authenticated");
   const expired = s.profiles[engine].filter((p) => p.status === "expired");
   const picked = authed.some((p) => p.name === profile) ? profile : (authed[0]?.name ?? "");
 
+  // the account's live model list, when the engine serves one and it
+  // has been fetched; anything else keeps the free-text input
+  const list = engineMeta(engine).liveModels && picked ? s.modelLists[modelKey(engine, picked)] : undefined;
+  const models = list && list.length > 0 ? list : undefined;
+
+  useEffect(() => {
+    if (engineMeta(engine).liveModels && picked) void loadModelList(engine, picked);
+  }, [engine, picked]);
+
   // an untouched model field follows the engine's default
   const pickEngine = (next: EngineId) => {
     if (model === engineMeta(engine).defaultModel) setModel(engineMeta(next).defaultModel);
+    setCustomModel(false);
     setEngine(next);
   };
 
@@ -158,12 +176,46 @@ export function SessionsScreen({ s }: { s: AppState }) {
               </div>
               <div class="field">
                 <label for="new-model">Model</label>
-                <input
-                  id="new-model"
-                  class="input mono"
-                  value={model}
-                  onInput={(e) => setModel((e.target as HTMLInputElement).value)}
-                />
+                {models && !customModel ? (
+                  <select
+                    id="new-model"
+                    class="input mono"
+                    value={model}
+                    onChange={(e) => {
+                      const next = (e.target as HTMLSelectElement).value;
+                      if (next === CUSTOM_MODEL) setCustomModel(true);
+                      else setModel(next);
+                    }}
+                  >
+                    {!models.some((m) => m.id === model) && (
+                      <option value={model}>{model}</option>
+                    )}
+                    {models.map((m) => (
+                      <option value={m.id} key={m.id}>
+                        {m.display_name ?? m.id}
+                      </option>
+                    ))}
+                    <option value={CUSTOM_MODEL}>Custom...</option>
+                  </select>
+                ) : (
+                  <div class="model-custom">
+                    <input
+                      id="new-model"
+                      class="input mono"
+                      value={model}
+                      onInput={(e) => setModel((e.target as HTMLInputElement).value)}
+                    />
+                    {models && (
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-sm"
+                        onClick={() => setCustomModel(false)}
+                      >
+                        Pick from list
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
               <div class="field field-account">
                 <label for="new-account">Account</label>

@@ -285,13 +285,25 @@ fn message_start_without_usage_emits_nothing() {
 }
 
 #[tokio::test]
-async fn management_operations_report_unsupported() {
+async fn health_reports_unsupported() {
+    struct NoSandbox;
+
+    #[async_trait::async_trait]
+    impl ctx::engine::Sandbox for NoSandbox {
+        async fn exec(
+            &self,
+            _spec: &ctx::engine::ExecSpec,
+        ) -> Result<Box<dyn ctx::sandbox::ExecHandle>, ctx::sandbox::SandboxError> {
+            unreachable!("health is refused before any exec")
+        }
+    }
+
     let engine = ClaudeEngine::new();
     assert_eq!(engine.id().as_str(), "claude");
-    let Err(EngineError::Unsupported { op }) = engine.models().await else {
-        panic!("models is not routed yet");
+    let Err(EngineError::Unsupported { op }) = engine.health(&NoSandbox).await else {
+        panic!("health is not routed yet");
     };
-    assert_eq!(op, "models");
+    assert_eq!(op, "health");
 }
 
 #[test]
@@ -994,6 +1006,120 @@ async fn usage_without_credentials_names_the_missing_login() {
     let dir = tempfile::tempdir().unwrap();
     let err = ClaudeEngine::new()
         .usage(&profile_in(dir.path()))
+        .await
+        .unwrap_err();
+    let EngineError::Failed { message } = err else {
+        panic!("unexpected error {err:?}");
+    };
+    assert!(message.contains("log the profile in"), "{message}");
+}
+
+#[tokio::test]
+async fn models_sends_the_profile_token_and_maps_the_list() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join(".credentials.json"),
+        r#"{"claudeAiOauth": {"accessToken": "tok-abc", "refreshToken": "r"}}"#,
+    )
+    .unwrap();
+    let payload = r#"{"data":[
+        {"id":"claude-opus-4-6","display_name":"Claude Opus 4.6","type":"model"},
+        {"id":"claude-haiku-4-5","type":"model"}
+    ],"first_id":"claude-opus-4-6","last_id":"claude-haiku-4-5","has_more":false}"#;
+    let (port, heads) = common_http::recording_origin("200 OK", payload).await;
+    let engine = ClaudeEngine::new().with_models_url(format!("http://127.0.0.1:{port}/v1/models"));
+
+    let models = engine.models(&profile_in(dir.path())).await.unwrap();
+    assert_eq!(
+        models,
+        vec![
+            ctx::engine::ModelInfo {
+                id: "claude-opus-4-6".to_owned(),
+                display_name: Some("Claude Opus 4.6".to_owned()),
+            },
+            ctx::engine::ModelInfo {
+                id: "claude-haiku-4-5".to_owned(),
+                display_name: None,
+            },
+        ]
+    );
+    let heads = heads.lock().unwrap();
+    assert_eq!(heads.len(), 1);
+    let head = heads[0].to_ascii_lowercase();
+    assert!(head.contains("authorization: bearer tok-abc"), "{head}");
+    assert!(head.contains("anthropic-beta: oauth-2025-04-20"), "{head}");
+    assert!(head.contains("anthropic-version: 2023-06-01"), "{head}");
+}
+
+#[tokio::test]
+async fn models_follows_the_cursor_across_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join(".credentials.json"),
+        r#"{"claudeAiOauth": {"accessToken": "tok-abc"}}"#,
+    )
+    .unwrap();
+    // The first page reports more behind the `m1` cursor; the second is
+    // terminal.
+    let port = common_http::responding_origin(|head| {
+        let body = if head.contains("after_id=m1") {
+            r#"{"data":[{"id":"m2","display_name":"M Two"}],"last_id":"m2","has_more":false}"#
+        } else {
+            r#"{"data":[{"id":"m1","display_name":"M One"}],"last_id":"m1","has_more":true}"#
+        };
+        ("200 OK".to_owned(), body.to_owned())
+    })
+    .await;
+    let engine = ClaudeEngine::new().with_models_url(format!("http://127.0.0.1:{port}/v1/models"));
+
+    let models = engine.models(&profile_in(dir.path())).await.unwrap();
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["m1", "m2"]);
+}
+
+#[tokio::test]
+async fn a_stuck_models_cursor_ends_the_listing() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join(".credentials.json"),
+        r#"{"claudeAiOauth": {"accessToken": "tok-abc"}}"#,
+    )
+    .unwrap();
+    // Every page claims more behind the same cursor; the listing stops
+    // instead of looping, and the repeated entry appears once.
+    let payload = r#"{"data":[{"id":"m1"}],"last_id":"m1","has_more":true}"#;
+    let (port, heads) = common_http::recording_origin("200 OK", payload).await;
+    let engine = ClaudeEngine::new().with_models_url(format!("http://127.0.0.1:{port}/v1/models"));
+
+    let models = engine.models(&profile_in(dir.path())).await.unwrap();
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["m1"]);
+    assert_eq!(heads.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn models_reports_a_refused_token_as_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join(".credentials.json"),
+        r#"{"claudeAiOauth": {"accessToken": "tok-old"}}"#,
+    )
+    .unwrap();
+    let (port, _) = common_http::recording_origin("401 Unauthorized", "{}").await;
+    let engine = ClaudeEngine::new().with_models_url(format!("http://127.0.0.1:{port}/v1/models"));
+
+    let err = engine.models(&profile_in(dir.path())).await.unwrap_err();
+    let EngineError::Failed { message } = err else {
+        panic!("unexpected error {err:?}");
+    };
+    assert!(message.contains("stale"), "{message}");
+}
+
+#[tokio::test]
+async fn models_without_credentials_names_the_missing_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = ClaudeEngine::new()
+        .models(&profile_in(dir.path()))
         .await
         .unwrap_err();
     let EngineError::Failed { message } = err else {

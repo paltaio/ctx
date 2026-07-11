@@ -17,7 +17,7 @@ use crate::config::{Config, SandboxConfig, SessionDefaults};
 use crate::egress::proxy::{EgressProxy, ProxyError};
 use crate::engine::claude::{ClaudeEngine, USAGE_WINDOW};
 use crate::engine::codex::CodexEngine;
-use crate::engine::{Engine, EngineError, LoginEnv, UsageInfo};
+use crate::engine::{Engine, EngineError, LoginEnv, ModelInfo, UsageInfo};
 use crate::harness::{AnswerError, HarnessConfig, HarnessError, HarnessServer};
 use crate::image::cache::{BinaryCache, FetchError, resolved_pins};
 use crate::profiles::{self, ProfileError};
@@ -879,6 +879,27 @@ impl Ctx {
         ))?;
         let profile = profiles::profile(self.state_dir(), engine, profile)?;
         Ok(adapter.usage(&profile).await?)
+    }
+
+    /// The models the engine's provider offers one profile's account.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown engine or profile name, an engine
+    /// without model listing, or a failed provider request (including a
+    /// stale access token).
+    pub async fn engine_models(
+        &self,
+        engine: &str,
+        profile: &str,
+    ) -> Result<Vec<ModelInfo>, CtxError> {
+        let adapter = self.manager().engine(engine).ok_or(CtxError::Session(
+            SessionError::UnknownEngine {
+                engine: engine.to_owned(),
+            },
+        ))?;
+        let profile = profiles::profile(self.state_dir(), engine, profile)?;
+        Ok(adapter.models(&profile).await?)
     }
 }
 

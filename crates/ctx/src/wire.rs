@@ -88,9 +88,10 @@ pub use request::{
     SessionSetProfile, Shutdown, ToolRegister, ToolResult, ToolSpec,
 };
 pub use response::{
-    EngineBinaryStatus, EngineLoginOk, EngineStatusOk, EngineUsageOk, FetchedBinary, HelloOk,
-    ImageFetchOk, ImageReport, ImageStatusOk, ProfileAuth, ProfileAuthState, ProfileListOk,
-    ProfileSummary, SessionAttachOk, SessionCreateOk, SessionListOk, SessionSummary,
+    EngineBinaryStatus, EngineLoginOk, EngineModelsOk, EngineStatusOk, EngineUsageOk,
+    FetchedBinary, HelloOk, ImageFetchOk, ImageReport, ImageStatusOk, ModelSummary, ProfileAuth,
+    ProfileAuthState, ProfileListOk, ProfileSummary, SessionAttachOk, SessionCreateOk,
+    SessionListOk, SessionSummary,
 };
 
 /// The protocol version carried in every frame's `v` field.

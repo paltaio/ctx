@@ -5,6 +5,7 @@ import type {
   EngineProfile,
   EventFrame,
   ImageStatus,
+  ModelChoice,
   SessionSummary,
   WireSessionState,
 } from "./wire";
@@ -591,6 +592,9 @@ export interface AppState {
   imageError?: string;
   sessions: SessionSummary[];
   sessionsError?: string;
+  // live model lists keyed by `engine/profile`, cached for the page's
+  // lifetime; null remembers a failed fetch so the form stays free-text
+  modelLists: Record<string, ModelChoice[] | null>;
   createBusy: boolean;
   createError?: string;
   active?: string;
@@ -606,6 +610,7 @@ let state: AppState = {
   drafts: perEngine(() => []),
   hostLogin: perEngine(() => false),
   sessions: [],
+  modelLists: {},
   createBusy: false,
   timelines: {},
   wsStatus: "idle",

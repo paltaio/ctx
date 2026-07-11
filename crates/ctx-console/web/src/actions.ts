@@ -9,6 +9,7 @@ import {
   updateItem,
 } from "./store";
 import type {
+  EngineModels,
   EngineProfile,
   EngineStatus,
   EngineUsage,
@@ -353,6 +354,31 @@ export async function fetchAccountQuota(
     return windows.length > 0 ? { windows, fetchedAt: r.fetched_at } : undefined;
   } catch (err) {
     return message(err).includes("stale") ? { windows: [], stale: true } : undefined;
+  }
+}
+
+// The model-list cache key for one engine account.
+export function modelKey(engine: EngineId, profile: string): string {
+  return `${engine}/${profile}`;
+}
+
+const modelFetches = new Set<string>();
+
+// Loads the account's live model list into the store, once per
+// engine+profile for the page's lifetime. A failed fetch is remembered
+// as null so the form falls back to free-text entry without retrying.
+export async function loadModelList(engine: EngineId, profile: string): Promise<void> {
+  if (!engineMeta(engine).liveModels || !profile) return;
+  const key = modelKey(engine, profile);
+  if (modelFetches.has(key) || getState().modelLists[key] !== undefined) return;
+  modelFetches.add(key);
+  try {
+    const r = await req<EngineModels>("engine.models", { engine, profile });
+    update((s) => ({ ...s, modelLists: { ...s.modelLists, [key]: r.models } }));
+  } catch {
+    update((s) => ({ ...s, modelLists: { ...s.modelLists, [key]: null } }));
+  } finally {
+    modelFetches.delete(key);
   }
 }
 

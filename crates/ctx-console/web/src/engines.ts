@@ -34,6 +34,9 @@ interface EngineMeta {
   codeEntry?: { label: string };
   // prefilled model for a new session
   defaultModel: string;
+  // `engine.models` serves the account's live model list, so forms can
+  // offer a picker instead of free-text entry
+  liveModels?: boolean;
   // how often a displayed quota chip re-reads `engine.usage`; absent
   // means one read when the chip mounts
   quotaRefreshMs?: number;
@@ -47,6 +50,7 @@ const ENGINE_META: Record<EngineId, EngineMeta> = {
     loginMethod: "oauth",
     codeEntry: { label: "Paste the code from Claude" },
     defaultModel: "haiku",
+    liveModels: true,
     quotaRefreshMs: 5 * 60_000,
     quotaWindows: claudeQuotaWindows,
   },

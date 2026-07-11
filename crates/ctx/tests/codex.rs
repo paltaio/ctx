@@ -635,11 +635,12 @@ fn the_stderr_feed_classifies_lines_and_raises_the_lost_signal() {
 }
 
 #[tokio::test]
-async fn management_operations_report_unsupported() {
+async fn models_reports_unsupported() {
+    let dir = tempfile::tempdir().unwrap();
     let engine = CodexEngine::new();
     assert_eq!(engine.id().as_str(), "codex");
-    let Err(EngineError::Unsupported { op }) = engine.models().await else {
-        panic!("models is not routed yet");
+    let Err(EngineError::Unsupported { op }) = engine.models(&profile_in(dir.path())).await else {
+        panic!("codex has no live model catalog for the account");
     };
     assert_eq!(op, "models");
 }

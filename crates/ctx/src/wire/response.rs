@@ -70,6 +70,24 @@ pub struct ProfileAuth {
     pub status: ProfileAuthState,
 }
 
+/// Successful `engine.models`: the models the engine's provider offers
+/// the inspected profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineModelsOk {
+    pub engine: String,
+    pub profile: String,
+    pub models: Vec<ModelSummary>,
+}
+
+/// One model row in an `engine.models` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSummary {
+    pub id: String,
+    /// The provider's human-readable name, when it reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+}
+
 /// Successful `engine.usage`: the engine's account usage report for the
 /// inspected profile, passed through unnormalized.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

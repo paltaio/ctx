@@ -149,12 +149,13 @@ pub trait Engine: Send + Sync {
     /// Returns an error when the profile cannot be inspected.
     async fn auth_status(&self, p: &Profile) -> Result<AuthStatus, EngineError>;
 
-    /// Lists the models the engine offers.
+    /// Lists the models the engine's provider offers the profile's
+    /// account.
     ///
     /// # Errors
     ///
     /// Returns an error when the engine cannot be queried.
-    async fn models(&self) -> Result<Vec<ModelInfo>, EngineError>;
+    async fn models(&self, p: &Profile) -> Result<Vec<ModelInfo>, EngineError>;
 
     /// Reports a profile's account usage.
     ///
@@ -679,6 +680,8 @@ pub enum AuthStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelInfo {
     pub id: String,
+    /// The provider's human-readable name, when it reports one.
+    pub display_name: Option<String>,
 }
 
 /// Engine-reported account usage for a profile.

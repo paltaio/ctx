@@ -81,6 +81,17 @@ const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 /// The beta header the OAuth endpoints require.
 const OAUTH_BETA: &str = "oauth-2025-04-20";
 
+/// The provider's model catalog endpoint, scoped by the OAuth token to
+/// the models the account can serve.
+const MODELS_URL: &str = "https://api.anthropic.com/v1/models";
+
+/// The API version header the models endpoint requires.
+const API_VERSION: &str = "2023-06-01";
+
+/// The most model pages one listing follows before giving up; a cursor
+/// that never exhausts is a provider bug, not a reason to loop.
+const MODELS_MAX_PAGES: usize = 16;
+
 /// The usage endpoint buckets requests by `User-Agent`: a `claude-code/*`
 /// agent gets the CLI's generous limit, anything else an aggressively
 /// rate-limited bucket that returns persistent 429s. The version is read
@@ -123,6 +134,8 @@ pub struct ClaudeEngine {
     login: Option<LoginEnv>,
     /// Overrides [`USAGE_URL`]; tests point it at a local origin.
     usage_url: Option<String>,
+    /// Overrides [`MODELS_URL`]; tests point it at a local origin.
+    models_url: Option<String>,
     /// Overrides [`USAGE_WINDOW`]; tests shrink it.
     usage_window: Option<Duration>,
     /// Serializes and caches usage requests across all clones so the
@@ -197,6 +210,14 @@ impl ClaudeEngine {
     #[must_use]
     pub fn with_usage_url(mut self, url: String) -> Self {
         self.usage_url = Some(url);
+        self
+    }
+
+    /// Points model listings at `url` instead of the provider endpoint.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_models_url(mut self, url: String) -> Self {
+        self.models_url = Some(url);
         self
     }
 
@@ -336,6 +357,81 @@ impl ClaudeEngine {
             detail,
             fetched_at: now_unix_ms(),
         })
+    }
+
+    /// Lists the account's models from the provider, following the
+    /// endpoint's cursor pagination until `has_more` clears. Uncached:
+    /// callers fetch on demand.
+    async fn fetch_models(&self, credentials: &Path) -> Result<Vec<ModelInfo>, EngineError> {
+        let token = read_access_token(credentials).await?;
+        crate::harness::ensure_tls_provider();
+        let client = reqwest::Client::builder()
+            .connect_timeout(USAGE_CONNECT_TIMEOUT)
+            .timeout(USAGE_TIMEOUT)
+            .build()
+            .map_err(|e| failed(format!("http client failed: {e}")))?;
+        let url = self.models_url.as_deref().unwrap_or(MODELS_URL);
+        let mut models = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut after_id: Option<String> = None;
+        for page_index in 1..=MODELS_MAX_PAGES {
+            // The cursor is a provider-issued model id, URL-safe as is.
+            let page_url = match &after_id {
+                Some(cursor) => format!("{url}?after_id={cursor}"),
+                None => url.to_owned(),
+            };
+            let response = client
+                .get(page_url)
+                .bearer_auth(&token)
+                .header("anthropic-beta", OAUTH_BETA)
+                .header("anthropic-version", API_VERSION)
+                .send()
+                .await
+                .map_err(|e| failed(format!("models request failed: {e}")))?;
+            let status = response.status();
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN
+            {
+                return Err(failed(format!(
+                    "models request refused ({status}); the access token is stale - run a turn or log in again"
+                )));
+            }
+            if !status.is_success() {
+                return Err(failed(format!("models request answered {status}")));
+            }
+            let body = response
+                .bytes()
+                .await
+                .map_err(|e| failed(format!("models response failed: {e}")))?;
+            let page: ModelsPage = serde_json::from_slice(&body)
+                .map_err(|_| failed("models response is not the expected json"))?;
+            // Pages are deduplicated by id, so a provider that repeats
+            // entries across pages cannot repeat them in the catalog.
+            for entry in page.data {
+                if seen.insert(entry.id.clone()) {
+                    models.push(ModelInfo {
+                        id: entry.id,
+                        display_name: entry.display_name,
+                    });
+                }
+            }
+            // A page that reports more but names no fresh cursor cannot
+            // be followed; return what arrived.
+            match page.last_id.filter(|_| page.has_more) {
+                Some(cursor) if after_id.as_deref() != Some(cursor.as_str()) => {
+                    if page_index == MODELS_MAX_PAGES {
+                        tracing::warn!(
+                            pages = MODELS_MAX_PAGES,
+                            "model listing hit the page cap with more reported; the catalog is truncated"
+                        );
+                        break;
+                    }
+                    after_id = Some(cursor);
+                }
+                _ => break,
+            }
+        }
+        Ok(models)
     }
 }
 
@@ -518,8 +614,8 @@ impl Engine for ClaudeEngine {
         Ok(oauth_status(lapsed, oauth.refresh_token.as_deref()))
     }
 
-    async fn models(&self) -> Result<Vec<ModelInfo>, EngineError> {
-        Err(unsupported("models"))
+    async fn models(&self, p: &Profile) -> Result<Vec<ModelInfo>, EngineError> {
+        self.fetch_models(&p.dir.join(CREDENTIALS_FILE)).await
     }
 
     async fn usage(&self, p: &Profile) -> Result<UsageInfo, EngineError> {
@@ -756,6 +852,24 @@ async fn drive_login_io(
             }
         }
     }
+}
+
+/// One page of the models endpoint, reduced to the fields the listing
+/// walks; the payload carries much more per model.
+#[derive(Deserialize)]
+struct ModelsPage {
+    data: Vec<ModelEntry>,
+    #[serde(default)]
+    has_more: bool,
+    #[serde(default)]
+    last_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ModelEntry {
+    id: String,
+    #[serde(default)]
+    display_name: Option<String>,
 }
 
 /// The access token of `.credentials.json`, and nothing else.

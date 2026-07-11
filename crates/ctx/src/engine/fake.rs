@@ -174,9 +174,10 @@ impl Engine for FakeEngine {
         })
     }
 
-    async fn models(&self) -> Result<Vec<ModelInfo>, EngineError> {
+    async fn models(&self, _p: &Profile) -> Result<Vec<ModelInfo>, EngineError> {
         Ok(vec![ModelInfo {
             id: "fake-1".to_owned(),
+            display_name: Some("Fake 1".to_owned()),
         }])
     }
 

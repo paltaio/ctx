@@ -16,11 +16,11 @@ use ctx::sandbox::{SandboxDriver, SandboxId, SandboxInfo, SandboxSpec};
 use ctx::server::{ServeError, Server};
 use ctx::store::{AgentMeta, FsStore, SessionMeta, Store};
 use ctx::wire::{
-    EngineLogin, EngineModels, EngineStatus, ErrorCode, Event, EventFrame, Frame, FrameCodec,
-    Hello, ImageBuild, ImageFetch, Log, LoginCancel, LoginInput, ProfileList, QuestionAnswer,
-    ReqFrame, Request, ResFrame, SessionAttach, SessionCreate, SessionDelete, SessionDetach,
-    SessionList, SessionSend, SessionSetProfile, SessionState, Shutdown, ToolRegister, ToolResult,
-    ToolSpec,
+    EngineHealth, EngineLogin, EngineModels, EngineStatus, ErrorCode, Event, EventFrame, Frame,
+    FrameCodec, Hello, ImageBuild, ImageFetch, Log, LoginCancel, LoginInput, ProfileList,
+    QuestionAnswer, ReqFrame, Request, ResFrame, SessionAttach, SessionCreate, SessionDelete,
+    SessionDetach, SessionList, SessionSend, SessionSetProfile, SessionState, Shutdown,
+    ToolRegister, ToolResult, ToolSpec,
 };
 use ctx::{Ctx, SessionSpec};
 use futures_util::{SinkExt, StreamExt};
@@ -1585,7 +1585,7 @@ async fn an_unsupported_login_answers_unsupported_and_unknown_flows_not_found() 
     send_req(
         &mut client,
         "c3",
-        &Request::EngineModels(EngineModels {
+        &Request::EngineHealth(EngineHealth {
             engine: "fake".into(),
             profile: None,
         }),
@@ -1593,6 +1593,45 @@ async fn an_unsupported_login_answers_unsupported_and_unknown_flows_not_found() 
     .await;
     let res = next_res(&mut client).await;
     assert_eq!(error_code(&res), ErrorCode::Unsupported);
+}
+
+#[tokio::test]
+async fn engine_models_answers_the_adapter_list_for_the_default_profile() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    send_req(
+        &mut client,
+        "c1",
+        &Request::EngineModels(EngineModels {
+            engine: "fake".into(),
+            profile: None,
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "engine.models failed: {res:?}");
+    assert_eq!(
+        res.data.unwrap(),
+        json!({
+            "engine": "fake",
+            "profile": "default",
+            "models": [{"id": "fake-1", "display_name": "Fake 1"}],
+        })
+    );
+
+    send_req(
+        &mut client,
+        "c2",
+        &Request::EngineModels(EngineModels {
+            engine: "nope".into(),
+            profile: None,
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert_eq!(error_code(&res), ErrorCode::Invalid);
 }
 
 #[tokio::test]

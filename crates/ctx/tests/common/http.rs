@@ -7,12 +7,14 @@ use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-/// Serves HTTP on a host loopback port, returning the port. Each
-/// connection is handled on its own task: the request head is read up to
-/// its blank line and passed to `status`, whose status-line tail (like
-/// `200 OK`) is answered with `body`, Content-Length, and
-/// `Connection: close`.
-async fn serve(body: &'static str, status: impl Fn(&str) -> String + Send + Sync + 'static) -> u16 {
+/// The origin primitive: serves HTTP on a host loopback port, returning
+/// the port. Each connection is handled on its own task: the request
+/// head is read up to its blank line and passed to `respond`, whose
+/// status-line tail (like `200 OK`) and body are answered with
+/// Content-Length and `Connection: close`.
+pub(crate) async fn responding_origin(
+    respond: impl Fn(&str) -> (String, String) + Send + Sync + 'static,
+) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("the origin should bind");
@@ -20,13 +22,13 @@ async fn serve(body: &'static str, status: impl Fn(&str) -> String + Send + Sync
         .local_addr()
         .expect("the origin address should read")
         .port();
-    let status = Arc::new(status);
+    let respond = Arc::new(respond);
     tokio::spawn(async move {
         loop {
             let Ok((mut conn, _)) = listener.accept().await else {
                 break;
             };
-            let status = Arc::clone(&status);
+            let respond = Arc::clone(&respond);
             tokio::spawn(async move {
                 let mut buf = [0u8; 8192];
                 let mut read = 0;
@@ -40,9 +42,9 @@ async fn serve(body: &'static str, status: impl Fn(&str) -> String + Send + Sync
                     read += n;
                 }
                 let head = String::from_utf8_lossy(&buf[..read]);
+                let (status, body) = respond(&head);
                 let response = format!(
-                    "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    status(&head),
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = conn.write_all(response.as_bytes()).await;
@@ -50,6 +52,12 @@ async fn serve(body: &'static str, status: impl Fn(&str) -> String + Send + Sync
         }
     });
     port
+}
+
+/// A fixed-body origin: every request is answered with `body` and the
+/// status-line tail `status` maps its head to.
+async fn serve(body: &'static str, status: impl Fn(&str) -> String + Send + Sync + 'static) -> u16 {
+    responding_origin(move |head| (status(head), body.to_owned())).await
 }
 
 /// An HTTP origin on the host loopback answering every request with
