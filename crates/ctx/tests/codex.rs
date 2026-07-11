@@ -1,7 +1,8 @@
 //! The codex adapter seam: turn exec construction, the session-owned
 //! `CODEX_HOME` files, stream normalization over captured CLI streams,
 //! the stderr classification, the profile auth inspection, the usage
-//! query against a scripted app-server, and the scripted login flows.
+//! and model queries against a scripted app-server, and the scripted
+//! login flows.
 
 #![expect(clippy::unwrap_used, clippy::panic, reason = "tests fail loudly")]
 
@@ -634,17 +635,6 @@ fn the_stderr_feed_classifies_lines_and_raises_the_lost_signal() {
     assert_eq!(outcome.end, None);
 }
 
-#[tokio::test]
-async fn models_reports_unsupported() {
-    let dir = tempfile::tempdir().unwrap();
-    let engine = CodexEngine::new();
-    assert_eq!(engine.id().as_str(), "codex");
-    let Err(EngineError::Unsupported { op }) = engine.models(&profile_in(dir.path())).await else {
-        panic!("codex has no live model catalog for the account");
-    };
-    assert_eq!(op, "models");
-}
-
 fn profile_in(dir: &Path) -> ctx::engine::Profile {
     ctx::engine::Profile {
         name: "default".to_owned(),
@@ -670,7 +660,28 @@ fn fake_app_server(dir: &Path, prelude: &str, responses: &[&str]) -> std::path::
     for response in responses {
         let _ = writeln!(script, "printf '%s\\n' '{response}'");
     }
-    let _ = writeln!(script, "cat > \"{record}/seen-stdin\"");
+    let _ = writeln!(script, "cat >> \"{record}/seen-stdin\"");
+    write_script(&dir.join("codex"), &script)
+}
+
+/// Like [`fake_app_server`], but the first invocation plays `first` and
+/// every later one plays `rest`: each `model/list` page spawns a fresh
+/// server, so pagination needs per-invocation responses.
+fn fake_paged_app_server(dir: &Path, first: &[&str], rest: &[&str]) -> std::path::PathBuf {
+    use std::fmt::Write as _;
+
+    let record = dir.display();
+    let mut script = format!("#!/bin/sh\nif [ -f \"{record}/paged\" ]; then\n");
+    for response in rest {
+        let _ = writeln!(script, "printf '%s\\n' '{response}'");
+    }
+    script.push_str("else\n");
+    let _ = writeln!(script, ": > \"{record}/paged\"");
+    for response in first {
+        let _ = writeln!(script, "printf '%s\\n' '{response}'");
+    }
+    script.push_str("fi\n");
+    let _ = writeln!(script, "cat >> \"{record}/seen-stdin\"");
     write_script(&dir.join("codex"), &script)
 }
 
@@ -699,7 +710,7 @@ async fn usage_queries_the_app_server_and_passes_the_payload_through() {
             &read_response,
         ],
     );
-    let engine = CodexEngine::new().with_usage_binary(bin);
+    let engine = CodexEngine::new().with_app_server_binary(bin);
 
     let usage = engine.usage(&profile_in(dir.path())).await.unwrap();
     assert_eq!(
@@ -744,7 +755,7 @@ async fn usage_copies_a_token_refresh_back_into_the_profile() {
         "printf '%s' '{\"OPENAI_API_KEY\":\"k2\"}' > \"$CODEX_HOME/auth.json\"\n",
         &[r#"{"id":1,"result":{}}"#, &read_response],
     );
-    let engine = CodexEngine::new().with_usage_binary(bin);
+    let engine = CodexEngine::new().with_app_server_binary(bin);
 
     engine.usage(&profile_in(dir.path())).await.unwrap();
     let auth = fs::read_to_string(dir.path().join("auth.json")).unwrap();
@@ -768,7 +779,7 @@ async fn usage_never_clobbers_a_profile_refreshed_meanwhile() {
         &prelude,
         &[r#"{"id":1,"result":{}}"#, &read_response],
     );
-    let engine = CodexEngine::new().with_usage_binary(bin);
+    let engine = CodexEngine::new().with_app_server_binary(bin);
 
     engine.usage(&profile_in(dir.path())).await.unwrap();
     let auth = fs::read_to_string(dir.path().join("auth.json")).unwrap();
@@ -787,7 +798,7 @@ async fn usage_reports_a_rate_limit_read_error_as_an_engine_error() {
             r#"{"id":2,"error":{"code":-32000,"message":"not signed in"}}"#,
         ],
     );
-    let engine = CodexEngine::new().with_usage_binary(bin);
+    let engine = CodexEngine::new().with_app_server_binary(bin);
 
     let err = engine.usage(&profile_in(dir.path())).await.unwrap_err();
     let EngineError::Failed { message } = err else {
@@ -805,7 +816,7 @@ async fn usage_reports_a_server_that_ends_before_answering() {
         &dir.path().join("codex"),
         "#!/bin/sh\nprintf '%s\\n' '{\"id\":1,\"result\":{}}'\n",
     );
-    let engine = CodexEngine::new().with_usage_binary(bin);
+    let engine = CodexEngine::new().with_app_server_binary(bin);
 
     let err = engine.usage(&profile_in(dir.path())).await.unwrap_err();
     let EngineError::Failed { message } = err else {
@@ -817,7 +828,7 @@ async fn usage_reports_a_server_that_ends_before_answering() {
 #[tokio::test]
 async fn usage_without_credentials_names_the_missing_login() {
     let dir = tempfile::tempdir().unwrap();
-    let engine = CodexEngine::new().with_usage_binary(dir.path().join("nonexistent"));
+    let engine = CodexEngine::new().with_app_server_binary(dir.path().join("nonexistent"));
 
     let err = engine.usage(&profile_in(dir.path())).await.unwrap_err();
     let EngineError::Failed { message } = err else {
@@ -839,6 +850,158 @@ async fn usage_without_binary_wiring_stays_unsupported() {
         panic!("unexpected error {err:?}");
     };
     assert_eq!(op, "usage");
+}
+
+/// The probed shape of one `model/list` result page, a hidden entry
+/// included.
+const MODELS_RESULT: &str = r#"{"data":[{"id":"gpt-5.6-terra","model":"gpt-5.6-terra","displayName":"GPT-5.6 Terra","hidden":false,"isDefault":true,"defaultReasoningEffort":"medium"},{"id":"gpt-5.4-mini","model":"gpt-5.4-mini","hidden":false,"isDefault":false},{"id":"gpt-hidden","displayName":"Hidden","hidden":true}],"nextCursor":null}"#;
+
+#[tokio::test]
+async fn models_queries_the_app_server_and_maps_the_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("auth.json"), r#"{"OPENAI_API_KEY":"k"}"#).unwrap();
+    let list_response = format!(r#"{{"id":2,"result":{MODELS_RESULT}}}"#);
+    let bin = fake_app_server(
+        dir.path(),
+        "",
+        &[r#"{"id":1,"result":{"userAgent":"codex"}}"#, &list_response],
+    );
+    let engine = CodexEngine::new().with_app_server_binary(bin);
+
+    let models = engine.models(&profile_in(dir.path())).await.unwrap();
+    assert_eq!(
+        models,
+        vec![
+            ctx::engine::ModelInfo {
+                id: "gpt-5.6-terra".to_owned(),
+                display_name: Some("GPT-5.6 Terra".to_owned()),
+            },
+            ctx::engine::ModelInfo {
+                id: "gpt-5.4-mini".to_owned(),
+                display_name: None,
+            },
+        ],
+        "hidden entries stay out; display names map when present"
+    );
+
+    // The wire carried the handshake and the list request, in order,
+    // cursorless on the first page.
+    let stdin = fs::read_to_string(dir.path().join("seen-stdin")).unwrap();
+    let frames: Vec<serde_json::Value> = stdin
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let methods: Vec<&str> = frames
+        .iter()
+        .map(|f| f["method"].as_str().unwrap())
+        .collect();
+    assert_eq!(methods, ["initialize", "initialized", "model/list"]);
+    assert_eq!(frames[2]["params"], serde_json::json!({}));
+}
+
+#[tokio::test]
+async fn models_follows_the_cursor_across_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("auth.json"), r#"{"OPENAI_API_KEY":"k"}"#).unwrap();
+    // The first page reports more behind the `c1` cursor; the second is
+    // terminal.
+    let bin = fake_paged_app_server(
+        dir.path(),
+        &[
+            r#"{"id":1,"result":{}}"#,
+            r#"{"id":2,"result":{"data":[{"id":"m1","displayName":"M One"}],"nextCursor":"c1"}}"#,
+        ],
+        &[
+            r#"{"id":1,"result":{}}"#,
+            r#"{"id":2,"result":{"data":[{"id":"m2","displayName":"M Two"}],"nextCursor":null}}"#,
+        ],
+    );
+    let engine = CodexEngine::new().with_app_server_binary(bin);
+
+    let models = engine.models(&profile_in(dir.path())).await.unwrap();
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["m1", "m2"]);
+
+    // The second page's request carried the first page's cursor.
+    let stdin = fs::read_to_string(dir.path().join("seen-stdin")).unwrap();
+    let cursors: Vec<serde_json::Value> = stdin
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|f| f["method"] == "model/list")
+        .map(|f| f["params"]["cursor"].clone())
+        .collect();
+    assert_eq!(cursors, [serde_json::Value::Null, serde_json::json!("c1")]);
+}
+
+#[tokio::test]
+async fn a_stuck_models_cursor_ends_the_listing() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("auth.json"), r#"{"OPENAI_API_KEY":"k"}"#).unwrap();
+    // Every page claims more behind the same cursor; the listing stops
+    // instead of looping, and the repeated entry appears once.
+    let bin = fake_app_server(
+        dir.path(),
+        "",
+        &[
+            r#"{"id":1,"result":{}}"#,
+            r#"{"id":2,"result":{"data":[{"id":"m1"}],"nextCursor":"c1"}}"#,
+        ],
+    );
+    let engine = CodexEngine::new().with_app_server_binary(bin);
+
+    let models = engine.models(&profile_in(dir.path())).await.unwrap();
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["m1"]);
+    let stdin = fs::read_to_string(dir.path().join("seen-stdin")).unwrap();
+    let lists = stdin
+        .lines()
+        .filter(|line| line.contains("model/list"))
+        .count();
+    assert_eq!(lists, 2, "the repeated cursor is followed exactly once");
+}
+
+#[tokio::test]
+async fn models_reports_a_server_that_ends_before_answering() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("auth.json"), r#"{"OPENAI_API_KEY":"k"}"#).unwrap();
+    // No trailing `cat`: the stand-in answers the handshake and exits.
+    let bin = write_script(
+        &dir.path().join("codex"),
+        "#!/bin/sh\nprintf '%s\\n' '{\"id\":1,\"result\":{}}'\n",
+    );
+    let engine = CodexEngine::new().with_app_server_binary(bin);
+
+    let err = engine.models(&profile_in(dir.path())).await.unwrap_err();
+    let EngineError::Failed { message } = err else {
+        panic!("unexpected error {err:?}");
+    };
+    assert!(message.contains("before answering"), "{message}");
+}
+
+#[tokio::test]
+async fn models_without_credentials_names_the_missing_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = CodexEngine::new().with_app_server_binary(dir.path().join("nonexistent"));
+
+    let err = engine.models(&profile_in(dir.path())).await.unwrap_err();
+    let EngineError::Failed { message } = err else {
+        panic!("unexpected error {err:?}");
+    };
+    assert!(message.contains("log the profile in"), "{message}");
+}
+
+#[tokio::test]
+async fn models_without_binary_wiring_stays_unsupported() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("auth.json"), r#"{"OPENAI_API_KEY":"k"}"#).unwrap();
+    let engine = CodexEngine::new();
+    assert_eq!(engine.id().as_str(), "codex");
+
+    let err = engine.models(&profile_in(dir.path())).await.unwrap_err();
+    let EngineError::Unsupported { op } = err else {
+        panic!("unexpected error {err:?}");
+    };
+    assert_eq!(op, "models");
 }
 
 /// A synthetic unsigned JWT whose payload is `{"exp":1000}`: long lapsed.

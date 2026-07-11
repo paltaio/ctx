@@ -61,27 +61,31 @@ const DEVICE_INSTRUCTIONS: &str =
 /// What the operator is told on an API-key login.
 const API_KEY_INSTRUCTIONS: &str = "Paste the API key below.";
 
-/// Total bound on one usage query, spawn to response.
-const USAGE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Total bound on one app-server query, spawn to response.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The grace an answered app-server gets to exit on stdin EOF before
 /// the kill.
-const USAGE_EXIT_GRACE: Duration = Duration::from_secs(2);
+const QUERY_EXIT_GRACE: Duration = Duration::from_secs(2);
 
-/// Host env overrides that could reroute a usage query's auth away
-/// from the seeded credential copy; stripped from the app-server spawn
-/// so the disposable home's `auth.json` is the only credential source.
-const USAGE_ENV_STRIP: [&str; 3] = ["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"];
+/// Host env overrides that could reroute an app-server query's auth
+/// away from the seeded credential copy; stripped from the spawn so
+/// the disposable home's `auth.json` is the only credential source.
+const QUERY_ENV_STRIP: [&str; 3] = ["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"];
+
+/// The most model pages one listing follows before giving up; a cursor
+/// that never exhausts is an engine bug, not a reason to loop.
+const MODELS_MAX_PAGES: usize = 16;
 
 /// The codex engine adapter.
 #[derive(Debug, Clone, Default)]
 pub struct CodexEngine {
-    /// The wiring login flows run against, and where usage queries
+    /// The wiring login flows run against, and where app-server queries
     /// resolve the pinned binary; without it both are unsupported.
     login: Option<LoginEnv>,
-    /// Overrides the pinned binary a usage query spawns; tests point it
-    /// at a scripted stand-in.
-    usage_bin: Option<PathBuf>,
+    /// Overrides the pinned binary usage and model queries spawn; tests
+    /// point it at a scripted stand-in.
+    app_server_bin: Option<PathBuf>,
 }
 
 impl CodexEngine {
@@ -97,24 +101,28 @@ impl CodexEngine {
         self
     }
 
-    /// Points usage queries at `bin` instead of the pinned binary.
+    /// Points app-server queries at `bin` instead of the pinned binary.
     #[doc(hidden)]
     #[must_use]
-    pub fn with_usage_binary(mut self, bin: PathBuf) -> Self {
-        self.usage_bin = Some(bin);
+    pub fn with_app_server_binary(mut self, bin: PathBuf) -> Self {
+        self.app_server_bin = Some(bin);
         self
     }
 
-    /// The pinned binary's host-cache path for a usage query, fetched
-    /// into the cache when missing; unsupported without the core wiring
-    /// that names the pin.
-    async fn pinned_binary(&self) -> Result<PathBuf, EngineError> {
+    /// The binary an app-server query for `op` spawns: the test
+    /// override when set, otherwise the pinned binary's host-cache
+    /// path, fetched into the cache when missing; unsupported without
+    /// the core wiring that names the pin.
+    async fn query_binary(&self, op: &str) -> Result<PathBuf, EngineError> {
+        if let Some(bin) = &self.app_server_bin {
+            return Ok(bin.clone());
+        }
         let Some(env) = &self.login else {
-            return Err(unsupported("usage"));
+            return Err(unsupported(op));
         };
         env.binaries
             .ensure("codex", &env.version, |line| {
-                tracing::debug!(line, "usage binary fetch");
+                tracing::debug!(line, "query binary fetch");
             })
             .await
             .map_err(|e| failed(error_chain(&e)))?;
@@ -268,16 +276,18 @@ impl Engine for CodexEngine {
         Ok(oauth_status(lapsed, tokens.refresh_token.as_deref()))
     }
 
-    async fn models(&self, _p: &Profile) -> Result<Vec<ModelInfo>, EngineError> {
-        Err(unsupported("models"))
+    async fn models(&self, p: &Profile) -> Result<Vec<ModelInfo>, EngineError> {
+        let bin = self.query_binary("models").await?;
+        fetch_models(&bin, &p.dir).await
     }
 
     async fn usage(&self, p: &Profile) -> Result<UsageInfo, EngineError> {
-        let bin = match &self.usage_bin {
-            Some(bin) => bin.clone(),
-            None => self.pinned_binary().await?,
-        };
-        fetch_rate_limits(&bin, &p.dir).await
+        let bin = self.query_binary("usage").await?;
+        let detail = app_server_query(&bin, &p.dir, "account/rateLimits/read", json!({})).await?;
+        Ok(UsageInfo {
+            detail,
+            fetched_at: now_unix_ms(),
+        })
     }
 
     async fn health(&self, _s: &dyn Sandbox) -> Result<HealthReport, EngineError> {
@@ -305,9 +315,10 @@ const TURN_REQ_ID: u64 = 3;
 /// The JSON-RPC id of the `turn/interrupt` request.
 const INTERRUPT_REQ_ID: u64 = 9;
 
-/// The JSON-RPC id of the `account/rateLimits/read` request; a usage
-/// query rides its own app-server process, so the id space is fresh.
-const USAGE_REQ_ID: u64 = 2;
+/// The JSON-RPC id of the single request an app-server query writes;
+/// each query rides its own app-server process, so the id space is
+/// fresh.
+const QUERY_REQ_ID: u64 = 2;
 
 /// `turn/steer` requests carry `STEER_ID_BASE + step`, so an ack maps
 /// back to the ladder step it delivered.
@@ -372,9 +383,9 @@ fn app_server_command(t: &TurnSpec) -> ExecSpec {
     }
 }
 
-/// One usage query against `codex app-server`, spawned host-side: the
-/// handshake and the `account/rateLimits/read` request are pipelined on
-/// stdin, the matching response's result is the report, passed through
+/// One request against `codex app-server`, spawned host-side: the
+/// handshake and the `method` request are pipelined on stdin, the
+/// matching response's result is the answer, passed through
 /// unnormalized. The server never exits on its own; closing stdin shuts
 /// it down, and the kill is the backstop for one that ignores the EOF.
 ///
@@ -384,7 +395,12 @@ fn app_server_command(t: &TurnSpec) -> ExecSpec {
 /// seeded with the profile's credential artifact, and a token refresh
 /// performed there is copied back into the profile. No error on this
 /// path ever quotes credential file contents.
-async fn fetch_rate_limits(bin: &Path, profile_dir: &Path) -> Result<UsageInfo, EngineError> {
+async fn app_server_query(
+    bin: &Path,
+    profile_dir: &Path,
+    method: &'static str,
+    params: Value,
+) -> Result<Value, EngineError> {
     let auth_path = profile_dir.join(AUTH_FILE);
     let seeded = match tokio::fs::read(&auth_path).await {
         Ok(bytes) => bytes,
@@ -396,24 +412,32 @@ async fn fetch_rate_limits(bin: &Path, profile_dir: &Path) -> Result<UsageInfo, 
         }
         Err(_) => return Err(failed(format!("cannot read {}", auth_path.display()))),
     };
-    // The query body runs in its own task: a usage() future dropped
+    // The query body runs in its own task: a caller's future dropped
     // mid-query must not skip the reap, the token-refresh copy-back, or
     // the home removal, so cancellation merely stops waiting for it.
-    tokio::spawn(run_rate_limits_query(bin.to_owned(), auth_path, seeded))
-        .await
-        .map_err(|_| failed("usage query task panicked"))?
+    tokio::spawn(run_app_server_query(
+        bin.to_owned(),
+        auth_path,
+        seeded,
+        method,
+        params,
+    ))
+    .await
+    .map_err(|_| failed("app-server query task panicked"))?
 }
 
-/// The query body behind [`fetch_rate_limits`]: disposable home, spawn,
+/// The query body behind [`app_server_query`]: disposable home, spawn,
 /// drive, reap, copy-back, removal.
-async fn run_rate_limits_query(
+async fn run_app_server_query(
     bin: PathBuf,
     auth_path: PathBuf,
     seeded: Vec<u8>,
-) -> Result<UsageInfo, EngineError> {
-    let home = UsageHome::create(&seeded).await?;
+    method: &'static str,
+    params: Value,
+) -> Result<Value, EngineError> {
+    let home = QueryHome::create(&seeded).await?;
     let mut command = tokio::process::Command::new(&bin);
-    for var in USAGE_ENV_STRIP {
+    for var in QUERY_ENV_STRIP {
         command.env_remove(var);
     }
     let mut child = command
@@ -427,11 +451,12 @@ async fn run_rate_limits_query(
         .map_err(|e| failed(format!("cannot spawn codex app-server: {e}")))?;
     // A timed-out drive drops its stdin handle; the EOF still reaches
     // the server, so the reap below stays short on every path.
-    let detail = match tokio::time::timeout(USAGE_TIMEOUT, drive_rate_limits(&mut child)).await {
-        Ok(result) => result,
-        Err(_) => Err(failed("usage query timed out")),
-    };
-    if tokio::time::timeout(USAGE_EXIT_GRACE, child.wait())
+    let result =
+        match tokio::time::timeout(QUERY_TIMEOUT, drive_query(&mut child, method, params)).await {
+            Ok(result) => result,
+            Err(_) => Err(failed(format!("{method} query timed out"))),
+        };
+    if tokio::time::timeout(QUERY_EXIT_GRACE, child.wait())
         .await
         .is_err()
     {
@@ -440,24 +465,22 @@ async fn run_rate_limits_query(
     }
     copy_back_credentials(&home.dir().join(AUTH_FILE), &auth_path, &seeded).await;
     home.remove().await;
-    Ok(UsageInfo {
-        detail: detail?,
-        fetched_at: now_unix_ms(),
-    })
+    result
 }
 
-/// The disposable `CODEX_HOME` one usage query runs in: an owner-only
-/// temp directory holding a mode-0600 copy of the profile's credential
-/// artifact. The graceful path removes it through [`UsageHome::remove`];
-/// a future dropped mid-flight is caught by `Drop`.
-struct UsageHome {
+/// The disposable `CODEX_HOME` one app-server query runs in: an
+/// owner-only temp directory holding a mode-0600 copy of the profile's
+/// credential artifact. The graceful path removes it through
+/// [`QueryHome::remove`]; a future dropped mid-flight is caught by
+/// `Drop`.
+struct QueryHome {
     dir: PathBuf,
     removed: bool,
 }
 
-impl UsageHome {
+impl QueryHome {
     async fn create(auth: &[u8]) -> Result<Self, EngineError> {
-        let dir = std::env::temp_dir().join(format!("ctx-usage-{}", uuid_v4()));
+        let dir = std::env::temp_dir().join(format!("ctx-query-{}", uuid_v4()));
         tokio::fs::create_dir_all(&dir)
             .await
             .map_err(|e| failed(format!("cannot create {}: {e}", dir.display())))?;
@@ -490,7 +513,7 @@ impl UsageHome {
     }
 }
 
-impl Drop for UsageHome {
+impl Drop for QueryHome {
     fn drop(&mut self) {
         // Synchronous so it survives task abort; the dir holds only the
         // credential copy and whatever state the server minted.
@@ -530,16 +553,20 @@ async fn copy_back_credentials(refreshed: &Path, profile_auth: &Path, seeded: &[
         let _ = tokio::fs::remove_file(&staging).await;
         tracing::warn!(
             profile = %profile_auth.display(),
-            "a usage query's token refresh could not be preserved"
+            "an app-server query's token refresh could not be preserved"
         );
     }
 }
 
-/// Drives the query on a spawned app-server: writes the handshake and
-/// read frames, scans stdout for the read response, and returns its
-/// result payload. Returning drops the stdin handle, which is the
-/// server's shutdown signal.
-async fn drive_rate_limits(child: &mut tokio::process::Child) -> Result<Value, EngineError> {
+/// Drives one query on a spawned app-server: writes the handshake and
+/// the `method` frame, scans stdout for the matching response, and
+/// returns its result payload. Returning drops the stdin handle, which
+/// is the server's shutdown signal.
+async fn drive_query(
+    child: &mut tokio::process::Child,
+    method: &'static str,
+    params: Value,
+) -> Result<Value, EngineError> {
     let mut stdin = child
         .stdin
         .take()
@@ -556,16 +583,16 @@ async fn drive_rate_limits(child: &mut tokio::process::Child) -> Result<Value, E
             Some(json!({"clientInfo": {"name": "ctx", "version": env!("CARGO_PKG_VERSION")}})),
         ),
         frame(None, "initialized", None),
-        frame(
-            Some(USAGE_REQ_ID),
-            "account/rateLimits/read",
-            Some(json!({}))
-        ),
+        frame(Some(QUERY_REQ_ID), method, Some(params)),
     );
-    stdin
-        .write_all(frames.as_bytes())
-        .await
-        .map_err(|e| failed(format!("codex app-server stdin failed: {e}")))?;
+    // A server that exits without reading stdin breaks the pipe before
+    // the write lands; the stdout scan below still classifies that end
+    // accurately, so only other write errors are fatal here.
+    if let Err(e) = stdin.write_all(frames.as_bytes()).await
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(failed(format!("codex app-server stdin failed: {e}")));
+    }
     let mut lines = BufReader::new(stdout).lines();
     while let Some(line) = lines
         .next_line()
@@ -594,24 +621,87 @@ async fn drive_rate_limits(child: &mut tokio::process::Child) -> Result<Value, E
                     message(&record)
                 )));
             }
-            Some(USAGE_REQ_ID) => {
+            Some(QUERY_REQ_ID) => {
                 if record.contains_key("error") {
-                    return Err(failed(format!(
-                        "rate-limit read failed: {}",
-                        message(&record)
-                    )));
+                    return Err(failed(format!("{method} failed: {}", message(&record))));
                 }
                 return record
                     .get("result")
                     .cloned()
-                    .ok_or_else(|| failed("rate-limit response carried no result"));
+                    .ok_or_else(|| failed(format!("{method} response carried no result")));
             }
             _ => {}
         }
     }
-    Err(failed(
-        "codex app-server ended before answering the rate-limit read",
-    ))
+    Err(failed(format!(
+        "codex app-server ended before answering {method}"
+    )))
+}
+
+/// Lists the account's models over `model/list`, following the
+/// endpoint's cursor pagination until `nextCursor` clears. Each page is
+/// one app-server query. The default listing already excludes hidden
+/// entries; ones that arrive anyway are dropped. Uncached: callers
+/// fetch on demand.
+async fn fetch_models(bin: &Path, profile_dir: &Path) -> Result<Vec<ModelInfo>, EngineError> {
+    let mut models = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut cursor: Option<String> = None;
+    for page_index in 1..=MODELS_MAX_PAGES {
+        let mut params = Map::new();
+        if let Some(cursor) = &cursor {
+            params.insert("cursor".to_owned(), json!(cursor));
+        }
+        let result =
+            app_server_query(bin, profile_dir, "model/list", Value::Object(params)).await?;
+        let page: ModelsPage = serde_json::from_value(result)
+            .map_err(|_| failed("model/list response is not the expected json"))?;
+        // Pages are deduplicated by id, so a server that repeats entries
+        // across pages cannot repeat them in the catalog.
+        for entry in page.data {
+            if !entry.hidden && seen.insert(entry.id.clone()) {
+                models.push(ModelInfo {
+                    id: entry.id,
+                    display_name: entry.display_name,
+                });
+            }
+        }
+        // A repeated cursor cannot be followed; return what arrived.
+        match page.next_cursor {
+            Some(next) if cursor.as_deref() != Some(next.as_str()) => {
+                if page_index == MODELS_MAX_PAGES {
+                    tracing::warn!(
+                        pages = MODELS_MAX_PAGES,
+                        "model listing hit the page cap with more reported; the catalog is truncated"
+                    );
+                    break;
+                }
+                cursor = Some(next);
+            }
+            _ => break,
+        }
+    }
+    Ok(models)
+}
+
+/// One page of the `model/list` result, reduced to the fields the
+/// listing walks; the payload carries much more per model.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelsPage {
+    data: Vec<ModelEntry>,
+    #[serde(default)]
+    next_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelEntry {
+    id: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    hidden: bool,
 }
 
 /// Which codex login command a flow runs.

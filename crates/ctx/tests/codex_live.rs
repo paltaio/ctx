@@ -286,7 +286,7 @@ async fn a_kill_mid_turn_classifies_interrupted() {
 async fn usage_answers_the_live_rate_limit_query() {
     let (state, profile_dir) = seed_state(&LiveEngine::codex()).await;
     let bin = BinaryCache::new(state.path()).binary_path("codex", CODEX_PIN);
-    let engine = CodexEngine::new().with_usage_binary(bin);
+    let engine = CodexEngine::new().with_app_server_binary(bin);
 
     let usage = engine
         .usage(&ctx::engine::Profile {
@@ -308,4 +308,27 @@ async fn usage_answers_the_live_rate_limit_query() {
         "the report carries rateLimits: {keys:?}"
     );
     eprintln!("usage ok: keys {keys:?}, fetched_at {}", usage.fetched_at);
+}
+
+#[tokio::test]
+#[ignore = "requires codex credentials on the host"]
+async fn models_answer_the_live_catalog_query() {
+    let (state, profile_dir) = seed_state(&LiveEngine::codex()).await;
+    let bin = BinaryCache::new(state.path()).binary_path("codex", CODEX_PIN);
+    let engine = CodexEngine::new().with_app_server_binary(bin);
+
+    let models = engine
+        .models(&ctx::engine::Profile {
+            name: "default".to_owned(),
+            dir: profile_dir,
+        })
+        .await
+        .expect("the model listing should answer");
+    assert!(!models.is_empty(), "the account serves at least one model");
+    assert!(
+        models.iter().any(|m| m.id == MODEL),
+        "the pinned test model is listed: {models:?}"
+    );
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    eprintln!("models ok: {ids:?}");
 }

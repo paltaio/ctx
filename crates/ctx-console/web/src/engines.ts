@@ -57,6 +57,7 @@ const ENGINE_META: Record<EngineId, EngineMeta> = {
   codex: {
     loginMethod: "device-auth",
     defaultModel: "gpt-5.4-mini",
+    liveModels: true,
     quotaWindows: codexQuotaWindows,
   },
 };
