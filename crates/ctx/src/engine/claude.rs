@@ -27,7 +27,8 @@ use super::{
     LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo, Profile,
     RateLimitSignal, Sandbox, SteerFiles, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage,
     UsageInfo, degraded, failed, line_echoes_value, now_unix_ms, oauth_status, proxy_env,
-    read_credentials_json, rfc3339_utc, run_login_scaffold, unsupported, uuid_v4,
+    read_credentials_json, remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported,
+    uuid_v4,
 };
 use crate::sandbox::{ExecHandle, SandboxError, SandboxId};
 use crate::wire::{
@@ -667,6 +668,18 @@ impl Engine for ClaudeEngine {
                 None => Err(e),
             },
         }
+    }
+
+    async fn logout(&self, p: &Profile) -> Result<(), EngineError> {
+        remove_credentials_file(&p.dir.join(CREDENTIALS_FILE)).await?;
+        // The gate's cached reading and remembered failure came from the
+        // removed credentials; drop them so a later usage read fetches
+        // fresh instead of reporting a logged-out profile's quota.
+        let key = p.dir.to_string_lossy().into_owned();
+        let mut state = self.usage_gate.inner.lock().await;
+        state.cache.remove(&key);
+        state.errors.remove(&key);
+        Ok(())
     }
 
     async fn health(&self, _s: &dyn Sandbox) -> Result<HealthReport, EngineError> {

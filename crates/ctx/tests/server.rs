@@ -16,11 +16,11 @@ use ctx::sandbox::{SandboxDriver, SandboxId, SandboxInfo, SandboxSpec};
 use ctx::server::{ServeError, Server};
 use ctx::store::{AgentMeta, FsStore, SessionMeta, Store};
 use ctx::wire::{
-    EngineHealth, EngineLogin, EngineModels, EngineStatus, ErrorCode, Event, EventFrame, Frame,
-    FrameCodec, Hello, ImageBuild, ImageFetch, Log, LoginCancel, LoginInput, ProfileList,
-    QuestionAnswer, ReqFrame, Request, ResFrame, SessionAttach, SessionCreate, SessionDelete,
-    SessionDetach, SessionList, SessionSend, SessionSetProfile, SessionState, Shutdown,
-    ToolRegister, ToolResult, ToolSpec,
+    EngineHealth, EngineLogin, EngineLogout, EngineModels, EngineStatus, ErrorCode, Event,
+    EventFrame, Frame, FrameCodec, Hello, ImageBuild, ImageFetch, Log, LoginCancel, LoginInput,
+    ProfileList, QuestionAnswer, ReqFrame, Request, ResFrame, SessionAttach, SessionCreate,
+    SessionDelete, SessionDetach, SessionList, SessionSend, SessionSetProfile, SessionState,
+    Shutdown, ToolRegister, ToolResult, ToolSpec,
 };
 use ctx::{Ctx, SessionSpec};
 use futures_util::{SinkExt, StreamExt};
@@ -1625,6 +1625,95 @@ async fn engine_models_answers_the_adapter_list_for_the_default_profile() {
         &mut client,
         "c2",
         &Request::EngineModels(EngineModels {
+            engine: "nope".into(),
+            profile: None,
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert_eq!(error_code(&res), ErrorCode::Invalid);
+}
+
+#[tokio::test]
+async fn engine_logout_discards_the_default_profiles_credentials() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    // A logged-in default profile, as a fake login flow leaves it.
+    let profile_dir = d.dir.path().join("state/profiles/fake/default");
+    std::fs::create_dir_all(&profile_dir).unwrap();
+    std::fs::write(profile_dir.join(fake::CREDENTIALS_FILE), "ok").unwrap();
+
+    // An absent profile field targets the default profile; the ok
+    // carries no data.
+    send_req(
+        &mut client,
+        "c1",
+        &Request::EngineLogout(EngineLogout {
+            engine: "fake".into(),
+            profile: None,
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "engine.logout failed: {res:?}");
+    assert!(res.data.is_none(), "unexpected data: {res:?}");
+    assert!(!profile_dir.join(fake::CREDENTIALS_FILE).exists());
+
+    // The credentials are gone, so the profile reads unauthenticated.
+    send_req(
+        &mut client,
+        "c2",
+        &Request::EngineStatus(EngineStatus {
+            engine: "fake".into(),
+            profile: Some("default".into()),
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "engine.status failed: {res:?}");
+    assert_eq!(
+        res.data.unwrap(),
+        json!({"engine": "fake", "profiles": [{"name": "default", "status": "unauthenticated"}]})
+    );
+
+    // Logging out the logged-out profile stays ok.
+    send_req(
+        &mut client,
+        "c3",
+        &Request::EngineLogout(EngineLogout {
+            engine: "fake".into(),
+            profile: None,
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "repeated engine.logout failed: {res:?}");
+}
+
+#[tokio::test]
+async fn engine_logout_is_a_no_op_on_a_missing_profile_and_invalid_on_an_unknown_engine() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    send_req(
+        &mut client,
+        "c1",
+        &Request::EngineLogout(EngineLogout {
+            engine: "fake".into(),
+            profile: Some("ghost".into()),
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "engine.logout failed: {res:?}");
+
+    send_req(
+        &mut client,
+        "c2",
+        &Request::EngineLogout(EngineLogout {
             engine: "nope".into(),
             profile: None,
         }),

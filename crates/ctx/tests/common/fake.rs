@@ -239,6 +239,10 @@ impl Engine for ScriptEngine {
         Ok(UsageInfo::default())
     }
 
+    async fn logout(&self, _p: &Profile) -> Result<(), EngineError> {
+        Ok(())
+    }
+
     async fn health(&self, _s: &dyn Sandbox) -> Result<HealthReport, EngineError> {
         Ok(HealthReport {
             ok: true,

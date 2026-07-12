@@ -35,7 +35,7 @@ use super::{
     LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo, Profile,
     Sandbox, SessionFile, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
     degraded, failed, line_echoes_value, now_unix_ms, oauth_status, proxy_env,
-    read_credentials_json, run_login_scaffold, unsupported, uuid_v4,
+    read_credentials_json, remove_credentials_file, run_login_scaffold, unsupported, uuid_v4,
 };
 use crate::sandbox::{ExecHandle, SandboxError, SandboxId};
 use crate::wire::{AgentReasoning, AgentText, Event, Log, ToolFinished, ToolStarted, error_chain};
@@ -288,6 +288,10 @@ impl Engine for CodexEngine {
             detail,
             fetched_at: now_unix_ms(),
         })
+    }
+
+    async fn logout(&self, p: &Profile) -> Result<(), EngineError> {
+        remove_credentials_file(&p.dir.join(AUTH_FILE)).await
     }
 
     async fn health(&self, _s: &dyn Sandbox) -> Result<HealthReport, EngineError> {

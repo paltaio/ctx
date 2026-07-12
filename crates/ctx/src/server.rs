@@ -29,14 +29,14 @@ use crate::profiles::{self, ProfileError};
 use crate::session::SessionError;
 use crate::store::{Store, StoreError};
 use crate::wire::{
-    EngineBinaryStatus, EngineLogin, EngineLoginOk, EngineModels, EngineModelsOk, EngineStatus,
-    EngineStatusOk, EngineUsage, EngineUsageOk, ErrorCode, Event, EventFrame, FetchedBinary, Frame,
-    FrameCodec, FrameReader, FrameWriter, FramingError, Hello, HelloOk, ImageFetch, ImageFetchOk,
-    ImageReport, ImageStatusOk, LoginCancel, LoginDone, LoginInput, LoginPrompt, ModelSummary,
-    PROTO_VERSION, ProfileAuth, ProfileAuthState, ProfileListOk, ProfileSummary, ReqFrame, Request,
-    ResFrame, SessionAttach, SessionAttachOk, SessionBroken, SessionCreateOk, SessionListOk,
-    SessionRun, SessionSend, SessionSetProfile, SessionState, SessionSummary, ToolSpec,
-    error_chain,
+    EngineBinaryStatus, EngineLogin, EngineLoginOk, EngineLogout, EngineModels, EngineModelsOk,
+    EngineStatus, EngineStatusOk, EngineUsage, EngineUsageOk, ErrorCode, Event, EventFrame,
+    FetchedBinary, Frame, FrameCodec, FrameReader, FrameWriter, FramingError, Hello, HelloOk,
+    ImageFetch, ImageFetchOk, ImageReport, ImageStatusOk, LoginCancel, LoginDone, LoginInput,
+    LoginPrompt, ModelSummary, PROTO_VERSION, ProfileAuth, ProfileAuthState, ProfileListOk,
+    ProfileSummary, ReqFrame, Request, ResFrame, SessionAttach, SessionAttachOk, SessionBroken,
+    SessionCreateOk, SessionListOk, SessionRun, SessionSend, SessionSetProfile, SessionState,
+    SessionSummary, ToolSpec, error_chain,
 };
 
 mod hub;
@@ -771,9 +771,9 @@ impl Server {
             Request::EngineStatus(status) => engine_status_res(core, id, status).await,
             Request::EngineModels(models) => engine_models_res(core, id, models).await,
             Request::EngineUsage(usage) => engine_usage_res(core, id, usage).await,
-            // The remaining engine management family (logout, health)
-            // has no host-side implementation yet; the server answers
-            // each with unsupported.
+            Request::EngineLogout(logout) => engine_logout_res(core, id, logout).await,
+            // engine.health has no host-side implementation yet; the
+            // server answers it with unsupported.
             _ => ResFrame::error(id, ErrorCode::Unsupported, "not implemented"),
         }
     }
@@ -1360,8 +1360,8 @@ async fn engine_status_res(core: &Ctx, id: &str, status: EngineStatus) -> ResFra
     )
 }
 
-/// The profile inspected when `engine.models` or `engine.usage` names
-/// none.
+/// The profile targeted when `engine.models`, `engine.usage`, or
+/// `engine.logout` names none.
 const DEFAULT_PROFILE: &str = "default";
 
 async fn engine_models_res(core: &Ctx, id: &str, models: EngineModels) -> ResFrame {
@@ -1401,6 +1401,20 @@ async fn engine_usage_res(core: &Ctx, id: &str, usage: EngineUsage) -> ResFrame 
                 fetched_at: info.fetched_at,
             },
         ),
+        // Invalid to match engine.status's unknown-engine answer.
+        Err(CtxError::Session(SessionError::UnknownEngine { engine })) => {
+            ResFrame::error(id, ErrorCode::Invalid, format!("unknown engine {engine}"))
+        }
+        Err(e) => ctx_res(id, &e),
+    }
+}
+
+/// Answers `engine.logout` with the adapter's host-side credential
+/// removal; a profile already logged out answers ok all the same.
+async fn engine_logout_res(core: &Ctx, id: &str, logout: EngineLogout) -> ResFrame {
+    let profile = logout.profile.as_deref().unwrap_or(DEFAULT_PROFILE);
+    match core.engine_logout(&logout.engine, profile).await {
+        Ok(()) => ResFrame::ok_empty(id),
         // Invalid to match engine.status's unknown-engine answer.
         Err(CtxError::Session(SessionError::UnknownEngine { engine })) => {
             ResFrame::error(id, ErrorCode::Invalid, format!("unknown engine {engine}"))

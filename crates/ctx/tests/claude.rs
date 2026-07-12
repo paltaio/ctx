@@ -760,6 +760,58 @@ async fn auth_status_reads_only_the_oauth_expiry() {
 }
 
 #[tokio::test]
+async fn logout_removes_the_credentials_and_status_reads_unauthenticated() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = ClaudeEngine::new();
+    let profile = profile_in(dir.path());
+    let path = dir.path().join(".credentials.json");
+    fs::write(
+        &path,
+        r#"{"claudeAiOauth": {"accessToken": "x", "refreshToken": "r"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        ctx::engine::AuthStatus::Authenticated
+    );
+
+    engine.logout(&profile).await.unwrap();
+    assert!(!path.exists(), "the credentials file survived logout");
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        ctx::engine::AuthStatus::Unauthenticated
+    );
+
+    // Logging out the logged-out profile stays ok.
+    engine.logout(&profile).await.unwrap();
+}
+
+#[tokio::test]
+async fn logout_drops_the_cached_usage_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join(".credentials.json"),
+        r#"{"claudeAiOauth": {"accessToken": "tok-abc"}}"#,
+    )
+    .unwrap();
+    let (port, heads) = common_http::recording_origin("200 OK", r#"{"five_hour":{}}"#).await;
+    let engine =
+        ClaudeEngine::new().with_usage_url(format!("http://127.0.0.1:{port}/api/oauth/usage"));
+    let profile = profile_in(dir.path());
+
+    // Prime the cache with a good reading.
+    engine.usage(&profile).await.unwrap();
+
+    // Logout drops the cached reading with the credentials: the next
+    // read reaches for the removed token and errs instead of serving
+    // the logged-out profile's quota.
+    engine.logout(&profile).await.unwrap();
+    let err = engine.usage(&profile).await.unwrap_err().to_string();
+    assert!(err.contains("log the profile in"), "{err}");
+    assert_eq!(heads.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn usage_sends_the_profile_token_and_passes_the_payload_through() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(

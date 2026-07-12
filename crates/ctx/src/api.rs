@@ -917,6 +917,26 @@ impl Ctx {
         let profile = profiles::profile(self.state_dir(), engine, profile)?;
         Ok(adapter.models(&profile).await?)
     }
+
+    /// Removes one profile's credential artifacts host-side, leaving
+    /// the rest of the profile intact. Idempotent: a missing profile or
+    /// one with no credentials is an ok no-op. Removal is local only;
+    /// the provider token is not revoked, and the engine's status for
+    /// the profile reads unauthenticated afterward.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown engine or invalid profile name,
+    /// or when a credential artifact cannot be removed.
+    pub async fn engine_logout(&self, engine: &str, profile: &str) -> Result<(), CtxError> {
+        let adapter = self.manager().engine(engine).ok_or(CtxError::Session(
+            SessionError::UnknownEngine {
+                engine: engine.to_owned(),
+            },
+        ))?;
+        let profile = profiles::profile(self.state_dir(), engine, profile)?;
+        Ok(adapter.logout(&profile).await?)
+    }
 }
 
 /// A handle to one session. Cloning is cheap; every clone drives the same

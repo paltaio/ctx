@@ -164,6 +164,16 @@ pub trait Engine: Send + Sync {
     /// Returns an error when the engine cannot be queried.
     async fn usage(&self, p: &Profile) -> Result<UsageInfo, EngineError>;
 
+    /// Removes a profile's credential artifacts, leaving the rest of
+    /// the profile intact. Idempotent: a profile with no credentials,
+    /// or no directory at all, is an ok no-op. Removal is local only;
+    /// the provider token is not revoked.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a credential artifact cannot be removed.
+    async fn logout(&self, p: &Profile) -> Result<(), EngineError>;
+
     /// Checks the engine end to end against a sandbox.
     ///
     /// # Errors
@@ -747,6 +757,16 @@ pub(crate) async fn read_credentials_json<T: DeserializeOwned>(
         Err(_) => Err(EngineError::Failed {
             message: format!("{} is not valid json", path.display()),
         }),
+    }
+}
+
+/// Removes a credential file; a file already absent is a success, so
+/// logout stays idempotent.
+pub(crate) async fn remove_credentials_file(path: &Path) -> Result<(), EngineError> {
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(failed(format!("cannot remove {}: {e}", path.display()))),
     }
 }
 

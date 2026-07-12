@@ -1138,6 +1138,29 @@ async fn auth_status_reports_an_api_key_as_authenticated() {
     );
 }
 
+#[tokio::test]
+async fn logout_removes_the_auth_file_and_status_reads_unauthenticated() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = CodexEngine::new();
+    let profile = profile_in(dir.path());
+    let path = dir.path().join("auth.json");
+    fs::write(&path, r#"{"OPENAI_API_KEY": "sk-synthetic"}"#).unwrap();
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        AuthStatus::Authenticated
+    );
+
+    engine.logout(&profile).await.unwrap();
+    assert!(!path.exists(), "the auth file survived logout");
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        AuthStatus::Unauthenticated
+    );
+
+    // Logging out the logged-out profile stays ok.
+    engine.logout(&profile).await.unwrap();
+}
+
 /// A scripted `login --device-auth`: ANSI-colored banner, verification
 /// URL and one-time code, immediate approval, clean exit.
 const DEVICE_SCRIPT_OK: &str = "\u{1b}[1mSign in to ChatGPT\u{1b}[0m\n\

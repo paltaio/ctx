@@ -31,7 +31,8 @@
 //! succeeds only on the armed code, writing [`CREDENTIALS_FILE`] into
 //! the profile; a cancelled flow writes [`CANCELLED_FILE`] instead.
 //! Without an armed code, login is unsupported. `auth_status` reports
-//! the profile authenticated iff [`CREDENTIALS_FILE`] exists.
+//! the profile authenticated iff [`CREDENTIALS_FILE`] exists, and
+//! `logout` removes that file.
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -39,7 +40,7 @@ use serde_json::Value;
 use super::{
     AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx, LoginFlow,
     LoginPromptDetail, ModelInfo, Profile, Sandbox, TurnOutcome, TurnParser, TurnSpec, UsageInfo,
-    degraded,
+    degraded, remove_credentials_file,
 };
 use crate::wire::Event;
 
@@ -183,6 +184,10 @@ impl Engine for FakeEngine {
 
     async fn usage(&self, _p: &Profile) -> Result<UsageInfo, EngineError> {
         Ok(UsageInfo::default())
+    }
+
+    async fn logout(&self, p: &Profile) -> Result<(), EngineError> {
+        remove_credentials_file(&p.dir.join(CREDENTIALS_FILE)).await
     }
 
     async fn health(&self, _s: &dyn Sandbox) -> Result<HealthReport, EngineError> {
