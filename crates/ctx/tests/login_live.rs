@@ -12,6 +12,13 @@
 //! the URL and approve within the code's 15-minute lifetime. Run it
 //! alone, unbuffered so the prompt is visible as it arrives:
 //! `cargo test -p ctx --test login_live b_live -- --ignored --nocapture --test-threads 1`
+//!
+//! The claude exchange test drives the same flow as the first test past
+//! the prompt: it submits a bogus code, the CLI's token exchange is
+//! rejected upstream, and the flow settles as a failure with no
+//! credentials written. It needs the docker daemon but no human and no
+//! credentials:
+//! `cargo test -p ctx --test login_live c_live -- --ignored --test-threads 1`
 
 #![expect(clippy::unwrap_used, clippy::panic, reason = "tests fail loudly")]
 #![expect(
@@ -26,7 +33,7 @@ use std::time::Duration;
 use ctx::egress::proxy::EgressProxy;
 use ctx::engine::claude::ClaudeEngine;
 use ctx::engine::codex::CodexEngine;
-use ctx::engine::{AuthStatus, Engine, LoginCtx, LoginEnv, LoginInputs, LoginSink};
+use ctx::engine::{AuthStatus, Engine, EngineError, LoginCtx, LoginEnv, LoginInputs, LoginSink};
 use ctx::image::cache::{BinaryCache, CLAUDE_PIN, CODEX_PIN};
 use ctx::profiles;
 use ctx::sandbox::{DockerDriver, SandboxDriver};
@@ -103,6 +110,85 @@ async fn a_live_login_prompts_a_claude_url_and_cancel_removes_the_sandbox() {
     cancel.cancel();
     let result = timeout(WAIT, task).await.expect("timely teardown").unwrap();
     assert!(result.is_err(), "a cancelled login does not succeed");
+
+    let leftovers = driver.list("ctx.login=claude").await.unwrap();
+    assert!(
+        leftovers.is_empty(),
+        "login sandboxes leaked: {leftovers:?}"
+    );
+    let run_dirs = std::fs::read_dir(state.path().join("login")).map(Iterator::count);
+    assert_eq!(run_dirs.unwrap_or(0), 0, "login run dirs leaked");
+    proxy.shutdown();
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon"]
+async fn c_live_claude_rejected_code_fails_the_login_without_credentials() {
+    build_test_image().await;
+    let state = tempfile::tempdir().unwrap();
+    seed_engine_cache(state.path(), "claude", CLAUDE_PIN).await;
+    let profile = profiles::ensure(state.path(), "claude", "default").unwrap();
+
+    let driver: Arc<dyn SandboxDriver> =
+        Arc::new(DockerDriver::connect().expect("the daemon endpoint should parse"));
+    let proxy = Arc::new(EgressProxy::new());
+    let engine = ClaudeEngine::new().with_login(LoginEnv {
+        driver: Arc::clone(&driver),
+        image: TEST_TAG.to_owned(),
+        binaries: Arc::new(BinaryCache::new(state.path())),
+        version: CLAUDE_PIN.to_owned(),
+        proxy: Arc::clone(&proxy),
+        state_dir: state.path().to_owned(),
+    });
+
+    let (prompt_tx, mut prompts) = mpsc::channel(4);
+    let (input_tx, input_rx) = mpsc::channel(4);
+    let flow = engine
+        .login(LoginCtx {
+            profile: &profile,
+            method: "oauth",
+            cancel: CancellationToken::new(),
+            events: LoginSink::new(prompt_tx),
+            input: LoginInputs::new(input_rx),
+        })
+        .await
+        .expect("the login flow should start");
+    let task = tokio::spawn(flow.task);
+
+    let prompt = timeout(WAIT, prompts.recv())
+        .await
+        .expect("a prompt in time")
+        .expect("a prompt");
+    let url = prompt.url.expect("the prompt carries the login url");
+    assert!(url.contains("claude.com"), "unexpected login url: {url}");
+
+    input_tx
+        .send("bogus-test-code-1234567890#deadbeef".to_owned())
+        .await
+        .expect("the flow accepts the pasted code");
+
+    let result = timeout(WAIT, task).await.expect("a timely settle").unwrap();
+    let Err(EngineError::Failed { message }) = result else {
+        panic!("expected a failed login, got {result:?}");
+    };
+    assert!(
+        message.contains("claude login failed (exit 1)"),
+        "detail: {message}"
+    );
+    assert!(
+        !message.contains("bogus-test-code"),
+        "the pasted code leaked into the detail"
+    );
+
+    assert!(
+        !profile.dir.join(".credentials.json").exists(),
+        "a failed login must not write credentials"
+    );
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        AuthStatus::Unauthenticated,
+        "the profile stays unauthenticated"
+    );
 
     let leftovers = driver.list("ctx.login=claude").await.unwrap();
     assert!(
