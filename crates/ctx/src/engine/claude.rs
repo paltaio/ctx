@@ -73,6 +73,13 @@ const URL_MARKER: &str = "If the browser didn't open, visit: ";
 /// What the operator is told alongside each login URL.
 const LOGIN_INSTRUCTIONS: &str = "Open the link, authorize, then paste the code below.";
 
+/// Bounds engine silence during a login flow, but only while the flow is
+/// not waiting for operator input: a process that produces no output and
+/// does not exit within this window is killed and the flow fails.
+/// Waiting on the human (a relayed prompt with no code yet) stays
+/// unbounded; cancellation remains the caller's out.
+const LOGIN_SILENCE_TIMEOUT: Duration = Duration::from_mins(2);
+
 /// The provider's OAuth usage endpoint: the quota source behind the
 /// CLI's own `/usage` screen. Undocumented; community-mapped and may
 /// change without notice, so callers get the payload unnormalized.
@@ -741,7 +748,9 @@ pub async fn run_login_flow(
 
 /// Runs the interactive login process and judges its end: exit 0 with
 /// the credential file present is success, anything else fails with
-/// the last code-free output line as detail.
+/// the last code-free output line as detail. A process silent past
+/// [`LOGIN_SILENCE_TIMEOUT`] while output is owed is killed and fails
+/// the flow.
 async fn login_exec(
     env: &LoginEnv,
     id: &SandboxId,
@@ -763,9 +772,19 @@ async fn login_exec(
         .exec(id, &spec)
         .await
         .map_err(|e| failed(error_chain(&e)))?;
-    let outcome = drive_login_io(handle.as_mut(), events, input, cancel)
+    let outcome = match drive_login_io(handle.as_mut(), events, input, cancel)
         .await
-        .map_err(|e| failed(error_chain(&e)))?;
+        .map_err(|e| failed(error_chain(&e)))?
+    {
+        LoginIoEnd::Process(outcome) => outcome,
+        LoginIoEnd::SilenceTimeout => {
+            handle.kill().await;
+            return Err(failed(format!(
+                "claude login stalled: no engine output for {}s; the process was killed",
+                LOGIN_SILENCE_TIMEOUT.as_secs()
+            )));
+        }
+    };
     let Some(code) = outcome.exit else {
         handle.kill().await;
         return Err(failed("login cancelled"));
@@ -783,48 +802,64 @@ async fn login_exec(
     Err(failed(message))
 }
 
+/// How the login io loop ended: the process spoke for itself, or the
+/// silence deadline fired while the engine owed output.
+enum LoginIoEnd {
+    Process(LoginIoOutcome),
+    SilenceTimeout,
+}
+
 /// Drives the login byte streams: scrapes each URL marker line into an
 /// operator prompt, writes each pasted value to the process, and ends
-/// at process EOF or cancellation. Pasted values never appear in the
-/// reported line.
+/// at process EOF, cancellation, or the silence deadline. Pasted values
+/// never appear in the reported line. The deadline arms whenever the
+/// engine owes output - before the first prompt and after each pasted
+/// value - and every received chunk resets it; a prompt waiting for its
+/// code disarms it.
 async fn drive_login_io(
     handle: &mut dyn ExecHandle,
     events: &LoginSink,
     input: &mut LoginInputs,
     cancel: &CancellationToken,
-) -> Result<LoginIoOutcome, SandboxError> {
+) -> Result<LoginIoEnd, SandboxError> {
     let mut buf: Vec<u8> = Vec::new();
     let mut last_line = None;
     let mut submitted: Vec<String> = Vec::new();
     let mut awaiting = false;
+    let mut deadline = tokio::time::Instant::now() + LOGIN_SILENCE_TIMEOUT;
     loop {
         let step = tokio::select! {
             () = cancel.cancelled() => IoStep::Cancelled,
             value = input.recv(), if awaiting => IoStep::Input(value),
             chunk = handle.next_chunk() => IoStep::Chunk(chunk?),
+            () = tokio::time::sleep_until(deadline), if !awaiting => {
+                return Ok(LoginIoEnd::SilenceTimeout);
+            }
         };
         match step {
             // A closed input feed means the caller is gone; that is a
             // cancellation in all but name.
             IoStep::Cancelled | IoStep::Input(None) => {
-                return Ok(LoginIoOutcome {
+                return Ok(LoginIoEnd::Process(LoginIoOutcome {
                     exit: None,
                     last_line,
-                });
+                }));
             }
             IoStep::Input(Some(code)) => {
                 handle.write_stdin(format!("{code}\n").as_bytes()).await?;
                 submitted.push(code);
                 awaiting = false;
+                deadline = tokio::time::Instant::now() + LOGIN_SILENCE_TIMEOUT;
             }
             IoStep::Chunk(None) => {
                 let exit = handle.wait().await?;
-                return Ok(LoginIoOutcome {
+                return Ok(LoginIoEnd::Process(LoginIoOutcome {
                     exit: Some(exit),
                     last_line,
-                });
+                }));
             }
             IoStep::Chunk(Some(chunk)) => {
+                deadline = tokio::time::Instant::now() + LOGIN_SILENCE_TIMEOUT;
                 buf.extend_from_slice(&chunk.bytes);
                 while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
                     let line: Vec<u8> = buf.drain(..=pos).collect();
@@ -1403,7 +1438,16 @@ pub fn is_uuid(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tokio::sync::mpsc;
+
     use super::*;
+    use crate::egress::proxy::EgressProxy;
+    use crate::image::cache::BinaryCache;
+    use crate::sandbox::{ExecChunk, ExecStream, SandboxDriver, SandboxInfo, SandboxSpec};
 
     #[test]
     fn init_line_publishes_the_cli_version() {
@@ -1422,5 +1466,200 @@ mod tests {
         let mut parser = engine.parser();
         parser.feed_line(r#"{"type":"system","subtype":"init","model":"haiku"}"#);
         assert!(engine.cli_version.lock().expect("version lock").is_none());
+    }
+
+    /// A scripted login exec for paused-time tests: plays each chunk
+    /// after its gap, then either ends the stream (exit 0) or stays
+    /// silent forever.
+    struct ScriptedLoginExec {
+        chunks: VecDeque<(Duration, &'static str)>,
+        eof_after_script: bool,
+        killed: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl ExecHandle for ScriptedLoginExec {
+        async fn next_chunk(&mut self) -> Result<Option<ExecChunk>, SandboxError> {
+            let Some((gap, text)) = self.chunks.pop_front() else {
+                if self.eof_after_script {
+                    return Ok(None);
+                }
+                return std::future::pending().await;
+            };
+            tokio::time::sleep(gap).await;
+            Ok(Some(ExecChunk {
+                stream: ExecStream::Stdout,
+                bytes: text.as_bytes().to_vec(),
+            }))
+        }
+
+        async fn write_stdin(&mut self, _bytes: &[u8]) -> Result<(), SandboxError> {
+            Ok(())
+        }
+
+        async fn wait(&mut self) -> Result<i64, SandboxError> {
+            Ok(0)
+        }
+
+        async fn kill(&mut self) {
+            self.killed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A driver handing out one prepared exec handle.
+    struct OneExecDriver {
+        handle: std::sync::Mutex<Option<Box<dyn ExecHandle>>>,
+    }
+
+    #[async_trait]
+    impl SandboxDriver for OneExecDriver {
+        async fn create(&self, _spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
+            Ok(SandboxId::new("sb1"))
+        }
+
+        async fn exec(
+            &self,
+            _id: &SandboxId,
+            _e: &ExecSpec,
+        ) -> Result<Box<dyn ExecHandle>, SandboxError> {
+            Ok(self
+                .handle
+                .lock()
+                .expect("driver lock")
+                .take()
+                .expect("one exec per driver"))
+        }
+
+        async fn destroy(&self, _id: &SandboxId) -> Result<(), SandboxError> {
+            Ok(())
+        }
+
+        async fn list(&self, _label_filter: &str) -> Result<Vec<SandboxInfo>, SandboxError> {
+            Ok(Vec::new())
+        }
+    }
+
+    const TEST_URL_LINE: &str = "If the browser didn't open, visit: https://claude.com/oauth/1\n";
+
+    fn test_login_env(driver: Arc<dyn SandboxDriver>) -> LoginEnv {
+        LoginEnv {
+            driver,
+            image: "ctx-sandbox:test".to_owned(),
+            binaries: Arc::new(BinaryCache::new("/nonexistent")),
+            version: "0".to_owned(),
+            proxy: Arc::new(EgressProxy::new()),
+            state_dir: PathBuf::from("/nonexistent"),
+        }
+    }
+
+    struct LoginChannels {
+        prompts: mpsc::Receiver<LoginPromptDetail>,
+        sink: LoginSink,
+        input_tx: mpsc::Sender<String>,
+        inputs: LoginInputs,
+        cancel: CancellationToken,
+    }
+
+    fn login_channels() -> LoginChannels {
+        let (prompt_tx, prompts) = mpsc::channel(4);
+        let (input_tx, input_rx) = mpsc::channel(4);
+        LoginChannels {
+            prompts,
+            sink: LoginSink::new(prompt_tx),
+            input_tx,
+            inputs: LoginInputs::new(input_rx),
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_login_exchange_times_out_and_kills_the_process() {
+        let killed = Arc::new(AtomicBool::new(false));
+        let handle = ScriptedLoginExec {
+            chunks: VecDeque::from([(Duration::ZERO, TEST_URL_LINE)]),
+            eof_after_script: false,
+            killed: Arc::clone(&killed),
+        };
+        let env = test_login_env(Arc::new(OneExecDriver {
+            handle: std::sync::Mutex::new(Some(Box::new(handle))),
+        }));
+        let mut ch = login_channels();
+        let sandbox = SandboxId::new("sb1");
+        let started = tokio::time::Instant::now();
+
+        let flow = login_exec(
+            &env,
+            &sandbox,
+            Path::new("/nonexistent"),
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        );
+        let feeder = async {
+            let prompt = ch.prompts.recv().await.expect("a prompt");
+            assert_eq!(prompt.url.as_deref(), Some("https://claude.com/oauth/1"));
+            ch.input_tx
+                .send("the-code".to_owned())
+                .await
+                .expect("the code should send");
+        };
+        let (result, ()) = tokio::join!(flow, feeder);
+
+        let message = error_message(&result.expect_err("the stalled exchange should fail"));
+        assert!(message.contains("120s"), "{message}");
+        assert!(message.contains("killed"), "{message}");
+        assert!(!message.contains("cancelled"), "{message}");
+        assert!(killed.load(Ordering::SeqCst), "the process was not killed");
+        assert!(started.elapsed() >= LOGIN_SILENCE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn steady_chunks_within_the_window_reset_the_silence_deadline() {
+        let mut handle = ScriptedLoginExec {
+            chunks: VecDeque::from([
+                (Duration::ZERO, "warming up\n"),
+                (Duration::from_secs(100), "still going\n"),
+                (Duration::from_secs(100), "nearly there\n"),
+                (Duration::from_secs(100), "one more\n"),
+            ]),
+            eof_after_script: true,
+            killed: Arc::new(AtomicBool::new(false)),
+        };
+        let mut ch = login_channels();
+
+        let end = drive_login_io(&mut handle, &ch.sink, &mut ch.inputs, &ch.cancel)
+            .await
+            .expect("the io loop should end cleanly");
+
+        assert!(matches!(
+            end,
+            LoginIoEnd::Process(LoginIoOutcome { exit: Some(0), .. })
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn awaiting_a_pasted_code_is_never_bounded() {
+        let mut handle = ScriptedLoginExec {
+            chunks: VecDeque::from([(Duration::ZERO, TEST_URL_LINE)]),
+            eof_after_script: false,
+            killed: Arc::new(AtomicBool::new(false)),
+        };
+        let mut ch = login_channels();
+
+        let flow = drive_login_io(&mut handle, &ch.sink, &mut ch.inputs, &ch.cancel);
+        tokio::pin!(flow);
+        let early = tokio::select! {
+            end = flow.as_mut() => Some(end),
+            () = tokio::time::sleep(LOGIN_SILENCE_TIMEOUT * 10) => None,
+        };
+        assert!(early.is_none(), "the flow ended while awaiting the code");
+        assert!(ch.prompts.recv().await.is_some(), "no prompt was relayed");
+
+        ch.cancel.cancel();
+        let end = flow.await.expect("the io loop should end cleanly");
+        assert!(matches!(
+            end,
+            LoginIoEnd::Process(LoginIoOutcome { exit: None, .. })
+        ));
     }
 }
