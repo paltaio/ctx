@@ -75,10 +75,23 @@ const LOGIN_INSTRUCTIONS: &str = "Open the link, authorize, then paste the code 
 
 /// Bounds engine silence during a login flow, but only while the flow is
 /// not waiting for operator input: a process that produces no output and
-/// does not exit within this window is killed and the flow fails.
-/// Waiting on the human (a relayed prompt with no code yet) stays
-/// unbounded; cancellation remains the caller's out.
+/// does not exit within this window is killed, and the flow fails unless
+/// a submitted code has landed a fresh credential artifact. Waiting on
+/// the human (a relayed prompt with no code yet) stays unbounded;
+/// cancellation remains the caller's out.
 const LOGIN_SILENCE_TIMEOUT: Duration = Duration::from_mins(2);
+
+/// How long a login process may keep running after a fresh credential
+/// artifact appears: one that lingers past this window is killed and the
+/// flow succeeds on the artifact alone. The CLI's first run on an empty
+/// profile performs unbounded post-auth setup after writing the
+/// credentials, so the artifact appearing, not the exit, is the flow's
+/// verdict.
+const LOGIN_EXIT_GRACE: Duration = Duration::from_secs(20);
+
+/// How often the login io loop checks for a fresh credential artifact
+/// while a submitted code awaits the process's verdict.
+const LOGIN_CREDENTIAL_POLL: Duration = Duration::from_millis(500);
 
 /// The provider's OAuth usage endpoint: the quota source behind the
 /// CLI's own `/usage` screen. Undocumented; community-mapped and may
@@ -746,11 +759,18 @@ pub async fn run_login_flow(
     .await
 }
 
-/// Runs the interactive login process and judges its end: exit 0 with
-/// the credential file present is success, anything else fails with
-/// the last code-free output line as detail. A process silent past
-/// [`LOGIN_SILENCE_TIMEOUT`] while output is owed is killed and fails
-/// the flow.
+/// Runs the interactive login process and judges its end against a
+/// snapshot of the credential artifact taken before the exec starts: a
+/// fresh artifact - one that appeared or was rewritten since the
+/// snapshot - after a submitted code is success on every path,
+/// regardless of how the process exits. Without one, an exit is judged
+/// by its code (0 with the artifact present succeeds, anything else
+/// fails with the last code-free output line as detail). A process that
+/// lingers past [`LOGIN_EXIT_GRACE`] after a fresh artifact appears is
+/// killed and the flow succeeds on the artifact. A process silent past
+/// [`LOGIN_SILENCE_TIMEOUT`] while output is owed is killed; that too
+/// settles as success on a fresh artifact after a submitted code, and
+/// fails the flow otherwise.
 async fn login_exec(
     env: &LoginEnv,
     id: &SandboxId,
@@ -759,6 +779,8 @@ async fn login_exec(
     input: &mut LoginInputs,
     cancel: &CancellationToken,
 ) -> Result<Option<String>, EngineError> {
+    let credentials = profile_dir.join(CREDENTIALS_FILE);
+    let snapshot = credentials_mtime(&credentials).await;
     let spec = ExecSpec::Sandbox {
         argv: [BIN, "auth", "login"].map(str::to_owned).to_vec(),
         env: claude_env(),
@@ -772,13 +794,30 @@ async fn login_exec(
         .exec(id, &spec)
         .await
         .map_err(|e| failed(error_chain(&e)))?;
-    let outcome = match drive_login_io(handle.as_mut(), events, input, cancel)
-        .await
-        .map_err(|e| failed(error_chain(&e)))?
+    let (outcome, code_submitted) = match drive_login_io(
+        handle.as_mut(),
+        &credentials,
+        snapshot,
+        events,
+        input,
+        cancel,
+    )
+    .await
+    .map_err(|e| failed(error_chain(&e)))?
     {
-        LoginIoEnd::Process(outcome) => outcome,
-        LoginIoEnd::SilenceTimeout => {
+        LoginIoEnd::Process {
+            outcome,
+            code_submitted,
+        } => (outcome, code_submitted),
+        LoginIoEnd::CredentialsSettled => {
             handle.kill().await;
+            return Ok(None);
+        }
+        LoginIoEnd::SilenceTimeout { code_submitted } => {
+            handle.kill().await;
+            if code_submitted && credentials_fresh(&credentials, snapshot).await {
+                return Ok(None);
+            }
             return Err(failed(format!(
                 "claude login stalled: no engine output for {}s; the process was killed",
                 LOGIN_SILENCE_TIMEOUT.as_secs()
@@ -789,9 +828,10 @@ async fn login_exec(
         handle.kill().await;
         return Err(failed("login cancelled"));
     };
-    let authenticated = tokio::fs::try_exists(profile_dir.join(CREDENTIALS_FILE))
-        .await
-        .unwrap_or(false);
+    if code_submitted && credentials_fresh(&credentials, snapshot).await {
+        return Ok(None);
+    }
+    let authenticated = tokio::fs::try_exists(&credentials).await.unwrap_or(false);
     if code == 0 && authenticated {
         return Ok(None);
     }
@@ -802,22 +842,39 @@ async fn login_exec(
     Err(failed(message))
 }
 
-/// How the login io loop ended: the process spoke for itself, or the
-/// silence deadline fired while the engine owed output.
+/// How the login io loop ended: the process spoke for itself, the exit
+/// grace lapsed after a fresh credential artifact, or the silence
+/// deadline fired while the engine owed output. The unsettled ends
+/// carry whether a code was submitted; the caller pairs that with
+/// artifact freshness to judge them.
 enum LoginIoEnd {
-    Process(LoginIoOutcome),
-    SilenceTimeout,
+    Process {
+        outcome: LoginIoOutcome,
+        code_submitted: bool,
+    },
+    CredentialsSettled,
+    SilenceTimeout {
+        code_submitted: bool,
+    },
 }
 
 /// Drives the login byte streams: scrapes each URL marker line into an
 /// operator prompt, writes each pasted value to the process, and ends
-/// at process EOF, cancellation, or the silence deadline. Pasted values
-/// never appear in the reported line. The deadline arms whenever the
-/// engine owes output - before the first prompt and after each pasted
-/// value - and every received chunk resets it; a prompt waiting for its
-/// code disarms it.
+/// at process EOF, cancellation, the exit grace, or the silence
+/// deadline. Pasted values never appear in the reported line. The
+/// silence deadline arms whenever the engine owes output - before the
+/// first prompt and after each pasted value - and every received chunk
+/// resets it; a prompt waiting for its code disarms it. Once a code has
+/// been submitted the loop also polls for a fresh credential artifact
+/// at `credentials` - one created or rewritten since `snapshot` - on an
+/// interval whose ticks survive lost select races, so continuous output
+/// cannot starve the check. A fresh artifact arms a [`LOGIN_EXIT_GRACE`]
+/// window, and a process still running when that lapses ends the loop
+/// as [`LoginIoEnd::CredentialsSettled`].
 async fn drive_login_io(
     handle: &mut dyn ExecHandle,
+    credentials: &Path,
+    snapshot: Option<std::time::SystemTime>,
     events: &LoginSink,
     input: &mut LoginInputs,
     cancel: &CancellationToken,
@@ -826,24 +883,45 @@ async fn drive_login_io(
     let mut last_line = None;
     let mut submitted: Vec<String> = Vec::new();
     let mut awaiting = false;
+    let mut grace: Option<tokio::time::Instant> = None;
+    let mut poll = tokio::time::interval(LOGIN_CREDENTIAL_POLL);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut deadline = tokio::time::Instant::now() + LOGIN_SILENCE_TIMEOUT;
     loop {
         let step = tokio::select! {
             () = cancel.cancelled() => IoStep::Cancelled,
             value = input.recv(), if awaiting => IoStep::Input(value),
             chunk = handle.next_chunk() => IoStep::Chunk(chunk?),
+            _ = poll.tick(),
+                if !awaiting && !submitted.is_empty() && grace.is_none() =>
+            {
+                if credentials_fresh(credentials, snapshot).await {
+                    grace = Some(tokio::time::Instant::now() + LOGIN_EXIT_GRACE);
+                }
+                continue;
+            }
+            () = tokio::time::sleep_until(grace.unwrap_or_else(tokio::time::Instant::now)),
+                if grace.is_some() =>
+            {
+                return Ok(LoginIoEnd::CredentialsSettled);
+            }
             () = tokio::time::sleep_until(deadline), if !awaiting => {
-                return Ok(LoginIoEnd::SilenceTimeout);
+                return Ok(LoginIoEnd::SilenceTimeout {
+                    code_submitted: !submitted.is_empty(),
+                });
             }
         };
         match step {
             // A closed input feed means the caller is gone; that is a
             // cancellation in all but name.
             IoStep::Cancelled | IoStep::Input(None) => {
-                return Ok(LoginIoEnd::Process(LoginIoOutcome {
-                    exit: None,
-                    last_line,
-                }));
+                return Ok(LoginIoEnd::Process {
+                    outcome: LoginIoOutcome {
+                        exit: None,
+                        last_line,
+                    },
+                    code_submitted: !submitted.is_empty(),
+                });
             }
             IoStep::Input(Some(code)) => {
                 handle.write_stdin(format!("{code}\n").as_bytes()).await?;
@@ -853,10 +931,13 @@ async fn drive_login_io(
             }
             IoStep::Chunk(None) => {
                 let exit = handle.wait().await?;
-                return Ok(LoginIoEnd::Process(LoginIoOutcome {
-                    exit: Some(exit),
-                    last_line,
-                }));
+                return Ok(LoginIoEnd::Process {
+                    outcome: LoginIoOutcome {
+                        exit: Some(exit),
+                        last_line,
+                    },
+                    code_submitted: !submitted.is_empty(),
+                });
             }
             IoStep::Chunk(Some(chunk)) => {
                 deadline = tokio::time::Instant::now() + LOGIN_SILENCE_TIMEOUT;
@@ -887,6 +968,16 @@ async fn drive_login_io(
             }
         }
     }
+}
+
+/// Whether the credential artifact is fresh against a pre-exec mtime
+/// snapshot (`None` = absent): present where it was absent, or present
+/// with a changed mtime. An absent or unreadable artifact is never
+/// fresh, and an overwrite that leaves the mtime equal counts as
+/// unchanged.
+async fn credentials_fresh(path: &Path, snapshot: Option<std::time::SystemTime>) -> bool {
+    let current = credentials_mtime(path).await;
+    current.is_some() && current != snapshot
 }
 
 /// One page of the models endpoint, reduced to the fields the listing
@@ -1469,24 +1560,36 @@ mod tests {
     }
 
     /// A scripted login exec for paused-time tests: plays each chunk
-    /// after its gap, then either ends the stream (exit 0) or stays
-    /// silent forever.
+    /// after its gap, then either ends the stream (exiting with
+    /// `exit_code`) or stays silent forever.
     struct ScriptedLoginExec {
         chunks: VecDeque<(Duration, &'static str)>,
         eof_after_script: bool,
+        exit_code: i64,
         killed: Arc<AtomicBool>,
+        /// The pending chunk's absolute delivery instant, fixed at its
+        /// first poll so a recreated `next_chunk` future resumes the
+        /// same wait instead of restarting the gap.
+        due: Option<tokio::time::Instant>,
     }
 
     #[async_trait]
     impl ExecHandle for ScriptedLoginExec {
         async fn next_chunk(&mut self) -> Result<Option<ExecChunk>, SandboxError> {
-            let Some((gap, text)) = self.chunks.pop_front() else {
+            // The chunk is popped only once delivered so a select race
+            // lost mid-wait neither swallows it nor restarts its gap.
+            let Some((gap, text)) = self.chunks.front().copied() else {
                 if self.eof_after_script {
                     return Ok(None);
                 }
                 return std::future::pending().await;
             };
-            tokio::time::sleep(gap).await;
+            let due = *self
+                .due
+                .get_or_insert_with(|| tokio::time::Instant::now() + gap);
+            tokio::time::sleep_until(due).await;
+            self.due = None;
+            self.chunks.pop_front();
             Ok(Some(ExecChunk {
                 stream: ExecStream::Stdout,
                 bytes: text.as_bytes().to_vec(),
@@ -1498,7 +1601,7 @@ mod tests {
         }
 
         async fn wait(&mut self) -> Result<i64, SandboxError> {
-            Ok(0)
+            Ok(self.exit_code)
         }
 
         async fn kill(&mut self) {
@@ -1578,7 +1681,9 @@ mod tests {
         let handle = ScriptedLoginExec {
             chunks: VecDeque::from([(Duration::ZERO, TEST_URL_LINE)]),
             eof_after_script: false,
+            exit_code: 0,
             killed: Arc::clone(&killed),
+            due: None,
         };
         let env = test_login_env(Arc::new(OneExecDriver {
             handle: std::sync::Mutex::new(Some(Box::new(handle))),
@@ -1614,6 +1719,390 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn credentials_settle_a_lingering_login_after_the_exit_grace() {
+        let killed = Arc::new(AtomicBool::new(false));
+        let handle = ScriptedLoginExec {
+            chunks: VecDeque::from([(Duration::ZERO, TEST_URL_LINE)]),
+            eof_after_script: false,
+            exit_code: 0,
+            killed: Arc::clone(&killed),
+            due: None,
+        };
+        let env = test_login_env(Arc::new(OneExecDriver {
+            handle: std::sync::Mutex::new(Some(Box::new(handle))),
+        }));
+        let profile = tempfile::tempdir().expect("a profile dir");
+        let mut ch = login_channels();
+        let sandbox = SandboxId::new("sb1");
+        let started = tokio::time::Instant::now();
+
+        let flow = login_exec(
+            &env,
+            &sandbox,
+            profile.path(),
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        );
+        let feeder = async {
+            let prompt = ch.prompts.recv().await.expect("a prompt");
+            assert!(prompt.url.is_some());
+            ch.input_tx
+                .send("the-code".to_owned())
+                .await
+                .expect("the code should send");
+            tokio::fs::write(profile.path().join(CREDENTIALS_FILE), "{}")
+                .await
+                .expect("the credentials should write");
+        };
+        let (result, ()) = tokio::join!(flow, feeder);
+
+        assert!(result.expect("the settled login should succeed").is_none());
+        assert!(killed.load(Ordering::SeqCst), "the process was not killed");
+        assert!(started.elapsed() >= LOGIN_EXIT_GRACE);
+        assert!(started.elapsed() < LOGIN_SILENCE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_artifact_never_settles_a_silent_relogin() {
+        let killed = Arc::new(AtomicBool::new(false));
+        let handle = ScriptedLoginExec {
+            chunks: VecDeque::from([(Duration::ZERO, TEST_URL_LINE)]),
+            eof_after_script: false,
+            exit_code: 0,
+            killed: Arc::clone(&killed),
+            due: None,
+        };
+        let env = test_login_env(Arc::new(OneExecDriver {
+            handle: std::sync::Mutex::new(Some(Box::new(handle))),
+        }));
+        let profile = tempfile::tempdir().expect("a profile dir");
+        tokio::fs::write(profile.path().join(CREDENTIALS_FILE), "{}")
+            .await
+            .expect("the stale credentials should write");
+        let mut ch = login_channels();
+        let sandbox = SandboxId::new("sb1");
+        let started = tokio::time::Instant::now();
+
+        let flow = login_exec(
+            &env,
+            &sandbox,
+            profile.path(),
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        );
+        let feeder = async {
+            let prompt = ch.prompts.recv().await.expect("a prompt");
+            assert!(prompt.url.is_some());
+            ch.input_tx
+                .send("the-code".to_owned())
+                .await
+                .expect("the code should send");
+        };
+        let (result, ()) = tokio::join!(flow, feeder);
+
+        let message = error_message(&result.expect_err("the stale re-login should fail"));
+        assert!(message.contains("stalled"), "{message}");
+        assert!(killed.load(Ordering::SeqCst), "the process was not killed");
+        assert!(started.elapsed() >= LOGIN_SILENCE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_login_with_no_code_fails_despite_credentials() {
+        let killed = Arc::new(AtomicBool::new(false));
+        let handle = ScriptedLoginExec {
+            chunks: VecDeque::from([(Duration::ZERO, "warming up\n")]),
+            eof_after_script: false,
+            exit_code: 0,
+            killed: Arc::clone(&killed),
+            due: None,
+        };
+        let env = test_login_env(Arc::new(OneExecDriver {
+            handle: std::sync::Mutex::new(Some(Box::new(handle))),
+        }));
+        let profile = tempfile::tempdir().expect("a profile dir");
+        tokio::fs::write(profile.path().join(CREDENTIALS_FILE), "{}")
+            .await
+            .expect("the credentials should write");
+        let mut ch = login_channels();
+        let sandbox = SandboxId::new("sb1");
+
+        let result = login_exec(
+            &env,
+            &sandbox,
+            profile.path(),
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        )
+        .await;
+
+        let message = error_message(&result.expect_err("the codeless silence should fail"));
+        assert!(message.contains("stalled"), "{message}");
+        assert!(killed.load(Ordering::SeqCst), "the process was not killed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fresh_artifact_without_a_code_never_arms_the_settle() {
+        let profile = tempfile::tempdir().expect("a profile dir");
+        tokio::fs::write(profile.path().join(CREDENTIALS_FILE), "{}")
+            .await
+            .expect("the credentials should write");
+        let mut handle = ScriptedLoginExec {
+            chunks: VecDeque::from([(Duration::ZERO, "warming up\n")]),
+            eof_after_script: false,
+            exit_code: 0,
+            killed: Arc::new(AtomicBool::new(false)),
+            due: None,
+        };
+        let mut ch = login_channels();
+
+        // The artifact is fresh against the absent snapshot, but no code
+        // was ever submitted, so the loop must run into the silence
+        // deadline instead of settling.
+        let end = drive_login_io(
+            &mut handle,
+            &profile.path().join(CREDENTIALS_FILE),
+            None,
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        )
+        .await
+        .expect("the io loop should end cleanly");
+
+        assert!(matches!(
+            end,
+            LoginIoEnd::SilenceTimeout {
+                code_submitted: false
+            }
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fresh_artifact_wins_over_a_nonzero_exit() {
+        let killed = Arc::new(AtomicBool::new(false));
+        let handle = ScriptedLoginExec {
+            chunks: VecDeque::from([
+                (Duration::ZERO, TEST_URL_LINE),
+                (Duration::from_secs(5), "post-auth setup failed\n"),
+            ]),
+            eof_after_script: true,
+            exit_code: 1,
+            killed: Arc::clone(&killed),
+            due: None,
+        };
+        let env = test_login_env(Arc::new(OneExecDriver {
+            handle: std::sync::Mutex::new(Some(Box::new(handle))),
+        }));
+        let profile = tempfile::tempdir().expect("a profile dir");
+        let mut ch = login_channels();
+        let sandbox = SandboxId::new("sb1");
+
+        let flow = login_exec(
+            &env,
+            &sandbox,
+            profile.path(),
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        );
+        let feeder = async {
+            let prompt = ch.prompts.recv().await.expect("a prompt");
+            assert!(prompt.url.is_some());
+            tokio::fs::write(profile.path().join(CREDENTIALS_FILE), "{}")
+                .await
+                .expect("the credentials should write");
+            ch.input_tx
+                .send("the-code".to_owned())
+                .await
+                .expect("the code should send");
+        };
+        let (result, ()) = tokio::join!(flow, feeder);
+
+        assert!(
+            result
+                .expect("the credentialed exit should succeed")
+                .is_none()
+        );
+        assert!(!killed.load(Ordering::SeqCst), "the process was killed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rejected_code_exit_fails_with_its_detail() {
+        let killed = Arc::new(AtomicBool::new(false));
+        let handle = ScriptedLoginExec {
+            chunks: VecDeque::from([
+                (Duration::ZERO, TEST_URL_LINE),
+                (Duration::from_secs(1), "Invalid code\n"),
+            ]),
+            eof_after_script: true,
+            exit_code: 1,
+            killed: Arc::clone(&killed),
+            due: None,
+        };
+        let env = test_login_env(Arc::new(OneExecDriver {
+            handle: std::sync::Mutex::new(Some(Box::new(handle))),
+        }));
+        let profile = tempfile::tempdir().expect("a profile dir");
+        let mut ch = login_channels();
+        let sandbox = SandboxId::new("sb1");
+
+        let flow = login_exec(
+            &env,
+            &sandbox,
+            profile.path(),
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        );
+        let feeder = async {
+            let prompt = ch.prompts.recv().await.expect("a prompt");
+            assert!(prompt.url.is_some());
+            ch.input_tx
+                .send("the-code".to_owned())
+                .await
+                .expect("the code should send");
+        };
+        let (result, ()) = tokio::join!(flow, feeder);
+
+        let message = error_message(&result.expect_err("the rejected code should fail"));
+        assert!(message.contains("exit 1"), "{message}");
+        assert!(message.contains("Invalid code"), "{message}");
+        assert!(!killed.load(Ordering::SeqCst), "the process was killed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exit_zero_with_preexisting_credentials_succeeds() {
+        let killed = Arc::new(AtomicBool::new(false));
+        let handle = ScriptedLoginExec {
+            chunks: VecDeque::from([(Duration::ZERO, "Already logged in\n")]),
+            eof_after_script: true,
+            exit_code: 0,
+            killed: Arc::clone(&killed),
+            due: None,
+        };
+        let env = test_login_env(Arc::new(OneExecDriver {
+            handle: std::sync::Mutex::new(Some(Box::new(handle))),
+        }));
+        let profile = tempfile::tempdir().expect("a profile dir");
+        tokio::fs::write(profile.path().join(CREDENTIALS_FILE), "{}")
+            .await
+            .expect("the credentials should write");
+        let mut ch = login_channels();
+        let sandbox = SandboxId::new("sb1");
+
+        let result = login_exec(
+            &env,
+            &sandbox,
+            profile.path(),
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        )
+        .await;
+
+        assert!(result.expect("the logged-in exit should succeed").is_none());
+        assert!(!killed.load(Ordering::SeqCst), "the process was killed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn steady_output_cannot_starve_the_settle() {
+        let killed = Arc::new(AtomicBool::new(false));
+        let mut chunks = VecDeque::from([(Duration::ZERO, TEST_URL_LINE)]);
+        chunks.extend(std::iter::repeat_n(
+            (Duration::from_millis(200), "still setting up\n"),
+            300,
+        ));
+        let handle = ScriptedLoginExec {
+            chunks,
+            eof_after_script: false,
+            exit_code: 0,
+            killed: Arc::clone(&killed),
+            due: None,
+        };
+        let env = test_login_env(Arc::new(OneExecDriver {
+            handle: std::sync::Mutex::new(Some(Box::new(handle))),
+        }));
+        let profile = tempfile::tempdir().expect("a profile dir");
+        let mut ch = login_channels();
+        let sandbox = SandboxId::new("sb1");
+        let started = tokio::time::Instant::now();
+
+        let flow = login_exec(
+            &env,
+            &sandbox,
+            profile.path(),
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        );
+        let feeder = async {
+            let prompt = ch.prompts.recv().await.expect("a prompt");
+            assert!(prompt.url.is_some());
+            ch.input_tx
+                .send("the-code".to_owned())
+                .await
+                .expect("the code should send");
+            tokio::fs::write(profile.path().join(CREDENTIALS_FILE), "{}")
+                .await
+                .expect("the credentials should write");
+        };
+        let (result, ()) = tokio::join!(flow, feeder);
+
+        assert!(result.expect("the settled login should succeed").is_none());
+        assert!(killed.load(Ordering::SeqCst), "the process was not killed");
+        assert!(started.elapsed() >= LOGIN_EXIT_GRACE);
+        assert!(started.elapsed() <= LOGIN_EXIT_GRACE + Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exit_zero_within_the_grace_succeeds_without_a_kill() {
+        let killed = Arc::new(AtomicBool::new(false));
+        let handle = ScriptedLoginExec {
+            chunks: VecDeque::from([
+                (Duration::ZERO, TEST_URL_LINE),
+                (Duration::from_secs(5), "Login successful\n"),
+            ]),
+            eof_after_script: true,
+            exit_code: 0,
+            killed: Arc::clone(&killed),
+            due: None,
+        };
+        let env = test_login_env(Arc::new(OneExecDriver {
+            handle: std::sync::Mutex::new(Some(Box::new(handle))),
+        }));
+        let profile = tempfile::tempdir().expect("a profile dir");
+        let mut ch = login_channels();
+        let sandbox = SandboxId::new("sb1");
+
+        let flow = login_exec(
+            &env,
+            &sandbox,
+            profile.path(),
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        );
+        let feeder = async {
+            let prompt = ch.prompts.recv().await.expect("a prompt");
+            assert!(prompt.url.is_some());
+            tokio::fs::write(profile.path().join(CREDENTIALS_FILE), "{}")
+                .await
+                .expect("the credentials should write");
+            ch.input_tx
+                .send("the-code".to_owned())
+                .await
+                .expect("the code should send");
+        };
+        let (result, ()) = tokio::join!(flow, feeder);
+
+        assert!(result.expect("the exited login should succeed").is_none());
+        assert!(!killed.load(Ordering::SeqCst), "the process was killed");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn steady_chunks_within_the_window_reset_the_silence_deadline() {
         let mut handle = ScriptedLoginExec {
             chunks: VecDeque::from([
@@ -1623,17 +2112,29 @@ mod tests {
                 (Duration::from_secs(100), "one more\n"),
             ]),
             eof_after_script: true,
+            exit_code: 0,
             killed: Arc::new(AtomicBool::new(false)),
+            due: None,
         };
         let mut ch = login_channels();
 
-        let end = drive_login_io(&mut handle, &ch.sink, &mut ch.inputs, &ch.cancel)
-            .await
-            .expect("the io loop should end cleanly");
+        let end = drive_login_io(
+            &mut handle,
+            Path::new("/nonexistent"),
+            None,
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        )
+        .await
+        .expect("the io loop should end cleanly");
 
         assert!(matches!(
             end,
-            LoginIoEnd::Process(LoginIoOutcome { exit: Some(0), .. })
+            LoginIoEnd::Process {
+                outcome: LoginIoOutcome { exit: Some(0), .. },
+                ..
+            }
         ));
     }
 
@@ -1642,11 +2143,20 @@ mod tests {
         let mut handle = ScriptedLoginExec {
             chunks: VecDeque::from([(Duration::ZERO, TEST_URL_LINE)]),
             eof_after_script: false,
+            exit_code: 0,
             killed: Arc::new(AtomicBool::new(false)),
+            due: None,
         };
         let mut ch = login_channels();
 
-        let flow = drive_login_io(&mut handle, &ch.sink, &mut ch.inputs, &ch.cancel);
+        let flow = drive_login_io(
+            &mut handle,
+            Path::new("/nonexistent"),
+            None,
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        );
         tokio::pin!(flow);
         let early = tokio::select! {
             end = flow.as_mut() => Some(end),
@@ -1659,7 +2169,10 @@ mod tests {
         let end = flow.await.expect("the io loop should end cleanly");
         assert!(matches!(
             end,
-            LoginIoEnd::Process(LoginIoOutcome { exit: None, .. })
+            LoginIoEnd::Process {
+                outcome: LoginIoOutcome { exit: None, .. },
+                ..
+            }
         ));
     }
 }
