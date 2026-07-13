@@ -670,6 +670,7 @@ fn attribute(event: Event, agent: &str) -> Event {
         Event::AgentText(e) => Some(&mut e.agent_id),
         Event::AgentReasoning(e) => Some(&mut e.agent_id),
         Event::ToolStarted(e) => Some(&mut e.agent_id),
+        Event::TaskUpdate(e) => Some(&mut e.agent_id),
         Event::ToolCallback(e) => Some(&mut e.agent_id),
         Event::ApprovalRequested(e) => Some(&mut e.agent_id),
         Event::QuestionAsked(e) => Some(&mut e.agent_id),

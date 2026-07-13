@@ -18,6 +18,7 @@ wire_enum! {
         "tool.started" => ToolStarted(ToolStarted),
         "tool.output" => ToolOutput(ToolOutput),
         "tool.finished" => ToolFinished(ToolFinished),
+        "task.update" => TaskUpdate(TaskUpdate),
         "tool.callback" => ToolCallback(ToolCallback),
         "approval.requested" => ApprovalRequested(ApprovalRequested),
         "question.asked" => QuestionAsked(QuestionAsked),
@@ -156,6 +157,45 @@ pub struct ToolFinished {
     pub result: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// A lifecycle report on engine-managed background work. Phases are
+/// observational and best-effort, with no pairing, ordering, or
+/// terminality guarantee: a finished may never arrive, and a terminal
+/// status may ride an updated. `call_id` links to the spawning
+/// [`ToolStarted`]; `status` is an engine-reported string.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskUpdate {
+    pub agent_id: String,
+    pub task_id: String,
+    pub phase: TaskPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TaskUsage>,
+}
+
+/// Where a task's lifecycle stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskPhase {
+    Started,
+    Updated,
+    Finished,
+}
+
+/// Engine-reported resource totals for one task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskUsage {
+    pub tokens: u64,
+    pub tool_uses: u64,
+    pub duration_ms: u64,
 }
 
 /// A registered callback tool was invoked; the caller must reply with a

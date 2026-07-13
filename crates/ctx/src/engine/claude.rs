@@ -33,7 +33,8 @@ use super::{
 };
 use crate::sandbox::{ExecHandle, SandboxError, SandboxId};
 use crate::wire::{
-    AgentReasoning, AgentText, EngineAttempt, Event, Log, ToolFinished, ToolStarted, error_chain,
+    AgentReasoning, AgentText, EngineAttempt, Event, Log, TaskPhase, TaskUpdate, TaskUsage,
+    ToolFinished, ToolStarted, error_chain,
 };
 
 /// The claude CLI's fixed path inside the sandbox: the pinned version's
@@ -1131,6 +1132,16 @@ impl TurnParser for ClaudeParser {
         let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line) else {
             return vec![degraded(line)];
         };
+        // A `parent_tool_use_id` tag marks a background task's interior
+        // traffic streaming inline in the parent's stdout. It is not the
+        // parent's conversation, so it feeds neither the text events nor
+        // the occupancy gauge.
+        if record
+            .get("parent_tool_use_id")
+            .is_some_and(|id| !id.is_null())
+        {
+            return vec![degraded(line)];
+        }
         self.harvest_session(&record);
         match record.get("type").and_then(Value::as_str) {
             Some("system") => self.on_system(&record, line),
@@ -1223,10 +1234,9 @@ impl ClaudeParser {
             // Request-cycle and thinking-budget telemetry; the raw log
             // keeps the payloads.
             Some("status" | "thinking_tokens") => Vec::new(),
-            // Background-task lifecycle for the engine's own tool runs
-            // (task_started, task_updated, task_notification, and future
-            // family members); the raw log keeps the payloads.
-            Some(subtype) if subtype.starts_with("task_") => Vec::new(),
+            Some("task_started") => task_update(record, TaskPhase::Started, line),
+            Some("task_updated") => task_update(record, TaskPhase::Updated, line),
+            Some("task_notification") => task_update(record, TaskPhase::Finished, line),
             _ => vec![degraded(line)],
         }
     }
@@ -1431,6 +1441,43 @@ fn on_user(record: &Map<String, Value>) -> Vec<Event> {
     events
 }
 
+/// Maps one background-task lifecycle line onto a `task.update` event.
+/// Shape-driven: `task_type` is never interpreted, fields beyond the
+/// mapped set stay in the raw log only, and a line without a task id
+/// degrades. `status` reads the top-level field or `patch.status`,
+/// whichever the line carries, and passes through unmapped.
+fn task_update(record: &Map<String, Value>, phase: TaskPhase, line: &str) -> Vec<Event> {
+    let Some(task_id) = record.get("task_id").and_then(Value::as_str) else {
+        return vec![degraded(line)];
+    };
+    let field = |name: &str| record.get(name).and_then(Value::as_str).map(str::to_owned);
+    let status = field("status").or_else(|| {
+        record
+            .get("patch")
+            .and_then(|p| p.get("status"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
+    let usage = record.get("usage").and_then(Value::as_object).map(|usage| {
+        let count = |name: &str| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
+        TaskUsage {
+            tokens: count("total_tokens"),
+            tool_uses: count("tool_uses"),
+            duration_ms: count("duration_ms"),
+        }
+    });
+    vec![Event::TaskUpdate(TaskUpdate {
+        agent_id: String::new(),
+        task_id: task_id.to_owned(),
+        phase,
+        call_id: field("tool_use_id"),
+        status,
+        description: field("description"),
+        summary: field("summary"),
+        usage,
+    })]
+}
+
 impl ClaudeParser {
     /// A non-allowed `rate_limit_event` is the authoritative rate-limit
     /// signal: it flags the turn for the rate-limit policy and carries the
@@ -1506,40 +1553,28 @@ fn classify_result(record: &Map<String, Value>) -> TurnEnd {
     TurnEnd::Failed
 }
 
-/// The turn's usage from the `result` line: tokens from `usage` (or
-/// summed from `modelUsage` when absent), cost from `total_cost_usd`.
+/// The turn's usage from the `result` line: tokens summed across the
+/// `modelUsage` entries, cost from `total_cost_usd`. `modelUsage` is
+/// cumulative across a stream's init/result pairs, so the final result
+/// carries the whole invocation; the result-level `usage` object is
+/// per-pair and never a turn-total source. The input side sums the
+/// prompt with cache reads and creation, the occupancy convention.
 fn result_usage(record: &Map<String, Value>) -> Option<TurnUsage> {
     let cost_usd = record.get("total_cost_usd").and_then(Value::as_f64);
     let tokens = record
-        .get("usage")
+        .get("modelUsage")
         .and_then(Value::as_object)
-        .map(|usage| {
-            (
-                usage
-                    .get("input_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-                usage
-                    .get("output_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            )
-        })
-        .or_else(|| {
-            let per_model = record.get("modelUsage")?.as_object()?;
+        .map(|per_model| {
             let mut input = 0;
             let mut output = 0;
             for usage in per_model.values() {
-                input += usage
-                    .get("inputTokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                output += usage
-                    .get("outputTokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
+                let count = |name: &str| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
+                input += count("inputTokens")
+                    + count("cacheReadInputTokens")
+                    + count("cacheCreationInputTokens");
+                output += count("outputTokens");
             }
-            Some((input, output))
+            (input, output)
         });
     match (tokens, cost_usd) {
         (Some((input_tokens, output_tokens)), cost_usd) => Some(TurnUsage {

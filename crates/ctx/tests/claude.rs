@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use ctx::engine::claude::{ClaudeEngine, ClaudeParser, is_uuid, run_login_flow};
 use ctx::engine::{AccountInfo, Engine, EngineError, TurnEnd, TurnOutcome, TurnParser, TurnSpec};
-use ctx::wire::Event;
+use ctx::wire::{Event, TaskPhase, TaskUsage};
 use tokio::time::timeout;
 
 #[path = "common/driver.rs"]
@@ -340,7 +340,9 @@ fn a_basic_turn_normalizes_to_reasoning_and_text() {
     assert_eq!(outcome.end, Some(TurnEnd::Completed));
     assert_eq!(outcome.final_text.as_deref(), Some("MAGENTA-41"));
     let usage = outcome.usage.unwrap();
-    assert_eq!((usage.input_tokens, usage.output_tokens), (9, 52));
+    // The modelUsage input side sums the prompt with cache reads and
+    // creation; output comes from the same entries.
+    assert_eq!((usage.input_tokens, usage.output_tokens), (23_528, 65));
     assert!(usage.cost_usd.unwrap() > 0.0);
 }
 
@@ -398,7 +400,7 @@ fn a_tool_turn_pairs_started_and_finished_with_normalized_names() {
         Some("036b8ee5-df23-401f-85a7-3d00835dda42")
     );
     let usage = outcome.usage.unwrap();
-    assert_eq!((usage.input_tokens, usage.output_tokens), (23, 497));
+    assert_eq!((usage.input_tokens, usage.output_tokens), (70_486, 511));
 }
 
 #[test]
@@ -460,26 +462,139 @@ fn unknown_stream_shapes_degrade_to_log_without_failing_the_turn() {
 }
 
 #[test]
-fn background_task_lifecycle_lines_are_dropped() {
+fn background_task_lifecycle_lines_map_to_task_updates() {
     let mut parser = ClaudeParser::default();
-    for line in [
-        r#"{"type":"system","subtype":"task_started","task_id":"b1g5pzdvg","tool_use_id":"toolu_01VcFiXezvoJT2RXj8aatbd9","description":"ctx wait q1","task_type":"local_bash","uuid":"9df25921-def8-4d7c-b085-ffedce0cb58e","session_id":"06861d95-a1db-4336-ad58-5fa4cdec80d3"}"#,
-        r#"{"type":"system","subtype":"task_updated","task_id":"b1g5pzdvg","tool_use_id":"toolu_01VcFiXezvoJT2RXj8aatbd9","status":"running"}"#,
-        r#"{"type":"system","subtype":"task_notification","task_id":"b1g5pzdvg","tool_use_id":"toolu_01VcFiXezvoJT2RXj8aatbd9","status":"completed","output_file":"/tmp/claude-1000/-workspace/06861d95-a1db-4336-ad58-5fa4cdec80d3/tasks/b1g5pzdvg.output","summary":"ctx wait q1","uuid":"e8ac2512-b7f1-4cd6-b470-80fe17a0e08e","session_id":"06861d95-a1db-4336-ad58-5fa4cdec80d3"}"#,
-    ] {
-        let events = parser.feed_line(line);
-        assert!(
-            events.is_empty(),
-            "expected no events for {line:?}, got {events:?}"
-        );
-    }
 
-    // Only the task_ family drops; other unknown subtypes still degrade.
-    let events = parser.feed_line(r#"{"type":"system","subtype":"novel_subtype"}"#);
+    let events = parser.feed_line(
+        r#"{"type":"system","subtype":"task_started","task_id":"b1g5pzdvg","tool_use_id":"toolu_01VcFiXezvoJT2RXj8aatbd9","description":"ctx wait q1","task_type":"local_bash","uuid":"9df25921-def8-4d7c-b085-ffedce0cb58e","session_id":"06861d95-a1db-4336-ad58-5fa4cdec80d3"}"#,
+    );
+    let [Event::TaskUpdate(started)] = events.as_slice() else {
+        panic!("unexpected events: {events:?}");
+    };
+    assert_eq!(started.phase, TaskPhase::Started);
+    assert_eq!(started.task_id, "b1g5pzdvg");
+    assert_eq!(
+        started.call_id.as_deref(),
+        Some("toolu_01VcFiXezvoJT2RXj8aatbd9")
+    );
+    assert_eq!(started.description.as_deref(), Some("ctx wait q1"));
+    assert_eq!(started.status, None);
+    assert_eq!(started.summary, None);
+    assert_eq!(started.usage, None);
+    assert!(
+        started.agent_id.is_empty(),
+        "the runner stamps the agent id"
+    );
+
+    // The updated status rides `patch.status` or the top level.
+    let events = parser.feed_line(
+        r#"{"type":"system","subtype":"task_updated","task_id":"b1g5pzdvg","patch":{"status":"running","start_time":1783897430394},"uuid":"232563a0-2663-47f3-abea-aaf9f951a2f7","session_id":"06861d95-a1db-4336-ad58-5fa4cdec80d3"}"#,
+    );
+    let [Event::TaskUpdate(updated)] = events.as_slice() else {
+        panic!("unexpected events: {events:?}");
+    };
+    assert_eq!(updated.phase, TaskPhase::Updated);
+    assert_eq!(updated.task_id, "b1g5pzdvg");
+    assert_eq!(updated.status.as_deref(), Some("running"));
+    assert_eq!(updated.call_id, None);
+
+    let events = parser.feed_line(
+        r#"{"type":"system","subtype":"task_notification","task_id":"b1g5pzdvg","tool_use_id":"toolu_01VcFiXezvoJT2RXj8aatbd9","status":"completed","output_file":"/tmp/claude-1000/-workspace/06861d95-a1db-4336-ad58-5fa4cdec80d3/tasks/b1g5pzdvg.output","summary":"ctx wait q1","usage":{"total_tokens":11506,"tool_uses":0,"duration_ms":1409},"uuid":"e8ac2512-b7f1-4cd6-b470-80fe17a0e08e","session_id":"06861d95-a1db-4336-ad58-5fa4cdec80d3"}"#,
+    );
+    let [Event::TaskUpdate(finished)] = events.as_slice() else {
+        panic!("unexpected events: {events:?}");
+    };
+    assert_eq!(finished.phase, TaskPhase::Finished);
+    assert_eq!(finished.task_id, "b1g5pzdvg");
+    assert_eq!(
+        finished.call_id.as_deref(),
+        Some("toolu_01VcFiXezvoJT2RXj8aatbd9")
+    );
+    assert_eq!(finished.status.as_deref(), Some("completed"));
+    assert_eq!(finished.summary.as_deref(), Some("ctx wait q1"));
+    assert_eq!(
+        finished.usage,
+        Some(TaskUsage {
+            tokens: 11506,
+            tool_uses: 0,
+            duration_ms: 1409,
+        })
+    );
+
+    // Unknown task-ish subtypes degrade like any unknown subtype.
+    let events =
+        parser.feed_line(r#"{"type":"system","subtype":"task_progress","task_id":"b1g5pzdvg"}"#);
     let [Event::Log(log)] = events.as_slice() else {
         panic!("expected one log event, got {events:?}");
     };
     assert_eq!(log.level, "warn");
+}
+
+#[test]
+fn a_task_line_without_a_task_id_degrades_to_log() {
+    let mut parser = ClaudeParser::default();
+    let events = parser.feed_line(r#"{"type":"system","subtype":"task_started","status":"x"}"#);
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("expected one log event, got {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+}
+
+#[test]
+fn parent_tagged_interior_traffic_degrades_to_log() {
+    let mut parser = ClaudeParser::default();
+    // A background task's interior traffic streams inline in the
+    // parent's stdout tagged with the spawning tool use; it is not the
+    // parent's conversation.
+    let events = parser.feed_line(
+        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"interior"}],"usage":{"input_tokens":5,"cache_read_input_tokens":11000,"output_tokens":2}},"parent_tool_use_id":"toolu_01R7PzLSZ5UK2R4u92w6iX4f","session_id":"9049f8b3-22b2-449f-8f34-0cd7fe29e5cf"}"#,
+    );
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("expected one log event, got {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert_eq!(
+        parser.occupancy(),
+        None,
+        "interior traffic does not feed the occupancy gauge"
+    );
+    assert_eq!(
+        Box::new(parser).finish().final_text,
+        None,
+        "interior text is not the parent's"
+    );
+}
+
+#[test]
+fn the_final_result_of_a_multi_pair_stream_classifies_the_turn() {
+    // A background task's completion notification can drive the process
+    // through a second init + result pair on the same stdout; the final
+    // result settles the turn from its cumulative modelUsage.
+    let mut parser = ClaudeParser::default();
+    for line in [
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.201","session_id":"9049f8b3-22b2-449f-8f34-0cd7fe29e5cf"}"#,
+        r#"{"type":"result","subtype":"success","is_error":false,"num_turns":2,"result":"The agent is now working in the background.","session_id":"9049f8b3-22b2-449f-8f34-0cd7fe29e5cf","total_cost_usd":0.0346843,"usage":{"input_tokens":18,"cache_creation_input_tokens":7219,"cache_read_input_tokens":41383,"output_tokens":302},"modelUsage":{"claude-haiku-4-5-20251001":{"inputTokens":28,"outputTokens":344,"cacheReadInputTokens":41383,"cacheCreationInputTokens":18707,"costUSD":0.0346843}}}"#,
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.201","session_id":"9049f8b3-22b2-449f-8f34-0cd7fe29e5cf"}"#,
+        r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"The background agent has completed successfully.","session_id":"9049f8b3-22b2-449f-8f34-0cd7fe29e5cf","total_cost_usd":0.0388044,"usage":{"input_tokens":10,"cache_creation_input_tokens":430,"cache_read_input_tokens":24551,"output_tokens":159},"modelUsage":{"claude-haiku-4-5-20251001":{"inputTokens":38,"outputTokens":503,"cacheReadInputTokens":65934,"cacheCreationInputTokens":19137,"costUSD":0.0388044}}}"#,
+    ] {
+        parser.feed_line(line);
+    }
+    let outcome = Box::new(parser).finish();
+
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(
+        outcome.final_text.as_deref(),
+        Some("The background agent has completed successfully.")
+    );
+    let usage = outcome.usage.unwrap();
+    // The final result's modelUsage is cumulative across the pairs:
+    // inputTokens + cacheReadInputTokens + cacheCreationInputTokens.
+    assert_eq!(usage.input_tokens, 38 + 65_934 + 19_137);
+    assert_eq!(
+        usage.output_tokens, 503,
+        "the per-pair result usage (159) is never the turn total"
+    );
+    assert!((usage.cost_usd.unwrap() - 0.038_804_4).abs() < 1e-9);
 }
 
 #[test]

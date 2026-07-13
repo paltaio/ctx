@@ -12,8 +12,8 @@ use ctx::wire::{
     Event, EventFrame, Frame, FrameCodec, FrameReader, FrameWriter, Hello, Policies, ProfileAuth,
     ProfileAuthState, QuestionAsked, QuestionExpired, QuestionPolicy, RateLimitAction,
     RateLimitPolicy, RateLimited, RateLimitedAction, ReqFrame, Request, ResFrame, SessionBroken,
-    SessionCreate, SessionInterrupt, SessionState, SessionStateChange, ToolRegister, ToolSpec,
-    ToolStarted, TurnInterrupted, TurnUsage, Usage,
+    SessionCreate, SessionInterrupt, SessionState, SessionStateChange, TaskPhase, TaskUpdate,
+    TaskUsage, ToolRegister, ToolSpec, ToolStarted, TurnInterrupted, TurnUsage, Usage,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -432,6 +432,10 @@ fn enum_wire_names() {
         json!("waiting")
     );
     assert_eq!(
+        serde_json::to_value(TaskPhase::Started).unwrap(),
+        json!("started")
+    );
+    assert_eq!(
         serde_json::to_value(ErrorCode::NotFound).unwrap(),
         json!("not_found")
     );
@@ -477,6 +481,20 @@ fn event_payload_round_trips() {
             agent_id: "a1".into(),
             input_tokens: 23106,
             output_tokens: 4,
+        }),
+        Event::TaskUpdate(TaskUpdate {
+            agent_id: "a1".into(),
+            task_id: "t1".into(),
+            phase: TaskPhase::Finished,
+            call_id: Some("call-9".into()),
+            status: Some("completed".into()),
+            description: None,
+            summary: Some("ok".into()),
+            usage: Some(TaskUsage {
+                tokens: 11506,
+                tool_uses: 0,
+                duration_ms: 1409,
+            }),
         }),
         Event::RateLimited(RateLimited {
             engine: "claude".into(),

@@ -74,8 +74,9 @@ pub use event::{
     AgentFinished, AgentInput, AgentModel, AgentReasoning, AgentStarted, AgentStatus, AgentText,
     ApprovalRequested, ContextUsage, EngineAttempt, Event, LockConflict, Log, LoginDone,
     LoginPrompt, Notify, QuestionAsked, QuestionExpired, RateLimited, RateLimitedAction,
-    SessionBroken, SessionProfile, SessionResult, SessionState, SessionStateChange, ToolCallback,
-    ToolFinished, ToolOutput, ToolStarted, TurnInterrupted, TurnStarted, TurnUsage, Usage,
+    SessionBroken, SessionProfile, SessionResult, SessionState, SessionStateChange, TaskPhase,
+    TaskUpdate, TaskUsage, ToolCallback, ToolFinished, ToolOutput, ToolStarted, TurnInterrupted,
+    TurnStarted, TurnUsage, Usage,
 };
 pub use framing::{FrameCodec, FrameReader, FrameWriter, FramingError};
 pub use request::{
