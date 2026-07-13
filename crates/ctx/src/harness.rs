@@ -1348,9 +1348,11 @@ impl HarnessServer {
         }
     }
 
-    /// Fetches a URL host-side. Plain fetches must target an allowlisted
-    /// host; `proxy` skips the allowlist but always asks for approval, and
-    /// a `fetch: ask` policy gates every fetch.
+    /// Fetches a URL host-side. Plain fetches pass the session's egress
+    /// policy exactly as the proxy applies it - https targets under the
+    /// tunnel rules (per-entry CONNECT ports included), everything else
+    /// under the forward rules; `proxy` skips the policy but always asks
+    /// for approval, and a `fetch: ask` policy gates every fetch.
     async fn op_fetch(self: &Arc<Self>, sid: &str, agent: &str, args: Value) -> Response {
         let args: FetchArgs = match parse(args) {
             Ok(args) => args,
@@ -1372,11 +1374,15 @@ impl HarnessServer {
             let Some(host) = url.host_str() else {
                 return Response::err(ErrorCode::Invalid, "url has no host");
             };
-            if !policy.allows(host) {
-                return Response::err(
-                    ErrorCode::Denied,
-                    format!("domain {host} is not in the egress allowlist"),
-                );
+            let https = url.scheme() == "https";
+            let port = url.port().unwrap_or(if https { 443 } else { 80 });
+            let checked = if https {
+                policy.check_connect(host, port)
+            } else {
+                policy.check_forward(host, port)
+            };
+            if let Err(refusal) = checked {
+                return Response::err(ErrorCode::Denied, refusal.to_string());
             }
         }
         if args.proxy.is_some() || op_mode(&policies, "fetch") == ApprovalMode::Ask {

@@ -4,10 +4,12 @@
 //! bound to that session's [`EgressPolicy`]. The in-sandbox net bridge
 //! relays TCP connections onto the socket, so every connection here is
 //! an HTTP client speaking proxy requests. Absolute-form requests to
-//! allowlisted hosts are forwarded and their responses relayed;
-//! `CONNECT host:443` opens a raw tunnel after the same allowlist
-//! check. Denials are 403s naming the domain, so failures stay legible
-//! in engine output; unreachable targets are 502s, never hangs.
+//! allowed hosts are forwarded and their responses relayed;
+//! `CONNECT host:port` opens a raw tunnel after the policy's tunnel
+//! check, which pins the port per allow entry in allowlist mode and
+//! frees it in open mode. Denials are 403s carrying the policy's
+//! refusal wording, so failures stay legible in engine output;
+//! unreachable targets are 502s, never hangs.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -32,9 +34,6 @@ use crate::harness::FETCH_CONNECT_TIMEOUT;
 
 /// The socket file name inside a session's run directory.
 const SOCKET_NAME: &str = "proxy.sock";
-
-/// The one port a CONNECT tunnel may target.
-const CONNECT_PORT: u16 = 443;
 
 /// The response body every proxy path produces: relayed upstream bodies
 /// and synthesized denial pages behind one type.
@@ -154,7 +153,18 @@ impl EgressProxy {
                 biased;
                 () = cancel.cancelled() => break,
                 accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else { break };
+                    let stream = match accepted {
+                        Ok((stream, _)) => stream,
+                        // A transient accept failure (fd pressure, a
+                        // client racing the handshake) must not end the
+                        // session's egress; the pause keeps a persistent
+                        // failure from spinning the loop hot.
+                        Err(e) => {
+                            tracing::warn!(error = %e, socket = %socket.display(), "proxy accept failed");
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            continue;
+                        }
+                    };
                     let server = Arc::clone(&self);
                     let policy = Arc::clone(&policy);
                     let cancel = cancel.clone();
@@ -220,19 +230,14 @@ impl EgressProxy {
         let Some(authority) = req.uri().authority().cloned() else {
             return reply(StatusCode::BAD_REQUEST, "CONNECT requires host:port");
         };
+        let Some(port) = authority.port_u16() else {
+            return reply(StatusCode::BAD_REQUEST, "CONNECT requires host:port");
+        };
         let host = authority.host();
-        if !policy.allows(host) {
-            return denied(host);
+        if let Err(refusal) = policy.check_connect(host, port) {
+            return reply(StatusCode::FORBIDDEN, refusal.to_string());
         }
-        if authority.port_u16() != Some(CONNECT_PORT) {
-            return reply(
-                StatusCode::FORBIDDEN,
-                format!(
-                    "CONNECT to {authority} refused; tunnels are pinned to port {CONNECT_PORT}"
-                ),
-            );
-        }
-        let target = match dial(host, CONNECT_PORT).await {
+        let target = match dial(host, port).await {
             Ok(target) => target,
             Err(response) => return response,
         };
@@ -279,10 +284,10 @@ impl EgressProxy {
                 "proxy requests must carry an absolute url",
             );
         };
-        if !policy.allows(&host) {
-            return denied(&host);
-        }
         let port = req.uri().port_u16().unwrap_or(80);
+        if let Err(refusal) = policy.check_forward(&host, port) {
+            return reply(StatusCode::FORBIDDEN, refusal.to_string());
+        }
         let target = match dial(&host, port).await {
             Ok(target) => target,
             Err(response) => return response,
@@ -336,13 +341,6 @@ async fn dial(host: &str, port: u16) -> Result<TcpStream, Response<ProxyBody>> {
             format!("connecting to {host}:{port} timed out"),
         )),
     }
-}
-
-fn denied(host: &str) -> Response<ProxyBody> {
-    reply(
-        StatusCode::FORBIDDEN,
-        format!("domain {host} is not in the egress allowlist"),
-    )
 }
 
 fn reply(status: StatusCode, message: impl Into<Bytes>) -> Response<ProxyBody> {

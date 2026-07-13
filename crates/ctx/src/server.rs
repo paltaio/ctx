@@ -1161,7 +1161,16 @@ async fn image_status_res(core: &Ctx, id: &str) -> ResFrame {
     let tag = core.sandbox_config().image.clone();
     let status = async { image_builder(core)?.status(&tag).await };
     let image = match status.await {
-        Ok(StatusReport { present, label, .. }) => ImageReport { present, label },
+        Ok(StatusReport {
+            present,
+            label,
+            stale,
+            ..
+        }) => ImageReport {
+            present,
+            label,
+            stale,
+        },
         Err(e) => return ResFrame::error(id, ErrorCode::Sandbox, error_chain(&e)),
     };
     let cache = core.binary_cache();
@@ -1787,6 +1796,7 @@ mod tests {
                 deltas: None,
                 result_schema: None,
                 egress_extra: None,
+                egress: None,
                 system_prompt_extra: None,
                 context: None,
             },
