@@ -9,12 +9,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ctx::egress::EgressMode;
 use ctx::harness::{FETCH_BODY_CAP, FETCH_INJECT_CAP, HarnessConfig};
 use ctx::session::{ManagerConfig, SessionError, SpawnSpec};
 use ctx::store::Store;
 use ctx::wire::{
-    ApprovalMode, ApprovalPolicy, ApprovalRequested, ApprovalTimeout, Caps, Event, Policies,
-    SessionState, ToolFinished, ToolStarted,
+    ApprovalMode, ApprovalPolicy, ApprovalRequested, ApprovalTimeout, Caps, EgressSpec, Event,
+    Policies, SessionState, ToolFinished, ToolStarted,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -622,17 +623,8 @@ async fn a_stalled_server_times_the_fetch_out() {
 }
 
 #[tokio::test]
-async fn an_egress_extra_entry_with_a_port_or_scheme_is_rejected() {
+async fn a_malformed_egress_entry_is_rejected_naming_its_field() {
     let rig = rig(&[]);
-    let mut spec = create_spec("widened");
-    spec.egress_extra = Some(vec!["internal.example:8443".to_owned()]);
-    let err = rig.manager.create_session(spec).await.unwrap_err();
-    assert!(
-        matches!(err, SessionError::InvalidEgress { .. }),
-        "got {err:?}"
-    );
-    assert!(err.to_string().contains("carries a port"), "got {err}");
-
     let mut spec = create_spec("schemed");
     spec.egress_extra = Some(vec!["https://internal.example".to_owned()]);
     let err = rig.manager.create_session(spec).await.unwrap_err();
@@ -641,9 +633,117 @@ async fn an_egress_extra_entry_with_a_port_or_scheme_is_rejected() {
         "got {err:?}"
     );
     assert!(
-        err.to_string().contains("carries a scheme or path"),
+        err.to_string()
+            .starts_with("invalid egress_extra: https://internal.example carries a scheme"),
         "got {err}"
     );
+
+    let mut spec = create_spec("misplaced-wildcard");
+    spec.egress = Some(EgressSpec {
+        mode: None,
+        allow: vec!["api.*.internal".to_owned()],
+        deny: Vec::new(),
+    });
+    let err = rig.manager.create_session(spec).await.unwrap_err();
+    assert!(
+        err.to_string().starts_with("invalid egress.allow:"),
+        "got {err}"
+    );
+
+    let mut spec = create_spec("starred-deny");
+    spec.egress = Some(EgressSpec {
+        mode: None,
+        allow: Vec::new(),
+        deny: vec!["*".to_owned()],
+    });
+    let err = rig.manager.create_session(spec).await.unwrap_err();
+    assert!(
+        err.to_string().starts_with("invalid egress.deny:"),
+        "got {err}"
+    );
+}
+
+#[tokio::test]
+async fn open_mode_frees_fetch_from_the_allowlist() {
+    let server = serve_http(b"open".to_vec()).await;
+    let mut spec = create_spec("opened");
+    spec.egress = Some(EgressSpec {
+        mode: Some(EgressMode::Open),
+        allow: Vec::new(),
+        deny: Vec::new(),
+    });
+    let rig = rig(&[long_turn()]);
+    let (_, socket, token) = rig.start(spec).await;
+
+    let url = format!("http://localhost:{}/", server.port);
+    let response = call(socket, request("fetch", &token, json!({"url": url}))).await;
+    assert!(is_ok(&response), "got {response}");
+    assert_eq!(response["data"]["body"], "open");
+}
+
+#[tokio::test]
+async fn a_deny_entry_blocks_fetch_even_in_open_mode() {
+    let mut spec = create_spec("denied");
+    spec.egress = Some(EgressSpec {
+        mode: Some(EgressMode::Open),
+        allow: Vec::new(),
+        deny: vec!["localhost".to_owned()],
+    });
+    let rig = rig(&[long_turn()]);
+    let (_, socket, token) = rig.start(spec).await;
+
+    let response = call(
+        socket,
+        request("fetch", &token, json!({"url": "http://localhost/x"})),
+    )
+    .await;
+    assert_eq!(err_code(&response), "denied");
+    assert_eq!(
+        err_message(&response),
+        "domain localhost is denied by the egress policy"
+    );
+}
+
+#[tokio::test]
+async fn a_bare_allow_entry_pins_https_to_port_443() {
+    let mut spec = create_spec("pinned");
+    spec.egress = Some(EgressSpec {
+        mode: None,
+        allow: vec!["internal.example".to_owned()],
+        deny: Vec::new(),
+    });
+    let rig = rig(&[long_turn()]);
+    let (sid, socket, token) = rig.start(spec).await;
+
+    let args = json!({"url": "https://internal.example:8443/x"});
+    let response = call(socket, request("fetch", &token, args)).await;
+    assert_eq!(err_code(&response), "denied");
+    assert_eq!(
+        err_message(&response),
+        "port 8443 on internal.example is not in the egress allowlist"
+    );
+
+    // The denial happened before anything was dialed.
+    let events = decode(&rig.store.events_after(&sid, 0).unwrap());
+    assert!(tool_started(&events).is_empty());
+}
+
+#[tokio::test]
+async fn egress_allow_entries_extend_the_allowlist_like_egress_extra() {
+    let server = serve_http(b"allowed".to_vec()).await;
+    let mut spec = create_spec("allowed");
+    spec.egress = Some(EgressSpec {
+        mode: None,
+        allow: vec!["localhost".to_owned()],
+        deny: Vec::new(),
+    });
+    let rig = rig(&[long_turn()]);
+    let (_, socket, token) = rig.start(spec).await;
+
+    let url = format!("http://localhost:{}/", server.port);
+    let response = call(socket, request("fetch", &token, json!({"url": url}))).await;
+    assert!(is_ok(&response), "got {response}");
+    assert_eq!(response["data"]["body"], "allowed");
 }
 
 #[tokio::test]

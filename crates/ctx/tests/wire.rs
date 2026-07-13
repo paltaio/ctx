@@ -6,14 +6,16 @@
 
 use std::collections::BTreeMap;
 
+use ctx::egress::EgressMode;
 use ctx::wire::{
     AgentDefinition, AgentFinished, AgentStatus, AgentText, ApprovalMode, ApprovalPolicy,
     ApprovalTimeout, Caps, ContextBudget, ContextBudgetPolicy, ContextStep, DecodeError,
-    EngineDeathPolicy, ErrorCode, Event, EventFrame, Frame, FrameCodec, FrameReader, FrameWriter,
-    Hello, Policies, ProfileAuth, ProfileAuthState, QuestionAsked, QuestionExpired, QuestionPolicy,
-    RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction, ReqFrame, Request, ResFrame,
-    SessionBroken, SessionCreate, SessionInterrupt, SessionState, SessionStateChange, TaskPhase,
-    TaskUpdate, TaskUsage, ToolRegister, ToolSpec, ToolStarted, TurnInterrupted, TurnUsage, Usage,
+    EgressSpec, EngineBinaryStatus, EngineDeathPolicy, ErrorCode, Event, EventFrame, Frame,
+    FrameCodec, FrameReader, FrameWriter, Hello, ImageReport, ImageStatusOk, Policies, ProfileAuth,
+    ProfileAuthState, QuestionAsked, QuestionExpired, QuestionPolicy, RateLimitAction,
+    RateLimitPolicy, RateLimited, RateLimitedAction, ReqFrame, Request, ResFrame, SessionBroken,
+    SessionCreate, SessionInterrupt, SessionState, SessionStateChange, TaskPhase, TaskUpdate,
+    TaskUsage, ToolRegister, ToolSpec, ToolStarted, TurnInterrupted, TurnUsage, Usage,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -149,6 +151,7 @@ fn full_session_create() -> Request {
         deltas: Some(true),
         result_schema: Some(json!({"type":"object"})),
         egress_extra: None,
+        egress: None,
         system_prompt_extra: None,
         context: None,
     }))
@@ -214,6 +217,39 @@ fn session_create_round_trip() {
         panic!("expected a req frame");
     };
     assert_eq!(Request::decode(&parsed.r#type, &parsed.data).unwrap(), req);
+}
+
+#[test]
+fn session_create_egress_decodes_from_raw_json() {
+    let data = json!({
+        "engine": "fake",
+        "prompt": "p",
+        "profiles": {},
+        "egress": {
+            "mode": "open",
+            "allow": ["*.example.com", "host.example:8443"],
+            "deny": ["evil.example"]
+        },
+        "egress_extra": ["legacy.example"]
+    });
+    let Request::SessionCreate(create) = Request::decode("session.create", &data).unwrap() else {
+        panic!("expected session.create");
+    };
+    assert_eq!(
+        create.egress,
+        Some(EgressSpec {
+            mode: Some(EgressMode::Open),
+            allow: vec!["*.example.com".to_owned(), "host.example:8443".to_owned()],
+            deny: vec!["evil.example".to_owned()],
+        })
+    );
+    assert_eq!(create.egress_extra, Some(vec!["legacy.example".to_owned()]));
+
+    let bogus = json!({"engine":"fake","prompt":"p","profiles":{},"egress":{"mode":"bogus"}});
+    assert!(matches!(
+        Request::decode("session.create", &bogus),
+        Err(DecodeError::Payload(_))
+    ));
 }
 
 #[test]
@@ -603,6 +639,43 @@ fn request_payload_round_trips() {
         };
         assert_eq!(&Request::decode(&parsed.r#type, &parsed.data).unwrap(), req);
     }
+}
+
+#[test]
+fn image_status_reports_a_stale_image_on_the_wire() {
+    let ok = ImageStatusOk {
+        image: ImageReport {
+            present: true,
+            label: Some("2".into()),
+            stale: true,
+        },
+        engines: vec![EngineBinaryStatus {
+            engine: "claude".into(),
+            version: "2.1.201".into(),
+            present: true,
+        }],
+    };
+    let value = serde_json::to_value(&ok).unwrap();
+    assert_eq!(
+        value,
+        json!({
+            "image": {"present": true, "label": "2", "stale": true},
+            "engines": [{"engine": "claude", "version": "2.1.201", "present": true}]
+        })
+    );
+    assert_eq!(serde_json::from_value::<ImageStatusOk>(value).unwrap(), ok);
+
+    // A current image still carries the field; embedders never infer it.
+    let current = serde_json::to_value(ImageReport {
+        present: true,
+        label: Some("3".into()),
+        stale: false,
+    })
+    .unwrap();
+    assert_eq!(
+        current,
+        json!({"present": true, "label": "3", "stale": false})
+    );
 }
 
 #[test]

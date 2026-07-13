@@ -148,6 +148,7 @@ fn session_meta(
             deltas: None,
             result_schema: None,
             egress_extra: None,
+            egress: None,
             system_prompt_extra: None,
             context: None,
         },

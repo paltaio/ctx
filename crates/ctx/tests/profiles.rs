@@ -310,6 +310,7 @@ fn session_creation_pre_creates_the_shadow_target_dirs() {
             deltas: None,
             result_schema: None,
             egress_extra: None,
+            egress: None,
             system_prompt_extra: None,
             context: None,
         },

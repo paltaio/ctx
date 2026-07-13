@@ -171,6 +171,7 @@ async fn the_prologue_alone_drives_ask_and_result_through_the_sandbox() {
             deltas: None,
             result_schema: Some(codeword_schema()),
             egress_extra: None,
+            egress: None,
             system_prompt_extra: None,
             context: None,
         })
