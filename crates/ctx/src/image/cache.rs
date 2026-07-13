@@ -35,7 +35,7 @@ pub const CLAUDE_PIN: &str = "2.1.201";
 
 /// The built-in codex binary pin, bumped with ctx releases;
 /// `[engines.codex] version` overrides it.
-pub const CODEX_PIN: &str = "0.144.0";
+pub const CODEX_PIN: &str = "0.144.1";
 
 /// claude's official release channel.
 const CLAUDE_BASE_URL: &str = "https://downloads.claude.ai/claude-code-releases";

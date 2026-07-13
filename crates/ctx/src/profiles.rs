@@ -108,7 +108,7 @@ const CLAUDE_SHADOW: &[ShadowEntry] = &[
 /// The sqlite `-wal`/`-shm` sidecars need no entries: sqlite resolves
 /// the main db symlink and creates its journals next to the resolved
 /// file, so shadowing the main db is sufficient. The sqlite basenames
-/// carry a schema-version suffix tied to codex 0.144.0; a codex version
+/// carry a schema-version suffix tied to codex 0.144.1; a codex version
 /// bump must re-verify these names.
 const CODEX_SHADOW: &[ShadowEntry] = &[
     dir("sessions"),
