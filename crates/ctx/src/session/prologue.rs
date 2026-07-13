@@ -32,14 +32,14 @@ pub(super) struct PrologueInput<'a> {
 const COMMANDS: &str = "\
 - `ctx ask <question> [--option TEXT]... [--multi] [--allow-other] [--block S]`: ask the human operator; the answer prints to stdout. A detach notice means the answer arrives later as a message; poll it with `ctx wait <id>`.
 - `ctx notify [--level info|warn|error] <message>`: send the operator a status update.
-- `ctx spawn --engine ENGINE --prompt TEXT [--model MODEL] [--effort EFFORT]`: start a child agent; prints its agent id, and its completion summary arrives as a message.
+- `ctx spawn --engine ENGINE --prompt TEXT [--model MODEL] [--effort EFFORT]`: start a child agent; prints its agent id, and when the child finishes its summary or failure arrives as a message.
 - `ctx send <agent> <text>`: queue a message for another agent's next turn.
 - `ctx agents`: list this session's agents, one JSON object per line.
 - `ctx stop <agent>`: stop one of your descendant agents.
 - `ctx fetch <url> [--method M] [--header NAME:VALUE]... [--data @FILE|TEXT]`: HTTP request through the host; allowlisted domains only.
 - `ctx result [--file PATH]`: submit the session's final result; reads stdin without --file. Root agent only.
 - `ctx tool <name> --json '<args>'`: invoke a registered tool.
-- `ctx wait <id> [--timeout S]`: poll a detached ask or tool call.";
+- `ctx wait <id> [--timeout S]`: join one of your child agents, or poll a detached ask or tool call.";
 
 /// What a session-static prologue is built from: the session's
 /// configured caps and shared inputs, never any agent's remaining

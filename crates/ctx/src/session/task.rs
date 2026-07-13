@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::runner::{OutputLine, ProcessRunner, RunningProcess};
 use super::{
-    AGENT_TOKEN_ENV, AgentInfo, AgentTokens, AskSpec, ManagerConfig, PendingKind,
+    AGENT_TOKEN_ENV, AgentInfo, AgentJoin, AgentTokens, AskSpec, ManagerConfig, PendingKind,
     PendingResolution, SessionError, SpawnSpec, locks, prologue,
 };
 use crate::engine::{
@@ -205,6 +205,11 @@ pub(super) enum Cmd {
         target: String,
         reply: Reply<()>,
     },
+    Join {
+        caller: String,
+        target: String,
+        reply: Reply<AgentJoin>,
+    },
     RegisterPending {
         agent: String,
         kind: PendingKind,
@@ -357,11 +362,38 @@ struct Agent {
     /// model's window is deferred to the next turn boundary.
     ladder_stale: bool,
     finished: Option<AgentStatus>,
+    /// The terminal notice recorded when the agent finished: the payload
+    /// a resolved join prints, and the text of the injection queued to
+    /// the direct parent.
+    notice: Option<String>,
 }
 
 impl Agent {
     fn live(&self) -> bool {
         self.finished.is_none()
+    }
+}
+
+/// One blocked `ctx wait` join on a child agent.
+struct Joiner {
+    caller: String,
+    tx: oneshot::Sender<String>,
+}
+
+/// The terminal notice for a finished agent: names the agent and its
+/// terminal status, and carries the detail when one exists (the
+/// completion summary for a completed agent, the finish message
+/// otherwise).
+fn terminal_notice(id: &str, status: AgentStatus, detail: Option<&str>) -> String {
+    let status = match status {
+        AgentStatus::Completed => "completed",
+        AgentStatus::Failed => "failed",
+        AgentStatus::Killed => "killed",
+        AgentStatus::CapExceeded => "exceeded its cap",
+    };
+    match detail {
+        Some(detail) => format!("Agent {id} {status}: {detail}"),
+        None => format!("Agent {id} {status}"),
     }
 }
 
@@ -501,6 +533,9 @@ struct SessionTask {
     state: SessionState,
     agents: HashMap<String, Agent>,
     pendings: HashMap<String, Pending>,
+    /// Open agent joins, by target: `ctx wait` callers blocked on the
+    /// target's terminal transition.
+    joins: HashMap<String, Vec<Joiner>>,
     /// The advisory lock map: canonical written path -> last writing
     /// agent.
     locks: HashMap<String, String>,
@@ -578,6 +613,7 @@ pub(super) async fn run(seed: SessionSeed) {
         state,
         agents: HashMap::new(),
         pendings: HashMap::new(),
+        joins: HashMap::new(),
         locks: HashMap::new(),
         tools: BTreeMap::new(),
         armed: None,
@@ -1128,6 +1164,7 @@ impl SessionTask {
             ladder,
             ladder_stale: false,
             finished: None,
+            notice: None,
         };
         self.agents.insert(ROOT_AGENT.to_owned(), agent);
         self.emit(Event::AgentStarted(AgentStarted {
@@ -1202,6 +1239,7 @@ impl SessionTask {
                     ladder,
                     ladder_stale: false,
                     finished: stored.status,
+                    notice: None,
                 },
             );
         }
@@ -1374,6 +1412,14 @@ impl SessionTask {
                 let result = self.handle_stop(&caller, &target).await;
                 let _ = reply.send(result);
             }
+            Cmd::Join {
+                caller,
+                target,
+                reply,
+            } => {
+                let result = self.handle_join(&caller, &target);
+                let _ = reply.send(result);
+            }
             Cmd::RegisterPending {
                 agent,
                 kind,
@@ -1446,6 +1492,7 @@ impl SessionTask {
             | Cmd::DetachPending { reply, .. }
             | Cmd::SetTools { reply, .. } => deny(reply),
             Cmd::Spawn { reply, .. } => deny(reply),
+            Cmd::Join { reply, .. } => deny(reply),
             Cmd::Ask { reply, .. } => deny(reply),
             Cmd::ExpireQuestion { reply, .. } | Cmd::ResolvePending { reply, .. } => deny(reply),
         }
@@ -1679,6 +1726,7 @@ impl SessionTask {
             ladder,
             ladder_stale: false,
             finished: None,
+            notice: None,
         };
         self.agents.insert(id.clone(), agent);
         self.emit(Event::AgentStarted(AgentStarted {
@@ -1716,8 +1764,13 @@ impl SessionTask {
             .map(|(id, _)| id.clone())
             .collect();
         for id in live {
-            self.finish_agent(&id, AgentStatus::Killed, Some("session killed".to_owned()))
-                .await;
+            self.finish_agent(
+                &id,
+                AgentStatus::Killed,
+                Some("session killed".to_owned()),
+                false,
+            )
+            .await;
         }
         if self.broken {
             // set_state is inert on a broken session and emission is dead,
@@ -1954,6 +2007,7 @@ impl SessionTask {
                 ROOT_AGENT,
                 AgentStatus::Failed,
                 Some("result retries exhausted".to_owned()),
+                false,
             )
             .await;
             self.set_state(SessionState::Failed, "result retries exhausted")
@@ -2279,14 +2333,96 @@ impl SessionTask {
                 agent: target.to_owned(),
             });
         }
+        // The stop's synchronous exit is the direct parent's notification;
+        // a stop by a more distant ancestor still queues the notice.
+        let notify = self
+            .agents
+            .get(target)
+            .is_some_and(|a| a.parent.as_deref() != Some(caller));
         self.finish_agent(
             target,
             AgentStatus::Killed,
             Some(format!("stopped by agent {caller}")),
+            notify,
         )
         .await;
+        self.pump().await;
         self.recompute("agent stopped").await;
         Ok(())
+    }
+
+    /// An agent-join `ctx wait`: answers a terminal target from its
+    /// stored notice, or registers the caller for the target's terminal
+    /// transition.
+    fn handle_join(&mut self, caller: &str, target: &str) -> Result<AgentJoin, SessionError> {
+        self.guard_killed()?;
+        if !self.agents.contains_key(target) {
+            return Err(SessionError::AgentNotFound {
+                agent: target.to_owned(),
+            });
+        }
+        if !self.is_descendant(target, caller) {
+            return Err(SessionError::NotDescendant {
+                agent: target.to_owned(),
+            });
+        }
+        let ready = self.agents.get(target).and_then(|agent| {
+            agent.finished.map(|status| {
+                let notice = agent
+                    .notice
+                    .clone()
+                    .unwrap_or_else(|| terminal_notice(target, status, None));
+                (notice, agent.parent.as_deref() == Some(caller))
+            })
+        });
+        if let Some((notice, direct_parent)) = ready {
+            if direct_parent {
+                self.consume_queued(caller, &notice);
+            }
+            return Ok(AgentJoin::Ready(notice));
+        }
+        let (tx, rx) = oneshot::channel();
+        let joiners = self.joins.entry(target.to_owned()).or_default();
+        joiners.retain(|joiner| !joiner.tx.is_closed());
+        joiners.push(Joiner {
+            caller: caller.to_owned(),
+            tx,
+        });
+        Ok(AgentJoin::Pending(rx))
+    }
+
+    /// Removes an agent's still-queued copy of a notice, so a resolved
+    /// join delivers it exactly once.
+    fn consume_queued(&mut self, agent: &str, notice: &str) {
+        let Some(agent) = self.agents.get_mut(agent) else {
+            return;
+        };
+        if let Some(at) = agent.queue.iter().position(|queued| queued == notice) {
+            agent.queue.remove(at);
+        }
+    }
+
+    /// Resolves every open join on a finished agent with its terminal
+    /// notice; a join delivered to the direct parent consumes the copy
+    /// queued for it, so the notice lands exactly once.
+    fn resolve_joins(&mut self, id: &str) {
+        let Some(joiners) = self.joins.remove(id) else {
+            return;
+        };
+        let Some((notice, parent)) = self.agents.get(id).map(|agent| {
+            (
+                agent.notice.clone().unwrap_or_default(),
+                agent.parent.clone(),
+            )
+        }) else {
+            return;
+        };
+        for joiner in joiners {
+            let to_parent = parent.as_deref() == Some(joiner.caller.as_str());
+            if joiner.tx.send(notice.clone()).is_ok() && to_parent {
+                self.consume_queued(&joiner.caller, &notice);
+            }
+        }
     }
 
     /// Whether `target` sits strictly below `ancestor` in the agent tree.
@@ -3148,6 +3284,7 @@ impl SessionTask {
                         ROOT_AGENT,
                         AgentStatus::Failed,
                         Some("no valid result after the nudge turn".to_owned()),
+                        false,
                     )
                     .await;
                     self.set_state(
@@ -3190,20 +3327,9 @@ impl SessionTask {
             // the late answer revives it.
             self.recompute("turn ended awaiting an answer").await;
         } else {
-            let summary = {
-                let text = self
-                    .agents
-                    .get(id)
-                    .and_then(|a| a.last_text.clone())
-                    .unwrap_or_else(|| "(no output)".to_owned());
-                format!("Agent {id} completed: {text}")
-            };
-            let parent = self.agents.get(id).and_then(|a| a.parent.clone());
-            self.finish_agent(id, AgentStatus::Completed, None).await;
-            if let Some(parent) = parent {
-                self.inject(&parent, summary).await;
-                self.pump().await;
-            }
+            self.finish_agent(id, AgentStatus::Completed, None, true)
+                .await;
+            self.pump().await;
             self.recompute("agent finished").await;
         }
     }
@@ -3433,16 +3559,13 @@ impl SessionTask {
     /// a recoverable reference, a child's failure is reported to its
     /// parent.
     async fn fail_agent(&mut self, id: &str, reason: &str, detail: String) {
-        let parent = self.agents.get(id).and_then(|a| a.parent.clone());
         let reference = self.recoverable_ref(id);
-        self.finish_agent(id, AgentStatus::Failed, Some(detail.clone()))
+        self.finish_agent(id, AgentStatus::Failed, Some(detail), true)
             .await;
         if id == ROOT_AGENT {
             self.set_state(SessionState::Failed, &format!("{reason}; {reference}"))
                 .await;
-        } else if let Some(parent) = parent {
-            self.inject(&parent, format!("Agent {id} failed: {detail}"))
-                .await;
+        } else {
             self.pump().await;
         }
     }
@@ -3513,16 +3636,11 @@ impl SessionTask {
     }
 
     async fn finish_cap(&mut self, id: &str, what: &str) {
-        let parent = self.agents.get(id).and_then(|a| a.parent.clone());
-        self.finish_agent(id, AgentStatus::CapExceeded, Some(what.to_owned()))
+        self.finish_agent(id, AgentStatus::CapExceeded, Some(what.to_owned()), true)
             .await;
         if id == ROOT_AGENT {
             self.set_state(SessionState::Failed, &format!("root agent: {what}"))
                 .await;
-        } else if let Some(parent) = parent {
-            self.inject(&parent, format!("Agent {id} exceeded its cap: {what}"))
-                .await;
-            self.kick.push(parent);
         }
     }
 
@@ -3719,10 +3837,13 @@ impl SessionTask {
             .map(|(id, _)| id.clone())
             .collect();
         for id in descendants {
+            // A teardown kill queues no terminal notice: it would revive
+            // the parents the session just settled.
             self.finish_agent(
                 &id,
                 AgentStatus::Killed,
                 Some("session completed".to_owned()),
+                false,
             )
             .await;
         }
@@ -3735,7 +3856,7 @@ impl SessionTask {
                     .and_then(|a| a.last_text.clone())
             })
             .unwrap_or_default();
-        self.finish_agent(ROOT_AGENT, AgentStatus::Completed, None)
+        self.finish_agent(ROOT_AGENT, AgentStatus::Completed, None, false)
             .await;
         self.emit(Event::SessionResult(SessionResult {
             text,
@@ -3746,9 +3867,18 @@ impl SessionTask {
     }
 
     /// Ends an agent: cancels its running turn, drops its queue and
-    /// pending waits, and announces the finish.
-    async fn finish_agent(&mut self, id: &str, status: AgentStatus, message: Option<String>) {
-        {
+    /// pending waits, records its terminal notice, and announces the
+    /// finish. With `notify`, the notice is queued as an injection to the
+    /// direct parent; open joins on the agent resolve either way, and a
+    /// join delivered to the direct parent consumes the queued notice.
+    async fn finish_agent(
+        &mut self,
+        id: &str,
+        status: AgentStatus,
+        message: Option<String>,
+        notify: bool,
+    ) {
+        let notice = {
             let Some(agent) = self.agents.get_mut(id) else {
                 return;
             };
@@ -3756,6 +3886,17 @@ impl SessionTask {
                 return;
             }
             agent.finished = Some(status);
+            let detail = match status {
+                AgentStatus::Completed => Some(
+                    agent
+                        .last_text
+                        .clone()
+                        .unwrap_or_else(|| "(no output)".to_owned()),
+                ),
+                _ => message.clone(),
+            };
+            let notice = terminal_notice(id, status, detail.as_deref());
+            agent.notice = Some(notice.clone());
             agent.queue.clear();
             if let Some(token) = agent.running.take() {
                 token.cancel();
@@ -3763,7 +3904,8 @@ impl SessionTask {
             if let Some(retry) = agent.retry.take() {
                 retry.token.cancel();
             }
-        }
+            notice
+        };
         // A finished agent's helper token no longer authenticates.
         self.tokens.remove(&self.sid, id);
         // A terminal agent's waits can never be answered, so they are
@@ -3778,6 +3920,10 @@ impl SessionTask {
             message,
         }))
         .await;
+        if notify && let Some(parent) = self.agents.get(id).and_then(|a| a.parent.clone()) {
+            self.inject(&parent, notice).await;
+        }
+        self.resolve_joins(id);
         self.sync_meta().await;
     }
 

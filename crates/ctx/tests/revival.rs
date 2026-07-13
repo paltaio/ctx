@@ -182,6 +182,59 @@ async fn a_revived_worker_at_its_turn_cap_finishes_cap_exceeded() {
 }
 
 #[tokio::test]
+async fn a_cap_exceeded_child_notifies_its_parent() {
+    let mut spec = create_spec("orchestrate");
+    spec.caps = Some(Caps {
+        max_turns_per_agent: Some(2),
+        ..Caps::default()
+    });
+    let rig = rig(&[
+        // Root turn 1: outlives the child's whole story, collecting its
+        // notices for one delivery turn.
+        lines(&[
+            sleep_line(2000),
+            final_line("root done"),
+            EXIT_OK.to_owned(),
+        ]),
+        lines(&[final_line("implemented"), EXIT_OK.to_owned()]),
+        lines(&[final_line("fixed"), EXIT_OK.to_owned()]),
+        // Root turn 2: the queued notices; quiet end.
+        lines(&[final_line("all done"), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn("implement"))
+        .await
+        .unwrap();
+    wait_finish_count(&rig.store, &sid, "a2", 1).await;
+    rig.manager
+        .send(&sid, Some("a2"), "one more fix", None, false)
+        .await
+        .unwrap();
+    wait_finish_count(&rig.store, &sid, "a2", 2).await;
+
+    // The second revival finds the child's turn allowance spent: it
+    // finishes cap-exceeded, and the cap notice reaches the parent.
+    rig.manager
+        .send(&sid, Some("a2"), "again", None, false)
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        finishes(events).contains(&("a2".to_owned(), AgentStatus::CapExceeded))
+    })
+    .await;
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 4);
+    let delivery = &specs[3].prompt;
+    assert!(
+        delivery.contains("Agent a2 exceeded its cap: turn cap exhausted"),
+        "got {delivery:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_child_recompletion_cascades_revival_to_the_root_and_a_fresh_result_wins() {
     let rig = rig(&[
         // Root turn 1: ends while the child still runs.

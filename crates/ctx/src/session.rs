@@ -285,6 +285,17 @@ pub enum PendingKind {
     Callback,
 }
 
+/// How an agent join starts against the target's current state.
+#[derive(Debug)]
+pub enum AgentJoin {
+    /// The child is already terminal; the payload is its stored terminal
+    /// notice.
+    Ready(String),
+    /// The child is live; the receiver resolves with the terminal notice
+    /// when the child reaches a terminal state.
+    Pending(oneshot::Receiver<String>),
+}
+
 /// How a pending wait was resolved relative to its blocking window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingResolution {
@@ -1277,6 +1288,32 @@ impl SessionManager {
         target: &str,
     ) -> Result<(), SessionError> {
         self.command(sid, |reply| Cmd::Stop {
+            caller: caller.to_owned(),
+            target: target.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    /// Joins one of the caller's descendant agents, as `ctx wait` on an
+    /// agent id. An already-terminal child answers immediately with its
+    /// stored terminal notice - consuming the copy still queued for a
+    /// direct-parent caller, never reviving - and a live child hands back
+    /// a receiver its terminal notice resolves. A join is not a pending
+    /// wait: it registers nothing and never rests the session at
+    /// waiting-input.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session or target, a killed
+    /// session, or a target that is not a descendant of the caller.
+    pub async fn join_agent(
+        &self,
+        sid: &str,
+        caller: &str,
+        target: &str,
+    ) -> Result<AgentJoin, SessionError> {
+        self.command(sid, |reply| Cmd::Join {
             caller: caller.to_owned(),
             target: target.to_owned(),
             reply,

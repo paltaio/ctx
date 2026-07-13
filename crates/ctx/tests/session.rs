@@ -506,6 +506,139 @@ async fn armed_completion_ends_the_session_and_kills_live_descendants() {
         reason.as_deref(),
         Some("result submitted and root turn ended")
     );
+
+    // The teardown kill queues no terminal notice: nothing revives the
+    // completed root, so the session settles at two turns.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let events = decode(&rig.store.events_after(&sid, 0).unwrap());
+    assert_eq!(states_only(&events).last(), Some(&SessionState::Completed));
+    assert_eq!(rig.engine.specs().len(), 2);
+}
+
+#[tokio::test]
+async fn a_failed_childs_undelivered_notice_blocks_completion_until_delivered() {
+    let mut spec = create_spec("orchestrate");
+    spec.policies = death_policy(0);
+    let rig = rig(&[
+        // Root turn 1: outlives the child's failure, then ends with the
+        // notice still queued.
+        lines(&[
+            sleep_line(1000),
+            final_line("phase one"),
+            EXIT_OK.to_owned(),
+        ]),
+        // Child: fails outright, with resumes disabled.
+        lines(&[sleep_line(200), EXIT_FAILED.to_owned()]),
+        // Root turn 2: the failure notice; quiet end.
+        lines(&[final_line("handled"), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("fragile work"))
+        .await
+        .unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert!(finishes(&events).contains(&(
+        "a2".to_owned(),
+        AgentStatus::Failed,
+        Some("engine reported a failed turn".to_owned())
+    )));
+    // The failed child was gone before the root turn ended, but its
+    // undelivered notice held completion open for the delivery turn.
+    assert_eq!(
+        states_only(&events),
+        vec![
+            SessionState::Created,
+            SessionState::Running,
+            SessionState::Completed,
+        ]
+    );
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 3);
+    assert_eq!(
+        specs[2].prompt,
+        "Agent a2 failed: engine reported a failed turn"
+    );
+    assert_eq!(results(&events), vec![("handled".to_owned(), None)]);
+}
+
+#[tokio::test]
+async fn a_parents_own_stop_queues_no_notice() {
+    let rig = rig(&[
+        lines(&[sleep_line(600), final_line("root done"), EXIT_OK.to_owned()]),
+        lines(&[sleep_line(30_000), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("orchestrate"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("busywork"))
+        .await
+        .unwrap();
+    rig.manager.stop_agent(&sid, "a1", "a2").await.unwrap();
+
+    // The stop's synchronous exit was the notification: no notice was
+    // queued, so the root turn's end finds the session quiet.
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert!(finishes(&events).contains(&(
+        "a2".to_owned(),
+        AgentStatus::Killed,
+        Some("stopped by agent a1".to_owned())
+    )));
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(results(&events), vec![("root done".to_owned(), None)]);
+}
+
+#[tokio::test]
+async fn an_ancestors_stop_notifies_the_direct_parent() {
+    let rig = rig(&[
+        // Root: waits out the subtree, then ends quietly.
+        lines(&[
+            sleep_line(1500),
+            final_line("root done"),
+            EXIT_OK.to_owned(),
+        ]),
+        // Middle child turn 1: ends after the stop lands.
+        lines(&[sleep_line(400), final_line("mid done"), EXIT_OK.to_owned()]),
+        // Grandchild: killed mid-turn by the root's stop.
+        lines(&[sleep_line(30_000), EXIT_OK.to_owned()]),
+        // Middle child turn 2: the kill notice; then it completes.
+        lines(&[final_line("noted"), EXIT_OK.to_owned()]),
+        // Root turn 2: the middle child's summary.
+        lines(&[final_line("all done"), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("orchestrate"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("middle"))
+        .await
+        .unwrap();
+    rig.manager
+        .spawn_agent(&sid, "a2", spawn_spec("leaf"))
+        .await
+        .unwrap();
+    rig.manager.stop_agent(&sid, "a1", "a3").await.unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert!(finishes(&events).contains(&(
+        "a3".to_owned(),
+        AgentStatus::Killed,
+        Some("stopped by agent a1".to_owned())
+    )));
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 5);
+    assert_eq!(specs[3].prompt, "Agent a3 killed: stopped by agent a1");
+    assert_eq!(specs[4].prompt, "Agent a2 completed: noted");
 }
 
 #[tokio::test]

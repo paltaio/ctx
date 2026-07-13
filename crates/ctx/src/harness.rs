@@ -36,7 +36,9 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::session::{AskSpec, PendingResolution, SessionError, SessionManager, SpawnSpec};
+use crate::session::{
+    AgentJoin, AskSpec, PendingResolution, SessionError, SessionManager, SpawnSpec,
+};
 use crate::store::{Store, StoreError};
 use crate::wire::{ApprovalMode, ApprovalTimeout, ErrorCode, Policies, ToolSpec, WireError};
 
@@ -791,7 +793,7 @@ impl HarnessServer {
             "agents" => self.op_agents(sid).await,
             "stop" => self.op_stop(sid, &agent, request.args).await,
             "spawn" => self.op_spawn(sid, &agent, request.args).await,
-            "wait" => self.op_wait(sid, request.args).await,
+            "wait" => self.op_wait(sid, &agent, request.args).await,
             "tool" => self.op_tool(sid, &agent, request.args).await,
             "result" => self.op_result(sid, &agent, request.args).await,
             "fetch" => self.op_fetch(sid, &agent, request.args).await,
@@ -1142,11 +1144,12 @@ impl HarnessServer {
         }
     }
 
-    /// Polls a detached question or tool call: the answer or result when
+    /// Polls a detached question or tool call - the answer or result when
     /// it is (or becomes) resolved within the timeout, the detach notice
-    /// again otherwise. Detached approvals are not pollable; their outcome
-    /// is always injected.
-    async fn op_wait(&self, sid: &str, args: Value) -> Response {
+    /// again otherwise - or joins a child agent when the id names one;
+    /// the host resolves the id's kind. Detached approvals are not
+    /// pollable; their outcome is always injected.
+    async fn op_wait(&self, sid: &str, agent: &str, args: Value) -> Response {
         let args: WaitArgs = match parse(args) {
             Ok(args) => args,
             Err(response) => return response,
@@ -1189,7 +1192,60 @@ impl HarnessServer {
                 Err(_elapsed) => Response::detached(args.id),
             };
         }
-        Response::err(ErrorCode::NotFound, format!("no pending wait {}", args.id))
+        match self.manager.join_agent(sid, agent, &args.id).await {
+            Ok(join) => self.join_child(sid, agent, &args.id, join, window).await,
+            Err(SessionError::AgentNotFound { .. }) => {
+                Response::err(ErrorCode::NotFound, format!("no pending wait {}", args.id))
+            }
+            Err(e) => session_err(&e),
+        }
+    }
+
+    /// Joins a child agent for a wait, bracketed by the helper-op tool
+    /// events: blocks up to the window for the child's terminal notice
+    /// and reports the detach notice on lapse, after which a later wait
+    /// on the same child is an ordinary poll.
+    async fn join_child(
+        &self,
+        sid: &str,
+        agent: &str,
+        target: &str,
+        join: AgentJoin,
+        window: Duration,
+    ) -> Response {
+        let call_id = format!("c{}", self.next_call.fetch_add(1, Ordering::Relaxed));
+        if let Err(e) = self
+            .manager
+            .helper_tool_started(sid, agent, &call_id, "wait", json!({"agent": target}))
+            .await
+        {
+            return session_err(&e);
+        }
+        let response = match join {
+            AgentJoin::Ready(notice) => Response::answer(&notice),
+            AgentJoin::Pending(mut rx) => match tokio::time::timeout(window, &mut rx).await {
+                Ok(Ok(notice)) => Response::answer(&notice),
+                Ok(Err(_)) => Response::err(ErrorCode::Internal, "agent join dropped"),
+                // The window lapsed; a notice that raced its end is
+                // delivered rather than dropped with the receiver.
+                Err(_elapsed) => match rx.try_recv() {
+                    Ok(notice) => Response::answer(&notice),
+                    Err(_) => Response::detached(target.to_owned()),
+                },
+            },
+        };
+        let (ok, result, error) = if let Some(error) = &response.error {
+            (false, None, Some(error.message.clone()))
+        } else if let Some(id) = &response.detached {
+            (true, Some(json!({ "detached": id })), None)
+        } else {
+            (true, response.data.clone(), None)
+        };
+        let _ = self
+            .manager
+            .helper_tool_finished(sid, &call_id, ok, result, error)
+            .await;
+        response
     }
 
     /// Invokes a registered callback tool: an ask-first tool goes through

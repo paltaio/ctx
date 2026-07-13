@@ -26,8 +26,10 @@ mod common_fake;
 mod common_helper;
 use common_fake::{
     BLOCK_UNIT, EXIT_OK, Rig, ScriptEngine, create_spec, decode, final_line, lines, long_turn,
-    sleep_line, wait_state, wait_until,
+    sleep_line, spawn_spec, wait_state, wait_until,
 };
+
+const EXIT_FAILED: &str = r#"{"exit":"failed"}"#;
 
 fn rig(scripts: &[String]) -> Rig {
     common_fake::rig_with(
@@ -1833,6 +1835,281 @@ async fn wait_polls_a_detached_tool_call_and_picks_up_its_late_result() {
     let response = call(socket, request("wait", &token, json!({"id": "x9"}))).await;
     assert_eq!(err_code(&response), "not_found");
     assert_eq!(err_message(&response), "no pending wait x9");
+}
+
+#[tokio::test]
+async fn wait_joins_a_child_and_consumes_its_terminal_notice() {
+    let rig = rig(&[
+        // Root: idles past the join, then ends; the consumed notice
+        // leaves nothing to deliver, so the turn end completes the
+        // session.
+        lines(&[
+            sleep_line(1200),
+            final_line("root done"),
+            EXIT_OK.to_owned(),
+        ]),
+        lines(&[
+            sleep_line(300),
+            final_line("child done"),
+            EXIT_OK.to_owned(),
+        ]),
+    ]);
+    let (sid, socket, token) = rig.start(create_spec("orchestrate")).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("help out"))
+        .await
+        .unwrap();
+
+    let response = call(socket, request("wait", &token, json!({"id": "a2"}))).await;
+    assert!(is_ok(&response), "got {response}");
+    assert_eq!(response["data"]["answer"], "Agent a2 completed: child done");
+
+    // Exactly once: the resolved wait consumed the queued notice, so no
+    // summary turn follows the root turn's end.
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(rig.engine.specs().len(), 2);
+
+    // The join rides the helper-op tool events.
+    let call_id = events
+        .iter()
+        .find_map(|e| match e {
+            Event::ToolStarted(t) if t.tool == "wait" && t.agent_id == "a1" => {
+                Some(t.call_id.clone())
+            }
+            _ => None,
+        })
+        .expect("a tool.started for the wait");
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::ToolFinished(f) if f.call_id == call_id && f.ok
+    )));
+}
+
+#[tokio::test]
+async fn wait_on_an_already_terminal_child_returns_the_payload_without_reviving() {
+    let rig = rig(&[
+        long_turn(),
+        lines(&[final_line("child done"), EXIT_OK.to_owned()]),
+    ]);
+    let (sid, socket, token) = rig.start(create_spec("orchestrate")).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("quick work"))
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == "a2"))
+    })
+    .await;
+
+    let payload = "Agent a2 completed: child done";
+    let response = call(socket.clone(), request("wait", &token, json!({"id": "a2"}))).await;
+    assert_eq!(response["data"]["answer"], payload);
+
+    // A repeat wait returns the same payload from stored state.
+    let response = call(socket, request("wait", &token, json!({"id": "a2"}))).await;
+    assert_eq!(response["data"]["answer"], payload);
+
+    // The joins never revived the child: no resume turn ran and its one
+    // finish stands.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(rig.engine.specs().len(), 2);
+    let events = decode(&rig.store.events_after(&sid, 0).unwrap());
+    let finishes = events
+        .iter()
+        .filter(|e| matches!(e, Event::AgentFinished(_)))
+        .count();
+    assert_eq!(finishes, 1);
+}
+
+#[tokio::test]
+async fn wait_on_a_failed_child_reports_the_failure_and_stays_ok() {
+    let mut spec = create_spec("orchestrate");
+    spec.policies = policies(|p| {
+        p.engine_death = Some(EngineDeathPolicy { resume_attempts: 0 });
+    });
+    let rig = rig(&[
+        long_turn(),
+        lines(&[sleep_line(300), EXIT_FAILED.to_owned()]),
+    ]);
+    let (sid, socket, token) = rig.start(spec).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("fragile work"))
+        .await
+        .unwrap();
+
+    // The failed child resolves the wait with its status and message; the
+    // exit code reports the wait, not the child.
+    let response = call(socket, request("wait", &token, json!({"id": "a2"}))).await;
+    assert!(is_ok(&response), "got {response}");
+    assert_eq!(
+        response["data"]["answer"],
+        "Agent a2 failed: engine reported a failed turn"
+    );
+}
+
+#[tokio::test]
+async fn a_lapsed_join_detaches_and_the_notice_injects_at_the_boundary() {
+    let mut spec = create_spec("orchestrate");
+    spec.policies = question_policy(2);
+    let rig = rig(&[
+        lines(&[
+            sleep_line(1500),
+            final_line("root done"),
+            EXIT_OK.to_owned(),
+        ]),
+        lines(&[
+            sleep_line(600),
+            final_line("child done"),
+            EXIT_OK.to_owned(),
+        ]),
+        // Root turn 2: the boundary delivery of the unconsumed notice.
+        lines(&[final_line("all done"), EXIT_OK.to_owned()]),
+    ]);
+    let (sid, socket, token) = rig.start(spec).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("slow work"))
+        .await
+        .unwrap();
+
+    // A huge requested timeout still detaches at the policy ceiling.
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        call(
+            socket,
+            request(
+                "wait",
+                &token,
+                json!({"id": "a2", "timeout_s": 1_000_000_u64}),
+            ),
+        ),
+    )
+    .await
+    .expect("the join should detach at the policy ceiling");
+    assert_eq!(response["detached"], "a2");
+
+    // The child finishes after the lapse; its notice arrives as the
+    // ordinary turn-boundary injection.
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 3);
+    assert_eq!(specs[2].prompt, "Agent a2 completed: child done");
+}
+
+#[tokio::test]
+async fn a_rewait_after_detach_polls_the_stored_state_and_consumes_the_notice() {
+    let mut spec = create_spec("orchestrate");
+    spec.policies = question_policy(2);
+    let rig = rig(&[
+        lines(&[
+            sleep_line(1500),
+            final_line("root done"),
+            EXIT_OK.to_owned(),
+        ]),
+        lines(&[
+            sleep_line(300),
+            final_line("child done"),
+            EXIT_OK.to_owned(),
+        ]),
+    ]);
+    let (sid, socket, token) = rig.start(spec).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("slow work"))
+        .await
+        .unwrap();
+
+    let response = call(socket.clone(), request("wait", &token, json!({"id": "a2"}))).await;
+    assert_eq!(response["detached"], "a2");
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == "a2"))
+    })
+    .await;
+
+    // The re-wait is an ordinary poll: it takes the payload and consumes
+    // the queued notice, so the root's turn end completes the session.
+    let response = call(socket, request("wait", &token, json!({"id": "a2"}))).await;
+    assert_eq!(response["data"]["answer"], "Agent a2 completed: child done");
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(rig.engine.specs().len(), 2);
+}
+
+#[tokio::test]
+async fn wait_reaches_descendants_only_and_unknown_agent_ids_are_not_found() {
+    let rig = rig(&[long_turn(), long_turn(), long_turn()]);
+    let (sid, socket, token_root) = rig.start(create_spec("tree")).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("left"))
+        .await
+        .unwrap();
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("right"))
+        .await
+        .unwrap();
+    let token_a2 = rig.manager.agent_token(&sid, "a2").unwrap();
+
+    // Ancestors and siblings are out of reach.
+    let response = call(
+        socket.clone(),
+        request("wait", &token_a2, json!({"id": "a1"})),
+    )
+    .await;
+    assert_eq!(err_code(&response), "denied");
+    assert_eq!(
+        err_message(&response),
+        "agent a1 is not a descendant of the caller"
+    );
+    let response = call(
+        socket.clone(),
+        request("wait", &token_a2, json!({"id": "a3"})),
+    )
+    .await;
+    assert_eq!(err_code(&response), "denied");
+
+    let response = call(socket, request("wait", &token_root, json!({"id": "a9"}))).await;
+    assert_eq!(err_code(&response), "not_found");
+    assert_eq!(err_message(&response), "no pending wait a9");
+}
+
+#[tokio::test]
+async fn a_wait_on_a_deeper_descendant_consumes_nothing() {
+    let rig = rig(&[
+        // Root: joins the grandchild, then idles out the subtree.
+        lines(&[
+            sleep_line(2000),
+            final_line("root done"),
+            EXIT_OK.to_owned(),
+        ]),
+        // Middle child turn 1: ends after the grandchild's notice queues.
+        lines(&[sleep_line(800), final_line("mid done"), EXIT_OK.to_owned()]),
+        // Grandchild: completes while both parents run.
+        lines(&[sleep_line(300), final_line("leaf done"), EXIT_OK.to_owned()]),
+        // Middle child turn 2: the grandchild's notice, unconsumed.
+        lines(&[final_line("noted"), EXIT_OK.to_owned()]),
+        // Root turn 2: the middle child's summary.
+        lines(&[final_line("all done"), EXIT_OK.to_owned()]),
+    ]);
+    let (sid, socket, token_root) = rig.start(create_spec("tree")).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("middle"))
+        .await
+        .unwrap();
+    rig.manager
+        .spawn_agent(&sid, "a2", spawn_spec("leaf"))
+        .await
+        .unwrap();
+
+    let response = call(socket, request("wait", &token_root, json!({"id": "a3"}))).await;
+    assert_eq!(response["data"]["answer"], "Agent a3 completed: leaf done");
+
+    // The direct parent still receives its boundary notice.
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 5);
+    assert_eq!(specs[3].prompt, "Agent a3 completed: leaf done");
+    assert_eq!(specs[4].prompt, "Agent a2 completed: noted");
 }
 
 #[tokio::test]
