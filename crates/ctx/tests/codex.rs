@@ -70,6 +70,8 @@ fn a_first_turn_builds_the_headless_exec() {
         "--dangerously-bypass-approvals-and-sandbox",
         "--model",
         "gpt-5.1-codex",
+        "-c",
+        "features.multi_agent=false",
         "-",
     ];
     assert_eq!(argv, expected.map(str::to_owned).to_vec());
@@ -110,6 +112,8 @@ fn a_resume_turn_resumes_the_stored_thread_without_cd() {
         "--model",
         "gpt-5.1-codex",
         "-c",
+        "features.multi_agent=false",
+        "-c",
         "model_reasoning_effort=\"high\"",
         "-",
     ];
@@ -124,17 +128,26 @@ fn a_resume_turn_resumes_the_stored_thread_without_cd() {
 fn the_effort_override_appears_only_when_set() {
     let engine = CodexEngine::new();
     let argv = sandbox_exec(engine.turn_command(&spec(None))).argv;
-    assert!(!argv.iter().any(|a| a == "-c"), "-c absent when unset");
+    assert_eq!(
+        flag_value(&argv, "-c"),
+        Some("features.multi_agent=false"),
+        "the multi-agent pin is the only -c override when effort is unset"
+    );
+    assert!(
+        !argv.iter().any(|a| a.starts_with("model_reasoning_effort")),
+        "the effort override is absent when unset"
+    );
 
     let turn = TurnSpec {
         effort: Some("xhigh".to_owned()),
         ..spec(None)
     };
     let argv = sandbox_exec(engine.turn_command(&turn)).argv;
-    assert_eq!(
-        flag_value(&argv, "-c"),
-        Some("model_reasoning_effort=\"xhigh\"")
-    );
+    let at = argv
+        .iter()
+        .position(|a| a == "model_reasoning_effort=\"xhigh\"")
+        .expect("the effort override rides a -c");
+    assert_eq!(argv[at - 1], "-c");
     assert_eq!(
         argv.last().map(String::as_str),
         Some("-"),
@@ -150,7 +163,7 @@ fn the_prompt_rides_stdin_behind_the_dash() {
     };
     let TurnExec { argv, stdin, .. } = sandbox_exec(CodexEngine::new().turn_command(&turn));
     assert_eq!(stdin.as_deref(), Some("multi\nline prompt with --flags"));
-    assert!(!argv.iter().any(|a| a.contains("multi")));
+    assert!(!argv.iter().any(|a| a.contains("prompt")));
     assert_eq!(argv.last().map(String::as_str), Some("-"));
 }
 
@@ -162,7 +175,10 @@ fn session_files_pin_settings_and_carry_the_prologue() {
         panic!("expected config.toml and AGENTS.md, got {files:?}");
     };
     assert_eq!(config.name, "config.toml");
-    assert_eq!(config.content, "web_search = \"cached\"\n");
+    assert_eq!(
+        config.content,
+        "web_search = \"cached\"\nfeatures.multi_agent = false\n"
+    );
     assert_eq!(agents.name, "AGENTS.md");
     assert_eq!(agents.content, "harness instructions\nwith lines");
 }

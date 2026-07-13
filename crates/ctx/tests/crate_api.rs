@@ -670,7 +670,7 @@ async fn codex_session_files_land_at_creation_and_rewrite_on_tool_register() {
         .join("engine/codex");
     assert_eq!(
         std::fs::read_to_string(engine_dir.join("config.toml")).unwrap(),
-        "web_search = \"cached\"\n"
+        "web_search = \"cached\"\nfeatures.multi_agent = false\n"
     );
     let agents = std::fs::read_to_string(engine_dir.join("AGENTS.md")).unwrap();
     assert!(
@@ -712,6 +712,12 @@ async fn codex_session_files_land_at_creation_and_rewrite_on_tool_register() {
         .filter(|path| path.extension().is_some_and(|ext| ext == "tmp"))
         .collect();
     assert_eq!(leftovers, Vec::<PathBuf>::new());
+
+    // The fake engine's instant exits burn the root's resume attempts
+    // until the session fails; once it settles, no further turn start
+    // rewrites the session files underneath the adopt below.
+    let mut events = sess.events();
+    wait_state(&mut events, SessionState::Failed).await;
 
     // Tool registrations live only in the running process; a fresh core
     // adopting the stored session rewrites the files from its empty

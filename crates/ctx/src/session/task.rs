@@ -1058,9 +1058,9 @@ impl SessionTask {
     /// engine-state dir, from the session-static prologue. Each file
     /// lands via a temp file and an atomic rename, so an engine reading
     /// mid-rewrite never sees a torn file. Runs at creation ahead of the
-    /// first turn, and again whenever a session-level prologue input
-    /// changes; a failure is logged and the engine runs without the
-    /// update.
+    /// first turn, again whenever a session-level prologue input
+    /// changes, and ahead of every watched turn; a failure is logged and
+    /// the engine runs without the update.
     async fn write_session_files(&mut self) {
         let prologue = self.static_prologue();
         let jobs: Vec<(String, Vec<SessionFile>)> = self
@@ -3541,6 +3541,19 @@ impl SessionTask {
         // are authored against it.
         self.rescale_ladder_if_stale(id);
         self.ensure_steer(id).await;
+        // A watched turn runs under the engine's driven control surface,
+        // which takes no per-invocation settings and reads the
+        // session-owned files instead; those files are agent-writable
+        // in-sandbox, so they are re-authored here rather than trusted
+        // from the previous turn.
+        if self
+            .agents
+            .get(id)
+            .and_then(|a| a.ladder.as_ref())
+            .is_some_and(|ladder| ladder.backstop == Backstop::Armed)
+        {
+            self.write_session_files().await;
+        }
         let caps = self.meta.config.caps.clone().unwrap_or_default();
         let prologue = {
             let Some(agent) = self.agents.get(id) else {

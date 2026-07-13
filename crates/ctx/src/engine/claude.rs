@@ -2,9 +2,10 @@
 //! normalizes the CLI's stream-json output.
 //!
 //! Turns run headless with the tool allowlist and `--permission-mode
-//! dontAsk`, so native tools execute without prompts; `Task`,
-//! `AskUserQuestion`, and `ExitPlanMode` are disallowed so subagents and
-//! questions go through the harness helpers. The prompt rides on stdin.
+//! dontAsk`, so native tools execute without prompts; `Task`, `Agent`,
+//! `Workflow`, `AskUserQuestion`, and `ExitPlanMode` are disallowed so
+//! subagents, orchestration, and questions go through the harness
+//! helpers. The prompt rides on stdin.
 //!
 //! First turns mint a fresh session id and pass it as `--session-id`, so
 //! the engine session is known from the exec's argv before the stream
@@ -40,7 +41,7 @@ use crate::wire::{
 const BIN: &str = "/ctx/engine-bin/claude/claude";
 
 /// Tools removed from the model's context outright.
-const DISALLOWED_TOOLS: &str = "Task,AskUserQuestion,ExitPlanMode";
+const DISALLOWED_TOOLS: &str = "Task,Agent,Workflow,AskUserQuestion,ExitPlanMode";
 
 /// Native tools granted permission to run without prompts.
 const ALLOWED_TOOLS: &str = "Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,TodoWrite";
@@ -765,7 +766,7 @@ async fn read_access_token(path: &Path) -> Result<String, EngineError> {
 }
 
 /// The env every claude exec gets: the profile as home, the loopback
-/// proxy bridge, and the disabled autoupdater.
+/// proxy bridge, and the CLI's disable switches.
 fn claude_env() -> Vec<(String, String)> {
     let mut env = vec![(
         "CLAUDE_CONFIG_DIR".to_owned(),
@@ -776,6 +777,7 @@ fn claude_env() -> Vec<(String, String)> {
         [
             ("DISABLE_AUTOUPDATER", "1"),
             ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+            ("CLAUDE_CODE_DISABLE_WORKFLOWS", "1"),
         ]
         .map(|(k, v)| (k.to_owned(), v.to_owned())),
     );

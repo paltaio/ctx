@@ -46,7 +46,7 @@ use crate::wire::{AgentReasoning, AgentText, Event, Log, ToolFinished, ToolStart
 const BIN: &str = "/ctx/engine-bin/codex/codex";
 
 /// The pinned settings every turn reads from `CODEX_HOME/config.toml`.
-const CONFIG_TOML: &str = "web_search = \"cached\"\n";
+const CONFIG_TOML: &str = "web_search = \"cached\"\nfeatures.multi_agent = false\n";
 
 /// The credential artifact a login writes into the profile.
 const AUTH_FILE: &str = "auth.json";
@@ -165,6 +165,8 @@ impl Engine for CodexEngine {
         argv.push("--dangerously-bypass-approvals-and-sandbox".to_owned());
         argv.push("--model".to_owned());
         argv.push(t.model.clone());
+        argv.push("-c".to_owned());
+        argv.push("features.multi_agent=false".to_owned());
         // `-c` values parse as TOML; the quotes pin a string value.
         // Codex accepts minimal|low|medium|high|xhigh.
         if let Some(effort) = &t.effort {

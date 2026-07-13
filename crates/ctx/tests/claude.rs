@@ -58,7 +58,7 @@ fn a_first_turn_builds_the_headless_exec() {
         "--session-id",
         session,
         "--disallowedTools",
-        "Task,AskUserQuestion,ExitPlanMode",
+        "Task,Agent,Workflow,AskUserQuestion,ExitPlanMode",
         "--allowedTools",
         "Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,TodoWrite",
         "--permission-mode",
@@ -79,6 +79,7 @@ fn a_first_turn_builds_the_headless_exec() {
         ("NO_PROXY", "127.0.0.1,localhost"),
         ("DISABLE_AUTOUPDATER", "1"),
         ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+        ("CLAUDE_CODE_DISABLE_WORKFLOWS", "1"),
     ];
     assert_eq!(
         env,
