@@ -146,6 +146,55 @@ fn the_prologue_rides_append_system_prompt() {
 }
 
 #[test]
+fn the_definition_extra_appends_after_the_prologue() {
+    let engine = ClaudeEngine::new();
+    let turn = TurnSpec {
+        prologue: Some("harness instructions".to_owned()),
+        system_prompt_extra: Some("PER-AGENT EXTRA".to_owned()),
+        ..spec(None)
+    };
+    let argv = sandbox_exec(engine.turn_command(&turn)).argv;
+    assert_eq!(
+        flag_value(&argv, "--append-system-prompt"),
+        Some("harness instructions\n\nPER-AGENT EXTRA")
+    );
+
+    let bare = TurnSpec {
+        system_prompt_extra: Some("PER-AGENT EXTRA".to_owned()),
+        ..spec(None)
+    };
+    let argv = sandbox_exec(engine.turn_command(&bare)).argv;
+    assert_eq!(
+        flag_value(&argv, "--append-system-prompt"),
+        Some("PER-AGENT EXTRA")
+    );
+}
+
+#[test]
+fn a_tools_list_narrows_through_removal() {
+    let engine = ClaudeEngine::new();
+    let turn = TurnSpec {
+        tools: Some(vec!["Read".to_owned(), "Grep".to_owned()]),
+        ..spec(None)
+    };
+    let argv = sandbox_exec(engine.turn_command(&turn)).argv;
+    assert_eq!(
+        flag_value(&argv, "--allowedTools"),
+        Some("Read,Grep"),
+        "the definition's list becomes the allowlist"
+    );
+    assert_eq!(
+        flag_value(&argv, "--disallowedTools"),
+        Some(
+            "Task,Agent,Workflow,AskUserQuestion,ExitPlanMode,\
+             Bash,Write,Edit,Glob,WebSearch,WebFetch,TodoWrite"
+        ),
+        "the containment entries stay appended and every standard \
+         allowlist tool outside the list moves onto the disallow argv"
+    );
+}
+
+#[test]
 fn the_prompt_rides_stdin_not_argv() {
     let turn = TurnSpec {
         prompt: "multi\nline prompt with --flags".to_owned(),

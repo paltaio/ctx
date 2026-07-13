@@ -80,13 +80,13 @@ pub use event::{
 };
 pub use framing::{FrameCodec, FrameReader, FrameWriter, FramingError};
 pub use request::{
-    ApprovalAnswer, ApprovalMode, ApprovalPolicy, ApprovalTimeout, Caps, ContextBudget,
-    ContextBudgetPolicy, ContextStep, EngineDeathPolicy, EngineHealth, EngineLogin, EngineLogout,
-    EngineModels, EngineStatus, EngineUsage, Hello, ImageBuild, ImageFetch, ImageStatus,
-    LoginCancel, LoginInput, Policies, ProfileDelete, ProfileList, QuestionAnswer, QuestionPolicy,
-    RateLimitAction, RateLimitPolicy, Request, SessionAttach, SessionCreate, SessionDelete,
-    SessionDetach, SessionInterrupt, SessionKill, SessionList, SessionRun, SessionSend,
-    SessionSetProfile, Shutdown, ToolRegister, ToolResult, ToolSpec,
+    AgentDefinition, ApprovalAnswer, ApprovalMode, ApprovalPolicy, ApprovalTimeout, Caps,
+    ContextBudget, ContextBudgetPolicy, ContextStep, EngineDeathPolicy, EngineHealth, EngineLogin,
+    EngineLogout, EngineModels, EngineStatus, EngineUsage, Hello, ImageBuild, ImageFetch,
+    ImageStatus, LoginCancel, LoginInput, Policies, ProfileDelete, ProfileList, QuestionAnswer,
+    QuestionPolicy, RateLimitAction, RateLimitPolicy, Request, SessionAttach, SessionCreate,
+    SessionDelete, SessionDetach, SessionInterrupt, SessionKill, SessionList, SessionRun,
+    SessionSend, SessionSetProfile, Shutdown, ToolRegister, ToolResult, ToolSpec,
 };
 pub use response::{
     EngineBinaryStatus, EngineLoginOk, EngineModelsOk, EngineStatusOk, EngineUsageOk,

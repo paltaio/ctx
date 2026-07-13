@@ -7,13 +7,13 @@
 use std::collections::BTreeMap;
 
 use ctx::wire::{
-    AgentFinished, AgentStatus, AgentText, ApprovalMode, ApprovalPolicy, ApprovalTimeout, Caps,
-    ContextBudget, ContextBudgetPolicy, ContextStep, DecodeError, EngineDeathPolicy, ErrorCode,
-    Event, EventFrame, Frame, FrameCodec, FrameReader, FrameWriter, Hello, Policies, ProfileAuth,
-    ProfileAuthState, QuestionAsked, QuestionExpired, QuestionPolicy, RateLimitAction,
-    RateLimitPolicy, RateLimited, RateLimitedAction, ReqFrame, Request, ResFrame, SessionBroken,
-    SessionCreate, SessionInterrupt, SessionState, SessionStateChange, TaskPhase, TaskUpdate,
-    TaskUsage, ToolRegister, ToolSpec, ToolStarted, TurnInterrupted, TurnUsage, Usage,
+    AgentDefinition, AgentFinished, AgentStatus, AgentText, ApprovalMode, ApprovalPolicy,
+    ApprovalTimeout, Caps, ContextBudget, ContextBudgetPolicy, ContextStep, DecodeError,
+    EngineDeathPolicy, ErrorCode, Event, EventFrame, Frame, FrameCodec, FrameReader, FrameWriter,
+    Hello, Policies, ProfileAuth, ProfileAuthState, QuestionAsked, QuestionExpired, QuestionPolicy,
+    RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction, ReqFrame, Request, ResFrame,
+    SessionBroken, SessionCreate, SessionInterrupt, SessionState, SessionStateChange, TaskPhase,
+    TaskUpdate, TaskUsage, ToolRegister, ToolSpec, ToolStarted, TurnInterrupted, TurnUsage, Usage,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -122,6 +122,30 @@ fn full_session_create() -> Request {
             tool_timeout_s: 90,
             callback_grace_s: 30,
         }),
+        agents: Some(BTreeMap::from([
+            (
+                "reviewer".to_owned(),
+                AgentDefinition {
+                    engine: Some("claude".into()),
+                    model: Some("haiku".into()),
+                    effort: None,
+                    max_turns: Some(4),
+                    system_prompt_extra: Some("review only".into()),
+                    tools: Some(vec!["Read".into(), "Grep".into()]),
+                },
+            ),
+            (
+                "scout".to_owned(),
+                AgentDefinition {
+                    engine: None,
+                    model: None,
+                    effort: Some("low".into()),
+                    max_turns: None,
+                    system_prompt_extra: None,
+                    tools: None,
+                },
+            ),
+        ])),
         deltas: Some(true),
         result_schema: Some(json!({"type":"object"})),
         egress_extra: None,
@@ -163,6 +187,16 @@ fn session_create_frame_shape() {
                     "turn_max_s":1800,
                     "tool_timeout_s":90,
                     "callback_grace_s":30
+                },
+                "agents":{
+                    "reviewer":{
+                        "engine":"claude",
+                        "model":"haiku",
+                        "max_turns":4,
+                        "system_prompt_extra":"review only",
+                        "tools":["Read","Grep"]
+                    },
+                    "scout":{"effort":"low"}
                 },
                 "deltas":true,
                 "result_schema":{"type":"object"}

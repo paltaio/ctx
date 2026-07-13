@@ -419,10 +419,11 @@ async fn a_live_child_defers_completion_until_its_summary_round_trip() {
             &sid,
             "a1",
             SpawnSpec {
-                engine: "fake".to_owned(),
+                engine: Some("fake".to_owned()),
                 model: Some("fake-1".to_owned()),
                 effort: Some("low".to_owned()),
                 prompt: "help out".to_owned(),
+                agent: None,
             },
         )
         .await
@@ -472,10 +473,11 @@ async fn armed_completion_ends_the_session_and_kills_live_descendants() {
             &sid,
             "a1",
             SpawnSpec {
-                engine: "fake".to_owned(),
+                engine: Some("fake".to_owned()),
                 model: Some("fake-1".to_owned()),
                 effort: None,
                 prompt: "slow work".to_owned(),
+                agent: None,
             },
         )
         .await

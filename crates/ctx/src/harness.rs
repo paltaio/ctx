@@ -1083,12 +1083,14 @@ impl HarnessServer {
             model: args.model,
             effort: args.effort,
             prompt: args.prompt,
+            agent: args.agent,
         };
         let approval_args = json!({
             "engine": spec.engine,
             "model": spec.model,
             "effort": spec.effort,
             "prompt": spec.prompt,
+            "agent": spec.agent,
         });
         if let Some(response) = self
             .gate_op(sid, agent, "spawn", approval_args, {
@@ -1865,12 +1867,16 @@ struct StopArgs {
 
 #[derive(Debug, Deserialize)]
 struct SpawnArgs {
-    engine: String,
+    #[serde(default)]
+    engine: Option<String>,
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
     effort: Option<String>,
     prompt: String,
+    /// The session agent definition applied as the spawn's defaults.
+    #[serde(default)]
+    agent: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

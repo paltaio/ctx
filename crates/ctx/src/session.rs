@@ -26,8 +26,8 @@ use crate::sandbox::{SandboxError, SandboxRegistry};
 use crate::server::EventHub;
 use crate::store::{SessionMeta, Store, StoreError};
 use crate::wire::{
-    ApprovalTimeout, ContextBudgetPolicy, ErrorCode, Event, Policies, SessionCreate, SessionState,
-    SessionStateChange, ToolSpec, error_chain,
+    AgentDefinition, ApprovalTimeout, ContextBudgetPolicy, ErrorCode, Event, Policies,
+    SessionCreate, SessionState, SessionStateChange, ToolSpec, error_chain,
 };
 
 mod locks;
@@ -64,6 +64,14 @@ pub enum SessionError {
     NoModel { engine: String },
     #[error("agent {agent} not found")]
     AgentNotFound { agent: String },
+    #[error("no agent definition {name}")]
+    UnknownDefinition { name: String },
+    #[error("spawn names no engine")]
+    EngineUnnamed,
+    #[error("definition tools cannot be honored: {detail}")]
+    ToolsUnsupported { detail: String },
+    #[error("invalid agents: {detail}")]
+    InvalidAgents { detail: String },
     #[error("agent {agent} is finished")]
     AgentFinished { agent: String },
     #[error("agent {agent} is not a descendant of the caller")]
@@ -113,6 +121,7 @@ impl SessionError {
         match self {
             Self::NotFound { .. }
             | Self::AgentNotFound { .. }
+            | Self::UnknownDefinition { .. }
             | Self::PendingNotFound { .. }
             | Self::UnknownEngine { .. }
             | Self::Store(StoreError::NotFound { .. }) => ErrorCode::NotFound,
@@ -134,6 +143,9 @@ impl SessionError {
             | Self::InvalidSchema { .. }
             | Self::InvalidEgress { .. }
             | Self::InvalidWorkspace { .. }
+            | Self::InvalidAgents { .. }
+            | Self::EngineUnnamed
+            | Self::ToolsUnsupported { .. }
             | Self::ResultInvalid { .. }
             | Self::EngineNotInSession { .. }
             | Self::Store(StoreError::InvalidName { .. }) => ErrorCode::Invalid,
@@ -201,10 +213,31 @@ pub type BinaryEnsurer = Box<
 /// What one spawned agent starts from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpawnSpec {
-    pub engine: String,
+    /// The child's engine; required only when no named definition
+    /// supplies one.
+    pub engine: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub prompt: String,
+    /// The session agent definition applied as the spawn's defaults.
+    pub agent: Option<String>,
+}
+
+/// A spawn with its agent definition applied: inline fields have
+/// overridden the definition's field-by-field, and the fields only a
+/// definition carries ride along for the new agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedSpawn {
+    pub(crate) engine: String,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+    pub(crate) prompt: String,
+    /// The applied definition's name, carried on `agent.started` and
+    /// the meta agent table.
+    pub(crate) definition: Option<String>,
+    pub(crate) tools: Option<Vec<String>>,
+    pub(crate) max_turns: Option<u32>,
+    pub(crate) system_prompt_extra: Option<String>,
 }
 
 /// The environment variable carrying an agent's harness token into its
@@ -371,6 +404,7 @@ impl SessionManager {
     /// named for it, or the store rejects the session.
     pub async fn create_session(&self, spec: SessionCreate) -> Result<String, SessionError> {
         validate_policies(&spec)?;
+        self.validate_agents(&spec)?;
         // A schema that cannot compile would reject every submit with an
         // error the agent cannot fix; refuse it while the caller can.
         if let Some(schema) = &spec.result_schema
@@ -907,19 +941,23 @@ impl SessionManager {
     }
 
     /// Spawns an agent as a child of `parent` and returns the new agent
-    /// id. Caps are checked here; the first turn starts immediately.
+    /// id. A named agent definition is applied as the spawn's defaults
+    /// first; caps are checked in the session task, and the first turn
+    /// starts immediately.
     ///
     /// # Errors
     ///
     /// Returns a distinct error per violated spawn cap, and errors for a
-    /// missing or finished parent, an unknown engine, or a missing
-    /// profile or model.
+    /// missing or finished parent, an unknown engine or definition, a
+    /// spawn naming no engine, a definition `tools` list the effective
+    /// engine cannot honor, or a missing profile or model.
     pub async fn spawn_agent(
         &self,
         sid: &str,
         parent: &str,
         spec: SpawnSpec,
     ) -> Result<String, SessionError> {
+        let spec = self.resolve_spawn(sid, spec).await?;
         let engine = {
             let engines = self.engines_lock();
             engines.get(&spec.engine).cloned()
@@ -936,6 +974,82 @@ impl SessionManager {
             reply,
         })
         .await
+    }
+
+    /// Applies the spawn's named agent definition, when one is given:
+    /// inline fields override the definition's field-by-field, and a
+    /// tools-bearing spawn is checked against the effective engine's
+    /// restriction surface before anything executes.
+    async fn resolve_spawn(
+        &self,
+        sid: &str,
+        spec: SpawnSpec,
+    ) -> Result<ResolvedSpawn, SessionError> {
+        let definition = match spec.agent {
+            Some(name) => {
+                let looked_up = {
+                    let name = name.clone();
+                    self.command(sid, |reply| Cmd::Definition { name, reply })
+                        .await?
+                };
+                Some((name, looked_up))
+            }
+            None => None,
+        };
+        let (name, def) = match definition {
+            Some((name, def)) => (Some(name), def),
+            None => (None, AgentDefinition::default()),
+        };
+        let engine = spec
+            .engine
+            .or(def.engine)
+            .ok_or(SessionError::EngineUnnamed)?;
+        let resolved = ResolvedSpawn {
+            model: spec.model.or(def.model),
+            effort: spec.effort.or(def.effort),
+            prompt: spec.prompt,
+            definition: name,
+            tools: def.tools,
+            max_turns: def.max_turns,
+            system_prompt_extra: def.system_prompt_extra,
+            engine,
+        };
+        if let Some(tools) = &resolved.tools {
+            let adapter = self.engine(&resolved.engine);
+            if let Err(detail) = validate_tools(&resolved.engine, adapter.as_deref(), tools) {
+                return Err(SessionError::ToolsUnsupported { detail });
+            }
+        }
+        Ok(resolved)
+    }
+
+    /// Rejects an invalid `agents` map while the caller can still fix
+    /// it. A definition may name an engine with no profile mounted -
+    /// profiles are a spawn-time check - but a `tools` list validates
+    /// here, against the pinned engine's restriction surface.
+    fn validate_agents(&self, spec: &SessionCreate) -> Result<(), SessionError> {
+        let Some(agents) = &spec.agents else {
+            return Ok(());
+        };
+        let invalid = |detail: String| Err(SessionError::InvalidAgents { detail });
+        for (name, def) in agents {
+            if !valid_definition_name(name) {
+                return invalid(format!("name {name:?} must match [a-z0-9_-]{{1,64}}"));
+            }
+            if def.max_turns == Some(0) {
+                return invalid(format!("{name}.max_turns must be positive"));
+            }
+            if let Some(tools) = &def.tools {
+                let Some(engine) = &def.engine else {
+                    return invalid(format!("{name}.tools requires engine"));
+                };
+                let adapter = self.engine(engine);
+                if let Err(detail) = validate_tools(engine, adapter.as_deref(), tools) {
+                    return invalid(format!("{name}.tools: {detail}"));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Interrupts running turns without ending the session: a named
@@ -1419,6 +1533,42 @@ impl SessionManager {
     fn sessions_lock(&self) -> MutexGuard<'_, HashMap<String, mpsc::Sender<Cmd>>> {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Whether a definition name matches `[a-z0-9_-]{1,64}`.
+fn valid_definition_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Checks a definition `tools` list against an engine's restriction
+/// surface: the engine must have one, and every entry must be on its
+/// standard allowlist and off its containment list.
+fn validate_tools(
+    engine: &str,
+    adapter: Option<&dyn Engine>,
+    tools: &[String],
+) -> Result<(), String> {
+    let Some(surface) = adapter.and_then(Engine::tool_surface) else {
+        return Err(format!("engine {engine} has no tool-restriction mechanism"));
+    };
+    if tools.is_empty() {
+        return Err("the list must not be empty".to_owned());
+    }
+    for tool in tools {
+        if surface.containment.contains(&tool.as_str()) {
+            return Err(format!("{tool} is a containment entry and never grantable"));
+        }
+        if !surface.standard.contains(&tool.as_str()) {
+            return Err(format!(
+                "{tool} is outside the {engine} standard tool surface"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Rejects invalid session policies while the caller can still fix them.

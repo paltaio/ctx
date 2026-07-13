@@ -611,6 +611,51 @@ async fn spawn_violations_surface_as_readable_error_lines() {
 }
 
 #[tokio::test]
+async fn spawn_applies_a_named_definition_and_rejects_unknown_names() {
+    let rig = rig(&[long_turn(), long_turn()]);
+    let mut spec = create_spec("orchestrate");
+    spec.agents = Some(BTreeMap::from([(
+        "worker".to_owned(),
+        ctx::wire::AgentDefinition {
+            engine: Some("fake".to_owned()),
+            model: Some("fake-1".to_owned()),
+            ..ctx::wire::AgentDefinition::default()
+        },
+    )]));
+    let (sid, socket, token) = rig.start(spec).await;
+
+    let response = call(
+        socket.clone(),
+        request("spawn", &token, json!({"agent": "worker", "prompt": "x"})),
+    )
+    .await;
+    assert!(is_ok(&response), "got {response}");
+    assert_eq!(response["data"]["agent"], "a2");
+    wait_until(&rig.store, &sid, |events| {
+        events.iter().any(|e| {
+            matches!(
+                e,
+                Event::AgentStarted(a) if a.agent_id == "a2"
+                    && a.definition.as_deref() == Some("worker")
+            )
+        })
+    })
+    .await;
+
+    let response = call(
+        socket.clone(),
+        request("spawn", &token, json!({"agent": "ghost", "prompt": "x"})),
+    )
+    .await;
+    assert_eq!(err_code(&response), "not_found");
+    assert_eq!(err_message(&response), "no agent definition ghost");
+
+    let response = call(socket, request("spawn", &token, json!({"prompt": "x"}))).await;
+    assert_eq!(err_code(&response), "invalid");
+    assert_eq!(err_message(&response), "spawn names no engine");
+}
+
+#[tokio::test]
 async fn send_queues_an_injection_at_the_targets_turn_boundary() {
     let rig = rig(&[
         long_turn(),
@@ -623,10 +668,11 @@ async fn send_queues_an_injection_at_the_targets_turn_boundary() {
             &sid,
             "a1",
             SpawnSpec {
-                engine: "fake".to_owned(),
+                engine: Some("fake".to_owned()),
                 model: Some("fake-1".to_owned()),
                 effort: None,
                 prompt: "start broad".to_owned(),
+                agent: None,
             },
         )
         .await
@@ -669,10 +715,11 @@ async fn stop_reaches_descendants_only() {
                     &sid,
                     parent,
                     SpawnSpec {
-                        engine: "fake".to_owned(),
+                        engine: Some("fake".to_owned()),
                         model: Some("fake-1".to_owned()),
                         effort: None,
                         prompt: prompt.to_owned(),
+                        agent: None,
                     },
                 )
                 .await
@@ -816,10 +863,11 @@ async fn harness_send_cannot_reopen_a_finished_session() {
             &sid,
             "a1",
             SpawnSpec {
-                engine: "fake".to_owned(),
+                engine: Some("fake".to_owned()),
                 model: Some("fake-1".to_owned()),
                 effort: None,
                 prompt: "keep going".to_owned(),
+                agent: None,
             },
         )
         .await
@@ -869,10 +917,11 @@ async fn harness_send_revives_a_completed_child_and_refuses_a_terminal_one() {
             &sid,
             "a1",
             SpawnSpec {
-                engine: "fake".to_owned(),
+                engine: Some("fake".to_owned()),
                 model: Some("fake-1".to_owned()),
                 effort: None,
                 prompt: prompt.to_owned(),
+                agent: None,
             },
         )
     };
@@ -938,10 +987,11 @@ async fn a_finished_agents_token_no_longer_authenticates() {
             &sid,
             "a1",
             SpawnSpec {
-                engine: "fake".to_owned(),
+                engine: Some("fake".to_owned()),
                 model: Some("fake-1".to_owned()),
                 effort: None,
                 prompt: "one and done".to_owned(),
+                agent: None,
             },
         )
         .await
@@ -1044,10 +1094,11 @@ async fn a_denied_send_surfaces_the_reason_to_the_helper() {
             &sid,
             "a1",
             SpawnSpec {
-                engine: "fake".to_owned(),
+                engine: Some("fake".to_owned()),
                 model: Some("fake-1".to_owned()),
                 effort: None,
                 prompt: "wait around".to_owned(),
+                agent: None,
             },
         )
         .await
@@ -2125,10 +2176,11 @@ async fn a_stop_under_ask_mode_waits_for_approval() {
             &sid,
             "a1",
             SpawnSpec {
-                engine: "fake".to_owned(),
+                engine: Some("fake".to_owned()),
                 model: Some("fake-1".to_owned()),
                 effort: None,
                 prompt: "run along".to_owned(),
+                agent: None,
             },
         )
         .await

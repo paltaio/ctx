@@ -538,6 +538,7 @@ fn session_spec(plan: &Plan, handoff: Option<&str>) -> SessionSpec {
         workspace: Some(plan.workspace.to_string_lossy().into_owned()),
         caps: Some(plan.caps.clone()),
         policies: Some(plan.policies.clone()),
+        agents: None,
         deltas: None,
         result_schema: Some(plan.schema.clone()),
         egress_extra: None,

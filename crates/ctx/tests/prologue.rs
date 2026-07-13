@@ -4,10 +4,11 @@
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use ctx::engine::TurnSpec;
-use ctx::wire::{Caps, SessionState, ToolSpec};
+use ctx::wire::{AgentDefinition, Caps, SessionState, ToolSpec};
 use serde_json::json;
 
 #[path = "common/fake.rs"]
@@ -168,6 +169,43 @@ async fn system_prompt_extra_lands_verbatim_at_the_end() {
     assert!(
         prologue.ends_with("EMBEDDER EXTRA: always answer in French."),
         "the extra closes the prologue verbatim: {prologue}"
+    );
+}
+
+#[tokio::test]
+async fn agent_definitions_are_listed_by_name_with_a_summary() {
+    let mut spec = create_spec("catalogued");
+    spec.agents = Some(BTreeMap::from([
+        (
+            "reviewer".to_owned(),
+            AgentDefinition {
+                engine: Some("fake".to_owned()),
+                model: Some("fake-1".to_owned()),
+                ..AgentDefinition::default()
+            },
+        ),
+        (
+            "scout".to_owned(),
+            AgentDefinition {
+                effort: Some("low".to_owned()),
+                ..AgentDefinition::default()
+            },
+        ),
+    ]));
+    let rig = rig(&[lines(&[final_line("done"), EXIT_OK.to_owned()])]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let specs = rig.engine.specs();
+    let prologue = specs[0].prologue.as_deref().unwrap();
+    assert!(
+        prologue.contains("Agent definitions, applied with `ctx spawn --agent <name>`:"),
+        "the definitions section is present: {prologue}"
+    );
+    assert!(prologue.contains("- reviewer: fake, model fake-1"));
+    assert!(
+        prologue.contains("- scout: engine from flags"),
+        "a definition without an engine says so: {prologue}"
     );
 }
 

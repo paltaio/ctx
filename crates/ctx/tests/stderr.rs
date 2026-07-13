@@ -15,7 +15,8 @@ use ctx::wire::{Event, SessionState};
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
 use common_fake::{
-    EXIT_OK, Rig, ScriptEngine, create_spec, final_line, lines, rig, wait_state, wait_until,
+    EXIT_OK, Rig, ScriptEngine, create_spec, final_line, lines, rig, sleep_line, wait_state,
+    wait_until,
 };
 
 /// The codex lost-thread failure as it rides stderr: exit 1 follows,
@@ -254,6 +255,83 @@ async fn a_lost_thread_reported_on_stdout_with_a_clean_exit_also_clears() {
         logs(&events)
             .iter()
             .any(|m| m.contains("engine session th-1 no longer exists engine-side"))
+    );
+}
+
+#[tokio::test]
+async fn a_lost_thread_retry_still_carries_the_definition_extra() {
+    // A definition-spawned agent loses its thread: the retry's spec has
+    // no engine session but keeps the per-agent extra, so the codex
+    // adapter re-prepends it to the fresh thread's first turn.
+    let rig = codex_rig(&[
+        // The root idles long enough for the spawn, then completes.
+        lines(&[
+            sleep_line(800),
+            thread_line("th-root"),
+            message_line("rooted"),
+            TURN_COMPLETED.to_owned(),
+        ]),
+        completed_turn("th-child", "first"),
+        // The root's follow-up turn consuming the child's notice.
+        completed_turn("th-root", "noted"),
+        lines(&[
+            "#stderr Error: thread/resume: thread/resume failed: no rollout found for thread id th-child (code -32600)",
+            "#exit 1",
+        ]),
+        completed_turn("th-fresh", "second"),
+        // The revived child's re-completion revives the root.
+        completed_turn("th-root", "settled"),
+    ]);
+    let mut spec = create_spec("orchestrate");
+    spec.agents = Some(std::collections::BTreeMap::from([(
+        "worker".to_owned(),
+        ctx::wire::AgentDefinition {
+            engine: Some("fake".to_owned()),
+            model: Some("fake-1".to_owned()),
+            effort: None,
+            max_turns: None,
+            system_prompt_extra: Some("WORKER EXTRA".to_owned()),
+            tools: None,
+        },
+    )]));
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    rig.manager
+        .spawn_agent(
+            &sid,
+            "a1",
+            ctx::session::SpawnSpec {
+                engine: None,
+                model: None,
+                effort: None,
+                prompt: "work".to_owned(),
+                agent: Some("worker".to_owned()),
+            },
+        )
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    rig.manager
+        .send(&sid, Some("a2"), "pick it back up", None, false)
+        .await
+        .unwrap();
+    wait_completions(&rig, &sid, 2).await;
+
+    let child: Vec<(Option<String>, Option<String>)> = rig
+        .engine
+        .specs()
+        .into_iter()
+        .filter(|s| s.system_prompt_extra.is_some())
+        .map(|s| (s.engine_session, s.system_prompt_extra))
+        .collect();
+    let extra = Some("WORKER EXTRA".to_owned());
+    assert_eq!(
+        child,
+        vec![
+            (None, extra.clone()),
+            (Some("th-child".to_owned()), extra.clone()),
+            (None, extra),
+        ],
+        "the fresh retry keeps the extra with no thread to resume"
     );
 }
 

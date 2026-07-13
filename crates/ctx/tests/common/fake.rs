@@ -13,7 +13,8 @@ use async_trait::async_trait;
 use ctx::engine::fake::{FakeParser, SCRIPT_ENV};
 use ctx::engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx,
-    LoginFlow, ModelInfo, Profile, Sandbox, SteerFiles, TurnParser, TurnSpec, UsageInfo,
+    LoginFlow, ModelInfo, Profile, Sandbox, SteerFiles, ToolSurface, TurnParser, TurnSpec,
+    UsageInfo,
 };
 use ctx::harness::{HarnessConfig, HarnessServer};
 use ctx::server::EventHub;
@@ -47,9 +48,18 @@ pub(crate) struct ScriptEngine {
     /// [`CodexAppServerParser`], and the exec keeps stdin open for the
     /// drive's frames.
     app_server: bool,
+    /// The tool-restriction surface the engine claims; `None` mirrors an
+    /// engine with no per-invocation restriction mechanism.
+    surface: Option<ToolSurface>,
     scripts: Mutex<VecDeque<String>>,
     specs: Mutex<Vec<TurnSpec>>,
 }
+
+/// The surfaced fake engine's standard allowlist.
+pub(crate) const FAKE_STANDARD: [&str; 4] = ["Shell", "Read", "Write", "Search"];
+
+/// The surfaced fake engine's containment disallow list.
+pub(crate) const FAKE_CONTAINMENT: [&str; 2] = ["Subagent", "Plan"];
 
 impl ScriptEngine {
     pub(crate) fn new(scripts: &[String]) -> Arc<Self> {
@@ -66,6 +76,28 @@ impl ScriptEngine {
             steer: false,
             parser: None,
             app_server: false,
+            surface: None,
+            scripts: Mutex::new(scripts.iter().cloned().collect()),
+            specs: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// An engine with its own id and a tool-restriction surface
+    /// ([`FAKE_STANDARD`] / [`FAKE_CONTAINMENT`]), so definition `tools`
+    /// lists validate and ride its turns.
+    pub(crate) fn surfaced(id: &str, scripts: &[String]) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_owned(),
+            domains: Vec::new(),
+            window: None,
+            model_windows: None,
+            steer: false,
+            parser: None,
+            app_server: false,
+            surface: Some(ToolSurface {
+                standard: &FAKE_STANDARD,
+                containment: &FAKE_CONTAINMENT,
+            }),
             scripts: Mutex::new(scripts.iter().cloned().collect()),
             specs: Mutex::new(Vec::new()),
         })
@@ -83,6 +115,7 @@ impl ScriptEngine {
             steer: false,
             parser: Some(|| Box::new(ctx::engine::codex::CodexParser::default())),
             app_server: false,
+            surface: None,
             scripts: Mutex::new(scripts.iter().cloned().collect()),
             specs: Mutex::new(Vec::new()),
         })
@@ -99,6 +132,7 @@ impl ScriptEngine {
             steer,
             parser: None,
             app_server: false,
+            surface: None,
             scripts: Mutex::new(scripts.iter().cloned().collect()),
             specs: Mutex::new(Vec::new()),
         })
@@ -120,6 +154,7 @@ impl ScriptEngine {
             steer,
             parser: None,
             app_server: false,
+            surface: None,
             scripts: Mutex::new(scripts.iter().cloned().collect()),
             specs: Mutex::new(Vec::new()),
         })
@@ -137,6 +172,7 @@ impl ScriptEngine {
             steer: false,
             parser: None,
             app_server: true,
+            surface: None,
             scripts: Mutex::new(scripts.iter().cloned().collect()),
             specs: Mutex::new(Vec::new()),
         })
@@ -199,6 +235,10 @@ impl Engine for ScriptEngine {
 
     fn runtime_window(&self) -> bool {
         self.app_server
+    }
+
+    fn tool_surface(&self) -> Option<ToolSurface> {
+        self.surface
     }
 
     fn context_window(&self, model: &str) -> Option<u64> {
@@ -522,6 +562,7 @@ pub(crate) fn create_spec(prompt: &str) -> SessionCreate {
         workspace: None,
         caps: None,
         policies: None,
+        agents: None,
         deltas: None,
         result_schema: None,
         egress_extra: None,
@@ -532,10 +573,11 @@ pub(crate) fn create_spec(prompt: &str) -> SessionCreate {
 
 pub(crate) fn spawn_spec(prompt: &str) -> SpawnSpec {
     SpawnSpec {
-        engine: "fake".to_owned(),
+        engine: Some("fake".to_owned()),
         model: Some("fake-1".to_owned()),
         effort: None,
         prompt: prompt.to_owned(),
+        agent: None,
     }
 }
 

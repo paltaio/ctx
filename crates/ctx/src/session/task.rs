@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use super::runner::{OutputLine, ProcessRunner, RunningProcess};
 use super::{
     AGENT_TOKEN_ENV, AgentInfo, AgentJoin, AgentTokens, AskSpec, ManagerConfig, PendingKind,
-    PendingResolution, SessionError, SpawnSpec, locks, prologue,
+    PendingResolution, ResolvedSpawn, SessionError, locks, prologue,
 };
 use crate::engine::{
     Engine, ExecSpec, RateLimitSignal, SessionFile, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
@@ -26,12 +26,12 @@ use crate::sandbox::ExecStream;
 use crate::server::EventHub;
 use crate::store::{AgentMeta, RawTurn, SessionMeta, Store, StoreError};
 use crate::wire::{
-    AgentFinished, AgentInput, AgentModel, AgentStarted, AgentStatus, ApprovalRequested, Caps,
-    ContextBudget, ContextBudgetPolicy, ContextStep, ContextUsage, EngineAttempt, Event,
-    EventFrame, LockConflict, Log, Notify, Policies, QuestionAsked, QuestionExpired,
-    RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction, SessionBroken, SessionCreate,
-    SessionProfile, SessionResult, SessionState, SessionStateChange, ToolCallback, ToolFinished,
-    ToolSpec, ToolStarted, TurnInterrupted, TurnStarted, Usage,
+    AgentDefinition, AgentFinished, AgentInput, AgentModel, AgentStarted, AgentStatus,
+    ApprovalRequested, Caps, ContextBudget, ContextBudgetPolicy, ContextStep, ContextUsage,
+    EngineAttempt, Event, EventFrame, LockConflict, Log, Notify, Policies, QuestionAsked,
+    QuestionExpired, RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction,
+    SessionBroken, SessionCreate, SessionProfile, SessionResult, SessionState, SessionStateChange,
+    ToolCallback, ToolFinished, ToolSpec, ToolStarted, TurnInterrupted, TurnStarted, Usage,
 };
 
 /// The root agent's id; agents are numbered in spawn order.
@@ -100,10 +100,15 @@ pub(super) enum Cmd {
     },
     Spawn {
         parent: String,
-        spec: SpawnSpec,
+        spec: ResolvedSpawn,
         engine: Option<Arc<dyn Engine>>,
         model: Option<String>,
         reply: Reply<String>,
+    },
+    /// The named agent definition from the session's create config.
+    Definition {
+        name: String,
+        reply: Reply<AgentDefinition>,
     },
     Kill {
         /// The reason recorded on the killed transition; `None` records
@@ -324,6 +329,17 @@ struct Agent {
     engine_name: String,
     model: String,
     effort: Option<String>,
+    /// The agent definition applied at spawn, with its resolved
+    /// per-agent fields below; all survive adoption so later execs
+    /// re-arm them.
+    definition: Option<String>,
+    /// The definition's native-tool restriction, on every exec's spec.
+    tools: Option<Vec<String>>,
+    /// The definition's turn-cap seed; the tighter of it and the
+    /// session's `max_turns_per_agent` binds.
+    max_turns: Option<u32>,
+    /// The definition's per-agent prologue extra.
+    system_prompt_extra: Option<String>,
     /// The harness token carried in this agent's exec env.
     token: String,
     engine_session: Option<String>,
@@ -378,6 +394,15 @@ impl Agent {
 struct Joiner {
     caller: String,
     tx: oneshot::Sender<String>,
+}
+
+/// The agent's effective turn cap: the tighter of its definition's
+/// `max_turns` and the session's `max_turns_per_agent`.
+fn turn_cap(agent: &Agent, caps: &Caps) -> Option<u32> {
+    match (agent.max_turns, caps.max_turns_per_agent) {
+        (Some(own), Some(session)) => Some(own.min(session)),
+        (own, session) => own.or(session),
+    }
 }
 
 /// The terminal notice for a finished agent: names the agent and its
@@ -1085,6 +1110,7 @@ impl SessionTask {
             max_spawns: caps.max_total_spawns,
             max_live_agents: caps.max_live_agents,
             max_depth: caps.max_depth,
+            definitions: self.meta.config.agents.as_ref(),
             tools: &self.tools,
             result_schema: self.meta.config.result_schema.as_ref(),
             extra: self.meta.config.system_prompt_extra.as_deref(),
@@ -1148,6 +1174,10 @@ impl SessionTask {
             engine_name: engine_name.clone(),
             model: model.clone(),
             effort: self.meta.config.effort.clone(),
+            definition: None,
+            tools: None,
+            max_turns: None,
+            system_prompt_extra: None,
             token: self.tokens.mint(&self.sid, ROOT_AGENT),
             engine_session: None,
             queue: VecDeque::from([prompt.clone()]),
@@ -1173,6 +1203,7 @@ impl SessionTask {
             engine: engine_name,
             model,
             depth: 0,
+            definition: None,
         }))
         .await;
         // The create prompt is external input to the root agent, so it
@@ -1223,6 +1254,10 @@ impl SessionTask {
                     engine_name: stored.engine.clone(),
                     model: stored.model.clone(),
                     effort: stored.effort.clone(),
+                    definition: stored.definition.clone(),
+                    tools: stored.tools.clone(),
+                    max_turns: stored.max_turns,
+                    system_prompt_extra: stored.system_prompt_extra.clone(),
                     token,
                     engine_session: stored.engine_session.clone(),
                     queue: VecDeque::new(),
@@ -1281,6 +1316,17 @@ impl SessionTask {
                 reply,
             } => {
                 let result = self.handle_spawn(&parent, spec, engine, model).await;
+                let _ = reply.send(result);
+            }
+            Cmd::Definition { name, reply } => {
+                let result = self
+                    .meta
+                    .config
+                    .agents
+                    .as_ref()
+                    .and_then(|agents| agents.get(&name))
+                    .cloned()
+                    .ok_or(SessionError::UnknownDefinition { name });
                 let _ = reply.send(result);
             }
             Cmd::Kill { reason, reply } => {
@@ -1477,6 +1523,7 @@ impl SessionTask {
             | Cmd::EgressExtra { .. }
             | Cmd::Policies { .. }
             | Cmd::QuestionBlock { .. }
+            | Cmd::Definition { .. }
             | Cmd::ListAgents { .. }) => Some(cmd),
             Cmd::Send { reply, .. }
             | Cmd::Interrupt { reply, .. }
@@ -1651,7 +1698,7 @@ impl SessionTask {
     async fn handle_spawn(
         &mut self,
         parent: &str,
-        spec: SpawnSpec,
+        spec: ResolvedSpawn,
         engine: Option<Arc<dyn Engine>>,
         model: Option<String>,
     ) -> Result<String, SessionError> {
@@ -1710,6 +1757,10 @@ impl SessionTask {
             engine_name: spec.engine.clone(),
             model: model.clone(),
             effort: spec.effort,
+            definition: spec.definition.clone(),
+            tools: spec.tools,
+            max_turns: spec.max_turns,
+            system_prompt_extra: spec.system_prompt_extra,
             token: self.tokens.mint(&self.sid, &id),
             engine_session: None,
             queue: VecDeque::from([spec.prompt.clone()]),
@@ -1735,6 +1786,7 @@ impl SessionTask {
             engine: spec.engine,
             model,
             depth,
+            definition: spec.definition,
         }))
         .await;
         // The spawn prompt is the child's opening instruction, external
@@ -3622,7 +3674,7 @@ impl SessionTask {
     fn exhausted_cap(&self, id: &str) -> Option<&'static str> {
         let agent = self.agents.get(id)?;
         let caps = self.meta.config.caps.clone().unwrap_or_default();
-        if let Some(cap) = caps.max_turns_per_agent
+        if let Some(cap) = turn_cap(agent, &caps)
             && agent.turns_used >= cap
         {
             return Some("turn cap exhausted");
@@ -3691,6 +3743,7 @@ impl SessionTask {
                 spawns_left: caps.max_total_spawns.saturating_sub(self.total_spawns),
                 live_slots_left: caps.max_live_agents.saturating_sub(live),
                 depth_left: caps.max_depth.saturating_sub(agent.depth),
+                definitions: self.meta.config.agents.as_ref(),
                 tools: &self.tools,
                 result_schema: if id == ROOT_AGENT {
                     self.meta.config.result_schema.as_ref()
@@ -3767,13 +3820,13 @@ impl SessionTask {
             prompt,
             model: agent.model.clone(),
             effort: agent.effort.clone(),
-            max_turns: caps
-                .max_turns_per_agent
-                .map(|cap| cap.saturating_sub(agent.turns_used)),
+            max_turns: turn_cap(agent, caps).map(|cap| cap.saturating_sub(agent.turns_used)),
             max_budget_usd: caps
                 .max_budget_usd
                 .map(|budget| (budget - agent.spent_usd).max(0.0)),
             prologue: Some(prologue),
+            system_prompt_extra: agent.system_prompt_extra.clone(),
+            tools: agent.tools.clone(),
             steer_settings: agent
                 .ladder
                 .as_ref()
@@ -4088,6 +4141,10 @@ impl SessionTask {
                         engine: a.engine_name.clone(),
                         model: a.model.clone(),
                         effort: a.effort.clone(),
+                        definition: a.definition.clone(),
+                        tools: a.tools.clone(),
+                        max_turns: a.max_turns,
+                        system_prompt_extra: a.system_prompt_extra.clone(),
                         depth: a.depth,
                         status: a.finished,
                         engine_session: a.engine_session.clone(),

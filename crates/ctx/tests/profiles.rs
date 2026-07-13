@@ -306,6 +306,7 @@ fn session_creation_pre_creates_the_shadow_target_dirs() {
             workspace: None,
             caps: None,
             policies: None,
+            agents: None,
             deltas: None,
             result_schema: None,
             egress_extra: None,

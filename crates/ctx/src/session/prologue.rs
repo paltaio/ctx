@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 
 use serde_json::Value;
 
-use crate::wire::ToolSpec;
+use crate::wire::{AgentDefinition, ToolSpec};
 
 /// What one turn's prologue is built from.
 pub(super) struct PrologueInput<'a> {
@@ -20,6 +20,8 @@ pub(super) struct PrologueInput<'a> {
     pub live_slots_left: u32,
     /// Tree depth available below this agent.
     pub depth_left: u32,
+    /// The session's agent definitions, create-time-fixed.
+    pub definitions: Option<&'a BTreeMap<String, AgentDefinition>>,
     /// Registered callback tools, by name.
     pub tools: &'a BTreeMap<String, ToolSpec>,
     /// The session result schema; carried only for the root agent.
@@ -32,7 +34,7 @@ pub(super) struct PrologueInput<'a> {
 const COMMANDS: &str = "\
 - `ctx ask <question> [--option TEXT]... [--multi] [--allow-other] [--block S]`: ask the human operator; the answer prints to stdout. A detach notice means the answer arrives later as a message; poll it with `ctx wait <id>`.
 - `ctx notify [--level info|warn|error] <message>`: send the operator a status update.
-- `ctx spawn --engine ENGINE --prompt TEXT [--model MODEL] [--effort EFFORT]`: start a child agent; prints its agent id, and when the child finishes its summary or failure arrives as a message.
+- `ctx spawn --prompt TEXT [--agent NAME] [--engine ENGINE] [--model MODEL] [--effort EFFORT]`: start a child agent; prints its agent id, and when the child finishes its summary or failure arrives as a message. `--agent` applies a session agent definition as defaults; `--engine` is required when neither it nor a definition names one.
 - `ctx send <agent> <text>`: queue a message for another agent's next turn.
 - `ctx agents`: list this session's agents, one JSON object per line.
 - `ctx stop <agent>`: stop one of your descendant agents.
@@ -54,6 +56,8 @@ pub(super) struct StaticPrologueInput<'a> {
     pub max_live_agents: u32,
     /// The session's configured `max_depth`.
     pub max_depth: u32,
+    /// The session's agent definitions, create-time-fixed.
+    pub definitions: Option<&'a BTreeMap<String, AgentDefinition>>,
     /// Registered callback tools, by name.
     pub tools: &'a BTreeMap<String, ToolSpec>,
     /// The session result schema.
@@ -74,6 +78,7 @@ pub(super) fn build(input: &PrologueInput<'_>) -> String {
         input.live_slots_left,
         input.depth_left,
     );
+    push_definitions(&mut text, input.definitions);
     push_tools(&mut text, input.tools);
     if let Some(schema) = input.result_schema {
         push_result_contract(&mut text, schema);
@@ -97,6 +102,7 @@ pub(super) fn build_static(input: &StaticPrologueInput<'_>) -> String {
         input.max_live_agents,
         input.max_depth,
     );
+    push_definitions(&mut text, input.definitions);
     push_tools(&mut text, input.tools);
     if let Some(schema) = input.result_schema {
         push_result_contract(&mut text, schema);
@@ -118,6 +124,27 @@ fn header() -> String {
     );
     text.push_str(COMMANDS);
     text
+}
+
+/// Lists the session's agent definitions: each name with a one-line
+/// engine/model summary. The list is create-time-fixed, so the
+/// session-static prologue carries it unchanged.
+fn push_definitions(text: &mut String, definitions: Option<&BTreeMap<String, AgentDefinition>>) {
+    let Some(definitions) = definitions.filter(|d| !d.is_empty()) else {
+        return;
+    };
+    text.push_str("\n\nAgent definitions, applied with `ctx spawn --agent <name>`:");
+    for (name, def) in definitions {
+        let engine = def.engine.as_deref().unwrap_or("engine from flags");
+        match &def.model {
+            Some(model) => {
+                let _ = write!(text, "\n- {name}: {engine}, model {model}");
+            }
+            None => {
+                let _ = write!(text, "\n- {name}: {engine}");
+            }
+        }
+    }
 }
 
 fn push_tools(text: &mut String, tools: &BTreeMap<String, ToolSpec>) {

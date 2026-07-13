@@ -80,6 +80,9 @@ pub struct AgentStarted {
     pub engine: String,
     pub model: String,
     pub depth: u32,
+    /// The agent definition applied by the spawn, absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<String>,
 }
 
 /// External input accepted into an agent's turn queue: the session's

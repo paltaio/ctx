@@ -168,6 +168,51 @@ fn the_prompt_rides_stdin_behind_the_dash() {
 }
 
 #[test]
+fn the_definition_extra_prepends_only_to_fresh_thread_prompts() {
+    let engine = CodexEngine::new();
+    // A first turn starts a fresh thread and carries the extra; codex
+    // has no per-agent system-prompt surface, so the prompt is it.
+    let fresh = TurnSpec {
+        system_prompt_extra: Some("PER-AGENT EXTRA".to_owned()),
+        ..spec(None)
+    };
+    let stdin = sandbox_exec(engine.turn_command(&fresh)).stdin;
+    assert_eq!(stdin.as_deref(), Some("PER-AGENT EXTRA\n\ndo the thing"));
+
+    // A resume rides the thread history that already carries it.
+    let resume = TurnSpec {
+        system_prompt_extra: Some("PER-AGENT EXTRA".to_owned()),
+        ..spec(Some("th-1"))
+    };
+    let stdin = sandbox_exec(engine.turn_command(&resume)).stdin;
+    assert_eq!(stdin.as_deref(), Some("do the thing"));
+
+    // The watched drive sends the same effective prompt in turn/start.
+    let watched = TurnSpec {
+        system_prompt_extra: Some("PER-AGENT EXTRA".to_owned()),
+        watched: true,
+        ..spec(None)
+    };
+    let mut parser = CodexAppServerParser::new(&watched);
+    assert!(
+        parser
+            .feed_line(r#"{"id":1,"result":{"userAgent":"codex"}}"#)
+            .is_empty()
+    );
+    assert!(
+        parser
+            .feed_line(r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#)
+            .is_empty()
+    );
+    let frames = parser.take_stdin();
+    let start: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(
+        start["params"]["input"][0]["text"],
+        "PER-AGENT EXTRA\n\ndo the thing"
+    );
+}
+
+#[test]
 fn session_files_pin_settings_and_carry_the_prologue() {
     let engine = CodexEngine::new();
     let files = engine.session_files(Some("harness instructions\nwith lines"));

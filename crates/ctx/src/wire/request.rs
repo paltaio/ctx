@@ -70,6 +70,10 @@ pub struct SessionCreate {
     pub caps: Option<Caps>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policies: Option<Policies>,
+    /// Named agent definitions `ctx spawn --agent <name>` applies as
+    /// spawn defaults, scoped to this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents: Option<BTreeMap<String, AgentDefinition>>,
     /// Opt in to streaming text delta frames.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deltas: Option<bool>,
@@ -81,6 +85,32 @@ pub struct SessionCreate {
     pub system_prompt_extra: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<Value>,
+}
+
+/// One named agent definition: the spawn defaults `ctx spawn --agent
+/// <name>` applies. Inline spawn flags override field-by-field; fields
+/// absent from both fall to engine defaults exactly as an undecorated
+/// spawn's do.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDefinition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Seeds the spawned agent's turn cap; the tighter of it and the
+    /// session's `max_turns_per_agent` binds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
+    /// Per-agent prologue text, appended after the session's own;
+    /// delivery is engine-specific.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_extra: Option<String>,
+    /// Restricts the agent's native tools, named in the pinned engine's
+    /// own vocabulary; requires `engine`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
 }
 
 /// Queues a user turn; the root agent unless `agent` names another.

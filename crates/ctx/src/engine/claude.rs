@@ -26,10 +26,10 @@ use tokio_util::sync::CancellationToken;
 use super::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, IoStep,
     LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink,
-    ModelInfo, Profile, RateLimitSignal, Sandbox, SteerFiles, TurnEnd, TurnOutcome, TurnParser,
-    TurnSpec, TurnUsage, UsageInfo, degraded, failed, line_echoes_value, nonempty, now_unix_ms,
-    oauth_status, proxy_env, read_credentials_json, remove_credentials_file, rfc3339_utc,
-    run_login_scaffold, unsupported, uuid_v4,
+    ModelInfo, Profile, RateLimitSignal, Sandbox, SteerFiles, ToolSurface, TurnEnd, TurnOutcome,
+    TurnParser, TurnSpec, TurnUsage, UsageInfo, degraded, failed, line_echoes_value, nonempty,
+    now_unix_ms, oauth_status, proxy_env, read_credentials_json, remove_credentials_file,
+    rfc3339_utc, run_login_scaffold, unsupported, uuid_v4,
 };
 use crate::sandbox::{ExecHandle, SandboxError, SandboxId};
 use crate::wire::{
@@ -41,11 +41,29 @@ use crate::wire::{
 /// cache directory mounts read-only at `/ctx/engine-bin/claude`.
 const BIN: &str = "/ctx/engine-bin/claude/claude";
 
-/// Tools removed from the model's context outright.
-const DISALLOWED_TOOLS: &str = "Task,Agent,Workflow,AskUserQuestion,ExitPlanMode";
+/// Containment tools removed from the model's context outright, on
+/// every exec.
+const DISALLOWED_TOOLS: [&str; 5] = [
+    "Task",
+    "Agent",
+    "Workflow",
+    "AskUserQuestion",
+    "ExitPlanMode",
+];
 
-/// Native tools granted permission to run without prompts.
-const ALLOWED_TOOLS: &str = "Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,TodoWrite";
+/// The standard allowlist: native tools granted permission to run
+/// without prompts. A definition `tools` list narrows within it.
+const ALLOWED_TOOLS: [&str; 9] = [
+    "Bash",
+    "Read",
+    "Write",
+    "Edit",
+    "Glob",
+    "Grep",
+    "WebSearch",
+    "WebFetch",
+    "TodoWrite",
+];
 
 /// The shim binary baked into the sandbox image; the steer hook command
 /// executes it directly.
@@ -499,12 +517,31 @@ impl Engine for ClaudeEngine {
             argv.push("--session-id".to_owned());
             argv.push(uuid_v4());
         }
+        // `--allowedTools` grants permission without narrowing the tool
+        // surface, while `--disallowedTools` entries are removed from
+        // context outright. A definition `tools` list therefore narrows
+        // through removal: it becomes the allowlist, every standard
+        // allowlist tool outside it moves onto the disallow argv, and
+        // the containment entries stay appended - the restriction can
+        // only narrow this surface, never widen it.
+        let (allowed, disallowed) = match &t.tools {
+            Some(tools) => {
+                let mut disallowed: Vec<&str> = DISALLOWED_TOOLS.to_vec();
+                disallowed.extend(
+                    ALLOWED_TOOLS
+                        .iter()
+                        .filter(|tool| !tools.iter().any(|kept| kept == *tool)),
+                );
+                (tools.join(","), disallowed.join(","))
+            }
+            None => (ALLOWED_TOOLS.join(","), DISALLOWED_TOOLS.join(",")),
+        };
         argv.extend(
             [
                 "--disallowedTools",
-                DISALLOWED_TOOLS,
+                &disallowed,
                 "--allowedTools",
-                ALLOWED_TOOLS,
+                &allowed,
                 "--permission-mode",
                 "dontAsk",
                 "--setting-sources",
@@ -518,9 +555,17 @@ impl Engine for ClaudeEngine {
             argv.push("--effort".to_owned());
             argv.push(effort.clone());
         }
-        if let Some(prologue) = &t.prologue {
+        // The definition's per-agent extra appends after the session's
+        // own, which the prologue already carries.
+        let append = match (&t.prologue, &t.system_prompt_extra) {
+            (Some(prologue), Some(extra)) => Some(format!("{prologue}\n\n{extra}")),
+            (Some(prologue), None) => Some(prologue.clone()),
+            (None, Some(extra)) => Some(extra.clone()),
+            (None, None) => None,
+        };
+        if let Some(append) = append {
             argv.push("--append-system-prompt".to_owned());
-            argv.push(prologue.clone());
+            argv.push(append);
         }
         // The one exception to `--setting-sources ""`: the host-authored
         // steer settings file registering the ladder's delivery hook.
@@ -550,6 +595,13 @@ impl Engine for ClaudeEngine {
         Box::new(ClaudeParser {
             version_sink: Some(Arc::clone(&self.cli_version)),
             ..ClaudeParser::default()
+        })
+    }
+
+    fn tool_surface(&self) -> Option<ToolSurface> {
+        Some(ToolSurface {
+            standard: &ALLOWED_TOOLS,
+            containment: &DISALLOWED_TOOLS,
         })
     }
 

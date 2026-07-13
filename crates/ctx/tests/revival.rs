@@ -52,10 +52,11 @@ fn state_reasons(events: &[Event]) -> Vec<(SessionState, Option<String>)> {
 
 fn spawn(prompt: &str) -> SpawnSpec {
     SpawnSpec {
-        engine: "fake".to_owned(),
+        engine: Some("fake".to_owned()),
         model: Some("fake-1".to_owned()),
         effort: None,
         prompt: prompt.to_owned(),
+        agent: None,
     }
 }
 

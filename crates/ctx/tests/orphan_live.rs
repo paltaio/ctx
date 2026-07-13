@@ -178,6 +178,7 @@ async fn start_severed_session(profile_map: &BTreeMap<String, String>) -> Severe
             workspace: None,
             caps: None,
             policies: None,
+            agents: None,
             deltas: None,
             result_schema: None,
             egress_extra: None,

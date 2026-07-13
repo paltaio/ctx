@@ -227,10 +227,11 @@ async fn result_is_root_agent_only() {
             &sid,
             "a1",
             SpawnSpec {
-                engine: "fake".to_owned(),
+                engine: Some("fake".to_owned()),
                 model: Some("fake-1".to_owned()),
                 effort: None,
                 prompt: "help out".to_owned(),
+                agent: None,
             },
         )
         .await

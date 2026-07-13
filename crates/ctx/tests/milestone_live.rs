@@ -299,6 +299,7 @@ async fn expect_agent_started(
             engine: demo.engine.to_owned(),
             model: demo.model.to_owned(),
             depth,
+            definition: None,
         }
     );
 }
@@ -361,6 +362,7 @@ async fn expect_spawn(flow: &mut impl Flow, cursor: &mut Cursor, demo: &Demo) {
             engine: demo.engine.to_owned(),
             model: demo.model.to_owned(),
             depth: 1,
+            definition: None,
         }
     );
 }
@@ -951,4 +953,225 @@ async fn cross_engine_spawn_via_crate() {
         std::panic::resume_unwind(panic);
     }
     killed.expect("the session sandbox should be destroyed");
+}
+
+// Named agent definitions, live: one spawn-by-name per engine.
+
+/// The child prompt both definition smokes spawn with.
+const DEFINITION_CHILD_PROMPT: &str = "Reply with exactly: ok";
+
+/// The root script driving one spawn-by-name: spawn the definition,
+/// join the child, end the turn.
+fn definition_root_prompt(shell_tool: &str) -> String {
+    format!(
+        "You drive a scripted integration run. Follow the numbered steps exactly and in \
+         order. Run each ctx command as its own separate {shell_tool} call and wait for \
+         its output before the next step.\n\
+         \n\
+         1. Use your {shell_tool} to run exactly: ctx spawn --agent scout --prompt \
+         \"{DEFINITION_CHILD_PROMPT}\"\n\
+         2. Use your {shell_tool} to run exactly: ctx wait a2\n\
+         3. End your turn with the single word: done\n"
+    )
+}
+
+/// Consumes events until the scout child starts, asserting the applied
+/// definition, then until it completes and the session settles.
+async fn expect_definition_child(flow: &mut impl Flow, demo: &Demo) {
+    let started = expect(
+        flow,
+        &mut Cursor::default(),
+        "the a2 agent start",
+        |e| match e {
+            Event::AgentStarted(a) if a.agent_id == "a2" => Some(a.clone()),
+            _ => None,
+        },
+    )
+    .await;
+    assert_eq!(
+        started,
+        AgentStarted {
+            agent_id: "a2".to_owned(),
+            parent_id: Some("a1".to_owned()),
+            engine: demo.engine.to_owned(),
+            model: demo.model.to_owned(),
+            depth: 1,
+            definition: Some("scout".to_owned()),
+        }
+    );
+    let mut cursor = Cursor::default();
+    let finished = expect(flow, &mut cursor, "the child finish", |e| match e {
+        Event::AgentFinished(f) if f.agent_id == "a2" => Some(f.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(finished.status, AgentStatus::Completed, "{finished:?}");
+    expect(flow, &mut cursor, "the completed session", |e| {
+        state_change(e, SessionState::Completed)
+    })
+    .await;
+    print_usage(&cursor.seen);
+}
+
+/// Runs one definition smoke: a session whose `agents` map carries the
+/// `scout` definition, whose root spawns it by name and joins it.
+async fn definition_smoke(
+    demo: &Demo,
+    definition: ctx::wire::AgentDefinition,
+) -> tempfile::TempDir {
+    build_test_image().await;
+    let (state, _profile_dir) = seed_state(&demo.live()).await;
+    let ctx = Ctx::builder()
+        .config(test_config(state.path()))
+        .build()
+        .await
+        .unwrap();
+    let spec = SessionSpec {
+        engine: demo.engine.to_owned(),
+        model: Some(demo.model.to_owned()),
+        effort: demo.effort.map(str::to_owned),
+        prompt: definition_root_prompt(demo.shell_tool),
+        profiles: BTreeMap::from([(demo.engine.to_owned(), "default".to_owned())]),
+        agents: Some(BTreeMap::from([("scout".to_owned(), definition)])),
+        ..SessionSpec::default()
+    };
+    let sess = ctx.create_session(spec).await.unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("definition smoke session {sid} created on {}", demo.engine);
+
+    let mut flow = CrateFlow {
+        sess: sess.clone(),
+        stream: sess.events(),
+    };
+    let outcome = AssertUnwindSafe(expect_definition_child(&mut flow, demo))
+        .catch_unwind()
+        .await;
+    let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+    state
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon and codex credentials"]
+async fn definition_spawn_codex_by_name() {
+    definition_smoke(
+        &Demo::codex(),
+        ctx::wire::AgentDefinition {
+            engine: Some("codex".to_owned()),
+            model: Some("gpt-5.4-mini".to_owned()),
+            effort: Some("low".to_owned()),
+            max_turns: None,
+            system_prompt_extra: None,
+            tools: None,
+        },
+    )
+    .await;
+}
+
+/// The scout definition's claude tools list; Bash stays granted so the
+/// child could still reach the helper CLI.
+const NARROWED_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
+
+/// The standard allowlist tools the definition omits.
+const NARROWED_OUT: [&str; 6] = [
+    "Bash",
+    "Write",
+    "Edit",
+    "WebSearch",
+    "WebFetch",
+    "TodoWrite",
+];
+
+/// The containment entries, never grantable.
+const CONTAINMENT: [&str; 5] = [
+    "Task",
+    "Agent",
+    "Workflow",
+    "AskUserQuestion",
+    "ExitPlanMode",
+];
+
+/// The narrowed-exec smoke on claude: the spawned definition's child
+/// runs with the definition's tools list, and its `system/init` stream
+/// event proves the surface end to end - the definition's tools are
+/// registered, every omitted allowlist tool and every containment entry
+/// is absent, and `dontAsk` stays effective. The child's raw stream is
+/// copied into `CTX_LIVE_CAPTURE_DIR` when set, as the per-pin record
+/// of the residual surface; re-check on claude pin bumps.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and claude credentials"]
+async fn definition_spawn_claude_narrows_the_child_surface() {
+    let state = definition_smoke(
+        &Demo::claude(),
+        ctx::wire::AgentDefinition {
+            engine: Some("claude".to_owned()),
+            model: Some("haiku".to_owned()),
+            effort: None,
+            max_turns: None,
+            system_prompt_extra: None,
+            tools: Some(NARROWED_TOOLS.map(str::to_owned).to_vec()),
+        },
+    )
+    .await;
+
+    // One session lives in the state dir; its child turns are the
+    // `-a2` raw logs.
+    let sessions = state.path().join("sessions");
+    let sid = std::fs::read_dir(&sessions)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name();
+    let raw_dir = sessions.join(&sid).join("raw");
+    let child_raws: Vec<std::path::PathBuf> = std::fs::read_dir(&raw_dir)
+        .unwrap()
+        .filter_map(|entry| {
+            let path = entry.unwrap().path();
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().ends_with("-a2"))
+                .then_some(path)
+        })
+        .collect();
+    assert!(!child_raws.is_empty(), "the child ran at least one turn");
+
+    let raw = std::fs::read_to_string(&child_raws[0]).unwrap();
+    let init = raw
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|v| v["type"] == "system" && v["subtype"] == "init")
+        .expect("the child stream carries system/init");
+    let tools: Vec<String> = init["tools"]
+        .as_array()
+        .expect("init carries the tool list")
+        .iter()
+        .map(|t| t.as_str().unwrap().to_owned())
+        .collect();
+    for tool in NARROWED_TOOLS {
+        assert!(tools.iter().any(|t| t == tool), "{tool} granted: {tools:?}");
+    }
+    for tool in NARROWED_OUT.iter().chain(&CONTAINMENT) {
+        assert!(
+            !tools.iter().any(|t| t == tool),
+            "{tool} must be out of context: {tools:?}"
+        );
+    }
+    assert_eq!(init["permissionMode"], "dontAsk", "got {init}");
+    let residual: Vec<&String> = tools
+        .iter()
+        .filter(|t| !NARROWED_TOOLS.contains(&t.as_str()))
+        .collect();
+    eprintln!("narrowed exec ok: init.tools {tools:?}; residual surface {residual:?}");
+
+    if let Some(capture) = std::env::var_os("CTX_LIVE_CAPTURE_DIR") {
+        let capture = std::path::PathBuf::from(capture);
+        std::fs::create_dir_all(&capture).unwrap();
+        for path in &child_raws {
+            std::fs::copy(path, capture.join(path.file_name().unwrap())).unwrap();
+        }
+        eprintln!("child raw streams copied to {}", capture.display());
+    }
 }

@@ -118,6 +118,15 @@ pub trait Engine: Send + Sync {
         None
     }
 
+    /// The engine's per-invocation tool-restriction surface: the
+    /// standard allowlist a definition `tools` list narrows within, and
+    /// the containment entries that are never grantable. `None` for an
+    /// engine with no restriction mechanism; a definition `tools` list
+    /// never reaches such an adapter, its spawn failing first.
+    fn tool_surface(&self) -> Option<ToolSurface> {
+        None
+    }
+
     /// The session-owned files an engine reads from its home, authored
     /// into the session's engine-state dir before the engine's first
     /// turn; the profile's shadow-home symlinks surface them under the
@@ -219,6 +228,15 @@ pub struct TurnSpec {
     /// The harness prologue, appended to the engine's system-prompt
     /// surface.
     pub prologue: Option<String>,
+    /// The agent's per-definition prologue extra, delivered after the
+    /// prologue on the adapter's own surface: claude appends it to the
+    /// system-prompt block on every exec, codex prepends it to the
+    /// prompt of any turn that starts a fresh thread.
+    pub system_prompt_extra: Option<String>,
+    /// The agent definition's native-tool restriction, in the engine's
+    /// own vocabulary; only set for engines with a tool-restriction
+    /// mechanism ([`Engine::tool_surface`]).
+    pub tools: Option<Vec<String>>,
     /// The in-container path of the agent's steer settings file, when a
     /// context-budget ladder is armed for it.
     pub steer_settings: Option<String>,
@@ -245,6 +263,19 @@ pub struct SteerFiles {
     /// The settings file's in-container path, passed on every exec via
     /// [`TurnSpec::steer_settings`].
     pub settings_container: String,
+}
+
+/// An engine's per-invocation tool-restriction surface, ctx's own
+/// constants rather than a live query, so pin bumps cannot invalidate
+/// stored sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolSurface {
+    /// The standard allowlist an undecorated exec grants; a definition
+    /// `tools` list narrows within it.
+    pub standard: &'static [&'static str],
+    /// The containment disallow entries, always applied and never
+    /// grantable.
+    pub containment: &'static [&'static str],
 }
 
 /// One session-owned file an engine reads from its home, named

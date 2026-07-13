@@ -89,6 +89,17 @@ pub struct AgentMeta {
     /// restored on adoption so it survives a daemon restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The agent definition applied at spawn, with its resolved fields
+    /// below; restored on adoption so later execs re-arm the tools,
+    /// turn-cap seed, and per-agent prologue extra.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_extra: Option<String>,
     pub depth: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<AgentStatus>,

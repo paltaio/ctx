@@ -1783,6 +1783,7 @@ mod tests {
                 workspace: None,
                 caps: None,
                 policies: None,
+                agents: None,
                 deltas: None,
                 result_schema: None,
                 egress_extra: None,

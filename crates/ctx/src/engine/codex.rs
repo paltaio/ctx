@@ -179,7 +179,7 @@ impl Engine for CodexEngine {
             argv,
             env: codex_env(),
             cwd: Some("/workspace".to_owned()),
-            stdin: Some(t.prompt.clone()),
+            stdin: Some(effective_prompt(t)),
             interactive: false,
             tty: false,
         }
@@ -343,6 +343,19 @@ const QUERY_REQ_ID: u64 = 2;
 const STEER_ID_BASE: u64 = 100;
 
 /// One newline-terminated JSON-RPC frame.
+/// The turn's prompt as codex receives it. A definition's
+/// `system_prompt_extra` has no per-agent system-prompt surface on
+/// codex - the shared `AGENTS.md` cannot carry per-agent text - so it
+/// is prepended to the prompt of any turn that starts a fresh thread:
+/// the agent's first turn, and the first turn of a lost-thread fresh
+/// resume, where the fresh thread discards the history that carried it.
+fn effective_prompt(t: &TurnSpec) -> String {
+    match (&t.system_prompt_extra, &t.engine_session) {
+        (Some(extra), None) => format!("{extra}\n\n{}", t.prompt),
+        _ => t.prompt.clone(),
+    }
+}
+
 fn frame(id: Option<u64>, method: &str, params: Option<Value>) -> String {
     let mut msg = Map::new();
     msg.insert("jsonrpc".to_owned(), json!("2.0"));
@@ -1416,7 +1429,7 @@ impl CodexAppServerParser {
     pub fn new(t: &TurnSpec) -> Self {
         Self {
             exec: CodexParser::default(),
-            prompt: t.prompt.clone(),
+            prompt: effective_prompt(t),
             model: t.model.clone(),
             effort: t.effort.clone(),
             turn: None,

@@ -26,7 +26,7 @@ const DEFAULT_HARNESS_SOCK: &str = "/ctx/sock/harness.sock";
 pub(crate) const USAGE: &str = "\
 usage: ctx ask <prompt> [--option TEXT]... [--multi] [--allow-other] [--block S]
        ctx notify [--level LEVEL] <message>
-       ctx spawn --engine ENGINE --prompt TEXT [--model MODEL] [--effort EFFORT]
+       ctx spawn --prompt TEXT [--agent NAME] [--engine ENGINE] [--model MODEL] [--effort EFFORT]
        ctx send <agent> <text>
        ctx agents
        ctx stop <agent>
@@ -148,10 +148,24 @@ fn notify_call(args: &[String]) -> Result<Call, String> {
 }
 
 fn spawn_call(args: &[String]) -> Result<Call, String> {
-    let parsed = scan(args, &[], &["--engine", "--model", "--effort", "--prompt"])?;
-    let engine = parsed.one("--engine")?.ok_or("spawn needs --engine")?;
+    let parsed = scan(
+        args,
+        &[],
+        &["--engine", "--model", "--effort", "--prompt", "--agent"],
+    )?;
+    let engine = parsed.one("--engine")?;
+    let agent = parsed.one("--agent")?;
+    if engine.is_none() && agent.is_none() {
+        return Err("spawn needs --engine or --agent".to_owned());
+    }
     let prompt = parsed.one("--prompt")?.ok_or("spawn needs --prompt")?;
-    let mut body = json!({ "engine": engine, "prompt": prompt });
+    let mut body = json!({ "prompt": prompt });
+    if let Some(engine) = engine {
+        body["engine"] = json!(engine);
+    }
+    if let Some(agent) = agent {
+        body["agent"] = json!(agent);
+    }
     if let Some(model) = parsed.one("--model")? {
         body["model"] = json!(model);
     }
@@ -631,6 +645,22 @@ mod tests {
     fn spawn_requires_engine_and_prompt() {
         let err = build_call("spawn", &["--engine".to_owned(), "claude".to_owned()]).unwrap_err();
         assert!(err.contains("--prompt"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn spawn_needs_an_engine_or_a_definition() {
+        let err = build_call("spawn", &["--prompt".to_owned(), "x".to_owned()]).unwrap_err();
+        assert!(
+            err.contains("--engine or --agent"),
+            "unexpected error: {err}"
+        );
+
+        let args: Vec<String> = ["--agent", "reviewer", "--prompt", "x"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let call = build_call("spawn", &args).unwrap();
+        assert_eq!(call.args, json!({ "agent": "reviewer", "prompt": "x" }));
     }
 
     #[test]

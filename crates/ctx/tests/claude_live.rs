@@ -57,6 +57,8 @@ fn turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
         max_turns: None,
         max_budget_usd: None,
         prologue: None,
+        system_prompt_extra: None,
+        tools: None,
         steer_settings: None,
         watched: false,
     }
