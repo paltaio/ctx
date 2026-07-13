@@ -11,6 +11,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
+use crate::sandbox::grant_to_sandbox_user;
 use crate::wire::{AgentStatus, Event, EventFrame, SessionCreate, SessionState};
 
 const META_FILE: &str = "meta.json";
@@ -331,10 +332,12 @@ impl Store for FsStore {
         if meta.config.workspace.is_none() {
             let path = dir.join(WORKSPACE_DIR);
             fs::create_dir(&path).map_err(|e| io_err(&path, e))?;
+            grant_to_sandbox_user(&path);
         }
         for engine in &engines {
             let path = dir.join(ENGINE_DIR).join(engine);
             fs::create_dir(&path).map_err(|e| io_err(&path, e))?;
+            grant_to_sandbox_user(&path);
             // The profile's shadow symlinks target these paths from inside
             // the container; a directory symlink cannot be mkdir'd through
             // while its target is missing, so the engine finds real
@@ -343,6 +346,7 @@ impl Store for FsStore {
                 if entry.kind == crate::profiles::ShadowKind::Dir {
                     let sub = path.join(entry.name);
                     fs::create_dir(&sub).map_err(|e| io_err(&sub, e))?;
+                    grant_to_sandbox_user(&sub);
                 }
             }
         }
@@ -483,20 +487,25 @@ impl Store for FsStore {
             .join(ENGINE_DIR)
             .join(engine);
         fs::create_dir_all(&dir).map_err(|e| io_err(&dir, e))?;
+        grant_to_sandbox_user(&dir);
         Ok(dir)
     }
 }
 
-/// Creates the runtime directory if missing and clamps it to 0700. The
-/// sockets inside are bound world-connectable for the sandbox's remapped
-/// uid, so the directory is their only host-side confinement.
+/// Creates the runtime directory if missing, clamps it to 0700, and
+/// hands it to the sandbox user. The sockets inside are bound
+/// world-connectable, so the directory is their only host-side
+/// confinement - and the sandbox's non-root processes must be able to
+/// traverse it even when the daemon runs as another uid.
 fn ensure_run_dir(dir: &Path) -> Result<(), StoreError> {
     match fs::create_dir(dir) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(io_err(dir, e)),
     }
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| io_err(dir, e))
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| io_err(dir, e))?;
+    grant_to_sandbox_user(dir);
+    Ok(())
 }
 
 /// Whether a name is safe as a single path component: nonempty, not a

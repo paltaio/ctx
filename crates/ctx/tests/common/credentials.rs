@@ -37,4 +37,7 @@ pub(crate) fn seed_credentials(login: &HostLogin, profile_dir: &Path) {
     fs::copy(&source, &target).expect("the credential file should copy");
     fs::set_permissions(&target, fs::Permissions::from_mode(0o600))
         .expect("the credential file mode should set");
+    // A sandboxed login writes this artifact as the sandbox user; match
+    // that ownership so the engine can read it under a root daemon.
+    let _ = std::os::unix::fs::chown(&target, Some(ctx::sandbox::SANDBOX_UID), None);
 }

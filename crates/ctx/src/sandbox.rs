@@ -2,7 +2,7 @@
 //! destroyed through a driver trait so alternative isolation backends can
 //! carry the same session logic.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -20,6 +20,21 @@ pub const SESSION_LABEL: &str = "ctx.session";
 
 /// The container label carrying the sandbox-relevant config hash.
 pub const STATE_LABEL: &str = "ctx.state";
+
+/// The non-root uid every sandbox process runs as.
+pub const SANDBOX_UID: u32 = 1000;
+
+/// Hands a host path a sandbox will use - a directory that mounts into
+/// it, or a file inside such a mount - to the sandbox user, so the
+/// sandbox's non-root processes can access it when the daemon runs as
+/// another uid (root in a container). Best-effort: a daemon already
+/// running as the sandbox uid changes nothing, and one that may not
+/// chown warns and leaves ownership as is.
+pub(crate) fn grant_to_sandbox_user(path: &Path) {
+    if let Err(e) = std::os::unix::fs::chown(path, Some(SANDBOX_UID), None) {
+        tracing::warn!(path = %path.display(), error = %e, "could not hand path to sandbox user");
+    }
+}
 
 /// A failure in a sandbox operation.
 #[derive(Debug, thiserror::Error)]

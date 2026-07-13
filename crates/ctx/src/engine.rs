@@ -24,7 +24,7 @@ use crate::egress::proxy::EgressProxy;
 use crate::image::cache::BinaryCache;
 use crate::sandbox::{
     BindMount, ExecChunk, ExecHandle, MountMode, SandboxDriver, SandboxError, SandboxId,
-    SandboxSpec,
+    SandboxSpec, grant_to_sandbox_user,
 };
 use crate::wire::{Event, Log, error_chain};
 
@@ -496,8 +496,11 @@ pub(crate) async fn run_login_scaffold(
         .await
         .map_err(|e| failed(format!("cannot create {}: {e}", run_dir.display())))?;
     // The production socket scheme: a world-connectable proxy socket
-    // confined by an owner-only run dir.
+    // confined by a run dir the sandbox user owns, so the in-sandbox
+    // net bridge can traverse it whatever uid the daemon runs as.
     let _ = tokio::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).await;
+    let owned = run_dir.clone();
+    let _ = tokio::task::spawn_blocking(move || grant_to_sandbox_user(&owned)).await;
     let mut guard = FlowCleanup {
         driver: Arc::clone(&env.driver),
         proxy: Arc::clone(&env.proxy),

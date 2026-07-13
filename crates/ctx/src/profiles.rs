@@ -18,7 +18,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use crate::engine::Profile;
-use crate::sandbox::{BindMount, MountMode};
+use crate::sandbox::{BindMount, MountMode, grant_to_sandbox_user};
 use crate::store::{ENGINE_DIR, RUN_DIR, SESSIONS_DIR, WORKSPACE_DIR, valid_name};
 
 /// The profiles root under the state directory, sibling of `sessions/`.
@@ -149,7 +149,8 @@ pub fn profile(state_dir: &Path, engine: &str, name: &str) -> Result<Profile, Pr
     })
 }
 
-/// Materializes a profile: creates its directory (mode 0700) and plants
+/// Materializes a profile: creates its directory (mode 0700, handed to
+/// the sandbox user that runs the engine against it) and plants
 /// the engine's shadow-home symlinks, each targeting the
 /// container-absolute `/ctx/engine/<engine>/<entry>`. Idempotent:
 /// existing symlinks are left (retargeted if wrong), and a real file or
@@ -164,6 +165,7 @@ pub fn ensure(state_dir: &Path, engine: &str, name: &str) -> Result<Profile, Pro
     fs::create_dir_all(&profile.dir).map_err(|e| io_err(&profile.dir, e))?;
     fs::set_permissions(&profile.dir, fs::Permissions::from_mode(0o700))
         .map_err(|e| io_err(&profile.dir, e))?;
+    grant_to_sandbox_user(&profile.dir);
     for entry in shadow_entries(engine) {
         let link = profile.dir.join(entry.name);
         let target = PathBuf::from(engine_state_mount(engine)).join(entry.name);

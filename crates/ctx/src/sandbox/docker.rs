@@ -20,8 +20,8 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep};
 
 use super::{
-    ExecChunk, ExecHandle, ExecStream, SESSION_LABEL, STATE_LABEL, SandboxDriver, SandboxError,
-    SandboxId, SandboxInfo, SandboxSpec,
+    ExecChunk, ExecHandle, ExecStream, SANDBOX_UID, SESSION_LABEL, STATE_LABEL, SandboxDriver,
+    SandboxError, SandboxId, SandboxInfo, SandboxSpec,
 };
 use crate::engine::ExecSpec;
 
@@ -34,9 +34,6 @@ const KILL_POLL: Duration = Duration::from_millis(50);
 /// How long a kill waits for the daemon to report a just-started exec's
 /// pid before giving up.
 const PID_WAIT: Duration = Duration::from_secs(5);
-
-/// The non-root uid every sandbox process runs as.
-const SANDBOX_USER: &str = "1000";
 
 /// How many stdin writes may queue on an interactive exec.
 const STDIN_QUEUE: usize = 16;
@@ -197,7 +194,7 @@ fn container_body(spec: &SandboxSpec) -> ContainerCreateBody {
     ContainerCreateBody {
         image: Some(spec.image.clone()),
         cmd: Some(spec.command.clone()),
-        user: Some(SANDBOX_USER.to_owned()),
+        user: Some(SANDBOX_UID.to_string()),
         labels: Some(labels),
         host_config: Some(HostConfig {
             network_mode: Some("none".to_owned()),

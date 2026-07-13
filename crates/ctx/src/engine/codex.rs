@@ -37,7 +37,7 @@ use super::{
     degraded, failed, line_echoes_value, now_unix_ms, oauth_status, proxy_env,
     read_credentials_json, remove_credentials_file, run_login_scaffold, unsupported, uuid_v4,
 };
-use crate::sandbox::{ExecHandle, SandboxError, SandboxId};
+use crate::sandbox::{ExecHandle, SandboxError, SandboxId, grant_to_sandbox_user};
 use crate::wire::{AgentReasoning, AgentText, Event, Log, ToolFinished, ToolStarted, error_chain};
 
 /// The codex CLI's fixed path inside the sandbox: the pinned version's
@@ -550,6 +550,10 @@ async fn copy_back_credentials(refreshed: &Path, profile_auth: &Path, seeded: &[
     let staged = async {
         tokio::fs::write(&staging, &bytes).await?;
         tokio::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o600)).await?;
+        // The profile mounts into sandboxes, whose non-root engine must
+        // be able to read the credential it lands as.
+        let handoff = staging.clone();
+        let _ = tokio::task::spawn_blocking(move || grant_to_sandbox_user(&handoff)).await;
         tokio::fs::rename(&staging, profile_auth).await
     }
     .await;

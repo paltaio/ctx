@@ -175,6 +175,13 @@ async fn c_live_claude_rejected_code_fails_the_login_without_credentials() {
         message.contains("claude login failed (exit 1)"),
         "detail: {message}"
     );
+    // The rejection must come from the provider through the tunnel; a
+    // transport-level detail (ECONNRESET, a dead proxy hop) means the
+    // egress path itself is broken.
+    assert!(
+        message.contains("status code 400"),
+        "expected the upstream rejection, got a transport failure: {message}"
+    );
     assert!(
         !message.contains("bogus-test-code"),
         "the pasted code leaked into the detail"
