@@ -28,17 +28,19 @@ pub(super) struct PrologueInput<'a> {
     pub result_schema: Option<&'a Value>,
     /// The embedder's `system_prompt_extra`, appended verbatim.
     pub extra: Option<&'a str>,
+    /// Whether the daemon mounts a helpers directory at `/ctx/bin`.
+    pub helpers_mounted: bool,
 }
 
 /// The helper command reference: one usage line per operation.
 const COMMANDS: &str = "\
-- `ctx ask <question> [--option TEXT]... [--multi] [--allow-other] [--block S]`: ask the human operator; the answer prints to stdout. A detach notice means the answer arrives later as a message; poll it with `ctx wait <id>`.
+- `ctx ask <question> [--option TEXT]... [--multi] [--allow-other] [--block S]`: ask the human operator; pass one `--option` flag per choice; the answer prints to stdout. A detach notice means the answer arrives later as a message; poll it with `ctx wait <id>`.
 - `ctx notify [--level info|warn|error] <message>`: send the operator a status update.
 - `ctx spawn --prompt TEXT [--agent NAME] [--engine ENGINE] [--model MODEL] [--effort EFFORT]`: start a child agent; prints its agent id, and when the child finishes its summary or failure arrives as a message. `--agent` applies a session agent definition as defaults; `--engine` is required when neither it nor a definition names one.
 - `ctx send <agent> <text>`: queue a message for another agent's next turn.
 - `ctx agents`: list this session's agents, one JSON object per line.
 - `ctx stop <agent>`: stop one of your descendant agents.
-- `ctx fetch <url> [--method M] [--header NAME:VALUE]... [--data @FILE|TEXT]`: HTTP request through the host; allowlisted domains only.
+- `ctx fetch <url> [--method M] [--header NAME:VALUE]... [--data @FILE|TEXT]`: HTTP request through the host, subject to the session's egress policy; a refused domain names the policy in its error.
 - `ctx result [--file PATH]`: submit the session's final result; reads stdin without --file. Root agent only.
 - `ctx tool <name> --json '<args>'`: invoke a registered tool.
 - `ctx wait <id> [--timeout S]`: join one of your child agents, or poll a detached ask or tool call.";
@@ -64,11 +66,13 @@ pub(super) struct StaticPrologueInput<'a> {
     pub result_schema: Option<&'a Value>,
     /// The embedder's `system_prompt_extra`, appended verbatim.
     pub extra: Option<&'a str>,
+    /// Whether the daemon mounts a helpers directory at `/ctx/bin`.
+    pub helpers_mounted: bool,
 }
 
 /// Assembles the prologue text for one agent's turn.
 pub(super) fn build(input: &PrologueInput<'_>) -> String {
-    let mut text = header();
+    let mut text = header(input.helpers_mounted);
     let _ = write!(
         text,
         "\n\nSpawning: engines available: {}. Remaining caps: {} spawns, {} live agent slots, \
@@ -92,7 +96,7 @@ pub(super) fn build(input: &PrologueInput<'_>) -> String {
 /// result contract scoped to the root agent, since every agent of the
 /// session reads the same text.
 pub(super) fn build_static(input: &StaticPrologueInput<'_>) -> String {
-    let mut text = header();
+    let mut text = header(input.helpers_mounted);
     let _ = write!(
         text,
         "\n\nSpawning: engines available: {}. Session caps: {} total spawns, {} live agent \
@@ -116,11 +120,16 @@ pub(super) fn build_static(input: &StaticPrologueInput<'_>) -> String {
 const PARTITION: &str = "When children work in parallel, partition the files between them: \
      give each child its own set of paths, and never let two agents edit the same file.";
 
-fn header() -> String {
+fn header(helpers_mounted: bool) -> String {
     let mut text = String::from(
         "ctx harness instructions.\n\n\
-         The shared session workspace is /workspace; do all file work there.\n\n\
-         The `ctx` CLI handles everything outside your native tools; run it with your shell tool:\n",
+         The shared session workspace is /workspace; do all file work there.\n\n",
+    );
+    if helpers_mounted {
+        text.push_str("Embedder-provided helper CLIs are mounted at /ctx/bin.\n\n");
+    }
+    text.push_str(
+        "The `ctx` CLI handles everything outside your native tools; run it with your shell tool:\n",
     );
     text.push_str(COMMANDS);
     text

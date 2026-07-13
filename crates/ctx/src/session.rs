@@ -190,6 +190,9 @@ pub struct ManagerConfig {
     /// records, for every engine its profiles name, the pin current
     /// here; recreation mounts the recorded version, never this map.
     pub pins: BTreeMap<String, String>,
+    /// Whether the daemon mounts a helpers directory at `/ctx/bin` in
+    /// every session sandbox; turn prologues say so when it does.
+    pub helpers_mounted: bool,
 }
 
 impl Default for ManagerConfig {
@@ -204,6 +207,7 @@ impl Default for ManagerConfig {
             egress_extra: Vec::new(),
             egress_deny: Vec::new(),
             pins: crate::image::cache::resolved_pins(&BTreeMap::new()),
+            helpers_mounted: false,
         }
     }
 }

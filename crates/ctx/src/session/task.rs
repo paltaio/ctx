@@ -1117,6 +1117,7 @@ impl SessionTask {
             tools: &self.tools,
             result_schema: self.meta.config.result_schema.as_ref(),
             extra: self.meta.config.system_prompt_extra.as_deref(),
+            helpers_mounted: self.manager.helpers_mounted,
         })
     }
 
@@ -3752,6 +3753,7 @@ impl SessionTask {
                     None
                 },
                 extra: self.meta.config.system_prompt_extra.as_deref(),
+                helpers_mounted: self.manager.helpers_mounted,
             })
         };
         let Some((exec, parser)) = self.prepare_turn(id, prompt, &caps, prologue) else {

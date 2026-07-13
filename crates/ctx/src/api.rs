@@ -168,6 +168,7 @@ impl CtxBuilder {
             egress_extra: egress.extra_allow,
             egress_deny: egress.deny,
             pins: pins.clone(),
+            helpers_mounted: sandbox.helpers_dir.is_some(),
             ..ManagerConfig::default()
         };
         let manager = Arc::new(SessionManager::new(

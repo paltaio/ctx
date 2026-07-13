@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use ctx::engine::TurnSpec;
+use ctx::harness::HarnessConfig;
+use ctx::session::ManagerConfig;
 use ctx::wire::{AgentDefinition, Caps, SessionState, ToolSpec};
 use serde_json::json;
 
@@ -15,8 +17,8 @@ use serde_json::json;
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
 use common_fake::{
-    EXIT_OK, Rig, create_spec, final_line, lines, rig, sleep_line, slow_turn, spawn_spec,
-    wait_state,
+    EXIT_OK, Rig, ScriptEngine, create_spec, final_line, lines, rig, rig_with, sleep_line,
+    slow_turn, spawn_spec, wait_state,
 };
 
 /// Waits until the engine has been asked to run `n` turns, then returns
@@ -80,6 +82,35 @@ async fn every_turn_carries_the_harness_prologue() {
     assert!(
         !prologue.contains("Result contract"),
         "no result contract without a schema"
+    );
+    assert!(
+        !prologue.contains("/ctx/bin"),
+        "no helpers line without a mounted helpers dir"
+    );
+}
+
+#[tokio::test]
+async fn a_mounted_helpers_dir_is_announced_in_the_header() {
+    let rig = rig_with(
+        ScriptEngine::new(&[lines(&[final_line("done"), EXIT_OK.to_owned()])]),
+        ManagerConfig {
+            helpers_mounted: true,
+            ..ManagerConfig::default()
+        },
+        HarnessConfig::default(),
+    );
+    let sid = rig
+        .manager
+        .create_session(create_spec("use helpers"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let specs = rig.engine.specs();
+    let prologue = specs[0].prologue.as_deref().unwrap();
+    assert!(
+        prologue.contains("Embedder-provided helper CLIs are mounted at /ctx/bin."),
+        "the helpers mount is announced: {prologue}"
     );
 }
 
