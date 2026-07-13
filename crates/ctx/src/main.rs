@@ -8,7 +8,9 @@ use std::time::Duration;
 use ctx::Ctx;
 use ctx::config::Config;
 use ctx::image::cache::{BinaryCache, fetch_targets, resolved_pins};
-use ctx::image::{BuildRequest, DEFAULT_CONTEXT, DEFAULT_SHIM, DEFAULT_TAG, ImageBuilder};
+use ctx::image::{
+    BuildRequest, DEFAULT_CONTEXT, DEFAULT_SHIM, DEFAULT_TAG, EXPECTED_VERSION, ImageBuilder,
+};
 use ctx::server::Server;
 use ctx::session::{IdleReaper, ReaperConfig};
 use ctx::wire::{
@@ -416,7 +418,12 @@ async fn image_status(
         if let Some(id) = status.id {
             println!("id: {id}");
         }
-        println!("label: {}", status.label.as_deref().unwrap_or("unknown"));
+        let label = status.label.as_deref().unwrap_or("unknown");
+        if status.stale {
+            println!("label: {label} (stale: expected {EXPECTED_VERSION})");
+        } else {
+            println!("label: {label}");
+        }
     } else {
         println!("image: {tag} (not built)");
     }

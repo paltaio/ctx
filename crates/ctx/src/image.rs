@@ -25,6 +25,10 @@ pub const DEFAULT_SHIM: &str = "target/x86_64-unknown-linux-musl/release/ctx-shi
 /// The image label carrying the environment build version.
 pub const VERSION_LABEL: &str = "ctx.image.version";
 
+/// The environment version this binary expects; a present image whose
+/// label differs is stale and should be rebuilt.
+pub const EXPECTED_VERSION: &str = "3";
+
 /// The name the injected shim binary gets inside the build context.
 pub(crate) const SHIM_ENTRY: &str = "ctx-shim";
 
@@ -82,6 +86,8 @@ pub struct StatusReport {
     pub id: Option<String>,
     /// The `ctx.image.version` label value.
     pub label: Option<String>,
+    /// Present but labeled something other than [`EXPECTED_VERSION`].
+    pub stale: bool,
 }
 
 /// Builds and inspects the sandbox image through the Docker Engine API.
@@ -148,12 +154,14 @@ impl ImageBuilder {
         match self.docker.inspect_image(tag).await {
             Ok(inspect) => {
                 let mut labels = inspect.config.and_then(|config| config.labels);
+                let label = labels
+                    .as_mut()
+                    .and_then(|labels| labels.remove(VERSION_LABEL));
                 Ok(StatusReport {
                     present: true,
                     id: inspect.id,
-                    label: labels
-                        .as_mut()
-                        .and_then(|labels| labels.remove(VERSION_LABEL)),
+                    stale: label.as_deref() != Some(EXPECTED_VERSION),
+                    label,
                 })
             }
             Err(bollard::errors::Error::DockerResponseServerError {
@@ -162,6 +170,7 @@ impl ImageBuilder {
                 present: false,
                 id: None,
                 label: None,
+                stale: false,
             }),
             Err(err) => Err(err.into()),
         }
@@ -271,7 +280,7 @@ mod tests {
     use std::io::Read;
     use std::time::Duration;
 
-    use super::{ImageError, build_context, drain_build_stream};
+    use super::{EXPECTED_VERSION, ImageError, VERSION_LABEL, build_context, drain_build_stream};
 
     fn info_line(stream: &str) -> bollard::models::BuildInfo {
         bollard::models::BuildInfo {
@@ -291,6 +300,21 @@ mod tests {
             out.push((path, mode, bytes));
         }
         out
+    }
+
+    #[test]
+    fn the_expected_version_matches_the_dockerfile_label() {
+        let dockerfile = include_str!("../../../image/Dockerfile");
+        let label = dockerfile
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("LABEL ")?
+                    .strip_prefix(VERSION_LABEL)?
+                    .strip_prefix('=')
+            })
+            .map(str::trim)
+            .unwrap();
+        assert_eq!(label, EXPECTED_VERSION);
     }
 
     #[test]

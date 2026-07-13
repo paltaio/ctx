@@ -151,6 +151,9 @@ pub struct ImageReport {
     /// The image's `ctx.image.version` label value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Present but labeled something other than the version this binary
+    /// expects; a rebuild is due.
+    pub stale: bool,
 }
 
 /// One engine binary's cache state at its resolved pin.

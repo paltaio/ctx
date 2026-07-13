@@ -1,8 +1,8 @@
 FROM debian:stable-slim
-LABEL ctx.image.version=2
+LABEL ctx.image.version=3
 ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/ctx/bin
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates git ripgrep jq \
+    && apt-get install -y --no-install-recommends ca-certificates git ripgrep jq curl wget python3 unzip xz-utils \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 1000 --create-home --shell /bin/bash agent
 COPY ctx-shim /usr/local/bin/ctx-shim
