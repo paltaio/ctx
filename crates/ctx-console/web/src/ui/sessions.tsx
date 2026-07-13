@@ -12,13 +12,64 @@ import {
 import type { EngineId } from "../engines";
 import { ENGINE_IDS, asEngineId, engineMeta } from "../engines";
 import type { AppState } from "../store";
-import type { SessionSummary } from "../wire";
-import { FINISHED_STATES } from "../wire";
+import type { EgressMode, SessionSummary } from "../wire";
+import { FINISHED_STATES, asEgressMode } from "../wire";
 import { Spinner, StateChip, Wordmark } from "./bits";
 
 // The select entry that swaps the model field to free-text entry; no
 // model id collides with it.
 const CUSTOM_MODEL = "__custom__";
+
+// Splits an egress field into entries; commas and whitespace both
+// separate.
+function egressEntries(raw: string): string[] {
+  return raw.split(/[\s,]+/).filter(Boolean);
+}
+
+// Checks one egress entry against the wire grammar: a bare host,
+// `*.host`, either with `:port`, a bracketed IPv6 with an optional
+// port, or a bare `*` in the allow list only. Anything subtler is the
+// server's call and surfaces as its `invalid` error.
+function egressEntryError(entry: string, list: "allow" | "deny"): string | undefined {
+  if (entry === "*") {
+    return list === "deny" ? '"*" is not a valid deny entry.' : undefined;
+  }
+  if (entry.includes("://") || entry.includes("/")) {
+    return `"${entry}" must be a bare host, not a URL.`;
+  }
+  let host = entry;
+  if (host.startsWith("*.")) host = host.slice(2);
+  if (host.includes("*")) {
+    return `"${entry}" may use a wildcard only as a leading "*." label.`;
+  }
+  if (!host) return `"${entry}" is missing a host.`;
+  let port: string | undefined;
+  if (host.startsWith("[")) {
+    const end = host.indexOf("]");
+    if (end < 0) return `"${entry}" has an unclosed "[".`;
+    const rest = host.slice(end + 1);
+    if (rest.startsWith(":")) port = rest.slice(1);
+    else if (rest) return `"${entry}" has text after the "]".`;
+  } else if (host.split(":").length === 2) {
+    // exactly one colon is host:port; more is a bare IPv6 literal
+    const at = host.indexOf(":");
+    if (at === 0) return `"${entry}" is missing a host.`;
+    port = host.slice(at + 1);
+  }
+  if (port !== undefined && (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535)) {
+    return `"${entry}" needs a port between 1 and 65535.`;
+  }
+  return undefined;
+}
+
+// The first invalid entry's message, or undefined when all pass.
+function egressListError(raw: string, list: "allow" | "deny"): string | undefined {
+  for (const entry of egressEntries(raw)) {
+    const err = egressEntryError(entry, list);
+    if (err) return err;
+  }
+  return undefined;
+}
 
 function SessionRow({ sess }: { sess: SessionSummary }) {
   const pins = Object.entries(sess.pins ?? {});
@@ -57,8 +108,13 @@ export function SessionsScreen({ s }: { s: AppState }) {
   const [workspace, setWorkspace] = useState("");
   const [schema, setSchema] = useState("");
   const [profile, setProfile] = useState("");
+  const [egressMode, setEgressMode] = useState<EgressMode | "">("");
+  const [egressAllow, setEgressAllow] = useState("");
+  const [egressDeny, setEgressDeny] = useState("");
   const [promptError, setPromptError] = useState<string | undefined>(undefined);
   const [schemaError, setSchemaError] = useState<string | undefined>(undefined);
+  const [allowError, setAllowError] = useState<string | undefined>(undefined);
+  const [denyError, setDenyError] = useState<string | undefined>(undefined);
 
   const [customModel, setCustomModel] = useState(false);
 
@@ -109,7 +165,24 @@ export function SessionsScreen({ s }: { s: AppState }) {
       resultSchema = parsed as Record<string, unknown>;
     }
     setSchemaError(undefined);
-    void createSession({ engine, prompt, model, workspace, profile: picked, resultSchema });
+    const badAllow = egressListError(egressAllow, "allow");
+    setAllowError(badAllow);
+    if (badAllow) {
+      document.getElementById("new-egress-allow")?.focus();
+      return;
+    }
+    const badDeny = egressListError(egressDeny, "deny");
+    setDenyError(badDeny);
+    if (badDeny) {
+      document.getElementById("new-egress-deny")?.focus();
+      return;
+    }
+    const egress = {
+      mode: egressMode || undefined,
+      allow: egressEntries(egressAllow),
+      deny: egressEntries(egressDeny),
+    };
+    void createSession({ engine, prompt, model, workspace, profile: picked, resultSchema, egress });
   };
 
   return (
@@ -117,6 +190,14 @@ export function SessionsScreen({ s }: { s: AppState }) {
       <header class="topbar">
         <Wordmark />
         <div class="topbar-right">
+          {s.image?.image.stale && (
+            <span
+              class="ws-badge"
+              title={`the sandbox image is labeled ${s.image.image.label ?? "nothing"}, not the version the server expects; rebuild it to update`}
+            >
+              image stale
+            </span>
+          )}
           {s.wsStatus !== "open" && <span class="ws-badge">reconnecting</span>}
           <button class="btn btn-ghost btn-sm" onClick={() => void loadSessions()}>
             Refresh
@@ -250,6 +331,45 @@ export function SessionsScreen({ s }: { s: AppState }) {
                   value={workspace}
                   onInput={(e) => setWorkspace((e.target as HTMLInputElement).value)}
                 />
+              </div>
+            </div>
+            <div class="field-row">
+              <div class="field">
+                <label for="new-egress-mode">Egress mode</label>
+                <select
+                  id="new-egress-mode"
+                  class="input mono"
+                  value={egressMode}
+                  onChange={(e) =>
+                    setEgressMode(asEgressMode((e.target as HTMLSelectElement).value) ?? "")
+                  }
+                >
+                  <option value="">default</option>
+                  <option value="allowlist">allowlist</option>
+                  <option value="open">open</option>
+                </select>
+              </div>
+              <div class="field field-grow">
+                <label for="new-egress-allow">Extra allowed hosts (optional)</label>
+                <input
+                  id="new-egress-allow"
+                  class="input mono"
+                  placeholder="example.com, *.example.org, host:8443"
+                  value={egressAllow}
+                  onInput={(e) => setEgressAllow((e.target as HTMLInputElement).value)}
+                />
+                {allowError && <p class="form-error">{allowError}</p>}
+              </div>
+              <div class="field field-grow">
+                <label for="new-egress-deny">Denied hosts (optional)</label>
+                <input
+                  id="new-egress-deny"
+                  class="input mono"
+                  placeholder="tracker.example, *.ads.example"
+                  value={egressDeny}
+                  onInput={(e) => setEgressDeny((e.target as HTMLInputElement).value)}
+                />
+                {denyError && <p class="form-error">{denyError}</p>}
               </div>
             </div>
             <div class="field">

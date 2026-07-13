@@ -19,7 +19,7 @@ import type { AppState, Item, Timeline } from "../store";
 import { getState, patch } from "../store";
 import type { EngineProfile } from "../wire";
 import { FINISHED_STATES } from "../wire";
-import { ContextGauge, QuotaChip, Spinner, StateChip, TurnMeter } from "./bits";
+import { ContextGauge, EgressChip, QuotaChip, Spinner, StateChip, TurnMeter } from "./bits";
 import { FilesPanel } from "./files";
 import { TimelineItem } from "./items";
 
@@ -615,6 +615,7 @@ export function SessionScreen({ s }: { s: AppState }) {
   const items = visibleItems(t, s.showSystem);
   const authed = engine ? s.profiles[engine].filter((p) => p.status === "authenticated") : [];
   const expired = engine ? s.profiles[engine].filter((p) => p.status === "expired") : [];
+  const egress = s.sessionEgress[sid];
   const accountValue = pendingProfile ?? current;
   // a killed session is terminal; a lost socket cannot deliver the switch
   const accountLocked = s.wsStatus !== "open" || t.state === "killed";
@@ -667,6 +668,7 @@ export function SessionScreen({ s }: { s: AppState }) {
               )}
             </>
           )}
+          {egress && <EgressChip policy={egress} />}
           {t.context && (
             <ContextGauge
               tokens={t.context.tokens}

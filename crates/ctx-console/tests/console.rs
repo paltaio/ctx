@@ -436,6 +436,32 @@ async fn the_websocket_bridge_speaks_the_wire_protocol() {
     ws.close(None).await.unwrap();
 }
 
+/// The create frame the web frontend sends, decoded exactly as the wire
+/// server decodes it, lands its egress policy in the `SessionSpec`.
+#[test]
+fn a_create_frame_carries_the_egress_policy_into_the_session_spec() {
+    let frame: Frame = serde_json::from_str(
+        r#"{"kind":"req","v":1,"id":"c1","type":"session.create","data":{
+            "engine":"claude","prompt":"p","profiles":{"claude":"default"},"deltas":true,
+            "egress":{"mode":"open","allow":["example.com","*.internal.example:8443"],
+            "deny":["tracker.example"]}}}"#,
+    )
+    .unwrap();
+    let Frame::Req(req) = frame else {
+        panic!("not a request frame");
+    };
+    let request = wire::Request::decode(&req.r#type, &req.data).unwrap();
+    let wire::Request::SessionCreate(create) = request else {
+        panic!("not a session.create");
+    };
+    let spec: ctx::SessionSpec = *create;
+    let egress = spec.egress.unwrap();
+    assert_eq!(egress.mode, Some(ctx::egress::EgressMode::Open));
+    assert_eq!(egress.allow, ["example.com", "*.internal.example:8443"]);
+    assert_eq!(egress.deny, ["tracker.example"]);
+    assert_eq!(spec.egress_extra, None);
+}
+
 #[tokio::test]
 async fn the_bridge_requires_hello_first() {
     let missing = TempDir::new().unwrap();

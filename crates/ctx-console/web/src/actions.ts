@@ -9,6 +9,7 @@ import {
   updateItem,
 } from "./store";
 import type {
+  EgressPolicy,
   EngineModels,
   EngineProfile,
   EngineStatus,
@@ -432,6 +433,7 @@ export async function createSession(form: {
   workspace: string;
   profile: string;
   resultSchema?: Record<string, unknown>;
+  egress: EgressPolicy;
 }): Promise<void> {
   patch({ createBusy: true, createError: undefined });
   const data: Record<string, unknown> = {
@@ -443,9 +445,21 @@ export async function createSession(form: {
   if (form.model.trim()) data.model = form.model.trim();
   if (form.workspace.trim()) data.workspace = form.workspace.trim();
   if (form.resultSchema) data.result_schema = form.resultSchema;
+  const { egress } = form;
+  if (egress.mode || egress.allow.length > 0 || egress.deny.length > 0) {
+    const policy: Record<string, unknown> = {};
+    if (egress.mode) policy.mode = egress.mode;
+    if (egress.allow.length > 0) policy.allow = egress.allow;
+    if (egress.deny.length > 0) policy.deny = egress.deny;
+    data.egress = policy;
+  }
   try {
     const r = await req<{ session: string }>("session.create", data);
-    patch({ createBusy: false });
+    update((s) => ({
+      ...s,
+      createBusy: false,
+      sessionEgress: { ...s.sessionEgress, [r.session]: egress },
+    }));
     await openSession(r.session);
   } catch (err) {
     patch({ createBusy: false, createError: message(err) });

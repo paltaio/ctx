@@ -3,10 +3,26 @@ import { ENGINE_IDS } from "../engines";
 import type { AppState } from "../store";
 import { Spinner, Wordmark } from "./bits";
 
-function Presence({ present, detail }: { present: boolean; detail?: string }) {
+function Presence({
+  present,
+  detail,
+  stale,
+}: {
+  present: boolean;
+  detail?: string;
+  stale?: boolean;
+}) {
   return present ? (
     <span class="presence presence-ok">
       present{detail ? <span class="mono presence-detail">{detail}</span> : null}
+      {stale && (
+        <span
+          class="presence-stale"
+          title="labeled something other than the version the server expects; rebuild it to update"
+        >
+          stale
+        </span>
+      )}
     </span>
   ) : (
     <span class="presence presence-missing">missing</span>
@@ -26,7 +42,11 @@ export function SetupScreen({ s }: { s: AppState }) {
         <ul class="setup-list">
           <li class="setup-row">
             <span>Sandbox image</span>
-            <Presence present={img?.image.present ?? false} detail={img?.image.label} />
+            <Presence
+              present={img?.image.present ?? false}
+              detail={img?.image.label}
+              stale={img?.image.stale}
+            />
           </li>
           {(img?.engines ?? []).map((e) => (
             <li class="setup-row" key={e.engine}>

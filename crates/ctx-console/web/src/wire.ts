@@ -61,8 +61,25 @@ export interface SessionSummary {
 }
 
 export interface ImageStatus {
-  image: { present: boolean; label?: string };
+  // stale: present but labeled something other than the version the
+  // server expects; a rebuild is due
+  image: { present: boolean; label?: string; stale: boolean };
   engines: { engine: string; version?: string; present: boolean }[];
+}
+
+export type EgressMode = "allowlist" | "open";
+
+export function asEgressMode(value: string): EgressMode | undefined {
+  return value === "allowlist" || value === "open" ? value : undefined;
+}
+
+// The egress policy sent on `session.create`. `mode` overrides the
+// server default; `allow` and `deny` union with the server's configured
+// lists, and provider domains are always allowed.
+export interface EgressPolicy {
+  mode?: EgressMode;
+  allow: string[];
+  deny: string[];
 }
 
 export interface LoginEngineStatus {

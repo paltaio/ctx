@@ -2,6 +2,7 @@ import { useEffect, useReducer } from "preact/hooks";
 import type { EngineId } from "./engines";
 import { perEngine } from "./engines";
 import type {
+  EgressPolicy,
   EngineProfile,
   EventFrame,
   ImageStatus,
@@ -592,6 +593,9 @@ export interface AppState {
   imageError?: string;
   sessions: SessionSummary[];
   sessionsError?: string;
+  // the egress policy each session was created with; the wire does not
+  // report it back, so it is known only for sessions this page created
+  sessionEgress: Record<string, EgressPolicy>;
   // live model lists keyed by `engine/profile`, cached for the page's
   // lifetime; null remembers a failed fetch so the form stays free-text
   modelLists: Record<string, ModelChoice[] | null>;
@@ -610,6 +614,7 @@ let state: AppState = {
   drafts: perEngine(() => []),
   hostLogin: perEngine(() => false),
   sessions: [],
+  sessionEgress: {},
   modelLists: {},
   createBusy: false,
   timelines: {},

@@ -3,7 +3,7 @@ import { fetchAccountQuota } from "../actions";
 import type { AccountQuota } from "../actions";
 import type { EngineId, QuotaWindow } from "../engines";
 import { engineMeta } from "../engines";
-import type { WireSessionState } from "../wire";
+import type { EgressPolicy, WireSessionState } from "../wire";
 import { fmtTokens } from "../format";
 
 const STATE_LABEL: Record<WireSessionState, string> = {
@@ -227,6 +227,52 @@ export function QuotaChip({
         {quota.fetchedAt !== undefined && (
           <div class="quota-pop-age">fetched {fmtAge(quota.fetchedAt, now)}</div>
         )}
+      </div>
+    </span>
+  );
+}
+
+function EgressEntries({ label, entries }: { label: string; entries: string[] }) {
+  if (entries.length === 0) return null;
+  return (
+    <div class="quota-pop-row">
+      <div class="quota-pop-head">
+        <span class="quota-pop-label mono">{label}</span>
+      </div>
+      {entries.map((e) => (
+        <div class="mono egress-entry" key={e}>
+          {e}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// The egress policy the session was created with, read-only. The wire
+// does not report a session's policy back, so the chip shows the create
+// request; entries configured on the server and the engine's provider
+// domains also apply.
+export function EgressChip({ policy }: { policy: EgressPolicy }) {
+  const mode = policy.mode ?? "default";
+  return (
+    <span class="quota-chip-wrap">
+      <span class="quota-chip" tabIndex={0} aria-label={`egress policy: ${mode} mode`}>
+        egress {mode}
+      </span>
+      <div class="quota-pop" role="tooltip">
+        <div class="quota-pop-title">egress policy</div>
+        <div class="quota-pop-row">
+          <div class="quota-pop-head">
+            <span class="quota-pop-label mono">mode</span>
+            <span class="quota-pop-pct mono">{mode}</span>
+          </div>
+        </div>
+        <EgressEntries label="allow" entries={policy.allow} />
+        <EgressEntries label="deny" entries={policy.deny} />
+        <p class="quota-pop-note">
+          As requested when the session was created. Hosts allowed or denied by the server
+          configuration and the engine's provider domains also apply.
+        </p>
       </div>
     </span>
   );
