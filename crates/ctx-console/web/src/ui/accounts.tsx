@@ -70,7 +70,7 @@ function RemoveButton({
 // estimated from the subscription start's day of month.
 function identitySegments(acct: EngineProfile): { text: string; title?: string }[] {
   const segments: { text: string; title?: string }[] = [];
-  if (acct.email) segments.push({ text: acct.email });
+  if (acct.email) segments.push({ text: acct.email, title: acct.email });
   if (acct.plan) segments.push({ text: acct.plan });
   if (acct.paid_until) {
     const date = fmtDateUtc(acct.paid_until);
@@ -105,52 +105,54 @@ function AccountRow({
   const identity = identitySegments(acct);
   return (
     <li class="acct-row">
-      <span class="acct-ident">
-        <span class="mono acct-name">{acct.name}</span>
-        {identity.length > 0 && (
-          <span class="acct-email">
-            {identity.map((segment, i) => (
-              <span key={i} title={segment.title}>
-                {i > 0 && " · "}
-                {segment.text}
-              </span>
-            ))}
-          </span>
-        )}
-      </span>
-      <AuthChip status={acct.status} />
-      {!signedOut && <QuotaChip engine={engine} profile={acct.name} wsUp={wsUp} />}
-      {busy && <Spinner />}
-      <div class="acct-actions">
-        {signedOut && (
-          <button
-            class="btn btn-primary btn-sm"
-            disabled={busy}
-            onClick={() => void startLogin(engine, acct.name)}
-          >
-            Log in
-          </button>
-        )}
-        {signedOut && hostImport && (
-          <button
-            class="btn btn-ghost btn-sm"
-            disabled={busy}
-            onClick={() => void importProfileLogin(engine, acct.name)}
-          >
-            Import host login
-          </button>
-        )}
-        {!signedOut && (
-          <button
-            class="btn btn-ghost btn-sm"
-            disabled={busy}
-            onClick={() => void logoutProfile(engine, acct.name)}
-          >
-            Sign out
-          </button>
-        )}
-        <RemoveButton engine={engine} name={acct.name} disabled={busy} />
+      <div class="acct-head">
+        <span class="mono acct-name" title={acct.name}>
+          {acct.name}
+        </span>
+        <AuthChip status={acct.status} />
+        {!signedOut && <QuotaChip engine={engine} profile={acct.name} wsUp={wsUp} />}
+        {busy && <Spinner />}
+        <div class="acct-actions">
+          {signedOut && (
+            <button
+              class="btn btn-primary btn-sm"
+              disabled={busy}
+              onClick={() => void startLogin(engine, acct.name)}
+            >
+              Log in
+            </button>
+          )}
+          {signedOut && hostImport && (
+            <button
+              class="btn btn-ghost btn-sm"
+              disabled={busy}
+              onClick={() => void importProfileLogin(engine, acct.name)}
+            >
+              Import host login
+            </button>
+          )}
+          {!signedOut && (
+            <button
+              class="btn btn-ghost btn-sm"
+              disabled={busy}
+              onClick={() => void logoutProfile(engine, acct.name)}
+            >
+              Sign out
+            </button>
+          )}
+          <RemoveButton engine={engine} name={acct.name} disabled={busy} />
+        </div>
       </div>
+      {identity.length > 0 && (
+        <span class="acct-identity">
+          {identity.map((segment, i) => (
+            <span key={i} title={segment.title}>
+              {i > 0 && " · "}
+              {segment.text}
+            </span>
+          ))}
+        </span>
+      )}
     </li>
   );
 }
