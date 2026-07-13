@@ -26,9 +26,9 @@ use super::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, IoStep,
     LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink,
     ModelInfo, Profile, RateLimitSignal, Sandbox, SteerFiles, TurnEnd, TurnOutcome, TurnParser,
-    TurnSpec, TurnUsage, UsageInfo, degraded, failed, line_echoes_value, now_unix_ms, oauth_status,
-    proxy_env, read_credentials_json, remove_credentials_file, rfc3339_utc, run_login_scaffold,
-    unsupported, uuid_v4,
+    TurnSpec, TurnUsage, UsageInfo, degraded, failed, line_echoes_value, nonempty, now_unix_ms,
+    oauth_status, proxy_env, read_credentials_json, remove_credentials_file, rfc3339_utc,
+    run_login_scaffold, unsupported, uuid_v4,
 };
 use crate::sandbox::{ExecHandle, SandboxError, SandboxId};
 use crate::wire::{
@@ -640,15 +640,32 @@ impl Engine for ClaudeEngine {
     }
 
     async fn account(&self, p: &Profile) -> AccountInfo {
-        let Ok(Some(config)) = read_credentials_json::<ConfigFile>(&p.dir.join(CONFIG_FILE)).await
-        else {
-            return AccountInfo::default();
+        let account = match read_credentials_json::<ConfigFile>(&p.dir.join(CONFIG_FILE)).await {
+            Ok(Some(config)) => config.oauth_account,
+            _ => None,
         };
+        let (email, subscribed_since) = match account {
+            Some(account) => (
+                nonempty(account.email_address),
+                nonempty(account.subscription_created_at),
+            ),
+            None => (None, None),
+        };
+        let oauth =
+            match read_credentials_json::<CredentialsFile>(&p.dir.join(CREDENTIALS_FILE)).await {
+                Ok(Some(creds)) => creds.claude_ai_oauth,
+                _ => None,
+            };
+        let plan = oauth.and_then(|oauth| {
+            nonempty(oauth.subscription_type).or_else(|| nonempty(oauth.rate_limit_tier))
+        });
+        // The provider exposes billing dates only to browser sessions,
+        // so `paid_until` stays unknown.
         AccountInfo {
-            email: config
-                .oauth_account
-                .and_then(|account| account.email_address)
-                .filter(|email| !email.is_empty()),
+            email,
+            plan,
+            paid_until: None,
+            subscribed_since,
         }
     }
 
@@ -1052,9 +1069,12 @@ struct ConfigFile {
 struct OauthAccount {
     #[serde(rename = "emailAddress")]
     email_address: Option<String>,
+    /// When the subscription started, RFC 3339.
+    #[serde(rename = "subscriptionCreatedAt")]
+    subscription_created_at: Option<String>,
 }
 
-/// The expiry field of `.credentials.json`, and nothing else.
+/// The expiry and plan fields of `.credentials.json`, and nothing else.
 #[derive(Deserialize)]
 struct CredentialsFile {
     #[serde(rename = "claudeAiOauth")]
@@ -1070,6 +1090,12 @@ struct OauthExpiry {
     /// never read, only tested for presence.
     #[serde(rename = "refreshToken")]
     refresh_token: Option<String>,
+    /// The plan name (`max`, `pro`, ...).
+    #[serde(rename = "subscriptionType")]
+    subscription_type: Option<String>,
+    /// The plan's rate-limit tier, the plan fallback.
+    #[serde(rename = "rateLimitTier")]
+    rate_limit_tier: Option<String>,
 }
 
 /// The claude stream-json normalizer; one per turn.

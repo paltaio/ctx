@@ -32,8 +32,8 @@
 //! the profile; a cancelled flow writes [`CANCELLED_FILE`] instead.
 //! Without an armed code, login is unsupported. `auth_status` reports
 //! the profile authenticated iff [`CREDENTIALS_FILE`] exists, and
-//! `logout` removes that file. `account` reports the email armed by
-//! [`FakeEngine::with_account_email`], none by default.
+//! `logout` removes that file. `account` reports the identity armed by
+//! [`FakeEngine::with_account`], empty by default.
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -71,9 +71,8 @@ pub struct FakeEngine {
     /// The value the login flow accepts; `None` leaves login
     /// unsupported.
     login_code: Option<String>,
-    /// The email the account identity read reports; `None` reports
-    /// none.
-    account_email: Option<String>,
+    /// What the account identity read reports; empty by default.
+    account: AccountInfo,
 }
 
 impl FakeEngine {
@@ -82,7 +81,7 @@ impl FakeEngine {
         Self {
             script: script.into(),
             login_code: None,
-            account_email: None,
+            account: AccountInfo::default(),
         }
     }
 
@@ -94,10 +93,10 @@ impl FakeEngine {
         self
     }
 
-    /// Arms the account identity read with an email.
+    /// Arms the account identity read.
     #[must_use]
-    pub fn with_account_email(mut self, email: impl Into<String>) -> Self {
-        self.account_email = Some(email.into());
+    pub fn with_account(mut self, account: AccountInfo) -> Self {
+        self.account = account;
         self
     }
 }
@@ -188,9 +187,7 @@ impl Engine for FakeEngine {
     }
 
     async fn account(&self, _p: &Profile) -> AccountInfo {
-        AccountInfo {
-            email: self.account_email.clone(),
-        }
+        self.account.clone()
     }
 
     async fn models(&self, _p: &Profile) -> Result<Vec<ModelInfo>, EngineError> {

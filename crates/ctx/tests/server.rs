@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ctx::config::Config;
+use ctx::engine::AccountInfo;
 use ctx::engine::fake::{self, FakeEngine};
 use ctx::sandbox::{SandboxDriver, SandboxId, SandboxInfo, SandboxSpec};
 use ctx::server::{ServeError, Server};
@@ -1697,11 +1698,16 @@ async fn engine_logout_discards_the_default_profiles_credentials() {
 }
 
 #[tokio::test]
-async fn engine_status_carries_the_email_the_engine_reports() {
+async fn engine_status_carries_the_account_identity_the_engine_reports() {
     let d = fake_daemon(
         FakeEngine::new(FAST_SCRIPT)
             .with_login_code(LOGIN_CODE)
-            .with_account_email("dev@example.com"),
+            .with_account(AccountInfo {
+                email: Some("dev@example.com".into()),
+                plan: Some("plus".into()),
+                paid_until: Some("2027-01-01T00:00:00Z".into()),
+                subscribed_since: Some("2026-01-01T00:00:00Z".into()),
+            }),
     )
     .await;
     let mut client = connect(&d.socket).await;
@@ -1724,9 +1730,14 @@ async fn engine_status_carries_the_email_the_engine_reports() {
     assert!(res.ok, "engine.status failed: {res:?}");
     assert_eq!(
         res.data.unwrap(),
-        json!({"engine": "fake", "profiles": [
-            {"name": "default", "status": "authenticated", "email": "dev@example.com"},
-        ]})
+        json!({"engine": "fake", "profiles": [{
+            "name": "default",
+            "status": "authenticated",
+            "email": "dev@example.com",
+            "plan": "plus",
+            "paid_until": "2027-01-01T00:00:00Z",
+            "subscribed_since": "2026-01-01T00:00:00Z",
+        }]})
     );
 }
 

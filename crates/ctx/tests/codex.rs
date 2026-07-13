@@ -1028,6 +1028,21 @@ const VALID_JWT: &str = "eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDI0NDQ4MDB9.sig";
 const EMAIL_JWT: &str =
     "eyJhbGciOiJub25lIn0.eyJlbWFpbCI6ImRldkBleGFtcGxlLmNvbSIsImV4cCI6NDEwMjQ0NDgwMH0.sig";
 
+/// A synthetic unsigned JWT whose payload carries the root `email` plus
+/// a `https://api.openai.com/auth` claim object with `chatgpt_plan_type`
+/// `"plus"`, `chatgpt_subscription_active_until`
+/// `"2027-03-15T00:00:00Z"`, and `chatgpt_subscription_active_start`
+/// `"2026-03-15T00:00:00Z"`.
+const SUBSCRIPTION_JWT: &str = "eyJhbGciOiJub25lIn0.eyJlbWFpbCI6ImRldkBleGFtcGxlLmNvbSIsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X3BsYW5fdHlwZSI6InBsdXMiLCJjaGF0Z3B0X3N1YnNjcmlwdGlvbl9hY3RpdmVfdW50aWwiOiIyMDI3LTAzLTE1VDAwOjAwOjAwWiIsImNoYXRncHRfc3Vic2NyaXB0aW9uX2FjdGl2ZV9zdGFydCI6IjIwMjYtMDMtMTVUMDA6MDA6MDBaIn0sImV4cCI6NDEwMjQ0NDgwMH0.sig";
+
+/// A synthetic unsigned JWT whose payload spells the subscription
+/// claims at the root instead of under the namespaced claim object.
+const ROOT_CLAIMS_JWT: &str = "eyJhbGciOiJub25lIn0.eyJlbWFpbCI6ImRldkBleGFtcGxlLmNvbSIsImNoYXRncHRfcGxhbl90eXBlIjoicGx1cyIsImNoYXRncHRfc3Vic2NyaXB0aW9uX2FjdGl2ZV91bnRpbCI6IjIwMjctMDMtMTVUMDA6MDA6MDBaIn0.sig";
+
+/// A synthetic unsigned JWT whose namespaced claim object carries only
+/// empty-string subscription values.
+const EMPTY_CLAIMS_JWT: &str = "eyJhbGciOiJub25lIn0.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9wbGFuX3R5cGUiOiIiLCJjaGF0Z3B0X3N1YnNjcmlwdGlvbl9hY3RpdmVfdW50aWwiOiIiLCJjaGF0Z3B0X3N1YnNjcmlwdGlvbl9hY3RpdmVfc3RhcnQiOiIifX0.sig";
+
 #[tokio::test]
 async fn auth_status_reports_a_missing_auth_file_as_unauthenticated() {
     let dir = tempfile::tempdir().unwrap();
@@ -1144,7 +1159,7 @@ async fn auth_status_reports_an_api_key_as_authenticated() {
 }
 
 #[tokio::test]
-async fn account_decodes_the_email_claim_from_the_id_token() {
+async fn account_decodes_the_identity_claims_from_the_id_token() {
     let dir = tempfile::tempdir().unwrap();
     let engine = CodexEngine::new();
     let profile = profile_in(dir.path());
@@ -1153,6 +1168,7 @@ async fn account_decodes_the_email_claim_from_the_id_token() {
     // No auth file yet: identity unknown.
     assert_eq!(engine.account(&profile).await, AccountInfo::default());
 
+    // Email alone, no subscription claim object.
     let chatgpt = serde_json::json!({"tokens": {
         "id_token": EMAIL_JWT,
         "access_token": "a",
@@ -1160,9 +1176,47 @@ async fn account_decodes_the_email_claim_from_the_id_token() {
     }});
     fs::write(&path, chatgpt.to_string()).unwrap();
     assert_eq!(
-        engine.account(&profile).await.email.as_deref(),
-        Some("dev@example.com")
+        engine.account(&profile).await,
+        AccountInfo {
+            email: Some("dev@example.com".into()),
+            ..AccountInfo::default()
+        }
     );
+
+    // The full identity: email at the root, plan and subscription
+    // instants under the namespaced claim object.
+    let subscribed = serde_json::json!({"tokens": {
+        "id_token": SUBSCRIPTION_JWT,
+        "access_token": "a",
+        "refresh_token": "r",
+    }});
+    fs::write(&path, subscribed.to_string()).unwrap();
+    assert_eq!(
+        engine.account(&profile).await,
+        AccountInfo {
+            email: Some("dev@example.com".into()),
+            plan: Some("plus".into()),
+            paid_until: Some("2027-03-15T00:00:00Z".into()),
+            subscribed_since: Some("2026-03-15T00:00:00Z".into()),
+        }
+    );
+
+    // Subscription claims spelled at the payload root are not the
+    // namespaced claim object and name nothing.
+    let root_claims = serde_json::json!({"tokens": {"id_token": ROOT_CLAIMS_JWT}});
+    fs::write(&path, root_claims.to_string()).unwrap();
+    assert_eq!(
+        engine.account(&profile).await,
+        AccountInfo {
+            email: Some("dev@example.com".into()),
+            ..AccountInfo::default()
+        }
+    );
+
+    // Empty-string claim values are no identity.
+    let empty_claims = serde_json::json!({"tokens": {"id_token": EMPTY_CLAIMS_JWT}});
+    fs::write(&path, empty_claims.to_string()).unwrap();
+    assert_eq!(engine.account(&profile).await, AccountInfo::default());
 }
 
 #[tokio::test]

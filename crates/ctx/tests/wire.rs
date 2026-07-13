@@ -234,13 +234,16 @@ fn question_ttl_s_is_optional_and_omitted_when_absent() {
 }
 
 #[test]
-fn profile_auth_email_is_optional_and_omitted_when_absent() {
-    // Absent: the field never reaches the wire, so the shape is byte for
-    // byte today's shape.
+fn profile_auth_identity_fields_are_optional_and_omitted_when_absent() {
+    // Absent: no identity field reaches the wire, so the shape is byte
+    // for byte today's shape.
     let absent = ProfileAuth {
         name: "default".into(),
         status: ProfileAuthState::Authenticated,
         email: None,
+        plan: None,
+        paid_until: None,
+        subscribed_since: None,
     };
     let value = serde_json::to_value(&absent).unwrap();
     assert_eq!(value, json!({"name": "default", "status": "authenticated"}));
@@ -249,15 +252,26 @@ fn profile_auth_email_is_optional_and_omitted_when_absent() {
         absent
     );
 
-    // Present: it round-trips both directions.
+    // Present: each field rides the wire and round-trips both
+    // directions.
     let present = ProfileAuth {
         email: Some("dev@example.com".into()),
+        plan: Some("max".into()),
+        paid_until: Some("2027-01-01T00:00:00Z".into()),
+        subscribed_since: Some("2026-01-01T00:00:00Z".into()),
         ..absent
     };
     let value = serde_json::to_value(&present).unwrap();
     assert_eq!(
         value,
-        json!({"name": "default", "status": "authenticated", "email": "dev@example.com"})
+        json!({
+            "name": "default",
+            "status": "authenticated",
+            "email": "dev@example.com",
+            "plan": "max",
+            "paid_until": "2027-01-01T00:00:00Z",
+            "subscribed_since": "2026-01-01T00:00:00Z",
+        })
     );
     assert_eq!(
         serde_json::from_value::<ProfileAuth>(value).unwrap(),

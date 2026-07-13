@@ -63,15 +63,26 @@ pub struct EngineStatusOk {
     pub profiles: Vec<ProfileAuth>,
 }
 
-/// One profile's authentication state.
+/// One profile's authentication state, plus the account identity from
+/// the adapter's read - each identity field present when the credential
+/// artifacts name it, timestamps RFC 3339.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileAuth {
     pub name: String,
     pub status: ProfileAuthState,
-    /// The account email from the adapter's identity read, present when
-    /// the credential artifacts name one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
+    /// The provider's plan name, as the artifacts spell it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// The paid-through instant: it advances on each renewal and
+    /// freezes into the end date after a cancellation, and the
+    /// artifacts cannot distinguish the two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paid_until: Option<String>,
+    /// When the subscription started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscribed_since: Option<String>,
 }
 
 /// Successful `engine.models`: the models the engine's provider offers

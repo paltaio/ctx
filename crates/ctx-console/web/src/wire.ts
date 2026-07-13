@@ -81,8 +81,14 @@ export type ProfileAuthStatus = "authenticated" | "unauthenticated" | "expired";
 export interface EngineProfile {
   name: string;
   status: ProfileAuthStatus;
-  // the account email, when the credential artifacts name one
+  // account identity fields, each present when the credential
+  // artifacts name it; timestamps RFC 3339
   email?: string;
+  plan?: string;
+  // the paid-through instant: advances on renewal, freezes into the
+  // end date after a cancellation - the two are indistinguishable
+  paid_until?: string;
+  subscribed_since?: string;
 }
 
 export interface EngineStatus {

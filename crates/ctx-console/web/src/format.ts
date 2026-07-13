@@ -69,3 +69,47 @@ export function argsPaths(args: unknown): string[] {
   }
   return out;
 }
+
+export function ordinal(n: number): string {
+  const mod100 = n % 100;
+  if (mod100 >= 11 && mod100 <= 13) return `${n}th`;
+  switch (n % 10) {
+    case 1:
+      return `${n}st`;
+    case 2:
+      return `${n}nd`;
+    case 3:
+      return `${n}rd`;
+    default:
+      return `${n}th`;
+  }
+}
+
+const MONTHS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+] as const;
+
+// "Mar 15, 2027" from an RFC 3339 instant, in UTC; undefined when
+// unparseable
+export function fmtDateUtc(rfc3339: string): string | undefined {
+  const d = new Date(rfc3339);
+  if (Number.isNaN(d.getTime())) return undefined;
+  return `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}, ${d.getUTCFullYear()}`;
+}
+
+// the day of month of an RFC 3339 instant, in UTC
+export function utcDayOfMonth(rfc3339: string): number | undefined {
+  const d = new Date(rfc3339);
+  return Number.isNaN(d.getTime()) ? undefined : d.getUTCDate();
+}

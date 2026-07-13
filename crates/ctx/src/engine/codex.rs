@@ -281,13 +281,11 @@ impl Engine for CodexEngine {
         let Ok(Some(auth)) = read_credentials_json::<AuthFile>(&p.dir.join(AUTH_FILE)).await else {
             return AccountInfo::default();
         };
-        AccountInfo {
-            email: auth
-                .tokens
-                .and_then(|tokens| tokens.id_token)
-                .as_deref()
-                .and_then(jwt_email),
-        }
+        auth.tokens
+            .and_then(|tokens| tokens.id_token)
+            .as_deref()
+            .map(jwt_account)
+            .unwrap_or_default()
     }
 
     async fn models(&self, p: &Profile) -> Result<Vec<ModelInfo>, EngineError> {
@@ -998,13 +996,32 @@ fn jwt_expiry_secs(token: &str) -> Option<i64> {
     jwt_claims(token)?.get("exp")?.as_i64()
 }
 
-/// The `email` claim of a JWT payload: display-only identity, decoded
-/// without verification like the expiry. Only the email leaves here;
-/// the token and the rest of the payload are dropped, never logged.
-fn jwt_email(token: &str) -> Option<String> {
-    match jwt_claims(token)?.get("email") {
-        Some(Value::String(email)) if !email.is_empty() => Some(email.clone()),
-        _ => None,
+/// The claim object carrying the account's `ChatGPT` plan and
+/// subscription instants, keyed by the provider's namespaced name.
+const CHATGPT_AUTH_CLAIM: &str = "https://api.openai.com/auth";
+
+/// The identity claims of a JWT payload: `email` at the root, plan and
+/// subscription instants under the [`CHATGPT_AUTH_CLAIM`] object.
+/// Display-only, decoded without verification like the expiry. Only
+/// these fields leave here; the token and the rest of the payload are
+/// dropped, never logged.
+fn jwt_account(token: &str) -> AccountInfo {
+    let Some(claims) = jwt_claims(token) else {
+        return AccountInfo::default();
+    };
+    let auth = claims.get(CHATGPT_AUTH_CLAIM);
+    let field = |object: Option<&Value>, key: &str| {
+        object?
+            .get(key)?
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    AccountInfo {
+        email: field(Some(&claims), "email"),
+        plan: field(auth, "chatgpt_plan_type"),
+        paid_until: field(auth, "chatgpt_subscription_active_until"),
+        subscribed_since: field(auth, "chatgpt_subscription_active_start"),
     }
 }
 

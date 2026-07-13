@@ -760,24 +760,76 @@ async fn auth_status_reads_only_the_oauth_expiry() {
 }
 
 #[tokio::test]
-async fn account_reads_the_oauth_email_from_the_config_file() {
+async fn account_reads_the_identity_from_config_and_credentials() {
     let dir = tempfile::tempdir().unwrap();
     let engine = ClaudeEngine::new();
     let profile = profile_in(dir.path());
-    let path = dir.path().join(".claude.json");
 
-    // No config file yet: identity unknown.
+    // No artifacts yet: identity unknown.
     assert_eq!(engine.account(&profile).await, AccountInfo::default());
 
     let config = serde_json::json!({"oauthAccount": {
         "accountUuid": "0000",
         "emailAddress": "dev@example.com",
+        "subscriptionCreatedAt": "2026-01-05T12:00:00.000Z",
     }});
-    fs::write(&path, config.to_string()).unwrap();
+    fs::write(dir.path().join(".claude.json"), config.to_string()).unwrap();
+    let credentials = serde_json::json!({"claudeAiOauth": {
+        "accessToken": "x",
+        "subscriptionType": "max",
+        "rateLimitTier": "default_max_20x",
+    }});
+    fs::write(
+        dir.path().join(".credentials.json"),
+        credentials.to_string(),
+    )
+    .unwrap();
     assert_eq!(
-        engine.account(&profile).await.email.as_deref(),
-        Some("dev@example.com")
+        engine.account(&profile).await,
+        AccountInfo {
+            email: Some("dev@example.com".into()),
+            plan: Some("max".into()),
+            // The provider exposes billing dates only to browser
+            // sessions.
+            paid_until: None,
+            subscribed_since: Some("2026-01-05T12:00:00.000Z".into()),
+        }
     );
+}
+
+#[tokio::test]
+async fn account_plan_falls_back_to_the_rate_limit_tier() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = ClaudeEngine::new();
+    let profile = profile_in(dir.path());
+    let path = dir.path().join(".credentials.json");
+
+    // No subscriptionType: the tier stands in.
+    let tier_only = serde_json::json!({"claudeAiOauth": {
+        "accessToken": "x",
+        "rateLimitTier": "default_pro",
+    }});
+    fs::write(&path, tier_only.to_string()).unwrap();
+    assert_eq!(
+        engine.account(&profile).await.plan.as_deref(),
+        Some("default_pro")
+    );
+
+    // An empty subscriptionType counts as absent.
+    let empty_type = serde_json::json!({"claudeAiOauth": {
+        "accessToken": "x",
+        "subscriptionType": "",
+        "rateLimitTier": "default_pro",
+    }});
+    fs::write(&path, empty_type.to_string()).unwrap();
+    assert_eq!(
+        engine.account(&profile).await.plan.as_deref(),
+        Some("default_pro")
+    );
+
+    // Neither field names a plan.
+    fs::write(&path, r#"{"claudeAiOauth": {"accessToken": "x"}}"#).unwrap();
+    assert_eq!(engine.account(&profile).await.plan, None);
 }
 
 #[tokio::test]
@@ -795,12 +847,18 @@ async fn account_defaults_on_missing_keys_and_malformed_config() {
     fs::write(&path, r#"{"oauthAccount": {"accountUuid": "0000"}}"#).unwrap();
     assert_eq!(engine.account(&profile).await, AccountInfo::default());
 
-    // An empty email is no email.
-    fs::write(&path, r#"{"oauthAccount": {"emailAddress": ""}}"#).unwrap();
+    // Empty strings are no identity.
+    fs::write(
+        &path,
+        r#"{"oauthAccount": {"emailAddress": "", "subscriptionCreatedAt": ""}}"#,
+    )
+    .unwrap();
     assert_eq!(engine.account(&profile).await, AccountInfo::default());
 
     // Unparseable json degrades to unknown, never an error.
     fs::write(&path, "{not json").unwrap();
+    assert_eq!(engine.account(&profile).await, AccountInfo::default());
+    fs::write(dir.path().join(".credentials.json"), "{not json").unwrap();
     assert_eq!(engine.account(&profile).await, AccountInfo::default());
 }
 

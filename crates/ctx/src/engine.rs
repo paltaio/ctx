@@ -696,11 +696,26 @@ pub enum AuthStatus {
 }
 
 /// A profile's account identity, as [`Engine::account`] reads it from
-/// the credential artifacts. An absent field means unknown.
+/// the credential artifacts. An absent field means unknown; timestamps
+/// are RFC 3339.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AccountInfo {
     /// The account email, when the artifacts name one.
     pub email: Option<String>,
+    /// The provider's plan name, as the artifacts spell it.
+    pub plan: Option<String>,
+    /// The paid-through instant: it advances on each renewal and
+    /// freezes into the end date after a cancellation, and the
+    /// artifacts cannot distinguish the two.
+    pub paid_until: Option<String>,
+    /// When the subscription started.
+    pub subscribed_since: Option<String>,
+}
+
+/// A non-empty artifact value; empty strings mean unknown, like absent
+/// fields.
+pub(crate) fn nonempty(value: Option<String>) -> Option<String> {
+    value.filter(|v| !v.is_empty())
 }
 
 /// One model an engine offers.

@@ -14,6 +14,7 @@ import {
 } from "../actions";
 import type { EngineId } from "../engines";
 import { ENGINE_IDS, engineMeta } from "../engines";
+import { fmtDateUtc, ordinal, utcDayOfMonth } from "../format";
 import type { AppState, LoginFlow } from "../store";
 import type { EngineProfile, ProfileAuthStatus } from "../wire";
 import { QuotaChip, Spinner, Wordmark } from "./bits";
@@ -62,6 +63,31 @@ function RemoveButton({
   );
 }
 
+// The muted identity line's middot-separated segments: email, plan,
+// then billing. The wording stays neutral because the credential
+// artifacts cannot distinguish a renewal date from a cancelled plan's
+// end date. Without a paid-through instant, the billing anchor day is
+// estimated from the subscription start's day of month.
+function identitySegments(acct: EngineProfile): { text: string; title?: string }[] {
+  const segments: { text: string; title?: string }[] = [];
+  if (acct.email) segments.push({ text: acct.email });
+  if (acct.plan) segments.push({ text: acct.plan });
+  if (acct.paid_until) {
+    const date = fmtDateUtc(acct.paid_until);
+    if (date) segments.push({ text: `paid until ${date}` });
+  } else if (acct.subscribed_since) {
+    const day = utcDayOfMonth(acct.subscribed_since);
+    const since = fmtDateUtc(acct.subscribed_since);
+    if (day !== undefined) {
+      segments.push({
+        text: `billing day ~${ordinal(day)} (est.)`,
+        title: since && `subscribed since ${since}`,
+      });
+    }
+  }
+  return segments;
+}
+
 function AccountRow({
   engine,
   acct,
@@ -76,11 +102,21 @@ function AccountRow({
   wsUp: boolean;
 }) {
   const signedOut = acct.status !== "authenticated";
+  const identity = identitySegments(acct);
   return (
     <li class="acct-row">
       <span class="acct-ident">
         <span class="mono acct-name">{acct.name}</span>
-        {acct.email && <span class="acct-email">{acct.email}</span>}
+        {identity.length > 0 && (
+          <span class="acct-email">
+            {identity.map((segment, i) => (
+              <span key={i} title={segment.title}>
+                {i > 0 && " · "}
+                {segment.text}
+              </span>
+            ))}
+          </span>
+        )}
       </span>
       <AuthChip status={acct.status} />
       {!signedOut && <QuotaChip engine={engine} profile={acct.name} wsUp={wsUp} />}

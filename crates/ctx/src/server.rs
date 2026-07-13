@@ -1350,6 +1350,9 @@ async fn engine_status_res(core: &Ctx, id: &str, status: EngineStatus) -> ResFra
                     name,
                     status: auth_state(auth),
                     email: account.email,
+                    plan: account.plan,
+                    paid_until: account.paid_until,
+                    subscribed_since: account.subscribed_since,
                 });
             }
             Err(e) => return ResFrame::error(id, engine_code(&e), error_chain(&e)),
