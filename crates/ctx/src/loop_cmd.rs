@@ -542,6 +542,7 @@ fn session_spec(plan: &Plan, handoff: Option<&str>) -> SessionSpec {
         deltas: None,
         result_schema: Some(plan.schema.clone()),
         egress_extra: None,
+        egress: None,
         system_prompt_extra: None,
         context: None,
     }

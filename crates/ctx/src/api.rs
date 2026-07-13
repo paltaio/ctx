@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::config::{Config, SandboxConfig, SessionDefaults};
+use crate::config::{Config, EgressConfig, SandboxConfig, SessionDefaults};
 use crate::egress::proxy::{EgressProxy, ProxyError};
 use crate::engine::claude::{ClaudeEngine, USAGE_WINDOW};
 use crate::engine::codex::CodexEngine;
@@ -144,11 +144,7 @@ impl CtxBuilder {
                 detail: "state_dir is not set".to_owned(),
             });
         }
-        for entry in &egress.extra_allow {
-            if let Err(detail) = crate::egress::validate_host(entry) {
-                return Err(CtxError::Config { detail });
-            }
-        }
+        validate_egress_config(&egress)?;
         let store: Arc<dyn Store> = if let Some(store) = self.store {
             store
         } else {
@@ -168,7 +164,9 @@ impl CtxBuilder {
                 .iter()
                 .filter_map(|(id, e)| e.default_model.clone().map(|model| (id.clone(), model)))
                 .collect(),
+            egress_mode: egress.mode,
             egress_extra: egress.extra_allow,
+            egress_deny: egress.deny,
             pins: pins.clone(),
             ..ManagerConfig::default()
         };
@@ -224,6 +222,26 @@ impl CtxBuilder {
             }),
         })
     }
+}
+
+/// Rejects malformed `[egress]` config entries: `extra_allow` takes the
+/// allow grammar, `deny` the deny grammar.
+fn validate_egress_config(egress: &EgressConfig) -> Result<(), CtxError> {
+    for entry in &egress.extra_allow {
+        if let Err(detail) = crate::egress::validate_allow_entry(entry) {
+            return Err(CtxError::Config {
+                detail: format!("invalid egress.extra_allow: {detail}"),
+            });
+        }
+    }
+    for entry in &egress.deny {
+        if let Err(detail) = crate::egress::validate_deny_entry(entry) {
+            return Err(CtxError::Config {
+                detail: format!("invalid egress.deny: {detail}"),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Builds one engine's login wiring when its binary is pinned; an

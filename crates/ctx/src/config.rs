@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::egress::EgressMode;
 use crate::wire::{Caps, Policies};
 
 /// A failure to read or parse a config file.
@@ -160,9 +161,16 @@ pub struct SessionDefaults {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EgressConfig {
-    /// Bare hosts added to every session's egress allowlist, alongside the
-    /// engines' provider domains and each session's `egress_extra`.
+    /// The daemon-wide default egress mode; a session's explicit
+    /// `egress.mode` overrides it, and absent everywhere means
+    /// `allowlist`.
+    pub mode: Option<EgressMode>,
+    /// Allow entries added to every session's egress policy, alongside
+    /// the engines' provider domains and each session's own entries.
     pub extra_allow: Vec<String>,
+    /// Deny entries applied to every session; a session's own `deny`
+    /// unions with these and cannot relax them.
+    pub deny: Vec<String>,
 }
 
 /// `ctx loop` defaults (`[loop]`), mirroring the loop flags; a flag

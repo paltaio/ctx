@@ -28,10 +28,11 @@ use crate::store::{AgentMeta, RawTurn, SessionMeta, Store, StoreError};
 use crate::wire::{
     AgentDefinition, AgentFinished, AgentInput, AgentModel, AgentStarted, AgentStatus,
     ApprovalRequested, Caps, ContextBudget, ContextBudgetPolicy, ContextStep, ContextUsage,
-    EngineAttempt, Event, EventFrame, LockConflict, Log, Notify, Policies, QuestionAsked,
-    QuestionExpired, RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction,
-    SessionBroken, SessionCreate, SessionProfile, SessionResult, SessionState, SessionStateChange,
-    ToolCallback, ToolFinished, ToolSpec, ToolStarted, TurnInterrupted, TurnStarted, Usage,
+    EgressSpec, EngineAttempt, Event, EventFrame, LockConflict, Log, Notify, Policies,
+    QuestionAsked, QuestionExpired, RateLimitAction, RateLimitPolicy, RateLimited,
+    RateLimitedAction, SessionBroken, SessionCreate, SessionProfile, SessionResult, SessionState,
+    SessionStateChange, ToolCallback, ToolFinished, ToolSpec, ToolStarted, TurnInterrupted,
+    TurnStarted, Usage,
 };
 
 /// The root agent's id; agents are numbered in spawn order.
@@ -138,8 +139,10 @@ pub(super) enum Cmd {
         payload: Value,
         reply: Reply<()>,
     },
-    EgressExtra {
-        reply: Reply<Vec<String>>,
+    /// The session's egress inputs: the `egress` policy object and the
+    /// legacy `egress_extra` list, both from the create-time config.
+    EgressSpec {
+        reply: Reply<(Option<EgressSpec>, Vec<String>)>,
     },
     HelperToolStarted {
         agent: String,
@@ -1357,13 +1360,11 @@ impl SessionTask {
                 let result = self.handle_submit_result(&agent, payload).await;
                 let _ = reply.send(result);
             }
-            Cmd::EgressExtra { reply } => {
-                let _ = reply.send(Ok(self
-                    .meta
-                    .config
-                    .egress_extra
-                    .clone()
-                    .unwrap_or_default()));
+            Cmd::EgressSpec { reply } => {
+                let _ = reply.send(Ok((
+                    self.meta.config.egress.clone(),
+                    self.meta.config.egress_extra.clone().unwrap_or_default(),
+                )));
             }
             Cmd::HelperToolStarted {
                 agent,
@@ -1520,7 +1521,7 @@ impl SessionTask {
             | Cmd::State { .. }
             | Cmd::Broken { .. }
             | Cmd::Idle { .. }
-            | Cmd::EgressExtra { .. }
+            | Cmd::EgressSpec { .. }
             | Cmd::Policies { .. }
             | Cmd::QuestionBlock { .. }
             | Cmd::Definition { .. }

@@ -19,7 +19,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::task::TaskTracker;
 
-use crate::egress::EgressPolicy;
+use crate::egress::{EgressMode, EgressPolicy};
 use crate::engine::Engine;
 use crate::image::cache::FetchError;
 use crate::sandbox::{SandboxError, SandboxRegistry};
@@ -90,8 +90,8 @@ pub enum SessionError {
     InvalidPolicy { detail: String },
     #[error("invalid result_schema: {detail}")]
     InvalidSchema { detail: String },
-    #[error("invalid egress_extra: {detail}")]
-    InvalidEgress { detail: String },
+    #[error("invalid {field}: {detail}")]
+    InvalidEgress { field: &'static str, detail: String },
     #[error("invalid workspace: {detail}")]
     InvalidWorkspace { detail: String },
     #[error("root agent only")]
@@ -177,9 +177,15 @@ pub struct ManagerConfig {
     /// the turn process is cancelled outright, so a refused or ignored
     /// interrupt can never leave the turn burning.
     pub interrupt_grace: Duration,
-    /// Hosts added to every session's egress allowlist, alongside the
-    /// engines' provider domains and each session's `egress_extra`.
+    /// The daemon-wide default egress mode; a session's explicit
+    /// `egress.mode` wins, and absent everywhere means allowlist.
+    pub egress_mode: Option<EgressMode>,
+    /// Allow entries added to every session's egress policy, alongside
+    /// the engines' provider domains and each session's own entries.
     pub egress_extra: Vec<String>,
+    /// Deny entries applied to every session, unioned with each
+    /// session's own `deny` list.
+    pub egress_deny: Vec<String>,
     /// The resolved engine-binary pin per engine. Each new session
     /// records, for every engine its profiles name, the pin current
     /// here; recreation mounts the recorded version, never this map.
@@ -194,7 +200,9 @@ impl Default for ManagerConfig {
             rate_limit_unit: Duration::from_secs(1),
             rate_limit_wait_max_s: Duration::from_hours(6).as_secs(),
             interrupt_grace: Duration::from_secs(10),
+            egress_mode: None,
             egress_extra: Vec::new(),
+            egress_deny: Vec::new(),
             pins: crate::image::cache::resolved_pins(&BTreeMap::new()),
         }
     }
@@ -414,13 +422,7 @@ impl SessionManager {
                 detail: e.to_string(),
             });
         }
-        if let Some(extra) = &spec.egress_extra {
-            for entry in extra {
-                if let Err(detail) = crate::egress::validate_host(entry) {
-                    return Err(SessionError::InvalidEgress { detail });
-                }
-            }
-        }
+        validate_egress(&spec)?;
         // An external workspace is mounted, never created: a bad path
         // caught here would otherwise surface as a Docker mount failure
         // on the first turn.
@@ -1111,26 +1113,38 @@ impl SessionManager {
         .await
     }
 
-    /// The session's egress allowlist: the union of every registered
-    /// engine's provider domains and the session's `egress_extra`.
+    /// The session's egress policy. Providers are every registered
+    /// engine's domains; the mode is the session's explicit choice, the
+    /// daemon default, or allowlist; allow unions the daemon
+    /// `extra_allow`, the legacy `egress_extra`, and the session's
+    /// `egress.allow`; deny unions the daemon and session lists.
     ///
     /// # Errors
     ///
     /// Returns an error for a missing session.
     pub(crate) async fn egress_policy(&self, sid: &str) -> Result<EgressPolicy, SessionError> {
-        let extra = self
-            .command(sid, |reply| Cmd::EgressExtra { reply })
-            .await?;
-        let mut domains: Vec<String> = {
+        let (egress, extra) = self.command(sid, |reply| Cmd::EgressSpec { reply }).await?;
+        let providers: Vec<String> = {
             let engines = self.engines_lock();
             engines
                 .values()
                 .flat_map(|engine| engine.provider_domains())
                 .collect()
         };
-        domains.extend(self.config.egress_extra.iter().cloned());
-        domains.extend(extra);
-        Ok(EgressPolicy::new(domains))
+        let egress = egress.unwrap_or_default();
+        let mode = egress.mode.or(self.config.egress_mode).unwrap_or_default();
+        let mut allow = self.config.egress_extra.clone();
+        allow.extend(extra);
+        allow.extend(egress.allow);
+        let mut deny = self.config.egress_deny.clone();
+        deny.extend(egress.deny);
+        // Entries were validated at create and Ctx build; a failure here
+        // means one slipped past validation.
+        EgressPolicy::compose(providers, mode, &allow, &deny).map_err(|detail| {
+            SessionError::Internal {
+                detail: format!("egress policy composition failed: {detail}"),
+            }
+        })
     }
 
     /// Emits `tool.started` for a helper operation attributed to an agent.
@@ -1566,6 +1580,25 @@ fn validate_tools(
             return Err(format!(
                 "{tool} is outside the {engine} standard tool surface"
             ));
+        }
+    }
+    Ok(())
+}
+
+/// Rejects malformed egress entries while the caller can still fix them,
+/// naming the offending field: the legacy `egress_extra` and the policy's
+/// `allow` take the allow grammar, `deny` the deny grammar.
+fn validate_egress(spec: &SessionCreate) -> Result<(), SessionError> {
+    let invalid = |field, detail| SessionError::InvalidEgress { field, detail };
+    for entry in spec.egress_extra.iter().flatten() {
+        crate::egress::validate_allow_entry(entry).map_err(|e| invalid("egress_extra", e))?;
+    }
+    if let Some(egress) = &spec.egress {
+        for entry in &egress.allow {
+            crate::egress::validate_allow_entry(entry).map_err(|e| invalid("egress.allow", e))?;
+        }
+        for entry in &egress.deny {
+            crate::egress::validate_deny_entry(entry).map_err(|e| invalid("egress.deny", e))?;
         }
     }
     Ok(())

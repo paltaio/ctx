@@ -7,6 +7,8 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
+use crate::egress::EgressMode;
+
 wire_enum! {
     /// Every request the protocol defines, keyed by its wire type.
     Request {
@@ -79,8 +81,13 @@ pub struct SessionCreate {
     pub deltas: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_schema: Option<Value>,
+    /// Legacy allow entries, merged into the egress policy's allow list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_extra: Option<Vec<String>>,
+    /// The session's egress policy; absent fields fall to the daemon
+    /// `[egress]` defaults, and absent everywhere means allowlist mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress: Option<EgressSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt_extra: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,6 +118,19 @@ pub struct AgentDefinition {
     /// own vocabulary; requires `engine`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<String>>,
+}
+
+/// A session's egress policy on `session.create`. `mode` overrides the
+/// daemon default; `allow` and `deny` union with the daemon `[egress]`
+/// lists (and `allow` with the legacy `egress_extra` field).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<EgressMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny: Vec<String>,
 }
 
 /// Queues a user turn; the root agent unless `agent` names another.
