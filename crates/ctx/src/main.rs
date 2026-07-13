@@ -1,7 +1,7 @@
 #![expect(clippy::print_stderr, reason = "CLI diagnostics go to stderr")]
 #![expect(clippy::print_stdout, reason = "CLI results go to stdout")]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -11,7 +11,13 @@ use ctx::image::cache::{BinaryCache, fetch_targets, resolved_pins};
 use ctx::image::{BuildRequest, DEFAULT_CONTEXT, DEFAULT_SHIM, DEFAULT_TAG, ImageBuilder};
 use ctx::server::Server;
 use ctx::session::{IdleReaper, ReaperConfig};
-use ctx::wire::error_chain;
+use ctx::wire::{
+    EngineStatus, EngineStatusOk, Frame, FrameCodec, Hello, PROTO_VERSION, ReqFrame, Request,
+    ResFrame, error_chain,
+};
+use futures_util::{SinkExt, StreamExt};
+use tokio::net::UnixStream;
+use tokio_util::codec::Framed;
 
 mod loop_cmd;
 
@@ -42,7 +48,8 @@ const USAGE: &str =
                 [--max-iterations N] [--max-budget-usd X] [--state-dir D] [--config F] [-v]
        ctx image build [--tag TAG] [--shim PATH] [--context DIR]
        ctx image fetch [--engine ENGINE] [--version VERSION] [--state-dir PATH] [--config PATH]
-       ctx image status [--tag TAG] [--state-dir PATH] [--config PATH]";
+       ctx image status [--tag TAG] [--state-dir PATH] [--config PATH]
+       ctx engine status --socket PATH --engine ENGINE [--profile NAME]";
 
 const CONFIG_FILE: &str = "config.toml";
 
@@ -68,6 +75,11 @@ enum Cmd {
         tag: String,
         state_dir: Option<PathBuf>,
         config: Option<PathBuf>,
+    },
+    EngineStatus {
+        socket: PathBuf,
+        engine: String,
+        profile: Option<String>,
     },
     Loop(loop_cmd::LoopArgs),
 }
@@ -110,6 +122,7 @@ fn parse(args: &[String]) -> Result<Cmd, String> {
         "serve" | "stdio" => parse_daemon(command, rest),
         "loop" => Ok(Cmd::Loop(loop_cmd::parse(rest)?)),
         "image" => parse_image(rest),
+        "engine" => parse_engine(rest),
         other => Err(format!("unknown command {other:?}")),
     }
 }
@@ -240,6 +253,31 @@ fn parse_image(args: &[String]) -> Result<Cmd, String> {
     }
 }
 
+fn parse_engine(args: &[String]) -> Result<Cmd, String> {
+    let (sub, rest) = args.split_first().ok_or("engine needs a subcommand")?;
+    match sub.as_str() {
+        "status" => {
+            let mut socket = None;
+            let mut engine = None;
+            let mut profile = None;
+            collect_flags(
+                rest,
+                &mut [
+                    ("--socket", &mut socket),
+                    ("--engine", &mut engine),
+                    ("--profile", &mut profile),
+                ],
+            )?;
+            Ok(Cmd::EngineStatus {
+                socket: PathBuf::from(socket.ok_or("engine status needs --socket")?),
+                engine: engine.ok_or("engine status needs --engine")?,
+                profile,
+            })
+        }
+        other => Err(format!("unknown engine subcommand {other:?}")),
+    }
+}
+
 fn default_state_dir() -> Result<PathBuf, String> {
     std::env::var_os("HOME")
         .map(|home| PathBuf::from(home).join(".local/state/ctx"))
@@ -350,32 +388,114 @@ async fn run(cmd: Cmd) -> Result<u8, Box<dyn std::error::Error>> {
                 println!("fetched {engine} {version}");
             }
         }
+        Cmd::EngineStatus {
+            socket,
+            engine,
+            profile,
+        } => return engine_status(&socket, engine, profile).await,
         Cmd::ImageStatus {
             tag,
             state_dir,
             config,
-        } => {
-            let config = load_config(state_dir, config)?;
-            let status = ImageBuilder::connect()?.status(&tag).await?;
-            if status.present {
-                println!("image: {tag}");
-                if let Some(id) = status.id {
-                    println!("id: {id}");
-                }
-                println!("label: {}", status.label.as_deref().unwrap_or("unknown"));
-            } else {
-                println!("image: {tag} (not built)");
-            }
-            let cache = BinaryCache::new(&config.state_dir);
-            for (engine, version) in resolved_pins(&config.engines) {
-                let state = if cache.valid(&engine, &version).await {
-                    "cached"
-                } else {
-                    "not cached"
-                };
-                println!("{engine}: {version} ({state})");
-            }
-        }
+        } => image_status(&tag, state_dir, config).await?,
     }
     Ok(0)
+}
+
+/// Prints the environment image's state and each engine pin's cache
+/// state.
+async fn image_status(
+    tag: &str,
+    state_dir: Option<PathBuf>,
+    config: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let config = load_config(state_dir, config)?;
+    let status = ImageBuilder::connect()?.status(tag).await?;
+    if status.present {
+        println!("image: {tag}");
+        if let Some(id) = status.id {
+            println!("id: {id}");
+        }
+        println!("label: {}", status.label.as_deref().unwrap_or("unknown"));
+    } else {
+        println!("image: {tag} (not built)");
+    }
+    let cache = BinaryCache::new(&config.state_dir);
+    for (engine, version) in resolved_pins(&config.engines) {
+        let state = if cache.valid(&engine, &version).await {
+            "cached"
+        } else {
+            "not cached"
+        };
+        println!("{engine}: {version} ({state})");
+    }
+    Ok(())
+}
+
+/// The client mode behind `ctx engine status`: one wire connection to a
+/// running daemon, the hello handshake, one `engine.status` request, and
+/// the per-profile rows as JSON lines on stdout. The daemon owns the
+/// state dir; a socket nobody serves is an error, not a fallback.
+async fn engine_status(
+    socket: &Path,
+    engine: String,
+    profile: Option<String>,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let stream = UnixStream::connect(socket).await.map_err(|e| {
+        format!(
+            "cannot connect to {}: {e}; is a daemon serving that socket?",
+            socket.display()
+        )
+    })?;
+    let mut client = Framed::new(stream, FrameCodec);
+    let hello = Request::Hello(Hello {
+        proto: vec![PROTO_VERSION],
+    });
+    let res = round_trip(&mut client, "hello", &hello).await?;
+    if !res.ok {
+        return Err(res_failure("hello", &res).into());
+    }
+    let status = Request::EngineStatus(EngineStatus { engine, profile });
+    let res = round_trip(&mut client, "status", &status).await?;
+    if !res.ok {
+        return Err(res_failure("engine.status", &res).into());
+    }
+    let data = res.data.ok_or("engine.status answered without data")?;
+    let ok: EngineStatusOk = serde_json::from_value(data)
+        .map_err(|_| "engine.status answered with an unexpected shape")?;
+    for row in ok.profiles {
+        println!("{}", serde_json::to_string(&row)?);
+    }
+    Ok(0)
+}
+
+/// Sends one request over the wire connection and returns its response,
+/// skipping interleaved event frames.
+async fn round_trip(
+    client: &mut Framed<UnixStream, FrameCodec>,
+    id: &str,
+    request: &Request,
+) -> Result<ResFrame, Box<dyn std::error::Error>> {
+    client
+        .send(&Frame::Req(ReqFrame::new(id, request)?))
+        .await?;
+    loop {
+        let item = client
+            .next()
+            .await
+            .ok_or("the daemon closed the connection")?;
+        match item?? {
+            Frame::Res(res) => return Ok(res),
+            Frame::Event(_) => {}
+            Frame::Req(_) => return Err("unexpected request frame from the daemon".into()),
+        }
+    }
+}
+
+/// One line naming a refused wire request.
+fn res_failure(op: &str, res: &ResFrame) -> String {
+    match &res.error {
+        Some(error) => format!("{op} failed ({}): {}", error.code, error.message),
+        None => format!("{op} failed"),
+    }
 }

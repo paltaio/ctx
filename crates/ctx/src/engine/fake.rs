@@ -32,15 +32,16 @@
 //! the profile; a cancelled flow writes [`CANCELLED_FILE`] instead.
 //! Without an armed code, login is unsupported. `auth_status` reports
 //! the profile authenticated iff [`CREDENTIALS_FILE`] exists, and
-//! `logout` removes that file.
+//! `logout` removes that file. `account` reports the email armed by
+//! [`FakeEngine::with_account_email`], none by default.
 
 use async_trait::async_trait;
 use serde_json::Value;
 
 use super::{
-    AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx, LoginFlow,
-    LoginPromptDetail, ModelInfo, Profile, Sandbox, TurnOutcome, TurnParser, TurnSpec, UsageInfo,
-    degraded, remove_credentials_file,
+    AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx,
+    LoginFlow, LoginPromptDetail, ModelInfo, Profile, Sandbox, TurnOutcome, TurnParser, TurnSpec,
+    UsageInfo, degraded, remove_credentials_file,
 };
 use crate::wire::Event;
 
@@ -70,6 +71,9 @@ pub struct FakeEngine {
     /// The value the login flow accepts; `None` leaves login
     /// unsupported.
     login_code: Option<String>,
+    /// The email the account identity read reports; `None` reports
+    /// none.
+    account_email: Option<String>,
 }
 
 impl FakeEngine {
@@ -78,6 +82,7 @@ impl FakeEngine {
         Self {
             script: script.into(),
             login_code: None,
+            account_email: None,
         }
     }
 
@@ -86,6 +91,13 @@ impl FakeEngine {
     #[must_use]
     pub fn with_login_code(mut self, code: impl Into<String>) -> Self {
         self.login_code = Some(code.into());
+        self
+    }
+
+    /// Arms the account identity read with an email.
+    #[must_use]
+    pub fn with_account_email(mut self, email: impl Into<String>) -> Self {
+        self.account_email = Some(email.into());
         self
     }
 }
@@ -173,6 +185,12 @@ impl Engine for FakeEngine {
         } else {
             AuthStatus::Unauthenticated
         })
+    }
+
+    async fn account(&self, _p: &Profile) -> AccountInfo {
+        AccountInfo {
+            email: self.account_email.clone(),
+        }
     }
 
     async fn models(&self, _p: &Profile) -> Result<Vec<ModelInfo>, EngineError> {

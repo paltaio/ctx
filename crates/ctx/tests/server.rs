@@ -187,6 +187,10 @@ struct CoreDaemon {
 }
 
 async fn core_daemon(script: &str) -> CoreDaemon {
+    fake_daemon(FakeEngine::new(script).with_login_code(LOGIN_CODE)).await
+}
+
+async fn fake_daemon(engine: FakeEngine) -> CoreDaemon {
     let dir = TempDir::new().unwrap();
     let socket = dir.path().join("ctx.sock");
     let config = Config {
@@ -196,9 +200,7 @@ async fn core_daemon(script: &str) -> CoreDaemon {
     let driver = Arc::new(FakeDriver::new());
     let ctx = Ctx::builder()
         .config(config)
-        .engine(Arc::new(
-            FakeEngine::new(script).with_login_code(LOGIN_CODE),
-        ))
+        .engine(Arc::new(engine))
         .driver(Arc::clone(&driver) as Arc<dyn SandboxDriver>)
         .build()
         .await
@@ -1662,6 +1664,8 @@ async fn engine_logout_discards_the_default_profiles_credentials() {
     assert!(!profile_dir.join(fake::CREDENTIALS_FILE).exists());
 
     // The credentials are gone, so the profile reads unauthenticated.
+    // The exact shape also proves the fake engine reports no account
+    // email: the optional field stays off the wire.
     send_req(
         &mut client,
         "c2",
@@ -1690,6 +1694,40 @@ async fn engine_logout_discards_the_default_profiles_credentials() {
     .await;
     let res = next_res(&mut client).await;
     assert!(res.ok, "repeated engine.logout failed: {res:?}");
+}
+
+#[tokio::test]
+async fn engine_status_carries_the_email_the_engine_reports() {
+    let d = fake_daemon(
+        FakeEngine::new(FAST_SCRIPT)
+            .with_login_code(LOGIN_CODE)
+            .with_account_email("dev@example.com"),
+    )
+    .await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    let profile_dir = d.dir.path().join("state/profiles/fake/default");
+    std::fs::create_dir_all(&profile_dir).unwrap();
+    std::fs::write(profile_dir.join(fake::CREDENTIALS_FILE), "ok").unwrap();
+
+    send_req(
+        &mut client,
+        "c1",
+        &Request::EngineStatus(EngineStatus {
+            engine: "fake".into(),
+            profile: Some("default".into()),
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "engine.status failed: {res:?}");
+    assert_eq!(
+        res.data.unwrap(),
+        json!({"engine": "fake", "profiles": [
+            {"name": "default", "status": "authenticated", "email": "dev@example.com"},
+        ]})
+    );
 }
 
 #[tokio::test]

@@ -31,11 +31,12 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, IoStep, LoginCtx, LoginEnv,
-    LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo, Profile,
-    Sandbox, SessionFile, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
-    degraded, failed, line_echoes_value, now_unix_ms, oauth_status, proxy_env,
-    read_credentials_json, remove_credentials_file, run_login_scaffold, unsupported, uuid_v4,
+    AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, IoStep,
+    LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink,
+    ModelInfo, Profile, Sandbox, SessionFile, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
+    TurnUsage, UsageInfo, degraded, failed, line_echoes_value, now_unix_ms, oauth_status,
+    proxy_env, read_credentials_json, remove_credentials_file, run_login_scaffold, unsupported,
+    uuid_v4,
 };
 use crate::sandbox::{ExecHandle, SandboxError, SandboxId, grant_to_sandbox_user};
 use crate::wire::{AgentReasoning, AgentText, Event, Log, ToolFinished, ToolStarted, error_chain};
@@ -274,6 +275,19 @@ impl Engine for CodexEngine {
             .and_then(jwt_expiry_secs)
             .is_some_and(|exp| exp <= now_unix_secs());
         Ok(oauth_status(lapsed, tokens.refresh_token.as_deref()))
+    }
+
+    async fn account(&self, p: &Profile) -> AccountInfo {
+        let Ok(Some(auth)) = read_credentials_json::<AuthFile>(&p.dir.join(AUTH_FILE)).await else {
+            return AccountInfo::default();
+        };
+        AccountInfo {
+            email: auth
+                .tokens
+                .and_then(|tokens| tokens.id_token)
+                .as_deref()
+                .and_then(jwt_email),
+        }
     }
 
     async fn models(&self, p: &Profile) -> Result<Vec<ModelInfo>, EngineError> {
@@ -981,10 +995,24 @@ struct AuthTokens {
 /// not verified: the claim is an expiry signal for status reporting,
 /// not an authentication decision.
 fn jwt_expiry_secs(token: &str) -> Option<i64> {
+    jwt_claims(token)?.get("exp")?.as_i64()
+}
+
+/// The `email` claim of a JWT payload: display-only identity, decoded
+/// without verification like the expiry. Only the email leaves here;
+/// the token and the rest of the payload are dropped, never logged.
+fn jwt_email(token: &str) -> Option<String> {
+    match jwt_claims(token)?.get("email") {
+        Some(Value::String(email)) if !email.is_empty() => Some(email.clone()),
+        _ => None,
+    }
+}
+
+/// The decoded claims of a JWT payload; `None` on any malformed segment.
+fn jwt_claims(token: &str) -> Option<Value> {
     let payload = token.split('.').nth(1)?;
     let bytes = base64url_decode(payload)?;
-    let claims: Value = serde_json::from_slice(&bytes).ok()?;
-    claims.get("exp")?.as_i64()
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// Decodes base64url, the JWT segment encoding; padding is tolerated.

@@ -81,6 +81,8 @@ export type ProfileAuthStatus = "authenticated" | "unauthenticated" | "expired";
 export interface EngineProfile {
   name: string;
   status: ProfileAuthStatus;
+  // the account email, when the credential artifacts name one
+  email?: string;
 }
 
 export interface EngineStatus {

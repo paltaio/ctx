@@ -68,6 +68,10 @@ pub struct EngineStatusOk {
 pub struct ProfileAuth {
     pub name: String,
     pub status: ProfileAuthState,
+    /// The account email from the adapter's identity read, present when
+    /// the credential artifacts name one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
 }
 
 /// Successful `engine.models`: the models the engine's provider offers

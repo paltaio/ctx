@@ -78,7 +78,10 @@ function AccountRow({
   const signedOut = acct.status !== "authenticated";
   return (
     <li class="acct-row">
-      <span class="mono acct-name">{acct.name}</span>
+      <span class="acct-ident">
+        <span class="mono acct-name">{acct.name}</span>
+        {acct.email && <span class="acct-email">{acct.email}</span>}
+      </span>
       <AuthChip status={acct.status} />
       {!signedOut && <QuotaChip engine={engine} profile={acct.name} wsUp={wsUp} />}
       {busy && <Spinner />}

@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use ctx::engine::claude::{ClaudeEngine, ClaudeParser, is_uuid, run_login_flow};
-use ctx::engine::{Engine, EngineError, TurnEnd, TurnOutcome, TurnParser, TurnSpec};
+use ctx::engine::{AccountInfo, Engine, EngineError, TurnEnd, TurnOutcome, TurnParser, TurnSpec};
 use ctx::wire::Event;
 use tokio::time::timeout;
 
@@ -757,6 +757,51 @@ async fn auth_status_reads_only_the_oauth_expiry() {
         engine.auth_status(&profile).await.unwrap(),
         ctx::engine::AuthStatus::Unauthenticated
     );
+}
+
+#[tokio::test]
+async fn account_reads_the_oauth_email_from_the_config_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = ClaudeEngine::new();
+    let profile = profile_in(dir.path());
+    let path = dir.path().join(".claude.json");
+
+    // No config file yet: identity unknown.
+    assert_eq!(engine.account(&profile).await, AccountInfo::default());
+
+    let config = serde_json::json!({"oauthAccount": {
+        "accountUuid": "0000",
+        "emailAddress": "dev@example.com",
+    }});
+    fs::write(&path, config.to_string()).unwrap();
+    assert_eq!(
+        engine.account(&profile).await.email.as_deref(),
+        Some("dev@example.com")
+    );
+}
+
+#[tokio::test]
+async fn account_defaults_on_missing_keys_and_malformed_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = ClaudeEngine::new();
+    let profile = profile_in(dir.path());
+    let path = dir.path().join(".claude.json");
+
+    // A config without the account blob names no email.
+    fs::write(&path, "{}").unwrap();
+    assert_eq!(engine.account(&profile).await, AccountInfo::default());
+
+    // An account blob without the email key.
+    fs::write(&path, r#"{"oauthAccount": {"accountUuid": "0000"}}"#).unwrap();
+    assert_eq!(engine.account(&profile).await, AccountInfo::default());
+
+    // An empty email is no email.
+    fs::write(&path, r#"{"oauthAccount": {"emailAddress": ""}}"#).unwrap();
+    assert_eq!(engine.account(&profile).await, AccountInfo::default());
+
+    // Unparseable json degrades to unknown, never an error.
+    fs::write(&path, "{not json").unwrap();
+    assert_eq!(engine.account(&profile).await, AccountInfo::default());
 }
 
 #[tokio::test]

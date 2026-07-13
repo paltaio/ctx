@@ -12,8 +12,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use ctx::engine::fake::{FakeParser, SCRIPT_ENV};
 use ctx::engine::{
-    AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx, LoginFlow,
-    ModelInfo, Profile, Sandbox, SteerFiles, TurnParser, TurnSpec, UsageInfo,
+    AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx,
+    LoginFlow, ModelInfo, Profile, Sandbox, SteerFiles, TurnParser, TurnSpec, UsageInfo,
 };
 use ctx::harness::{HarnessConfig, HarnessServer};
 use ctx::server::EventHub;
@@ -229,6 +229,10 @@ impl Engine for ScriptEngine {
 
     async fn auth_status(&self, _p: &Profile) -> Result<AuthStatus, EngineError> {
         Ok(AuthStatus::Authenticated)
+    }
+
+    async fn account(&self, _p: &Profile) -> AccountInfo {
+        AccountInfo::default()
     }
 
     async fn models(&self, _p: &Profile) -> Result<Vec<ModelInfo>, EngineError> {

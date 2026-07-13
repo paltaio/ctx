@@ -14,8 +14,8 @@ use ctx::engine::codex::{
     CodexAppServerParser, CodexEngine, CodexParser, LoginMethod, run_login_flow, stderr_event,
 };
 use ctx::engine::{
-    AuthStatus, Engine, EngineError, ExecSpec, LoginCtx, LoginInputs, LoginSink, TurnEnd,
-    TurnOutcome, TurnParser, TurnSpec,
+    AccountInfo, AuthStatus, Engine, EngineError, ExecSpec, LoginCtx, LoginInputs, LoginSink,
+    TurnEnd, TurnOutcome, TurnParser, TurnSpec,
 };
 use ctx::sandbox::SandboxDriver;
 use ctx::wire::Event;
@@ -1023,6 +1023,11 @@ const LAPSED_JWT: &str = "eyJhbGciOiJub25lIn0.eyJleHAiOjEwMDB9.sig";
 /// seconds in 2100.
 const VALID_JWT: &str = "eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDI0NDQ4MDB9.sig";
 
+/// A synthetic unsigned JWT whose payload is
+/// `{"email":"dev@example.com","exp":4102444800}`.
+const EMAIL_JWT: &str =
+    "eyJhbGciOiJub25lIn0.eyJlbWFpbCI6ImRldkBleGFtcGxlLmNvbSIsImV4cCI6NDEwMjQ0NDgwMH0.sig";
+
 #[tokio::test]
 async fn auth_status_reports_a_missing_auth_file_as_unauthenticated() {
     let dir = tempfile::tempdir().unwrap();
@@ -1136,6 +1141,72 @@ async fn auth_status_reports_an_api_key_as_authenticated() {
         engine.auth_status(&profile).await.unwrap(),
         AuthStatus::Unauthenticated
     );
+}
+
+#[tokio::test]
+async fn account_decodes_the_email_claim_from_the_id_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = CodexEngine::new();
+    let profile = profile_in(dir.path());
+    let path = dir.path().join("auth.json");
+
+    // No auth file yet: identity unknown.
+    assert_eq!(engine.account(&profile).await, AccountInfo::default());
+
+    let chatgpt = serde_json::json!({"tokens": {
+        "id_token": EMAIL_JWT,
+        "access_token": "a",
+        "refresh_token": "r",
+    }});
+    fs::write(&path, chatgpt.to_string()).unwrap();
+    assert_eq!(
+        engine.account(&profile).await.email.as_deref(),
+        Some("dev@example.com")
+    );
+}
+
+#[tokio::test]
+async fn account_defaults_on_missing_tokens_and_malformed_payloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = CodexEngine::new();
+    let profile = profile_in(dir.path());
+    let path = dir.path().join("auth.json");
+
+    // API-key auth carries no tokens and names no email.
+    fs::write(&path, r#"{"OPENAI_API_KEY": "sk-synthetic"}"#).unwrap();
+    assert_eq!(engine.account(&profile).await, AccountInfo::default());
+
+    // A token payload without the email claim.
+    fs::write(
+        &path,
+        serde_json::json!({"tokens": {"id_token": VALID_JWT}}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(engine.account(&profile).await, AccountInfo::default());
+
+    // An empty email claim is no email: payload {"email":""}.
+    let empty = "eyJhbGciOiJub25lIn0.eyJlbWFpbCI6IiJ9.sig";
+    fs::write(
+        &path,
+        serde_json::json!({"tokens": {"id_token": empty}}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(engine.account(&profile).await, AccountInfo::default());
+
+    // A payload that is not base64url, and one that decodes to non-json
+    // (payload "not json").
+    for token in ["h.!!!.s", "eyJhbGciOiJub25lIn0.bm90IGpzb24.sig", "no-dots"] {
+        fs::write(
+            &path,
+            serde_json::json!({"tokens": {"id_token": token}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(engine.account(&profile).await, AccountInfo::default());
+    }
+
+    // Unparseable auth json degrades to unknown, never an error.
+    fs::write(&path, "{not json").unwrap();
+    assert_eq!(engine.account(&profile).await, AccountInfo::default());
 }
 
 #[tokio::test]

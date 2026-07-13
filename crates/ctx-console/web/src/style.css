@@ -906,8 +906,25 @@ code {
   border-top: 1px solid var(--border);
 }
 
+/* the account name with its email stacked under it; the wrapper shrinks
+   so both lines ellipsize */
+.acct-ident {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
 .acct-name {
   font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.acct-email {
+  font-size: 11px;
+  color: var(--text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

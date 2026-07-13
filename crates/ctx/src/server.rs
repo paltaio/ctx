@@ -1344,10 +1344,14 @@ async fn engine_status_res(core: &Ctx, id: &str, status: EngineStatus) -> ResFra
             Err(e) => return ResFrame::error(id, profile_code(&e), error_chain(&e)),
         };
         match engine.auth_status(&profile).await {
-            Ok(auth) => rows.push(ProfileAuth {
-                name,
-                status: auth_state(auth),
-            }),
+            Ok(auth) => {
+                let account = engine.account(&profile).await;
+                rows.push(ProfileAuth {
+                    name,
+                    status: auth_state(auth),
+                    email: account.email,
+                });
+            }
             Err(e) => return ResFrame::error(id, engine_code(&e), error_chain(&e)),
         }
     }

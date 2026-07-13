@@ -9,11 +9,11 @@ use std::collections::BTreeMap;
 use ctx::wire::{
     AgentFinished, AgentStatus, AgentText, ApprovalMode, ApprovalPolicy, ApprovalTimeout, Caps,
     ContextBudget, ContextBudgetPolicy, ContextStep, DecodeError, EngineDeathPolicy, ErrorCode,
-    Event, EventFrame, Frame, FrameCodec, FrameReader, FrameWriter, Hello, Policies, QuestionAsked,
-    QuestionExpired, QuestionPolicy, RateLimitAction, RateLimitPolicy, RateLimited,
-    RateLimitedAction, ReqFrame, Request, ResFrame, SessionBroken, SessionCreate, SessionInterrupt,
-    SessionState, SessionStateChange, ToolRegister, ToolSpec, ToolStarted, TurnInterrupted,
-    TurnUsage, Usage,
+    Event, EventFrame, Frame, FrameCodec, FrameReader, FrameWriter, Hello, Policies, ProfileAuth,
+    ProfileAuthState, QuestionAsked, QuestionExpired, QuestionPolicy, RateLimitAction,
+    RateLimitPolicy, RateLimited, RateLimitedAction, ReqFrame, Request, ResFrame, SessionBroken,
+    SessionCreate, SessionInterrupt, SessionState, SessionStateChange, ToolRegister, ToolSpec,
+    ToolStarted, TurnInterrupted, TurnUsage, Usage,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -229,6 +229,38 @@ fn question_ttl_s_is_optional_and_omitted_when_absent() {
     assert_eq!(value, json!({"block_s": 120, "ttl_s": 900}));
     assert_eq!(
         serde_json::from_value::<QuestionPolicy>(value).unwrap(),
+        present
+    );
+}
+
+#[test]
+fn profile_auth_email_is_optional_and_omitted_when_absent() {
+    // Absent: the field never reaches the wire, so the shape is byte for
+    // byte today's shape.
+    let absent = ProfileAuth {
+        name: "default".into(),
+        status: ProfileAuthState::Authenticated,
+        email: None,
+    };
+    let value = serde_json::to_value(&absent).unwrap();
+    assert_eq!(value, json!({"name": "default", "status": "authenticated"}));
+    assert_eq!(
+        serde_json::from_value::<ProfileAuth>(value).unwrap(),
+        absent
+    );
+
+    // Present: it round-trips both directions.
+    let present = ProfileAuth {
+        email: Some("dev@example.com".into()),
+        ..absent
+    };
+    let value = serde_json::to_value(&present).unwrap();
+    assert_eq!(
+        value,
+        json!({"name": "default", "status": "authenticated", "email": "dev@example.com"})
+    );
+    assert_eq!(
+        serde_json::from_value::<ProfileAuth>(value).unwrap(),
         present
     );
 }

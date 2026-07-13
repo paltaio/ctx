@@ -23,12 +23,12 @@ use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, IoStep, LoginCtx, LoginEnv,
-    LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo, Profile,
-    RateLimitSignal, Sandbox, SteerFiles, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage,
-    UsageInfo, degraded, failed, line_echoes_value, now_unix_ms, oauth_status, proxy_env,
-    read_credentials_json, remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported,
-    uuid_v4,
+    AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, IoStep,
+    LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink,
+    ModelInfo, Profile, RateLimitSignal, Sandbox, SteerFiles, TurnEnd, TurnOutcome, TurnParser,
+    TurnSpec, TurnUsage, UsageInfo, degraded, failed, line_echoes_value, now_unix_ms, oauth_status,
+    proxy_env, read_credentials_json, remove_credentials_file, rfc3339_utc, run_login_scaffold,
+    unsupported, uuid_v4,
 };
 use crate::sandbox::{ExecHandle, SandboxError, SandboxId};
 use crate::wire::{
@@ -55,6 +55,10 @@ const SOCK_MOUNT: &str = "/ctx/sock";
 
 /// The credential artifact a login writes into the profile.
 const CREDENTIALS_FILE: &str = ".credentials.json";
+
+/// The CLI's config file in the profile; a login records the account
+/// identity in it.
+const CONFIG_FILE: &str = ".claude.json";
 
 /// The hosts a login flow's OAuth exchange may reach: the disposable
 /// login sandbox's whole egress allowlist.
@@ -635,6 +639,19 @@ impl Engine for ClaudeEngine {
         Ok(oauth_status(lapsed, oauth.refresh_token.as_deref()))
     }
 
+    async fn account(&self, p: &Profile) -> AccountInfo {
+        let Ok(Some(config)) = read_credentials_json::<ConfigFile>(&p.dir.join(CONFIG_FILE)).await
+        else {
+            return AccountInfo::default();
+        };
+        AccountInfo {
+            email: config
+                .oauth_account
+                .and_then(|account| account.email_address)
+                .filter(|email| !email.is_empty()),
+        }
+    }
+
     async fn models(&self, p: &Profile) -> Result<Vec<ModelInfo>, EngineError> {
         self.fetch_models(&p.dir.join(CREDENTIALS_FILE)).await
     }
@@ -1022,6 +1039,19 @@ struct CredentialsToken {
 struct OauthToken {
     #[serde(rename = "accessToken")]
     access_token: Option<String>,
+}
+
+/// The account identity of `.claude.json`, and nothing else.
+#[derive(Deserialize)]
+struct ConfigFile {
+    #[serde(rename = "oauthAccount")]
+    oauth_account: Option<OauthAccount>,
+}
+
+#[derive(Deserialize)]
+struct OauthAccount {
+    #[serde(rename = "emailAddress")]
+    email_address: Option<String>,
 }
 
 /// The expiry field of `.credentials.json`, and nothing else.

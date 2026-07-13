@@ -149,6 +149,12 @@ pub trait Engine: Send + Sync {
     /// Returns an error when the profile cannot be inspected.
     async fn auth_status(&self, p: &Profile) -> Result<AuthStatus, EngineError>;
 
+    /// Reads the profile's account identity from credential artifacts
+    /// already in the profile dir. Best-effort and read-only: absent or
+    /// unreadable artifacts yield an empty [`AccountInfo`], and no login
+    /// or auth path depends on it.
+    async fn account(&self, p: &Profile) -> AccountInfo;
+
     /// Lists the models the engine's provider offers the profile's
     /// account.
     ///
@@ -687,6 +693,14 @@ pub enum AuthStatus {
     Authenticated,
     Unauthenticated,
     Expired,
+}
+
+/// A profile's account identity, as [`Engine::account`] reads it from
+/// the credential artifacts. An absent field means unknown.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AccountInfo {
+    /// The account email, when the artifacts name one.
+    pub email: Option<String>,
 }
 
 /// One model an engine offers.
