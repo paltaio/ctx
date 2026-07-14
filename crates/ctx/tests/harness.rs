@@ -533,6 +533,31 @@ async fn a_zero_question_ttl_is_rejected_at_create() {
 }
 
 #[tokio::test]
+async fn an_out_of_range_carry_budget_is_rejected_at_create() {
+    for value in [0.0, 1.0, -0.25, 1.5, f64::NAN] {
+        let rig = rig(&[]);
+        let mut spec = create_spec("bad carry budget");
+        spec.policies = policies(|p| p.carry_budget = value);
+        let err = rig.manager.create_session(spec).await.unwrap_err();
+        assert!(
+            matches!(&err, SessionError::InvalidPolicy { detail }
+                if detail.starts_with("carry_budget must be in (0, 1)")),
+            "{value} should be refused, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_in_range_carry_budget_lands_in_the_session_policies() {
+    let rig = rig(&[long_turn()]);
+    let mut spec = create_spec("carry budget");
+    spec.policies = policies(|p| p.carry_budget = 0.5);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    let stored = rig.manager.session_policies(&sid).await.unwrap();
+    assert!((stored.carry_budget - 0.5).abs() < 1e-9);
+}
+
+#[tokio::test]
 async fn spawn_starts_an_agent_and_agents_lists_the_tree() {
     let rig = rig(&[long_turn(), long_turn()]);
     let (sid, socket, token) = rig.start(create_spec("orchestrate")).await;

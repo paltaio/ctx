@@ -109,6 +109,18 @@ pub trait Engine: Send + Sync {
         false
     }
 
+    /// The usable input window for `model` in tokens: the input budget
+    /// the engine actually exposes at runtime, not the nominal window,
+    /// consulted to size an engine-switch replay before the first
+    /// post-switch turn. Best-effort: `None` means the window is
+    /// unknowable right now, and discovery never fails the caller. The
+    /// default returns [`Engine::context_window`], for engines whose
+    /// nominal window is the usable one.
+    async fn usable_window(&self, model: &str, p: &Profile) -> Option<u64> {
+        let _ = p;
+        self.context_window(model)
+    }
+
     /// The per-agent files a context-budget ladder needs in the session
     /// run dir, for engines steered mid-turn through them. `None` means
     /// the engine has no mid-turn channel and escalation messages queue

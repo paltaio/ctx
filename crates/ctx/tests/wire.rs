@@ -121,6 +121,7 @@ fn full_session_create() -> Request {
                 }],
                 kill_at: 1.05,
             })),
+            carry_budget: 0.3,
             turn_max_s: 1800,
             tool_timeout_s: 90,
             callback_grace_s: 30,
@@ -188,6 +189,7 @@ fn session_create_frame_shape() {
                         "steps":[{"at":0.9,"message":"wrap up"}],
                         "kill_at":1.05
                     },
+                    "carry_budget":0.3,
                     "turn_max_s":1800,
                     "tool_timeout_s":90,
                     "callback_grace_s":30
@@ -376,6 +378,16 @@ fn approval_deny_after_s_is_optional_and_omitted_when_absent() {
         serde_json::from_value::<ApprovalPolicy>(value).unwrap(),
         present
     );
+}
+
+#[test]
+fn carry_budget_defaults_and_honors_an_explicit_value() {
+    let absent: Policies = serde_json::from_value(json!({})).unwrap();
+    assert!((absent.carry_budget - 0.25).abs() < 1e-9);
+    assert!((Policies::default().carry_budget - 0.25).abs() < 1e-9);
+
+    let explicit: Policies = serde_json::from_value(json!({"carry_budget": 0.4})).unwrap();
+    assert!((explicit.carry_budget - 0.4).abs() < 1e-9);
 }
 
 #[test]

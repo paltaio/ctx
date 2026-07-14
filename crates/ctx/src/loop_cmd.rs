@@ -312,6 +312,9 @@ fn session_knobs(defaults: &SessionDefaults, over: &LoopSessionConfig) -> (Caps,
     policies.rate_limit = over.rate_limit.clone().or(policies.rate_limit);
     policies.engine_death = over.engine_death.clone().or(policies.engine_death);
     policies.context_budget = over.context_budget.clone().or(policies.context_budget);
+    if let Some(v) = over.carry_budget {
+        policies.carry_budget = v;
+    }
     if let Some(v) = over.turn_max_s {
         policies.turn_max_s = v;
     }

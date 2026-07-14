@@ -1674,6 +1674,15 @@ fn validate_policies(spec: &SessionCreate) -> Result<(), SessionError> {
     {
         return Err(SessionError::InvalidPolicy { detail });
     }
+    // NaN fails both comparisons, so it is rejected here too.
+    if !(policies.carry_budget > 0.0 && policies.carry_budget < 1.0) {
+        return Err(SessionError::InvalidPolicy {
+            detail: format!(
+                "carry_budget must be in (0, 1), got {}",
+                policies.carry_budget
+            ),
+        });
+    }
     Ok(())
 }
 

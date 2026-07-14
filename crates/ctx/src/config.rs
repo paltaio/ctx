@@ -220,6 +220,7 @@ pub struct LoopSessionConfig {
     pub rate_limit: Option<crate::wire::RateLimitPolicy>,
     pub engine_death: Option<crate::wire::EngineDeathPolicy>,
     pub context_budget: Option<crate::wire::ContextBudgetPolicy>,
+    pub carry_budget: Option<f64>,
     pub turn_max_s: Option<u64>,
     pub tool_timeout_s: Option<u64>,
     pub callback_grace_s: Option<u64>,
@@ -271,6 +272,7 @@ mod tests {
             question = { block_s = 60 }
             rate_limit = "wait"
             context_budget = { ceiling = 0.4 }
+            carry_budget = 0.2
 
             [egress]
             extra_allow = ["example.com"]
@@ -310,6 +312,7 @@ mod tests {
             })),
             "a partial map keeps the defaults for unset fields"
         );
+        assert!((config.defaults.policies.carry_budget - 0.2).abs() < 1e-9);
         assert_eq!(config.egress.extra_allow, vec!["example.com".to_owned()]);
 
         let off: Config = toml::from_str("[defaults]\ncontext_budget = \"off\"").unwrap();
@@ -391,6 +394,7 @@ mod tests {
         assert_eq!(config.sandbox.helpers_dir, None);
         assert_eq!(config.defaults.caps.max_depth, 3);
         assert_eq!(config.defaults.policies.tool_timeout_s, 120);
+        assert!((config.defaults.policies.carry_budget - 0.25).abs() < 1e-9);
         assert!(config.engines.is_empty());
         assert!(config.egress.extra_allow.is_empty());
     }

@@ -31,7 +31,55 @@ use crate::wire::{Event, ToolFinished};
 
 /// Once the degradation ladder reaches tool lines, they survive only in
 /// this many most-recent turns; older turns then collapse around them.
-pub const TAIL_TURNS: usize = 5;
+pub(crate) const TAIL_TURNS: usize = 5;
+
+/// The usable window assumed when the target adapter reports none:
+/// conservative, below every supported engine's usable input budget, so
+/// a blind carry cannot oversize the first post-switch turn.
+pub const FALLBACK_WINDOW_TOKENS: u64 = 128_000;
+
+/// A replay budget and the window figure it keyed off, so the caller
+/// can log the assumption when the window was the fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CarryBudget {
+    /// floor(fraction x window), in tokens.
+    pub budget_tokens: u64,
+    /// The usable-window figure the fraction applied to.
+    pub window: u64,
+    /// The window is the [`FALLBACK_WINDOW_TOKENS`] assumption, not an
+    /// adapter report.
+    pub fallback: bool,
+}
+
+/// Computes the replay budget from the session's `carry_budget`
+/// fraction and the target adapter's usable-window answer; a `None`
+/// answer falls back to [`FALLBACK_WINDOW_TOKENS`].
+pub fn budget(fraction: f64, usable_window: Option<u64>) -> CarryBudget {
+    let window = usable_window.unwrap_or(FALLBACK_WINDOW_TOKENS);
+    CarryBudget {
+        budget_tokens: scale(window, fraction),
+        window,
+        fallback: usable_window.is_none(),
+    }
+}
+
+/// floor(`window` x `fraction`), saturating at the ends.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "token counts fit f64's integer range and out-of-range results clamp"
+)]
+fn scale(window: u64, fraction: f64) -> u64 {
+    let scaled = (window as f64 * fraction).floor();
+    if scaled >= u64::MAX as f64 {
+        u64::MAX
+    } else if scaled > 0.0 {
+        scaled as u64
+    } else {
+        0
+    }
+}
 
 /// Rendered UTF-8 bytes charged per token.
 const BYTES_PER_TOKEN: u64 = 3;

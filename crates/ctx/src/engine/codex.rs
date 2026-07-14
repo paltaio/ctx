@@ -51,6 +51,11 @@ const CONFIG_TOML: &str = "web_search = \"cached\"\nfeatures.multi_agent = false
 /// The credential artifact a login writes into the profile.
 const AUTH_FILE: &str = "auth.json";
 
+/// The model-catalog cache the app-server's `model/list` fetch writes
+/// beside `auth.json`; the profile's copy is a real file, never a
+/// shadow-home symlink, so it is host-readable at the profile path.
+const MODELS_CACHE_FILE: &str = "models_cache.json";
+
 /// The hosts a login flow's device or key exchange may reach: the
 /// disposable login sandbox's whole egress allowlist.
 const AUTH_DOMAINS: [&str; 3] = ["auth.openai.com", "api.openai.com", "chatgpt.com"];
@@ -199,6 +204,21 @@ impl Engine for CodexEngine {
 
     fn runtime_window(&self) -> bool {
         true
+    }
+
+    /// Codex caps live usable input below the advertised window; the
+    /// figure lives in the profile's models cache, refreshed through one
+    /// `model/list` query when the cache is missing or lacks the model.
+    /// Never fatal: any failure leaves the window unknown.
+    async fn usable_window(&self, model: &str, p: &Profile) -> Option<u64> {
+        if let Ok(bytes) = tokio::fs::read(p.dir.join(MODELS_CACHE_FILE)).await
+            && let Some(usable) = cache_usable_window(&bytes, model)
+        {
+            return Some(usable);
+        }
+        let bin = self.query_binary("usable_window").await.ok()?;
+        let bytes = refresh_models_cache(&bin, &p.dir).await.ok()?;
+        cache_usable_window(&bytes, model)
     }
 
     fn session_files(&self, prologue: Option<&str>) -> Vec<SessionFile> {
@@ -433,16 +453,7 @@ async fn app_server_query(
     params: Value,
 ) -> Result<Value, EngineError> {
     let auth_path = profile_dir.join(AUTH_FILE);
-    let seeded = match tokio::fs::read(&auth_path).await {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(failed(format!(
-                "no credentials at {}; log the profile in first",
-                auth_path.display()
-            )));
-        }
-        Err(_) => return Err(failed(format!("cannot read {}", auth_path.display()))),
-    };
+    let seeded = seed_credentials(&auth_path).await?;
     // The query body runs in its own task: a caller's future dropped
     // mid-query must not skip the reap, the token-refresh copy-back, or
     // the home removal, so cancellation merely stops waiting for it.
@@ -457,6 +468,18 @@ async fn app_server_query(
     .map_err(|_| failed("app-server query task panicked"))?
 }
 
+/// The profile's credential artifact, read to seed a disposable home.
+async fn seed_credentials(auth_path: &Path) -> Result<Vec<u8>, EngineError> {
+    match tokio::fs::read(auth_path).await {
+        Ok(bytes) => Ok(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(failed(format!(
+            "no credentials at {}; log the profile in first",
+            auth_path.display()
+        ))),
+        Err(_) => Err(failed(format!("cannot read {}", auth_path.display()))),
+    }
+}
+
 /// The query body behind [`app_server_query`]: disposable home, spawn,
 /// drive, reap, copy-back, removal.
 async fn run_app_server_query(
@@ -467,13 +490,68 @@ async fn run_app_server_query(
     params: Value,
 ) -> Result<Value, EngineError> {
     let home = QueryHome::create(&seeded).await?;
-    let mut command = tokio::process::Command::new(&bin);
+    let result = spawn_and_drive(&bin, home.dir(), method, params).await;
+    copy_back_artifact(&home.dir().join(AUTH_FILE), &auth_path, Some(&seeded)).await;
+    home.remove().await;
+    result
+}
+
+/// Refreshes the profile's models cache through one `model/list` query
+/// in a disposable home; the fetch writes the cache there, and its
+/// bytes are the answer. The home's cache copies back into the profile
+/// like a token refresh. The `model/list` response itself carries no
+/// window fields.
+async fn refresh_models_cache(bin: &Path, profile_dir: &Path) -> Result<Vec<u8>, EngineError> {
+    let auth_path = profile_dir.join(AUTH_FILE);
+    let seeded = seed_credentials(&auth_path).await?;
+    let cache_path = profile_dir.join(MODELS_CACHE_FILE);
+    let cache_seed = tokio::fs::read(&cache_path).await.ok();
+    // Its own task for the same reason as `app_server_query`'s body.
+    tokio::spawn(run_models_cache_refresh(
+        bin.to_owned(),
+        auth_path,
+        seeded,
+        cache_path,
+        cache_seed,
+    ))
+    .await
+    .map_err(|_| failed("app-server query task panicked"))?
+}
+
+/// The refresh body behind [`refresh_models_cache`].
+async fn run_models_cache_refresh(
+    bin: PathBuf,
+    auth_path: PathBuf,
+    seeded: Vec<u8>,
+    cache_path: PathBuf,
+    cache_seed: Option<Vec<u8>>,
+) -> Result<Vec<u8>, EngineError> {
+    let home = QueryHome::create(&seeded).await?;
+    let result = spawn_and_drive(&bin, home.dir(), "model/list", json!({})).await;
+    copy_back_artifact(&home.dir().join(AUTH_FILE), &auth_path, Some(&seeded)).await;
+    let home_cache = home.dir().join(MODELS_CACHE_FILE);
+    copy_back_artifact(&home_cache, &cache_path, cache_seed.as_deref()).await;
+    let cache = tokio::fs::read(&home_cache).await;
+    home.remove().await;
+    result?;
+    cache.map_err(|_| failed("model/list left no models cache"))
+}
+
+/// One app-server process in `home`, driven through a single `method`
+/// request under the query bound and reaped.
+async fn spawn_and_drive(
+    bin: &Path,
+    home: &Path,
+    method: &'static str,
+    params: Value,
+) -> Result<Value, EngineError> {
+    let mut command = tokio::process::Command::new(bin);
     for var in QUERY_ENV_STRIP {
         command.env_remove(var);
     }
     let mut child = command
         .arg("app-server")
-        .env("CODEX_HOME", home.dir())
+        .env("CODEX_HOME", home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -494,9 +572,42 @@ async fn run_app_server_query(
         let _ = child.start_kill();
         let _ = child.wait().await;
     }
-    copy_back_credentials(&home.dir().join(AUTH_FILE), &auth_path, &seeded).await;
-    home.remove().await;
     result
+}
+
+/// The usable input window for `model` from a models-cache payload:
+/// floor(`context_window` x `effective_context_window_percent` / 100).
+/// `max_context_window` diverges from the live input budget and is
+/// never read. `None` when the payload or the model's entry does not
+/// carry the figure.
+fn cache_usable_window(bytes: &[u8], model: &str) -> Option<u64> {
+    let cache: Value = serde_json::from_slice(bytes).ok()?;
+    let entry = cache
+        .get("models")?
+        .as_array()?
+        .iter()
+        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(model))?;
+    let window = entry.get("context_window").and_then(Value::as_u64)?;
+    let percent = entry
+        .get("effective_context_window_percent")
+        .and_then(Value::as_f64)?;
+    scale_window(window, percent)
+}
+
+/// floor(`window` x `percent` / 100), refusing figures that do not
+/// describe a window.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "token counts fit f64's integer range and out-of-range results are refused"
+)]
+fn scale_window(window: u64, percent: f64) -> Option<u64> {
+    let scaled = (window as f64 * percent / 100.0).floor();
+    if !scaled.is_finite() || scaled <= 0.0 || scaled >= u64::MAX as f64 {
+        return None;
+    }
+    Some(scaled as u64)
 }
 
 /// The disposable `CODEX_HOME` one app-server query runs in: an
@@ -554,41 +665,50 @@ impl Drop for QueryHome {
     }
 }
 
-/// Preserves a token refresh performed in the disposable home: when the
-/// query rewrote its credential copy and the profile still holds the
-/// seeded bytes, the refreshed artifact replaces it, written adjacent
-/// with mode 0600 and renamed into place. A profile rewritten meanwhile
-/// (a turn's own refresh) wins and the copy is discarded, as is a copy
-/// that is not intact JSON - a server killed mid-write must never
-/// publish a truncated file. The contents are never retained, logged,
-/// or quoted.
-async fn copy_back_credentials(refreshed: &Path, profile_auth: &Path, seeded: &[u8]) {
+/// Preserves an artifact a query rewrote in its disposable home: when
+/// the home's copy differs from the seed and the profile still holds
+/// the seeded bytes (`None` seed: no file at all), the refreshed
+/// artifact replaces it, written adjacent with mode 0600 and renamed
+/// into place. A profile rewritten meanwhile (a turn's own refresh)
+/// wins and the copy is discarded, as is a copy that is not intact
+/// JSON - a server killed mid-write must never publish a truncated
+/// file. The contents are never retained, logged, or quoted.
+async fn copy_back_artifact(refreshed: &Path, profile_file: &Path, seeded: Option<&[u8]>) {
     let Ok(bytes) = tokio::fs::read(refreshed).await else {
         return;
     };
-    if bytes == seeded || serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_err() {
+    if seeded == Some(bytes.as_slice())
+        || serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_err()
+    {
         return;
     }
-    match tokio::fs::read(profile_auth).await {
-        Ok(current) if current == seeded => {}
-        _ => return,
+    let unchanged = match (tokio::fs::read(profile_file).await, seeded) {
+        (Ok(current), Some(seed)) => current == seed,
+        (Err(e), None) => e.kind() == std::io::ErrorKind::NotFound,
+        _ => false,
+    };
+    if !unchanged {
+        return;
     }
-    let staging = profile_auth.with_file_name(format!("{AUTH_FILE}.refreshed"));
+    let Some(name) = profile_file.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let staging = profile_file.with_file_name(format!("{name}.refreshed"));
     let staged = async {
         tokio::fs::write(&staging, &bytes).await?;
         tokio::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o600)).await?;
         // The profile mounts into sandboxes, whose non-root engine must
-        // be able to read the credential it lands as.
+        // be able to read the artifact it lands as.
         let handoff = staging.clone();
         let _ = tokio::task::spawn_blocking(move || grant_to_sandbox_user(&handoff)).await;
-        tokio::fs::rename(&staging, profile_auth).await
+        tokio::fs::rename(&staging, profile_file).await
     }
     .await;
     if staged.is_err() {
         let _ = tokio::fs::remove_file(&staging).await;
         tracing::warn!(
-            profile = %profile_auth.display(),
-            "an app-server query's token refresh could not be preserved"
+            profile = %profile_file.display(),
+            "an app-server query's refreshed artifact could not be preserved"
         );
     }
 }

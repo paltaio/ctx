@@ -555,3 +555,19 @@ fn bridge_and_replay_framings_wrap_the_same_transcript() {
         assert!(text.contains("[assistant]\nfinal-1 it is done"));
     }
 }
+
+#[test]
+fn the_budget_floors_the_fraction_of_a_reported_window() {
+    let budget = carry::budget(0.25, Some(258_401));
+    assert_eq!(budget.budget_tokens, 64_600);
+    assert_eq!(budget.window, 258_401);
+    assert!(!budget.fallback);
+}
+
+#[test]
+fn an_unknown_window_falls_back_to_the_fixed_constant() {
+    let budget = carry::budget(0.25, None);
+    assert_eq!(budget.window, carry::FALLBACK_WINDOW_TOKENS);
+    assert_eq!(budget.budget_tokens, 32_000);
+    assert!(budget.fallback);
+}

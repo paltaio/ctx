@@ -1077,6 +1077,75 @@ async fn models_without_binary_wiring_stays_unsupported() {
     assert_eq!(op, "models");
 }
 
+/// A models cache whose `context_window` and `max_context_window`
+/// diverge, so a read of the wrong field is visible.
+const MODELS_CACHE: &str = r#"{"models":[{"id":"gpt-5.5","context_window":272000,"max_context_window":1000000,"effective_context_window_percent":95,"truncation_policy":{"mode":"tokens","limit":10000}}]}"#;
+
+#[tokio::test]
+async fn usable_window_reads_the_profile_cache_with_context_window() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("models_cache.json"), MODELS_CACHE).unwrap();
+    // No app-server wiring: a cache hit needs no refresh.
+    let engine = CodexEngine::new();
+
+    let window = engine
+        .usable_window("gpt-5.5", &profile_in(dir.path()))
+        .await;
+    // floor(272000 x 95 / 100); the diverging max_context_window would
+    // have given 950000.
+    assert_eq!(window, Some(258_400));
+}
+
+#[tokio::test]
+async fn usable_window_refreshes_a_missing_cache_and_copies_it_back() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("auth.json"), r#"{"OPENAI_API_KEY":"k"}"#).unwrap();
+    // The stand-in writes the cache into its disposable home, as the
+    // real server's model/list fetch does.
+    let prelude = format!("printf '%s' '{MODELS_CACHE}' > \"$CODEX_HOME/models_cache.json\"\n");
+    let bin = fake_app_server(
+        dir.path(),
+        &prelude,
+        &[
+            r#"{"id":1,"result":{}}"#,
+            r#"{"id":2,"result":{"data":[],"nextCursor":null}}"#,
+        ],
+    );
+    let engine = CodexEngine::new().with_app_server_binary(bin);
+
+    let window = engine
+        .usable_window("gpt-5.5", &profile_in(dir.path()))
+        .await;
+    assert_eq!(window, Some(258_400));
+
+    // One model/list query rode the wire, and the fetched cache landed
+    // in the profile.
+    let stdin = fs::read_to_string(dir.path().join("seen-stdin")).unwrap();
+    assert!(stdin.contains("model/list"), "{stdin}");
+    let cache = fs::read_to_string(dir.path().join("models_cache.json")).unwrap();
+    assert_eq!(cache, MODELS_CACHE);
+}
+
+#[tokio::test]
+async fn usable_window_is_none_when_the_cache_and_refresh_both_fail() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("auth.json"), r#"{"OPENAI_API_KEY":"k"}"#).unwrap();
+    let engine = CodexEngine::new().with_app_server_binary(dir.path().join("nonexistent"));
+
+    // No cache at all, and the refresh cannot spawn.
+    let window = engine
+        .usable_window("gpt-5.5", &profile_in(dir.path()))
+        .await;
+    assert_eq!(window, None);
+
+    // A cache without the model triggers the same failing refresh.
+    fs::write(dir.path().join("models_cache.json"), MODELS_CACHE).unwrap();
+    let window = engine
+        .usable_window("gpt-6-missing", &profile_in(dir.path()))
+        .await;
+    assert_eq!(window, None);
+}
+
 /// A synthetic unsigned JWT whose payload is `{"exp":1000}`: long lapsed.
 const LAPSED_JWT: &str = "eyJhbGciOiJub25lIn0.eyJleHAiOjEwMDB9.sig";
 

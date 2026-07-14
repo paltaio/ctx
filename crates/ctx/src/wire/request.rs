@@ -428,6 +428,10 @@ pub struct Policies {
     /// the default ladder is armed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_budget: Option<ContextBudgetPolicy>,
+    /// The fraction of the target model's usable window an engine-switch
+    /// replay may consume.
+    #[serde(default = "default_carry_budget")]
+    pub carry_budget: f64,
     /// The wall-clock ceiling on one engine invocation, in seconds; a turn
     /// running past it is cut and routed through engine-death handling.
     #[serde(default = "default_turn_max_s")]
@@ -450,11 +454,16 @@ impl Default for Policies {
             rate_limit: None,
             engine_death: None,
             context_budget: None,
+            carry_budget: default_carry_budget(),
             turn_max_s: default_turn_max_s(),
             tool_timeout_s: default_tool_timeout_s(),
             callback_grace_s: default_callback_grace_s(),
         }
     }
+}
+
+fn default_carry_budget() -> f64 {
+    0.25
 }
 
 fn default_turn_max_s() -> u64 {
