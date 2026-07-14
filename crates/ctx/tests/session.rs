@@ -277,7 +277,10 @@ async fn a_single_quiet_turn_completes_the_session() {
     let meta = rig.store.read_meta(&sid).unwrap();
     assert_eq!(meta.state, SessionState::Completed);
     assert_eq!(
-        meta.agents["a1"].engine_session.as_deref(),
+        meta.agents["a1"]
+            .engine_sessions
+            .get("fake")
+            .map(String::as_str),
         Some("es1"),
         "the engine session id is the recoverable reference"
     );
@@ -801,7 +804,10 @@ async fn interrupt_cancels_the_running_turn_and_keeps_the_session_alive() {
         "the agent stays live after an interrupt"
     );
     assert_eq!(
-        meta.agents["a1"].engine_session.as_deref(),
+        meta.agents["a1"]
+            .engine_sessions
+            .get("fake")
+            .map(String::as_str),
         Some("es1"),
         "the engine session survives for the resume"
     );
@@ -1549,7 +1555,13 @@ async fn engine_death_resumes_with_a_nudge_then_fails_the_session() {
     );
     let meta = rig.store.read_meta(&sid).unwrap();
     assert_eq!(meta.state, SessionState::Failed);
-    assert_eq!(meta.agents["a1"].engine_session.as_deref(), Some("es-dead"));
+    assert_eq!(
+        meta.agents["a1"]
+            .engine_sessions
+            .get("fake")
+            .map(String::as_str),
+        Some("es-dead")
+    );
 }
 
 #[tokio::test]
@@ -1885,7 +1897,13 @@ async fn exhausted_deaths_fail_the_session_with_a_recoverable_reference() {
         "the failure points at the turn transcript: {reason:?}"
     );
     let meta = rig.store.read_meta(&sid).unwrap();
-    assert_eq!(meta.agents["a1"].engine_session.as_deref(), Some("es-gone"));
+    assert_eq!(
+        meta.agents["a1"]
+            .engine_sessions
+            .get("fake")
+            .map(String::as_str),
+        Some("es-gone")
+    );
 }
 
 #[tokio::test]

@@ -211,7 +211,13 @@ async fn a_lost_thread_on_a_resume_clears_the_session_and_retries_fresh() {
     );
     // The fresh conversation's id is the stored reference now.
     let meta = rig.store.read_meta(&sid).unwrap();
-    assert_eq!(meta.agents["a1"].engine_session.as_deref(), Some("th-2"));
+    assert_eq!(
+        meta.agents["a1"]
+            .engine_sessions
+            .get("fake")
+            .map(String::as_str),
+        Some("th-2")
+    );
     // The failure line is forensically recorded.
     assert!(raw_log(&rig, &sid, "t0002-a1").contains("no rollout found"));
 }

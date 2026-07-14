@@ -164,11 +164,14 @@ async fn two_engines_serve_one_session_with_per_engine_resumes_and_windows() {
     let meta = rig.store.read_meta(&sid).unwrap();
     assert_eq!(meta.agents["a1"].engine, "alpha");
     assert_eq!(
-        meta.agents["a1"].engine_session.as_deref(),
-        Some("alpha-s1")
+        meta.agents["a1"].engine_sessions,
+        BTreeMap::from([("alpha".to_owned(), "alpha-s1".to_owned())])
     );
     assert_eq!(meta.agents["a2"].engine, "beta");
-    assert_eq!(meta.agents["a2"].engine_session.as_deref(), Some("beta-s1"));
+    assert_eq!(
+        meta.agents["a2"].engine_sessions,
+        BTreeMap::from([("beta".to_owned(), "beta-s1".to_owned())])
+    );
 
     // Each agent's gauge is scaled to its own engine's window.
     let a1_usage = usage(&events, "a1");

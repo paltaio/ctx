@@ -208,7 +208,7 @@ async fn start_severed_session(profile_map: &BTreeMap<String, String>) -> Severe
         // could resume the severed turn.
         let meta = store.read_meta(&sid).unwrap();
         assert!(
-            meta.agents["a1"].engine_session.is_some(),
+            !meta.agents["a1"].engine_sessions.is_empty(),
             "the engine session id is persisted mid-turn"
         );
         // The sleep is a real process in the container, not just a

@@ -131,7 +131,10 @@ fn meta_rewrite_on_state_change_is_atomic() {
             system_prompt_extra: Some("review only".into()),
             depth: 0,
             status: None,
-            engine_session: Some("11111111-2222-3333-4444-555555555555".into()),
+            engine_sessions: BTreeMap::from([(
+                "claude".into(),
+                "11111111-2222-3333-4444-555555555555".into(),
+            )]),
             turns_used: 2,
             spent_usd: 0.25,
         },
@@ -176,7 +179,7 @@ fn agent_meta_without_effort_deserializes_with_none() {
             system_prompt_extra: None,
             depth: 0,
             status: None,
-            engine_session: None,
+            engine_sessions: BTreeMap::new(),
             turns_used: 0,
             spent_usd: 0.0,
         },
@@ -192,6 +195,93 @@ fn agent_meta_without_effort_deserializes_with_none() {
     fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
 
     assert_eq!(store.read_meta("s1").unwrap().agents["a1"].effort, None);
+}
+
+fn agent_meta(engine_sessions: BTreeMap<String, String>) -> AgentMeta {
+    AgentMeta {
+        parent_id: None,
+        engine: "claude".into(),
+        model: "haiku".into(),
+        effort: None,
+        definition: None,
+        tools: None,
+        max_turns: None,
+        system_prompt_extra: None,
+        depth: 0,
+        status: None,
+        engine_sessions,
+        turns_used: 0,
+        spent_usd: 0.0,
+    }
+}
+
+#[test]
+fn legacy_scalar_engine_session_keys_under_the_agents_engine() {
+    let tmp = TempDir::new().unwrap();
+    let store = FsStore::open(tmp.path()).unwrap();
+    let mut meta = meta();
+    meta.agents.insert("a1".into(), agent_meta(BTreeMap::new()));
+    store.create_session("s1", &meta).unwrap();
+
+    let path = tmp.path().join("sessions/s1/meta.json");
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    value["agents"]["a1"]
+        .as_object_mut()
+        .unwrap()
+        .insert("engine_session".into(), serde_json::json!("es-legacy"));
+    fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+
+    assert_eq!(
+        store.read_meta("s1").unwrap().agents["a1"].engine_sessions,
+        BTreeMap::from([("claude".to_owned(), "es-legacy".to_owned())])
+    );
+}
+
+#[test]
+fn legacy_null_engine_session_deserializes_empty() {
+    let tmp = TempDir::new().unwrap();
+    let store = FsStore::open(tmp.path()).unwrap();
+    let mut meta = meta();
+    meta.agents.insert("a1".into(), agent_meta(BTreeMap::new()));
+    store.create_session("s1", &meta).unwrap();
+
+    let path = tmp.path().join("sessions/s1/meta.json");
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    value["agents"]["a1"]
+        .as_object_mut()
+        .unwrap()
+        .insert("engine_session".into(), serde_json::Value::Null);
+    fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+
+    assert!(
+        store.read_meta("s1").unwrap().agents["a1"]
+            .engine_sessions
+            .is_empty()
+    );
+}
+
+#[test]
+fn engine_sessions_write_the_map_shape_and_roundtrip() {
+    let tmp = TempDir::new().unwrap();
+    let store = FsStore::open(tmp.path()).unwrap();
+    let mut meta = meta();
+    meta.agents.insert(
+        "a1".into(),
+        agent_meta(BTreeMap::from([
+            ("claude".to_owned(), "c-1".to_owned()),
+            ("codex".to_owned(), "x-1".to_owned()),
+        ])),
+    );
+    store.create_session("s1", &meta).unwrap();
+
+    let path = tmp.path().join("sessions/s1/meta.json");
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        value["agents"]["a1"]["engine_sessions"],
+        serde_json::json!({"claude": "c-1", "codex": "x-1"})
+    );
+
+    assert_eq!(store.read_meta("s1").unwrap(), meta);
 }
 
 #[test]

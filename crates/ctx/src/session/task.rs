@@ -345,7 +345,9 @@ struct Agent {
     system_prompt_extra: Option<String>,
     /// The harness token carried in this agent's exec env.
     token: String,
-    engine_session: Option<String>,
+    /// Engine-native session ids keyed by engine id; the agent's
+    /// current engine's slot is what a turn resumes.
+    engine_sessions: BTreeMap<String, String>,
     /// Messages waiting for the next turn boundary.
     queue: VecDeque<String>,
     /// The cancel handle of the running turn, when one executes.
@@ -1183,7 +1185,7 @@ impl SessionTask {
             max_turns: None,
             system_prompt_extra: None,
             token: self.tokens.mint(&self.sid, ROOT_AGENT),
-            engine_session: None,
+            engine_sessions: BTreeMap::new(),
             queue: VecDeque::from([prompt.clone()]),
             running: None,
             ctl: None,
@@ -1263,7 +1265,7 @@ impl SessionTask {
                     max_turns: stored.max_turns,
                     system_prompt_extra: stored.system_prompt_extra.clone(),
                     token,
-                    engine_session: stored.engine_session.clone(),
+                    engine_sessions: stored.engine_sessions.clone(),
                     queue: VecDeque::new(),
                     running: None,
                     ctl: None,
@@ -1764,7 +1766,7 @@ impl SessionTask {
             max_turns: spec.max_turns,
             system_prompt_extra: spec.system_prompt_extra,
             token: self.tokens.mint(&self.sid, &id),
-            engine_session: None,
+            engine_sessions: BTreeMap::new(),
             queue: VecDeque::from([spec.prompt.clone()]),
             running: None,
             ctl: None,
@@ -2526,8 +2528,10 @@ impl SessionTask {
                 let Some(entry) = self.agents.get_mut(&agent) else {
                     return;
                 };
-                if entry.engine_session.as_deref() != Some(&session) {
-                    entry.engine_session = Some(session);
+                if entry.engine_sessions.get(&entry.engine_name) != Some(&session) {
+                    entry
+                        .engine_sessions
+                        .insert(entry.engine_name.clone(), session);
                     self.sync_meta().await;
                 }
             }
@@ -3272,7 +3276,9 @@ impl SessionTask {
                 return;
             };
             if let Some(session) = &outcome.engine_session {
-                agent.engine_session = Some(session.clone());
+                agent
+                    .engine_sessions
+                    .insert(agent.engine_name.clone(), session.clone());
             }
             if let Some(text) = &outcome.final_text {
                 agent.last_text = Some(text.clone());
@@ -3302,7 +3308,7 @@ impl SessionTask {
         let Some(session) = self
             .agents
             .get_mut(id)
-            .and_then(|a| a.engine_session.take())
+            .and_then(|a| a.engine_sessions.remove(&a.engine_name))
         else {
             return;
         };
@@ -3629,8 +3635,8 @@ impl SessionTask {
     fn recoverable_ref(&self, id: &str) -> String {
         let agent = self.agents.get(id);
         let session = agent
-            .and_then(|a| a.engine_session.as_deref())
-            .unwrap_or("none");
+            .and_then(|a| a.engine_sessions.get(&a.engine_name))
+            .map_or("none", String::as_str);
         match agent.and_then(|a| a.last_raw.as_deref()) {
             Some(raw) => format!("recoverable: engine session {session}, transcript raw/{raw}"),
             None => format!("recoverable: engine session {session}"),
@@ -3819,7 +3825,7 @@ impl SessionTask {
             .as_ref()
             .is_some_and(|ladder| ladder.backstop == Backstop::Armed);
         let spec = TurnSpec {
-            engine_session: agent.engine_session.clone(),
+            engine_session: agent.engine_sessions.get(&agent.engine_name).cloned(),
             prompt,
             model: agent.model.clone(),
             effort: agent.effort.clone(),
@@ -4150,7 +4156,7 @@ impl SessionTask {
                         system_prompt_extra: a.system_prompt_extra.clone(),
                         depth: a.depth,
                         status: a.finished,
-                        engine_session: a.engine_session.clone(),
+                        engine_sessions: a.engine_sessions.clone(),
                         turns_used: a.turns_used,
                         spent_usd: a.spent_usd,
                     },

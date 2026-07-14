@@ -220,7 +220,7 @@ async fn a_reopened_root_adopted_after_restart_rearms_the_ladder() {
                 system_prompt_extra: None,
                 depth: 0,
                 status: Some(AgentStatus::Completed),
-                engine_session: Some("es-old".to_owned()),
+                engine_sessions: BTreeMap::from([("fake".to_owned(), "es-old".to_owned())]),
                 turns_used: 1,
                 spent_usd: 0.0,
             },

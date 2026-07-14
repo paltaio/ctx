@@ -49,7 +49,9 @@ fn stored_meta(state: SessionState, engine_session: Option<&str>) -> SessionMeta
                 system_prompt_extra: None,
                 depth: 0,
                 status: None,
-                engine_session: engine_session.map(str::to_owned),
+                engine_sessions: engine_session
+                    .map(|s| BTreeMap::from([("fake".to_owned(), s.to_owned())]))
+                    .unwrap_or_default(),
                 turns_used: 0,
                 spent_usd: 0.0,
             },
@@ -205,6 +207,53 @@ async fn resuming_an_orphaned_session_quiesces_the_container_first() {
     assert!(
         matches!(err, SessionError::NotOrphaned { .. }),
         "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn adoption_restores_every_engines_stored_session_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+    let mut meta = stored_meta(SessionState::Running, Some("es-fake"));
+    meta.agents
+        .get_mut("a1")
+        .unwrap()
+        .engine_sessions
+        .insert("other".to_owned(), "es-other".to_owned());
+    store.create_session("s-orph", &meta).unwrap();
+
+    let driver = Arc::new(FakeDriver::new());
+    *driver.listing.lock().unwrap() = vec![labeled("c1", Some("s-orph"))];
+    let registry = Arc::new(SandboxRegistry::new(Arc::clone(&driver) as _));
+    let engine = ScriptEngine::new(&[lines(&[final_line("resumed fine"), EXIT_OK.to_owned()])]);
+    let manager = SessionManager::new(
+        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::new(EventHub::default()),
+        Arc::new(SessionSandboxRunner::new(Arc::clone(&registry))),
+        ManagerConfig::default(),
+    );
+    manager.register_engine(Arc::clone(&engine) as Arc<dyn ctx::engine::Engine>);
+    manager.reconcile_orphans(&registry).await.unwrap();
+    manager
+        .resume_orphaned(&registry, "s-orph", "carry on")
+        .await
+        .unwrap();
+    wait_state(&store, "s-orph", SessionState::Completed).await;
+
+    // The resume rode the running engine's own slot.
+    let specs = engine.specs();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].engine_session.as_deref(), Some("es-fake"));
+
+    // The other engine's id came through disk, adoption, and the meta
+    // rewrite intact.
+    let meta = store.read_meta("s-orph").unwrap();
+    assert_eq!(
+        meta.agents["a1"].engine_sessions,
+        BTreeMap::from([
+            ("fake".to_owned(), "es-fake".to_owned()),
+            ("other".to_owned(), "es-other".to_owned()),
+        ])
     );
 }
 

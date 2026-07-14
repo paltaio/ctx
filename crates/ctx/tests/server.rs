@@ -1275,7 +1275,7 @@ async fn send_resumes_an_orphaned_session_and_rebinds_its_sockets() {
                 system_prompt_extra: None,
                 depth: 0,
                 status: None,
-                engine_session: Some("es-orph".into()),
+                engine_sessions: BTreeMap::from([("fake".into(), "es-orph".into())]),
                 turns_used: 0,
                 spent_usd: 0.0,
             },
@@ -1372,7 +1372,7 @@ async fn tool_register_adopts_a_stored_session() {
                 system_prompt_extra: None,
                 depth: 0,
                 status: None,
-                engine_session: Some("es-reg".into()),
+                engine_sessions: BTreeMap::from([("fake".into(), "es-reg".into())]),
                 turns_used: 0,
                 spent_usd: 0.0,
             },
@@ -2114,7 +2114,13 @@ async fn set_profile_switches_the_mount_and_resumes_the_same_conversation() {
         "the live container survived the switch"
     );
     // The engine session is untouched: the conversation carries over.
-    assert_eq!(meta.agents["a1"].engine_session.as_deref(), Some("es-1"));
+    assert_eq!(
+        meta.agents["a1"]
+            .engine_sessions
+            .get("fake")
+            .map(String::as_str),
+        Some("es-1")
+    );
 
     // The next turn reprovisions under the new profile and resumes the
     // same engine session.

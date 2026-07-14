@@ -80,6 +80,7 @@ pub struct SessionMeta {
 
 /// One agent's row in the meta projection, keyed by agent id.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "AgentMetaCompat")]
 pub struct AgentMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
@@ -103,9 +104,11 @@ pub struct AgentMeta {
     pub depth: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<AgentStatus>,
-    /// The engine-native session id (claude session id, codex thread id).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub engine_session: Option<String>,
+    /// Engine-native session ids (claude session id, codex thread id),
+    /// keyed by engine id: each engine the agent has run on keeps a
+    /// resumable session.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub engine_sessions: BTreeMap<String, String>,
     /// Engine invocations used, counted against `max_turns_per_agent`;
     /// restored on adoption so the cap survives a daemon restart.
     #[serde(default)]
@@ -114,6 +117,76 @@ pub struct AgentMeta {
     /// restored on adoption so the cap survives a daemon restart.
     #[serde(default)]
     pub spent_usd: f64,
+}
+
+/// The readable shapes of an agent row's engine sessions: the map, or
+/// the scalar metas held before sessions were kept per engine.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum EngineSessionsCompat {
+    Map(BTreeMap<String, String>),
+    Scalar(Option<String>),
+}
+
+impl Default for EngineSessionsCompat {
+    fn default() -> Self {
+        Self::Map(BTreeMap::new())
+    }
+}
+
+/// The stored shape of one agent row. A meta written before sessions were
+/// kept per engine holds a scalar `engine_session`; it keys under the
+/// agent's engine.
+#[derive(Deserialize)]
+struct AgentMetaCompat {
+    #[serde(default)]
+    parent_id: Option<String>,
+    engine: String,
+    model: String,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    definition: Option<String>,
+    #[serde(default)]
+    tools: Option<Vec<String>>,
+    #[serde(default)]
+    max_turns: Option<u32>,
+    #[serde(default)]
+    system_prompt_extra: Option<String>,
+    depth: u32,
+    #[serde(default)]
+    status: Option<AgentStatus>,
+    #[serde(default, alias = "engine_session")]
+    engine_sessions: EngineSessionsCompat,
+    #[serde(default)]
+    turns_used: u32,
+    #[serde(default)]
+    spent_usd: f64,
+}
+
+impl From<AgentMetaCompat> for AgentMeta {
+    fn from(raw: AgentMetaCompat) -> Self {
+        let engine_sessions = match raw.engine_sessions {
+            EngineSessionsCompat::Map(map) => map,
+            EngineSessionsCompat::Scalar(Some(id)) => BTreeMap::from([(raw.engine.clone(), id)]),
+            EngineSessionsCompat::Scalar(None) => BTreeMap::new(),
+        };
+        Self {
+            parent_id: raw.parent_id,
+            engine: raw.engine,
+            model: raw.model,
+            effort: raw.effort,
+            definition: raw.definition,
+            tools: raw.tools,
+            max_turns: raw.max_turns,
+            system_prompt_extra: raw.system_prompt_extra,
+            depth: raw.depth,
+            status: raw.status,
+            engine_sessions,
+            turns_used: raw.turns_used,
+            spent_usd: raw.spent_usd,
+        }
+    }
 }
 
 /// The result of enumerating the store: readable sessions, plus entries

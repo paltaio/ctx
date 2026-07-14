@@ -469,7 +469,9 @@ async fn adoption_restores_the_definition_fields_for_later_execs() {
         system_prompt_extra: definition.map(|_| "WORKER EXTRA".to_owned()),
         depth: u32::from(definition.is_some()),
         status: None,
-        engine_session: definition.map(|_| "es-2".to_owned()),
+        engine_sessions: definition
+            .map(|_| BTreeMap::from([("fake".to_owned(), "es-2".to_owned())]))
+            .unwrap_or_default(),
         turns_used: u32::from(definition.is_some()),
         spent_usd: 0.0,
     };
