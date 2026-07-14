@@ -2,6 +2,8 @@
 //! behind one normalized session and event API.
 
 mod api;
+#[doc(hidden)]
+pub mod carry;
 pub mod config;
 #[doc(hidden)]
 pub mod egress;
