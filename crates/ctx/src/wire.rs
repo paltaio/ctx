@@ -71,8 +71,8 @@ mod request;
 mod response;
 
 pub use event::{
-    AgentFinished, AgentInput, AgentModel, AgentReasoning, AgentStarted, AgentStatus, AgentText,
-    ApprovalRequested, ContextUsage, EngineAttempt, Event, LockConflict, Log, LoginDone,
+    AgentEngine, AgentFinished, AgentInput, AgentModel, AgentReasoning, AgentStarted, AgentStatus,
+    AgentText, ApprovalRequested, ContextUsage, EngineAttempt, Event, LockConflict, Log, LoginDone,
     LoginPrompt, Notify, QuestionAsked, QuestionExpired, RateLimited, RateLimitedAction,
     SessionBroken, SessionProfile, SessionResult, SessionState, SessionStateChange, TaskPhase,
     TaskUpdate, TaskUsage, ToolCallback, ToolFinished, ToolOutput, ToolStarted, TurnInterrupted,

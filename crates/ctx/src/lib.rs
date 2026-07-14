@@ -19,6 +19,7 @@ pub mod server;
 pub mod session;
 #[doc(hidden)]
 pub mod store;
+mod waits;
 pub mod wire;
 
 pub use api::{Ctx, CtxBuilder, CtxError, EventStream, Session, SessionSpec};

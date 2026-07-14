@@ -135,6 +135,7 @@ fn meta_rewrite_on_state_change_is_atomic() {
                 "claude".into(),
                 "11111111-2222-3333-4444-555555555555".into(),
             )]),
+            pending_rebind: None,
             turns_used: 2,
             spent_usd: 0.25,
         },
@@ -180,6 +181,7 @@ fn agent_meta_without_effort_deserializes_with_none() {
             depth: 0,
             status: None,
             engine_sessions: BTreeMap::new(),
+            pending_rebind: None,
             turns_used: 0,
             spent_usd: 0.0,
         },
@@ -210,6 +212,7 @@ fn agent_meta(engine_sessions: BTreeMap<String, String>) -> AgentMeta {
         depth: 0,
         status: None,
         engine_sessions,
+        pending_rebind: None,
         turns_used: 0,
         spent_usd: 0.0,
     }

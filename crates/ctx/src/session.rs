@@ -25,6 +25,7 @@ use crate::image::cache::FetchError;
 use crate::sandbox::{SandboxError, SandboxRegistry};
 use crate::server::EventHub;
 use crate::store::{SessionMeta, Store, StoreError};
+use crate::waits::Waits;
 use crate::wire::{
     AgentDefinition, ApprovalTimeout, ContextBudgetPolicy, ErrorCode, Event, Policies,
     SessionCreate, SessionState, SessionStateChange, ToolSpec, error_chain,
@@ -62,6 +63,8 @@ pub enum SessionError {
     EngineNotInSession { engine: String },
     #[error("no model for engine {engine}")]
     NoModel { engine: String },
+    #[error("invalid engine rebind: {detail}")]
+    RebindInvalid { detail: String },
     #[error("agent {agent} not found")]
     AgentNotFound { agent: String },
     #[error("no agent definition {name}")]
@@ -145,6 +148,7 @@ impl SessionError {
             | Self::InvalidWorkspace { .. }
             | Self::InvalidAgents { .. }
             | Self::EngineUnnamed
+            | Self::RebindInvalid { .. }
             | Self::ToolsUnsupported { .. }
             | Self::ResultInvalid { .. }
             | Self::EngineNotInSession { .. }
@@ -362,6 +366,10 @@ pub struct SessionManager {
     engines: Mutex<HashMap<String, Arc<dyn Engine>>>,
     sessions: Mutex<HashMap<String, mpsc::Sender<Cmd>>>,
     tokens: Arc<AgentTokens>,
+    /// The question and approval watches, shared with the harness: its
+    /// clocks and the session tasks' engine switches claim outcomes on
+    /// the same state.
+    waits: Arc<Waits>,
     tasks: TaskTracker,
     next_sid: AtomicU64,
     binaries: Mutex<Option<BinaryEnsurer>>,
@@ -383,6 +391,7 @@ impl SessionManager {
             engines: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             tokens: Arc::new(AgentTokens::default()),
+            waits: Arc::new(Waits::default()),
             tasks: TaskTracker::new(),
             next_sid: AtomicU64::new(1),
             binaries: Mutex::new(None),
@@ -503,6 +512,7 @@ impl SessionManager {
             runner: Arc::clone(&self.runner),
             manager: self.config.clone(),
             tokens: Arc::clone(&self.tokens),
+            waits: Arc::clone(&self.waits),
             commands: rx,
         };
         self.sessions_lock().insert(sid.clone(), tx);
@@ -627,6 +637,7 @@ impl SessionManager {
             runner: Arc::clone(&self.runner),
             manager: self.config.clone(),
             tokens: Arc::clone(&self.tokens),
+            waits: Arc::clone(&self.waits),
             commands: rx,
         };
         {
@@ -790,7 +801,7 @@ impl SessionManager {
         }
         registry.quiesce(sid).await?;
         self.adopt_session(sid).await?;
-        self.send(sid, None, text, None, false).await
+        self.send(sid, None, text, None, None, false).await
     }
 
     /// Drops a session's task handle: the task winds down and later
@@ -855,28 +866,35 @@ impl SessionManager {
     /// delivered at the agent's next turn boundary. A send to a
     /// completed or failed child revives it: the message becomes the
     /// input of a resume turn on its stored engine session. With
-    /// `reopen`, a send to the root agent reopens a completed or failed
-    /// session; reopening belongs to wire callers, so harness sends pass
-    /// false and are refused on a finished root agent.
+    /// `model`, the target agent's model is rebound at that boundary;
+    /// with `engine`, its engine is, running the send's model or the
+    /// target engine's default. With `reopen`, a send to the root agent
+    /// reopens a completed or failed session; reopening belongs to wire
+    /// callers, so harness sends pass false and are refused on a
+    /// finished root agent.
     ///
     /// # Errors
     ///
     /// Returns an error for a missing session or agent, a killed or
-    /// cap-exceeded agent, a killed session, or a finished root agent
-    /// without `reopen`.
+    /// cap-exceeded agent, a killed session, a finished root agent
+    /// without `reopen`, or an engine rebind whose target is not
+    /// registered, has no profile named at creation, or resolves no
+    /// model.
     pub async fn send(
         &self,
         sid: &str,
         agent: Option<&str>,
         text: &str,
         model: Option<&str>,
+        engine: Option<&str>,
         reopen: bool,
     ) -> Result<(), SessionError> {
-        tracing::debug!(sid, ?agent, ?model, reopen, "user message queued");
+        tracing::debug!(sid, ?agent, ?model, ?engine, reopen, "user message queued");
         self.command(sid, |reply| Cmd::Send {
             agent: agent.map(str::to_owned),
             texts: vec![text.to_owned()],
             model: model.map(str::to_owned),
+            engine: engine.map(str::to_owned),
             reopen,
             reply,
         })
@@ -901,6 +919,7 @@ impl SessionManager {
         agent: Option<&str>,
         messages: Vec<String>,
         model: Option<&str>,
+        engine: Option<&str>,
         reopen: bool,
     ) -> Result<(), SessionError> {
         tracing::debug!(
@@ -908,6 +927,7 @@ impl SessionManager {
             ?agent,
             count = messages.len(),
             ?model,
+            ?engine,
             reopen,
             "user batch queued"
         );
@@ -915,6 +935,7 @@ impl SessionManager {
             agent: agent.map(str::to_owned),
             texts: messages,
             model: model.map(str::to_owned),
+            engine: engine.map(str::to_owned),
             reopen,
             reply,
         })
@@ -1466,6 +1487,12 @@ impl SessionManager {
     ) -> Result<(), SessionError> {
         self.command(sid, |reply| Cmd::SetTools { specs, reply })
             .await
+    }
+
+    /// The shared question and approval watches the harness blocks
+    /// helpers on.
+    pub(crate) fn waits(&self) -> Arc<Waits> {
+        Arc::clone(&self.waits)
     }
 
     /// Resolves an agent token to its session and agent ids.

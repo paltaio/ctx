@@ -118,7 +118,7 @@ async fn two_engines_serve_one_session_with_per_engine_resumes_and_windows() {
     // A send revives the child on its own engine; its re-completion
     // cascades a revival turn to the root on the other.
     rig.manager
-        .send(&sid, Some("a2"), "one more fix", None, false)
+        .send(&sid, Some("a2"), "one more fix", None, None, false)
         .await
         .unwrap();
     let events = wait_until(&rig.store, &sid, |events| {

@@ -11,6 +11,7 @@ wire_enum! {
         "agent.started" => AgentStarted(AgentStarted),
         "agent.input" => AgentInput(AgentInput),
         "agent.model" => AgentModel(AgentModel),
+        "agent.engine" => AgentEngine(AgentEngine),
         "turn.started" => TurnStarted(TurnStarted),
         "turn.interrupted" => TurnInterrupted(TurnInterrupted),
         "agent.text" => AgentText(AgentText),
@@ -96,10 +97,23 @@ pub struct AgentInput {
 }
 
 /// A send rebound an agent's model; the agent's next turn runs on it,
-/// while a turn already running keeps its built model.
+/// while a turn already running keeps its built model. Never emitted by
+/// a send that switches the engine; [`AgentEngine`] carries the
+/// resolved model then.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentModel {
     pub agent_id: String,
+    pub model: String,
+}
+
+/// A send rebound an agent's engine, carrying the model resolved for
+/// the new engine; the rebind takes effect at the agent's next turn
+/// boundary, where a turn already running first finishes on the old
+/// engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentEngine {
+    pub agent_id: String,
+    pub engine: String,
     pub model: String,
 }
 

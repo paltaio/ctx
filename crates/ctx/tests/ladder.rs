@@ -221,6 +221,7 @@ async fn a_reopened_root_adopted_after_restart_rearms_the_ladder() {
                 depth: 0,
                 status: Some(AgentStatus::Completed),
                 engine_sessions: BTreeMap::from([("fake".to_owned(), "es-old".to_owned())]),
+                pending_rebind: None,
                 turns_used: 1,
                 spent_usd: 0.0,
             },
@@ -230,7 +231,7 @@ async fn a_reopened_root_adopted_after_restart_rearms_the_ladder() {
     rig.store.create_session(sid, &meta).unwrap();
     rig.manager.adopt_session(sid).await.unwrap();
     rig.manager
-        .send(sid, None, "go again", None, true)
+        .send(sid, None, "go again", None, None, true)
         .await
         .unwrap();
 

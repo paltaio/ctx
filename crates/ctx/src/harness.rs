@@ -40,6 +40,7 @@ use crate::session::{
     AgentJoin, AskSpec, PendingResolution, SessionError, SessionManager, SpawnSpec,
 };
 use crate::store::{Store, StoreError};
+use crate::waits::{Approval, Question, QuestionOutcome, Verdict, Waits};
 use crate::wire::{ApprovalMode, ApprovalTimeout, ErrorCode, Policies, ToolSpec, WireError};
 
 /// The socket file name inside a session's run directory.
@@ -111,49 +112,6 @@ pub enum AnswerError {
     Session(#[source] SessionError),
 }
 
-/// One question the harness has open: where it lives and the channel its
-/// outcome is delivered through. The watch holds `None` until resolved;
-/// blocking helpers and `wait` pollers subscribe to it.
-#[derive(Debug)]
-struct Question {
-    sid: String,
-    tx: watch::Sender<Option<QuestionOutcome>>,
-}
-
-/// How an open question resolved: an answer, or a `ttl_s` expiry. Expiry
-/// never carries an answer value.
-#[derive(Debug, Clone)]
-enum QuestionOutcome {
-    Answer(String),
-    Expired,
-}
-
-/// An approval's answer.
-#[derive(Debug, Clone)]
-struct Verdict {
-    allow: bool,
-    reason: Option<String>,
-}
-
-impl Verdict {
-    /// The answer as readable text, used for denial error lines and for
-    /// the injected message after a detach.
-    fn text(&self) -> String {
-        match (self.allow, &self.reason) {
-            (true, _) => "allowed".to_owned(),
-            (false, Some(reason)) => format!("denied: {reason}"),
-            (false, None) => "denied".to_owned(),
-        }
-    }
-}
-
-/// One approval the harness has open.
-#[derive(Debug)]
-struct Approval {
-    sid: String,
-    tx: watch::Sender<Option<Verdict>>,
-}
-
 /// What the gated operation does once a detached approval is allowed;
 /// returns the outcome text injected for the agent.
 type ApprovalAction = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = String> + Send>> + Send>;
@@ -204,8 +162,10 @@ pub struct HarnessServer {
     manager: Arc<SessionManager>,
     store: Arc<dyn Store>,
     config: HarnessConfig,
-    questions: Mutex<HashMap<String, Question>>,
-    approvals: Mutex<HashMap<String, Approval>>,
+    /// The question and approval watches, shared with the manager's
+    /// session tasks so an engine switch claims them under the same
+    /// locks the harness clocks use.
+    waits: Arc<Waits>,
     /// Registered callback tools, keyed by session and tool name.
     tools: Mutex<HashMap<(String, String), ToolEntry>>,
     /// Outstanding callback invocations, keyed by call id.
@@ -232,11 +192,10 @@ impl HarnessServer {
     /// Builds a harness over a session manager and its store.
     pub fn new(manager: Arc<SessionManager>, store: Arc<dyn Store>, config: HarnessConfig) -> Self {
         Self {
+            waits: manager.waits(),
             manager,
             store,
             config,
-            questions: Mutex::new(HashMap::new()),
-            approvals: Mutex::new(HashMap::new()),
             tools: Mutex::new(HashMap::new()),
             callbacks: Mutex::new(HashMap::new()),
             gone_owners: Mutex::new(HashSet::new()),
@@ -451,12 +410,12 @@ impl HarnessServer {
         // blocking window: resolve as the standard timeout deny here, even
         // under `wait`.
         if deny_after_deadline.is_some_and(|d| d <= block_deadline) {
-            let verdict = self.claim_timeout_deny(&id);
+            let verdict = self.waits.claim_timeout_deny(&id);
             return self.settle_approval(sid, &id, &verdict).await;
         }
         match policy.on_timeout {
             ApprovalTimeout::Deny => {
-                let verdict = self.claim_timeout_deny(&id);
+                let verdict = self.waits.claim_timeout_deny(&id);
                 self.settle_approval(sid, &id, &verdict).await
             }
             ApprovalTimeout::Wait => {
@@ -474,30 +433,6 @@ impl HarnessServer {
                     }
                 }
             }
-        }
-    }
-
-    /// Claims the standard timeout deny for an approval under the approvals
-    /// lock: if the watch is still unanswered this records the deny, making
-    /// any later answer stale; if an answer raced in, that answer wins
-    /// instead. Returns the winning verdict.
-    fn claim_timeout_deny(&self, id: &str) -> Verdict {
-        let deny = Verdict {
-            allow: false,
-            reason: Some("approval timed out".to_owned()),
-        };
-        let approvals = self.approvals();
-        match approvals.get(id) {
-            Some(approval) if approval.tx.borrow().is_none() => {
-                approval.tx.send_replace(Some(deny.clone()));
-                deny
-            }
-            Some(approval) => approval
-                .tx
-                .borrow()
-                .clone()
-                .expect("checked to be answered"),
-            None => deny,
         }
     }
 
@@ -544,7 +479,7 @@ impl HarnessServer {
                     Ok(verdict) => verdict.clone().expect("waited for an answer"),
                     Err(_) => return,
                 },
-                Some(()) = deny_after => server.claim_timeout_deny(&id),
+                Some(()) = deny_after => server.waits.claim_timeout_deny(&id),
             };
             let outcome = if verdict.allow {
                 action().await
@@ -886,7 +821,7 @@ impl HarnessServer {
         id: &str,
         rx: &mut watch::Receiver<Option<QuestionOutcome>>,
     ) -> Response {
-        if !self.claim_expiry(id) {
+        if !self.waits.claim_expiry(id) {
             return match rx.borrow().clone() {
                 Some(outcome) => render_question_outcome(id, outcome),
                 None => Response::detached(id.to_owned()),
@@ -894,19 +829,6 @@ impl HarnessServer {
         }
         let _ = self.manager.expire_question(sid, id).await;
         Response::expired(id)
-    }
-
-    /// Marks a still-open question expired under the questions lock,
-    /// returning whether this call won the single-winner claim.
-    fn claim_expiry(&self, id: &str) -> bool {
-        let questions = self.questions();
-        match questions.get(id) {
-            Some(question) if question.tx.borrow().is_none() => {
-                question.tx.send_replace(Some(QuestionOutcome::Expired));
-                true
-            }
-            _ => false,
-        }
     }
 
     /// Arms a detached question's `ttl_s` clock: when the deadline passes
@@ -933,7 +855,7 @@ impl HarnessServer {
                 }
                 () = tokio::time::sleep_until(deadline) => {}
             }
-            if server.claim_expiry(&id) {
+            if server.waits.claim_expiry(&id) {
                 let _ = server.manager.expire_question(&sid, &id).await;
             }
         });
@@ -998,7 +920,10 @@ impl HarnessServer {
                     let text = args.text.clone();
                     Box::new(move || {
                         Box::pin(async move {
-                            match manager.send(&sid, Some(&target), &text, None, false).await {
+                            match manager
+                                .send(&sid, Some(&target), &text, None, None, false)
+                                .await
+                            {
                                 Ok(()) => format!("message sent to agent {target}"),
                                 Err(e) => format!("send failed: {e}"),
                             }
@@ -1014,7 +939,7 @@ impl HarnessServer {
         // own send must not resurrect its session.
         match self
             .manager
-            .send(sid, Some(&args.agent), &args.text, None, false)
+            .send(sid, Some(&args.agent), &args.text, None, None, false)
             .await
         {
             Ok(()) => Response::ok_empty(),
@@ -1573,15 +1498,11 @@ impl HarnessServer {
     }
 
     fn questions(&self) -> MutexGuard<'_, HashMap<String, Question>> {
-        self.questions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.waits.questions()
     }
 
     fn approvals(&self) -> MutexGuard<'_, HashMap<String, Approval>> {
-        self.approvals
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.waits.approvals()
     }
 
     fn tools(&self) -> MutexGuard<'_, HashMap<(String, String), ToolEntry>> {

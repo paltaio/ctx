@@ -1025,7 +1025,7 @@ impl Session {
     pub async fn send(&self, text: &str) -> Result<(), CtxError> {
         self.inner
             .manager
-            .send(&self.sid, None, text, None, true)
+            .send(&self.sid, None, text, None, None, true)
             .await?;
         Ok(())
     }
@@ -1041,7 +1041,7 @@ impl Session {
     pub async fn send_with_model(&self, text: &str, model: &str) -> Result<(), CtxError> {
         self.inner
             .manager
-            .send(&self.sid, None, text, Some(model), true)
+            .send(&self.sid, None, text, Some(model), None, true)
             .await?;
         Ok(())
     }

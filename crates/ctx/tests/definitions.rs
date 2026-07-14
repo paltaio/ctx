@@ -420,7 +420,7 @@ async fn the_tighter_of_definition_and_session_turn_caps_binds() {
     // The revival send has no turn allowance left: the child finishes
     // cap-exceeded instead of running a second turn.
     rig.manager
-        .send(&sid, Some("a2"), "again", None, false)
+        .send(&sid, Some("a2"), "again", None, None, false)
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| {
@@ -472,6 +472,7 @@ async fn adoption_restores_the_definition_fields_for_later_execs() {
         engine_sessions: definition
             .map(|_| BTreeMap::from([("fake".to_owned(), "es-2".to_owned())]))
             .unwrap_or_default(),
+        pending_rebind: None,
         turns_used: u32::from(definition.is_some()),
         spent_usd: 0.0,
     };
@@ -488,7 +489,7 @@ async fn adoption_restores_the_definition_fields_for_later_execs() {
 
     rig.manager.adopt_session("s-def").await.unwrap();
     rig.manager
-        .send("s-def", Some("a2"), "pick it up", None, false)
+        .send("s-def", Some("a2"), "pick it up", None, None, false)
         .await
         .unwrap();
     let specs = wait_specs(&rig, 1).await;

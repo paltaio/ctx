@@ -52,6 +52,7 @@ fn stored_meta(state: SessionState, engine_session: Option<&str>) -> SessionMeta
                 engine_sessions: engine_session
                     .map(|s| BTreeMap::from([("fake".to_owned(), s.to_owned())]))
                     .unwrap_or_default(),
+                pending_rebind: None,
                 turns_used: 0,
                 spent_usd: 0.0,
             },
@@ -154,7 +155,7 @@ async fn resuming_an_orphaned_session_quiesces_the_container_first() {
     assert_eq!(orphaned, vec!["s-orph".to_owned()]);
     // Without adoption there is no session task to send to.
     let err = manager
-        .send("s-orph", None, "hello?", None, true)
+        .send("s-orph", None, "hello?", None, None, true)
         .await
         .unwrap_err();
     assert!(matches!(err, SessionError::NotFound { .. }), "got {err:?}");
@@ -282,7 +283,7 @@ async fn adoption_restores_cap_accounting() {
     // The stored turn count already exhausts the cap, so the send must
     // finish the agent instead of re-arming the allowance.
     manager
-        .send("s-cap", None, "one more", None, true)
+        .send("s-cap", None, "one more", None, None, true)
         .await
         .unwrap();
     wait_until(&store, "s-cap", |events| {
@@ -354,7 +355,7 @@ async fn the_idle_reaper_destroys_the_sandbox_and_the_next_turn_recreates_it() {
 
     // The next turn lazily provisions a fresh container.
     manager
-        .send(&sid, None, "more work", None, true)
+        .send(&sid, None, "more work", None, None, true)
         .await
         .unwrap();
     wait_until(&store, &sid, |events| {

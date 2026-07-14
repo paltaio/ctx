@@ -57,7 +57,7 @@ async fn a_send_with_a_model_rebinds_it_and_rescales_the_idle_ladder() {
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
     rig.manager
-        .send(&sid, None, "switch to fake-2", Some("fake-2"), true)
+        .send(&sid, None, "switch to fake-2", Some("fake-2"), None, true)
         .await
         .unwrap();
     let events = wait_until(&rig.store, &sid, |events| {
@@ -111,7 +111,7 @@ async fn a_send_without_a_model_leaves_the_model_and_ladder_untouched() {
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
     rig.manager
-        .send(&sid, None, "keep going", None, true)
+        .send(&sid, None, "keep going", None, None, true)
         .await
         .unwrap();
     let events = wait_until(&rig.store, &sid, |events| {
@@ -169,7 +169,7 @@ async fn a_model_send_during_a_running_turn_defers_the_rescale_to_the_boundary()
 
     // A live, running agent takes the send without reopen.
     rig.manager
-        .send(&sid, None, "switch mid-turn", Some("fake-2"), false)
+        .send(&sid, None, "switch mid-turn", Some("fake-2"), None, false)
         .await
         .unwrap();
 

@@ -951,10 +951,10 @@ async fn send_routed(core: &Ctx, send: &SessionSend) -> Result<(), CtxError> {
     let agent = send.agent.as_deref();
     let text = &send.text;
     let model = send.model.as_deref();
-    match manager.send(sid, agent, text, model, true).await {
+    match manager.send(sid, agent, text, model, None, true).await {
         Err(SessionError::NotFound { .. }) => {
             core.adopt_session(sid).await?;
-            Ok(manager.send(sid, agent, text, model, true).await?)
+            Ok(manager.send(sid, agent, text, model, None, true).await?)
         }
         result => Ok(result?),
     }
@@ -969,12 +969,14 @@ async fn run_routed(core: &Ctx, run: SessionRun) -> Result<(), CtxError> {
     let agent = run.agent.as_deref();
     let model = run.model.as_deref();
     match manager
-        .run(sid, agent, run.messages.clone(), model, true)
+        .run(sid, agent, run.messages.clone(), model, None, true)
         .await
     {
         Err(SessionError::NotFound { .. }) => {
             core.adopt_session(sid).await?;
-            Ok(manager.run(sid, agent, run.messages, model, true).await?)
+            Ok(manager
+                .run(sid, agent, run.messages, model, None, true)
+                .await?)
         }
         result => Ok(result?),
     }

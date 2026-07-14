@@ -177,7 +177,7 @@ async fn a_lost_thread_on_a_resume_clears_the_session_and_retries_fresh() {
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
     rig.manager
-        .send(&sid, None, "pick it back up", None, true)
+        .send(&sid, None, "pick it back up", None, None, true)
         .await
         .unwrap();
     let events = wait_completions(&rig, &sid, 2).await;
@@ -241,7 +241,7 @@ async fn a_lost_thread_reported_on_stdout_with_a_clean_exit_also_clears() {
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
     rig.manager
-        .send(&sid, None, "pick it back up", None, true)
+        .send(&sid, None, "pick it back up", None, None, true)
         .await
         .unwrap();
     let events = wait_completions(&rig, &sid, 2).await;
@@ -317,7 +317,7 @@ async fn a_lost_thread_retry_still_carries_the_definition_extra() {
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Completed).await;
     rig.manager
-        .send(&sid, Some("a2"), "pick it back up", None, false)
+        .send(&sid, Some("a2"), "pick it back up", None, None, false)
         .await
         .unwrap();
     wait_completions(&rig, &sid, 2).await;

@@ -109,6 +109,11 @@ pub struct AgentMeta {
     /// resumable session.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub engine_sessions: BTreeMap<String, String>,
+    /// An accepted engine rebind still waiting for the agent's next
+    /// turn boundary; re-armed on adoption so it survives a daemon
+    /// restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_rebind: Option<PendingRebind>,
     /// Engine invocations used, counted against `max_turns_per_agent`;
     /// restored on adoption so the cap survives a daemon restart.
     #[serde(default)]
@@ -117,6 +122,14 @@ pub struct AgentMeta {
     /// restored on adoption so the cap survives a daemon restart.
     #[serde(default)]
     pub spent_usd: f64,
+}
+
+/// An agent row's pending engine rebind: the target engine and the model
+/// resolved for it at accept time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingRebind {
+    pub engine: String,
+    pub model: String,
 }
 
 /// The readable shapes of an agent row's engine sessions: the map, or
@@ -159,6 +172,8 @@ struct AgentMetaCompat {
     #[serde(default, alias = "engine_session")]
     engine_sessions: EngineSessionsCompat,
     #[serde(default)]
+    pending_rebind: Option<PendingRebind>,
+    #[serde(default)]
     turns_used: u32,
     #[serde(default)]
     spent_usd: f64,
@@ -183,6 +198,7 @@ impl From<AgentMetaCompat> for AgentMeta {
             depth: raw.depth,
             status: raw.status,
             engine_sessions,
+            pending_rebind: raw.pending_rebind,
             turns_used: raw.turns_used,
             spent_usd: raw.spent_usd,
         }
