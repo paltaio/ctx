@@ -351,6 +351,7 @@ impl Engine for ScriptEngine {
 pub(crate) struct RecordingRunner {
     inner: LocalProcessRunner,
     specs: Mutex<Vec<ExecSpec>>,
+    fail_next: AtomicBool,
 }
 
 impl RecordingRunner {
@@ -358,11 +359,18 @@ impl RecordingRunner {
         Arc::new(Self {
             inner: LocalProcessRunner::with_bin_dir(bin_dir()),
             specs: Mutex::new(Vec::new()),
+            fail_next: AtomicBool::new(false),
         })
     }
 
     pub(crate) fn specs(&self) -> Vec<ExecSpec> {
         self.specs.lock().unwrap().clone()
+    }
+
+    /// Makes the next spawn fail before a process exists, so that turn
+    /// ends `NotRun`; one-shot, later spawns run normally.
+    pub(crate) fn fail_next_spawn(&self) {
+        self.fail_next.store(true, Ordering::SeqCst);
     }
 }
 
@@ -374,6 +382,9 @@ impl ProcessRunner for RecordingRunner {
         spec: &ExecSpec,
     ) -> Result<Box<dyn RunningProcess>, ProcessError> {
         self.specs.lock().unwrap().push(spec.clone());
+        if self.fail_next.swap(false, Ordering::SeqCst) {
+            return Err(ProcessError::NoProcess);
+        }
         self.inner.spawn(sid, spec).await
     }
 }

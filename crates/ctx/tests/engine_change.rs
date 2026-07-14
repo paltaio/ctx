@@ -116,6 +116,10 @@ fn rate_limit_line(reset_unix: i64, detail: &str) -> String {
     format!(r#"{{"rate_limit":{{"reset_unix":{reset_unix},"detail":"{detail}"}}}}"#)
 }
 
+fn usage_line(cost: f64) -> String {
+    format!(r#"{{"usage":{{"input_tokens":3,"output_tokens":2,"cost_usd":{cost}}}}}"#)
+}
+
 const EXIT_FAILED: &str = r#"{"exit":"failed"}"#;
 
 /// The `agent.engine` events as `(agent_id, engine, model)`.
@@ -228,11 +232,16 @@ async fn a_rebind_during_a_running_turn_defers_to_the_boundary() {
             session_line("alpha-s1"),
             occupancy_line(100),
             sleep_line(800),
+            occupancy_line(150),
             final_line("phase one"),
             EXIT_OK.to_owned(),
         ])],
     );
-    let beta = ScriptEngine::configured_windowed("beta", BETA_WINDOW, &[lines(&[EXIT_OK])]);
+    let beta = ScriptEngine::configured_windowed(
+        "beta",
+        BETA_WINDOW,
+        &[lines(&[occupancy_line(400), EXIT_OK.to_owned()])],
+    );
     let rig = two_engine_rig(
         &alpha,
         &beta,
@@ -274,6 +283,15 @@ async fn a_rebind_during_a_running_turn_defers_to_the_boundary() {
         1,
         "the running turn finishes on the old engine"
     );
+    let windows = usage_windows(&events);
+    assert!(
+        windows.contains(&(150, ALPHA_WINDOW)),
+        "the running turn's post-send snapshot stays on alpha's window: {windows:?}"
+    );
+    assert!(
+        windows.contains(&(400, BETA_WINDOW)),
+        "the ladder rescales to beta's window at the boundary: {windows:?}"
+    );
     let b = beta.specs();
     assert_eq!(
         b.len(),
@@ -310,12 +328,13 @@ async fn switching_back_resumes_the_stored_native_session() {
         BETA_WINDOW,
         &[lines(&[session_line("beta-s1"), EXIT_OK.to_owned()])],
     );
-    // The switch back names no model, so it resolves alpha's default.
+    // The switch back names no model, so it resolves alpha's default;
+    // the first switch names fake-2, which must win over beta's default.
     let manager = ManagerConfig {
-        default_models: std::collections::HashMap::from([(
-            "alpha".to_owned(),
-            "fake-1".to_owned(),
-        )]),
+        default_models: std::collections::HashMap::from([
+            ("alpha".to_owned(), "fake-1".to_owned()),
+            ("beta".to_owned(), "fake-9".to_owned()),
+        ]),
         ..ManagerConfig::default()
     };
     let rig = two_engine_rig(&alpha, &beta, manager, HarnessConfig::default());
@@ -360,7 +379,12 @@ async fn switching_back_resumes_the_stored_native_session() {
         "the switch back resumes alpha's stored native session"
     );
     assert_eq!(a[1].model, "fake-1");
-    assert_eq!(beta.specs()[0].engine_session, None);
+    let b = beta.specs();
+    assert_eq!(b[0].engine_session, None);
+    assert_eq!(
+        b[0].model, "fake-2",
+        "the send's explicit model wins over beta's default"
+    );
     let meta = rig.store.read_meta(&sid).unwrap();
     assert_eq!(
         meta.agents["a1"].engine_sessions,
@@ -841,6 +865,131 @@ async fn turns_used_carries_across_the_switch_so_the_cap_still_binds() {
         "the cumulative cap finishes the agent after the post-switch turn"
     );
     assert_eq!(beta.specs().len(), 1, "no invocation past the cap");
+}
+
+#[tokio::test]
+async fn spent_usd_carries_across_the_switch_so_the_budget_cap_still_binds() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[lines(&[usage_line(0.04), EXIT_OK.to_owned()])],
+    );
+    let beta = ScriptEngine::configured_windowed(
+        "beta",
+        BETA_WINDOW,
+        &[lines(&[
+            usage_line(0.02),
+            final_line("second"),
+            EXIT_OK.to_owned(),
+        ])],
+    );
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let mut spec = two_engine_spec("spend on alpha");
+    spec.caps = Some(Caps {
+        max_budget_usd: Some(0.05),
+        ..Caps::default()
+    });
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "second turn",
+            Some("fake-2"),
+            Some("beta"),
+            true,
+        )
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+    assert!(
+        (beta.specs()[0].max_budget_usd.unwrap() - 0.01).abs() < 1e-9,
+        "only the unspent budget crosses the switch, got {:?}",
+        beta.specs()[0].max_budget_usd
+    );
+
+    rig.manager
+        .send(&sid, None, "past the cap", None, None, true)
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Event::AgentFinished(f)
+                if f.agent_id == "a1" && f.status == AgentStatus::CapExceeded
+        )),
+        "the cumulative spend finishes the agent after the post-switch turn"
+    );
+    assert_eq!(beta.specs().len(), 1, "no invocation past the cap");
+}
+
+#[tokio::test]
+async fn a_multi_message_run_accepts_one_rebind_and_drains_into_one_turn() {
+    let alpha = ScriptEngine::configured_windowed("alpha", ALPHA_WINDOW, &[lines(&[EXIT_OK])]);
+    let beta = ScriptEngine::configured_windowed(
+        "beta",
+        BETA_WINDOW,
+        &[lines(&[final_line("both done"), EXIT_OK.to_owned()])],
+    );
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("start on alpha"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    rig.manager
+        .run(
+            &sid,
+            None,
+            vec!["first fix".to_owned(), "second fix".to_owned()],
+            Some("fake-2"),
+            Some("beta"),
+            true,
+        )
+        .await
+        .unwrap();
+    let events = wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+
+    assert_eq!(
+        engine_rebinds(&events),
+        vec![("a1".to_owned(), "beta".to_owned(), "fake-2".to_owned())],
+        "a multi-message run accepts exactly one rebind"
+    );
+    let batch: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::AgentInput(i) if i.text != "start on alpha" => Some(i.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        batch,
+        vec!["first fix", "second fix"],
+        "one input event per batch message"
+    );
+    let b = beta.specs();
+    assert_eq!(b.len(), 1, "the whole batch drains into one turn on beta");
+    assert!(
+        b[0].prompt.ends_with("first fix\n\nsecond fix"),
+        "both messages follow the switch carry: {}",
+        b[0].prompt
+    );
+    assert_eq!(alpha.specs().len(), 1, "nothing runs on alpha again");
 }
 
 #[tokio::test]

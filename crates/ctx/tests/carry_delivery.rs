@@ -5,7 +5,11 @@
 //! retry included) - the `agent.carry` record rides immediately before
 //! that turn's `turn.started`, the budget chain keys off the adapter's
 //! usable-window answer and clamps under its input-channel cap, and the
-//! machinery is completely inert off the switch path.
+//! machinery is completely inert off the switch path. The degradation
+//! tiers and the structural floor are reachable through this real
+//! delivery path, adoption restores the per-engine marks a switch-back
+//! bridge slices from, and a spawn-failure retry re-renders the same
+//! bridge because the turn that never ran stamps no mark.
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
@@ -15,15 +19,17 @@ use std::sync::Arc;
 use ctx::engine::Engine;
 use ctx::harness::HarnessConfig;
 use ctx::session::ManagerConfig;
-use ctx::store::Store;
-use ctx::wire::{AgentCarry, CarryElision, Event, SessionState};
+use ctx::store::{AgentMeta, SessionMeta, Store};
+use ctx::wire::{
+    AgentCarry, AgentInput, AgentText, CarryElision, Event, Policies, SessionState, TurnStarted,
+};
 
 #[path = "common/fake.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
 use common_fake::{
-    EXIT_OK, Rig, ScriptEngine, create_spec, final_line, lines, rig_with, session_line, wait_state,
-    wait_until,
+    EXIT_OK, Rig, ScriptEngine, create_spec, decode, final_line, lines, rig_with, session_line,
+    wait_state, wait_until,
 };
 
 const ALPHA_WINDOW: u64 = 1000;
@@ -58,6 +64,55 @@ fn text_line(text: &str) -> String {
     format!(
         r#"{{"emit":{{"type":"agent.text","data":{{"agent_id":"x","text":"{text}","final":true}}}}}}"#
     )
+}
+
+/// Script lines emitting a bash `tool.started` and its `tool.finished`;
+/// the session task re-stamps the agent id.
+fn tool_lines(call: &str, command: &str) -> [String; 2] {
+    [
+        format!(
+            r#"{{"emit":{{"type":"tool.started","data":{{"agent_id":"x","call_id":"{call}","tool":"bash","args":{{"command":"{command}"}}}}}}}}"#
+        ),
+        format!(
+            r#"{{"emit":{{"type":"tool.finished","data":{{"call_id":"{call}","ok":true,"result":{{"exit_code":0}}}}}}}}"#
+        ),
+    ]
+}
+
+/// A script for one history turn: a bash tool call with a padded command
+/// and a final text padded to `final_pad` bytes past its label.
+fn history_turn(t: usize, final_pad: usize) -> String {
+    let [started, finished] = tool_lines(&format!("c{t}"), &format!("cmd-{t} {}", "x".repeat(140)));
+    lines(&[
+        started,
+        finished,
+        text_line(&format!("final-{t} {}", "z".repeat(final_pad))),
+        EXIT_OK.to_owned(),
+    ])
+}
+
+/// Runs `turns - 1` follow-up turns on alpha after the create turn, then
+/// switches to beta, returning the decoded events once beta's turn ends.
+async fn run_history_then_switch(rig: &Rig, sid: &str, turns: usize) -> Vec<Event> {
+    for t in 1..turns {
+        rig.manager
+            .send(sid, None, &format!("input-{t} step"), None, None, true)
+            .await
+            .unwrap();
+        wait_until(&rig.store, sid, |events| completions(events) == t + 1).await;
+    }
+    rig.manager
+        .send(
+            sid,
+            None,
+            "over to beta",
+            Some("fake-2"),
+            Some("beta"),
+            true,
+        )
+        .await
+        .unwrap();
+    wait_until(&rig.store, sid, |events| completions(events) == turns + 1).await
 }
 
 fn completions(events: &[Event]) -> usize {
@@ -487,4 +542,411 @@ async fn the_carry_budget_clamps_under_the_engines_input_char_cap() {
     );
     assert!(carried[0].tokens <= carried[0].budget);
     assert_eq!(carried[0].elision, CarryElision::default());
+}
+
+#[tokio::test]
+async fn an_oversized_message_delivers_trimmed_with_the_elision_on_the_record() {
+    let big = format!("HEAD{}TAIL", "y".repeat(3000));
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[lines(&[
+            session_line("alpha-s1"),
+            text_line(&big),
+            EXIT_OK.to_owned(),
+        ])],
+    );
+    // Window 1600 puts the budget at 400 tokens: the big message alone
+    // overruns it, and the per-message cap of budget / 8 trims it.
+    let beta = ScriptEngine::configured_windowed("beta", 1600, &[lines(&[EXIT_OK])]);
+    let rig = two_engine_rig(&alpha, &beta);
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("kick off", "beta"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    rig.manager
+        .send(&sid, None, "go", Some("fake-2"), Some("beta"), true)
+        .await
+        .unwrap();
+    let events = wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+
+    let carried = carries(&events);
+    assert_eq!(carried.len(), 1);
+    assert_eq!(carried[0].budget, 400);
+    assert!(carried[0].tokens <= carried[0].budget);
+    let elision = &carried[0].elision;
+    assert_eq!(elision.messages_trimmed, 1, "got {elision:?}");
+    assert!(elision.trimmed_bytes > 0);
+    assert_eq!(elision.old_tool_lines_dropped, 0);
+    assert_eq!(elision.turns_collapsed, 0);
+    assert_eq!(elision.inputs_dropped, 0);
+    assert!(!elision.floor_overrun);
+
+    let b = beta.specs();
+    let (replay, rest) = b[0].prompt.split_once(REPLAY_END).unwrap();
+    assert!(replay.contains("HEAD"), "the head survives the trim");
+    assert!(replay.contains("TAIL"), "the tail survives the trim");
+    assert!(
+        replay.contains("[... ") && replay.contains("bytes trimmed"),
+        "an explicit elision marker states the cut: {replay}"
+    );
+    assert!(!replay.contains(&"y".repeat(200)), "the body is cut");
+    assert!(rest.ends_with("go"));
+}
+
+#[tokio::test]
+async fn tool_lines_deliver_only_in_the_recent_tail_when_the_budget_bites() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &(0..8).map(|t| history_turn(t, 0)).collect::<Vec<_>>(),
+    );
+    // Window 2400 puts the budget at 600 tokens: under the full render
+    // of eight tool-bearing turns, over the render with the three
+    // pre-tail tool lines dropped.
+    let beta = ScriptEngine::configured_windowed("beta", 2400, &[lines(&[EXIT_OK])]);
+    let rig = two_engine_rig(&alpha, &beta);
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("input-0 start", "beta"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let events = run_history_then_switch(&rig, &sid, 8).await;
+
+    let carried = carries(&events);
+    assert_eq!(carried.len(), 1);
+    assert_eq!(carried[0].budget, 600);
+    assert!(carried[0].tokens <= carried[0].budget);
+    let elision = &carried[0].elision;
+    assert_eq!(elision.old_tool_lines_dropped, 3, "got {elision:?}");
+    assert_eq!(elision.turns_collapsed, 0);
+    assert_eq!(elision.messages_trimmed, 0);
+    assert_eq!(elision.inputs_dropped, 0);
+
+    let prompt = &beta.specs()[0].prompt;
+    for t in 0..3 {
+        assert!(!prompt.contains(&format!("cmd-{t}")), "got {prompt}");
+        assert!(prompt.contains(&format!("final-{t}")), "got {prompt}");
+    }
+    for t in 3..8 {
+        assert!(prompt.contains(&format!("cmd-{t}")), "got {prompt}");
+    }
+    assert!(prompt.contains("input-0 start"));
+}
+
+#[tokio::test]
+async fn old_turns_deliver_collapsed_to_their_input_lines_when_the_budget_bites() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &(0..8).map(|t| history_turn(t, 180)).collect::<Vec<_>>(),
+    );
+    // Window 3600 puts the budget at 900 tokens: dropping the pre-tail
+    // tool lines is not enough, collapsing the pre-tail turns is.
+    let beta = ScriptEngine::configured_windowed("beta", 3600, &[lines(&[EXIT_OK])]);
+    let rig = two_engine_rig(&alpha, &beta);
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("input-0 start", "beta"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let events = run_history_then_switch(&rig, &sid, 8).await;
+
+    let carried = carries(&events);
+    assert_eq!(carried.len(), 1);
+    assert_eq!(carried[0].budget, 900);
+    assert!(carried[0].tokens <= carried[0].budget);
+    let elision = &carried[0].elision;
+    assert_eq!(elision.turns_collapsed, 3, "got {elision:?}");
+    assert_eq!(elision.old_tool_lines_dropped, 3);
+    assert_eq!(elision.messages_trimmed, 0);
+    assert_eq!(elision.inputs_dropped, 0);
+    assert!(!elision.floor_overrun);
+
+    let prompt = &beta.specs()[0].prompt;
+    for t in 0..3 {
+        assert!(
+            prompt.contains(&format!("input-{t}")),
+            "a collapsed turn keeps its input line: {prompt}"
+        );
+        assert!(!prompt.contains(&format!("final-{t}")), "got {prompt}");
+    }
+    for t in 3..8 {
+        assert!(prompt.contains(&format!("input-{t}")), "got {prompt}");
+        assert!(prompt.contains(&format!("final-{t}")), "got {prompt}");
+        assert!(prompt.contains(&format!("cmd-{t}")), "got {prompt}");
+    }
+}
+
+#[tokio::test]
+async fn a_pathological_carry_budget_delivers_the_structural_floor() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[lines(&[
+            session_line("alpha-s1"),
+            text_line("groundwork laid"),
+            EXIT_OK.to_owned(),
+        ])],
+    );
+    let beta = ScriptEngine::configured_windowed("beta", BETA_WINDOW, &[lines(&[EXIT_OK])]);
+    let rig = two_engine_rig(&alpha, &beta);
+    // A fraction that puts the budget beneath the structural floor.
+    let mut spec = two_engine_spec("kick off", "beta");
+    spec.policies = Some(Policies {
+        carry_budget: 0.001,
+        ..Policies::default()
+    });
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    rig.manager
+        .send(&sid, None, "go", Some("fake-2"), Some("beta"), true)
+        .await
+        .unwrap();
+    let events = wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+
+    let carried = carries(&events);
+    assert_eq!(carried.len(), 1);
+    assert_eq!(carried[0].budget, 2, "floor(2000 x 0.001)");
+    assert!(
+        carried[0].elision.floor_overrun,
+        "the elision names the overrun: {:?}",
+        carried[0].elision
+    );
+    assert!(
+        carried[0].tokens > carried[0].budget,
+        "the floor delivers over the budget"
+    );
+    let b = beta.specs();
+    let (replay, rest) = b[0].prompt.split_once(REPLAY_END).unwrap();
+    assert!(replay.contains(REPLAY_BEGIN), "the framing still delivers");
+    assert!(
+        replay.contains("bytes trimmed"),
+        "protected messages survive as marked remnants: {replay}"
+    );
+    assert!(rest.ends_with("go"), "the send's text still delivers");
+    assert_carry_precedes_turn_started(&events);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the stored meta, log, and marks are built inline recovery-style"
+)]
+async fn adoption_restores_engine_marks_and_the_bridge_slices_from_them() {
+    let alpha = ScriptEngine::configured_windowed("alpha", ALPHA_WINDOW, &[]);
+    let beta = ScriptEngine::configured_windowed(
+        "beta",
+        BETA_WINDOW,
+        &[lines(&[final_line("picked up"), EXIT_OK.to_owned()])],
+    );
+    let rig = two_engine_rig(&alpha, &beta);
+    let mut meta = SessionMeta {
+        config: two_engine_spec("adopt me", "beta"),
+        state: SessionState::Running,
+        agents: BTreeMap::from([(
+            "a1".to_owned(),
+            AgentMeta {
+                parent_id: None,
+                engine: "alpha".to_owned(),
+                model: "fake-1".to_owned(),
+                effort: None,
+                definition: None,
+                tools: None,
+                max_turns: None,
+                system_prompt_extra: None,
+                depth: 0,
+                status: None,
+                engine_sessions: BTreeMap::from([
+                    ("alpha".to_owned(), "alpha-s1".to_owned()),
+                    ("beta".to_owned(), "beta-s1".to_owned()),
+                ]),
+                engine_marks: BTreeMap::new(),
+                pending_rebind: None,
+                turns_used: 0,
+                spent_usd: 0.0,
+            },
+        )]),
+        pins: BTreeMap::new(),
+    };
+    rig.store.create_session("s-marks", &meta).unwrap();
+    // The stored log: one turn on beta, then one on alpha, each engine's
+    // mark at its own turn's end.
+    let history = [
+        Event::AgentInput(AgentInput {
+            agent_id: "a1".to_owned(),
+            text: "beta era task".to_owned(),
+        }),
+        Event::TurnStarted(TurnStarted {
+            agent_id: "a1".to_owned(),
+        }),
+        Event::AgentText(AgentText {
+            agent_id: "a1".to_owned(),
+            text: "beta era work".to_owned(),
+            r#final: Some(true),
+        }),
+        Event::AgentInput(AgentInput {
+            agent_id: "a1".to_owned(),
+            text: "alpha era task".to_owned(),
+        }),
+        Event::TurnStarted(TurnStarted {
+            agent_id: "a1".to_owned(),
+        }),
+        Event::AgentText(AgentText {
+            agent_id: "a1".to_owned(),
+            text: "alpha era work".to_owned(),
+            r#final: Some(true),
+        }),
+    ];
+    let seqs: Vec<u64> = history
+        .iter()
+        .map(|e| rig.store.append_event("s-marks", e).unwrap().seq)
+        .collect();
+    meta.agents.get_mut("a1").unwrap().engine_marks =
+        BTreeMap::from([("beta".to_owned(), seqs[2]), ("alpha".to_owned(), seqs[5])]);
+    rig.store.write_meta("s-marks", &meta).unwrap();
+
+    rig.manager.adopt_session("s-marks").await.unwrap();
+    rig.manager
+        .send(
+            "s-marks",
+            None,
+            "switch back to beta",
+            Some("fake-2"),
+            Some("beta"),
+            true,
+        )
+        .await
+        .unwrap();
+    wait_state(&rig.store, "s-marks", SessionState::Completed).await;
+
+    let b = beta.specs();
+    assert_eq!(b.len(), 1);
+    assert_eq!(
+        b[0].engine_session.as_deref(),
+        Some("beta-s1"),
+        "the stored session resumes"
+    );
+    let (bridge, rest) = b[0].prompt.split_once(BRIDGE_END).unwrap();
+    assert!(bridge.contains(BRIDGE_BEGIN));
+    assert!(
+        bridge.contains("alpha era task") && bridge.contains("alpha era work"),
+        "the bridge starts at the restored mark: {bridge}"
+    );
+    assert!(
+        !bridge.contains("beta era"),
+        "nothing before the mark re-renders: {bridge}"
+    );
+    assert!(rest.ends_with("switch back to beta"), "got {rest}");
+    assert!(alpha.specs().is_empty(), "no turn runs on alpha");
+    let events = decode(&rig.store.events_after("s-marks", 0).unwrap());
+    let carried = carries(&events);
+    assert_eq!(carried.len(), 1);
+    assert_eq!(carried[0].engine, "beta");
+}
+
+#[tokio::test]
+async fn a_spawn_failure_retry_re_renders_the_same_bridge_slice() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[
+            lines(&[
+                session_line("alpha-s1"),
+                text_line("alpha groundwork"),
+                final_line("phase one"),
+                EXIT_OK.to_owned(),
+            ]),
+            // Popped by the switch-back turn whose spawn fails; never
+            // played.
+            lines(&[EXIT_OK]),
+            lines(&[final_line("recovered"), EXIT_OK.to_owned()]),
+        ],
+    );
+    let beta = ScriptEngine::configured_windowed(
+        "beta",
+        BETA_WINDOW,
+        &[lines(&[
+            session_line("beta-s1"),
+            text_line("beta interim work"),
+            EXIT_OK.to_owned(),
+        ])],
+    );
+    let rig = two_engine_rig(&alpha, &beta);
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("kick off", "beta"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "over to beta",
+            Some("fake-2"),
+            Some("beta"),
+            true,
+        )
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+
+    rig.runner.fail_next_spawn();
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "back to alpha",
+            Some("fake-1"),
+            Some("alpha"),
+            true,
+        )
+        .await
+        .unwrap();
+    let events = wait_until(&rig.store, &sid, |events| completions(events) == 3).await;
+
+    assert!(
+        events.iter().any(|e| matches!(e, Event::EngineDied(_))),
+        "the failed spawn rides the engine-death path"
+    );
+    // The failed attempt and its retry render the same bridge: the turn
+    // that never ran stamped no mark, so beta's interim work is not
+    // silently dropped.
+    let a = alpha.specs();
+    assert_eq!(a.len(), 3);
+    for spec in &a[1..] {
+        assert_eq!(
+            spec.engine_session.as_deref(),
+            Some("alpha-s1"),
+            "both attempts resume the stored session"
+        );
+        let (bridge, _) = spec.prompt.split_once(BRIDGE_END).unwrap();
+        assert!(bridge.contains(BRIDGE_BEGIN));
+        assert!(bridge.contains("beta interim work"), "got {bridge}");
+        assert!(!bridge.contains("alpha groundwork"), "got {bridge}");
+    }
+    let (bridge, rest) = a[2].prompt.split_once(BRIDGE_END).unwrap();
+    assert!(
+        bridge.contains("back to alpha"),
+        "the consumed send renders inside the retry's bridge: {bridge}"
+    );
+    assert!(
+        rest.ends_with("Continue the task from where it stopped."),
+        "the continuation nudge follows the bridge: {rest}"
+    );
+    let carried = carries(&events);
+    assert_eq!(
+        carried.len(),
+        3,
+        "one record per delivery: beta's replay, the failed bridge, the retry's bridge"
+    );
+    assert_eq!(carried[1].engine, "alpha");
+    assert_eq!(carried[2].engine, "alpha");
 }
