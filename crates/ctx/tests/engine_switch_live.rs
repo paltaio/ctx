@@ -1,0 +1,487 @@
+//! Live engine-switch tests, ignored by default: a claude root switches
+//! to codex and back, proving the first switch delivers the full carry
+//! replay onto a fresh codex thread and the switch-back - across a full
+//! core restart and adoption - resumes the stored claude session with a
+//! bridge over only the interim events; a codex root proves `exec
+//! resume` of its stored thread survives an interim claude turn that
+//! edits the shared workspace.
+//!
+//! Run explicitly (needs a logged-in host claude, a logged-in host
+//! codex - `CODEX_HOME` is honored - and the sandbox image build
+//! context):
+//! `cargo test -p ctx --test engine_switch_live -- --ignored --test-threads 1`
+//!
+//! The tests build only the dedicated `ctx-sandbox-test:latest` tag,
+//! create only containers labeled with their own session ids, and
+//! remove them even when an assertion fails. Credentials are copied as
+//! opaque bytes; their contents are never read or printed. Evidence of
+//! what each engine received rides its own native record on the host -
+//! the claude project transcript and the codex rollout under the
+//! session's engine state - so no extra turns are spent on echoes.
+
+#![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
+#![expect(
+    clippy::print_stderr,
+    reason = "build progress and probe observations go to the test log"
+)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::panic::AssertUnwindSafe;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use ctx::config::{Config, SandboxConfig};
+use ctx::sandbox::{DockerDriver, SandboxDriver, SandboxId};
+use ctx::store::{FsStore, Store};
+use ctx::wire::{Event, SessionState};
+use ctx::{Ctx, SessionSpec};
+use futures_util::FutureExt;
+
+#[path = "common/credentials.rs"]
+mod common_credentials;
+#[path = "common/exec.rs"]
+mod common_exec;
+#[path = "common/image.rs"]
+mod common_image;
+#[path = "common/live.rs"]
+#[expect(
+    dead_code,
+    reason = "this binary uses only the image and profile seeding helpers"
+)]
+mod common_live;
+#[path = "common/sandbox.rs"]
+#[expect(dead_code, reason = "this binary creates no sandboxes of its own")]
+mod common_sandbox;
+#[path = "common/shim.rs"]
+#[expect(dead_code, reason = "this binary uses only the shim builder")]
+mod common_shim;
+use common_image::TEST_TAG;
+use common_live::{LiveEngine, build_test_image, seed_engine, seed_state, wait_until};
+
+/// How long one stage may take; each is at most a couple of cheap-model
+/// turns.
+const STAGE_WAIT: Duration = Duration::from_mins(5);
+
+const CLAUDE_MODEL: &str = "haiku";
+const CODEX_MODEL: &str = "gpt-5.4-mini";
+
+/// The carry framing markers, as the builder renders them.
+const REPLAY_BEGIN: &str = "=== begin inherited context ===";
+const BRIDGE_BEGIN: &str = "=== begin interim context ===";
+
+/// A spec whose root runs on the given engine with both engines
+/// profiled, so a later send may rebind either way.
+fn switch_spec(engine: &str, model: &str, effort: Option<&str>, prompt: &str) -> SessionSpec {
+    SessionSpec {
+        engine: engine.to_owned(),
+        model: Some(model.to_owned()),
+        effort: effort.map(str::to_owned),
+        prompt: prompt.to_owned(),
+        profiles: BTreeMap::from([
+            ("claude".to_owned(), "default".to_owned()),
+            ("codex".to_owned(), "default".to_owned()),
+        ]),
+        ..SessionSpec::default()
+    }
+}
+
+fn test_config(state: &Path) -> Config {
+    Config {
+        state_dir: state.to_owned(),
+        sandbox: SandboxConfig {
+            image: TEST_TAG.to_owned(),
+            ..SandboxConfig::default()
+        },
+        ..Config::default()
+    }
+}
+
+fn completed_turns(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed))
+        .count()
+}
+
+/// The engines of the `agent.engine` rebind events, in order.
+fn engine_switches(events: &[Event]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::AgentEngine(s) => Some(s.engine.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The latest completion's `session.result` text.
+fn last_result_text(events: &[Event]) -> String {
+    events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::SessionResult(r) => Some(r.text.clone()),
+            _ => None,
+        })
+        .expect("a completed session leaves a session.result")
+}
+
+/// The root agent's stored native session id for an engine, straight
+/// from the persisted meta projection.
+fn root_engine_session(store: &FsStore, sid: &str, engine: &str) -> String {
+    let meta = store.read_meta(sid).unwrap();
+    meta.agents["a1"]
+        .engine_sessions
+        .get(engine)
+        .expect("the agent table holds the engine's stored session")
+        .clone()
+}
+
+/// Concatenates every `.jsonl` under a directory tree whose file name
+/// carries the needle.
+fn collect_jsonl(dir: &Path, needle: &str, into: &mut String) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_jsonl(&path, needle, into);
+        } else if path.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy();
+            name.contains(needle) && name.ends_with(".jsonl")
+        }) {
+            into.push_str(&fs::read_to_string(&path).unwrap());
+        }
+    }
+}
+
+/// The engine's own on-host record of one native session - the claude
+/// project transcript or the codex rollout named by the native id under
+/// `sessions/<sid>/engine/<engine>/` - which carries every prompt the
+/// engine received, carry framing included.
+fn native_record(state: &Path, sid: &str, engine: &str, native_id: &str) -> String {
+    let root = state.join("sessions").join(sid).join("engine").join(engine);
+    let mut found = String::new();
+    collect_jsonl(&root, native_id, &mut found);
+    assert!(
+        !found.is_empty(),
+        "no native record for {native_id} under {}",
+        root.display()
+    );
+    found
+}
+
+/// Destroys exactly the containers this test's own cores bound. Session
+/// ids are unique only per state dir, so a `ctx.session` label query on
+/// the shared daemon can match another state dir's containers; only the
+/// tracked binding ids are ever destroyed.
+async fn destroy_bound_sandboxes(bound: &Mutex<Vec<SandboxId>>) {
+    let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
+    let mut ids = bound.lock().unwrap().clone();
+    ids.dedup();
+    for id in ids {
+        eprintln!("destroying sandbox {}", id.as_str());
+        driver
+            .destroy(&id)
+            .await
+            .expect("the sandbox should be destroyed");
+    }
+}
+
+const CODEWORD: &str = "ember-lantern-42";
+
+const FACT_PROMPT: &str = "Remember this codeword for later in this session: ember-lantern-42\n\
+    Do not run any tools. Reply with exactly: noted";
+
+const INTERIM_PROMPT: &str = "Do not run any tools. Reply with exactly: ok";
+
+const RECALL_PROMPT: &str = "What is the codeword from earlier in this session? Do not run \
+    any tools. Reply with just the codeword.";
+
+/// The first switch to codex starts a fresh thread whose prompt carries
+/// the full replay of the claude history; the whole core is then
+/// dropped and a fresh one adopts the session from disk, and the
+/// switch-back still resumes the stored claude session - same native
+/// id re-harvested - with a
+/// bridge over only the interim codex turn, recalling turn one's
+/// codeword from the resumed native context. An engine rebind resets
+/// effort by design, so the interim send pins the model alone.
+#[tokio::test]
+#[ignore = "requires the local docker daemon plus claude and codex credentials"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one choreography drives the replay, restart, and bridge assertions"
+)]
+async fn a_switch_back_across_a_restart_resumes_the_stored_claude_session_with_a_bridge() {
+    build_test_image().await;
+    let (state, _claude_profile) = seed_state(&LiveEngine::claude()).await;
+    seed_engine(state.path(), &LiveEngine::codex()).await;
+    let state_dir = state.path().to_owned();
+    let reads = FsStore::open(&state_dir).unwrap();
+
+    let ctx = Ctx::builder()
+        .config(test_config(&state_dir))
+        .build()
+        .await
+        .unwrap();
+    let sess = ctx
+        .create_session(switch_spec("claude", CLAUDE_MODEL, None, FACT_PROMPT))
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("live switch-back session {sid} created");
+
+    // The exact container ids this test's cores bind, the only ones its
+    // cleanup may destroy.
+    let bound: Mutex<Vec<SandboxId>> = Mutex::new(Vec::new());
+
+    let outcome = AssertUnwindSafe(async {
+        // Track the container as soon as the provisioner binds it, so a
+        // first turn that never completes still leaves cleanup its
+        // exact target.
+        let deadline = tokio::time::Instant::now() + STAGE_WAIT;
+        let sandbox = loop {
+            if let Some(id) = ctx.registry().binding(&sid) {
+                break id;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for the session's sandbox binding"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        bound.lock().unwrap().push(sandbox.clone());
+        wait_until(&reads, &sid, STAGE_WAIT, |events| {
+            completed_turns(events) >= 1
+        })
+        .await;
+        let claude_id = root_engine_session(&reads, &sid, "claude");
+        eprintln!("turn 1 done on claude, stored session {claude_id}");
+
+        // The first switch: a fresh codex thread whose rollout must
+        // carry the full replay of the claude turn.
+        sess.send_with_engine(INTERIM_PROMPT, "codex", Some(CODEX_MODEL))
+            .await
+            .unwrap();
+        wait_until(&reads, &sid, STAGE_WAIT, |events| {
+            completed_turns(events) >= 2
+        })
+        .await;
+        let codex_id = root_engine_session(&reads, &sid, "codex");
+        let rollout = native_record(&state_dir, &sid, "codex", &codex_id);
+        assert!(
+            rollout.contains(REPLAY_BEGIN),
+            "the first codex turn's input carries the full-replay marker"
+        );
+        assert!(
+            rollout.contains(CODEWORD),
+            "the replay carries the prior claude turn's content"
+        );
+        assert!(
+            !rollout.contains(BRIDGE_BEGIN),
+            "a fresh switch is a replay, never a bridge"
+        );
+        eprintln!("fresh switch ok: codex thread {codex_id} received the full replay");
+
+        // The restart: drop the whole core - session task, harness, and
+        // proxy die with it, the sandbox survives - and adopt the
+        // session from disk in a fresh one, restoring engine_sessions
+        // and engine_marks from meta.json.
+        drop(sess);
+        drop(ctx);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let ctx2 = Ctx::builder()
+            .config(test_config(&state_dir))
+            .build()
+            .await
+            .unwrap();
+        ctx2.adopt_session(&sid).await.unwrap();
+        // Adoption reattached the surviving sandbox, not some other
+        // container wearing the same session label on the shared daemon.
+        let readopted = ctx2
+            .registry()
+            .binding(&sid)
+            .expect("adoption bound the session's sandbox");
+        assert_eq!(
+            readopted.as_str(),
+            sandbox.as_str(),
+            "the fresh core adopts the surviving sandbox"
+        );
+        let sess2 = ctx2.session(&sid).await.unwrap();
+        eprintln!("core restarted, session {sid} adopted");
+
+        sess2
+            .send_with_engine(RECALL_PROMPT, "claude", Some(CLAUDE_MODEL))
+            .await
+            .unwrap();
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| {
+            completed_turns(events) >= 3
+        })
+        .await;
+
+        // (a) The stored claude session resumed: the id re-harvested
+        // from the switch-back turn's stream is the stored one.
+        assert_eq!(
+            root_engine_session(&reads, &sid, "claude"),
+            claude_id,
+            "the switch-back resumes the stored claude session"
+        );
+        // (b) The prompt carried a bridge: claude's own transcript of
+        // that session holds the interim-context marker and never the
+        // full-replay marker.
+        let transcript = native_record(&state_dir, &sid, "claude", &claude_id);
+        assert!(
+            transcript.contains(BRIDGE_BEGIN),
+            "the switch-back turn's input carries the bridge marker"
+        );
+        assert!(
+            !transcript.contains(REPLAY_BEGIN),
+            "the resumed claude session never received a full replay"
+        );
+        // (c) The turn completed sanely, recalling turn one from the
+        // resumed native context - the bridge renders only the interim
+        // codex events, so the codeword can come only from claude's own
+        // stored session.
+        let answer = last_result_text(&events);
+        assert!(
+            answer.contains(CODEWORD),
+            "the resumed session recalls the codeword: {answer:?}"
+        );
+        assert_eq!(
+            engine_switches(&events),
+            vec!["codex".to_owned(), "claude".to_owned()],
+            "one agent.engine per accepted rebind"
+        );
+        eprintln!("switch-back ok: session {claude_id} resumed with a bridge, answer {answer:?}");
+    })
+    .catch_unwind()
+    .await;
+
+    destroy_bound_sandboxes(&bound).await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+const WRITE_PROMPT: &str = "Create the file /workspace/notes.txt containing exactly this \
+    single line: alpha-1\nThen reply with exactly: done";
+
+const EDIT_PROMPT: &str = "First use your Read tool to read /workspace/notes.txt, then use \
+    your Edit tool to replace alpha-1 with alpha-2 in that file. Then reply with exactly: done";
+
+const READ_PROMPT: &str = "Use your shell tool to run exactly: cat /workspace/notes.txt\n\
+    Then reply with only that file's exact single line of text.";
+
+/// A codex root writes workspace state, an
+/// interim claude turn edits it underneath the stored thread, and the
+/// switch back `exec resume`s that thread - same thread id
+/// re-harvested, the bridge in its rollout - completing a turn that
+/// reads the changed file. An engine rebind resets effort by design, so
+/// the switch-back send pins the model alone.
+#[tokio::test]
+#[ignore = "requires the local docker daemon plus claude and codex credentials"]
+async fn codex_exec_resume_survives_interim_workspace_changes() {
+    build_test_image().await;
+    let (state, _codex_profile) = seed_state(&LiveEngine::codex()).await;
+    seed_engine(state.path(), &LiveEngine::claude()).await;
+    let state_dir = state.path().to_owned();
+    let reads = FsStore::open(&state_dir).unwrap();
+
+    let ctx = Ctx::builder()
+        .config(test_config(&state_dir))
+        .build()
+        .await
+        .unwrap();
+    let sess = ctx
+        .create_session(switch_spec("codex", CODEX_MODEL, Some("low"), WRITE_PROMPT))
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("live codex-resume session {sid} created");
+
+    let outcome = AssertUnwindSafe(async {
+        wait_until(&reads, &sid, STAGE_WAIT, |events| {
+            completed_turns(events) >= 1
+        })
+        .await;
+        let thread = root_engine_session(&reads, &sid, "codex");
+        let notes = state_dir
+            .join("sessions")
+            .join(&sid)
+            .join("workspace/notes.txt");
+        assert_eq!(
+            fs::read_to_string(&notes).unwrap().trim(),
+            "alpha-1",
+            "turn 1 wrote the workspace file"
+        );
+        eprintln!("turn 1 done on codex, stored thread {thread}");
+
+        // The interim claude turn modifies the workspace underneath the
+        // stored codex thread.
+        sess.send_with_engine(EDIT_PROMPT, "claude", Some(CLAUDE_MODEL))
+            .await
+            .unwrap();
+        wait_until(&reads, &sid, STAGE_WAIT, |events| {
+            completed_turns(events) >= 2
+        })
+        .await;
+        assert_eq!(
+            fs::read_to_string(&notes).unwrap().trim(),
+            "alpha-2",
+            "the interim claude turn changed the workspace"
+        );
+        eprintln!("interim claude turn edited the workspace");
+
+        sess.send_with_engine(READ_PROMPT, "codex", Some(CODEX_MODEL))
+            .await
+            .unwrap();
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| {
+            completed_turns(events) >= 3
+        })
+        .await;
+
+        // The stored thread resumed: same id re-harvested, and its own
+        // rollout gained the bridge-framed resume turn - a fresh thread
+        // would ride a new id and a full replay instead.
+        assert_eq!(
+            root_engine_session(&reads, &sid, "codex"),
+            thread,
+            "the switch-back resumes the stored codex thread"
+        );
+        let rollout = native_record(&state_dir, &sid, "codex", &thread);
+        assert!(
+            rollout.contains(BRIDGE_BEGIN),
+            "the resumed turn's input carries the bridge marker"
+        );
+        assert!(
+            !rollout.contains(REPLAY_BEGIN),
+            "the stored thread never received a full replay"
+        );
+        // The turn completed against the changed workspace and read the
+        // new content.
+        let answer = last_result_text(&events);
+        assert!(
+            answer.contains("alpha-2"),
+            "the resumed thread reads the changed file: {answer:?}"
+        );
+        assert_eq!(
+            engine_switches(&events),
+            vec!["claude".to_owned(), "codex".to_owned()],
+            "one agent.engine per accepted rebind"
+        );
+        eprintln!(
+            "codex resume ok: thread {thread} resumed over the edited workspace, answer {answer:?}"
+        );
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+}
