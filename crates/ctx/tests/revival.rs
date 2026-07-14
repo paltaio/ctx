@@ -13,12 +13,9 @@ use ctx::wire::{AgentStatus, Caps, EngineDeathPolicy, Event, Policies, SessionSt
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
 use common_fake::{
-    EXIT_OK, create_spec, final_line, lines, long_turn, rig, sleep_line, wait_state, wait_until,
+    EXIT_OK, create_spec, final_line, lines, long_turn, rig, session_line, sleep_line, wait_state,
+    wait_until,
 };
-
-fn session_line(id: &str) -> String {
-    format!(r#"{{"session":"{id}"}}"#)
-}
 
 fn finishes(events: &[Event]) -> Vec<(String, AgentStatus)> {
     events

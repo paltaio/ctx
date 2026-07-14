@@ -82,6 +82,24 @@ impl ScriptEngine {
         })
     }
 
+    /// An engine with its own id and a fixed context window, so one
+    /// session can run agents on two engines whose ladders scale to
+    /// different windows.
+    pub(crate) fn configured_windowed(id: &str, window: u64, scripts: &[String]) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_owned(),
+            domains: Vec::new(),
+            window: Some(window),
+            model_windows: None,
+            steer: false,
+            parser: None,
+            app_server: false,
+            surface: None,
+            scripts: Mutex::new(scripts.iter().cloned().collect()),
+            specs: Mutex::new(Vec::new()),
+        })
+    }
+
     /// An engine with its own id and a tool-restriction surface
     /// ([`FAKE_STANDARD`] / [`FAKE_CONTAINMENT`]), so definition `tools`
     /// lists validate and ride its turns.
@@ -594,6 +612,10 @@ pub(crate) fn lines<T: AsRef<str>>(parts: &[T]) -> String {
         .join("\n");
     script.push('\n');
     script
+}
+
+pub(crate) fn session_line(id: &str) -> String {
+    format!(r#"{{"session":"{id}"}}"#)
 }
 
 pub(crate) fn final_line(text: &str) -> String {

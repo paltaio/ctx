@@ -31,8 +31,8 @@ use serde_json::json;
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
 use common_fake::{
-    EXIT_OK, Rig, ScriptEngine, create_spec, decode, final_line, lines, sleep_line, spawn_spec,
-    wait_state, wait_until,
+    EXIT_OK, Rig, ScriptEngine, create_spec, decode, final_line, lines, session_line, sleep_line,
+    spawn_spec, wait_state, wait_until,
 };
 
 fn rig_with(scripts: &[String], config: ManagerConfig) -> Rig {
@@ -134,10 +134,6 @@ fn rate_limited(events: &[Event]) -> Vec<(RateLimitedAction, Option<String>, Str
 }
 
 // Script building. One line per record, played by ctx-fake-engine.
-
-fn session_line(id: &str) -> String {
-    format!(r#"{{"session":"{id}"}}"#)
-}
 
 fn text_line(text: &str) -> String {
     format!(
