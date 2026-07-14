@@ -35,12 +35,14 @@ use std::time::Duration;
 use ctx::config::{Config, SandboxConfig};
 use ctx::sandbox::{DockerDriver, SandboxDriver, SandboxId};
 use ctx::store::{FsStore, Store};
-use ctx::wire::{Event, SessionState};
+use ctx::wire::Event;
 use ctx::{Ctx, SessionSpec};
 use futures_util::FutureExt;
 
 #[path = "common/credentials.rs"]
 mod common_credentials;
+#[path = "common/events.rs"]
+mod common_events;
 #[path = "common/exec.rs"]
 mod common_exec;
 #[path = "common/image.rs"]
@@ -57,6 +59,7 @@ mod common_sandbox;
 #[path = "common/shim.rs"]
 #[expect(dead_code, reason = "this binary uses only the shim builder")]
 mod common_shim;
+use common_events::completions;
 use common_image::TEST_TAG;
 use common_live::{LiveEngine, build_test_image, seed_engine, seed_state, wait_until};
 
@@ -96,13 +99,6 @@ fn test_config(state: &Path) -> Config {
         },
         ..Config::default()
     }
-}
-
-fn completed_turns(events: &[Event]) -> usize {
-    events
-        .iter()
-        .filter(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed))
-        .count()
 }
 
 /// The engines of the `agent.engine` rebind events, in order.
@@ -254,10 +250,7 @@ async fn a_switch_back_across_a_restart_resumes_the_stored_claude_session_with_a
             tokio::time::sleep(Duration::from_millis(200)).await;
         };
         bound.lock().unwrap().push(sandbox.clone());
-        wait_until(&reads, &sid, STAGE_WAIT, |events| {
-            completed_turns(events) >= 1
-        })
-        .await;
+        wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
         let claude_id = root_engine_session(&reads, &sid, "claude");
         eprintln!("turn 1 done on claude, stored session {claude_id}");
 
@@ -266,10 +259,7 @@ async fn a_switch_back_across_a_restart_resumes_the_stored_claude_session_with_a
         sess.send_with_engine(INTERIM_PROMPT, "codex", Some(CODEX_MODEL))
             .await
             .unwrap();
-        wait_until(&reads, &sid, STAGE_WAIT, |events| {
-            completed_turns(events) >= 2
-        })
-        .await;
+        wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 2).await;
         let codex_id = root_engine_session(&reads, &sid, "codex");
         let rollout = native_record(&state_dir, &sid, "codex", &codex_id);
         assert!(
@@ -317,10 +307,7 @@ async fn a_switch_back_across_a_restart_resumes_the_stored_claude_session_with_a
             .send_with_engine(RECALL_PROMPT, "claude", Some(CLAUDE_MODEL))
             .await
             .unwrap();
-        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| {
-            completed_turns(events) >= 3
-        })
-        .await;
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 3).await;
 
         // (a) The stored claude session resumed: the id re-harvested
         // from the switch-back turn's stream is the stored one.
@@ -403,10 +390,7 @@ async fn codex_exec_resume_survives_interim_workspace_changes() {
     eprintln!("live codex-resume session {sid} created");
 
     let outcome = AssertUnwindSafe(async {
-        wait_until(&reads, &sid, STAGE_WAIT, |events| {
-            completed_turns(events) >= 1
-        })
-        .await;
+        wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
         let thread = root_engine_session(&reads, &sid, "codex");
         let notes = state_dir
             .join("sessions")
@@ -424,10 +408,7 @@ async fn codex_exec_resume_survives_interim_workspace_changes() {
         sess.send_with_engine(EDIT_PROMPT, "claude", Some(CLAUDE_MODEL))
             .await
             .unwrap();
-        wait_until(&reads, &sid, STAGE_WAIT, |events| {
-            completed_turns(events) >= 2
-        })
-        .await;
+        wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 2).await;
         assert_eq!(
             fs::read_to_string(&notes).unwrap().trim(),
             "alpha-2",
@@ -438,10 +419,7 @@ async fn codex_exec_resume_survives_interim_workspace_changes() {
         sess.send_with_engine(READ_PROMPT, "codex", Some(CODEX_MODEL))
             .await
             .unwrap();
-        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| {
-            completed_turns(events) >= 3
-        })
-        .await;
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 3).await;
 
         // The stored thread resumed: same id re-harvested, and its own
         // rollout gained the bridge-framed resume turn - a fresh thread

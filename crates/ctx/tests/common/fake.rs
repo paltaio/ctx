@@ -69,11 +69,12 @@ impl ScriptEngine {
         Self::configured("fake", &[], scripts)
     }
 
-    /// An engine with its own id and provider domains.
-    pub(crate) fn configured(id: &str, domains: &[&str], scripts: &[String]) -> Arc<Self> {
-        Arc::new(Self {
-            id: id.to_owned(),
-            domains: domains.iter().map(|d| (*d).to_owned()).collect(),
+    /// The baseline every constructor starts from: id `fake`, no
+    /// domains, no window, no cap, the fake parser.
+    fn base(scripts: &[String]) -> Self {
+        Self {
+            id: "fake".to_owned(),
+            domains: Vec::new(),
             window: None,
             model_windows: None,
             steer: false,
@@ -83,6 +84,15 @@ impl ScriptEngine {
             char_cap: None,
             scripts: Mutex::new(scripts.iter().cloned().collect()),
             specs: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// An engine with its own id and provider domains.
+    pub(crate) fn configured(id: &str, domains: &[&str], scripts: &[String]) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_owned(),
+            domains: domains.iter().map(|d| (*d).to_owned()).collect(),
+            ..Self::base(scripts)
         })
     }
 
@@ -92,36 +102,17 @@ impl ScriptEngine {
     pub(crate) fn configured_windowed(id: &str, window: u64, scripts: &[String]) -> Arc<Self> {
         Arc::new(Self {
             id: id.to_owned(),
-            domains: Vec::new(),
             window: Some(window),
-            model_windows: None,
-            steer: false,
-            parser: None,
-            app_server: false,
-            surface: None,
-            char_cap: None,
-            scripts: Mutex::new(scripts.iter().cloned().collect()),
-            specs: Mutex::new(Vec::new()),
+            ..Self::base(scripts)
         })
     }
 
-    /// An engine with its own id, a fixed context window, and a
-    /// per-input character cap, so a test can watch the carry budget
-    /// clamp under the cap.
-    pub(crate) fn capped(id: &str, window: u64, char_cap: u64, scripts: &[String]) -> Arc<Self> {
-        Arc::new(Self {
-            id: id.to_owned(),
-            domains: Vec::new(),
-            window: Some(window),
-            model_windows: None,
-            steer: false,
-            parser: None,
-            app_server: false,
-            surface: None,
-            char_cap: Some(char_cap),
-            scripts: Mutex::new(scripts.iter().cloned().collect()),
-            specs: Mutex::new(Vec::new()),
-        })
+    /// Adds a per-input character cap, so a test can watch the carry
+    /// budget clamp under the cap; call on a freshly built engine,
+    /// before it is shared.
+    pub(crate) fn with_char_cap(mut self: Arc<Self>, char_cap: u64) -> Arc<Self> {
+        Arc::get_mut(&mut self).unwrap().char_cap = Some(char_cap);
+        self
     }
 
     /// An engine with its own id and a tool-restriction surface
@@ -130,19 +121,11 @@ impl ScriptEngine {
     pub(crate) fn surfaced(id: &str, scripts: &[String]) -> Arc<Self> {
         Arc::new(Self {
             id: id.to_owned(),
-            domains: Vec::new(),
-            window: None,
-            model_windows: None,
-            steer: false,
-            parser: None,
-            app_server: false,
             surface: Some(ToolSurface {
                 standard: &FAKE_STANDARD,
                 containment: &FAKE_CONTAINMENT,
             }),
-            char_cap: None,
-            scripts: Mutex::new(scripts.iter().cloned().collect()),
-            specs: Mutex::new(Vec::new()),
+            ..Self::base(scripts)
         })
     }
 
@@ -151,17 +134,8 @@ impl ScriptEngine {
     /// end; the scripts must play codex-shaped output.
     pub(crate) fn codex_parsed(scripts: &[String]) -> Arc<Self> {
         Arc::new(Self {
-            id: "fake".to_owned(),
-            domains: Vec::new(),
-            window: None,
-            model_windows: None,
-            steer: false,
             parser: Some(|| Box::new(ctx::engine::codex::CodexParser::default())),
-            app_server: false,
-            surface: None,
-            char_cap: None,
-            scripts: Mutex::new(scripts.iter().cloned().collect()),
-            specs: Mutex::new(Vec::new()),
+            ..Self::base(scripts)
         })
     }
 
@@ -169,17 +143,9 @@ impl ScriptEngine {
     /// steer-file channel.
     pub(crate) fn windowed(window: u64, steer: bool, scripts: &[String]) -> Arc<Self> {
         Arc::new(Self {
-            id: "fake".to_owned(),
-            domains: Vec::new(),
             window: Some(window),
-            model_windows: None,
             steer,
-            parser: None,
-            app_server: false,
-            surface: None,
-            char_cap: None,
-            scripts: Mutex::new(scripts.iter().cloned().collect()),
-            specs: Mutex::new(Vec::new()),
+            ..Self::base(scripts)
         })
     }
 
@@ -192,17 +158,9 @@ impl ScriptEngine {
         scripts: &[String],
     ) -> Arc<Self> {
         Arc::new(Self {
-            id: "fake".to_owned(),
-            domains: Vec::new(),
-            window: None,
             model_windows: Some(windows.iter().map(|(m, w)| ((*m).to_owned(), *w)).collect()),
             steer,
-            parser: None,
-            app_server: false,
-            surface: None,
-            char_cap: None,
-            scripts: Mutex::new(scripts.iter().cloned().collect()),
-            specs: Mutex::new(Vec::new()),
+            ..Self::base(scripts)
         })
     }
 
@@ -211,17 +169,8 @@ impl ScriptEngine {
     /// real [`CodexAppServerParser`] over app-server-shaped scripts.
     pub(crate) fn app_server(scripts: &[String]) -> Arc<Self> {
         Arc::new(Self {
-            id: "fake".to_owned(),
-            domains: Vec::new(),
-            window: None,
-            model_windows: None,
-            steer: false,
-            parser: None,
             app_server: true,
-            surface: None,
-            char_cap: None,
-            scripts: Mutex::new(scripts.iter().cloned().collect()),
-            specs: Mutex::new(Vec::new()),
+            ..Self::base(scripts)
         })
     }
 
@@ -445,6 +394,36 @@ pub(crate) fn rig_with(
         runner,
         dir,
     }
+}
+
+/// Windows for the two engines of a [`two_engine_rig`]; the default
+/// ceiling of 0.5 gives C = 500 for alpha and C = 1000 for beta.
+pub(crate) const ALPHA_WINDOW: u64 = 1000;
+pub(crate) const BETA_WINDOW: u64 = 2000;
+
+/// A rig serving both engines, alpha as the primary.
+pub(crate) fn two_engine_rig(
+    alpha: &Arc<ScriptEngine>,
+    beta: &Arc<ScriptEngine>,
+    manager: ManagerConfig,
+    harness: HarnessConfig,
+) -> Rig {
+    let rig = rig_with(Arc::clone(alpha), manager, harness);
+    rig.manager
+        .register_engine(Arc::clone(beta) as Arc<dyn Engine>);
+    rig
+}
+
+/// A create spec whose root runs on alpha with the other engine also
+/// profiled.
+pub(crate) fn two_engine_spec(prompt: &str, other: &str) -> SessionCreate {
+    let mut spec = create_spec(prompt);
+    "alpha".clone_into(&mut spec.engine);
+    spec.profiles = BTreeMap::from([
+        ("alpha".to_owned(), "default".to_owned()),
+        (other.to_owned(), "default".to_owned()),
+    ]);
+    spec
 }
 
 /// A [`Store`] decorator that forces the two event-log failures the broken
@@ -672,6 +651,37 @@ pub(crate) fn sleep_line(ms: u64) -> String {
 
 pub(crate) fn occupancy_line(tokens: u64) -> String {
     format!(r#"{{"occupancy":{tokens}}}"#)
+}
+
+/// A script line emitting a final `agent.text` event; the session task
+/// re-stamps the agent id.
+pub(crate) fn text_line(text: &str) -> String {
+    format!(
+        r#"{{"emit":{{"type":"agent.text","data":{{"agent_id":"x","text":"{text}","final":true}}}}}}"#
+    )
+}
+
+pub(crate) fn rate_limit_line(reset_unix: Option<i64>, detail: &str) -> String {
+    match reset_unix {
+        Some(reset) => {
+            format!(r#"{{"rate_limit":{{"reset_unix":{reset},"detail":"{detail}"}}}}"#)
+        }
+        None => format!(r#"{{"rate_limit":{{"detail":"{detail}"}}}}"#),
+    }
+}
+
+pub(crate) fn usage_line(cost: f64) -> String {
+    format!(r#"{{"usage":{{"input_tokens":3,"output_tokens":2,"cost_usd":{cost}}}}}"#)
+}
+
+pub(crate) fn unix_now() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap()
 }
 
 pub(crate) fn long_turn() -> String {

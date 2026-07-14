@@ -17,63 +17,36 @@
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
-use ctx::engine::Engine;
 use ctx::harness::{AnswerError, HarnessConfig};
 use ctx::session::{ManagerConfig, PendingResolution, SessionError};
 use ctx::store::{AgentMeta, PendingRebind, SessionMeta, Store};
 use ctx::wire::{
     AgentStatus, ApprovalMode, ApprovalPolicy, ApprovalTimeout, Caps, Event, Policies,
-    QuestionPolicy, RateLimitedAction, SessionCreate, SessionState, ToolSpec,
+    QuestionPolicy, RateLimitedAction, SessionState, ToolSpec,
 };
 use serde_json::json;
 
+#[path = "common/events.rs"]
+mod common_events;
 #[path = "common/fake.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
 #[path = "common/helper.rs"]
 mod common_helper;
+use common_events::completions;
 use common_fake::{
-    BLOCK_UNIT, EXIT_OK, Rig, ScriptEngine, create_spec, final_line, lines, occupancy_line,
-    rig_with, session_line, sleep_line, wait_state, wait_until,
+    ALPHA_WINDOW, BETA_WINDOW, BLOCK_UNIT, EXIT_OK, ScriptEngine, final_line, lines,
+    occupancy_line, rate_limit_line, session_line, sleep_line, two_engine_rig, two_engine_spec,
+    unix_now, usage_line, wait_state, wait_until,
 };
 use common_helper::{call, request};
-
-/// Windows for the two engines; the default ceiling of 0.5 gives C = 500
-/// for alpha and C = 1000 for beta.
-const ALPHA_WINDOW: u64 = 1000;
-const BETA_WINDOW: u64 = 2000;
-
-/// A rig serving both engines, alpha as the primary.
-fn two_engine_rig(
-    alpha: &Arc<ScriptEngine>,
-    beta: &Arc<ScriptEngine>,
-    manager: ManagerConfig,
-    harness: HarnessConfig,
-) -> Rig {
-    let rig = rig_with(Arc::clone(alpha), manager, harness);
-    rig.manager
-        .register_engine(Arc::clone(beta) as Arc<dyn Engine>);
-    rig
-}
-
-/// A create spec whose root runs on alpha with both engines profiled.
-fn two_engine_spec(prompt: &str) -> SessionCreate {
-    let mut spec = create_spec(prompt);
-    "alpha".clone_into(&mut spec.engine);
-    spec.profiles = BTreeMap::from([
-        ("alpha".to_owned(), "default".to_owned()),
-        ("beta".to_owned(), "default".to_owned()),
-    ]);
-    spec
-}
 
 /// A stored two-engine session with a live root on alpha, optionally
 /// carrying a pending engine rebind.
 fn stored_meta(pending: Option<(&str, &str)>) -> SessionMeta {
     SessionMeta {
-        config: two_engine_spec("adopt me"),
+        config: two_engine_spec("adopt me", "beta"),
         state: SessionState::Running,
         agents: BTreeMap::from([(
             "a1".to_owned(),
@@ -102,24 +75,6 @@ fn stored_meta(pending: Option<(&str, &str)>) -> SessionMeta {
     }
 }
 
-fn unix_now() -> i64 {
-    i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
-    )
-    .unwrap()
-}
-
-fn rate_limit_line(reset_unix: i64, detail: &str) -> String {
-    format!(r#"{{"rate_limit":{{"reset_unix":{reset_unix},"detail":"{detail}"}}}}"#)
-}
-
-fn usage_line(cost: f64) -> String {
-    format!(r#"{{"usage":{{"input_tokens":3,"output_tokens":2,"cost_usd":{cost}}}}}"#)
-}
-
 const EXIT_FAILED: &str = r#"{"exit":"failed"}"#;
 
 /// The `agent.engine` events as `(agent_id, engine, model)`.
@@ -142,13 +97,6 @@ fn usage_windows(events: &[Event]) -> Vec<(u64, u64)> {
             _ => None,
         })
         .collect()
-}
-
-fn completions(events: &[Event]) -> usize {
-    events
-        .iter()
-        .filter(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed))
-        .count()
 }
 
 #[tokio::test]
@@ -175,7 +123,7 @@ async fn an_engine_send_rebinds_an_idle_agent_onto_a_fresh_native_session() {
     );
     let sid = rig
         .manager
-        .create_session(two_engine_spec("start on alpha"))
+        .create_session(two_engine_spec("start on alpha", "beta"))
         .await
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Completed).await;
@@ -250,7 +198,7 @@ async fn a_rebind_during_a_running_turn_defers_to_the_boundary() {
     );
     let sid = rig
         .manager
-        .create_session(two_engine_spec("run long on alpha"))
+        .create_session(two_engine_spec("run long on alpha", "beta"))
         .await
         .unwrap();
     // Wait until the running turn has posted its snapshot, so the send
@@ -340,7 +288,7 @@ async fn switching_back_resumes_the_stored_native_session() {
     let rig = two_engine_rig(&alpha, &beta, manager, HarnessConfig::default());
     let sid = rig
         .manager
-        .create_session(two_engine_spec("bounce between engines"))
+        .create_session(two_engine_spec("bounce between engines", "beta"))
         .await
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Completed).await;
@@ -414,7 +362,7 @@ async fn an_engine_naming_the_current_engine_is_plain_model_handling() {
     );
     let sid = rig
         .manager
-        .create_session(two_engine_spec("stay on alpha"))
+        .create_session(two_engine_spec("stay on alpha", "beta"))
         .await
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Completed).await;
@@ -469,13 +417,11 @@ async fn an_invalid_engine_rebind_fails_the_send() {
     );
 
     // A session profiling alpha and an engine that was never registered.
-    let mut spec = create_spec("limited profiles");
-    "alpha".clone_into(&mut spec.engine);
-    spec.profiles = BTreeMap::from([
-        ("alpha".to_owned(), "default".to_owned()),
-        ("ghost".to_owned(), "default".to_owned()),
-    ]);
-    let sid = rig.manager.create_session(spec).await.unwrap();
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("limited profiles", "ghost"))
+        .await
+        .unwrap();
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
     let err = rig
@@ -500,7 +446,7 @@ async fn an_invalid_engine_rebind_fails_the_send() {
     // A session profiling beta, whose engine has no default model.
     let sid2 = rig
         .manager
-        .create_session(two_engine_spec("no default model"))
+        .create_session(two_engine_spec("no default model", "beta"))
         .await
         .unwrap();
     wait_state(&rig.store, &sid2, SessionState::Completed).await;
@@ -546,7 +492,7 @@ async fn a_rebind_expires_detached_questions_and_denies_detached_approvals() {
             ..HarnessConfig::default()
         },
     );
-    let mut spec = two_engine_spec("wait for answers");
+    let mut spec = two_engine_spec("wait for answers", "beta");
     spec.policies = Some(Policies {
         question: Some(QuestionPolicy {
             block_s: 2,
@@ -636,7 +582,7 @@ async fn answers_after_the_switch_expiry_are_stale_and_run_nothing() {
             ..HarnessConfig::default()
         },
     );
-    let mut spec = two_engine_spec("wait for answers");
+    let mut spec = two_engine_spec("wait for answers", "beta");
     spec.policies = Some(Policies {
         question: Some(QuestionPolicy {
             block_s: 2,
@@ -724,7 +670,7 @@ async fn a_pending_detached_callback_survives_the_switch() {
             ..HarnessConfig::default()
         },
     );
-    let mut spec = two_engine_spec("call a slow tool");
+    let mut spec = two_engine_spec("call a slow tool", "beta");
     spec.policies = Some(Policies {
         question: Some(QuestionPolicy {
             block_s: 2,
@@ -788,7 +734,7 @@ async fn a_switch_resets_the_engine_opaque_effort() {
         ManagerConfig::default(),
         HarnessConfig::default(),
     );
-    let mut spec = two_engine_spec("think hard");
+    let mut spec = two_engine_spec("think hard", "beta");
     spec.effort = Some("high".to_owned());
     let sid = rig.manager.create_session(spec).await.unwrap();
     wait_state(&rig.store, &sid, SessionState::Completed).await;
@@ -825,7 +771,7 @@ async fn turns_used_carries_across_the_switch_so_the_cap_still_binds() {
         ManagerConfig::default(),
         HarnessConfig::default(),
     );
-    let mut spec = two_engine_spec("one turn on alpha");
+    let mut spec = two_engine_spec("one turn on alpha", "beta");
     spec.caps = Some(Caps {
         max_turns_per_agent: Some(2),
         ..Caps::default()
@@ -889,7 +835,7 @@ async fn spent_usd_carries_across_the_switch_so_the_budget_cap_still_binds() {
         ManagerConfig::default(),
         HarnessConfig::default(),
     );
-    let mut spec = two_engine_spec("spend on alpha");
+    let mut spec = two_engine_spec("spend on alpha", "beta");
     spec.caps = Some(Caps {
         max_budget_usd: Some(0.05),
         ..Caps::default()
@@ -947,7 +893,7 @@ async fn a_multi_message_run_accepts_one_rebind_and_drains_into_one_turn() {
     );
     let sid = rig
         .manager
-        .create_session(two_engine_spec("start on alpha"))
+        .create_session(two_engine_spec("start on alpha", "beta"))
         .await
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Completed).await;
@@ -1013,7 +959,7 @@ async fn a_model_send_behind_a_pending_rebind_lands_in_its_slot() {
     );
     let sid = rig
         .manager
-        .create_session(two_engine_spec("run long on alpha"))
+        .create_session(two_engine_spec("run long on alpha", "beta"))
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| {
@@ -1087,7 +1033,7 @@ async fn a_send_naming_the_pending_target_updates_its_slot() {
     );
     let sid = rig
         .manager
-        .create_session(two_engine_spec("run long on alpha"))
+        .create_session(two_engine_spec("run long on alpha", "beta"))
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| {
@@ -1160,7 +1106,7 @@ async fn a_switch_back_send_while_a_rebind_is_pending_is_an_accept() {
             ..HarnessConfig::default()
         },
     );
-    let mut spec = two_engine_spec("run long on alpha");
+    let mut spec = two_engine_spec("run long on alpha", "beta");
     spec.effort = Some("high".to_owned());
     spec.policies = Some(Policies {
         question: Some(QuestionPolicy {
@@ -1263,7 +1209,7 @@ async fn a_model_less_switch_back_carries_the_agents_current_model() {
     );
     let sid = rig
         .manager
-        .create_session(two_engine_spec("run long on alpha"))
+        .create_session(two_engine_spec("run long on alpha", "beta"))
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| {
@@ -1390,7 +1336,7 @@ async fn an_applied_rebind_escapes_a_scheduled_rate_limit_wait() {
             session_line("alpha-s1"),
             occupancy_line(100),
             sleep_line(300),
-            rate_limit_line(unix_now() + 3600, "requests exhausted"),
+            rate_limit_line(Some(unix_now() + 3600), "requests exhausted"),
             EXIT_FAILED.to_owned(),
         ])],
     );
@@ -1410,7 +1356,7 @@ async fn an_applied_rebind_escapes_a_scheduled_rate_limit_wait() {
     );
     let sid = rig
         .manager
-        .create_session(two_engine_spec("run into the limit"))
+        .create_session(two_engine_spec("run into the limit", "beta"))
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| {

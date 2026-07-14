@@ -6,27 +6,22 @@
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
-use ctx::engine::Engine;
 use ctx::harness::HarnessConfig;
 use ctx::session::{ManagerConfig, SpawnSpec};
 use ctx::store::Store;
 use ctx::wire::{Event, SessionState};
 
+#[path = "common/events.rs"]
+mod common_events;
 #[path = "common/fake.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
+use common_events::completions;
 use common_fake::{
-    EXIT_OK, ScriptEngine, create_spec, final_line, lines, occupancy_line, rig_with, session_line,
-    sleep_line, wait_state, wait_until,
+    ALPHA_WINDOW, BETA_WINDOW, EXIT_OK, ScriptEngine, final_line, lines, occupancy_line,
+    session_line, sleep_line, two_engine_rig, two_engine_spec, wait_state, wait_until,
 };
-
-/// Windows for the two engines; the default ceiling of 0.5 gives C = 500
-/// for alpha and C = 1000 for beta, with every scripted occupancy below
-/// the first step threshold.
-const ALPHA_WINDOW: u64 = 1000;
-const BETA_WINDOW: u64 = 2000;
 
 /// The `context.usage` snapshots for one agent as `(tokens, window,
 /// ceiling)`.
@@ -46,6 +41,8 @@ fn usage(events: &[Event], agent: &str) -> Vec<(u64, u64, u64)> {
     reason = "one choreography drives all the per-engine assertions"
 )]
 async fn two_engines_serve_one_session_with_per_engine_resumes_and_windows() {
+    // Every scripted occupancy stays below the first step threshold of
+    // either engine's ladder.
     let alpha = ScriptEngine::configured_windowed(
         "alpha",
         ALPHA_WINDOW,
@@ -83,21 +80,17 @@ async fn two_engines_serve_one_session_with_per_engine_resumes_and_windows() {
             ]),
         ],
     );
-    let rig = rig_with(
-        Arc::clone(&alpha),
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
         ManagerConfig::default(),
         HarnessConfig::default(),
     );
-    rig.manager
-        .register_engine(Arc::clone(&beta) as Arc<dyn Engine>);
-
-    let mut spec = create_spec("orchestrate across engines");
-    spec.engine = "alpha".to_owned();
-    spec.profiles = BTreeMap::from([
-        ("alpha".to_owned(), "default".to_owned()),
-        ("beta".to_owned(), "default".to_owned()),
-    ]);
-    let sid = rig.manager.create_session(spec).await.unwrap();
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("orchestrate across engines", "beta"))
+        .await
+        .unwrap();
     wait_state(&rig.store, &sid, SessionState::Running).await;
     rig.manager
         .spawn_agent(
@@ -121,14 +114,7 @@ async fn two_engines_serve_one_session_with_per_engine_resumes_and_windows() {
         .send(&sid, Some("a2"), "one more fix", None, None, false)
         .await
         .unwrap();
-    let events = wait_until(&rig.store, &sid, |events| {
-        events
-            .iter()
-            .filter(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed))
-            .count()
-            == 2
-    })
-    .await;
+    let events = wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
 
     // Each engine executed exactly its own agent's turns, on its own
     // model.

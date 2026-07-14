@@ -14,9 +14,7 @@
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
-use ctx::engine::Engine;
 use ctx::harness::HarnessConfig;
 use ctx::session::ManagerConfig;
 use ctx::store::{AgentMeta, SessionMeta, Store};
@@ -24,47 +22,16 @@ use ctx::wire::{
     AgentCarry, AgentInput, AgentText, CarryElision, Event, Policies, SessionState, TurnStarted,
 };
 
+#[path = "common/events.rs"]
+mod common_events;
 #[path = "common/fake.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
+use common_events::completions;
 use common_fake::{
-    EXIT_OK, Rig, ScriptEngine, create_spec, decode, final_line, lines, rig_with, session_line,
-    wait_state, wait_until,
+    ALPHA_WINDOW, BETA_WINDOW, EXIT_OK, Rig, ScriptEngine, decode, final_line, lines, session_line,
+    text_line, two_engine_rig, two_engine_spec, wait_state, wait_until,
 };
-
-const ALPHA_WINDOW: u64 = 1000;
-const BETA_WINDOW: u64 = 2000;
-
-/// A rig serving both engines, alpha as the primary.
-fn two_engine_rig(alpha: &Arc<ScriptEngine>, beta: &Arc<ScriptEngine>) -> Rig {
-    let rig = rig_with(
-        Arc::clone(alpha),
-        ManagerConfig::default(),
-        HarnessConfig::default(),
-    );
-    rig.manager
-        .register_engine(Arc::clone(beta) as Arc<dyn Engine>);
-    rig
-}
-
-/// A create spec whose root runs on alpha with both engines profiled.
-fn two_engine_spec(prompt: &str, other: &str) -> ctx::wire::SessionCreate {
-    let mut spec = create_spec(prompt);
-    "alpha".clone_into(&mut spec.engine);
-    spec.profiles = BTreeMap::from([
-        ("alpha".to_owned(), "default".to_owned()),
-        (other.to_owned(), "default".to_owned()),
-    ]);
-    spec
-}
-
-/// A script line emitting a final `agent.text` event; the session task
-/// re-stamps the agent id.
-fn text_line(text: &str) -> String {
-    format!(
-        r#"{{"emit":{{"type":"agent.text","data":{{"agent_id":"x","text":"{text}","final":true}}}}}}"#
-    )
-}
 
 /// Script lines emitting a bash `tool.started` and its `tool.finished`;
 /// the session task re-stamps the agent id.
@@ -113,13 +80,6 @@ async fn run_history_then_switch(rig: &Rig, sid: &str, turns: usize) -> Vec<Even
         .await
         .unwrap();
     wait_until(&rig.store, sid, |events| completions(events) == turns + 1).await
-}
-
-fn completions(events: &[Event]) -> usize {
-    events
-        .iter()
-        .filter(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed))
-        .count()
 }
 
 fn carries(events: &[Event]) -> Vec<AgentCarry> {
@@ -190,7 +150,12 @@ async fn a_switch_back_bridges_the_interim_events_onto_the_stored_session() {
             EXIT_OK.to_owned(),
         ])],
     );
-    let rig = two_engine_rig(&alpha, &beta);
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
     let sid = rig
         .manager
         .create_session(two_engine_spec("start the task", "beta"))
@@ -307,7 +272,12 @@ async fn a_switch_back_with_no_interim_turns_resumes_untouched() {
         ],
     );
     let beta = ScriptEngine::configured_windowed("beta", BETA_WINDOW, &[]);
-    let rig = two_engine_rig(&alpha, &beta);
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
     let sid = rig
         .manager
         .create_session(two_engine_spec("start here", "beta"))
@@ -361,7 +331,12 @@ async fn a_first_switch_to_a_new_engine_starts_fresh_with_a_full_replay() {
     // Beta reports no window, so the budget falls back to the assumed
     // conservative figure.
     let beta = ScriptEngine::configured("beta", &[], &[lines(&[EXIT_OK])]);
-    let rig = two_engine_rig(&alpha, &beta);
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
     let sid = rig
         .manager
         .create_session(two_engine_spec("map the codebase", "beta"))
@@ -436,7 +411,12 @@ async fn a_lost_stored_session_at_switch_back_retries_with_a_full_replay() {
             EXIT_OK.to_owned(),
         ])],
     );
-    let rig = two_engine_rig(&alpha, &beta);
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
     let sid = rig
         .manager
         .create_session(two_engine_spec("kick off", "beta"))
@@ -516,8 +496,14 @@ async fn the_carry_budget_clamps_under_the_engines_input_char_cap() {
     );
     // A huge window whose fraction dwarfs the input-channel cap: the
     // cap, not the window, must size the render.
-    let gamma = ScriptEngine::capped("gamma", 400_000, 1_200, &[lines(&[EXIT_OK])]);
-    let rig = two_engine_rig(&alpha, &gamma);
+    let gamma = ScriptEngine::configured_windowed("gamma", 400_000, &[lines(&[EXIT_OK])])
+        .with_char_cap(1_200);
+    let rig = two_engine_rig(
+        &alpha,
+        &gamma,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
     let sid = rig
         .manager
         .create_session(two_engine_spec("start small", "gamma"))
@@ -559,7 +545,12 @@ async fn an_oversized_message_delivers_trimmed_with_the_elision_on_the_record() 
     // Window 1600 puts the budget at 400 tokens: the big message alone
     // overruns it, and the per-message cap of budget / 8 trims it.
     let beta = ScriptEngine::configured_windowed("beta", 1600, &[lines(&[EXIT_OK])]);
-    let rig = two_engine_rig(&alpha, &beta);
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
     let sid = rig
         .manager
         .create_session(two_engine_spec("kick off", "beta"))
@@ -608,7 +599,12 @@ async fn tool_lines_deliver_only_in_the_recent_tail_when_the_budget_bites() {
     // of eight tool-bearing turns, over the render with the three
     // pre-tail tool lines dropped.
     let beta = ScriptEngine::configured_windowed("beta", 2400, &[lines(&[EXIT_OK])]);
-    let rig = two_engine_rig(&alpha, &beta);
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
     let sid = rig
         .manager
         .create_session(two_engine_spec("input-0 start", "beta"))
@@ -648,7 +644,12 @@ async fn old_turns_deliver_collapsed_to_their_input_lines_when_the_budget_bites(
     // Window 3600 puts the budget at 900 tokens: dropping the pre-tail
     // tool lines is not enough, collapsing the pre-tail turns is.
     let beta = ScriptEngine::configured_windowed("beta", 3600, &[lines(&[EXIT_OK])]);
-    let rig = two_engine_rig(&alpha, &beta);
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
     let sid = rig
         .manager
         .create_session(two_engine_spec("input-0 start", "beta"))
@@ -695,7 +696,12 @@ async fn a_pathological_carry_budget_delivers_the_structural_floor() {
         ])],
     );
     let beta = ScriptEngine::configured_windowed("beta", BETA_WINDOW, &[lines(&[EXIT_OK])]);
-    let rig = two_engine_rig(&alpha, &beta);
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
     // A fraction that puts the budget beneath the structural floor.
     let mut spec = two_engine_spec("kick off", "beta");
     spec.policies = Some(Policies {
@@ -746,7 +752,12 @@ async fn adoption_restores_engine_marks_and_the_bridge_slices_from_them() {
         BETA_WINDOW,
         &[lines(&[final_line("picked up"), EXIT_OK.to_owned()])],
     );
-    let rig = two_engine_rig(&alpha, &beta);
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
     let mut meta = SessionMeta {
         config: two_engine_spec("adopt me", "beta"),
         state: SessionState::Running,
@@ -878,7 +889,12 @@ async fn a_spawn_failure_retry_re_renders_the_same_bridge_slice() {
             EXIT_OK.to_owned(),
         ])],
     );
-    let rig = two_engine_rig(&alpha, &beta);
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
     let sid = rig
         .manager
         .create_session(two_engine_spec("kick off", "beta"))

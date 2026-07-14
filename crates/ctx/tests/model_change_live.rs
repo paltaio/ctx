@@ -24,12 +24,13 @@ use std::time::Duration;
 
 use ctx::config::{Config, SandboxConfig};
 use ctx::store::FsStore;
-use ctx::wire::{Event, SessionState};
 use ctx::{Ctx, SessionSpec};
 use futures_util::FutureExt;
 
 #[path = "common/credentials.rs"]
 mod common_credentials;
+#[path = "common/events.rs"]
+mod common_events;
 #[path = "common/exec.rs"]
 mod common_exec;
 #[path = "common/image.rs"]
@@ -46,6 +47,7 @@ mod common_sandbox;
 #[path = "common/shim.rs"]
 #[expect(dead_code, reason = "this binary uses only the shim builder")]
 mod common_shim;
+use common_events::completions;
 use common_image::TEST_TAG;
 use common_live::{LiveEngine, build_test_image, seed_state, wait_until};
 
@@ -69,13 +71,6 @@ fn session_spec() -> SessionSpec {
     }
 }
 
-fn completed_turns(events: &[Event]) -> usize {
-    events
-        .iter()
-        .filter(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed))
-        .count()
-}
-
 #[tokio::test]
 #[ignore = "requires the local docker daemon and claude credentials"]
 async fn a_send_with_a_model_resumes_the_conversation_on_the_new_model() {
@@ -97,17 +92,11 @@ async fn a_send_with_a_model_resumes_the_conversation_on_the_new_model() {
     let reads = FsStore::open(state.path()).unwrap();
     let outcome = AssertUnwindSafe(async {
         // Turn 1 completes on haiku, leaving the root idle and reopenable.
-        wait_until(&reads, &sid, STAGE_WAIT, |events| {
-            completed_turns(events) >= 1
-        })
-        .await;
+        wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
 
         // The rebind rides the follow-up send: reopen the root on sonnet.
         sess.send_with_model(RECALL_PROMPT, "sonnet").await.unwrap();
-        wait_until(&reads, &sid, STAGE_WAIT, |events| {
-            completed_turns(events) >= 2
-        })
-        .await;
+        wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 2).await;
 
         // The verbatim engine stream names the model each turn actually
         // ran on; the second turn's answer proves the conversation carried

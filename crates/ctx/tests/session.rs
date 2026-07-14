@@ -31,8 +31,8 @@ use serde_json::json;
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
 use common_fake::{
-    EXIT_OK, Rig, ScriptEngine, create_spec, decode, final_line, lines, session_line, sleep_line,
-    spawn_spec, wait_state, wait_until,
+    EXIT_OK, Rig, ScriptEngine, create_spec, decode, final_line, lines, rate_limit_line,
+    session_line, sleep_line, spawn_spec, text_line, unix_now, usage_line, wait_state, wait_until,
 };
 
 fn rig_with(scripts: &[String], config: ManagerConfig) -> Rig {
@@ -95,25 +95,6 @@ fn fast_rate_config() -> ManagerConfig {
     }
 }
 
-fn unix_now() -> i64 {
-    i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
-    )
-    .unwrap()
-}
-
-fn rate_limit_line(reset_unix: Option<i64>, detail: &str) -> String {
-    match reset_unix {
-        Some(reset) => {
-            format!(r#"{{"rate_limit":{{"reset_unix":{reset},"detail":"{detail}"}}}}"#)
-        }
-        None => format!(r#"{{"rate_limit":{{"detail":"{detail}"}}}}"#),
-    }
-}
-
 const EXIT_FAILED: &str = r#"{"exit":"failed"}"#;
 
 const EXIT_INTERRUPTED: &str = r#"{"exit":"interrupted"}"#;
@@ -135,12 +116,6 @@ fn rate_limited(events: &[Event]) -> Vec<(RateLimitedAction, Option<String>, Str
 
 // Script building. One line per record, played by ctx-fake-engine.
 
-fn text_line(text: &str) -> String {
-    format!(
-        r#"{{"emit":{{"type":"agent.text","data":{{"agent_id":"engine","text":"{text}","final":true}}}}}}"#
-    )
-}
-
 /// A turn that streams inside the stall window for longer than any short
 /// `turn_max_s` ceiling under test, then would exit cleanly.
 fn chatty_turn(session: &str) -> String {
@@ -157,10 +132,6 @@ fn delta_text_line(text: &str) -> String {
     format!(
         r#"{{"emit":{{"type":"agent.text","data":{{"agent_id":"engine","text":"{text}","final":false}}}}}}"#
     )
-}
-
-fn usage_line(cost: f64) -> String {
-    format!(r#"{{"usage":{{"input_tokens":3,"output_tokens":2,"cost_usd":{cost}}}}}"#)
 }
 
 // Event log inspection.
