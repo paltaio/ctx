@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ctx::config::Config;
-use ctx::engine::AccountInfo;
 use ctx::engine::fake::{self, FakeEngine};
+use ctx::engine::{AccountInfo, Engine};
 use ctx::sandbox::{SandboxDriver, SandboxId, SandboxInfo, SandboxSpec};
 use ctx::server::{ServeError, Server};
 use ctx::store::{AgentMeta, FsStore, SessionMeta, Store};
@@ -20,8 +20,8 @@ use ctx::wire::{
     EngineHealth, EngineLogin, EngineLogout, EngineModels, EngineStatus, ErrorCode, Event,
     EventFrame, Frame, FrameCodec, Hello, ImageBuild, ImageFetch, Log, LoginCancel, LoginInput,
     ProfileList, QuestionAnswer, ReqFrame, Request, ResFrame, SessionAttach, SessionCreate,
-    SessionDelete, SessionDetach, SessionList, SessionSend, SessionSetProfile, SessionState,
-    Shutdown, ToolRegister, ToolResult, ToolSpec,
+    SessionDelete, SessionDetach, SessionList, SessionRun, SessionSend, SessionSetProfile,
+    SessionState, Shutdown, ToolRegister, ToolResult, ToolSpec,
 };
 use ctx::{Ctx, SessionSpec};
 use futures_util::{SinkExt, StreamExt};
@@ -194,6 +194,10 @@ async fn core_daemon(script: &str) -> CoreDaemon {
 }
 
 async fn fake_daemon(engine: FakeEngine) -> CoreDaemon {
+    daemon_with(vec![Arc::new(engine)]).await
+}
+
+async fn daemon_with(engines: Vec<Arc<dyn Engine>>) -> CoreDaemon {
     let dir = TempDir::new().unwrap();
     let socket = dir.path().join("ctx.sock");
     let config = Config {
@@ -201,13 +205,13 @@ async fn fake_daemon(engine: FakeEngine) -> CoreDaemon {
         ..Config::default()
     };
     let driver = Arc::new(FakeDriver::new());
-    let ctx = Ctx::builder()
+    let mut builder = Ctx::builder()
         .config(config)
-        .engine(Arc::new(engine))
-        .driver(Arc::clone(&driver) as Arc<dyn SandboxDriver>)
-        .build()
-        .await
-        .unwrap();
+        .driver(Arc::clone(&driver) as Arc<dyn SandboxDriver>);
+    for engine in engines {
+        builder = builder.engine(engine);
+    }
+    let ctx = builder.build().await.unwrap();
     let server = Server::with_core(&ctx);
     let task = {
         let socket = socket.clone();
@@ -414,6 +418,7 @@ async fn unknown_and_unimplemented_ops_are_unsupported() {
             text: "hi".into(),
             agent: None,
             model: None,
+            engine: None,
         }),
     )
     .await;
@@ -903,6 +908,7 @@ async fn send_reopens_a_completed_session() {
             text: "go again".into(),
             agent: None,
             model: None,
+            engine: None,
         }),
     )
     .await;
@@ -913,6 +919,129 @@ async fn send_reopens_a_completed_session() {
     // The session runs a fresh turn and completes again.
     wait_state_frame(&mut client, "running").await;
     wait_state_frame(&mut client, "completed").await;
+}
+
+/// The collected `agent.engine` frame, or the next one on the stream.
+async fn rebind_frame<T: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut Client<T>,
+    events: &[EventFrame],
+) -> EventFrame {
+    match events.iter().find(|e| e.r#type == "agent.engine") {
+        Some(frame) => frame.clone(),
+        None => next_event_of(client, "agent.engine").await,
+    }
+}
+
+#[tokio::test]
+async fn a_send_and_a_run_rebind_the_engine_over_the_wire() {
+    let alpha = common_fake::ScriptEngine::configured(
+        "alpha",
+        &[],
+        &[common_fake::lines(&[
+            common_fake::final_line("done on alpha"),
+            common_fake::EXIT_OK.to_owned(),
+        ])],
+    );
+    let beta = common_fake::ScriptEngine::configured(
+        "beta",
+        &[],
+        &[common_fake::lines(&[
+            common_fake::final_line("done on beta"),
+            common_fake::EXIT_OK.to_owned(),
+        ])],
+    );
+    let d = daemon_with(vec![Arc::clone(&alpha) as _, Arc::clone(&beta) as _]).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    send_req(
+        &mut client,
+        "create",
+        &Request::SessionCreate(Box::new(SessionSpec {
+            engine: "alpha".into(),
+            model: Some("fake-1".into()),
+            prompt: "start on alpha".into(),
+            profiles: BTreeMap::from([
+                ("alpha".into(), "default".into()),
+                ("beta".into(), "default".into()),
+            ]),
+            ..SessionSpec::default()
+        })),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "create failed: {res:?}");
+    let sid = res.data.unwrap()["session"].as_str().unwrap().to_owned();
+    wait_state_frame(&mut client, "completed").await;
+
+    // A send carrying an engine rebinds the idle root: the caller sees
+    // agent.engine with the resolved model, and the revival turn runs
+    // on the new engine.
+    send_req(
+        &mut client,
+        "c2",
+        &Request::SessionSend(SessionSend {
+            session: sid.clone(),
+            text: "switch to beta".into(),
+            agent: None,
+            model: Some("fake-2".into()),
+            engine: Some("beta".into()),
+        }),
+    )
+    .await;
+    let mut events = Vec::new();
+    let res = next_res_collecting(&mut client, &mut events).await;
+    assert!(res.ok, "engine send failed: {res:?}");
+    let rebind = rebind_frame(&mut client, &events).await;
+    assert_eq!(rebind.data["agent_id"], json!("a1"));
+    assert_eq!(rebind.data["engine"], json!("beta"));
+    assert_eq!(rebind.data["model"], json!("fake-2"));
+    wait_state_frame(&mut client, "completed").await;
+    assert_eq!(alpha.specs().len(), 1, "alpha ran only the first turn");
+    let b = beta.specs();
+    assert_eq!(b.len(), 1, "the revival turn runs on beta");
+    assert_eq!(b[0].model, "fake-2");
+
+    // An empty-batch run is the minimal rebind carrier: no turn runs,
+    // but the switch-back records, emits agent.engine, and applies.
+    send_req(
+        &mut client,
+        "c3",
+        &Request::SessionRun(SessionRun {
+            session: sid.clone(),
+            agent: None,
+            messages: Vec::new(),
+            model: Some("fake-1".into()),
+            engine: Some("alpha".into()),
+        }),
+    )
+    .await;
+    let mut events = Vec::new();
+    let res = next_res_collecting(&mut client, &mut events).await;
+    assert!(res.ok, "engine run failed: {res:?}");
+    let rebind = rebind_frame(&mut client, &events).await;
+    assert_eq!(rebind.data["agent_id"], json!("a1"));
+    assert_eq!(rebind.data["engine"], json!("alpha"));
+    assert_eq!(rebind.data["model"], json!("fake-1"));
+
+    // The rebind applied at accept: the meta projection lands on alpha
+    // with no pending slot, and the empty batch started no turn.
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let meta = d.ctx.store().read_meta(&sid).unwrap();
+        let agent = &meta.agents["a1"];
+        if agent.engine == "alpha" && agent.pending_rebind.is_none() {
+            assert_eq!(agent.model, "fake-1");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the run's rebind never applied: {agent:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(alpha.specs().len(), 1, "the empty batch runs no turn");
+    assert_eq!(beta.specs().len(), 1);
 }
 
 #[tokio::test]
@@ -934,6 +1063,7 @@ async fn attach_to_a_broken_session_replays_backfill_then_the_seq_zero_broken_fr
             text: "again".into(),
             agent: None,
             model: None,
+            engine: None,
         }),
     )
     .await;
@@ -1048,6 +1178,7 @@ async fn a_break_while_attached_delivers_the_seq_zero_broken_frame_live() {
             text: "again".into(),
             agent: None,
             model: None,
+            engine: None,
         }),
     )
     .await;
@@ -1083,6 +1214,7 @@ async fn attach_to_a_broken_session_replays_the_full_log_past_a_stale_snapshot()
                 text: "again".into(),
                 agent: None,
                 model: None,
+                engine: None,
             }),
         )
         .await;
@@ -1099,6 +1231,7 @@ async fn attach_to_a_broken_session_replays_the_full_log_past_a_stale_snapshot()
             text: "boom".into(),
             agent: None,
             model: None,
+            engine: None,
         }),
     )
     .await;
@@ -1319,6 +1452,7 @@ async fn send_resumes_an_orphaned_session_and_rebinds_its_sockets() {
             text: "carry on".into(),
             agent: None,
             model: None,
+            engine: None,
         }),
     )
     .await;
@@ -2134,6 +2268,7 @@ async fn set_profile_switches_the_mount_and_resumes_the_same_conversation() {
             text: "carry on".into(),
             agent: None,
             model: None,
+            engine: None,
         }),
     )
     .await;

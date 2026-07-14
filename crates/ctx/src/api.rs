@@ -1046,6 +1046,29 @@ impl Session {
         Ok(())
     }
 
+    /// Like [`Session::send`], with an engine rebind: the root agent
+    /// switches to `engine` at its next turn boundary, running `model`
+    /// when given, its current model when the engine is unchanged, else
+    /// the engine's default model, so the queued message runs on it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a killed session or one without a live task
+    /// in this process, an engine that is not registered or has no
+    /// profile named at creation, or a rebind that resolves no model.
+    pub async fn send_with_engine(
+        &self,
+        text: &str,
+        engine: &str,
+        model: Option<&str>,
+    ) -> Result<(), CtxError> {
+        self.inner
+            .manager
+            .send(&self.sid, None, text, model, Some(engine), true)
+            .await?;
+        Ok(())
+    }
+
     /// Resolves an outstanding question. Inside its blocking window the
     /// waiting helper delivers the answer; after a detach it is injected
     /// as a message for the asking agent's next turn.

@@ -8,14 +8,15 @@ use std::collections::BTreeMap;
 
 use ctx::egress::EgressMode;
 use ctx::wire::{
-    AgentDefinition, AgentFinished, AgentStatus, AgentText, ApprovalMode, ApprovalPolicy,
-    ApprovalTimeout, Caps, ContextBudget, ContextBudgetPolicy, ContextStep, DecodeError,
-    EgressSpec, EngineBinaryStatus, EngineDeathPolicy, ErrorCode, Event, EventFrame, Frame,
-    FrameCodec, FrameReader, FrameWriter, Hello, ImageReport, ImageStatusOk, Policies, ProfileAuth,
-    ProfileAuthState, QuestionAsked, QuestionExpired, QuestionPolicy, RateLimitAction,
+    AgentDefinition, AgentEngine, AgentFinished, AgentStatus, AgentText, ApprovalMode,
+    ApprovalPolicy, ApprovalTimeout, Caps, ContextBudget, ContextBudgetPolicy, ContextStep,
+    DecodeError, EgressSpec, EngineBinaryStatus, EngineDeathPolicy, ErrorCode, Event, EventFrame,
+    Frame, FrameCodec, FrameReader, FrameWriter, Hello, ImageReport, ImageStatusOk, Policies,
+    ProfileAuth, ProfileAuthState, QuestionAsked, QuestionExpired, QuestionPolicy, RateLimitAction,
     RateLimitPolicy, RateLimited, RateLimitedAction, ReqFrame, Request, ResFrame, SessionBroken,
-    SessionCreate, SessionInterrupt, SessionState, SessionStateChange, TaskPhase, TaskUpdate,
-    TaskUsage, ToolRegister, ToolSpec, ToolStarted, TurnInterrupted, TurnUsage, Usage,
+    SessionCreate, SessionInterrupt, SessionRun, SessionSend, SessionState, SessionStateChange,
+    TaskPhase, TaskUpdate, TaskUsage, ToolRegister, ToolSpec, ToolStarted, TurnInterrupted,
+    TurnUsage, Usage,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -629,6 +630,34 @@ fn request_payload_round_trips() {
             session: "s1".into(),
             agent: Some("a2".into()),
         }),
+        Request::SessionSend(SessionSend {
+            session: "s1".into(),
+            text: "switch over".into(),
+            agent: Some("a2".into()),
+            model: Some("fake-2".into()),
+            engine: Some("beta".into()),
+        }),
+        Request::SessionSend(SessionSend {
+            session: "s1".into(),
+            text: "stay put".into(),
+            agent: None,
+            model: None,
+            engine: None,
+        }),
+        Request::SessionRun(SessionRun {
+            session: "s1".into(),
+            agent: None,
+            messages: vec!["one".into(), "two".into()],
+            model: Some("fake-2".into()),
+            engine: Some("beta".into()),
+        }),
+        Request::SessionRun(SessionRun {
+            session: "s1".into(),
+            agent: None,
+            messages: Vec::new(),
+            model: None,
+            engine: None,
+        }),
         Request::Shutdown(ctx::wire::Shutdown {}),
     ];
     for req in &requests {
@@ -692,6 +721,7 @@ fn unknown_fields_are_ignored() {
     assert_eq!(send.text, "hi");
     assert_eq!(send.agent, None);
     assert_eq!(send.model, None, "an absent model defaults to none");
+    assert_eq!(send.engine, None, "an absent engine defaults to none");
 
     let line = r#"{"v":1,"kind":"event","sid":"s1","seq":3,"type":"log","shard":2,
         "data":{"level":"info","message":"ok","origin":"proxy"}}"#;
@@ -715,6 +745,61 @@ fn a_session_send_carries_an_optional_model() {
         panic!("expected session.send");
     };
     assert_eq!(send.model.as_deref(), Some("opus"));
+}
+
+#[test]
+fn a_send_and_a_run_carry_an_optional_engine() {
+    let line = r#"{"v":1,"kind":"req","id":"c5","type":"session.send",
+        "data":{"session":"s1","text":"hi","model":"fake-2","engine":"beta"}}"#;
+    let Frame::Req(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
+        panic!("expected a req frame");
+    };
+    let Request::SessionSend(send) = Request::decode(&frame.r#type, &frame.data).unwrap() else {
+        panic!("expected session.send");
+    };
+    assert_eq!(send.engine.as_deref(), Some("beta"));
+    assert_eq!(send.model.as_deref(), Some("fake-2"));
+
+    let line = r#"{"v":1,"kind":"req","id":"c6","type":"session.run",
+        "data":{"session":"s1","messages":[],"engine":"beta"}}"#;
+    let Frame::Req(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
+        panic!("expected a req frame");
+    };
+    let Request::SessionRun(run) = Request::decode(&frame.r#type, &frame.data).unwrap() else {
+        panic!("expected session.run");
+    };
+    assert_eq!(run.engine.as_deref(), Some("beta"));
+    assert_eq!(run.model, None);
+
+    // An absent engine never serializes.
+    let bare = Request::SessionSend(SessionSend {
+        session: "s1".into(),
+        text: "hi".into(),
+        agent: None,
+        model: None,
+        engine: None,
+    });
+    assert_eq!(bare.to_data().unwrap(), json!({"session":"s1","text":"hi"}));
+}
+
+#[test]
+fn an_agent_engine_event_round_trips() {
+    let event = Event::AgentEngine(AgentEngine {
+        agent_id: "a1".into(),
+        engine: "beta".into(),
+        model: "fake-2".into(),
+    });
+    assert_eq!(event.wire_type(), "agent.engine");
+    assert_eq!(
+        event.to_data().unwrap(),
+        json!({"agent_id":"a1","engine":"beta","model":"fake-2"})
+    );
+    let frame = EventFrame::new("s1", 4, &event).unwrap();
+    let text = serde_json::to_string(&Frame::Event(frame)).unwrap();
+    let Frame::Event(parsed) = serde_json::from_str::<Frame>(&text).unwrap() else {
+        panic!("expected an event frame");
+    };
+    assert_eq!(Event::decode(&parsed.r#type, &parsed.data).unwrap(), event);
 }
 
 #[test]

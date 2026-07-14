@@ -144,6 +144,12 @@ pub struct SessionSend {
     /// boundary. Omitting it keeps the agent's current model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Rebinds the target agent's engine at the same boundary, running
+    /// the send's model, the agent's current model when the engine is
+    /// unchanged, else the target engine's default. Omitting it keeps
+    /// the agent's current engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
 }
 
 /// Queues a batch of user turns for one agent, one queue entry per
@@ -159,6 +165,13 @@ pub struct SessionRun {
     /// boundary. Omitting it keeps the agent's current model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Rebinds the target agent's engine at the same boundary, running
+    /// the run's model, the agent's current model when the engine is
+    /// unchanged, else the target engine's default; one rebind per
+    /// accepted request, an empty batch carrying it still records and
+    /// applies. Omitting it keeps the agent's current engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
 }
 
 /// Cancels a running turn while keeping the session, sandbox, and
