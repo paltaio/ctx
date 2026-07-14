@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -197,6 +197,10 @@ pub struct ManagerConfig {
     /// Whether the daemon mounts a helpers directory at `/ctx/bin` in
     /// every session sandbox; turn prologues say so when it does.
     pub helpers_mounted: bool,
+    /// The daemon state directory, where engine credential profiles
+    /// live; the switch carry resolves the target engine's profile
+    /// against it for the usable-window query.
+    pub state_dir: PathBuf,
 }
 
 impl Default for ManagerConfig {
@@ -212,6 +216,7 @@ impl Default for ManagerConfig {
             egress_deny: Vec::new(),
             pins: crate::image::cache::resolved_pins(&BTreeMap::new()),
             helpers_mounted: false,
+            state_dir: PathBuf::new(),
         }
     }
 }

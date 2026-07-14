@@ -89,6 +89,7 @@ fn stored_meta(pending: Option<(&str, &str)>) -> SessionMeta {
                 depth: 0,
                 status: None,
                 engine_sessions: BTreeMap::new(),
+                engine_marks: BTreeMap::new(),
                 pending_rebind: pending.map(|(engine, model)| PendingRebind {
                     engine: engine.to_owned(),
                     model: model.to_owned(),
@@ -279,7 +280,11 @@ async fn a_rebind_during_a_running_turn_defers_to_the_boundary() {
         1,
         "the queued message runs on beta at the boundary"
     );
-    assert_eq!(b[0].prompt, "switch mid-turn");
+    assert!(
+        b[0].prompt.ends_with("switch mid-turn"),
+        "the queued message follows the switch carry: {}",
+        b[0].prompt
+    );
     assert_eq!(b[0].engine_session, None);
     let meta = rig.store.read_meta(&sid).unwrap();
     assert_eq!(meta.agents["a1"].engine, "beta");
@@ -740,9 +745,12 @@ async fn a_pending_detached_callback_survives_the_switch() {
         .unwrap();
     assert_eq!(resolution, PendingResolution::Injected);
     wait_until(&rig.store, &sid, |_| beta.specs().len() == 2).await;
-    assert_eq!(
-        beta.specs()[1].prompt,
-        format!("Result of tool call {call_id}: \"done\"")
+    assert!(
+        beta.specs()[1]
+            .prompt
+            .ends_with(&format!("Result of tool call {call_id}: \"done\"")),
+        "the late answer drives the next turn: {}",
+        beta.specs()[1].prompt
     );
 }
 

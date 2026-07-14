@@ -83,6 +83,10 @@ const QUERY_ENV_STRIP: [&str; 3] = ["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_B
 /// that never exhausts is an engine bug, not a reason to loop.
 const MODELS_MAX_PAGES: usize = 16;
 
+/// Codex rejects a single input over this many characters, regardless
+/// of its token count.
+const INPUT_CHAR_CAP: u64 = 1_048_576;
+
 /// The codex engine adapter.
 #[derive(Debug, Clone, Default)]
 pub struct CodexEngine {
@@ -219,6 +223,10 @@ impl Engine for CodexEngine {
         let bin = self.query_binary("usable_window").await.ok()?;
         let bytes = refresh_models_cache(&bin, &p.dir).await.ok()?;
         cache_usable_window(&bytes, model)
+    }
+
+    fn input_char_cap(&self) -> Option<u64> {
+        Some(INPUT_CHAR_CAP)
     }
 
     fn session_files(&self, prologue: Option<&str>) -> Vec<SessionFile> {

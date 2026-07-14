@@ -51,6 +51,9 @@ pub(crate) struct ScriptEngine {
     /// The tool-restriction surface the engine claims; `None` mirrors an
     /// engine with no per-invocation restriction mechanism.
     surface: Option<ToolSurface>,
+    /// The per-input character cap the engine claims; `None` mirrors an
+    /// engine with no input-channel cap.
+    char_cap: Option<u64>,
     scripts: Mutex<VecDeque<String>>,
     specs: Mutex<Vec<TurnSpec>>,
 }
@@ -77,6 +80,7 @@ impl ScriptEngine {
             parser: None,
             app_server: false,
             surface: None,
+            char_cap: None,
             scripts: Mutex::new(scripts.iter().cloned().collect()),
             specs: Mutex::new(Vec::new()),
         })
@@ -95,6 +99,26 @@ impl ScriptEngine {
             parser: None,
             app_server: false,
             surface: None,
+            char_cap: None,
+            scripts: Mutex::new(scripts.iter().cloned().collect()),
+            specs: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// An engine with its own id, a fixed context window, and a
+    /// per-input character cap, so a test can watch the carry budget
+    /// clamp under the cap.
+    pub(crate) fn capped(id: &str, window: u64, char_cap: u64, scripts: &[String]) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_owned(),
+            domains: Vec::new(),
+            window: Some(window),
+            model_windows: None,
+            steer: false,
+            parser: None,
+            app_server: false,
+            surface: None,
+            char_cap: Some(char_cap),
             scripts: Mutex::new(scripts.iter().cloned().collect()),
             specs: Mutex::new(Vec::new()),
         })
@@ -116,6 +140,7 @@ impl ScriptEngine {
                 standard: &FAKE_STANDARD,
                 containment: &FAKE_CONTAINMENT,
             }),
+            char_cap: None,
             scripts: Mutex::new(scripts.iter().cloned().collect()),
             specs: Mutex::new(Vec::new()),
         })
@@ -134,6 +159,7 @@ impl ScriptEngine {
             parser: Some(|| Box::new(ctx::engine::codex::CodexParser::default())),
             app_server: false,
             surface: None,
+            char_cap: None,
             scripts: Mutex::new(scripts.iter().cloned().collect()),
             specs: Mutex::new(Vec::new()),
         })
@@ -151,6 +177,7 @@ impl ScriptEngine {
             parser: None,
             app_server: false,
             surface: None,
+            char_cap: None,
             scripts: Mutex::new(scripts.iter().cloned().collect()),
             specs: Mutex::new(Vec::new()),
         })
@@ -173,6 +200,7 @@ impl ScriptEngine {
             parser: None,
             app_server: false,
             surface: None,
+            char_cap: None,
             scripts: Mutex::new(scripts.iter().cloned().collect()),
             specs: Mutex::new(Vec::new()),
         })
@@ -191,6 +219,7 @@ impl ScriptEngine {
             parser: None,
             app_server: true,
             surface: None,
+            char_cap: None,
             scripts: Mutex::new(scripts.iter().cloned().collect()),
             specs: Mutex::new(Vec::new()),
         })
@@ -257,6 +286,10 @@ impl Engine for ScriptEngine {
 
     fn tool_surface(&self) -> Option<ToolSurface> {
         self.surface
+    }
+
+    fn input_char_cap(&self) -> Option<u64> {
+        self.char_cap
     }
 
     fn context_window(&self, model: &str) -> Option<u64> {

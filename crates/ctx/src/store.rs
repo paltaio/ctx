@@ -109,6 +109,12 @@ pub struct AgentMeta {
     /// resumable session.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub engine_sessions: BTreeMap<String, String>,
+    /// The event-log seq at which each engine's last turn for this
+    /// agent ended, keyed by engine id; a switch carry bridges the
+    /// events past the target engine's mark. Restored on adoption so a
+    /// switch-back after a daemon restart still bridges correctly.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub engine_marks: BTreeMap<String, u64>,
     /// An accepted engine rebind still waiting for the agent's next
     /// turn boundary; re-armed on adoption so it survives a daemon
     /// restart.
@@ -172,6 +178,8 @@ struct AgentMetaCompat {
     #[serde(default, alias = "engine_session")]
     engine_sessions: EngineSessionsCompat,
     #[serde(default)]
+    engine_marks: BTreeMap<String, u64>,
+    #[serde(default)]
     pending_rebind: Option<PendingRebind>,
     #[serde(default)]
     turns_used: u32,
@@ -198,6 +206,7 @@ impl From<AgentMetaCompat> for AgentMeta {
             depth: raw.depth,
             status: raw.status,
             engine_sessions,
+            engine_marks: raw.engine_marks,
             pending_rebind: raw.pending_rebind,
             turns_used: raw.turns_used,
             spent_usd: raw.spent_usd,

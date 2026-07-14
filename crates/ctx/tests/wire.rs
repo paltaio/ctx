@@ -8,15 +8,15 @@ use std::collections::BTreeMap;
 
 use ctx::egress::EgressMode;
 use ctx::wire::{
-    AgentDefinition, AgentEngine, AgentFinished, AgentStatus, AgentText, ApprovalMode,
-    ApprovalPolicy, ApprovalTimeout, Caps, ContextBudget, ContextBudgetPolicy, ContextStep,
-    DecodeError, EgressSpec, EngineBinaryStatus, EngineDeathPolicy, ErrorCode, Event, EventFrame,
-    Frame, FrameCodec, FrameReader, FrameWriter, Hello, ImageReport, ImageStatusOk, Policies,
-    ProfileAuth, ProfileAuthState, QuestionAsked, QuestionExpired, QuestionPolicy, RateLimitAction,
-    RateLimitPolicy, RateLimited, RateLimitedAction, ReqFrame, Request, ResFrame, SessionBroken,
-    SessionCreate, SessionInterrupt, SessionRun, SessionSend, SessionState, SessionStateChange,
-    TaskPhase, TaskUpdate, TaskUsage, ToolRegister, ToolSpec, ToolStarted, TurnInterrupted,
-    TurnUsage, Usage,
+    AgentCarry, AgentDefinition, AgentEngine, AgentFinished, AgentStatus, AgentText, ApprovalMode,
+    ApprovalPolicy, ApprovalTimeout, Caps, CarryElision, ContextBudget, ContextBudgetPolicy,
+    ContextStep, DecodeError, EgressSpec, EngineBinaryStatus, EngineDeathPolicy, ErrorCode, Event,
+    EventFrame, Frame, FrameCodec, FrameReader, FrameWriter, Hello, ImageReport, ImageStatusOk,
+    Policies, ProfileAuth, ProfileAuthState, QuestionAsked, QuestionExpired, QuestionPolicy,
+    RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction, ReqFrame, Request, ResFrame,
+    SessionBroken, SessionCreate, SessionInterrupt, SessionRun, SessionSend, SessionState,
+    SessionStateChange, TaskPhase, TaskUpdate, TaskUsage, ToolRegister, ToolSpec, ToolStarted,
+    TurnInterrupted, TurnUsage, Usage,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -812,6 +812,73 @@ fn an_agent_engine_event_round_trips() {
         panic!("expected an event frame");
     };
     assert_eq!(Event::decode(&parsed.r#type, &parsed.data).unwrap(), event);
+}
+
+#[test]
+fn an_agent_carry_event_round_trips() {
+    let event = Event::AgentCarry(AgentCarry {
+        agent_id: "a1".into(),
+        engine: "codex".into(),
+        tokens: 4_200,
+        budget: 64_600,
+        window: 258_400,
+        fallback: false,
+        elision: CarryElision {
+            messages_trimmed: 2,
+            trimmed_bytes: 9_000,
+            old_tool_lines_dropped: 14,
+            old_tool_line_bytes: 1_200,
+            turns_collapsed: 3,
+            collapsed_bytes: 5_500,
+            inputs_dropped: 1,
+            input_bytes: 80,
+            tail_tool_lines_dropped: 4,
+            tail_tool_line_bytes: 300,
+            cap_halvings: 1,
+            floor_overrun: true,
+        },
+    });
+    assert_eq!(event.wire_type(), "agent.carry");
+    let frame = EventFrame::new("s1", 5, &event).unwrap();
+    let text = serde_json::to_string(&Frame::Event(frame)).unwrap();
+    let Frame::Event(parsed) = serde_json::from_str::<Frame>(&text).unwrap() else {
+        panic!("expected an event frame");
+    };
+    assert_eq!(Event::decode(&parsed.r#type, &parsed.data).unwrap(), event);
+
+    // An empty elision still rides the payload, every field explicit.
+    let empty = Event::AgentCarry(AgentCarry {
+        agent_id: "a1".into(),
+        engine: "claude".into(),
+        tokens: 10,
+        budget: 50_000,
+        window: 200_000,
+        fallback: false,
+        elision: CarryElision::default(),
+    });
+    let data = empty.to_data().unwrap();
+    assert_eq!(data["elision"]["messages_trimmed"], json!(0));
+    assert_eq!(data["elision"]["floor_overrun"], json!(false));
+}
+
+#[test]
+fn an_agent_carry_event_tolerates_unknown_fields() {
+    let line = r#"{"v":1,"kind":"event","sid":"s1","seq":9,"type":"agent.carry",
+        "data":{"agent_id":"a1","engine":"codex","tokens":1,"budget":2,"window":3,
+        "fallback":true,"elision":{"floor_overrun":true,"future_field":1},"extra":"x"}}"#;
+    let Frame::Event(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
+        panic!("expected an event frame");
+    };
+    let Event::AgentCarry(carry) = Event::decode(&frame.r#type, &frame.data).unwrap() else {
+        panic!("expected agent.carry");
+    };
+    assert_eq!(carry.window, 3);
+    assert!(carry.fallback);
+    assert!(carry.elision.floor_overrun);
+    assert_eq!(
+        carry.elision.messages_trimmed, 0,
+        "absent elision fields default"
+    );
 }
 
 #[test]

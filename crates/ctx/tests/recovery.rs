@@ -52,6 +52,7 @@ fn stored_meta(state: SessionState, engine_session: Option<&str>) -> SessionMeta
                 engine_sessions: engine_session
                     .map(|s| BTreeMap::from([("fake".to_owned(), s.to_owned())]))
                     .unwrap_or_default(),
+                engine_marks: BTreeMap::new(),
                 pending_rebind: None,
                 turns_used: 0,
                 spent_usd: 0.0,

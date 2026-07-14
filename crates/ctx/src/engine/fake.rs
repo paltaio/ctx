@@ -16,6 +16,8 @@
 //!   end classification.
 //! - `{"rate_limit": {"reset_unix": <secs>?, "detail": "<text>"}}` flags
 //!   the turn as rate limited.
+//! - `{"lost_session": true}` flags the resumed engine session as gone
+//!   engine-side.
 //!
 //! Anything else - unknown event types, unknown records, unparseable
 //! lines - degrades to a `log` event and never fails the turn.
@@ -265,6 +267,15 @@ impl TurnParser for FakeParser {
                     Vec::new()
                 }
                 Err(_) => vec![degraded(line)],
+            };
+        }
+        if let Some(lost) = record.get("lost_session") {
+            return match lost.as_bool() {
+                Some(lost) => {
+                    self.outcome.lost_session = lost;
+                    Vec::new()
+                }
+                None => vec![degraded(line)],
             };
         }
         if let Some(signal) = record.get("rate_limit") {

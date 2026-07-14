@@ -18,19 +18,21 @@ use super::{
     AGENT_TOKEN_ENV, AgentInfo, AgentJoin, AgentTokens, AskSpec, ManagerConfig, PendingKind,
     PendingResolution, ResolvedSpawn, SessionError, locks, prologue,
 };
+use crate::carry::{self, CarryFraming};
 use crate::engine::{
     Engine, ExecSpec, RateLimitSignal, SessionFile, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
     rfc3339_utc,
 };
+use crate::profiles;
 use crate::sandbox::ExecStream;
 use crate::server::EventHub;
 use crate::store::{AgentMeta, PendingRebind, RawTurn, SessionMeta, Store, StoreError};
 use crate::waits::Waits;
 use crate::wire::{
-    AgentDefinition, AgentEngine, AgentFinished, AgentInput, AgentModel, AgentStarted, AgentStatus,
-    ApprovalRequested, Caps, ContextBudget, ContextBudgetPolicy, ContextStep, ContextUsage,
-    EgressSpec, EngineAttempt, Event, EventFrame, LockConflict, Log, Notify, Policies,
-    QuestionAsked, QuestionExpired, RateLimitAction, RateLimitPolicy, RateLimited,
+    AgentCarry, AgentDefinition, AgentEngine, AgentFinished, AgentInput, AgentModel, AgentStarted,
+    AgentStatus, ApprovalRequested, Caps, ContextBudget, ContextBudgetPolicy, ContextStep,
+    ContextUsage, EgressSpec, EngineAttempt, Event, EventFrame, LockConflict, Log, Notify,
+    Policies, QuestionAsked, QuestionExpired, RateLimitAction, RateLimitPolicy, RateLimited,
     RateLimitedAction, SessionBroken, SessionCreate, SessionProfile, SessionResult, SessionState,
     SessionStateChange, ToolCallback, ToolFinished, ToolSpec, ToolStarted, TurnInterrupted,
     TurnStarted, Usage,
@@ -356,6 +358,12 @@ struct Agent {
     /// Engine-native session ids keyed by engine id; the agent's
     /// current engine's slot is what a turn resumes.
     engine_sessions: BTreeMap<String, String>,
+    /// The event-log seq at which each engine's last turn for this
+    /// agent ended, keyed by engine id. A switch-back bridge renders
+    /// the events past the target engine's mark; an agent whose marks
+    /// name no engine but its current one has never switched, and the
+    /// carry machinery stays inert for it.
+    engine_marks: BTreeMap<String, u64>,
     /// Messages waiting for the next turn boundary.
     queue: VecDeque<String>,
     /// The cancel handle of the running turn, when one executes.
@@ -607,6 +615,10 @@ struct SessionTask {
     total_spawns: u32,
     next_agent: u32,
     next_turn: u32,
+    /// The seq of the last event persisted to the session log; a turn's
+    /// end stamps it into the agent's engine mark, so a later
+    /// switch-back bridge starts after everything that turn recorded.
+    last_seq: u64,
     /// Agents to consider for a new turn; drained by [`Self::pump`].
     kick: Vec<String>,
     /// A requested credential-profile switch (engine, profile name)
@@ -657,6 +669,7 @@ pub(super) async fn run(seed: SessionSeed) {
             meta, raw_turns, ..
         } => (meta.clone(), meta.state, *raw_turns),
     };
+    let last_seq = initial_seq(&start, &store, &sid).await;
     let mut task = SessionTask {
         sid,
         store,
@@ -679,6 +692,7 @@ pub(super) async fn run(seed: SessionSeed) {
         total_spawns: 0,
         next_agent: 1,
         next_turn,
+        last_seq,
         kick: Vec::new(),
         pending_profile: None,
         broken: false,
@@ -721,6 +735,22 @@ pub(super) async fn run(seed: SessionSeed) {
                     break;
                 }
             }
+        }
+    }
+}
+
+/// The seq the session's event log ends at when its task starts: an
+/// adopted log already carries events, a fresh one is empty. The value
+/// self-corrects at the first append if this read fails.
+async fn initial_seq(start: &Start, store: &Arc<dyn Store>, sid: &str) -> u64 {
+    match start {
+        Start::Fresh { .. } => 0,
+        Start::Adopt { .. } => {
+            let store = Arc::clone(store);
+            let sid = sid.to_owned();
+            tokio::task::spawn_blocking(move || store.last_seq(&sid))
+                .await
+                .map_or(0, |read| read.unwrap_or(0))
         }
     }
 }
@@ -779,6 +809,35 @@ fn attribute(event: Event, agent: &str) -> Event {
         agent.clone_into(slot);
     }
     event
+}
+
+/// Removes the agent's queued-but-unconsumed `agent.input` events from a
+/// carry render slice: an input with no later `turn.started` of the
+/// agent is exactly what the boundary turn is draining into its prompt,
+/// delivered after the replay rather than inside it.
+fn drop_unconsumed_inputs(events: &mut Vec<Event>, agent: &str) {
+    let consumed_until = events
+        .iter()
+        .rposition(|e| matches!(e, Event::TurnStarted(t) if t.agent_id == agent));
+    let mut index = 0usize;
+    events.retain(|e| {
+        let unconsumed = matches!(e, Event::AgentInput(input) if input.agent_id == agent)
+            && consumed_until.is_none_or(|last| index > last);
+        index += 1;
+        !unconsumed
+    });
+}
+
+/// Whether a carry slice holds anything the renderer would show for the
+/// agent - a consumed input, a final text, a tool line. A switch-back
+/// slice without content resumes the stored session untouched.
+fn carry_content(events: &[Event], agent: &str) -> bool {
+    events.iter().any(|e| match e {
+        Event::AgentInput(i) => i.agent_id == agent,
+        Event::AgentText(t) => t.agent_id == agent && t.r#final != Some(false),
+        Event::ToolStarted(t) => t.agent_id == agent,
+        _ => false,
+    })
 }
 
 /// What a turn already announced to the session task, so repeats are
@@ -1213,6 +1272,7 @@ impl SessionTask {
             system_prompt_extra: None,
             token: self.tokens.mint(&self.sid, ROOT_AGENT),
             engine_sessions: BTreeMap::new(),
+            engine_marks: BTreeMap::new(),
             queue: VecDeque::from([prompt.clone()]),
             running: None,
             ctl: None,
@@ -1311,6 +1371,7 @@ impl SessionTask {
                     system_prompt_extra: stored.system_prompt_extra.clone(),
                     token,
                     engine_sessions: stored.engine_sessions.clone(),
+                    engine_marks: stored.engine_marks.clone(),
                     queue: VecDeque::new(),
                     running: None,
                     ctl: None,
@@ -2049,6 +2110,7 @@ impl SessionTask {
             system_prompt_extra: spec.system_prompt_extra,
             token: self.tokens.mint(&self.sid, &id),
             engine_sessions: BTreeMap::new(),
+            engine_marks: BTreeMap::new(),
             queue: VecDeque::from([spec.prompt.clone()]),
             running: None,
             ctl: None,
@@ -3380,6 +3442,19 @@ impl SessionTask {
             }
             (requested, agent.turn_resumed)
         };
+        // The turn's streamed events all preceded this end report, so the
+        // log seq here marks where the turn's engine last ran for the
+        // agent; a later switch-back bridge starts past it. The engine
+        // fields never mutate while a turn runs, so this is the engine
+        // that ran the turn even with a rebind pending. A turn that
+        // never ran delivered nothing to the engine and stamps no mark,
+        // so a retry re-renders the same bridge slice.
+        if !matches!(ended, TurnEnded::NotRun { .. })
+            && let Some(agent) = self.agents.get_mut(id)
+        {
+            let engine = agent.engine_name.clone();
+            agent.engine_marks.insert(engine, self.last_seq);
+        }
         let backstop = self.settle_backstop(id);
         self.emit_turn_end_usage(id).await;
         self.flush_undelivered_step(id).await;
@@ -4045,6 +4120,14 @@ impl SessionTask {
         // to this boundary; rebuild for the new window before steer files
         // are authored against it.
         self.rescale_ladder_if_stale(id);
+        // The engine-switch carry: the first turn on an engine that has
+        // history to inherit gets it as a prompt prefix, sized here at
+        // the boundary where the rebind applied.
+        let carry = self.prepare_carry(id).await;
+        let prompt = match &carry {
+            Some((text, _)) => format!("{text}{BATCH_SEPARATOR}{prompt}"),
+            None => prompt,
+        };
         self.ensure_steer(id).await;
         // A watched turn runs under the engine's driven control surface,
         // which takes no per-invocation settings and reads the
@@ -4125,6 +4208,11 @@ impl SessionTask {
             ctl: ctl_rx,
         };
         self.turns.spawn(run_turn(job));
+        // The delivery record rides immediately before the carrying
+        // turn's turn.started, never throttled, empty elision included.
+        if let Some((_, delivered)) = carry {
+            self.emit(Event::AgentCarry(delivered)).await;
+        }
         // The consume signal: queued agent.input drained into this turn
         // and is being processed.
         self.emit(Event::TurnStarted(TurnStarted {
@@ -4132,6 +4220,112 @@ impl SessionTask {
         }))
         .await;
         self.recompute("turn started").await;
+    }
+
+    /// Decides and renders the engine-switch carry for an agent's next
+    /// turn: a bridge over the events since the current engine last ran
+    /// when its stored native session resumes with interim history to
+    /// hand over, or a full replay of the agent's whole event history
+    /// when it starts a fresh native session on an engine after running
+    /// elsewhere (the lost-session retry included). `None` - no carry,
+    /// no event - for an agent that has only ever run on its current
+    /// engine, for a resume with nothing to bridge, and when the log
+    /// cannot be read: delivery degrades, the turn never fails. The
+    /// budget chain runs here, at the boundary where a rebind applies:
+    /// the session's `carry_budget` fraction of the adapter's
+    /// `usable_window` answer, clamped under the engine's input-channel
+    /// character cap.
+    async fn prepare_carry(&mut self, id: &str) -> Option<(String, AgentCarry)> {
+        let (engine, engine_name, model, stored, mark) = {
+            let agent = self.agents.get(id)?;
+            // Marks record every engine the agent has run on; with no
+            // mark beyond the current engine there was no switch, and
+            // the carry machinery must not even read the log.
+            if !agent.engine_marks.keys().any(|e| e != &agent.engine_name) {
+                return None;
+            }
+            (
+                Arc::clone(&agent.engine),
+                agent.engine_name.clone(),
+                agent.model.clone(),
+                agent.engine_sessions.contains_key(&agent.engine_name),
+                agent.engine_marks.get(&agent.engine_name).copied(),
+            )
+        };
+        let (after, framing) = if stored {
+            // A stored session without a mark predates mark keeping;
+            // resuming it untouched beats bridging it its own history.
+            (mark?, CarryFraming::Bridge)
+        } else {
+            (0, CarryFraming::Replay)
+        };
+        let frames = {
+            let store = Arc::clone(&self.store);
+            let sid = self.sid.clone();
+            tokio::task::spawn_blocking(move || store.events_after(&sid, after)).await
+        };
+        let Ok(Ok(frames)) = frames else {
+            self.emit(Event::Log(Log {
+                level: "warn".to_owned(),
+                message: format!(
+                    "agent {id}: engine-switch carry skipped: the event log could not be read"
+                ),
+            }))
+            .await;
+            return None;
+        };
+        let mut events: Vec<Event> = frames
+            .iter()
+            .filter_map(|f| Event::decode(&f.r#type, &f.data).ok())
+            .collect();
+        // The queue's undrained messages are this very turn's input,
+        // delivered after the replay rather than inside it; their
+        // agent.input events leave the render slice.
+        drop_unconsumed_inputs(&mut events, id);
+        if framing == CarryFraming::Bridge && !carry_content(&events, id) {
+            return None;
+        }
+        let profile = self
+            .meta
+            .config
+            .profiles
+            .get(&engine_name)
+            .and_then(|name| profiles::profile(&self.manager.state_dir, &engine_name, name).ok());
+        let usable = match &profile {
+            Some(profile) => engine.usable_window(&model, profile).await,
+            None => None,
+        };
+        let budget = carry::budget(self.carry_fraction(), usable);
+        // A render fitting floor(cap / BYTES_PER_TOKEN) tokens charges
+        // at most cap bytes, and UTF-8 bytes bound characters, so the
+        // engine's per-input cap holds whatever the token budget allows.
+        let budget_tokens = match engine.input_char_cap() {
+            Some(cap) => budget.budget_tokens.min(cap / carry::BYTES_PER_TOKEN),
+            None => budget.budget_tokens,
+        };
+        let rendered = carry::render(&events, id, budget_tokens, framing);
+        Some((
+            rendered.text,
+            AgentCarry {
+                agent_id: id.to_owned(),
+                engine: engine_name,
+                tokens: rendered.tokens,
+                budget: budget_tokens,
+                window: budget.window,
+                fallback: budget.fallback,
+                elision: rendered.elision.into(),
+            },
+        ))
+    }
+
+    /// The session's `carry_budget` policy fraction, defaulted when no
+    /// policies were set.
+    fn carry_fraction(&self) -> f64 {
+        self.meta
+            .config
+            .policies
+            .as_ref()
+            .map_or_else(|| Policies::default().carry_budget, |p| p.carry_budget)
     }
 
     /// Builds an agent's next turn: the spec with its remaining
@@ -4417,7 +4611,10 @@ impl SessionTask {
         let store = Arc::clone(&self.store);
         let sid = self.sid.clone();
         match tokio::task::spawn_blocking(move || store.append_event(&sid, &event)).await {
-            Ok(Ok(frame)) => self.hub.publish(&frame),
+            Ok(Ok(frame)) => {
+                self.last_seq = frame.seq;
+                self.hub.publish(&frame);
+            }
             Ok(Err(e)) => {
                 tracing::warn!(sid = %self.sid, error = %e, "event append failed; emission stops");
                 self.go_broken("event append failed".to_owned()).await;
@@ -4483,6 +4680,7 @@ impl SessionTask {
                         depth: a.depth,
                         status: a.finished,
                         engine_sessions: a.engine_sessions.clone(),
+                        engine_marks: a.engine_marks.clone(),
                         pending_rebind: a.rebind.as_ref().map(|r| PendingRebind {
                             engine: r.engine_name.clone(),
                             model: r.model.clone(),

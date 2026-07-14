@@ -13,6 +13,7 @@ wire_enum! {
         "agent.model" => AgentModel(AgentModel),
         "agent.engine" => AgentEngine(AgentEngine),
         "turn.started" => TurnStarted(TurnStarted),
+        "agent.carry" => AgentCarry(AgentCarry),
         "turn.interrupted" => TurnInterrupted(TurnInterrupted),
         "agent.text" => AgentText(AgentText),
         "agent.reasoning" => AgentReasoning(AgentReasoning),
@@ -123,6 +124,75 @@ pub struct AgentEngine {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnStarted {
     pub agent_id: String,
+}
+
+/// An engine-switch carry replay was delivered as the prompt prefix of
+/// an agent's turn: exactly one per delivered replay, emitted
+/// immediately before that turn's [`TurnStarted`], never throttled, and
+/// fired even when the elision is empty. A switch-back that resumes the
+/// stored session untouched delivers no replay and no event. The replay
+/// text itself rides the prompt only; re-rendering these figures over
+/// the same log reconstructs it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCarry {
+    pub agent_id: String,
+    /// The engine the replay was delivered to.
+    pub engine: String,
+    /// The rendered replay's token charge.
+    pub tokens: u64,
+    /// The token budget the render fit, after any input-channel clamp.
+    pub budget: u64,
+    /// The usable-window figure the budget keyed off, in tokens.
+    pub window: u64,
+    /// The window is the assumed 128,000-token fallback, not an adapter
+    /// report.
+    pub fallback: bool,
+    /// What the render elided; empty when everything fit.
+    pub elision: CarryElision,
+}
+
+/// The elision accounting of one delivered carry replay: what each
+/// degradation tier cut.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarryElision {
+    /// Messages over the per-message cap in the delivered render.
+    #[serde(default)]
+    pub messages_trimmed: u64,
+    /// Bytes cut from those messages.
+    #[serde(default)]
+    pub trimmed_bytes: u64,
+    /// Tool lines dropped from turns older than the recent tail.
+    #[serde(default)]
+    pub old_tool_lines_dropped: u64,
+    /// Bytes of those tool lines.
+    #[serde(default)]
+    pub old_tool_line_bytes: u64,
+    /// Turns older than the tail that lost assistant text when
+    /// collapsed to their input lines.
+    #[serde(default)]
+    pub turns_collapsed: u64,
+    /// Bytes of the assistant text those turns lost.
+    #[serde(default)]
+    pub collapsed_bytes: u64,
+    /// Collapsed input lines dropped oldest-first past the tiers.
+    #[serde(default)]
+    pub inputs_dropped: u64,
+    /// Bytes of those input lines.
+    #[serde(default)]
+    pub input_bytes: u64,
+    /// Tail tool lines dropped oldest-first past the tiers.
+    #[serde(default)]
+    pub tail_tool_lines_dropped: u64,
+    /// Bytes of those tool lines.
+    #[serde(default)]
+    pub tail_tool_line_bytes: u64,
+    /// Times the per-message cap halved in the terminal tier.
+    #[serde(default)]
+    pub cap_halvings: u32,
+    /// The budget sat beneath the structural floor; the floor was
+    /// delivered anyway.
+    #[serde(default)]
+    pub floor_overrun: bool,
 }
 
 /// An operator interrupt cancelled an agent's running turn; the agent

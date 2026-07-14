@@ -121,6 +121,14 @@ pub trait Engine: Send + Sync {
         self.context_window(model)
     }
 
+    /// The engine's cap on a single input's size, in characters, when
+    /// its CLI rejects oversized inputs regardless of token counts.
+    /// Binds independently of the token budget on the carry delivery
+    /// path; `None` means no per-input cap.
+    fn input_char_cap(&self) -> Option<u64> {
+        None
+    }
+
     /// The per-agent files a context-budget ladder needs in the session
     /// run dir, for engines steered mid-turn through them. `None` means
     /// the engine has no mid-turn channel and escalation messages queue

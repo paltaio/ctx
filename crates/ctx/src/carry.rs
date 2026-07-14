@@ -81,8 +81,11 @@ fn scale(window: u64, fraction: f64) -> u64 {
     }
 }
 
-/// Rendered UTF-8 bytes charged per token.
-const BYTES_PER_TOKEN: u64 = 3;
+/// Rendered UTF-8 bytes charged per token. Callers clamping under an
+/// engine's input-channel character cap divide the cap by this: a
+/// render fitting floor(cap / [`BYTES_PER_TOKEN`]) tokens charges at
+/// most cap bytes, and UTF-8 bytes bound characters.
+pub const BYTES_PER_TOKEN: u64 = 3;
 
 /// The per-message cap is the budget divided by this.
 const CAP_DIVISOR: u64 = 8;
@@ -138,7 +141,8 @@ impl CarryFraming {
     }
 }
 
-/// What each degradation tier elided, for the caller's `log` event.
+/// What each degradation tier elided, for the delivery's `agent.carry`
+/// event.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CarryElision {
     /// Messages over the per-message cap in the delivered render.
@@ -167,6 +171,30 @@ pub struct CarryElision {
     /// The budget sat beneath the structural floor; the floor was
     /// delivered anyway.
     pub floor_overrun: bool,
+}
+
+impl From<CarryElision> for crate::wire::CarryElision {
+    fn from(e: CarryElision) -> Self {
+        Self {
+            messages_trimmed: count(e.messages_trimmed),
+            trimmed_bytes: e.trimmed_bytes,
+            old_tool_lines_dropped: count(e.old_tool_lines_dropped),
+            old_tool_line_bytes: e.old_tool_line_bytes,
+            turns_collapsed: count(e.turns_collapsed),
+            collapsed_bytes: e.collapsed_bytes,
+            inputs_dropped: count(e.inputs_dropped),
+            input_bytes: e.input_bytes,
+            tail_tool_lines_dropped: count(e.tail_tool_lines_dropped),
+            tail_tool_line_bytes: e.tail_tool_line_bytes,
+            cap_halvings: e.cap_halvings,
+            floor_overrun: e.floor_overrun,
+        }
+    }
+}
+
+/// A usize count as the wire carries it.
+fn count(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
 }
 
 /// A rendered replay and the accounting of what it elided.
