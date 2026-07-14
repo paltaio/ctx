@@ -145,7 +145,8 @@ pub struct SessionSend {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Rebinds the target agent's engine at the same boundary, running
-    /// the send's model, the agent's current model when the engine is
+    /// the send's model, the agent's current model when the effective
+    /// engine (a pending rebind's target, else the actual one) is
     /// unchanged, else the target engine's default. Omitting it keeps
     /// the agent's current engine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -166,7 +167,8 @@ pub struct SessionRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Rebinds the target agent's engine at the same boundary, running
-    /// the run's model, the agent's current model when the engine is
+    /// the run's model, the agent's current model when the effective
+    /// engine (a pending rebind's target, else the actual one) is
     /// unchanged, else the target engine's default; one rebind per
     /// accepted request, an empty batch carrying it still records and
     /// applies. Omitting it keeps the agent's current engine.

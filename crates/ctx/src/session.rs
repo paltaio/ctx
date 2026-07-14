@@ -873,7 +873,8 @@ impl SessionManager {
     /// input of a resume turn on its stored engine session. With
     /// `model`, the target agent's model is rebound at that boundary;
     /// with `engine`, its engine is, running the send's model, the
-    /// agent's current model when the engine is unchanged, else the
+    /// agent's current model when the effective engine (a pending
+    /// rebind's target, else the actual one) is unchanged, else the
     /// target engine's default. With `reopen`, a send to the root agent
     /// reopens a completed or failed session; reopening belongs to wire
     /// callers, so harness sends pass false and are refused on a

@@ -1049,7 +1049,8 @@ impl Session {
 
     /// Like [`Session::send`], with an engine rebind: the root agent
     /// switches to `engine` at its next turn boundary, running `model`
-    /// when given, its current model when the engine is unchanged, else
+    /// when given, its current model when the effective engine (a
+    /// pending rebind's target, else the actual one) is unchanged, else
     /// the engine's default model, so the queued message runs on it.
     ///
     /// # Errors
