@@ -71,7 +71,7 @@ function QuestionCard({ sid, item }: { sid: string; item: Extract<Item, { kind: 
 
   const submitMulti = () => {
     const values = [...picked];
-    if (item.allowOther && other.trim()) values.push(other.trim());
+    if (other.trim()) values.push(other.trim());
     send(values);
   };
 
@@ -83,6 +83,9 @@ function QuestionCard({ sid, item }: { sid: string; item: Extract<Item, { kind: 
   };
 
   const disabled = item.answered || busy;
+  // A question without options can only be answered as text, whatever
+  // allow_other says: the operator must always have a way to reply.
+  const freeText = item.allowOther || !item.options;
   return (
     <div class={`ask-card${item.answered ? " ask-done" : ""}`} role="group" aria-label="question from agent">
       <div class="ask-head">
@@ -124,7 +127,7 @@ function QuestionCard({ sid, item }: { sid: string; item: Extract<Item, { kind: 
           ))}
         </div>
       )}
-      {item.allowOther && !item.answered && (
+      {freeText && !item.answered && (
         <div class="ask-other">
           <input
             class="input mono"
@@ -138,7 +141,7 @@ function QuestionCard({ sid, item }: { sid: string; item: Extract<Item, { kind: 
           />
         </div>
       )}
-      {!item.answered && (item.multi || item.allowOther) && (
+      {!item.answered && (item.multi || freeText) && (
         <div class="ask-actions">
           <button
             class="btn btn-primary btn-sm"
