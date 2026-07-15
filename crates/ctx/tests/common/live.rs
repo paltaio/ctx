@@ -25,7 +25,7 @@ use ctx::engine::{Engine, ExecSpec, TurnOutcome, TurnSpec};
 use ctx::image::cache::{CLAUDE_PIN, CODEX_PIN};
 use ctx::image::{BuildRequest, ImageBuilder};
 use ctx::profiles;
-use ctx::sandbox::{DockerDriver, SandboxDriver, SandboxId, SandboxSpec};
+use ctx::sandbox::{DeploymentScope, DockerDriver, SandboxDriver, SandboxId, SandboxSpec};
 use ctx::session::{ProcessError, ProcessRunner, RunningProcess};
 use ctx::store::{FsStore, SessionMeta, Store};
 use ctx::wire::{Event, EventFrame, SessionCreate, SessionState};
@@ -303,6 +303,7 @@ pub(crate) async fn create_sandbox(
     profile_map: &BTreeMap<String, String>,
 ) -> SandboxId {
     let mut spec = SandboxSpec::new(TEST_TAG, sid, "test-state");
+    spec.state_dir_digest = DeploymentScope::resolve(state).digest;
     spec.extra_labels
         .push(("ctx.test".to_owned(), "1".to_owned()));
     spec.mounts =

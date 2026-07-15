@@ -709,11 +709,13 @@ impl SessionManager {
         }
     }
 
-    /// Reconciles the driver's `ctx.session`-labeled containers against
-    /// the store: a stored session that was live when its daemon died is
-    /// marked `orphaned` (emitting `session.state`), and every match is
-    /// bound in the registry for quiesce, resume, and reaping. Nothing is
-    /// destroyed. Returns the sids marked orphaned by this pass.
+    /// Reconciles this deployment's `ctx.session`-labeled containers
+    /// (the registry's discovery is scoped by the `ctx.state_dir` label)
+    /// against the store: a stored session that was live when its daemon
+    /// died is marked `orphaned` (emitting `session.state`), and every
+    /// match is bound in the registry for quiesce, resume, and reaping.
+    /// Nothing is destroyed. Returns the sids marked orphaned by this
+    /// pass.
     ///
     /// # Errors
     ///

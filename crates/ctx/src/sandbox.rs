@@ -21,6 +21,53 @@ pub const SESSION_LABEL: &str = "ctx.session";
 /// The container label carrying the sandbox-relevant config hash.
 pub const STATE_LABEL: &str = "ctx.state";
 
+/// The container label carrying the owning deployment's state-dir
+/// digest.
+pub const STATE_DIR_LABEL: &str = "ctx.state_dir";
+
+/// The first 12 lowercase hex characters of the SHA-256 of `bytes`.
+pub(crate) fn digest12(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut hex = String::with_capacity(12);
+    for b in &digest.as_ref()[..6] {
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+/// One deployment's discovery scope: the state dir it owns and the
+/// digest of that path, stamped on every container the deployment
+/// creates and matched against the `ctx.state_dir` label so no list or
+/// destroy path touches another deployment's containers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeploymentScope {
+    /// The canonicalized state-dir path.
+    pub state_dir: PathBuf,
+    /// The first 12 lowercase hex characters of the SHA-256 of the
+    /// canonicalized path's bytes: the `ctx.state_dir` label value.
+    pub digest: String,
+}
+
+impl DeploymentScope {
+    /// Resolves the scope of the deployment owning `state_dir`. The path
+    /// is canonicalized (falling back to lexical absolutization while the
+    /// directory does not exist yet), so the digest is stable across
+    /// symlinked spellings of the same directory. Blocking; call off the
+    /// runtime.
+    pub fn resolve(state_dir: &Path) -> Self {
+        let canonical = std::fs::canonicalize(state_dir)
+            .or_else(|_| std::path::absolute(state_dir))
+            .unwrap_or_else(|_| state_dir.to_owned());
+        // Components-normalize so a trailing separator never changes the
+        // digest.
+        let state_dir: PathBuf = canonical.components().collect();
+        let digest = digest12(state_dir.as_os_str().as_encoded_bytes());
+        Self { state_dir, digest }
+    }
+}
+
 /// The non-root uid every sandbox process runs as.
 pub const SANDBOX_UID: u32 = 1000;
 
@@ -95,6 +142,10 @@ pub struct SandboxSpec {
     pub session: String,
     /// The sandbox-relevant config hash, stamped as the `ctx.state` label.
     pub state_hash: String,
+    /// The owning deployment's state-dir digest, stamped as the
+    /// `ctx.state_dir` label. Every container ctx creates carries it;
+    /// empty stamps none.
+    pub state_dir_digest: String,
     /// The container's pid 1.
     pub command: Vec<String>,
     pub mounts: Vec<BindMount>,
@@ -116,6 +167,7 @@ impl SandboxSpec {
             image: image.into(),
             session: session.into(),
             state_hash: state_hash.into(),
+            state_dir_digest: String::new(),
             command: vec!["ctx-shim".to_owned(), "init".to_owned()],
             mounts: Vec::new(),
             memory_mib: 2048,
@@ -131,6 +183,10 @@ pub struct SandboxInfo {
     pub id: SandboxId,
     /// The `ctx.session` label value.
     pub session: Option<String>,
+    /// The `ctx.state_dir` label value; a pre-scheme container has none.
+    pub state_dir: Option<String>,
+    /// The container's bind-mount host source paths.
+    pub mounts: Vec<PathBuf>,
     pub running: bool,
 }
 
@@ -161,13 +217,14 @@ pub trait SandboxDriver: Send + Sync {
     /// Returns an error when removal fails.
     async fn destroy(&self, id: &SandboxId) -> Result<(), SandboxError>;
 
-    /// The containers matching a label filter (e.g. `ctx.session=abc`),
-    /// running or exited.
+    /// The containers matching every label filter, running or exited.
+    /// Each filter is a key-presence (`ctx.session`) or key=value
+    /// (`ctx.session=abc`) term; a container must match all of them.
     ///
     /// # Errors
     ///
     /// Returns an error when the daemon cannot be queried.
-    async fn list(&self, label_filter: &str) -> Result<Vec<SandboxInfo>, SandboxError>;
+    async fn list(&self, label_filters: &[String]) -> Result<Vec<SandboxInfo>, SandboxError>;
 }
 
 /// One live exec: streamed output, an exit code, and escalating kill.
@@ -236,5 +293,39 @@ impl DriverSandbox {
 impl engine::Sandbox for DriverSandbox {
     async fn exec(&self, spec: &ExecSpec) -> Result<Box<dyn ExecHandle>, SandboxError> {
         self.driver.exec(&self.id, spec).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DeploymentScope;
+
+    #[test]
+    fn the_state_dir_digest_is_stable_and_distinguishes_paths() {
+        let a = tempfile::tempdir().expect("tempdir");
+        let b = tempfile::tempdir().expect("tempdir");
+        let scope = DeploymentScope::resolve(a.path());
+        assert_eq!(scope.digest.len(), 12);
+        assert!(
+            scope
+                .digest
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "not lowercase hex: {}",
+            scope.digest
+        );
+        assert_eq!(scope, DeploymentScope::resolve(a.path()));
+        assert_ne!(scope.digest, DeploymentScope::resolve(b.path()).digest);
+    }
+
+    #[test]
+    fn a_trailing_separator_does_not_change_the_digest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut trailing = dir.path().as_os_str().to_owned();
+        trailing.push("/");
+        assert_eq!(
+            DeploymentScope::resolve(dir.path()).digest,
+            DeploymentScope::resolve(trailing.as_ref()).digest
+        );
     }
 }

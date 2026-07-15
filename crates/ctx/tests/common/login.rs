@@ -9,7 +9,7 @@ use std::time::Duration;
 use ctx::egress::proxy::EgressProxy;
 use ctx::engine::{LoginEnv, LoginInputs, LoginPromptDetail, LoginSink};
 use ctx::image::cache::BinaryCache;
-use ctx::sandbox::SandboxDriver;
+use ctx::sandbox::{DeploymentScope, SandboxDriver};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -25,6 +25,7 @@ pub(crate) fn login_env(driver: Arc<dyn SandboxDriver>, state: &Path) -> LoginEn
         version: "0".to_owned(),
         proxy: Arc::new(EgressProxy::new()),
         state_dir: state.to_owned(),
+        state_dir_digest: DeploymentScope::resolve(state).digest,
     }
 }
 

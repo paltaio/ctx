@@ -518,6 +518,9 @@ pub struct LoginEnv {
     pub proxy: Arc<EgressProxy>,
     /// The state directory per-flow run dirs are created under.
     pub state_dir: PathBuf,
+    /// The owning deployment's state-dir digest, stamped on the flow's
+    /// disposable sandbox as the `ctx.state_dir` label.
+    pub state_dir_digest: String,
 }
 
 impl fmt::Debug for LoginEnv {
@@ -575,6 +578,7 @@ pub(crate) async fn run_login_scaffold(
                 .await
                 .map_err(|e| failed(error_chain(&e)))?;
             let mut spec = SandboxSpec::new(&env.image, &flow, "login");
+            spec.state_dir_digest = env.state_dir_digest.clone();
             spec.memory_mib = 512;
             spec.extra_labels
                 .push(("ctx.login".to_owned(), engine.to_owned()));

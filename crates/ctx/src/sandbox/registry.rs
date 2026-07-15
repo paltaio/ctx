@@ -9,8 +9,9 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::engine::ExecSpec;
+use crate::store::SESSIONS_DIR;
 
-use super::{SESSION_LABEL, SandboxDriver, SandboxError, SandboxId, SandboxInfo};
+use super::{DeploymentScope, SESSION_LABEL, SandboxDriver, SandboxError, SandboxId, SandboxInfo};
 
 /// Creates a session's sandbox on demand: the lazy-recreation seam. The
 /// registry calls it when a turn needs a container and none is bound -
@@ -43,6 +44,7 @@ exit 0"#;
 /// Binds sessions to their sandbox containers over one driver.
 pub struct SandboxRegistry {
     driver: Arc<dyn SandboxDriver>,
+    scope: DeploymentScope,
     bindings: Mutex<HashMap<String, SandboxId>>,
     provisioner: Mutex<Option<SandboxProvisioner>>,
     /// Per-session provisioning gates. Two concurrent turns of one
@@ -53,15 +55,21 @@ pub struct SandboxRegistry {
 }
 
 impl SandboxRegistry {
-    /// Builds a registry over a driver, with no bindings and no
-    /// provisioner.
-    pub fn new(driver: Arc<dyn SandboxDriver>) -> Self {
+    /// Builds a registry over a driver, scoped to one deployment, with
+    /// no bindings and no provisioner.
+    pub fn new(driver: Arc<dyn SandboxDriver>, scope: DeploymentScope) -> Self {
         Self {
             driver,
+            scope,
             bindings: Mutex::new(HashMap::new()),
             provisioner: Mutex::new(None),
             provision_gates: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The deployment scope discovery is confined to.
+    pub fn scope(&self) -> &DeploymentScope {
+        &self.scope
     }
 
     /// Installs the provisioner missing bindings are created through.
@@ -90,13 +98,55 @@ impl SandboxRegistry {
             .collect()
     }
 
-    /// The driver's containers labeled `ctx.session`, running or exited.
+    /// This deployment's containers labeled `ctx.session`, running or
+    /// exited: those stamped with this deployment's `ctx.state_dir`
+    /// digest, plus pre-scheme containers (no `ctx.state_dir` label)
+    /// whose bind mounts prove ownership - at least one host source
+    /// canonicalizes into `<state>/sessions/<sid>/`. A pre-scheme match
+    /// is this deployment's only if the store also holds its session id,
+    /// which stays the caller's check; another deployment's container is
+    /// never returned.
     ///
     /// # Errors
     ///
     /// Returns an error when the daemon cannot be queried.
     pub async fn discover(&self) -> Result<Vec<SandboxInfo>, SandboxError> {
-        self.driver.list(SESSION_LABEL).await
+        let mut owned = Vec::new();
+        for info in self.driver.list(&[SESSION_LABEL.to_owned()]).await? {
+            if self.owns(&info).await {
+                owned.push(info);
+            }
+        }
+        Ok(owned)
+    }
+
+    /// Whether a listed container belongs to this deployment: its
+    /// `ctx.state_dir` label carries this scope's digest, or it predates
+    /// the label and mounts this deployment's session directory.
+    async fn owns(&self, info: &SandboxInfo) -> bool {
+        let Some(digest) = &info.state_dir else {
+            return self.mounts_own_session(info).await;
+        };
+        *digest == self.scope.digest
+    }
+
+    /// The pre-scheme ownership proof: some bind-mount host source
+    /// canonicalizes under `<state>/sessions/<sid>/`. Mounts are ground
+    /// truth - a foreign deployment's session mounts cannot point into
+    /// this state dir. A source that no longer resolves proves nothing.
+    async fn mounts_own_session(&self, info: &SandboxInfo) -> bool {
+        let Some(sid) = &info.session else {
+            return false;
+        };
+        let session_dir = self.scope.state_dir.join(SESSIONS_DIR).join(sid);
+        for mount in &info.mounts {
+            if let Ok(source) = tokio::fs::canonicalize(mount).await
+                && source.starts_with(&session_dir)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// The session's bound container, provisioning one when none is

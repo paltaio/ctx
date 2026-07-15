@@ -239,7 +239,10 @@ async fn list_by_label_sees_the_sandbox_until_it_is_destroyed() {
         .expect("the sandbox should create and start");
 
     let result = AssertUnwindSafe(async {
-        let infos = driver.list(&filter).await.expect("list should succeed");
+        let infos = driver
+            .list(std::slice::from_ref(&filter))
+            .await
+            .expect("list should succeed");
         assert_eq!(infos.len(), 1);
         assert_eq!(infos[0].id, id);
         assert_eq!(infos[0].session.as_deref(), Some(sid.as_str()));
@@ -254,7 +257,10 @@ async fn list_by_label_sees_the_sandbox_until_it_is_destroyed() {
     }
     destroyed.expect("the sandbox should be destroyed");
 
-    let infos = driver.list(&filter).await.expect("list should succeed");
+    let infos = driver
+        .list(std::slice::from_ref(&filter))
+        .await
+        .expect("list should succeed");
     assert!(
         infos.is_empty(),
         "a destroyed sandbox should leave no labeled container"

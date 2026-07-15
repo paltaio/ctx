@@ -36,7 +36,7 @@ use ctx::engine::codex::CodexEngine;
 use ctx::engine::{AuthStatus, Engine, EngineError, LoginCtx, LoginEnv, LoginInputs, LoginSink};
 use ctx::image::cache::{BinaryCache, CLAUDE_PIN, CODEX_PIN};
 use ctx::profiles;
-use ctx::sandbox::{DockerDriver, SandboxDriver};
+use ctx::sandbox::{DeploymentScope, DockerDriver, STATE_DIR_LABEL, SandboxDriver};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -83,6 +83,7 @@ async fn a_live_login_prompts_a_claude_url_and_cancel_removes_the_sandbox() {
         version: CLAUDE_PIN.to_owned(),
         proxy: Arc::clone(&proxy),
         state_dir: state.path().to_owned(),
+        state_dir_digest: DeploymentScope::resolve(state.path()).digest,
     });
 
     let (prompt_tx, mut prompts) = mpsc::channel(4);
@@ -111,7 +112,14 @@ async fn a_live_login_prompts_a_claude_url_and_cancel_removes_the_sandbox() {
     let result = timeout(WAIT, task).await.expect("timely teardown").unwrap();
     assert!(result.is_err(), "a cancelled login does not succeed");
 
-    let leftovers = driver.list("ctx.login=claude").await.unwrap();
+    let digest = DeploymentScope::resolve(state.path()).digest;
+    let leftovers = driver
+        .list(&[
+            "ctx.login=claude".to_owned(),
+            format!("{STATE_DIR_LABEL}={digest}"),
+        ])
+        .await
+        .unwrap();
     assert!(
         leftovers.is_empty(),
         "login sandboxes leaked: {leftovers:?}"
@@ -139,6 +147,7 @@ async fn c_live_claude_rejected_code_fails_the_login_without_credentials() {
         version: CLAUDE_PIN.to_owned(),
         proxy: Arc::clone(&proxy),
         state_dir: state.path().to_owned(),
+        state_dir_digest: DeploymentScope::resolve(state.path()).digest,
     });
 
     let (prompt_tx, mut prompts) = mpsc::channel(4);
@@ -197,7 +206,14 @@ async fn c_live_claude_rejected_code_fails_the_login_without_credentials() {
         "the profile stays unauthenticated"
     );
 
-    let leftovers = driver.list("ctx.login=claude").await.unwrap();
+    let digest = DeploymentScope::resolve(state.path()).digest;
+    let leftovers = driver
+        .list(&[
+            "ctx.login=claude".to_owned(),
+            format!("{STATE_DIR_LABEL}={digest}"),
+        ])
+        .await
+        .unwrap();
     assert!(
         leftovers.is_empty(),
         "login sandboxes leaked: {leftovers:?}"
@@ -225,6 +241,7 @@ async fn b_live_codex_device_auth_completes_and_authenticates() {
         version: CODEX_PIN.to_owned(),
         proxy: Arc::clone(&proxy),
         state_dir: state.path().to_owned(),
+        state_dir_digest: DeploymentScope::resolve(state.path()).digest,
     });
 
     let (prompt_tx, mut prompts) = mpsc::channel(4);
@@ -278,7 +295,14 @@ async fn b_live_codex_device_auth_completes_and_authenticates() {
         "auth.json is owner-only"
     );
 
-    let leftovers = driver.list("ctx.login=codex").await.unwrap();
+    let digest = DeploymentScope::resolve(state.path()).digest;
+    let leftovers = driver
+        .list(&[
+            "ctx.login=codex".to_owned(),
+            format!("{STATE_DIR_LABEL}={digest}"),
+        ])
+        .await
+        .unwrap();
     assert!(
         leftovers.is_empty(),
         "login sandboxes leaked: {leftovers:?}"

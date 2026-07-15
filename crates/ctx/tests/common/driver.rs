@@ -184,7 +184,7 @@ impl SandboxDriver for FakeDriver {
         Ok(())
     }
 
-    async fn list(&self, _label_filter: &str) -> Result<Vec<SandboxInfo>, SandboxError> {
+    async fn list(&self, _label_filters: &[String]) -> Result<Vec<SandboxInfo>, SandboxError> {
         Ok(self.listing.lock().unwrap().clone())
     }
 }

@@ -2,6 +2,7 @@
 //! names, defaulting to the local socket.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -20,8 +21,8 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep};
 
 use super::{
-    ExecChunk, ExecHandle, ExecStream, SANDBOX_UID, SESSION_LABEL, STATE_LABEL, SandboxDriver,
-    SandboxError, SandboxId, SandboxInfo, SandboxSpec,
+    ExecChunk, ExecHandle, ExecStream, SANDBOX_UID, SESSION_LABEL, STATE_DIR_LABEL, STATE_LABEL,
+    SandboxDriver, SandboxError, SandboxId, SandboxInfo, SandboxSpec,
 };
 use crate::engine::ExecSpec;
 
@@ -149,8 +150,9 @@ impl SandboxDriver for DockerDriver {
         Ok(())
     }
 
-    async fn list(&self, label_filter: &str) -> Result<Vec<SandboxInfo>, SandboxError> {
-        let filters = HashMap::from([("label", vec![label_filter])]);
+    async fn list(&self, label_filters: &[String]) -> Result<Vec<SandboxInfo>, SandboxError> {
+        let terms: Vec<&str> = label_filters.iter().map(String::as_str).collect();
+        let filters = HashMap::from([("label", terms)]);
         let options = ListContainersOptionsBuilder::default()
             .all(true)
             .filters(&filters)
@@ -160,12 +162,23 @@ impl SandboxDriver for DockerDriver {
             .into_iter()
             .filter_map(|summary| {
                 let id = summary.id?;
-                Some(SandboxInfo {
-                    id: SandboxId::new(id),
-                    session: summary
+                let label = |key: &str| {
+                    summary
                         .labels
                         .as_ref()
-                        .and_then(|labels| labels.get(SESSION_LABEL).cloned()),
+                        .and_then(|labels| labels.get(key).cloned())
+                };
+                Some(SandboxInfo {
+                    id: SandboxId::new(id),
+                    session: label(SESSION_LABEL),
+                    state_dir: label(STATE_DIR_LABEL),
+                    mounts: summary
+                        .mounts
+                        .iter()
+                        .flatten()
+                        .filter(|m| m.typ.as_deref() == Some("bind"))
+                        .filter_map(|m| m.source.as_deref().map(PathBuf::from))
+                        .collect(),
                     running: summary.state == Some(ContainerSummaryStateEnum::RUNNING),
                 })
             })
@@ -179,6 +192,9 @@ fn container_body(spec: &SandboxSpec) -> ContainerCreateBody {
         (SESSION_LABEL.to_owned(), spec.session.clone()),
         (STATE_LABEL.to_owned(), spec.state_hash.clone()),
     ]);
+    if !spec.state_dir_digest.is_empty() {
+        labels.insert(STATE_DIR_LABEL.to_owned(), spec.state_dir_digest.clone());
+    }
     labels.extend(spec.extra_labels.iter().cloned());
     let binds = spec
         .mounts
@@ -419,13 +435,18 @@ mod tests {
     }
 
     #[test]
-    fn labels_carry_session_state_and_extras() {
+    fn labels_carry_session_state_deployment_and_extras() {
         let mut s = spec();
+        s.state_dir_digest = "0011aabbccdd".to_owned();
         s.extra_labels.push(("ctx.test".to_owned(), "1".to_owned()));
         let body = container_body(&s);
         let labels = body.labels.expect("labels should be set");
         assert_eq!(labels.get("ctx.session").map(String::as_str), Some("s-42"));
         assert_eq!(labels.get("ctx.state").map(String::as_str), Some("hash-7"));
+        assert_eq!(
+            labels.get("ctx.state_dir").map(String::as_str),
+            Some("0011aabbccdd")
+        );
         assert_eq!(labels.get("ctx.test").map(String::as_str), Some("1"));
     }
 

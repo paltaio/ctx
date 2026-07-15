@@ -5,11 +5,14 @@
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ctx::config::Config;
-use ctx::sandbox::{SandboxDriver, SandboxId, SandboxInfo, SandboxRegistry, SandboxSpec};
+use ctx::sandbox::{
+    DeploymentScope, SandboxDriver, SandboxId, SandboxInfo, SandboxRegistry, SandboxSpec,
+};
 use ctx::server::EventHub;
 use ctx::session::{
     IdleReaper, LocalProcessRunner, ManagerConfig, ReaperConfig, SessionError, SessionManager,
@@ -62,12 +65,35 @@ fn stored_meta(state: SessionState, engine_session: Option<&str>) -> SessionMeta
     }
 }
 
-fn labeled(container: &str, session: Option<&str>) -> SandboxInfo {
+/// A container stamped with a deployment's `ctx.state_dir` digest.
+fn labeled(container: &str, session: Option<&str>, digest: &str) -> SandboxInfo {
     SandboxInfo {
         id: SandboxId::new(container),
         session: session.map(str::to_owned),
+        state_dir: Some(digest.to_owned()),
+        mounts: Vec::new(),
         running: true,
     }
+}
+
+/// A pre-scheme container: no `ctx.state_dir` label, only its bind-mount
+/// host sources to prove ownership.
+fn pre_scheme(container: &str, session: &str, mounts: &[&Path]) -> SandboxInfo {
+    SandboxInfo {
+        id: SandboxId::new(container),
+        session: Some(session.to_owned()),
+        state_dir: None,
+        mounts: mounts.iter().map(|p| p.to_path_buf()).collect(),
+        running: true,
+    }
+}
+
+/// A registry scoped to the deployment owning `state_dir`.
+fn registry_for(driver: &Arc<FakeDriver>, state_dir: &Path) -> Arc<SandboxRegistry> {
+    Arc::new(SandboxRegistry::new(
+        Arc::clone(driver) as _,
+        DeploymentScope::resolve(state_dir),
+    ))
 }
 
 #[tokio::test]
@@ -82,13 +108,14 @@ async fn reconcile_marks_live_stored_sessions_orphaned() {
         .unwrap();
 
     let driver = Arc::new(FakeDriver::new());
+    let digest = DeploymentScope::resolve(dir.path()).digest;
     *driver.listing.lock().unwrap() = vec![
-        labeled("c-run", Some("s-run")),
-        labeled("c-susp", Some("s-susp")),
-        labeled("c-ghost", Some("s-ghost")),
-        labeled("c-bare", None),
+        labeled("c-run", Some("s-run"), &digest),
+        labeled("c-susp", Some("s-susp"), &digest),
+        labeled("c-ghost", Some("s-ghost"), &digest),
+        labeled("c-bare", None, &digest),
     ];
-    let registry = SandboxRegistry::new(Arc::clone(&driver) as _);
+    let registry = registry_for(&driver, dir.path());
     let manager = SessionManager::new(
         Arc::clone(&store) as Arc<dyn Store>,
         Arc::new(EventHub::default()),
@@ -141,8 +168,9 @@ async fn resuming_an_orphaned_session_quiesces_the_container_first() {
         .unwrap();
 
     let driver = Arc::new(FakeDriver::new());
-    *driver.listing.lock().unwrap() = vec![labeled("c1", Some("s-orph"))];
-    let registry = Arc::new(SandboxRegistry::new(Arc::clone(&driver) as _));
+    let digest = DeploymentScope::resolve(dir.path()).digest;
+    *driver.listing.lock().unwrap() = vec![labeled("c1", Some("s-orph"), &digest)];
+    let registry = registry_for(&driver, dir.path());
     let engine = ScriptEngine::new(&[lines(&[final_line("resumed fine"), EXIT_OK.to_owned()])]);
     let manager = SessionManager::new(
         Arc::clone(&store) as Arc<dyn Store>,
@@ -225,8 +253,9 @@ async fn adoption_restores_every_engines_stored_session_id() {
     store.create_session("s-orph", &meta).unwrap();
 
     let driver = Arc::new(FakeDriver::new());
-    *driver.listing.lock().unwrap() = vec![labeled("c1", Some("s-orph"))];
-    let registry = Arc::new(SandboxRegistry::new(Arc::clone(&driver) as _));
+    let digest = DeploymentScope::resolve(dir.path()).digest;
+    *driver.listing.lock().unwrap() = vec![labeled("c1", Some("s-orph"), &digest)];
+    let registry = registry_for(&driver, dir.path());
     let engine = ScriptEngine::new(&[lines(&[final_line("resumed fine"), EXIT_OK.to_owned()])]);
     let manager = SessionManager::new(
         Arc::clone(&store) as Arc<dyn Store>,
@@ -306,7 +335,7 @@ async fn the_idle_reaper_destroys_the_sandbox_and_the_next_turn_recreates_it() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(FsStore::open(dir.path()).unwrap());
     let driver = Arc::new(FakeDriver::new());
-    let registry = Arc::new(SandboxRegistry::new(Arc::clone(&driver) as _));
+    let registry = registry_for(&driver, dir.path());
     {
         let driver = Arc::clone(&driver);
         registry.set_provisioner(Box::new(move |sid| {
@@ -395,8 +424,9 @@ async fn reconciled_orphan(
         )
         .unwrap();
     let driver = Arc::new(FakeDriver::new());
-    *driver.listing.lock().unwrap() = vec![labeled("c1", Some("s-orph"))];
-    let registry = Arc::new(SandboxRegistry::new(Arc::clone(&driver) as _));
+    let digest = DeploymentScope::resolve(dir.path()).digest;
+    *driver.listing.lock().unwrap() = vec![labeled("c1", Some("s-orph"), &digest)];
+    let registry = registry_for(&driver, dir.path());
     let engine = ScriptEngine::new(&[]);
     let manager = Arc::new(SessionManager::new(
         Arc::clone(&store) as Arc<dyn Store>,
@@ -568,4 +598,109 @@ async fn an_orphan_is_never_destroyed_without_a_ttl() {
         store.read_meta("s-orph").unwrap().state,
         SessionState::Orphaned
     );
+}
+
+/// A manager over the store, wired to a sandbox runner on the registry.
+fn manager_over(store: &Arc<FsStore>, registry: &Arc<SandboxRegistry>) -> SessionManager {
+    SessionManager::new(
+        Arc::clone(store) as Arc<dyn Store>,
+        Arc::new(EventHub::default()),
+        Arc::new(SessionSandboxRunner::new(Arc::clone(registry))),
+        ManagerConfig::default(),
+    )
+}
+
+#[tokio::test]
+async fn reconciliation_never_crosses_state_dirs_sharing_a_session_id() {
+    // Two deployments on one docker daemon, each holding a session "s1":
+    // each reconcile pass must bind only its own container and leave the
+    // other deployment's alone.
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let store_a = Arc::new(FsStore::open(dir_a.path()).unwrap());
+    let store_b = Arc::new(FsStore::open(dir_b.path()).unwrap());
+    store_a
+        .create_session("s1", &stored_meta(SessionState::Running, None))
+        .unwrap();
+    store_b
+        .create_session("s1", &stored_meta(SessionState::Running, None))
+        .unwrap();
+
+    let driver = Arc::new(FakeDriver::new());
+    let digest_a = DeploymentScope::resolve(dir_a.path()).digest;
+    let digest_b = DeploymentScope::resolve(dir_b.path()).digest;
+    assert_ne!(digest_a, digest_b);
+    *driver.listing.lock().unwrap() = vec![
+        labeled("c-a", Some("s1"), &digest_a),
+        labeled("c-b", Some("s1"), &digest_b),
+    ];
+
+    let registry_a = registry_for(&driver, dir_a.path());
+    let orphaned = manager_over(&store_a, &registry_a)
+        .reconcile_orphans(&registry_a)
+        .await
+        .unwrap();
+    assert_eq!(orphaned, vec!["s1".to_owned()]);
+    assert_eq!(registry_a.binding("s1").unwrap().as_str(), "c-a");
+
+    let registry_b = registry_for(&driver, dir_b.path());
+    let orphaned = manager_over(&store_b, &registry_b)
+        .reconcile_orphans(&registry_b)
+        .await
+        .unwrap();
+    assert_eq!(orphaned, vec!["s1".to_owned()]);
+    assert_eq!(registry_b.binding("s1").unwrap().as_str(), "c-b");
+    assert!(driver.destroyed_ids().is_empty(), "nothing was destroyed");
+}
+
+#[tokio::test]
+async fn a_pre_scheme_container_needs_the_store_and_a_matching_mount() {
+    let dir = tempfile::tempdir().unwrap();
+    let foreign = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+    store
+        .create_session("s-mine", &stored_meta(SessionState::Running, None))
+        .unwrap();
+    store
+        .create_session("s-alien", &stored_meta(SessionState::Running, None))
+        .unwrap();
+
+    let mine_ws = dir.path().join("sessions/s-mine/workspace");
+    std::fs::create_dir_all(&mine_ws).unwrap();
+    let alien_ws = foreign.path().join("sessions/s-alien/workspace");
+    std::fs::create_dir_all(&alien_ws).unwrap();
+
+    let driver = Arc::new(FakeDriver::new());
+    *driver.listing.lock().unwrap() = vec![
+        // Store holds the sid and a mount source resolves into this
+        // deployment's session dir: matched.
+        pre_scheme("c-mine", "s-mine", &[&mine_ws]),
+        // Store holds the sid, but every mount source resolves into a
+        // foreign state dir: never touched.
+        pre_scheme("c-alien", "s-alien", &[&alien_ws]),
+        // The mount source no longer exists (the session was deleted
+        // from the store, its directory with it): proves nothing, never
+        // touched.
+        pre_scheme(
+            "c-ghost",
+            "s-ghost",
+            &[&dir.path().join("sessions/s-ghost/workspace")],
+        ),
+    ];
+
+    let registry = registry_for(&driver, dir.path());
+    let orphaned = manager_over(&store, &registry)
+        .reconcile_orphans(&registry)
+        .await
+        .unwrap();
+    assert_eq!(orphaned, vec!["s-mine".to_owned()]);
+    assert_eq!(registry.binding("s-mine").unwrap().as_str(), "c-mine");
+    assert_eq!(registry.binding("s-alien"), None);
+    assert_eq!(registry.binding("s-ghost"), None);
+    assert_eq!(
+        store.read_meta("s-alien").unwrap().state,
+        SessionState::Running,
+        "the foreign pre-scheme container never orphaned the session"
+    );
+    assert!(driver.destroyed_ids().is_empty());
 }

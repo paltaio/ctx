@@ -27,7 +27,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use ctx::sandbox::{DockerDriver, SESSION_LABEL, SandboxDriver};
+use ctx::sandbox::{DeploymentScope, DockerDriver, SESSION_LABEL, STATE_DIR_LABEL, SandboxDriver};
 use futures_util::FutureExt;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -232,13 +232,17 @@ fn iteration_window(seen: &[Value], iteration: u64) -> &[Value] {
     &seen[start..=end]
 }
 
-/// Every container id carrying a `ctx.session` label. Session ids
-/// repeat across state dirs, so leftovers are judged against the set
-/// present before the run, not by label value.
-async fn ctx_container_ids() -> std::collections::HashSet<String> {
+/// Every container id carrying a `ctx.session` label under this state
+/// dir's `ctx.state_dir` digest. Session ids repeat across state dirs,
+/// so leftovers are judged against the set present before the run, not
+/// by session-label value.
+async fn ctx_container_ids(digest: &str) -> std::collections::HashSet<String> {
     let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
     driver
-        .list(SESSION_LABEL)
+        .list(&[
+            SESSION_LABEL.to_owned(),
+            format!("{STATE_DIR_LABEL}={digest}"),
+        ])
         .await
         .expect("the labeled containers should list")
         .into_iter()
@@ -247,9 +251,9 @@ async fn ctx_container_ids() -> std::collections::HashSet<String> {
 }
 
 /// Destroys the containers the run created and left behind.
-async fn destroy_leftovers(before: &std::collections::HashSet<String>) {
+async fn destroy_leftovers(digest: &str, before: &std::collections::HashSet<String>) {
     let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
-    for id in ctx_container_ids().await.difference(before) {
+    for id in ctx_container_ids(digest).await.difference(before) {
         eprintln!("destroying leaked sandbox {id}");
         driver
             .destroy(&ctx::sandbox::SandboxId::new(id.clone()))
@@ -446,7 +450,8 @@ async fn smoke_round(round: u32) {
     )
     .unwrap();
     let workspace = toy_workspace().await;
-    let before = ctx_container_ids().await;
+    let digest = DeploymentScope::resolve(state.path()).digest;
+    let before = ctx_container_ids(&digest).await;
     let mut run = LoopRun::spawn(workspace.path(), state.path());
     let mut sessions = Vec::new();
     let outcome = AssertUnwindSafe(drive_smoke(
@@ -460,12 +465,12 @@ async fn smoke_round(round: u32) {
     if outcome.is_err() {
         let _ = run.child.start_kill();
         let _ = run.child.wait().await;
-        destroy_leftovers(&before).await;
+        destroy_leftovers(&digest, &before).await;
     }
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
-    let leftovers: Vec<String> = ctx_container_ids()
+    let leftovers: Vec<String> = ctx_container_ids(&digest)
         .await
         .difference(&before)
         .cloned()

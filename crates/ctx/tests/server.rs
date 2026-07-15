@@ -1421,6 +1421,8 @@ async fn send_resumes_an_orphaned_session_and_rebinds_its_sockets() {
     *d.driver.listing.lock().unwrap() = vec![SandboxInfo {
         id: SandboxId::new("c1"),
         session: Some("s-orph".into()),
+        state_dir: Some(d.ctx.registry().scope().digest.clone()),
+        mounts: Vec::new(),
         running: true,
     }];
     let orphaned = d
@@ -1521,6 +1523,8 @@ async fn tool_register_adopts_a_stored_session() {
     *d.driver.listing.lock().unwrap() = vec![SandboxInfo {
         id: SandboxId::new("c1"),
         session: Some("s-reg".into()),
+        state_dir: Some(d.ctx.registry().scope().digest.clone()),
+        mounts: Vec::new(),
         running: true,
     }];
 
@@ -1551,6 +1555,64 @@ async fn tool_register_adopts_a_stored_session() {
     let argvs = d.driver.exec_argvs("c1");
     assert_eq!(argvs[0][0], "sh");
     assert!(argvs[0][2].contains("kill -TERM"));
+}
+
+#[tokio::test]
+async fn adoption_never_binds_another_deployments_container() {
+    let d = core_daemon(SLOW_SCRIPT).await;
+
+    // A stored session whose sid another deployment's container also
+    // carries: adoption must not bind, quiesce, or exec in it.
+    let meta = SessionMeta {
+        config: SessionSpec {
+            engine: "fake".into(),
+            model: Some("fake-1".into()),
+            prompt: "recover me".into(),
+            profiles: BTreeMap::from([("fake".into(), "default".into())]),
+            ..SessionSpec::default()
+        },
+        state: SessionState::Running,
+        agents: BTreeMap::from([(
+            "a1".to_owned(),
+            AgentMeta {
+                parent_id: None,
+                engine: "fake".into(),
+                model: "fake-1".into(),
+                effort: None,
+                definition: None,
+                tools: None,
+                max_turns: None,
+                system_prompt_extra: None,
+                depth: 0,
+                status: None,
+                engine_sessions: BTreeMap::from([("fake".into(), "es-foreign".into())]),
+                engine_marks: BTreeMap::new(),
+                pending_rebind: None,
+                turns_used: 0,
+                spent_usd: 0.0,
+            },
+        )]),
+        pins: BTreeMap::new(),
+    };
+    d.ctx.store().create_session("s-shared", &meta).unwrap();
+    *d.driver.listing.lock().unwrap() = vec![SandboxInfo {
+        id: SandboxId::new("c-foreign"),
+        session: Some("s-shared".into()),
+        state_dir: Some("ffffffffffff".into()),
+        mounts: Vec::new(),
+        running: true,
+    }];
+
+    d.ctx.adopt_session("s-shared").await.unwrap();
+    assert_eq!(
+        d.ctx.registry().binding("s-shared"),
+        None,
+        "the foreign container was never bound"
+    );
+    assert!(
+        d.driver.exec_argvs("c-foreign").is_empty(),
+        "the foreign container was never quiesced"
+    );
 }
 
 #[tokio::test]

@@ -22,7 +22,8 @@ use crate::harness::{AnswerError, HarnessConfig, HarnessError, HarnessServer};
 use crate::image::cache::{BinaryCache, FetchError, resolved_pins};
 use crate::profiles::{self, ProfileError};
 use crate::sandbox::{
-    BindMount, DockerDriver, SandboxDriver, SandboxError, SandboxId, SandboxRegistry, SandboxSpec,
+    BindMount, DeploymentScope, DockerDriver, SandboxDriver, SandboxError, SandboxId,
+    SandboxRegistry, SandboxSpec, digest12,
 };
 use crate::server::{EventHub, Subscription};
 use crate::session::{ManagerConfig, SessionError, SessionManager, SessionSandboxRunner};
@@ -156,7 +157,8 @@ impl CtxBuilder {
             None if sandbox.docker_host.is_empty() => Arc::new(DockerDriver::connect()?),
             None => Arc::new(DockerDriver::connect_host(&sandbox.docker_host)?),
         };
-        let registry = Arc::new(SandboxRegistry::new(Arc::clone(&driver)));
+        let scope = resolve_scope(&state_dir).await?;
+        let registry = Arc::new(SandboxRegistry::new(Arc::clone(&driver), scope.clone()));
         let pins = resolved_pins(&engine_configs);
         let binaries = Arc::new(BinaryCache::new(&state_dir));
         let manager_config = ManagerConfig {
@@ -182,19 +184,19 @@ impl CtxBuilder {
         let claude = build_claude(
             &engine_configs,
             login_env(
-                "claude", &pins, &driver, &sandbox, &binaries, &proxy, &state_dir,
+                "claude", &pins, &driver, &sandbox, &binaries, &proxy, &scope,
             ),
         );
         manager.register_engine(Arc::clone(&claude) as Arc<dyn Engine>);
         manager.register_engine(build_codex(login_env(
-            "codex", &pins, &driver, &sandbox, &binaries, &proxy, &state_dir,
+            "codex", &pins, &driver, &sandbox, &binaries, &proxy, &scope,
         )));
         for engine in self.engines {
             manager.register_engine(engine);
         }
         install_binary_ensurer(&manager, &binaries, &store, &hub);
         install_provisioner(
-            &registry, &driver, &store, &hub, &binaries, &state_dir, &sandbox,
+            &registry, &driver, &store, &hub, &binaries, &sandbox, &scope,
         );
         let harness = Arc::new(HarnessServer::new(
             Arc::clone(&manager),
@@ -255,7 +257,7 @@ fn login_env(
     sandbox: &SandboxConfig,
     binaries: &Arc<BinaryCache>,
     proxy: &Arc<EgressProxy>,
-    state_dir: &Path,
+    scope: &DeploymentScope,
 ) -> Option<LoginEnv> {
     let version = pins.get(engine)?;
     Some(LoginEnv {
@@ -264,7 +266,8 @@ fn login_env(
         binaries: Arc::clone(binaries),
         version: version.clone(),
         proxy: Arc::clone(proxy),
-        state_dir: state_dir.to_owned(),
+        state_dir: scope.state_dir.clone(),
+        state_dir_digest: scope.digest.clone(),
     })
 }
 
@@ -331,6 +334,14 @@ async fn poll_usage(claude: Arc<ClaudeEngine>, state_dir: PathBuf, cancel: Cance
             }
         }
     }
+}
+
+/// Resolves the deployment scope of a state directory off the runtime.
+async fn resolve_scope(state_dir: &Path) -> Result<DeploymentScope, CtxError> {
+    let dir = state_dir.to_owned();
+    tokio::task::spawn_blocking(move || DeploymentScope::resolve(&dir))
+        .await
+        .map_err(|_| CtxError::Task)
 }
 
 /// Opens the filesystem store under a state directory off the runtime.
@@ -424,25 +435,25 @@ fn install_provisioner(
     store: &Arc<dyn Store>,
     hub: &Arc<EventHub>,
     binaries: &Arc<BinaryCache>,
-    state_dir: &Path,
     sandbox: &SandboxConfig,
+    scope: &DeploymentScope,
 ) {
     let driver = Arc::clone(driver);
     let store = Arc::clone(store);
     let hub = Arc::clone(hub);
     let binaries = Arc::clone(binaries);
-    let state_dir = state_dir.to_owned();
     let sandbox = sandbox.clone();
+    let scope = scope.clone();
     registry.set_provisioner(Box::new(move |sid| {
         let driver = Arc::clone(&driver);
         let store = Arc::clone(&store);
         let hub = Arc::clone(&hub);
         let binaries = Arc::clone(&binaries);
-        let state_dir = state_dir.clone();
         let sandbox = sandbox.clone();
+        let scope = scope.clone();
         let sid = sid.to_owned();
         Box::pin(async move {
-            provision(&driver, &store, &hub, &binaries, &state_dir, &sandbox, &sid).await
+            provision(&driver, &store, &hub, &binaries, &sandbox, &scope, &sid).await
         })
     }));
 }
@@ -456,8 +467,8 @@ async fn provision(
     store: &Arc<dyn Store>,
     hub: &Arc<EventHub>,
     binaries: &Arc<BinaryCache>,
-    state_dir: &Path,
     sandbox: &SandboxConfig,
+    scope: &DeploymentScope,
     sid: &str,
 ) -> Result<SandboxId, SandboxError> {
     let fail = |detail: String| SandboxError::Provision { detail };
@@ -493,7 +504,7 @@ async fn provision(
         }
     }
     let mounts = profiles::session_mounts(
-        state_dir,
+        &scope.state_dir,
         sid,
         meta.config.workspace.as_deref().map(Path::new),
         &meta.config.profiles,
@@ -502,26 +513,32 @@ async fn provision(
     )
     .map_err(|e| fail(e.to_string()))?;
     let mut spec = SandboxSpec::new(&sandbox.image, sid, state_label(sandbox, &mounts));
+    spec.state_dir_digest = scope.digest.clone();
     spec.mounts = mounts;
     spec.memory_mib = sandbox.memory_mb;
     spec.pids = sandbox.pids;
     driver.create(&spec).await
 }
 
-/// The `ctx.state` label value: a canonical string of the
+/// The `ctx.state` label value: a digest of a canonical string of the
 /// sandbox-relevant config, stable across builds and restarts, so
 /// discovery can tell containers created under a different config apart.
 fn state_label(sandbox: &SandboxConfig, mounts: &[BindMount]) -> String {
     use std::fmt::Write;
 
-    let mut label = format!(
+    let mut canonical = format!(
         "image={},memory_mb={},pids={}",
         sandbox.image, sandbox.memory_mb, sandbox.pids
     );
     for mount in mounts {
-        let _ = write!(label, ",mount={}:{}", mount.host.display(), mount.container);
+        let _ = write!(
+            canonical,
+            ",mount={}:{}",
+            mount.host.display(),
+            mount.container
+        );
     }
-    label
+    digest12(canonical.as_bytes())
 }
 
 /// The shared core behind [`Ctx`] and its [`Session`] handles.
@@ -821,7 +838,23 @@ impl Ctx {
                 .into_iter()
                 .find(|info| info.session.as_deref() == Some(sid))
         {
-            self.inner.registry.bind(sid, info.id);
+            // A pre-scheme container (no `ctx.state_dir` label; discovery
+            // already proved its mounts) is this deployment's only when
+            // the store also holds the session; without that it is never
+            // bound, so the quiesce below cannot touch it.
+            let owned = if info.state_dir.is_some() {
+                true
+            } else {
+                let store = Arc::clone(&self.inner.store);
+                let owned_sid = sid.to_owned();
+                tokio::task::spawn_blocking(move || store.read_meta(&owned_sid))
+                    .await
+                    .map_err(|_| CtxError::Task)?
+                    .is_ok()
+            };
+            if owned {
+                self.inner.registry.bind(sid, info.id);
+            }
         }
         self.inner.registry.quiesce(sid).await?;
         self.inner.manager.adopt_session(sid).await?;

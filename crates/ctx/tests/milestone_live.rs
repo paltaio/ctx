@@ -35,7 +35,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use ctx::config::{Config, SandboxConfig};
-use ctx::sandbox::{DockerDriver, SESSION_LABEL, SandboxDriver};
+use ctx::sandbox::{DeploymentScope, DockerDriver, SESSION_LABEL, STATE_DIR_LABEL, SandboxDriver};
 use ctx::wire::{
     AgentStarted, AgentStatus, Event, Frame, FrameCodec, Hello, LockConflict, QuestionAnswer,
     QuestionAsked, ReqFrame, Request, ResFrame, SessionAttach, SessionKill, SessionResult,
@@ -718,12 +718,17 @@ async fn shutdown_daemon(socket: &Path, sid: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Destroys any container still carrying the session label, for when
-/// the daemon could not be asked to clean up.
-async fn destroy_leftover_sandboxes(sid: &str) {
+/// Destroys any container of this state dir's deployment still carrying
+/// the session label, for when the daemon could not be asked to clean
+/// up.
+async fn destroy_leftover_sandboxes(state_dir: &Path, sid: &str) {
     let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
+    let digest = DeploymentScope::resolve(state_dir).digest;
     let leftover = driver
-        .list(&format!("{SESSION_LABEL}={sid}"))
+        .list(&[
+            format!("{SESSION_LABEL}={sid}"),
+            format!("{STATE_DIR_LABEL}={digest}"),
+        ])
         .await
         .expect("the labeled containers should list");
     for info in leftover {
@@ -805,7 +810,7 @@ async fn milestone_via_wire() {
     }
     if let Err(reason) = &cleanup {
         eprintln!("daemon cleanup failed ({reason}); destroying the sandbox directly");
-        destroy_leftover_sandboxes(&sid).await;
+        destroy_leftover_sandboxes(state.path(), &sid).await;
     }
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);

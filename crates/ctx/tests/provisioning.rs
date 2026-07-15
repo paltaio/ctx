@@ -15,7 +15,8 @@ use ctx::Ctx;
 use ctx::config::Config;
 use ctx::engine::fake::FakeEngine;
 use ctx::sandbox::{
-    BindMount, MountMode, SandboxDriver, SandboxError, SandboxRegistry, SandboxSpec,
+    BindMount, DeploymentScope, MountMode, SandboxDriver, SandboxError, SandboxRegistry,
+    SandboxSpec,
 };
 use ctx::server::EventHub;
 use ctx::session::{ManagerConfig, SessionManager, SessionSandboxRunner};
@@ -35,8 +36,12 @@ use common_fake::{EXIT_OK, ScriptEngine, create_spec, final_line, lines, wait_st
 
 #[tokio::test]
 async fn one_session_provisioning_does_not_block_another() {
+    let dir = tempfile::tempdir().unwrap();
     let driver = Arc::new(FakeDriver::new());
-    let registry = Arc::new(SandboxRegistry::new(Arc::clone(&driver) as _));
+    let registry = Arc::new(SandboxRegistry::new(
+        Arc::clone(&driver) as _,
+        DeploymentScope::resolve(dir.path()),
+    ));
 
     // Session "A" blocks in its provisioner until the test releases this
     // gate; every other session provisions immediately.
@@ -107,7 +112,10 @@ async fn kill_during_provisioning_is_observed() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(FsStore::open(dir.path()).unwrap());
     let driver = Arc::new(FakeDriver::new());
-    let registry = Arc::new(SandboxRegistry::new(Arc::clone(&driver) as _));
+    let registry = Arc::new(SandboxRegistry::new(
+        Arc::clone(&driver) as _,
+        DeploymentScope::resolve(dir.path()),
+    ));
     {
         let driver = Arc::clone(&driver);
         registry.set_provisioner(Box::new(move |sid| {
@@ -181,6 +189,15 @@ async fn created_spec(driver: &FakeDriver) -> SandboxSpec {
     }
 }
 
+/// Whether a label value is the bounded digest form: 12 lowercase hex
+/// characters.
+fn is_digest(value: &str) -> bool {
+    value.len() == 12
+        && value
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
 #[tokio::test]
 async fn a_configured_helpers_dir_mounts_read_only_in_the_created_sandbox() {
     let state = tempfile::tempdir().unwrap();
@@ -202,11 +219,63 @@ async fn a_configured_helpers_dir_mounts_read_only_in_the_created_sandbox() {
         "no helpers mount in {:?}",
         spec.mounts
     );
+    assert_eq!(
+        spec.state_dir_digest,
+        DeploymentScope::resolve(state.path()).digest,
+        "the created sandbox carries this deployment's state-dir digest"
+    );
+}
+
+#[tokio::test]
+async fn the_state_label_is_a_digest_of_the_sandbox_config() {
+    // One state dir, one stored session, two cores differing only in the
+    // helpers mount: the `ctx.state` values are bounded digests and the
+    // config difference shows in them.
+    let state = tempfile::tempdir().unwrap();
+    let helpers = tempfile::tempdir().unwrap();
+    let meta = SessionMeta {
+        config: create_spec("digest me"),
+        state: SessionState::Created,
+        agents: BTreeMap::new(),
+        pins: BTreeMap::new(),
+    };
+
+    let with_driver = Arc::new(FakeDriver::new());
+    let with_ctx = ctx_with_helpers(state.path(), helpers.path().to_owned(), &with_driver).await;
+    with_ctx.store().create_session("s1", &meta).unwrap();
+    with_ctx.registry().ensure("s1").await.unwrap();
+    let with_helpers = created_spec(&with_driver).await;
+
+    let bare_driver = Arc::new(FakeDriver::new());
+    let bare_ctx = Ctx::builder()
+        .config(Config {
+            state_dir: state.path().to_owned(),
+            ..Config::default()
+        })
+        .engine(Arc::new(FakeEngine::new(lines(&[
+            final_line("done"),
+            EXIT_OK.to_owned(),
+        ]))))
+        .driver(Arc::clone(&bare_driver) as Arc<dyn SandboxDriver>)
+        .build()
+        .await
+        .unwrap();
+    bare_ctx.registry().ensure("s1").await.unwrap();
+    let bare = created_spec(&bare_driver).await;
+
     assert!(
-        spec.state_hash
-            .contains(&format!("mount={}:/ctx/bin", helpers.path().display())),
-        "the ctx.state label misses the helpers mount: {}",
-        spec.state_hash
+        is_digest(&with_helpers.state_hash),
+        "{}",
+        with_helpers.state_hash
+    );
+    assert!(is_digest(&bare.state_hash), "{}", bare.state_hash);
+    assert_ne!(
+        with_helpers.state_hash, bare.state_hash,
+        "the helpers mount feeds the config digest"
+    );
+    assert_eq!(
+        with_helpers.state_dir_digest, bare.state_dir_digest,
+        "the deployment digest is config-independent"
     );
 }
 

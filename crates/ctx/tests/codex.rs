@@ -1487,6 +1487,11 @@ async fn a_device_auth_flow_prompts_url_and_code_and_succeeds_on_exit() {
                 .to_vec()
         ]
     );
+    let spec = rig.driver.created.lock().unwrap()[0].clone();
+    assert_eq!(
+        spec.state_dir_digest, rig.env.state_dir_digest,
+        "the disposable login sandbox carries the deployment digest"
+    );
     assert_eq!(rig.driver.destroyed_ids().len(), 1, "the sandbox leaked");
     assert_run_dir_cleaned(rig.state.path());
 }

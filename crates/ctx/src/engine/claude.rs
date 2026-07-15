@@ -1795,7 +1795,7 @@ mod tests {
             Ok(())
         }
 
-        async fn list(&self, _label_filter: &str) -> Result<Vec<SandboxInfo>, SandboxError> {
+        async fn list(&self, _label_filters: &[String]) -> Result<Vec<SandboxInfo>, SandboxError> {
             Ok(Vec::new())
         }
     }
@@ -1810,6 +1810,7 @@ mod tests {
             version: "0".to_owned(),
             proxy: Arc::new(EgressProxy::new()),
             state_dir: PathBuf::from("/nonexistent"),
+            state_dir_digest: "0011aabbccdd".to_owned(),
         }
     }
 

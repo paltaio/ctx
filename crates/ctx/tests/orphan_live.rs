@@ -30,7 +30,7 @@ use ctx::egress::proxy::EgressProxy;
 use ctx::engine::ExecSpec;
 use ctx::engine::claude::ClaudeEngine;
 use ctx::harness::{HarnessConfig, HarnessServer};
-use ctx::sandbox::{DockerDriver, SandboxDriver, SandboxId, SandboxRegistry};
+use ctx::sandbox::{DeploymentScope, DockerDriver, SandboxDriver, SandboxId, SandboxRegistry};
 use ctx::server::EventHub;
 use ctx::session::{
     ManagerConfig, ProcessRunner, SandboxProcessRunner, SessionManager, SessionSandboxRunner,
@@ -246,7 +246,8 @@ async fn recover(severed: &Severed) {
     let store = Arc::new(FsStore::open(severed.state.path()).unwrap());
     let driver = Arc::new(DockerDriver::connect().expect("the daemon endpoint should parse"));
     let registry = Arc::new(SandboxRegistry::new(
-        Arc::clone(&driver) as Arc<dyn SandboxDriver>
+        Arc::clone(&driver) as Arc<dyn SandboxDriver>,
+        DeploymentScope::resolve(severed.state.path()),
     ));
     let manager = Arc::new(SessionManager::new(
         Arc::clone(&store) as Arc<dyn Store>,
