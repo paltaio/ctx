@@ -37,8 +37,8 @@ mod common_helper;
 use common_events::completions;
 use common_fake::{
     ALPHA_WINDOW, BETA_WINDOW, BLOCK_UNIT, EXIT_OK, ScriptEngine, final_line, lines,
-    occupancy_line, rate_limit_line, session_line, sleep_line, two_engine_rig, two_engine_spec,
-    unix_now, usage_line, wait_state, wait_until,
+    occupancy_line, rate_limit_line, session_line, sleep_line, text_line, two_engine_rig,
+    two_engine_spec, unix_now, usage_line, wait_state, wait_until,
 };
 use common_helper::{call, request};
 
@@ -640,6 +640,83 @@ async fn answers_after_the_switch_expiry_are_stale_and_run_nothing() {
         !events.iter().any(|e| matches!(e, Event::Notify(_))),
         "the post-switch allow never runs the denied notify"
     );
+}
+
+#[tokio::test]
+async fn a_notice_driven_turns_input_rides_a_later_switch_replay() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[
+            lines(&[sleep_line(500), final_line("asked"), EXIT_OK.to_owned()]),
+            lines(&[text_line("noted"), final_line("noted"), EXIT_OK.to_owned()]),
+        ],
+    );
+    let beta = ScriptEngine::configured_windowed(
+        "beta",
+        BETA_WINDOW,
+        &[lines(&[final_line("switched"), EXIT_OK.to_owned()])],
+    );
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig {
+            block_unit: BLOCK_UNIT,
+            ..HarnessConfig::default()
+        },
+    );
+    let mut spec = two_engine_spec("start on alpha", "beta");
+    spec.policies = Some(Policies {
+        question: Some(QuestionPolicy {
+            block_s: 1,
+            ttl_s: Some(8),
+        }),
+        ..Policies::default()
+    });
+    let (sid, socket, token) = rig.start(spec).await;
+
+    // The ask detaches inside turn 1 and its ttl lapses: the expiry
+    // notice injects and alpha's second turn consumes it.
+    let response = call(
+        socket,
+        request("ask", &token, json!({"prompt": "Proceed?"})),
+    )
+    .await;
+    let id = response["detached"].as_str().unwrap().to_owned();
+    wait_until(&rig.store, &sid, |events| completions(events) == 1).await;
+    let notice = format!(
+        "Question {id} expired with no answer; none is coming, proceed on your own judgment."
+    );
+    assert_eq!(alpha.specs()[1].prompt, notice);
+
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "over to beta",
+            Some("fake-2"),
+            Some("beta"),
+            true,
+        )
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+
+    // The switch's full replay renders the notice-driven turn: the
+    // injected notice is its input line.
+    let b = beta.specs();
+    assert_eq!(b.len(), 1);
+    let (replay, rest) = b[0]
+        .prompt
+        .split_once("=== end inherited context ===")
+        .unwrap();
+    assert!(
+        replay.contains(&format!("[input]\n{notice}")),
+        "the injected notice renders as the turn's input: {replay}"
+    );
+    assert!(replay.contains("noted"), "got {replay}");
+    assert!(rest.ends_with("over to beta"), "got {rest}");
 }
 
 #[tokio::test]

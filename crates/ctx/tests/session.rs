@@ -2274,6 +2274,82 @@ async fn a_send_is_persisted_as_agent_input_for_its_target_agent() {
 }
 
 #[tokio::test]
+async fn an_injected_notice_is_persisted_as_agent_input_at_queue_time() {
+    let rig = rig(&[
+        // Root turn 1: outlives the child, closing with its usage total.
+        lines(&[
+            sleep_line(2000),
+            usage_line(0.01),
+            final_line("phase one"),
+            EXIT_OK.to_owned(),
+        ]),
+        // Child: completes while root turn 1 still runs.
+        lines(&[
+            sleep_line(600),
+            final_line("child done"),
+            EXIT_OK.to_owned(),
+        ]),
+        // Root turn 2: consumes the injected terminal notice.
+        lines(&[final_line("all done"), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("orchestrate"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("help out"))
+        .await
+        .unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let notice = "Agent a2 completed: child done";
+    assert_eq!(
+        inputs(&events),
+        vec![
+            ("a1".to_owned(), "orchestrate".to_owned()),
+            ("a2".to_owned(), "help out".to_owned()),
+            ("a1".to_owned(), notice.to_owned()),
+        ],
+        "the injected notice is input like any send"
+    );
+
+    // Queue time: the input lands with the child's finish, while root
+    // turn 1 is still mid-flight - before that turn's own end, not just
+    // before the turn that consumes it.
+    let finish_at = events
+        .iter()
+        .position(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == "a2"))
+        .unwrap();
+    let input_at = events
+        .iter()
+        .position(|e| matches!(e, Event::AgentInput(i) if i.text == notice))
+        .unwrap();
+    let running_turn_end = events
+        .iter()
+        .position(|e| matches!(e, Event::Usage(u) if u.agent_id == "a1"))
+        .unwrap();
+    let consuming_turn = events
+        .iter()
+        .rposition(|e| matches!(e, Event::TurnStarted(t) if t.agent_id == "a1"))
+        .unwrap();
+    assert!(
+        finish_at < input_at,
+        "the notice queues at the child's finish"
+    );
+    assert!(
+        input_at < running_turn_end,
+        "the input is recorded inside the still-running root turn, not at drain"
+    );
+    assert!(
+        input_at < consuming_turn,
+        "the input precedes the turn that consumes it"
+    );
+    assert_eq!(rig.engine.specs()[2].prompt, notice);
+}
+
+#[tokio::test]
 async fn a_continuation_nudge_is_not_emitted_as_agent_input() {
     // The first turn's stream ends mid-turn (EOF, exit 0, no turn end),
     // so the default engine-death policy resumes it with a continuation

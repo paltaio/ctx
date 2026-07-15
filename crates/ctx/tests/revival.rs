@@ -359,6 +359,12 @@ async fn injections_to_a_killed_agent_are_discarded_and_completion_stays_quiet()
         "got {:?}",
         finishes(&events)
     );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::AgentInput(i) if i.agent_id == "a2" && i.text.starts_with("Agent a3"))),
+        "a discarded injection records no input"
+    );
 
     // A send to the killed agent is refused outright.
     let err = rig

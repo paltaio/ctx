@@ -4531,8 +4531,15 @@ impl SessionTask {
             Some(None) => {}
         }
         if let Some(agent) = self.agents.get_mut(id) {
-            agent.queue.push_back(message);
+            agent.queue.push_back(message.clone());
             self.kick.push(id.to_owned());
+            // An injected message is external input to the agent's next
+            // turn, recorded at queue time like a send's.
+            self.emit(Event::AgentInput(AgentInput {
+                agent_id: id.to_owned(),
+                text: message,
+            }))
+            .await;
         }
     }
 
