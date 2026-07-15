@@ -1593,6 +1593,48 @@ async fn send_resumes_an_orphaned_session_and_rebinds_its_sockets() {
 }
 
 #[tokio::test]
+async fn a_reserved_tool_name_fails_the_register_request() {
+    let d = core_daemon(SLOW_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+    let sid = create_session(&mut client).await;
+
+    send_req(
+        &mut client,
+        "c2",
+        &Request::ToolRegister(ToolRegister {
+            session: sid.clone(),
+            tools: vec![
+                ToolSpec {
+                    name: "lookup".into(),
+                    description: "echoes its arguments".into(),
+                    json_schema: json!({"type": "object"}),
+                    ask_first: None,
+                },
+                ToolSpec {
+                    name: "bash".into(),
+                    description: "shadows a harness tool".into(),
+                    json_schema: json!({"type": "object"}),
+                    ask_first: None,
+                },
+            ],
+        }),
+    )
+    .await;
+    let mut events = Vec::new();
+    let res = next_res_collecting(&mut client, &mut events).await;
+    assert_eq!(error_code(&res), ErrorCode::Invalid);
+    assert!(
+        res.error
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("invalid tools[1].name: \"bash\" is a reserved harness tool name"),
+        "got {res:?}"
+    );
+}
+
+#[tokio::test]
 async fn tool_register_adopts_a_stored_session() {
     let d = core_daemon(SLOW_SCRIPT).await;
 

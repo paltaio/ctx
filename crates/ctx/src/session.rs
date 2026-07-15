@@ -97,6 +97,8 @@ pub enum SessionError {
     InvalidEgress { field: &'static str, detail: String },
     #[error("invalid workspace: {detail}")]
     InvalidWorkspace { detail: String },
+    #[error("invalid tools[{index}].name: \"{name}\" is a reserved harness tool name")]
+    ReservedToolName { index: usize, name: String },
     #[error("root agent only")]
     RootOnly,
     #[error("already submitted")]
@@ -146,6 +148,7 @@ impl SessionError {
             | Self::InvalidSchema { .. }
             | Self::InvalidEgress { .. }
             | Self::InvalidWorkspace { .. }
+            | Self::ReservedToolName { .. }
             | Self::InvalidAgents { .. }
             | Self::EngineUnnamed
             | Self::RebindInvalid { .. }

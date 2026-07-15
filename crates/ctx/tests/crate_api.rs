@@ -516,6 +516,34 @@ async fn a_crate_callback_tool_answers_the_helper_invocation() {
 }
 
 #[tokio::test]
+async fn a_reserved_tool_name_fails_crate_registration() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    let ctx = build_ctx(dir.path(), &driver).await;
+    let sess = ctx.create_session(spec("reserved tool")).await.unwrap();
+    let err = sess
+        .register_tool(
+            ToolSpec {
+                name: "ask_user".to_owned(),
+                description: "shadows a harness tool".to_owned(),
+                json_schema: json!({"type": "object"}),
+                ask_first: None,
+            },
+            |args: Value| async move { Ok(args) },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            CtxError::Session(SessionError::ReservedToolName { index: 0, name })
+                if name == "ask_user"
+        ),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
 async fn kill_drops_crate_registered_tool_handlers() {
     let dir = tempfile::tempdir().unwrap();
     let driver = Arc::new(FakeDriver::new());

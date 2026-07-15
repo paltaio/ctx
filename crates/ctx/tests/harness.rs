@@ -14,7 +14,7 @@ use ctx::session::{AGENT_TOKEN_ENV, ManagerConfig, PendingResolution, SessionErr
 use ctx::store::Store;
 use ctx::wire::{
     ApprovalMode, ApprovalPolicy, ApprovalRequested, ApprovalTimeout, EngineDeathPolicy, Event,
-    Policies, QuestionPolicy, SessionState, ToolCallback, ToolSpec,
+    Policies, QuestionPolicy, RESERVED_TOOL_NAMES, SessionState, ToolCallback, ToolSpec,
 };
 use serde_json::{Value, json};
 use tokio::net::UnixStream;
@@ -2207,6 +2207,73 @@ async fn re_registration_replaces_the_spec() {
     rig.harness.tool_result(&id, Ok(json!(2))).await.unwrap();
     let response = invoke.await.unwrap();
     assert_eq!(response["data"]["result"], 2);
+}
+
+#[tokio::test]
+async fn every_reserved_harness_name_is_rejected_at_register() {
+    let rig = rig(&[long_turn()]);
+    let (sid, _socket, _token) = rig.start(create_spec("reserved names")).await;
+    for name in RESERVED_TOOL_NAMES {
+        let err = rig
+            .harness
+            .register_tools(&sid, "w1", vec![tool_spec(name, None)])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("invalid tools[0].name: \"{name}\" is a reserved harness tool name")
+        );
+        assert!(rig.harness.tool_owner(&sid, name).is_none());
+    }
+}
+
+#[tokio::test]
+async fn one_reserved_name_fails_the_whole_register_batch() {
+    let rig = rig(&[long_turn()]);
+    let (sid, _socket, _token) = rig.start(create_spec("atomic batch")).await;
+    let err = rig
+        .harness
+        .register_tools(
+            &sid,
+            "w1",
+            vec![tool_spec("lookup", None), tool_spec("fetch", None)],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "invalid tools[1].name: \"fetch\" is a reserved harness tool name"
+    );
+    assert!(rig.harness.tool_owner(&sid, "lookup").is_none());
+
+    // Non-reserved names still register; the comparison is case-sensitive.
+    rig.harness
+        .register_tools(
+            &sid,
+            "w1",
+            vec![tool_spec("lookup", None), tool_spec("Fetch", None)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rig.harness.tool_owner(&sid, "lookup").as_deref(),
+        Some("w1")
+    );
+    assert_eq!(rig.harness.tool_owner(&sid, "Fetch").as_deref(), Some("w1"));
+}
+
+#[tokio::test]
+async fn a_reserved_name_against_an_unknown_session_is_not_found() {
+    let rig = rig(&[long_turn()]);
+    let err = rig
+        .harness
+        .register_tools("no-such-session", "w1", vec![tool_spec("fetch", None)])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, SessionError::NotFound { sid } if sid == "no-such-session"),
+        "expected NotFound, got: {err}"
+    );
 }
 
 #[tokio::test]

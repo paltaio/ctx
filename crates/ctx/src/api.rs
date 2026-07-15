@@ -1173,7 +1173,7 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// Returns an error for a missing session.
+    /// Returns an error for a missing session or a reserved tool name.
     pub async fn register_tool<F, Fut>(&self, spec: ToolSpec, handler: F) -> Result<(), CtxError>
     where
         F: Fn(Value) -> Fut + Send + Sync + 'static,

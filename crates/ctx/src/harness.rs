@@ -43,8 +43,8 @@ use crate::session::{
 use crate::store::{Store, StoreError};
 use crate::waits::{Approval, Question, QuestionOutcome, Verdict, Waits};
 use crate::wire::{
-    ApprovalMode, ApprovalTimeout, ErrorCode, Policies, QuestionOption, QuestionSpec, ToolSpec,
-    WireError,
+    ApprovalMode, ApprovalTimeout, ErrorCode, Policies, QuestionOption, QuestionSpec,
+    RESERVED_TOOL_NAMES, ToolSpec, WireError,
 };
 
 /// The socket file name inside a session's run directory.
@@ -514,15 +514,31 @@ impl HarnessServer {
     ///
     /// # Errors
     ///
-    /// Returns an error for a missing session.
+    /// Returns an error for a missing session or a reserved tool name.
     pub async fn register_tools(
         &self,
         sid: &str,
         owner: &str,
         specs: Vec<ToolSpec>,
     ) -> Result<(), SessionError> {
-        // The session task's copy feeds turn prologues; this call is also
-        // the session existence check.
+        // Session existence is checked first so an unknown session reads
+        // as not_found, letting the wire path adopt a stored session and
+        // retry before names are validated.
+        if !self.manager.has_session(sid) {
+            return Err(SessionError::NotFound {
+                sid: sid.to_owned(),
+            });
+        }
+        // Reserved names fail the whole batch before anything registers.
+        for (index, spec) in specs.iter().enumerate() {
+            if RESERVED_TOOL_NAMES.contains(&spec.name.as_str()) {
+                return Err(SessionError::ReservedToolName {
+                    index,
+                    name: spec.name.clone(),
+                });
+            }
+        }
+        // The session task's copy feeds turn prologues.
         self.manager
             .register_session_tools(sid, specs.clone())
             .await?;

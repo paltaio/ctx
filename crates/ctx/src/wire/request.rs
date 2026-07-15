@@ -276,6 +276,23 @@ pub struct ToolSpec {
     pub ask_first: Option<bool>,
 }
 
+/// The harness core vocabulary: tool names callback registration rejects.
+pub const RESERVED_TOOL_NAMES: [&str; 13] = [
+    "ask_user",
+    "notify",
+    "spawn_agent",
+    "send_agent",
+    "list_agents",
+    "stop_agent",
+    "wait",
+    "fetch",
+    "set_result",
+    "bash",
+    "read",
+    "write",
+    "edit",
+];
+
 /// Answers a `tool.callback` event, matched by `call_id`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolResult {
