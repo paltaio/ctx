@@ -431,7 +431,9 @@ export async function createSession(form: {
   prompt: string;
   model: string;
   workspace: string;
-  profile: string;
+  // account per engine the session may run on; the starting engine's
+  // entry is required, the rest enable a later engine switch
+  profiles: Partial<Record<EngineId, string>>;
   resultSchema?: Record<string, unknown>;
   egress: EgressPolicy;
 }): Promise<void> {
@@ -439,7 +441,7 @@ export async function createSession(form: {
   const data: Record<string, unknown> = {
     engine: form.engine,
     prompt: form.prompt,
-    profiles: { [form.engine]: form.profile },
+    profiles: form.profiles,
     deltas: true,
   };
   if (form.model.trim()) data.model = form.model.trim();
@@ -460,6 +462,15 @@ export async function createSession(form: {
       createBusy: false,
       sessionEgress: { ...s.sessionEgress, [r.session]: egress },
     }));
+    // the session screen reads the new session's summary (engine, named
+    // profiles) from state.sessions, so refresh the list before opening;
+    // screen stays untouched to not fight the navigation
+    try {
+      const list = await req<{ sessions: SessionSummary[] }>("session.list", {});
+      patch({ sessions: list.sessions });
+    } catch {
+      /* the summary lands with the next list refresh */
+    }
     await openSession(r.session);
   } catch (err) {
     patch({ createBusy: false, createError: message(err) });

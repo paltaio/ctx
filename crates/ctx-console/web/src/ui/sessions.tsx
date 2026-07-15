@@ -122,6 +122,21 @@ export function SessionsScreen({ s }: { s: AppState }) {
   const expired = s.profiles[engine].filter((p) => p.status === "expired");
   const picked = authed.some((p) => p.name === profile) ? profile : (authed[0]?.name ?? "");
 
+  // account per non-starting engine, named at creation so the session
+  // can switch to that engine later; undefined means untouched, "" an
+  // explicit none
+  const [extra, setExtra] = useState<Partial<Record<EngineId, string>>>({});
+  // an untouched pick defaults to the engine's only authenticated
+  // account; several (or none) default to none
+  const extraPick = (id: EngineId): string => {
+    const names = s.profiles[id].filter((p) => p.status === "authenticated").map((p) => p.name);
+    const chosen = extra[id];
+    if (chosen !== undefined) return names.includes(chosen) ? chosen : "";
+    return names.length === 1 ? (names[0] ?? "") : "";
+  };
+  // engines other than the starting one that have accounts to offer
+  const extraEngines = ENGINE_IDS.filter((id) => id !== engine && s.profiles[id].length > 0);
+
   // the account's live model list, when the engine serves one and it
   // has been fetched; anything else keeps the free-text input
   const list = engineMeta(engine).liveModels && picked ? s.modelLists[modelKey(engine, picked)] : undefined;
@@ -182,7 +197,12 @@ export function SessionsScreen({ s }: { s: AppState }) {
       allow: egressEntries(egressAllow),
       deny: egressEntries(egressDeny),
     };
-    void createSession({ engine, prompt, model, workspace, profile: picked, resultSchema, egress });
+    const profiles: Partial<Record<EngineId, string>> = { [engine]: picked };
+    for (const id of extraEngines) {
+      const p = extraPick(id);
+      if (p) profiles[id] = p;
+    }
+    void createSession({ engine, prompt, model, workspace, profiles, resultSchema, egress });
   };
 
   return (
@@ -333,6 +353,41 @@ export function SessionsScreen({ s }: { s: AppState }) {
                 />
               </div>
             </div>
+            {extraEngines.length > 0 && (
+              <div class="field-row">
+                {extraEngines.map((id) => {
+                  const ok = s.profiles[id].filter((p) => p.status === "authenticated");
+                  const dead = s.profiles[id].filter((p) => p.status === "expired");
+                  return (
+                    <div class="field" key={id}>
+                      <label for={`new-account-${id}`}>
+                        Account for {id} (optional, enables switching)
+                      </label>
+                      <select
+                        id={`new-account-${id}`}
+                        class="input mono"
+                        value={extraPick(id)}
+                        onChange={(e) =>
+                          setExtra((x) => ({ ...x, [id]: (e.target as HTMLSelectElement).value }))
+                        }
+                      >
+                        <option value="">(none)</option>
+                        {ok.map((p) => (
+                          <option value={p.name} key={p.name}>
+                            {p.name}
+                          </option>
+                        ))}
+                        {dead.map((p) => (
+                          <option value={p.name} key={p.name} disabled>
+                            {p.name} (expired)
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
             <div class="field-row">
               <div class="field">
                 <label for="new-egress-mode">Egress mode</label>

@@ -215,7 +215,18 @@ function DraftRow({
   );
 }
 
-function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolean }) {
+function Composer({
+  sid,
+  t,
+  wsDown,
+  namedProfiles,
+}: {
+  sid: string;
+  t: Timeline;
+  wsDown: boolean;
+  // engine -> account named at session creation (SessionSummary.profiles)
+  namedProfiles?: Record<string, string>;
+}) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [drafts, setDrafts] = useState<Draft[]>([]);
@@ -242,6 +253,9 @@ function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolea
     return m && m !== rootModel ? m : undefined;
   };
   const rebindEngine = () => (engine && engine !== rootEngine ? engine : undefined);
+  // only engines whose account was named at creation can be switched to;
+  // the current engine always stays offered
+  const engines = ENGINE_IDS.filter((id) => id === rootEngine || namedProfiles?.[id]);
 
   const questionOpen = t.state === "waiting_input" && hasOpenQuestion(t);
   // sending to a completed or failed session reopens it; only killed is terminal
@@ -505,27 +519,29 @@ function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolea
             <span aria-hidden="true">{"\u25A0"}</span> Stop <kbd class="kbd">Esc</kbd>
           </button>
         )}
-        <label
-          class="composer-engine"
-          title={`run the next message on this engine; blank keeps the current engine (${rootEngine || "current"})`}
-        >
-          <span class="composer-engine-label mono">engine</span>
-          <select
-            class={`input mono composer-engine-select${engine ? "" : " composer-engine-follow"}`}
-            value={engine}
-            aria-label="engine for the next message"
-            disabled={killed || wsDown}
-            onChange={(e) => setEngine((e.target as HTMLSelectElement).value)}
+        {engines.length > 1 && (
+          <label
+            class="composer-engine"
+            title={`run the next message on this engine; blank keeps the current engine (${rootEngine || "current"})`}
           >
-            {/* blank follows the session's engine, like the model input's placeholder */}
-            <option value="">{rootEngine ? `${rootEngine} (current)` : "current"}</option>
-            {ENGINE_IDS.map((id) => (
-              <option value={id} key={id}>
-                {id}
-              </option>
-            ))}
-          </select>
-        </label>
+            <span class="composer-engine-label mono">engine</span>
+            <select
+              class={`input mono composer-engine-select${engine ? "" : " composer-engine-follow"}`}
+              value={engine}
+              aria-label="engine for the next message"
+              disabled={killed || wsDown}
+              onChange={(e) => setEngine((e.target as HTMLSelectElement).value)}
+            >
+              {/* blank follows the session's engine, like the model input's placeholder */}
+              <option value="">{rootEngine ? `${rootEngine} (current)` : "current"}</option>
+              {engines.map((id) => (
+                <option value={id} key={id}>
+                  {id}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         <label
           class="composer-model"
           title={`run the next message on this model; blank keeps the current model (${rootModel || "default"})`}
@@ -779,7 +795,13 @@ export function SessionScreen({ s }: { s: AppState }) {
             {s.sendError && <span class="form-error footer-error">{s.sendError}</span>}
           </div>
           {/* keyed so drafts staged in one session never leak into another */}
-          <Composer key={sid} sid={sid} t={t} wsDown={s.wsStatus !== "open"} />
+          <Composer
+            key={sid}
+            sid={sid}
+            t={t}
+            wsDown={s.wsStatus !== "open"}
+            namedProfiles={sess?.profiles}
+          />
         </div>
         {filesOpen && (
           <FilesPanel key={sid} sid={sid} sessionState={t.state} onClose={() => setFilesOpen(false)} />
