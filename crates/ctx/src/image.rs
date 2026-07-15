@@ -27,7 +27,7 @@ pub const VERSION_LABEL: &str = "ctx.image.version";
 
 /// The environment version this binary expects; a present image whose
 /// label differs is stale and should be rebuilt.
-pub const EXPECTED_VERSION: &str = "3";
+pub const EXPECTED_VERSION: &str = "4";
 
 /// The name the injected shim binary gets inside the build context.
 pub(crate) const SHIM_ENTRY: &str = "ctx-shim";
