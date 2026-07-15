@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -529,6 +529,113 @@ impl Store for FaultStore {
 
     fn engine_state_dir(&self, sid: &str, engine: &str) -> Result<PathBuf, StoreError> {
         self.inner.engine_state_dir(sid, engine)
+    }
+}
+
+/// A [`Store`] decorator counting `events_after` reads. The carry
+/// decision is the session task's only `events_after` caller, so a test
+/// driving the manager directly can prove a turn boundary decided "no
+/// carry" without reading the event log.
+pub(crate) struct CountingStore {
+    inner: Arc<FsStore>,
+    events_after_reads: AtomicU64,
+}
+
+impl CountingStore {
+    pub(crate) fn new(inner: Arc<FsStore>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            events_after_reads: AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn events_after_reads(&self) -> u64 {
+        self.events_after_reads.load(Ordering::SeqCst)
+    }
+}
+
+impl Store for CountingStore {
+    fn create_session(&self, sid: &str, meta: &SessionMeta) -> Result<(), StoreError> {
+        self.inner.create_session(sid, meta)
+    }
+
+    fn read_meta(&self, sid: &str) -> Result<SessionMeta, StoreError> {
+        self.inner.read_meta(sid)
+    }
+
+    fn write_meta(&self, sid: &str, meta: &SessionMeta) -> Result<(), StoreError> {
+        self.inner.write_meta(sid, meta)
+    }
+
+    fn append_event(&self, sid: &str, event: &Event) -> Result<EventFrame, StoreError> {
+        self.inner.append_event(sid, event)
+    }
+
+    fn events_after(&self, sid: &str, after_seq: u64) -> Result<Vec<EventFrame>, StoreError> {
+        self.events_after_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.events_after(sid, after_seq)
+    }
+
+    fn last_seq(&self, sid: &str) -> Result<u64, StoreError> {
+        self.inner.last_seq(sid)
+    }
+
+    fn list_sessions(&self) -> Result<SessionListing, StoreError> {
+        self.inner.list_sessions()
+    }
+
+    fn delete_session(&self, sid: &str) -> Result<(), StoreError> {
+        self.inner.delete_session(sid)
+    }
+
+    fn create_raw_turn(&self, sid: &str, turn: &str) -> Result<RawTurn, StoreError> {
+        self.inner.create_raw_turn(sid, turn)
+    }
+
+    fn raw_turn_count(&self, sid: &str) -> Result<u32, StoreError> {
+        self.inner.raw_turn_count(sid)
+    }
+
+    fn run_dir(&self, sid: &str) -> Result<PathBuf, StoreError> {
+        self.inner.run_dir(sid)
+    }
+
+    fn engine_state_dir(&self, sid: &str, engine: &str) -> Result<PathBuf, StoreError> {
+        self.inner.engine_state_dir(sid, engine)
+    }
+}
+
+/// A two-engine rig (alpha primary) whose manager runs over a
+/// [`CountingStore`]; the inner [`FsStore`] is exposed for polling
+/// reads that stay out of the count.
+pub(crate) struct CountingRig {
+    pub(crate) manager: Arc<SessionManager>,
+    pub(crate) store: Arc<FsStore>,
+    pub(crate) counting: Arc<CountingStore>,
+    _dir: tempfile::TempDir,
+}
+
+pub(crate) fn counting_two_engine_rig(
+    alpha: &Arc<ScriptEngine>,
+    beta: &Arc<ScriptEngine>,
+) -> CountingRig {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+    let counting = CountingStore::new(Arc::clone(&store));
+    let runner = RecordingRunner::new();
+    let manager = Arc::new(SessionManager::new(
+        Arc::clone(&counting) as Arc<dyn Store>,
+        Arc::new(EventHub::default()),
+        runner as Arc<dyn ProcessRunner>,
+        ManagerConfig::default(),
+    ));
+    manager.register_engine(Arc::clone(alpha) as Arc<dyn Engine>);
+    manager.register_engine(Arc::clone(beta) as Arc<dyn Engine>);
+    CountingRig {
+        manager,
+        store,
+        counting,
+        _dir: dir,
     }
 }
 

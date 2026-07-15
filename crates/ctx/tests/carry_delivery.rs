@@ -29,8 +29,9 @@ mod common_events;
 mod common_fake;
 use common_events::completions;
 use common_fake::{
-    ALPHA_WINDOW, BETA_WINDOW, EXIT_OK, Rig, ScriptEngine, decode, final_line, lines, session_line,
-    text_line, two_engine_rig, two_engine_spec, wait_state, wait_until,
+    ALPHA_WINDOW, BETA_WINDOW, EXIT_OK, Rig, ScriptEngine, counting_two_engine_rig, decode,
+    final_line, lines, session_line, text_line, two_engine_rig, two_engine_spec, wait_state,
+    wait_until,
 };
 
 /// Script lines emitting a bash `tool.started` and its `tool.finished`;
@@ -314,6 +315,127 @@ async fn a_switch_back_with_no_interim_turns_resumes_untouched() {
         carries(&events).is_empty(),
         "an untouched resume emits no agent.carry"
     );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one choreography walks the read count through switch, steady, and switch-back phases"
+)]
+async fn a_steady_no_carry_turn_start_never_reads_the_event_log() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[
+            lines(&[
+                session_line("alpha-s1"),
+                final_line("phase one"),
+                EXIT_OK.to_owned(),
+            ]),
+            lines(&[final_line("phase two"), EXIT_OK.to_owned()]),
+            lines(&[final_line("phase three"), EXIT_OK.to_owned()]),
+            lines(&[final_line("phase four"), EXIT_OK.to_owned()]),
+        ],
+    );
+    let beta = ScriptEngine::configured_windowed(
+        "beta",
+        BETA_WINDOW,
+        &[
+            lines(&[
+                session_line("beta-s1"),
+                text_line("beta interim work"),
+                EXIT_OK.to_owned(),
+            ]),
+            lines(&[final_line("beta steady"), EXIT_OK.to_owned()]),
+        ],
+    );
+    let rig = counting_two_engine_rig(&alpha, &beta);
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("kick off", "beta"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    rig.manager
+        .send(&sid, None, "still on alpha", None, None, true)
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+    assert_eq!(
+        rig.counting.events_after_reads(),
+        0,
+        "before any switch the marks gate alone decides"
+    );
+
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "over to beta",
+            Some("fake-2"),
+            Some("beta"),
+            true,
+        )
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| completions(events) == 3).await;
+    assert_eq!(
+        rig.counting.events_after_reads(),
+        1,
+        "the first switch reads once for its replay"
+    );
+
+    rig.manager
+        .send(&sid, None, "steady on beta", None, None, true)
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| completions(events) == 4).await;
+    assert_eq!(
+        rig.counting.events_after_reads(),
+        1,
+        "a steady post-switch turn decides no-carry without touching the log"
+    );
+
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "back to alpha",
+            Some("fake-1"),
+            Some("alpha"),
+            true,
+        )
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| completions(events) == 5).await;
+    assert_eq!(
+        rig.counting.events_after_reads(),
+        2,
+        "the switch back reads once for its bridge"
+    );
+    // The steady beta turn did not blind the switch back: its bridge
+    // still carries the interim work.
+    let a = alpha.specs();
+    assert_eq!(a.len(), 3);
+    assert_eq!(a[2].engine_session.as_deref(), Some("alpha-s1"));
+    let (bridge, rest) = a[2].prompt.split_once(BRIDGE_END).unwrap();
+    assert!(bridge.contains(BRIDGE_BEGIN));
+    assert!(bridge.contains("beta interim work"), "got {bridge}");
+    assert!(rest.ends_with("back to alpha"), "got {rest}");
+
+    rig.manager
+        .send(&sid, None, "steady on alpha", None, None, true)
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| completions(events) == 6).await;
+    assert_eq!(
+        rig.counting.events_after_reads(),
+        2,
+        "steady turns after the bridge stay off the log"
+    );
+    let a = alpha.specs();
+    assert_eq!(a[3].prompt, "steady on alpha", "no carry markers");
+    assert_eq!(a[3].engine_session.as_deref(), Some("alpha-s1"));
 }
 
 #[tokio::test]
@@ -860,6 +982,111 @@ async fn adoption_restores_engine_marks_and_the_bridge_slices_from_them() {
     let carried = carries(&events);
     assert_eq!(carried.len(), 1);
     assert_eq!(carried[0].engine, "beta");
+}
+
+#[tokio::test]
+async fn an_adopted_agent_starts_dirty_so_a_due_bridge_still_delivers() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[lines(&[final_line("picked up"), EXIT_OK.to_owned()])],
+    );
+    let beta = ScriptEngine::configured_windowed("beta", BETA_WINDOW, &[]);
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let mut meta = SessionMeta {
+        config: two_engine_spec("adopt me", "beta"),
+        state: SessionState::Running,
+        agents: BTreeMap::from([(
+            "a1".to_owned(),
+            AgentMeta {
+                parent_id: None,
+                engine: "alpha".to_owned(),
+                model: "fake-1".to_owned(),
+                effort: None,
+                definition: None,
+                tools: None,
+                max_turns: None,
+                system_prompt_extra: None,
+                depth: 0,
+                status: None,
+                engine_sessions: BTreeMap::from([
+                    ("alpha".to_owned(), "alpha-s1".to_owned()),
+                    ("beta".to_owned(), "beta-s1".to_owned()),
+                ]),
+                engine_marks: BTreeMap::new(),
+                pending_rebind: None,
+                turns_used: 0,
+                spent_usd: 0.0,
+            },
+        )]),
+        pins: BTreeMap::new(),
+    };
+    rig.store.create_session("s-dirty", &meta).unwrap();
+    // The stored log: one turn on alpha, then a beta interim turn past
+    // alpha's mark; the previous daemon died before alpha ran again.
+    let history = [
+        Event::AgentInput(AgentInput {
+            agent_id: "a1".to_owned(),
+            text: "alpha era task".to_owned(),
+        }),
+        Event::TurnStarted(TurnStarted {
+            agent_id: "a1".to_owned(),
+        }),
+        Event::AgentText(AgentText {
+            agent_id: "a1".to_owned(),
+            text: "alpha era work".to_owned(),
+            r#final: Some(true),
+        }),
+        Event::AgentInput(AgentInput {
+            agent_id: "a1".to_owned(),
+            text: "beta era task".to_owned(),
+        }),
+        Event::TurnStarted(TurnStarted {
+            agent_id: "a1".to_owned(),
+        }),
+        Event::AgentText(AgentText {
+            agent_id: "a1".to_owned(),
+            text: "beta era work".to_owned(),
+            r#final: Some(true),
+        }),
+    ];
+    let seqs: Vec<u64> = history
+        .iter()
+        .map(|e| rig.store.append_event("s-dirty", e).unwrap().seq)
+        .collect();
+    meta.agents.get_mut("a1").unwrap().engine_marks =
+        BTreeMap::from([("alpha".to_owned(), seqs[2]), ("beta".to_owned(), seqs[5])]);
+    rig.store.write_meta("s-dirty", &meta).unwrap();
+
+    rig.manager.adopt_session("s-dirty").await.unwrap();
+    rig.manager
+        .send("s-dirty", None, "carry on", None, None, true)
+        .await
+        .unwrap();
+    wait_state(&rig.store, "s-dirty", SessionState::Completed).await;
+
+    // A same-engine resume right after adoption still finds the interim
+    // turn cycle and bridges it onto the stored session.
+    let a = alpha.specs();
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].engine_session.as_deref(), Some("alpha-s1"));
+    let (bridge, rest) = a[0].prompt.split_once(BRIDGE_END).unwrap();
+    assert!(bridge.contains(BRIDGE_BEGIN));
+    assert!(
+        bridge.contains("beta era task") && bridge.contains("beta era work"),
+        "the interim cycle renders in the bridge: {bridge}"
+    );
+    assert!(
+        !bridge.contains("alpha era"),
+        "nothing before alpha's mark re-renders: {bridge}"
+    );
+    assert!(rest.ends_with("carry on"), "got {rest}");
+    assert!(beta.specs().is_empty(), "no turn runs on beta");
 }
 
 #[tokio::test]

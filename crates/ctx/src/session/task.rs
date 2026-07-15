@@ -364,6 +364,24 @@ struct Agent {
     /// name no engine but its current one has never switched, and the
     /// carry machinery stays inert for it.
     engine_marks: BTreeMap<String, u64>,
+    /// Whether the current engine's next resume may owe a bridge:
+    /// carry-renderable content may sit past that engine's mark. True
+    /// may be spurious (it costs one redundant log read); false must
+    /// never suppress a due bridge. That holds because every path that
+    /// can put content past the current mark re-sets the bit: a
+    /// final-text or tool-start emission sets it; a turn end stamps the
+    /// mark over everything emitted so far and clears it, or - when it
+    /// stamps nothing - sets it, which settles queued inputs too, since
+    /// an input renders only once a turn's start consumes it; an
+    /// applied engine swap sets it, because the swap changes which
+    /// engine's mark is current; adoption starts it set. The session
+    /// task is a single event loop and the only writer of
+    /// carry-renderable events - the manager's created-failed and
+    /// orphaned transitions and the fetch-progress pump also append,
+    /// but only `log` and `session.state` kinds, which no bridge
+    /// shows - so a bridge read that found no content may clear it:
+    /// nothing renderable can land between that read and the clear.
+    carry_dirty: bool,
     /// Messages waiting for the next turn boundary.
     queue: VecDeque<String>,
     /// The cancel handle of the running turn, when one executes.
@@ -840,6 +858,19 @@ fn carry_content(events: &[Event], agent: &str) -> bool {
     })
 }
 
+/// The agent whose carry-dirty bit an emitted event sets: the kinds that
+/// are bridge content on their own wherever they sit. Inputs are absent
+/// on purpose - an `agent.input` renders only once a turn's start
+/// consumes it, and that turn's end re-covers or re-dirties it (see
+/// [`Agent::carry_dirty`]).
+fn carry_dirty_agent(event: &Event) -> Option<&str> {
+    match event {
+        Event::AgentText(t) if t.r#final != Some(false) => Some(&t.agent_id),
+        Event::ToolStarted(t) => Some(&t.agent_id),
+        _ => None,
+    }
+}
+
 /// What a turn already announced to the session task, so repeats are
 /// suppressed.
 #[derive(Default)]
@@ -1273,6 +1304,7 @@ impl SessionTask {
             token: self.tokens.mint(&self.sid, ROOT_AGENT),
             engine_sessions: BTreeMap::new(),
             engine_marks: BTreeMap::new(),
+            carry_dirty: false,
             queue: VecDeque::from([prompt.clone()]),
             running: None,
             ctl: None,
@@ -1372,6 +1404,9 @@ impl SessionTask {
                     token,
                     engine_sessions: stored.engine_sessions.clone(),
                     engine_marks: stored.engine_marks.clone(),
+                    // Whatever the previous process knew about the dirty
+                    // bit is gone; unknown starts set.
+                    carry_dirty: true,
                     queue: VecDeque::new(),
                     running: None,
                     ctl: None,
@@ -1986,6 +2021,10 @@ impl SessionTask {
                 agent.model = rebind.model;
                 // Effort is engine-opaque; it never carries across engines.
                 agent.effort = None;
+                // The swap changes which engine's mark is current, and
+                // interim events may sit past it: the next resume must
+                // read the log to decide its bridge.
+                agent.carry_dirty = true;
                 agent.ladder_stale = true;
                 let escaped = if let Some(retry) = agent.retry.take() {
                     retry.token.cancel();
@@ -2042,6 +2081,10 @@ impl SessionTask {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "cap validation followed by one agent construction; splitting scatters it"
+    )]
     async fn handle_spawn(
         &mut self,
         parent: &str,
@@ -2111,6 +2154,7 @@ impl SessionTask {
             token: self.tokens.mint(&self.sid, &id),
             engine_sessions: BTreeMap::new(),
             engine_marks: BTreeMap::new(),
+            carry_dirty: false,
             queue: VecDeque::from([spec.prompt.clone()]),
             running: None,
             ctl: None,
@@ -3437,23 +3481,32 @@ impl SessionTask {
             agent.ctl = None;
             if agent.finished.is_some() {
                 // A straggler from a turn cancelled by kill or armed
-                // completion; the agent's story is already told.
+                // completion; the agent's story is already told. It
+                // stamps no mark, so the inputs its start consumed stay
+                // bridgeable should the agent revive.
+                agent.carry_dirty = true;
                 return;
             }
             (requested, agent.turn_resumed)
         };
         // The turn's streamed events all preceded this end report, so the
         // log seq here marks where the turn's engine last ran for the
-        // agent; a later switch-back bridge starts past it. The engine
-        // fields never mutate while a turn runs, so this is the engine
-        // that ran the turn even with a rebind pending. A turn that
-        // never ran delivered nothing to the engine and stamps no mark,
-        // so a retry re-renders the same bridge slice.
-        if !matches!(ended, TurnEnded::NotRun { .. })
-            && let Some(agent) = self.agents.get_mut(id)
-        {
-            let engine = agent.engine_name.clone();
-            agent.engine_marks.insert(engine, self.last_seq);
+        // agent; a later switch-back bridge starts past it, and the
+        // cleared dirty bit records that nothing renderable sits beyond
+        // it. The engine fields never mutate while a turn runs, so this
+        // is the engine that ran the turn even with a rebind pending. A
+        // turn that never ran delivered nothing to the engine and stamps
+        // no mark - a retry re-renders the same bridge slice - so it
+        // dirties the bit instead: the inputs its start consumed stay
+        // bridgeable.
+        if let Some(agent) = self.agents.get_mut(id) {
+            if matches!(ended, TurnEnded::NotRun { .. }) {
+                agent.carry_dirty = true;
+            } else {
+                let engine = agent.engine_name.clone();
+                agent.engine_marks.insert(engine, self.last_seq);
+                agent.carry_dirty = false;
+            }
         }
         let backstop = self.settle_backstop(id);
         self.emit_turn_end_usage(id).await;
@@ -4229,9 +4282,10 @@ impl SessionTask {
     /// when it starts a fresh native session on an engine after running
     /// elsewhere (the lost-session retry included). `None` - no carry,
     /// no event - for an agent that has only ever run on its current
-    /// engine, for a resume with nothing to bridge, and when the log
-    /// cannot be read: delivery degrades, the turn never fails. The
-    /// budget chain runs here, at the boundary where a rebind applies:
+    /// engine, for a resume with nothing to bridge (decided without
+    /// reading the log when the agent's dirty bit is clean), and when
+    /// the log cannot be read: delivery degrades, the turn never fails.
+    /// The budget chain runs here, at the boundary where a rebind applies:
     /// the session's `carry_budget` fraction of the adapter's
     /// `usable_window` answer, clamped under the engine's input-channel
     /// character cap.
@@ -4244,11 +4298,18 @@ impl SessionTask {
             if !agent.engine_marks.keys().any(|e| e != &agent.engine_name) {
                 return None;
             }
+            let stored = agent.engine_sessions.contains_key(&agent.engine_name);
+            // A resume with a clean dirty bit owes no bridge - nothing
+            // renderable landed past the current engine's mark - so the
+            // log stays unread. A fresh start replays regardless.
+            if stored && !agent.carry_dirty {
+                return None;
+            }
             (
                 Arc::clone(&agent.engine),
                 agent.engine_name.clone(),
                 agent.model.clone(),
-                agent.engine_sessions.contains_key(&agent.engine_name),
+                stored,
                 agent.engine_marks.get(&agent.engine_name).copied(),
             )
         };
@@ -4283,6 +4344,15 @@ impl SessionTask {
         // agent.input events leave the render slice.
         drop_unconsumed_inputs(&mut events, id);
         if framing == CarryFraming::Bridge && !carry_content(&events, id) {
+            // The read observed everything past the mark and found no
+            // content, and nothing renderable can have landed since -
+            // the session task is the only writer of carry-renderable
+            // events; the log's other writers append kinds no bridge
+            // shows - so later resumes may skip the read until the bit
+            // dirties again.
+            if let Some(agent) = self.agents.get_mut(id) {
+                agent.carry_dirty = false;
+            }
             return None;
         }
         let profile = self
@@ -4614,6 +4684,9 @@ impl SessionTask {
     async fn emit(&mut self, event: Event) {
         if self.broken {
             return;
+        }
+        if let Some(agent) = carry_dirty_agent(&event).and_then(|id| self.agents.get_mut(id)) {
+            agent.carry_dirty = true;
         }
         let store = Arc::clone(&self.store);
         let sid = self.sid.clone();
