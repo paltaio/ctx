@@ -270,7 +270,9 @@ fn state_change(event: &Event, state: SessionState) -> Option<()> {
 
 fn question_about(event: &Event, needle: &str) -> Option<QuestionAsked> {
     match event {
-        Event::QuestionAsked(q) if q.prompt.contains(needle) => Some(q.clone()),
+        Event::QuestionAsked(q) if q.questions.iter().any(|s| s.prompt.contains(needle)) => {
+            Some(q.clone())
+        }
         _ => None,
     }
 }
@@ -508,7 +510,7 @@ impl Flow for CrateFlow {
 
     async fn answer(&mut self, question_id: &str, answer: &str) {
         self.sess
-            .answer(question_id, answer)
+            .answer(question_id, json!(answer))
             .await
             .expect("the answer should apply");
     }
@@ -612,7 +614,7 @@ impl Flow for WireFlow {
         let id = format!("ans{}", self.next_req);
         let req = Request::QuestionAnswer(QuestionAnswer {
             question_id: question_id.to_owned(),
-            answer: json!(answer),
+            answers: json!(answer),
         });
         send_req(&mut self.client, &id, &req).await;
         let mut frames = Vec::new();

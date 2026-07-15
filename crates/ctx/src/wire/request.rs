@@ -228,11 +228,13 @@ pub struct SessionDelete {
     pub session: String,
 }
 
-/// Resolves an outstanding question.
+/// Resolves an outstanding question form. `answers` is an object keyed
+/// by question id, or a bare string when the form is a single freeform
+/// question.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuestionAnswer {
     pub question_id: String,
-    pub answer: Value,
+    pub answers: Value,
 }
 
 /// Resolves an outstanding approval.

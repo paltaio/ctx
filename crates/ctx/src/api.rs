@@ -1104,18 +1104,27 @@ impl Session {
         Ok(())
     }
 
-    /// Resolves an outstanding question. Inside its blocking window the
-    /// waiting helper delivers the answer; after a detach it is injected
-    /// as a message for the asking agent's next turn.
+    /// Resolves an outstanding question form. `answers` is an object
+    /// keyed by question id (e.g.
+    /// `json!({"scope": {"selected": ["all"]}, "reason": {"text": "OPS-441"}})`),
+    /// or a bare JSON string when the form is a single freeform question.
+    /// Inside its blocking window the waiting helper delivers the
+    /// source-stamped answers object; after a detach its rendered text is
+    /// injected as a message for the asking agent's next turn.
     ///
     /// # Errors
     ///
     /// Returns [`AnswerError::Stale`] (wrapped) for an already answered
-    /// question and [`AnswerError::NotFound`] for an unknown one.
-    pub async fn answer(&self, question_id: &str, answer: &str) -> Result<(), CtxError> {
+    /// question, [`AnswerError::NotFound`] for an unknown one, and
+    /// [`AnswerError::Invalid`] for answers the form refuses.
+    pub async fn answer(
+        &self,
+        question_id: &str,
+        answers: serde_json::Value,
+    ) -> Result<(), CtxError> {
         self.inner
             .harness
-            .answer_question(question_id, answer)
+            .answer_question(question_id, answers)
             .await?;
         Ok(())
     }

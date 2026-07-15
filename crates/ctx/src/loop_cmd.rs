@@ -689,7 +689,7 @@ async fn run_iteration(
 /// The operator commands the loop's stdin accepts.
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
-    Answer { question_id: String, answer: String },
+    Answer { question_id: String, answers: Value },
     Send { text: String },
     Stop,
 }
@@ -699,10 +699,7 @@ fn parse_command(line: &str) -> Option<Command> {
     match value.get("op")?.as_str()? {
         "answer" => Some(Command::Answer {
             question_id: value.get("question_id")?.as_str()?.to_owned(),
-            answer: match value.get("answer")? {
-                Value::String(text) => text.clone(),
-                other => other.to_string(),
-            },
+            answers: value.get("answer")?.clone(),
         }),
         "send" => Some(Command::Send {
             text: value.get("text")?.as_str()?.to_owned(),
@@ -730,8 +727,8 @@ async fn apply_command(sess: &Session, line: &str, out: &mpsc::UnboundedSender<S
     match parse_command(line) {
         Some(Command::Answer {
             question_id,
-            answer,
-        }) => match sess.answer(&question_id, &answer).await {
+            answers,
+        }) => match sess.answer(&question_id, answers).await {
             Ok(()) => Applied::Answered(question_id),
             Err(e) => {
                 warn(out, &format!("answer {question_id} failed: {e}"));
@@ -762,8 +759,7 @@ fn relay(plan: &Plan, out: &mpsc::UnboundedSender<String>, event: &Event) {
             &json!({
                 "event": "question.asked",
                 "question_id": q.question_id,
-                "prompt": q.prompt,
-                "options": q.options,
+                "questions": q.questions,
             }),
         ),
         Event::QuestionExpired(q) => emit(
@@ -1415,18 +1411,26 @@ mod tests {
         let socket = lp.ctx.store().run_dir(&sid).unwrap().join("harness.sock");
         let ask = tokio::spawn(call(
             socket,
-            request("ask", &token, json!({"prompt": "codeword?"})),
+            request(
+                "ask",
+                &token,
+                json!({"questions": [{"id": "q", "prompt": "codeword?", "freeform": true}]}),
+            ),
         ));
         let question = next_event(&mut lp.output, "question.asked").await;
-        assert_eq!(question["prompt"], "codeword?");
+        assert_eq!(question["questions"][0]["prompt"], "codeword?");
         let qid = question["question_id"].as_str().unwrap();
 
-        // The operator answers over the loop's stdin surface.
+        // The operator answers over the loop's stdin surface with the
+        // bare-string shorthand.
         lp.input
             .send(json!({"op": "answer", "question_id": qid, "answer": "zebra"}).to_string())
             .unwrap();
         let response = ask.await.unwrap();
-        assert_eq!(response["data"]["answer"], "zebra", "got {response}");
+        assert_eq!(
+            response["data"]["answers"]["q"]["text"], "zebra",
+            "got {response}"
+        );
 
         submit(&lp.ctx, &sid, done(true)).await;
         assert_eq!(lp.handle.await.unwrap().unwrap(), EXIT_COMPLETE);
@@ -1449,7 +1453,11 @@ mod tests {
         let socket = lp.ctx.store().run_dir(&sid).unwrap().join("harness.sock");
         let _ask = tokio::spawn(call(
             socket,
-            request("ask", &token, json!({"prompt": "codeword?"})),
+            request(
+                "ask",
+                &token,
+                json!({"questions": [{"id": "q", "prompt": "codeword?", "freeform": true}]}),
+            ),
         ));
         next_event(&mut lp.output, "question.asked").await;
 

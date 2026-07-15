@@ -42,6 +42,7 @@ mod common_driver;
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
 #[path = "common/helper.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_helper;
 #[path = "common/wire.rs"]
 mod common_wire;
@@ -870,18 +871,23 @@ async fn question_answer_round_trips_and_a_duplicate_is_stale() {
         request(
             "ask",
             &token,
-            json!({"prompt": "Continue?", "options": ["yes", "no"]}),
+            json!({"questions": [
+                {"id": "go", "prompt": "Continue?", "options": [{"label": "yes"}, {"label": "no"}]},
+            ]}),
         ),
     ));
     let question = next_event_of(&mut client, "question.asked").await;
     let question_id = question.data["question_id"].as_str().unwrap().to_owned();
+    assert_eq!(question.data["questions"][0]["id"], json!("go"));
 
+    // The answers object resolves the form and the blocked helper gets
+    // the stamped object.
     send_req(
         &mut client,
         "c2",
         &Request::QuestionAnswer(QuestionAnswer {
             question_id: question_id.clone(),
-            answer: json!("yes"),
+            answers: json!({"go": {"selected": ["yes"]}}),
         }),
     )
     .await;
@@ -890,7 +896,10 @@ async fn question_answer_round_trips_and_a_duplicate_is_stale() {
     assert!(res.ok, "answer failed: {res:?}");
     let response = ask.await.unwrap();
     assert_eq!(response["ok"], json!(true));
-    assert_eq!(response["data"]["answer"], json!("yes"));
+    assert_eq!(
+        response["data"]["answers"],
+        json!({"go": {"selected": ["yes"], "source": "operator"}})
+    );
 
     // Answering again mutates nothing and reports stale.
     send_req(
@@ -898,12 +907,100 @@ async fn question_answer_round_trips_and_a_duplicate_is_stale() {
         "c3",
         &Request::QuestionAnswer(QuestionAnswer {
             question_id,
-            answer: json!("no"),
+            answers: json!({"go": {"selected": ["no"]}}),
         }),
     )
     .await;
     let res = next_res_collecting(&mut client, &mut events).await;
     assert_eq!(error_code(&res), ErrorCode::Stale);
+}
+
+#[tokio::test]
+async fn question_answer_surfaces_the_error_codes_and_takes_the_shorthand() {
+    let d = core_daemon(SLOW_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+    let sid = create_session(&mut client).await;
+
+    let token = root_token(&d.ctx, &sid).await;
+    let ask = tokio::spawn(call(
+        harness_socket(&d.ctx, &sid),
+        request(
+            "ask",
+            &token,
+            json!({"questions": [{"id": "ref", "prompt": "Ticket?", "freeform": true}]}),
+        ),
+    ));
+    let question = next_event_of(&mut client, "question.asked").await;
+    let question_id = question.data["question_id"].as_str().unwrap().to_owned();
+
+    let mut events = Vec::new();
+
+    // An unknown id is not_found and invalid answers name the failing
+    // field; the question stays open through both.
+    send_req(
+        &mut client,
+        "c2",
+        &Request::QuestionAnswer(QuestionAnswer {
+            question_id: "q99".to_owned(),
+            answers: json!("lost"),
+        }),
+    )
+    .await;
+    let res = next_res_collecting(&mut client, &mut events).await;
+    assert_eq!(error_code(&res), ErrorCode::NotFound);
+    send_req(
+        &mut client,
+        "c3",
+        &Request::QuestionAnswer(QuestionAnswer {
+            question_id: question_id.clone(),
+            answers: json!({"ref": {"selected": ["x"]}}),
+        }),
+    )
+    .await;
+    let res = next_res_collecting(&mut client, &mut events).await;
+    assert_eq!(error_code(&res), ErrorCode::Invalid);
+    assert!(
+        res.error
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("invalid answers.ref"),
+        "got {res:?}"
+    );
+
+    // The removed `answer` field is an ordinary missing-answers failure.
+    let old_shape = Frame::Req(ReqFrame {
+        v: 2,
+        id: "c4".into(),
+        r#type: "question.answer".into(),
+        data: json!({"question_id": question_id, "answer": "OPS-441"}),
+    });
+    client.send(&old_shape).await.unwrap();
+    let res = next_res_collecting(&mut client, &mut events).await;
+    assert_eq!(error_code(&res), ErrorCode::Invalid);
+    assert!(
+        res.error.as_ref().unwrap().message.contains("answers"),
+        "got {res:?}"
+    );
+
+    // The single-freeform form takes the bare-string shorthand.
+    send_req(
+        &mut client,
+        "c5",
+        &Request::QuestionAnswer(QuestionAnswer {
+            question_id,
+            answers: json!("OPS-441"),
+        }),
+    )
+    .await;
+    let res = next_res_collecting(&mut client, &mut events).await;
+    assert!(res.ok, "shorthand answer failed: {res:?}");
+    let response = ask.await.unwrap();
+    assert_eq!(
+        response["data"]["answers"],
+        json!({"ref": {"text": "OPS-441", "source": "operator"}})
+    );
 }
 
 #[tokio::test]

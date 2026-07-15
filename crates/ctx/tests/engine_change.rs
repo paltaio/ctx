@@ -41,7 +41,7 @@ use common_fake::{
     sleep_line, text_line, two_engine_rig, two_engine_spec, unix_now, usage_line, wait_state,
     wait_until,
 };
-use common_helper::{call, request};
+use common_helper::{call, request, single_freeform};
 
 /// A stored two-engine session with a live root on alpha, optionally
 /// carrying a pending engine rebind.
@@ -513,7 +513,7 @@ async fn a_rebind_expires_detached_questions_and_denies_detached_approvals() {
     // windows lapse long before anyone answers.
     let response = call(
         socket.clone(),
-        request("ask", &token, json!({"prompt": "Proceed?"})),
+        request("ask", &token, single_freeform("Proceed?")),
     )
     .await;
     let question = response["detached"].as_str().unwrap().to_owned();
@@ -601,7 +601,7 @@ async fn answers_after_the_switch_expiry_are_stale_and_run_nothing() {
 
     let response = call(
         socket.clone(),
-        request("ask", &token, json!({"prompt": "Go?"})),
+        request("ask", &token, single_freeform("Go?")),
     )
     .await;
     let question = response["detached"].as_str().unwrap().to_owned();
@@ -626,7 +626,7 @@ async fn answers_after_the_switch_expiry_are_stale_and_run_nothing() {
 
     let err = rig
         .harness
-        .answer_question(&question, "late")
+        .answer_question(&question, json!("late"))
         .await
         .unwrap_err();
     assert!(matches!(err, AnswerError::Stale { .. }), "got {err:?}");
@@ -679,11 +679,7 @@ async fn a_notice_driven_turns_input_rides_a_later_switch_replay() {
 
     // The ask detaches inside turn 1 and its ttl lapses: the expiry
     // notice injects and alpha's second turn consumes it.
-    let response = call(
-        socket,
-        request("ask", &token, json!({"prompt": "Proceed?"})),
-    )
-    .await;
+    let response = call(socket, request("ask", &token, single_freeform("Proceed?"))).await;
     let id = response["detached"].as_str().unwrap().to_owned();
     wait_until(&rig.store, &sid, |events| completions(events) == 1).await;
     let notice = format!(
@@ -1200,7 +1196,7 @@ async fn a_switch_back_send_while_a_rebind_is_pending_is_an_accept() {
     .await;
     // A detached question is open across the switch-back; an inert apply
     // must not expire it.
-    let response = call(socket, request("ask", &token, json!({"prompt": "Go?"}))).await;
+    let response = call(socket, request("ask", &token, single_freeform("Go?"))).await;
     let question = response["detached"].as_str().unwrap().to_owned();
 
     rig.manager
@@ -1254,7 +1250,7 @@ async fn a_switch_back_send_while_a_rebind_is_pending_is_an_accept() {
         "the inert apply expires no waits"
     );
     rig.harness
-        .answer_question(&question, "yes")
+        .answer_question(&question, json!("yes"))
         .await
         .expect("the question survives the switch-back");
     let meta = rig.store.read_meta(&sid).unwrap();

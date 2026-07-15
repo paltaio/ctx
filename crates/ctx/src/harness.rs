@@ -41,7 +41,10 @@ use crate::session::{
 };
 use crate::store::{Store, StoreError};
 use crate::waits::{Approval, Question, QuestionOutcome, Verdict, Waits};
-use crate::wire::{ApprovalMode, ApprovalTimeout, ErrorCode, Policies, ToolSpec, WireError};
+use crate::wire::{
+    ApprovalMode, ApprovalTimeout, ErrorCode, Policies, QuestionOption, QuestionSpec, ToolSpec,
+    WireError,
+};
 
 /// The socket file name inside a session's run directory.
 const SOCKET_NAME: &str = "harness.sock";
@@ -108,6 +111,10 @@ pub enum AnswerError {
     Stale { id: String },
     #[error("no pending wait {id}")]
     NotFound { id: String },
+    /// The answers value failed validation against the form; nothing was
+    /// mutated.
+    #[error("{message}")]
+    Invalid { message: String },
     #[error("session failed the answer")]
     Session(#[source] SessionError),
 }
@@ -283,27 +290,32 @@ impl HarnessServer {
         self.prune_gone_owners();
     }
 
-    /// Routes an answer into a question's pending state. Inside the
-    /// blocking window the waiting helper connection is unblocked with the
-    /// answer; after a detach the answer is injected as a message for the
-    /// asking agent's next turn.
+    /// Routes an answer into a question form's pending state. `answers`
+    /// is an object keyed by question id, or a bare string when the form
+    /// is a single freeform question; it is validated against the stored
+    /// form spec and every delivered answer object is stamped with
+    /// `"source": "operator"`. Inside the blocking window the waiting
+    /// helper connection is unblocked with the stamped object; after a
+    /// detach its rendered text is injected as a message for the asking
+    /// agent's next turn.
     ///
     /// # Errors
     ///
     /// Returns [`AnswerError::Stale`] for an already answered question,
-    /// [`AnswerError::NotFound`] for an unknown one, and the session error
-    /// when the session refuses the resolution.
+    /// [`AnswerError::NotFound`] for an unknown one,
+    /// [`AnswerError::Invalid`] for answers the form refuses, and the
+    /// session error when the session refuses the resolution.
     pub async fn answer_question(
         &self,
         id: &str,
-        answer: &str,
+        answers: Value,
     ) -> Result<PendingResolution, AnswerError> {
         // Claim first, resolve second: setting the watch under the lock
         // makes exactly one answer win, and it makes the claim visible
         // before the manager consumes the pending - so a helper whose
         // window lapses concurrently always finds the answer on its
         // post-detach recheck instead of losing it.
-        let sid = {
+        let (sid, rendered) = {
             let questions = self.questions();
             let Some(question) = questions.get(id) else {
                 return Err(AnswerError::NotFound { id: id.to_owned() });
@@ -311,16 +323,20 @@ impl HarnessServer {
             if question.tx.borrow().is_some() {
                 return Err(AnswerError::Stale { id: id.to_owned() });
             }
+            let delivered = validate_answers(&question.questions, &answers)
+                .map_err(|message| AnswerError::Invalid { message })?;
+            let rendered = render_answers(&question.questions, &delivered);
             question
                 .tx
-                .send_replace(Some(QuestionOutcome::Answer(answer.to_owned())));
-            question.sid.clone()
+                .send_replace(Some(QuestionOutcome::Answer(delivered)));
+            (question.sid.clone(), rendered)
         };
         // The manager's pending state decides blocking vs injected and
         // performs the injection itself; the watch only delivers the
-        // answer text to whoever is blocked on this connection or polling.
+        // answers object to whoever is blocked on this connection or
+        // polling.
         self.manager
-            .resolve_pending(&sid, id, answer)
+            .resolve_pending(&sid, id, &rendered)
             .await
             .map_err(AnswerError::Session)
     }
@@ -736,16 +752,21 @@ impl HarnessServer {
         }
     }
 
-    /// Asks the caller's question and blocks the connection for the
+    /// Asks the caller's question form and blocks the connection for the
     /// outcome, up to the question blocking window; a lapsed window detaches
-    /// the wait and reports the question id instead. A `ttl_s` policy caps
-    /// the whole wait from the ask: a ttl that lapses inside the blocking
-    /// window expires the question here (nonzero), and a ttl outliving the
-    /// window is armed to expire the detached wait.
+    /// the wait and reports the question id instead. A ttl caps the whole
+    /// wait from the ask - the smaller of the `ttl_s` arg and the session
+    /// policy: a ttl that lapses inside the blocking window expires the
+    /// question here (nonzero), and a ttl outliving the window is armed to
+    /// expire the detached wait.
     async fn op_ask(self: &Arc<Self>, sid: &str, agent: &str, args: Value) -> Response {
         let args: AskArgs = match parse(args) {
             Ok(args) => args,
             Err(response) => return response,
+        };
+        let questions = match validate_questions(args.questions.as_ref(), args.ttl_s) {
+            Ok(questions) => questions,
+            Err(message) => return Response::err(ErrorCode::Invalid, message),
         };
         let id = format!("q{}", self.next_question.fetch_add(1, Ordering::Relaxed));
         let (tx, mut rx) = watch::channel(None);
@@ -753,21 +774,24 @@ impl HarnessServer {
             id.clone(),
             Question {
                 sid: sid.to_owned(),
+                questions: questions.clone(),
                 tx,
             },
         );
-        let spec = AskSpec {
-            prompt: args.prompt,
-            options: args.options,
-            multi: args.multi,
-            allow_other: args.allow_other,
-        };
-        let (policy_block, ttl_s) = match self.manager.ask_question(sid, agent, &id, spec).await {
-            Ok(policy) => policy,
-            Err(e) => {
-                self.questions().remove(&id);
-                return session_err(&e);
-            }
+        let spec = AskSpec { questions };
+        let (policy_block, policy_ttl) =
+            match self.manager.ask_question(sid, agent, &id, spec).await {
+                Ok(policy) => policy,
+                Err(e) => {
+                    self.questions().remove(&id);
+                    return session_err(&e);
+                }
+            };
+        // The policy ttl is a ceiling: a request may tighten it, never
+        // loosen it; either side alone applies as given.
+        let ttl_s = match (args.ttl_s, policy_ttl) {
+            (Some(arg), Some(policy)) => Some(arg.min(policy)),
+            (arg, policy) => arg.or(policy),
         };
         // The ttl clock is anchored at the ask and spans the blocking
         // window and the detached wait alike.
@@ -1639,12 +1663,287 @@ fn inject_view(mut data: Value) -> Value {
 }
 
 /// Maps a question outcome onto the helper's response line: an answer
-/// prints and exits zero, an expiry renders the nonzero notice.
+/// delivers the stamped answers object and exits zero, an expiry renders
+/// the nonzero notice.
 fn render_question_outcome(id: &str, outcome: QuestionOutcome) -> Response {
     match outcome {
-        QuestionOutcome::Answer(answer) => Response::answer(&answer),
+        QuestionOutcome::Answer(answers) => Response::ok(json!({ "answers": answers })),
         QuestionOutcome::Expired => Response::expired(id),
     }
+}
+
+/// Renders a delivered answers object as text: a single freeform
+/// question's answer prints its `text` raw, a single option question's
+/// lone selection (no `other`, no `notes`) prints the label raw, and
+/// everything else prints the object as compact JSON. The stamped
+/// `source` never affects case selection.
+fn render_answers(questions: &[QuestionSpec], answers: &Value) -> String {
+    if let [question] = questions
+        && let Some(answer) = answers.get(&question.id)
+    {
+        if question.options.is_none()
+            && let Some(text) = answer.get("text").and_then(Value::as_str)
+        {
+            return text.to_owned();
+        }
+        if question.options.is_some()
+            && answer.get("other").is_none()
+            && answer.get("notes").is_none()
+            && let Some(selected) = answer.get("selected").and_then(Value::as_array)
+            && let [label] = selected.as_slice()
+            && let Some(label) = label.as_str()
+        {
+            return label.to_owned();
+        }
+    }
+    answers.to_string()
+}
+
+/// Validates an ask's raw `questions` value (with the `ttl_s` bound
+/// checked in order between the array checks and the per-question walk)
+/// into the typed form the event carries and answers validate against.
+/// The walk names the failing index and field; typed deserialization
+/// would fail wholesale with serde's message instead.
+fn validate_questions(
+    raw: Option<&Value>,
+    ttl_s: Option<u64>,
+) -> Result<Vec<QuestionSpec>, String> {
+    let Some(raw) = raw else {
+        return Err("invalid questions: missing".to_owned());
+    };
+    let Some(items) = raw.as_array() else {
+        return Err("invalid questions: must be an array".to_owned());
+    };
+    if items.is_empty() {
+        return Err("invalid questions: must not be empty".to_owned());
+    }
+    if ttl_s == Some(0) {
+        return Err("invalid ttl_s: must be positive".to_owned());
+    }
+    let mut questions: Vec<QuestionSpec> = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let id = match item.get("id") {
+            Some(Value::String(id)) if !id.is_empty() => id.clone(),
+            _ => {
+                return Err(format!(
+                    "invalid questions[{i}].id: must be a nonempty string"
+                ));
+            }
+        };
+        if questions.iter().any(|q| q.id == id) {
+            return Err(format!("invalid questions[{i}].id: duplicate \"{id}\""));
+        }
+        let prompt = match item.get("prompt") {
+            Some(Value::String(prompt)) => prompt.clone(),
+            _ => return Err(format!("invalid questions[{i}].prompt: must be a string")),
+        };
+        let freeform = question_flag(item, i, "freeform")?;
+        let multi = question_flag(item, i, "multi")?;
+        let allow_other = question_flag(item, i, "allow_other")?;
+        let notes = question_flag(item, i, "notes")?;
+        // Only `freeform: true` counts; `false` is as good as absent.
+        if item.get("options").is_some() == (freeform == Some(true)) {
+            return Err(format!(
+                "invalid questions[{i}]: exactly one of options or freeform"
+            ));
+        }
+        let options = match item.get("options") {
+            Some(value) => Some(validate_options(value, i)?),
+            None => None,
+        };
+        if options.is_none() {
+            for (field, value) in [
+                ("multi", multi),
+                ("allow_other", allow_other),
+                ("notes", notes),
+            ] {
+                if value.is_some() {
+                    return Err(format!("invalid questions[{i}].{field}: requires options"));
+                }
+            }
+        }
+        questions.push(QuestionSpec {
+            id,
+            prompt,
+            options,
+            freeform,
+            multi,
+            allow_other,
+            notes,
+        });
+    }
+    Ok(questions)
+}
+
+/// Reads one of a question's optional boolean switches.
+fn question_flag(item: &Value, i: usize, field: &str) -> Result<Option<bool>, String> {
+    match item.get(field) {
+        None => Ok(None),
+        Some(Value::Bool(flag)) => Ok(Some(*flag)),
+        Some(_) => Err(format!("invalid questions[{i}].{field}: must be a boolean")),
+    }
+}
+
+/// Validates one question's `options` array.
+fn validate_options(value: &Value, i: usize) -> Result<Vec<QuestionOption>, String> {
+    let Some(items) = value.as_array() else {
+        return Err(format!("invalid questions[{i}].options: must be an array"));
+    };
+    if items.is_empty() {
+        return Err(format!("invalid questions[{i}].options: must not be empty"));
+    }
+    let mut options: Vec<QuestionOption> = Vec::with_capacity(items.len());
+    for (j, item) in items.iter().enumerate() {
+        let label = match item.get("label") {
+            Some(Value::String(label)) if !label.is_empty() => label.clone(),
+            _ => {
+                return Err(format!(
+                    "invalid questions[{i}].options[{j}].label: must be a nonempty string"
+                ));
+            }
+        };
+        if options.iter().any(|o| o.label == label) {
+            return Err(format!(
+                "invalid questions[{i}].options[{j}].label: duplicate \"{label}\""
+            ));
+        }
+        let detail = match item.get("detail") {
+            None => None,
+            Some(Value::String(detail)) => Some(detail.clone()),
+            Some(_) => {
+                return Err(format!(
+                    "invalid questions[{i}].options[{j}].detail: must be a string"
+                ));
+            }
+        };
+        options.push(QuestionOption { label, detail });
+    }
+    Ok(options)
+}
+
+/// Validates an answers value against the form: applies the bare-string
+/// single-freeform shorthand, checks every answered question in form
+/// order, and returns the delivered object with `"source": "operator"`
+/// stamped on each answer. Partial answers are legal; an empty object is
+/// not.
+fn validate_answers(questions: &[QuestionSpec], answers: &Value) -> Result<Value, String> {
+    let shorthand;
+    let object = match answers {
+        Value::Object(object) => object,
+        Value::String(text) => {
+            if !matches!(questions, [question] if question.options.is_none()) {
+                return Err("invalid answers: form is not a single freeform question".to_owned());
+            }
+            shorthand =
+                serde_json::Map::from_iter([(questions[0].id.clone(), json!({ "text": text }))]);
+            &shorthand
+        }
+        _ => return Err("invalid answers: must be an object or string".to_owned()),
+    };
+    if object.is_empty() {
+        return Err("invalid answers: must answer at least one question".to_owned());
+    }
+    for key in object.keys() {
+        if !questions.iter().any(|q| q.id == *key) {
+            return Err(format!("invalid answers.{key}: unknown question"));
+        }
+    }
+    let mut delivered = serde_json::Map::new();
+    for question in questions {
+        if let Some(answer) = object.get(&question.id) {
+            delivered.insert(question.id.clone(), validate_answer(question, answer)?);
+        }
+    }
+    Ok(Value::Object(delivered))
+}
+
+/// Validates one question's answer object and returns its delivered,
+/// source-stamped form; fields outside the answer vocabulary are dropped.
+fn validate_answer(question: &QuestionSpec, answer: &Value) -> Result<Value, String> {
+    let id = &question.id;
+    let Some(fields) = answer.as_object() else {
+        return Err(format!("invalid answers.{id}: must be an object"));
+    };
+    if fields.contains_key("source") {
+        return Err(format!("invalid answers.{id}.source: host-stamped"));
+    }
+    let mut delivered = serde_json::Map::new();
+    let Some(options) = &question.options else {
+        let Some(text) = fields.get("text").and_then(Value::as_str) else {
+            return Err(format!("invalid answers.{id}.text: must be a string"));
+        };
+        for field in ["selected", "other", "notes"] {
+            if fields.contains_key(field) {
+                return Err(format!("invalid answers.{id}.{field}: not enabled"));
+            }
+        }
+        delivered.insert("text".to_owned(), json!(text));
+        delivered.insert("source".to_owned(), json!("operator"));
+        return Ok(Value::Object(delivered));
+    };
+    if fields.contains_key("text") {
+        return Err(format!("invalid answers.{id}.text: not enabled"));
+    }
+    if let Some(selected) = fields.get("selected") {
+        let labels: Vec<&str> = selected
+            .as_array()
+            .map(|entries| entries.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if selected
+            .as_array()
+            .is_none_or(|entries| entries.len() != labels.len())
+        {
+            return Err(format!(
+                "invalid answers.{id}.selected: must be an array of strings"
+            ));
+        }
+        if labels.is_empty() {
+            return Err(format!("invalid answers.{id}.selected: must not be empty"));
+        }
+        for (index, label) in labels.iter().enumerate() {
+            if labels[..index].contains(label) {
+                return Err(format!(
+                    "invalid answers.{id}.selected: duplicate \"{label}\""
+                ));
+            }
+        }
+        for label in &labels {
+            if !options.iter().any(|o| o.label == *label) {
+                return Err(format!(
+                    "invalid answers.{id}.selected: no option \"{label}\""
+                ));
+            }
+        }
+        if labels.len() > 1 && question.multi != Some(true) {
+            return Err(format!(
+                "invalid answers.{id}.selected: multiple selections need multi"
+            ));
+        }
+        delivered.insert("selected".to_owned(), json!(labels));
+    }
+    if let Some(other) = fields.get("other") {
+        let Some(other) = other.as_str() else {
+            return Err(format!("invalid answers.{id}.other: must be a string"));
+        };
+        if question.allow_other != Some(true) {
+            return Err(format!("invalid answers.{id}.other: not enabled"));
+        }
+        delivered.insert("other".to_owned(), json!(other));
+    }
+    if let Some(notes) = fields.get("notes") {
+        let Some(notes) = notes.as_str() else {
+            return Err(format!("invalid answers.{id}.notes: must be a string"));
+        };
+        if question.notes != Some(true) {
+            return Err(format!("invalid answers.{id}.notes: not enabled"));
+        }
+        delivered.insert("notes".to_owned(), json!(notes));
+    }
+    if !delivered.contains_key("selected") && !delivered.contains_key("other") {
+        return Err(format!("invalid answers.{id}: needs selected or other"));
+    }
+    delivered.insert("source".to_owned(), json!("operator"));
+    Ok(Value::Object(delivered))
 }
 
 /// Maps a callback outcome onto the helper's response line.
@@ -1757,17 +2056,18 @@ fn session_err(e: &SessionError) -> Response {
 
 #[derive(Debug, Deserialize)]
 struct AskArgs {
-    prompt: String,
+    /// The question array, kept raw so validation can name the failing
+    /// index and field.
     #[serde(default)]
-    options: Option<Vec<String>>,
-    #[serde(default)]
-    multi: Option<bool>,
-    #[serde(default)]
-    allow_other: bool,
+    questions: Option<Value>,
     /// Overrides the session's question blocking window, as `ctx ask
     /// --block` does.
     #[serde(default)]
     block_s: Option<u64>,
+    /// Tightens the session's question `ttl_s`; the effective ttl is the
+    /// smaller of the two present values.
+    #[serde(default)]
+    ttl_s: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]

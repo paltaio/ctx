@@ -35,6 +35,7 @@ mod common_driver;
 mod common_fake;
 #[cfg(test)]
 #[path = "../tests/common/helper.rs"]
+#[expect(dead_code, reason = "the loop tests use only part of the scaffold")]
 #[expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 mod common_helper;
 #[cfg(test)]

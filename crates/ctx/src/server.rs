@@ -706,13 +706,9 @@ impl Server {
             },
             Request::ImageStatus(_) => image_status_res(core, id).await,
             Request::QuestionAnswer(answer) => {
-                let text = match &answer.answer {
-                    Value::String(text) => text.clone(),
-                    other => other.to_string(),
-                };
                 let result = core
                     .harness()
-                    .answer_question(&answer.question_id, &text)
+                    .answer_question(&answer.question_id, answer.answers)
                     .await;
                 answer_res(id, result.map(|_| ()))
             }
@@ -1280,6 +1276,7 @@ fn answer_code(e: &AnswerError) -> ErrorCode {
     match e {
         AnswerError::Stale { .. } => ErrorCode::Stale,
         AnswerError::NotFound { .. } => ErrorCode::NotFound,
+        AnswerError::Invalid { .. } => ErrorCode::Invalid,
         AnswerError::Session(e) => e.wire_code(),
     }
 }

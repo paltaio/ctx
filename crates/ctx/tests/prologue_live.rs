@@ -195,11 +195,15 @@ async fn the_prologue_alone_drives_ask_and_result_through_the_sandbox() {
         .await;
         let asked = question(&events).unwrap();
         assert_eq!(asked.agent_id, "a1");
-        assert!(!asked.prompt.is_empty(), "the question carries a prompt");
-        eprintln!("question {} asked: {:?}", asked.question_id, asked.prompt);
+        let prompts: Vec<&str> = asked.questions.iter().map(|q| q.prompt.as_str()).collect();
+        assert!(
+            prompts.iter().any(|p| !p.is_empty()),
+            "the question carries a prompt"
+        );
+        eprintln!("question {} asked: {prompts:?}", asked.question_id);
 
         let resolution = harness
-            .answer_question(&asked.question_id, ANSWER)
+            .answer_question(&asked.question_id, json!(ANSWER))
             .await
             .unwrap();
         assert_eq!(

@@ -304,17 +304,44 @@ pub struct ApprovalRequested {
     pub args: Value,
 }
 
-/// An agent asked the user a question.
+/// An agent asked the user a form of one or more questions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionAsked {
     pub question_id: String,
     pub agent_id: String,
+    /// The validated question array from the ask.
+    pub questions: Vec<QuestionSpec>,
+}
+
+/// One question of a form: option questions carry `options` (with the
+/// `multi`, `allow_other`, and `notes` switches), freeform questions
+/// carry `freeform: true`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionSpec {
+    /// The question's id, unique within the form; answers key on it.
+    pub id: String,
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub options: Option<Vec<String>>,
+    pub options: Option<Vec<QuestionOption>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeform: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multi: Option<bool>,
-    pub allow_other: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_other: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<bool>,
+}
+
+/// One selectable option of an option question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    /// The option's label, unique within the question; selections carry
+    /// it verbatim.
+    pub label: String,
+    /// Plain explanatory text; renderers decide presentation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// A question's `ttl_s` lapsed unanswered; a later `question.answer`

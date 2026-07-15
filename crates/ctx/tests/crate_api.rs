@@ -27,6 +27,7 @@ mod common_core;
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_driver;
 #[path = "common/helper.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_helper;
 use common_core::{SLOW_SCRIPT, harness_socket, root_token};
 use common_driver::FakeDriver;
@@ -106,7 +107,9 @@ async fn the_public_api_drives_a_session_end_to_end() {
         request(
             "ask",
             &token,
-            json!({"prompt": "Continue?", "options": ["yes", "no"]}),
+            json!({"questions": [
+                {"id": "go", "prompt": "Continue?", "options": [{"label": "yes"}, {"label": "no"}]},
+            ]}),
         ),
     ));
     let question = wait_event(&mut events, |e| match e {
@@ -114,15 +117,23 @@ async fn the_public_api_drives_a_session_end_to_end() {
         _ => None,
     })
     .await;
-    assert_eq!(question.prompt, "Continue?");
+    assert_eq!(question.questions[0].prompt, "Continue?");
     assert_eq!(question.agent_id, "a1");
-    sess.answer(&question.question_id, "yes").await.unwrap();
+    sess.answer(&question.question_id, json!({"go": {"selected": ["yes"]}}))
+        .await
+        .unwrap();
     let response = ask.await.unwrap();
     assert_eq!(response["ok"], json!(true));
-    assert_eq!(response["data"]["answer"], json!("yes"));
+    assert_eq!(
+        response["data"]["answers"],
+        json!({"go": {"selected": ["yes"], "source": "operator"}})
+    );
 
     // Answering again is stale, not a mutation.
-    let err = sess.answer(&question.question_id, "no").await.unwrap_err();
+    let err = sess
+        .answer(&question.question_id, json!({"go": {"selected": ["no"]}}))
+        .await
+        .unwrap_err();
     assert!(matches!(err, CtxError::Answer(AnswerError::Stale { .. })));
 
     // The turn ends and the session completes with the final text as its

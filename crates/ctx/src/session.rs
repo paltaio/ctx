@@ -28,7 +28,7 @@ use crate::store::{SessionMeta, Store, StoreError};
 use crate::waits::Waits;
 use crate::wire::{
     AgentDefinition, ApprovalTimeout, ContextBudgetPolicy, ErrorCode, Event, Policies,
-    SessionCreate, SessionState, SessionStateChange, ToolSpec, error_chain,
+    QuestionSpec, SessionCreate, SessionState, SessionStateChange, ToolSpec, error_chain,
 };
 
 mod locks;
@@ -265,13 +265,10 @@ pub(crate) struct ResolvedSpawn {
 /// engine execs.
 pub const AGENT_TOKEN_ENV: &str = "CTX_AGENT";
 
-/// What one question asks, minus its id and asker.
+/// What one ask asks, minus its id and asker: the validated form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AskSpec {
-    pub prompt: String,
-    pub options: Option<Vec<String>>,
-    pub multi: Option<bool>,
-    pub allow_other: bool,
+    pub questions: Vec<QuestionSpec>,
 }
 
 /// One agent's row in an agents listing.

@@ -8,22 +8,27 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use serde_json::Value;
 use tokio::sync::watch;
 
-/// How an open question resolved: an answer, or an expiry. Expiry never
-/// carries an answer value.
+use crate::wire::QuestionSpec;
+
+/// How an open question resolved: the delivered answers object, stamped
+/// with `source`, or an expiry. Expiry never carries an answer value.
 #[derive(Debug, Clone)]
 pub(crate) enum QuestionOutcome {
-    Answer(String),
+    Answer(Value),
     Expired,
 }
 
-/// One question the harness has open: where it lives and the channel its
-/// outcome is delivered through. The watch holds `None` until resolved;
-/// blocking helpers and `wait` pollers subscribe to it.
+/// One question form the harness has open: where it lives, the validated
+/// form spec answers validate against, and the channel its outcome is
+/// delivered through. The watch holds `None` until resolved; blocking
+/// helpers and `wait` pollers subscribe to it.
 #[derive(Debug)]
 pub(crate) struct Question {
     pub(crate) sid: String,
+    pub(crate) questions: Vec<QuestionSpec>,
     pub(crate) tx: watch::Sender<Option<QuestionOutcome>>,
 }
 

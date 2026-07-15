@@ -2679,10 +2679,7 @@ impl SessionTask {
         self.emit(Event::QuestionAsked(QuestionAsked {
             question_id: id,
             agent_id: agent,
-            prompt: spec.prompt,
-            options: spec.options,
-            multi: spec.multi,
-            allow_other: spec.allow_other,
+            questions: spec.questions,
         }))
         .await;
         self.recompute("question asked").await;

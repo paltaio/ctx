@@ -99,7 +99,7 @@ fn tool_spec(name: &str, ask_first: Option<bool>) -> ToolSpec {
     }
 }
 
-use common_helper::{call, call_raw, request};
+use common_helper::{call, call_raw, request, single_freeform};
 
 fn is_ok(response: &Value) -> bool {
     response["ok"].as_bool().unwrap()
@@ -234,38 +234,67 @@ async fn a_valid_token_attributes_the_call_and_rides_the_exec_env() {
 }
 
 #[tokio::test]
-async fn an_ask_answered_inside_the_window_returns_the_answer() {
+async fn a_two_question_form_round_trips_and_an_in_window_answer_is_stamped() {
     let rig = rig(&[long_turn()]);
     let (sid, socket, token) = rig.start(create_spec("ask away")).await;
 
+    let form = json!([
+        {
+            "id": "scope",
+            "prompt": "Which machines?",
+            "options": [
+                {"label": "all", "detail": "every machine in the project"},
+                {"label": "linux-only"},
+            ],
+            "multi": true,
+            "allow_other": true,
+            "notes": true,
+        },
+        {"id": "reason", "prompt": "Ticket ref?", "freeform": true},
+    ]);
     let ask = tokio::spawn(call(
         socket,
-        request(
-            "ask",
-            &token,
-            json!({
-                "prompt": "Deploy to staging too?",
-                "options": ["yes", "no"],
-                "allow_other": false,
-            }),
-        ),
+        request("ask", &token, json!({ "questions": form })),
     ));
     let events = wait_until(&rig.store, &sid, |e| !asked_ids(e).is_empty()).await;
     let id = asked_ids(&events).pop().unwrap();
-    assert!(events.iter().any(|e| matches!(
-        e,
-        Event::QuestionAsked(q)
-            if q.question_id == id
-                && q.agent_id == "a1"
-                && q.prompt == "Deploy to staging too?"
-                && q.options == Some(vec!["yes".to_owned(), "no".to_owned()])
-    )));
+    // The event carries the validated form, unflattened, absent switches
+    // staying absent.
+    let asked = events
+        .iter()
+        .find_map(|e| match e {
+            Event::QuestionAsked(q) if q.question_id == id => Some(q.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(asked.agent_id, "a1");
+    assert_eq!(serde_json::to_value(&asked.questions).unwrap(), form);
 
-    let resolution = rig.harness.answer_question(&id, "yes").await.unwrap();
+    let resolution = rig
+        .harness
+        .answer_question(
+            &id,
+            json!({
+                "scope": {"selected": ["all", "linux-only"], "notes": "skip db-3"},
+                "reason": {"text": "OPS-441"},
+            }),
+        )
+        .await
+        .unwrap();
     assert_eq!(resolution, PendingResolution::Blocking);
     let response = ask.await.unwrap();
     assert!(is_ok(&response), "got {response}");
-    assert_eq!(response["data"]["answer"], "yes");
+    assert_eq!(
+        response["data"]["answers"],
+        json!({
+            "scope": {
+                "selected": ["all", "linux-only"],
+                "notes": "skip db-3",
+                "source": "operator",
+            },
+            "reason": {"text": "OPS-441", "source": "operator"},
+        })
+    );
 }
 
 #[tokio::test]
@@ -281,7 +310,7 @@ async fn a_lapsed_window_detaches_and_a_late_answer_injects_and_serves_wait() {
     // The 2-policy-second window lapses long before anyone answers.
     let response = call(
         socket.clone(),
-        request("ask", &token, json!({"prompt": "Proceed?"})),
+        request("ask", &token, single_freeform("Proceed?")),
     )
     .await;
     assert!(is_ok(&response), "got {response}");
@@ -298,9 +327,14 @@ async fn a_lapsed_window_detaches_and_a_late_answer_injects_and_serves_wait() {
     assert_eq!(response["detached"].as_str(), Some(id.as_str()));
 
     // The turn ends, nothing runs, and the detached wait suspends the
-    // session; the late answer is injected and resumes it.
+    // session; the late answer - the bare-string shorthand for the
+    // single-freeform form - is injected and resumes it.
     wait_state(&rig.store, &sid, SessionState::Suspended).await;
-    let resolution = rig.harness.answer_question(&id, "go ahead").await.unwrap();
+    let resolution = rig
+        .harness
+        .answer_question(&id, json!("go ahead"))
+        .await
+        .unwrap();
     assert_eq!(resolution, PendingResolution::Injected);
 
     // A wait after resolution picks the answer up immediately, while the
@@ -311,7 +345,10 @@ async fn a_lapsed_window_detaches_and_a_late_answer_injects_and_serves_wait() {
     )
     .await;
     assert!(is_ok(&response), "got {response}");
-    assert_eq!(response["data"]["answer"], "go ahead");
+    assert_eq!(
+        response["data"]["answers"],
+        json!({"q": {"text": "go ahead", "source": "operator"}})
+    );
 
     wait_state(&rig.store, &sid, SessionState::Completed).await;
     let specs = rig.engine.specs();
@@ -329,18 +366,32 @@ async fn a_duplicate_answer_is_stale_and_an_unknown_id_is_not_found() {
 
     let ask = tokio::spawn(call(
         socket,
-        request("ask", &token, json!({"prompt": "Sure?"})),
+        request("ask", &token, single_freeform("Sure?")),
     ));
     wait_until(&rig.store, &sid, |e| !asked_ids(e).is_empty()).await;
 
-    rig.harness.answer_question("q1", "yes").await.unwrap();
-    let err = rig.harness.answer_question("q1", "no").await.unwrap_err();
+    rig.harness
+        .answer_question("q1", json!("yes"))
+        .await
+        .unwrap();
+    let err = rig
+        .harness
+        .answer_question("q1", json!("no"))
+        .await
+        .unwrap_err();
     assert!(matches!(err, AnswerError::Stale { .. }), "got {err:?}");
-    let err = rig.harness.answer_question("q9", "no").await.unwrap_err();
+    let err = rig
+        .harness
+        .answer_question("q9", json!("no"))
+        .await
+        .unwrap_err();
     assert!(matches!(err, AnswerError::NotFound { .. }), "got {err:?}");
 
     let response = ask.await.unwrap();
-    assert_eq!(response["data"]["answer"], "yes", "the first answer stands");
+    assert_eq!(
+        response["data"]["answers"]["q"]["text"], "yes",
+        "the first answer stands"
+    );
 }
 
 #[tokio::test]
@@ -353,11 +404,7 @@ async fn a_ttl_shorter_than_the_block_window_expires_in_window() {
 
     // The helper blocks, the ttl lapses inside the window, and the ask
     // comes back as an expiry rather than an answer or a detach notice.
-    let response = call(
-        socket,
-        request("ask", &token, json!({"prompt": "Proceed?"})),
-    )
-    .await;
+    let response = call(socket, request("ask", &token, single_freeform("Proceed?"))).await;
     assert!(!is_ok(&response), "got {response}");
     let id = response["expired"].as_str().unwrap().to_owned();
 
@@ -374,7 +421,7 @@ async fn a_ttl_shorter_than_the_block_window_expires_in_window() {
     // it first.
     let err = rig
         .harness
-        .answer_question(&id, "too late")
+        .answer_question(&id, json!("too late"))
         .await
         .unwrap_err();
     assert!(matches!(err, AnswerError::Stale { .. }), "got {err:?}");
@@ -393,7 +440,7 @@ async fn a_ttl_outliving_the_block_window_expires_the_detached_wait() {
 
     let response = call(
         socket.clone(),
-        request("ask", &token, json!({"prompt": "Proceed?"})),
+        request("ask", &token, single_freeform("Proceed?")),
     )
     .await;
     assert!(is_ok(&response), "got {response}");
@@ -406,7 +453,7 @@ async fn a_ttl_outliving_the_block_window_expires_the_detached_wait() {
 
     let err = rig
         .harness
-        .answer_question(&id, "too late")
+        .answer_question(&id, json!("too late"))
         .await
         .unwrap_err();
     assert!(matches!(err, AnswerError::Stale { .. }), "got {err:?}");
@@ -432,7 +479,7 @@ async fn wait_on_an_expired_question_yields_the_expiry_notice() {
     // Force the question to expire inside the block window.
     let response = call(
         socket.clone(),
-        request("ask", &token, json!({"prompt": "Proceed?"})),
+        request("ask", &token, single_freeform("Proceed?")),
     )
     .await;
     let id = response["expired"].as_str().unwrap().to_owned();
@@ -459,15 +506,19 @@ async fn an_answer_before_the_ttl_wins_with_no_expiry() {
 
     let ask = tokio::spawn(call(
         socket,
-        request("ask", &token, json!({"prompt": "Sure?"})),
+        request("ask", &token, single_freeform("Sure?")),
     ));
     let events = wait_until(&rig.store, &sid, |e| !asked_ids(e).is_empty()).await;
     let id = asked_ids(&events).pop().unwrap();
 
-    let resolution = rig.harness.answer_question(&id, "yes").await.unwrap();
+    let resolution = rig
+        .harness
+        .answer_question(&id, json!("yes"))
+        .await
+        .unwrap();
     assert_eq!(resolution, PendingResolution::Blocking);
     let response = ask.await.unwrap();
-    assert_eq!(response["data"]["answer"], "yes");
+    assert_eq!(response["data"]["answers"]["q"]["text"], "yes");
 
     // The single winner is the answer: no expiry event ever fires.
     let events = decode(&rig.store.events_after(&sid, 0).unwrap());
@@ -490,7 +541,7 @@ async fn a_question_without_a_ttl_waits_forever_with_no_expiry() {
 
     let response = call(
         socket.clone(),
-        request("ask", &token, json!({"prompt": "Proceed?"})),
+        request("ask", &token, single_freeform("Proceed?")),
     )
     .await;
     let id = response["detached"].as_str().unwrap().to_owned();
@@ -508,7 +559,7 @@ async fn a_question_without_a_ttl_waits_forever_with_no_expiry() {
     // The question is still open: an answer arriving whenever still lands.
     let resolution = rig
         .harness
-        .answer_question(&id, "eventually")
+        .answer_question(&id, json!("eventually"))
         .await
         .unwrap();
     assert_eq!(resolution, PendingResolution::Injected);
@@ -529,6 +580,346 @@ async fn a_zero_question_ttl_is_rejected_at_create() {
         matches!(&err, SessionError::InvalidPolicy { detail }
             if detail == "question ttl_s must be positive"),
         "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn ask_validation_rejects_each_rule_in_order_with_the_named_field() {
+    let rig = rig(&[long_turn()]);
+    let (sid, socket, token) = rig.start(create_spec("bad forms")).await;
+
+    let free = json!({"id": "a", "prompt": "x", "freeform": true});
+    let cases = [
+        // The removed flat shape is an ordinary missing-questions failure.
+        (
+            json!({"prompt": "hi", "options": ["a"]}),
+            "invalid questions: missing",
+        ),
+        (
+            json!({"questions": "nope"}),
+            "invalid questions: must be an array",
+        ),
+        (
+            json!({"questions": []}),
+            "invalid questions: must not be empty",
+        ),
+        (
+            json!({"questions": [free.clone()], "ttl_s": 0}),
+            "invalid ttl_s: must be positive",
+        ),
+        (
+            json!({"questions": [{"prompt": "x", "freeform": true}]}),
+            "invalid questions[0].id: must be a nonempty string",
+        ),
+        (
+            json!({"questions": [{"id": 7, "prompt": "x", "freeform": true}]}),
+            "invalid questions[0].id: must be a nonempty string",
+        ),
+        (
+            json!({"questions": [free.clone(), free.clone()]}),
+            "invalid questions[1].id: duplicate \"a\"",
+        ),
+        (
+            json!({"questions": [{"id": "a", "freeform": true}]}),
+            "invalid questions[0].prompt: must be a string",
+        ),
+        (
+            json!({"questions": [{"id": "a", "prompt": "x", "freeform": "yes"}]}),
+            "invalid questions[0].freeform: must be a boolean",
+        ),
+        (
+            json!({"questions": [{
+                "id": "a", "prompt": "x", "freeform": true,
+                "options": [{"label": "l"}],
+            }]}),
+            "invalid questions[0]: exactly one of options or freeform",
+        ),
+        (
+            json!({"questions": [{"id": "a", "prompt": "x"}]}),
+            "invalid questions[0]: exactly one of options or freeform",
+        ),
+        (
+            json!({"questions": [{"id": "a", "prompt": "x", "freeform": false}]}),
+            "invalid questions[0]: exactly one of options or freeform",
+        ),
+        (
+            json!({"questions": [{"id": "a", "prompt": "x", "options": []}]}),
+            "invalid questions[0].options: must not be empty",
+        ),
+        (
+            json!({"questions": [{"id": "a", "prompt": "x", "options": [{"detail": "d"}]}]}),
+            "invalid questions[0].options[0].label: must be a nonempty string",
+        ),
+        (
+            json!({"questions": [{
+                "id": "a", "prompt": "x",
+                "options": [{"label": "l"}, {"label": "l"}],
+            }]}),
+            "invalid questions[0].options[1].label: duplicate \"l\"",
+        ),
+        (
+            json!({"questions": [{"id": "a", "prompt": "x", "freeform": true, "multi": true}]}),
+            "invalid questions[0].multi: requires options",
+        ),
+        (
+            json!({"questions": [{
+                "id": "a", "prompt": "x", "freeform": true, "allow_other": true,
+            }]}),
+            "invalid questions[0].allow_other: requires options",
+        ),
+        (
+            json!({"questions": [{"id": "a", "prompt": "x", "freeform": true, "notes": false}]}),
+            "invalid questions[0].notes: requires options",
+        ),
+    ];
+    for (args, expected) in cases {
+        let response = call(socket.clone(), request("ask", &token, args.clone())).await;
+        assert_eq!(err_code(&response), "invalid", "for {args}");
+        assert_eq!(err_message(&response), expected, "for {args}");
+    }
+
+    // Every rejection answered before mutating anything: no question was
+    // ever registered or announced.
+    let events = decode(&rig.store.events_after(&sid, 0).unwrap());
+    assert!(asked_ids(&events).is_empty(), "got {events:#?}");
+}
+
+#[tokio::test]
+async fn an_arg_ttl_tightens_the_policy_ttl() {
+    let mut spec = create_spec("tight ttl");
+    // Policy block window and ttl both far beyond the test's patience;
+    // only the request's smaller ttl can expire this ask in window.
+    spec.policies = ttl_policy(1000, 1000);
+    let rig = rig(&[long_turn()]);
+    let (sid, socket, token) = rig.start(spec).await;
+
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        call(
+            socket,
+            request(
+                "ask",
+                &token,
+                json!({
+                    "questions": [{"id": "q", "prompt": "Proceed?", "freeform": true}],
+                    "ttl_s": 1,
+                }),
+            ),
+        ),
+    )
+    .await
+    .expect("the tightened ttl should expire the ask in window");
+    assert!(!is_ok(&response), "got {response}");
+    let id = response["expired"].as_str().unwrap().to_owned();
+    let events = wait_until(&rig.store, &sid, |e| !expired_ids(e).is_empty()).await;
+    assert_eq!(expired_ids(&events), vec![id]);
+}
+
+/// The answer-validation rejection table, evaluated in order.
+fn rejected_answers() -> Vec<(Value, &'static str)> {
+    vec![
+        (json!(42), "invalid answers: must be an object or string"),
+        (
+            json!("bare"),
+            "invalid answers: form is not a single freeform question",
+        ),
+        (
+            json!({}),
+            "invalid answers: must answer at least one question",
+        ),
+        (
+            json!({"zap": {"text": "x"}}),
+            "invalid answers.zap: unknown question",
+        ),
+        // An unknown key rejects the whole request before any
+        // per-question check runs.
+        (
+            json!({"pick": {"text": "x"}, "zap": 1}),
+            "invalid answers.zap: unknown question",
+        ),
+        // Per-question checks run in form order, whatever the object
+        // carries first.
+        (
+            json!({"why": {"text": 1}, "pick": {"text": "x"}}),
+            "invalid answers.pick.text: not enabled",
+        ),
+        (
+            json!({"pick": "a"}),
+            "invalid answers.pick: must be an object",
+        ),
+        (
+            json!({"pick": {"selected": ["a"], "source": "operator"}}),
+            "invalid answers.pick.source: host-stamped",
+        ),
+        (
+            json!({"pick": {"text": "a"}}),
+            "invalid answers.pick.text: not enabled",
+        ),
+        (
+            json!({"pick": {"selected": [1]}}),
+            "invalid answers.pick.selected: must be an array of strings",
+        ),
+        (
+            json!({"pick": {"selected": []}}),
+            "invalid answers.pick.selected: must not be empty",
+        ),
+        (
+            json!({"pick": {"selected": ["a", "a"]}}),
+            "invalid answers.pick.selected: duplicate \"a\"",
+        ),
+        (
+            json!({"pick": {"selected": ["z"]}}),
+            "invalid answers.pick.selected: no option \"z\"",
+        ),
+        // Uniqueness is checked before label membership.
+        (
+            json!({"pick": {"selected": ["z", "z"]}}),
+            "invalid answers.pick.selected: duplicate \"z\"",
+        ),
+        (
+            json!({"pick": {"selected": ["a", "b"]}}),
+            "invalid answers.pick.selected: multiple selections need multi",
+        ),
+        (
+            json!({"pick": {"selected": ["a"], "other": "c"}}),
+            "invalid answers.pick.other: not enabled",
+        ),
+        (
+            json!({"pick": {"selected": ["a"], "notes": "n"}}),
+            "invalid answers.pick.notes: not enabled",
+        ),
+        (
+            json!({"pick": {}}),
+            "invalid answers.pick: needs selected or other",
+        ),
+        (
+            json!({"why": {"notes": "x"}}),
+            "invalid answers.why.text: must be a string",
+        ),
+        (
+            json!({"why": {"text": "x", "selected": ["a"]}}),
+            "invalid answers.why.selected: not enabled",
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn answer_validation_rejects_each_rule_with_the_named_field() {
+    let rig = rig(&[long_turn()]);
+    let (sid, socket, token) = rig.start(create_spec("picky form")).await;
+
+    let ask = tokio::spawn(call(
+        socket,
+        request(
+            "ask",
+            &token,
+            json!({"questions": [
+                {"id": "pick", "prompt": "Which?", "options": [{"label": "a"}, {"label": "b"}]},
+                {"id": "why", "prompt": "Why?", "freeform": true},
+            ]}),
+        ),
+    ));
+    let events = wait_until(&rig.store, &sid, |e| !asked_ids(e).is_empty()).await;
+    let id = asked_ids(&events).pop().unwrap();
+
+    for (answers, expected) in rejected_answers() {
+        let err = rig
+            .harness
+            .answer_question(&id, answers.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, AnswerError::Invalid { message } if message == expected),
+            "for {answers}: got {err:?}"
+        );
+    }
+
+    // A failed answer mutates nothing: the question is still open and a
+    // partial answer resolves it, unanswered ids simply absent.
+    let resolution = rig
+        .harness
+        .answer_question(&id, json!({"pick": {"selected": ["a"]}}))
+        .await
+        .unwrap();
+    assert_eq!(resolution, PendingResolution::Blocking);
+    let response = ask.await.unwrap();
+    assert!(is_ok(&response), "got {response}");
+    assert_eq!(
+        response["data"]["answers"],
+        json!({"pick": {"selected": ["a"], "source": "operator"}})
+    );
+}
+
+#[tokio::test]
+async fn a_late_single_selection_injects_the_label_raw() {
+    let mut spec = create_spec("late label");
+    spec.policies = question_policy(2);
+    let rig = rig(&[
+        lines(&[sleep_line(500), final_line("asked"), EXIT_OK.to_owned()]),
+        lines(&[sleep_line(500), final_line("acted"), EXIT_OK.to_owned()]),
+    ]);
+    let (sid, socket, token) = rig.start(spec).await;
+
+    let response = call(
+        socket,
+        request(
+            "ask",
+            &token,
+            json!({"questions": [
+                {"id": "q", "prompt": "Ship it?", "options": [{"label": "yes"}, {"label": "no"}]},
+            ]}),
+        ),
+    )
+    .await;
+    let id = response["detached"].as_str().unwrap().to_owned();
+    wait_state(&rig.store, &sid, SessionState::Suspended).await;
+
+    rig.harness
+        .answer_question(&id, json!({"q": {"selected": ["yes"]}}))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let specs = rig.engine.specs();
+    assert_eq!(specs[1].prompt, format!("Answer to question {id}: yes"));
+}
+
+#[tokio::test]
+async fn a_late_partial_answer_injects_the_answers_object_as_compact_json() {
+    let mut spec = create_spec("late json");
+    spec.policies = question_policy(2);
+    let rig = rig(&[
+        lines(&[sleep_line(500), final_line("asked"), EXIT_OK.to_owned()]),
+        lines(&[sleep_line(500), final_line("acted"), EXIT_OK.to_owned()]),
+    ]);
+    let (sid, socket, token) = rig.start(spec).await;
+
+    let response = call(
+        socket,
+        request(
+            "ask",
+            &token,
+            json!({"questions": [
+                {"id": "pick", "prompt": "Which?", "options": [{"label": "a"}, {"label": "b"}]},
+                {"id": "why", "prompt": "Why?", "freeform": true},
+            ]}),
+        ),
+    )
+    .await;
+    let id = response["detached"].as_str().unwrap().to_owned();
+    wait_state(&rig.store, &sid, SessionState::Suspended).await;
+
+    rig.harness
+        .answer_question(&id, json!({"pick": {"selected": ["a"]}}))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let specs = rig.engine.specs();
+    assert_eq!(
+        specs[1].prompt,
+        format!(
+            "Answer to question {id}: {}",
+            r#"{"pick":{"selected":["a"],"source":"operator"}}"#
+        )
     );
 }
 
@@ -843,7 +1234,10 @@ async fn ask_and_wait_windows_are_capped_by_the_policy_ceiling() {
             request(
                 "ask",
                 &token,
-                json!({"prompt": "Proceed?", "block_s": 1_000_000_u64}),
+                json!({
+                    "questions": [{"id": "q", "prompt": "Proceed?", "freeform": true}],
+                    "block_s": 1_000_000_u64,
+                }),
             ),
         ),
     )
@@ -1051,7 +1445,7 @@ async fn stop_session_tears_down_the_listener_and_purges_questions() {
     let (sid, socket, token) = rig.start(spec).await;
     let response = call(
         socket.clone(),
-        request("ask", &token, json!({"prompt": "Anyone?"})),
+        request("ask", &token, single_freeform("Anyone?")),
     )
     .await;
     let id = response["detached"].as_str().unwrap().to_owned();
@@ -1064,7 +1458,11 @@ async fn stop_session_tears_down_the_listener_and_purges_questions() {
         "the socket file is unlinked"
     );
     assert!(UnixStream::connect(&socket).await.is_err());
-    let err = rig.harness.answer_question(&id, "late").await.unwrap_err();
+    let err = rig
+        .harness
+        .answer_question(&id, json!("late"))
+        .await
+        .unwrap_err();
     assert!(matches!(err, AnswerError::NotFound { .. }), "got {err:?}");
 }
 

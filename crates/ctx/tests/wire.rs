@@ -12,11 +12,11 @@ use ctx::wire::{
     ApprovalPolicy, ApprovalTimeout, Caps, CarryElision, ContextBudget, ContextBudgetPolicy,
     ContextStep, DecodeError, EgressSpec, EngineBinaryStatus, EngineDeathPolicy, ErrorCode, Event,
     EventFrame, Frame, FrameCodec, FrameReader, FrameWriter, Hello, ImageReport, ImageStatusOk,
-    Policies, ProfileAuth, ProfileAuthState, QuestionAsked, QuestionExpired, QuestionPolicy,
-    RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction, ReqFrame, Request, ResFrame,
-    SessionBroken, SessionCreate, SessionInterrupt, SessionRun, SessionSend, SessionState,
-    SessionStateChange, TaskPhase, TaskUpdate, TaskUsage, ToolRegister, ToolSpec, ToolStarted,
-    TurnInterrupted, TurnUsage, Usage,
+    Policies, ProfileAuth, ProfileAuthState, QuestionAsked, QuestionExpired, QuestionOption,
+    QuestionPolicy, QuestionSpec, RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction,
+    ReqFrame, Request, ResFrame, SessionBroken, SessionCreate, SessionInterrupt, SessionRun,
+    SessionSend, SessionState, SessionStateChange, TaskPhase, TaskUpdate, TaskUsage, ToolRegister,
+    ToolSpec, ToolStarted, TurnInterrupted, TurnUsage, Usage,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -540,10 +540,35 @@ fn event_payload_round_trips() {
         Event::QuestionAsked(QuestionAsked {
             question_id: "q1".into(),
             agent_id: "a1".into(),
-            prompt: "Deploy to staging too?".into(),
-            options: Some(vec!["yes".into(), "no".into()]),
-            multi: None,
-            allow_other: false,
+            questions: vec![
+                QuestionSpec {
+                    id: "scope".into(),
+                    prompt: "Deploy to staging too?".into(),
+                    options: Some(vec![
+                        QuestionOption {
+                            label: "yes".into(),
+                            detail: Some("both environments".into()),
+                        },
+                        QuestionOption {
+                            label: "no".into(),
+                            detail: None,
+                        },
+                    ]),
+                    freeform: None,
+                    multi: Some(true),
+                    allow_other: Some(true),
+                    notes: Some(true),
+                },
+                QuestionSpec {
+                    id: "reason".into(),
+                    prompt: "Ticket ref?".into(),
+                    options: None,
+                    freeform: Some(true),
+                    multi: None,
+                    allow_other: None,
+                    notes: None,
+                },
+            ],
         }),
         Event::QuestionExpired(QuestionExpired {
             question_id: "q1".into(),

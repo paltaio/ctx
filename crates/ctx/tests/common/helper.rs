@@ -15,6 +15,11 @@ pub(crate) fn request(op: &str, token: &str, args: Value) -> String {
     json!({"op": op, "token": token, "args": args}).to_string()
 }
 
+/// Ask args for a one-question freeform form with id `q`.
+pub(crate) fn single_freeform(prompt: &str) -> Value {
+    json!({"questions": [{"id": "q", "prompt": prompt, "freeform": true}]})
+}
+
 /// Connects, writes the given lines, and reads every response line until
 /// the server closes the connection.
 pub(crate) async fn call_raw(socket: PathBuf, payload: String) -> Vec<Value> {
