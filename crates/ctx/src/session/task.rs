@@ -285,26 +285,44 @@ pub(super) enum Start {
     },
 }
 
-/// A message from a turn task back to its session.
+/// A message from a turn task back to its session. Every message a
+/// turn's driver sends carries the session turn number it originates
+/// from; the loop head drops any whose turn is no longer the agent's
+/// current one (see [`Agent::turn`]).
 enum TurnMsg {
     /// One output line's normalized events; the raw line is already
     /// persisted.
-    Line { agent: String, events: Vec<Event> },
+    Line {
+        agent: String,
+        turn: u32,
+        events: Vec<Event>,
+    },
     /// The stream reported the agent's engine session id; persisted as
     /// soon as it appears, so a turn severed mid-flight stays resumable.
-    Session { agent: String, session: String },
+    Session {
+        agent: String,
+        turn: u32,
+        session: String,
+    },
     /// The stream reported a new context-occupancy snapshot, with the
     /// runtime-reported model window when the engine carries one.
     Occupancy {
         agent: String,
+        turn: u32,
         tokens: u64,
         window: Option<u64>,
     },
     /// The engine acknowledged delivering a ladder step mid-turn.
-    Steered { agent: String, step: u64 },
+    Steered { agent: String, turn: u32, step: u64 },
     /// The turn's process ended.
-    Ended { agent: String, ended: TurnEnded },
-    /// A rate-limit wait elapsed; the agent's turn retries now.
+    Ended {
+        agent: String,
+        turn: u32,
+        ended: TurnEnded,
+    },
+    /// A rate-limit wait elapsed; the agent's turn retries now. The
+    /// sleeper is not a turn task, so it carries no turn number; the
+    /// retry slot settles its cancel races.
     RetryDue { agent: String },
 }
 
@@ -384,6 +402,14 @@ struct Agent {
     carry_dirty: bool,
     /// Messages waiting for the next turn boundary.
     queue: VecDeque<String>,
+    /// The session turn number of the turn whose messages the agent
+    /// accepts; anything a [`TurnMsg`] carries from another turn drops
+    /// at the loop head. Stamped as the turn task spawns and kept
+    /// through the turn's end report - the driver's last send - so the
+    /// report that legitimately ends the turn is processed; cleared by
+    /// [`Agent::abandon_turn`] when the turn is cancelled out from under
+    /// the agent, so its still-in-flight messages read as stale.
+    turn: Option<u32>,
     /// The cancel handle of the running turn, when one executes.
     running: Option<CancellationToken>,
     /// The running turn's control channel, alive exactly as long as
@@ -432,6 +458,20 @@ struct Agent {
 impl Agent {
     fn live(&self) -> bool {
         self.finished.is_none()
+    }
+
+    /// Cancels the running turn out from under the agent, if any. The
+    /// turn stops being current, so everything still in flight from
+    /// it, end report included, drops at the loop head; it stamps no
+    /// mark, so the inputs its start consumed stay bridgeable should
+    /// the agent revive.
+    fn abandon_turn(&mut self) {
+        if let Some(token) = self.running.take() {
+            token.cancel();
+            self.ctl = None;
+            self.turn = None;
+            self.carry_dirty = true;
+        }
     }
 }
 
@@ -886,6 +926,7 @@ struct Announced {
 /// session task; false when the task is gone.
 async fn announce(
     agent: &str,
+    turn: u32,
     session: Option<String>,
     usage: (Option<u64>, Option<u64>),
     steered: u64,
@@ -898,6 +939,7 @@ async fn announce(
             && tx
                 .send(TurnMsg::Session {
                     agent: agent.to_owned(),
+                    turn,
                     session,
                 })
                 .await
@@ -914,6 +956,7 @@ async fn announce(
             && tx
                 .send(TurnMsg::Occupancy {
                     agent: agent.to_owned(),
+                    turn,
                     tokens,
                     window,
                 })
@@ -928,6 +971,7 @@ async fn announce(
         if tx
             .send(TurnMsg::Steered {
                 agent: agent.to_owned(),
+                turn,
                 step: steered,
             })
             .await
@@ -947,6 +991,7 @@ async fn announce(
 /// task is gone and nothing can be reported.
 async fn forward_line(
     agent: &str,
+    turn: u32,
     line: OutputLine,
     mut raw: RawTurn,
     parser: &mut dyn TurnParser,
@@ -972,6 +1017,7 @@ async fn forward_line(
     };
     if !announce(
         agent,
+        turn,
         parser.engine_session(),
         (parser.occupancy(), parser.context_window()),
         parser.steered(),
@@ -986,6 +1032,7 @@ async fn forward_line(
         && tx
             .send(TurnMsg::Line {
                 agent: agent.to_owned(),
+                turn,
                 events,
             })
             .await
@@ -1031,6 +1078,8 @@ async fn end_after_eof(
 struct TurnJob {
     sid: String,
     agent: String,
+    /// The session turn number every message this turn sends carries.
+    turn: u32,
     exec: ExecSpec,
     runner: Arc<dyn ProcessRunner>,
     parser: Box<dyn TurnParser>,
@@ -1093,6 +1142,27 @@ async fn apply_ctl(
     }
 }
 
+/// Spawns a turn's engine process. Spawning provisions the sandbox on
+/// the lazy-recreation path, which can take minutes, so the cancel
+/// token is watched throughout: a kill lands during provisioning
+/// instead of after it. Dropping the spawn future drops the in-flight
+/// provision, which is safe: a binding is recorded only after a
+/// provision fully succeeds, so a cancelled one leaves none.
+async fn spawn_process(
+    sid: &str,
+    exec: &ExecSpec,
+    runner: &dyn ProcessRunner,
+    token: &CancellationToken,
+) -> Result<Box<dyn RunningProcess>, TurnEnded> {
+    tokio::select! {
+        biased;
+        () = token.cancelled() => Err(TurnEnded::Cancelled),
+        spawned = runner.spawn(sid, exec) => spawned.map_err(|e| TurnEnded::NotRun {
+            detail: e.to_string(),
+        }),
+    }
+}
+
 /// Drives one engine process: streams its output lines, persists each
 /// raw line before parsing it, forwards normalized events, and reports
 /// how the turn ended. Cancellation and stalls terminate the process;
@@ -1103,6 +1173,7 @@ async fn run_turn(job: TurnJob) {
     let TurnJob {
         sid,
         agent,
+        turn,
         exec,
         runner,
         mut parser,
@@ -1113,31 +1184,15 @@ async fn run_turn(job: TurnJob) {
         tx,
         mut ctl,
     } = job;
-    let ended = |e: TurnEnded| TurnMsg::Ended {
-        agent: agent.clone(),
-        ended: e,
+    let ended = |ended: TurnEnded| {
+        let agent = agent.clone();
+        TurnMsg::Ended { agent, turn, ended }
     };
-    // Spawning provisions the sandbox on the lazy-recreation path, which
-    // can take minutes; watch for cancellation so a kill lands during
-    // provisioning instead of after it. Dropping the spawn future drops
-    // the in-flight provision, which is safe: a binding is recorded only
-    // after a provision fully succeeds, so a cancelled one leaves none.
-    let mut process = tokio::select! {
-        biased;
-        () = token.cancelled() => {
-            let _ = tx.send(ended(TurnEnded::Cancelled)).await;
+    let mut process = match spawn_process(&sid, &exec, runner.as_ref(), &token).await {
+        Ok(process) => process,
+        Err(end) => {
+            let _ = tx.send(ended(end)).await;
             return;
-        }
-        spawned = runner.spawn(&sid, &exec) => match spawned {
-            Ok(process) => process,
-            Err(e) => {
-                let _ = tx
-                    .send(ended(TurnEnded::NotRun {
-                        detail: e.to_string(),
-                    }))
-                    .await;
-                return;
-            }
         }
     };
     let mut announced = Announced::default();
@@ -1193,7 +1248,17 @@ async fn run_turn(job: TurnJob) {
                 return;
             }
         };
-        match forward_line(&agent, line, raw, parser.as_mut(), &mut announced, &tx).await {
+        match forward_line(
+            &agent,
+            turn,
+            line,
+            raw,
+            parser.as_mut(),
+            &mut announced,
+            &tx,
+        )
+        .await
+        {
             Ok(returned) => raw = returned,
             Err(bail) => {
                 process.terminate().await;
@@ -1306,6 +1371,7 @@ impl SessionTask {
             engine_marks: BTreeMap::new(),
             carry_dirty: false,
             queue: VecDeque::from([prompt.clone()]),
+            turn: None,
             running: None,
             ctl: None,
             turns_used: 0,
@@ -1408,6 +1474,7 @@ impl SessionTask {
                     // bit is gone; unknown starts set.
                     carry_dirty: true,
                     queue: VecDeque::new(),
+                    turn: None,
                     running: None,
                     ctl: None,
                     turns_used: stored.turns_used,
@@ -2156,6 +2223,7 @@ impl SessionTask {
             engine_marks: BTreeMap::new(),
             carry_dirty: false,
             queue: VecDeque::from([spec.prompt.clone()]),
+            turn: None,
             running: None,
             ctl: None,
             turns_used: 0,
@@ -2917,8 +2985,27 @@ impl SessionTask {
     }
 
     async fn handle_turn_msg(&mut self, msg: TurnMsg) {
+        // A message from any turn but the agent's current one is a
+        // straggler of a turn cancelled out from under it; the agent
+        // may have revived onto a new turn - or a rebound engine -
+        // since, so no arm below may process it. Dropping stragglers
+        // here is what keeps resolving `engine_sessions` through the
+        // agent's current `engine_name` safe: a stale engine session
+        // id can never file under a rebound engine's key.
+        match &msg {
+            TurnMsg::Line { agent, turn, .. }
+            | TurnMsg::Session { agent, turn, .. }
+            | TurnMsg::Occupancy { agent, turn, .. }
+            | TurnMsg::Steered { agent, turn, .. }
+            | TurnMsg::Ended { agent, turn, .. } => {
+                if self.agents.get(agent).is_none_or(|a| a.turn != Some(*turn)) {
+                    return;
+                }
+            }
+            TurnMsg::RetryDue { .. } => {}
+        }
         match msg {
-            TurnMsg::Line { agent, events } => {
+            TurnMsg::Line { agent, events, .. } => {
                 if !self.agents.get(&agent).is_some_and(Agent::live) {
                     return;
                 }
@@ -2938,16 +3025,10 @@ impl SessionTask {
                     }
                 }
             }
-            TurnMsg::Session { agent, session } => {
+            TurnMsg::Session { agent, session, .. } => {
                 let Some(entry) = self.agents.get_mut(&agent) else {
                     return;
                 };
-                // A session id arriving with no turn running is a
-                // straggler of a cancelled turn; recording it could file
-                // it under the wrong engine after a rebind applies.
-                if entry.running.is_none() {
-                    return;
-                }
                 if entry.engine_sessions.get(&entry.engine_name) != Some(&session) {
                     entry
                         .engine_sessions
@@ -2959,10 +3040,11 @@ impl SessionTask {
                 agent,
                 tokens,
                 window,
+                ..
             } => {
                 self.on_occupancy(&agent, tokens, window).await;
             }
-            TurnMsg::Steered { agent, step } => {
+            TurnMsg::Steered { agent, step, .. } => {
                 // The engine acknowledged the step mid-turn; the turn-end
                 // fallback must not re-inject it.
                 if let Some(ladder) = self.agents.get_mut(&agent).and_then(|a| a.ladder.as_mut())
@@ -2973,7 +3055,7 @@ impl SessionTask {
                     ladder.pending_turn_step = None;
                 }
             }
-            TurnMsg::Ended { agent, ended } => {
+            TurnMsg::Ended { agent, ended, .. } => {
                 self.on_turn_ended(&agent, ended).await;
             }
             TurnMsg::RetryDue { agent } => {
@@ -3479,14 +3561,6 @@ impl SessionTask {
                 .is_some_and(CancellationToken::is_cancelled);
             agent.running = None;
             agent.ctl = None;
-            if agent.finished.is_some() {
-                // A straggler from a turn cancelled by kill or armed
-                // completion; the agent's story is already told. It
-                // stamps no mark, so the inputs its start consumed stay
-                // bridgeable should the agent revive.
-                agent.carry_dirty = true;
-                return;
-            }
             (requested, agent.turn_resumed)
         };
         // The turn's streamed events all preceded this end report, so the
@@ -4228,7 +4302,8 @@ impl SessionTask {
             return;
         };
         self.next_turn += 1;
-        let turn_name = format!("t{:04}-{id}", self.next_turn);
+        let turn = self.next_turn;
+        let turn_name = format!("t{turn:04}-{id}");
         let Ok(raw) = self.create_raw(&turn_name).await else {
             // The store cannot even open a raw log; nothing durable can be
             // recorded, so the session fails rather than run blind.
@@ -4242,6 +4317,7 @@ impl SessionTask {
         // session task against the turn task.
         let (ctl_tx, ctl_rx) = mpsc::channel(8);
         if let Some(agent) = self.agents.get_mut(id) {
+            agent.turn = Some(turn);
             agent.running = Some(token.clone());
             agent.ctl = Some(ctl_tx);
             agent.last_raw = Some(turn_name.clone());
@@ -4250,6 +4326,7 @@ impl SessionTask {
         let job = TurnJob {
             sid: self.sid.clone(),
             agent: id.to_owned(),
+            turn,
             exec,
             runner: Arc::clone(&self.runner),
             parser,
@@ -4550,9 +4627,7 @@ impl SessionTask {
             let notice = terminal_notice(id, status, detail.as_deref());
             agent.notice = Some(notice.clone());
             agent.queue.clear();
-            if let Some(token) = agent.running.take() {
-                token.cancel();
-            }
+            agent.abandon_turn();
             if let Some(retry) = agent.retry.take() {
                 retry.token.cancel();
             }
@@ -4615,9 +4690,7 @@ impl SessionTask {
 
     fn cancel_all_turns(&mut self) {
         for agent in self.agents.values_mut() {
-            if let Some(token) = agent.running.take() {
-                token.cancel();
-            }
+            agent.abandon_turn();
             if let Some(retry) = agent.retry.take() {
                 retry.token.cancel();
             }

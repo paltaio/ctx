@@ -19,11 +19,12 @@ use ctx::engine::{
 use ctx::harness::{HarnessConfig, HarnessServer};
 use ctx::server::EventHub;
 use ctx::session::{
-    LocalProcessRunner, ManagerConfig, ProcessError, ProcessRunner, RunningProcess, SessionManager,
-    SpawnSpec,
+    LocalProcessRunner, ManagerConfig, OutputLine, ProcessError, ProcessRunner, RunningProcess,
+    SessionManager, SpawnSpec,
 };
 use ctx::store::{FsStore, RawTurn, SessionListing, SessionMeta, Store, StoreError};
 use ctx::wire::{Event, EventFrame, SessionCreate, SessionState};
+use tokio::sync::Semaphore;
 
 /// An engine whose turns play queued scripts through the fake engine CLI,
 /// recording every [`TurnSpec`] it is asked to run.
@@ -335,6 +336,118 @@ impl ProcessRunner for RecordingRunner {
             return Err(ProcessError::NoProcess);
         }
         self.inner.spawn(sid, spec).await
+    }
+}
+
+/// Runs turns locally, wrapping the process of an armed spawn so its
+/// `terminate` parks until [`HoldingRunner::release`]. A cancelled turn
+/// sends its end report only after terminate returns, so a test can
+/// hold that report in flight across later session commands.
+pub(crate) struct HoldingRunner {
+    inner: LocalProcessRunner,
+    gate: Arc<Semaphore>,
+    hold_next: AtomicBool,
+}
+
+impl HoldingRunner {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: LocalProcessRunner::with_bin_dir(bin_dir()),
+            gate: Arc::new(Semaphore::new(0)),
+            hold_next: AtomicBool::new(false),
+        })
+    }
+
+    /// Arms the hold for the next spawned process.
+    pub(crate) fn hold_next_spawn(&self) {
+        self.hold_next.store(true, Ordering::SeqCst);
+    }
+
+    /// Lets one parked terminate proceed.
+    pub(crate) fn release(&self) {
+        self.gate.add_permits(1);
+    }
+}
+
+#[async_trait]
+impl ProcessRunner for HoldingRunner {
+    async fn spawn(
+        &self,
+        sid: &str,
+        spec: &ExecSpec,
+    ) -> Result<Box<dyn RunningProcess>, ProcessError> {
+        let process = self.inner.spawn(sid, spec).await?;
+        if self.hold_next.swap(false, Ordering::SeqCst) {
+            return Ok(Box::new(HoldingProcess {
+                inner: process,
+                gate: Arc::clone(&self.gate),
+            }));
+        }
+        Ok(process)
+    }
+}
+
+struct HoldingProcess {
+    inner: Box<dyn RunningProcess>,
+    gate: Arc<Semaphore>,
+}
+
+#[async_trait]
+impl RunningProcess for HoldingProcess {
+    async fn next_line(&mut self) -> std::io::Result<Option<OutputLine>> {
+        self.inner.next_line().await
+    }
+
+    async fn write_stdin(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.inner.write_stdin(bytes).await
+    }
+
+    async fn wait(&mut self) -> std::io::Result<bool> {
+        self.inner.wait().await
+    }
+
+    async fn terminate(&mut self) {
+        self.gate.acquire().await.unwrap().forget();
+        self.inner.terminate().await;
+    }
+}
+
+/// A two-engine rig (alpha primary) whose turns run through a
+/// [`HoldingRunner`].
+pub(crate) struct HoldingRig {
+    pub(crate) manager: Arc<SessionManager>,
+    pub(crate) harness: Arc<HarnessServer>,
+    pub(crate) store: Arc<FsStore>,
+    pub(crate) runner: Arc<HoldingRunner>,
+    _dir: tempfile::TempDir,
+}
+
+pub(crate) fn holding_two_engine_rig(
+    alpha: &Arc<ScriptEngine>,
+    beta: &Arc<ScriptEngine>,
+) -> HoldingRig {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+    let runner = HoldingRunner::new();
+    let manager = Arc::new(SessionManager::new(
+        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::new(EventHub::default()),
+        Arc::clone(&runner) as Arc<dyn ProcessRunner>,
+        ManagerConfig::default(),
+    ));
+    manager.register_engine(Arc::clone(alpha) as Arc<dyn Engine>);
+    manager.register_engine(Arc::clone(beta) as Arc<dyn Engine>);
+    let harness = Arc::new(HarnessServer::new(
+        Arc::clone(&manager),
+        Arc::clone(&store) as Arc<dyn Store>,
+        HarnessConfig::default(),
+    ));
+    HoldingRig {
+        manager,
+        harness,
+        store,
+        runner,
+        _dir: dir,
     }
 }
 

@@ -36,9 +36,10 @@ mod common_fake;
 mod common_helper;
 use common_events::completions;
 use common_fake::{
-    ALPHA_WINDOW, BETA_WINDOW, BLOCK_UNIT, EXIT_OK, ScriptEngine, final_line, lines,
-    occupancy_line, rate_limit_line, session_line, sleep_line, text_line, two_engine_rig,
-    two_engine_spec, unix_now, usage_line, wait_state, wait_until,
+    ALPHA_WINDOW, BETA_WINDOW, BLOCK_UNIT, EXIT_OK, ScriptEngine, final_line,
+    holding_two_engine_rig, lines, long_turn, occupancy_line, rate_limit_line, session_line,
+    sleep_line, text_line, two_engine_rig, two_engine_spec, unix_now, usage_line, wait_state,
+    wait_until,
 };
 use common_helper::{call, request};
 
@@ -1469,5 +1470,104 @@ async fn an_applied_rebind_escapes_a_scheduled_rate_limit_wait() {
         alpha.specs().len(),
         1,
         "nothing retries on the rate-limited engine"
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_turns_straggler_drops_after_a_reopen_rebinds_the_engine() {
+    let alpha = ScriptEngine::configured("alpha", &[], &[long_turn()]);
+    let beta = ScriptEngine::configured(
+        "beta",
+        &[],
+        &[lines(&[
+            session_line("beta-s1"),
+            sleep_line(2000),
+            final_line("made it"),
+            EXIT_OK.to_owned(),
+        ])],
+    );
+    let rig = holding_two_engine_rig(&alpha, &beta);
+    let mut spec = two_engine_spec("race the straggler", "beta");
+    spec.result_schema = Some(json!({
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}},
+        "required": ["ok"],
+        "additionalProperties": false,
+    }));
+    spec.caps = Some(Caps {
+        max_result_retries: 1,
+        ..Caps::default()
+    });
+    // The root's first turn is held: its cancel parks in terminate, so
+    // its end report stays in flight until the release below.
+    rig.runner.hold_next_spawn();
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+    let socket = rig.harness.serve_session(&sid).await.unwrap();
+    let token = rig.manager.agent_token(&sid, "a1").unwrap();
+
+    // One rejected submit exhausts the retry budget: the root fails and
+    // its running alpha turn is cancelled out from under it.
+    let response = call(
+        socket.clone(),
+        request("result", &token, json!({"payload": {"nope": 1}})),
+    )
+    .await;
+    assert_eq!(response["error"]["code"], "invalid");
+    wait_state(&rig.store, &sid, SessionState::Failed).await;
+
+    // The reopen rebinds the root onto beta and starts a new turn while
+    // the dead alpha turn is still terminating.
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "try again on beta",
+            Some("fake-2"),
+            Some("beta"),
+            true,
+        )
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::TurnStarted(_)))
+            .count()
+            == 2
+    })
+    .await;
+
+    // The dead turn now reports its cancelled end - a straggler of a
+    // non-current turn, which must drop instead of being processed as
+    // the beta turn's.
+    rig.runner.release();
+
+    let token = rig.manager.agent_token(&sid, "a1").unwrap();
+    let response = call(
+        socket,
+        request("result", &token, json!({"payload": {"ok": true}})),
+    )
+    .await;
+    assert!(response["ok"].as_bool().unwrap(), "got {response}");
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::TurnInterrupted(_))),
+        "the straggler end report was processed as the live beta turn's"
+    );
+    let meta = rig.store.read_meta(&sid).unwrap();
+    let sessions = &meta.agents["a1"].engine_sessions;
+    assert_eq!(
+        sessions.get("beta").map(String::as_str),
+        Some("beta-s1"),
+        "the beta turn's own session id is what the beta key holds"
+    );
+    assert_eq!(
+        sessions.len(),
+        1,
+        "the cancelled alpha turn filed nothing: {sessions:?}"
     );
 }
