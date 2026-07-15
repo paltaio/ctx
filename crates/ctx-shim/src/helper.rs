@@ -36,7 +36,7 @@ usage: ctx ask <prompt> [--option TEXT]... [--multi] [--allow-other] [--block S]
        ctx wait <id> [--timeout S]";
 
 pub(crate) fn run(op: &str, args: &[String]) -> ExitCode {
-    let call = match build_call(op, args) {
+    let call = match build_call(op, args, &mut std::io::stdin()) {
         Ok(call) => call,
         Err(message) => {
             eprintln!("ctx: {message}");
@@ -89,20 +89,43 @@ struct Call {
     args: Value,
 }
 
-fn build_call(op: &str, args: &[String]) -> Result<Call, String> {
+fn build_call(op: &str, args: &[String], stdin: &mut dyn Read) -> Result<Call, String> {
     match op {
         "ask" => ask_call(args),
         "notify" => notify_call(args),
-        "spawn" => spawn_call(args),
-        "send" => send_call(args),
+        "spawn" => spawn_call(args, stdin),
+        "send" => send_call(args, stdin),
         "agents" => agents_call(args),
         "stop" => stop_call(args),
-        "fetch" => fetch_call(args),
+        "fetch" => fetch_call(args, stdin),
         "result" => result_call(args),
-        "tool" => tool_call(args),
+        "tool" => tool_call(args, stdin),
         "wait" => wait_call(args),
         other => Err(format!("unknown command {other:?}")),
     }
+}
+
+/// Expands the `@` argument convention: a value starting with `@` names
+/// a path whose content replaces it (`@-` reads stdin to EOF), so text
+/// that must begin with a literal `@` comes from a file or stdin. Any
+/// other value passes through verbatim, as does the expanded content -
+/// no trimming, no trailing-newline strip. An expansion that yields the
+/// empty string is an error.
+fn expand_at(value: &str, stdin: &mut dyn Read) -> Result<String, String> {
+    let Some(path) = value.strip_prefix('@') else {
+        return Ok(value.to_owned());
+    };
+    let content = if path == "-" {
+        let mut buf = String::new();
+        stdin.read_to_string(&mut buf).map(|_| buf)
+    } else {
+        std::fs::read_to_string(path)
+    }
+    .map_err(|e| format!("cannot read {path:?}: {e}"))?;
+    if content.is_empty() {
+        return Err(format!("empty input from @{path}"));
+    }
+    Ok(content)
 }
 
 fn ask_call(args: &[String]) -> Result<Call, String> {
@@ -147,7 +170,7 @@ fn notify_call(args: &[String]) -> Result<Call, String> {
     })
 }
 
-fn spawn_call(args: &[String]) -> Result<Call, String> {
+fn spawn_call(args: &[String], stdin: &mut dyn Read) -> Result<Call, String> {
     let parsed = scan(
         args,
         &[],
@@ -159,6 +182,7 @@ fn spawn_call(args: &[String]) -> Result<Call, String> {
         return Err("spawn needs --engine or --agent".to_owned());
     }
     let prompt = parsed.one("--prompt")?.ok_or("spawn needs --prompt")?;
+    let prompt = expand_at(prompt, stdin)?;
     let mut body = json!({ "prompt": prompt });
     if let Some(engine) = engine {
         body["engine"] = json!(engine);
@@ -179,9 +203,10 @@ fn spawn_call(args: &[String]) -> Result<Call, String> {
     })
 }
 
-fn send_call(args: &[String]) -> Result<Call, String> {
+fn send_call(args: &[String], stdin: &mut dyn Read) -> Result<Call, String> {
     let parsed = scan(args, &[], &[])?;
     let [agent, text] = exact(parsed.positionals, ["<agent>", "<text>"])?;
+    let text = expand_at(&text, stdin)?;
     Ok(Call {
         op: "send",
         args: json!({ "agent": agent, "text": text }),
@@ -206,7 +231,7 @@ fn stop_call(args: &[String]) -> Result<Call, String> {
     })
 }
 
-fn fetch_call(args: &[String]) -> Result<Call, String> {
+fn fetch_call(args: &[String], stdin: &mut dyn Read) -> Result<Call, String> {
     let parsed = scan(args, &[], &["--method", "--header", "--data", "--proxy"])?;
     let mut body = json!({});
     if let Some(method) = parsed.one("--method")? {
@@ -217,13 +242,7 @@ fn fetch_call(args: &[String]) -> Result<Call, String> {
         body["headers"] = json!(headers);
     }
     if let Some(data) = parsed.one("--data")? {
-        let data = match data.strip_prefix('@') {
-            Some(path) => {
-                std::fs::read_to_string(path).map_err(|e| format!("cannot read {path:?}: {e}"))?
-            }
-            None => data.to_owned(),
-        };
-        body["data"] = json!(data);
+        body["data"] = json!(expand_at(data, stdin)?);
     }
     if let Some(proxy) = parsed.one("--proxy")? {
         body["proxy"] = json!(proxy);
@@ -254,12 +273,13 @@ fn result_call(args: &[String]) -> Result<Call, String> {
     })
 }
 
-fn tool_call(args: &[String]) -> Result<Call, String> {
+fn tool_call(args: &[String], stdin: &mut dyn Read) -> Result<Call, String> {
     let parsed = scan(args, &[], &["--json"])?;
     let mut body = json!({});
     if let Some(raw) = parsed.one("--json")? {
+        let raw = expand_at(raw, stdin)?;
         let value: Value =
-            serde_json::from_str(raw).map_err(|e| format!("--json is not valid JSON: {e}"))?;
+            serde_json::from_str(&raw).map_err(|e| format!("--json is not valid JSON: {e}"))?;
         body["args"] = value;
     }
     let [name] = exact(parsed.positionals, ["<name>"])?;
@@ -488,6 +508,54 @@ mod tests {
     use tokio::net::UnixListener;
     use tokio::task::JoinHandle;
 
+    /// Builds a call with stdin at EOF, the shape of every test that
+    /// does not exercise `@-`.
+    fn build(op: &str, args: &[String]) -> Result<Call, String> {
+        build_call(op, args, &mut std::io::empty())
+    }
+
+    /// argv for each command that expands `@`, with `value` in the
+    /// expanding slot, plus the wire field the result lands in. The
+    /// `tool` slot is parsed as JSON after expansion, so content shared
+    /// across all four must itself be JSON.
+    fn at_slots(value: &str) -> [(&'static str, Vec<String>, &'static str); 4] {
+        let v = || value.to_owned();
+        [
+            (
+                "spawn",
+                vec![
+                    "--engine".to_owned(),
+                    "claude".to_owned(),
+                    "--prompt".to_owned(),
+                    v(),
+                ],
+                "prompt",
+            ),
+            ("send", vec!["a1".to_owned(), v()], "text"),
+            (
+                "tool",
+                vec!["lint".to_owned(), "--json".to_owned(), v()],
+                "args",
+            ),
+            (
+                "fetch",
+                vec!["https://example.com".to_owned(), "--data".to_owned(), v()],
+                "data",
+            ),
+        ]
+    }
+
+    /// The wire value each slot carries after expanding `[3]`: the
+    /// `tool` slot parses it as JSON, every other slot keeps the raw
+    /// string.
+    fn expected_for(op: &str) -> Value {
+        if op == "tool" {
+            json!([3])
+        } else {
+            json!("[3]")
+        }
+    }
+
     /// A one-shot harness stand-in: accepts one connection, reads one
     /// request line, replies with the scripted line, and hands the parsed
     /// request back through its join handle.
@@ -621,7 +689,7 @@ mod tests {
         .iter()
         .map(ToString::to_string)
         .collect();
-        let call = build_call("ask", &args).unwrap();
+        let call = build("ask", &args).unwrap();
         assert_eq!(call.op, "ask");
         assert_eq!(
             call.args,
@@ -637,19 +705,19 @@ mod tests {
 
     #[test]
     fn a_bare_ask_sends_only_the_prompt() {
-        let call = build_call("ask", &["deploy?".to_owned()]).unwrap();
+        let call = build("ask", &["deploy?".to_owned()]).unwrap();
         assert_eq!(call.args, json!({ "prompt": "deploy?" }));
     }
 
     #[test]
     fn spawn_requires_engine_and_prompt() {
-        let err = build_call("spawn", &["--engine".to_owned(), "claude".to_owned()]).unwrap_err();
+        let err = build("spawn", &["--engine".to_owned(), "claude".to_owned()]).unwrap_err();
         assert!(err.contains("--prompt"), "unexpected error: {err}");
     }
 
     #[test]
     fn spawn_needs_an_engine_or_a_definition() {
-        let err = build_call("spawn", &["--prompt".to_owned(), "x".to_owned()]).unwrap_err();
+        let err = build("spawn", &["--prompt".to_owned(), "x".to_owned()]).unwrap_err();
         assert!(
             err.contains("--engine or --agent"),
             "unexpected error: {err}"
@@ -659,7 +727,7 @@ mod tests {
             .iter()
             .map(ToString::to_string)
             .collect();
-        let call = build_call("spawn", &args).unwrap();
+        let call = build("spawn", &args).unwrap();
         assert_eq!(call.args, json!({ "agent": "reviewer", "prompt": "x" }));
     }
 
@@ -677,7 +745,7 @@ mod tests {
             "--data".to_owned(),
             format!("@{}", file.display()),
         ];
-        let call = build_call("fetch", &args).unwrap();
+        let call = build("fetch", &args).unwrap();
         assert_eq!(
             call.args,
             json!({
@@ -698,19 +766,19 @@ mod tests {
     #[test]
     fn tool_rejects_invalid_json() {
         let args = vec!["lint".to_owned(), "--json".to_owned(), "{oops".to_owned()];
-        let err = build_call("tool", &args).unwrap_err();
+        let err = build("tool", &args).unwrap_err();
         assert!(err.contains("not valid JSON"), "unexpected error: {err}");
     }
 
     #[test]
     fn an_unknown_command_is_rejected() {
-        let err = build_call("frob", &[]).unwrap_err();
+        let err = build("frob", &[]).unwrap_err();
         assert!(err.contains("unknown command"), "unexpected error: {err}");
     }
 
     #[test]
     fn extra_positionals_are_rejected() {
-        let err = build_call("stop", &["a1".to_owned(), "a2".to_owned()]).unwrap_err();
+        let err = build("stop", &["a1".to_owned(), "a2".to_owned()]).unwrap_err();
         assert!(
             err.contains("unexpected argument"),
             "unexpected error: {err}"
@@ -733,5 +801,83 @@ mod tests {
     #[test]
     fn empty_data_renders_nothing() {
         assert_eq!(render("notify", None), None);
+    }
+
+    #[test]
+    fn an_at_value_expands_from_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("input");
+        std::fs::write(&file, "[3]").unwrap();
+        for (op, args, field) in at_slots(&format!("@{}", file.display())) {
+            let call = build(op, &args).unwrap();
+            assert_eq!(call.args[field], expected_for(op), "{op}");
+        }
+    }
+
+    #[test]
+    fn an_at_dash_expands_from_stdin() {
+        for (op, args, field) in at_slots("@-") {
+            let call = build_call(op, &args, &mut "[3]".as_bytes()).unwrap();
+            assert_eq!(call.args[field], expected_for(op), "{op}");
+        }
+    }
+
+    #[test]
+    fn a_file_named_with_a_leading_at_is_reachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("@name");
+        std::fs::write(&file, "[3]").unwrap();
+        for (op, args, field) in at_slots(&format!("@{}", file.display())) {
+            let call = build(op, &args).unwrap();
+            assert_eq!(call.args[field], expected_for(op), "{op}");
+        }
+    }
+
+    #[test]
+    fn a_missing_at_file_is_an_argument_error() {
+        for (op, args, _) in at_slots("@missing-input") {
+            let err = build(op, &args).unwrap_err();
+            assert!(
+                err.starts_with("cannot read \"missing-input\":"),
+                "{op}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_at_dash_with_empty_stdin_is_an_argument_error() {
+        for (op, args, _) in at_slots("@-") {
+            let err = build_call(op, &args, &mut std::io::empty()).unwrap_err();
+            assert_eq!(err, "empty input from @-", "{op}");
+        }
+    }
+
+    #[test]
+    fn expanded_content_passes_verbatim() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("input");
+        std::fs::write(&file, "line one\nline two\n").unwrap();
+        for (op, args, field) in at_slots(&format!("@{}", file.display())) {
+            if op == "tool" {
+                // The tool slot is parsed as JSON, not carried raw.
+                continue;
+            }
+            let call = build(op, &args).unwrap();
+            assert_eq!(call.args[field], json!("line one\nline two\n"), "{op}");
+        }
+    }
+
+    #[test]
+    fn tool_json_from_a_file_is_validated_after_expansion() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bad.json");
+        std::fs::write(&file, "{oops").unwrap();
+        let args = vec![
+            "lint".to_owned(),
+            "--json".to_owned(),
+            format!("@{}", file.display()),
+        ];
+        let err = build("tool", &args).unwrap_err();
+        assert!(err.contains("not valid JSON"), "unexpected error: {err}");
     }
 }
