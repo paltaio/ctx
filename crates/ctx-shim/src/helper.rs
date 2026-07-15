@@ -25,6 +25,7 @@ const DEFAULT_HARNESS_SOCK: &str = "/ctx/sock/harness.sock";
 
 pub(crate) const USAGE: &str = "\
 usage: ctx ask <prompt> [--option TEXT]... [--multi] [--allow-other] [--block S]
+       ctx form [--file PATH] [--block S]
        ctx notify [--level LEVEL] <message>
        ctx spawn --prompt TEXT [--agent NAME] [--engine ENGINE] [--model MODEL] [--effort EFFORT]
        ctx send <agent> <text>
@@ -62,7 +63,7 @@ pub(crate) fn run(op: &str, args: &[String]) -> ExitCode {
     };
     match classify(response) {
         Outcome::Data(data) => {
-            if let Some(text) = render(call.op, data) {
+            if let Some(text) = render(&call, data) {
                 println!("{text}");
             }
             ExitCode::SUCCESS
@@ -92,6 +93,7 @@ struct Call {
 fn build_call(op: &str, args: &[String], stdin: &mut dyn Read) -> Result<Call, String> {
     match op {
         "ask" => ask_call(args),
+        "form" => form_call(args, stdin),
         "notify" => notify_call(args),
         "spawn" => spawn_call(args, stdin),
         "send" => send_call(args, stdin),
@@ -128,31 +130,77 @@ fn expand_at(value: &str, stdin: &mut dyn Read) -> Result<String, String> {
     Ok(content)
 }
 
+/// Sugar for a one-question form: the flags build the single question
+/// verbatim, with no combination checks - the host validates the form.
 fn ask_call(args: &[String]) -> Result<Call, String> {
     let parsed = scan(
         args,
         &["--multi", "--allow-other"],
         &["--option", "--block"],
     )?;
-    let mut body = json!({});
+    let mut question = json!({ "id": "q" });
     let options = parsed.values("--option");
-    if !options.is_empty() {
-        body["options"] = json!(options);
+    if options.is_empty() {
+        question["freeform"] = json!(true);
+    } else {
+        question["options"] = options
+            .iter()
+            .map(|label| json!({ "label": label }))
+            .collect();
     }
     if parsed.on("--multi") {
-        body["multi"] = json!(true);
+        question["multi"] = json!(true);
     }
     if parsed.on("--allow-other") {
-        body["allow_other"] = json!(true);
+        question["allow_other"] = json!(true);
     }
-    if let Some(block) = parsed.one("--block")? {
-        body["block_s"] = json!(seconds("--block", block)?);
-    }
+    let block = match parsed.one("--block")? {
+        Some(value) => Some(seconds("--block", value)?),
+        None => None,
+    };
     let [prompt] = exact(parsed.positionals, ["<prompt>"])?;
-    body["prompt"] = json!(prompt);
+    question["prompt"] = json!(prompt);
+    let mut body = json!({ "questions": [question] });
+    if let Some(block) = block {
+        body["block_s"] = json!(block);
+    }
     Ok(Call {
         op: "ask",
         args: body,
+    })
+}
+
+/// Ships a form document as the ask op's args. The document is passed
+/// through unparsed beyond well-formedness: it must be a JSON object,
+/// and everything else is host-side validation.
+fn form_call(args: &[String], stdin: &mut dyn Read) -> Result<Call, String> {
+    let parsed = scan(args, &[], &["--file", "--block"])?;
+    let block = match parsed.one("--block")? {
+        Some(value) => Some(seconds("--block", value)?),
+        None => None,
+    };
+    let file = parsed.one("--file")?.map(str::to_owned);
+    exact(parsed.positionals, [])?;
+    let content = if let Some(path) = file {
+        std::fs::read_to_string(&path).map_err(|e| format!("cannot read {path:?}: {e}"))?
+    } else {
+        let mut buf = String::new();
+        stdin
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("cannot read stdin: {e}"))?;
+        buf
+    };
+    let mut document: Value = serde_json::from_str(&content)
+        .map_err(|e| format!("form document is not valid JSON: {e}"))?;
+    if !document.is_object() {
+        return Err("form document must be a JSON object".to_owned());
+    }
+    if let Some(block) = block {
+        document["block_s"] = json!(block);
+    }
+    Ok(Call {
+        op: "ask",
+        args: document,
     })
 }
 
@@ -430,10 +478,11 @@ fn classify(mut response: Value) -> Outcome {
 }
 
 /// Shapes an op's response data for stdout; `None` prints nothing.
-fn render(op: &str, data: Option<Value>) -> Option<String> {
+fn render(call: &Call, data: Option<Value>) -> Option<String> {
     let data = data?;
-    match op {
-        "ask" | "wait" | "tool" => Some(render_answer(&data)),
+    match call.op {
+        "ask" => Some(render_form_answer(&call.args["questions"], &data)),
+        "wait" | "tool" => Some(render_result(&data)),
         "spawn" => Some(match data.get("agent").and_then(Value::as_str) {
             Some(agent) => agent.to_owned(),
             None => data.to_string(),
@@ -454,12 +503,43 @@ fn render(op: &str, data: Option<Value>) -> Option<String> {
     }
 }
 
-/// An answer or tool result: raw text when it is text, compact JSON
-/// otherwise.
-fn render_answer(data: &Value) -> String {
-    if let Some(answer) = data.get("answer").and_then(Value::as_str) {
-        return answer.to_owned();
+/// Renders a delivered form answer against the questions this call
+/// sent: a single freeform question's answer prints its `text` raw, a
+/// single option question's lone selection (no `other`, no `notes`)
+/// prints the label raw, and everything else prints the delivered
+/// `answers` object as compact JSON. The host-stamped `source` never
+/// affects case selection. The questions value is inspected read-only;
+/// the host already validated the form, and anything unexpected falls
+/// through to the JSON case.
+fn render_form_answer(questions: &Value, data: &Value) -> String {
+    let Some(answers) = data.get("answers") else {
+        return data.to_string();
+    };
+    if let Some([question]) = questions.as_array().map(Vec::as_slice)
+        && let Some(id) = question.get("id").and_then(Value::as_str)
+        && let Some(answer) = answers.get(id)
+    {
+        if question.get("options").is_none()
+            && let Some(text) = answer.get("text").and_then(Value::as_str)
+        {
+            return text.to_owned();
+        }
+        if question.get("options").is_some()
+            && answer.get("other").is_none()
+            && answer.get("notes").is_none()
+            && let Some(selected) = answer.get("selected").and_then(Value::as_array)
+            && let [label] = selected.as_slice()
+            && let Some(label) = label.as_str()
+        {
+            return label.to_owned();
+        }
     }
+    answers.to_string()
+}
+
+/// A wait or tool payload: raw text when the result is text, compact
+/// JSON otherwise.
+fn render_result(data: &Value) -> String {
     match data.get("result") {
         Some(Value::String(text)) => text.clone(),
         Some(value) => value.to_string(),
@@ -592,27 +672,23 @@ mod tests {
     #[tokio::test]
     async fn an_ok_response_returns_its_data() {
         let dir = tempfile::tempdir().unwrap();
-        let (sock, _server) =
-            scripted_server(dir.path(), "{\"ok\":true,\"data\":{\"answer\":\"yes\"}}\n");
-        let call = Call {
-            op: "ask",
-            args: json!({ "prompt": "deploy?" }),
-        };
+        let (sock, _server) = scripted_server(
+            dir.path(),
+            "{\"ok\":true,\"data\":{\"answers\":{\"q\":{\"text\":\"yes\",\"source\":\"operator\"}}}}\n",
+        );
+        let call = build("ask", &["deploy?".to_owned()]).unwrap();
         let response = request(&sock, "tok", &call).await.unwrap();
         let Outcome::Data(data) = classify(response) else {
             panic!("expected data");
         };
-        assert_eq!(render("ask", data).unwrap(), "yes");
+        assert_eq!(render(&call, data).unwrap(), "yes");
     }
 
     #[tokio::test]
     async fn a_detached_response_reports_the_id() {
         let dir = tempfile::tempdir().unwrap();
         let (sock, _server) = scripted_server(dir.path(), "{\"ok\":true,\"detached\":\"q7\"}\n");
-        let call = Call {
-            op: "ask",
-            args: json!({ "prompt": "deploy?" }),
-        };
+        let call = build("ask", &["deploy?".to_owned()]).unwrap();
         let response = request(&sock, "tok", &call).await.unwrap();
         let Outcome::Detached(id) = classify(response) else {
             panic!("expected a detach notice");
@@ -674,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn ask_flags_build_the_ask_args() {
+    fn ask_flags_build_a_one_question_form() {
         let args: Vec<String> = [
             "deploy?",
             "--option",
@@ -694,19 +770,94 @@ mod tests {
         assert_eq!(
             call.args,
             json!({
-                "prompt": "deploy?",
-                "options": ["yes", "no"],
-                "multi": true,
-                "allow_other": true,
+                "questions": [{
+                    "id": "q",
+                    "prompt": "deploy?",
+                    "options": [{ "label": "yes" }, { "label": "no" }],
+                    "multi": true,
+                    "allow_other": true,
+                }],
                 "block_s": 30,
             })
         );
     }
 
     #[test]
-    fn a_bare_ask_sends_only_the_prompt() {
+    fn a_bare_ask_builds_a_freeform_question() {
         let call = build("ask", &["deploy?".to_owned()]).unwrap();
-        assert_eq!(call.args, json!({ "prompt": "deploy?" }));
+        assert_eq!(
+            call.args,
+            json!({ "questions": [{ "id": "q", "prompt": "deploy?", "freeform": true }] })
+        );
+    }
+
+    #[test]
+    fn ask_multi_without_options_still_ships() {
+        let call = build("ask", &["deploy?".to_owned(), "--multi".to_owned()]).unwrap();
+        assert_eq!(
+            call.args,
+            json!({ "questions": [{
+                "id": "q",
+                "prompt": "deploy?",
+                "freeform": true,
+                "multi": true,
+            }] })
+        );
+    }
+
+    #[test]
+    fn a_form_document_passes_through_unparsed() {
+        let doc = json!({
+            "questions": [{ "id": "scope", "mystery": 1 }],
+            "ttl_s": 600,
+            "extra": "kept",
+        });
+        let call = build_call("form", &[], &mut doc.to_string().as_bytes()).unwrap();
+        assert_eq!(call.op, "ask");
+        assert_eq!(call.args, doc);
+    }
+
+    #[test]
+    fn form_block_overrides_the_document_block_s() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("form.json");
+        std::fs::write(&file, "{\"questions\":[],\"block_s\":600,\"ttl_s\":60}").unwrap();
+        let args = vec![
+            "--file".to_owned(),
+            file.display().to_string(),
+            "--block".to_owned(),
+            "30".to_owned(),
+        ];
+        let call = build("form", &args).unwrap();
+        assert_eq!(
+            call.args,
+            json!({ "questions": [], "block_s": 30, "ttl_s": 60 })
+        );
+    }
+
+    #[test]
+    fn a_malformed_form_document_is_an_argument_error() {
+        let err = build_call("form", &[], &mut "{oops".as_bytes()).unwrap_err();
+        assert!(
+            err.starts_with("form document is not valid JSON:"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn a_non_object_form_document_is_rejected() {
+        let err = build_call("form", &[], &mut "[1,2]".as_bytes()).unwrap_err();
+        assert_eq!(err, "form document must be a JSON object");
+    }
+
+    #[test]
+    fn a_missing_form_file_is_an_argument_error() {
+        let args = vec!["--file".to_owned(), "missing-form.json".to_owned()];
+        let err = build("form", &args).unwrap_err();
+        assert!(
+            err.starts_with("cannot read \"missing-form.json\":"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -791,7 +942,8 @@ mod tests {
             { "id": "a1", "state": "running" },
             { "id": "a2", "state": "finished" },
         ]});
-        let text = render("agents", Some(data)).unwrap();
+        let call = build("agents", &[]).unwrap();
+        let text = render(&call, Some(data)).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("\"a1\""));
@@ -800,7 +952,122 @@ mod tests {
 
     #[test]
     fn empty_data_renders_nothing() {
-        assert_eq!(render("notify", None), None);
+        let call = build("notify", &["done".to_owned()]).unwrap();
+        assert_eq!(render(&call, None), None);
+    }
+
+    /// A form call built from the given document, as `ctx form` on stdin
+    /// would.
+    fn form(doc: &Value) -> Call {
+        build_call("form", &[], &mut doc.to_string().as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn a_single_freeform_answer_renders_its_text_raw() {
+        let ask = build("ask", &["ticket?".to_owned()]).unwrap();
+        let data = json!({ "answers": { "q": { "text": "OPS-441", "source": "operator" } } });
+        assert_eq!(render(&ask, Some(data)).unwrap(), "OPS-441");
+
+        let via_form = form(&json!({
+            "questions": [{ "id": "reason", "prompt": "ticket?", "freeform": true }],
+        }));
+        let data = json!({ "answers": { "reason": { "text": "OPS-441", "source": "operator" } } });
+        assert_eq!(render(&via_form, Some(data)).unwrap(), "OPS-441");
+    }
+
+    #[test]
+    fn a_single_selected_label_renders_raw() {
+        let args: Vec<String> = ["scope?", "--option", "all", "--option", "linux-only"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let ask = build("ask", &args).unwrap();
+        let data = json!({ "answers": { "q": { "selected": ["all"], "source": "operator" } } });
+        assert_eq!(render(&ask, Some(data)).unwrap(), "all");
+
+        let via_form = form(&json!({
+            "questions": [{ "id": "scope", "prompt": "scope?",
+                            "options": [{ "label": "all" }, { "label": "linux-only" }] }],
+        }));
+        let data = json!({ "answers": { "scope": { "selected": ["all"], "source": "operator" } } });
+        assert_eq!(render(&via_form, Some(data)).unwrap(), "all");
+    }
+
+    #[test]
+    fn every_other_answer_renders_as_compact_json() {
+        let two_questions = form(&json!({
+            "questions": [
+                { "id": "scope", "prompt": "scope?", "options": [{ "label": "all" }] },
+                { "id": "reason", "prompt": "ticket?", "freeform": true },
+            ],
+        }));
+        let single_select = {
+            let args: Vec<String> = ["scope?", "--option", "all", "--option", "linux-only"]
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            build("ask", &args).unwrap()
+        };
+        let cases = [
+            // A multi-question form, even partially answered.
+            (
+                &two_questions,
+                json!({ "reason": { "text": "OPS-441", "source": "operator" } }),
+            ),
+            // A lone selection with notes riding along.
+            (
+                &single_select,
+                json!({ "q": { "selected": ["all"], "notes": "skip db-3", "source": "operator" } }),
+            ),
+            // An other answer instead of a selection.
+            (
+                &single_select,
+                json!({ "q": { "other": "windows", "source": "operator" } }),
+            ),
+            // Multiple selections.
+            (
+                &single_select,
+                json!({ "q": { "selected": ["all", "linux-only"], "source": "operator" } }),
+            ),
+        ];
+        for (call, answers) in cases {
+            let rendered = render(call, Some(json!({ "answers": answers }))).unwrap();
+            // The delivered object prints verbatim, stamped source included.
+            assert_eq!(rendered, answers.to_string());
+        }
+    }
+
+    #[test]
+    fn malformed_shapes_fall_through_to_compact_json() {
+        let freeform = build("ask", &["ticket?".to_owned()]).unwrap();
+        let single_select = {
+            let args: Vec<String> = ["scope?", "--option", "all"]
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            build("ask", &args).unwrap()
+        };
+        let no_questions = form(&json!({ "block_s": 30 }));
+        let questions_not_an_array = form(&json!({ "questions": "scope?" }));
+        let cases = [
+            // A null answer value.
+            (&freeform, json!({ "q": null })),
+            // A non-object answer value.
+            (&single_select, json!({ "q": "all" })),
+            // An empty selected array.
+            (&single_select, json!({ "q": { "selected": [] } })),
+            // A document with no questions at all.
+            (&no_questions, json!({ "q": { "text": "OPS-441" } })),
+            // A questions value that is not an array.
+            (
+                &questions_not_an_array,
+                json!({ "q": { "text": "OPS-441" } }),
+            ),
+        ];
+        for (call, answers) in cases {
+            let rendered = render(call, Some(json!({ "answers": answers }))).unwrap();
+            assert_eq!(rendered, answers.to_string());
+        }
     }
 
     #[test]

@@ -32,9 +32,15 @@ pub(super) struct PrologueInput<'a> {
     pub helpers_mounted: bool,
 }
 
-/// The helper command reference: one usage line per operation.
+/// The helper command reference: one usage entry per operation.
 const COMMANDS: &str = "\
-- `ctx ask <question> [--option TEXT]... [--multi] [--allow-other] [--block S]`: ask the human operator; pass one `--option` flag per choice; the answer prints to stdout. A detach notice means the answer arrives later as a message; poll it with `ctx wait <id>`.
+- `ctx ask <question> [--option TEXT]... [--multi] [--allow-other] [--block S]`: ask the human operator one question; pass one `--option` flag per choice, or none for a freeform answer; the answer prints to stdout. A detach notice means the answer arrives later as a message; poll it with `ctx wait <id>`.
+- `ctx form [--file PATH] [--block S]`: ask the operator several questions at once; reads a JSON document from stdin without `--file`. Each question carries `id` and `prompt` plus either `\"freeform\": true` or `options` (`[{\"label\": ..., \"detail\"?: ...}]`, optionally with `multi`, `allow_other`, `notes`); the document may also carry `block_s` and `ttl_s`. Quote the heredoc so the shell leaves the JSON alone:
+ctx form <<'EOF'
+{\"questions\": [{\"id\": \"scope\", \"prompt\": \"Which machines?\", \"options\": [{\"label\": \"all\"}, {\"label\": \"linux-only\"}]},
+               {\"id\": \"reason\", \"prompt\": \"Ticket ref?\", \"freeform\": true}]}
+EOF
+Answers print to stdout as JSON keyed by question id (a single question's simple answer prints raw); detach and polling work as with `ctx ask`.
 - `ctx notify [--level info|warn|error] <message>`: send the operator a status update.
 - `ctx spawn --prompt TEXT [--agent NAME] [--engine ENGINE] [--model MODEL] [--effort EFFORT]`: start a child agent; prints its agent id, and when the child finishes its summary or failure arrives as a message. `--agent` applies a session agent definition as defaults; `--engine` is required when neither it nor a definition names one.
 - `ctx send <agent> <text>`: queue a message for another agent's next turn.
