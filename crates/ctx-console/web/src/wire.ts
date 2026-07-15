@@ -1,6 +1,6 @@
 export interface RequestFrame {
   kind: "req";
-  v: 1;
+  v: 2;
   id: string;
   type: string;
   data: unknown;
@@ -8,7 +8,7 @@ export interface RequestFrame {
 
 export interface ResponseOk {
   kind: "res";
-  v: 1;
+  v: 2;
   id: string;
   ok: true;
   data: unknown;
@@ -16,7 +16,7 @@ export interface ResponseOk {
 
 export interface ResponseErr {
   kind: "res";
-  v: 1;
+  v: 2;
   id: string;
   ok: false;
   error: { code: string; message: string };
@@ -26,7 +26,7 @@ export type Response = ResponseOk | ResponseErr;
 
 export interface EventFrame {
   kind: "event";
-  v: 1;
+  v: 2;
   sid: string;
   seq: number;
   type: string;

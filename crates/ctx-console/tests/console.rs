@@ -411,13 +411,13 @@ async fn the_websocket_bridge_speaks_the_wire_protocol() {
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
         .await
         .unwrap();
-    let hello = wire::Request::Hello(wire::Hello { proto: vec![1] });
+    let hello = wire::Request::Hello(wire::Hello { proto: vec![2] });
     ws.send(request_line("h", &hello)).await.unwrap();
     match next_frame(&mut ws).await {
         Frame::Res(res) => {
             assert_eq!(res.id, "h");
             assert!(res.ok, "hello failed: {res:?}");
-            assert_eq!(res.data.unwrap()["proto"], 1);
+            assert_eq!(res.data.unwrap()["proto"], 2);
         }
         other => panic!("unexpected frame {other:?}"),
     }
@@ -441,7 +441,7 @@ async fn the_websocket_bridge_speaks_the_wire_protocol() {
 #[test]
 fn a_create_frame_carries_the_egress_policy_into_the_session_spec() {
     let frame: Frame = serde_json::from_str(
-        r#"{"kind":"req","v":1,"id":"c1","type":"session.create","data":{
+        r#"{"kind":"req","v":2,"id":"c1","type":"session.create","data":{
             "engine":"claude","prompt":"p","profiles":{"claude":"default"},"deltas":true,
             "egress":{"mode":"open","allow":["example.com","*.internal.example:8443"],
             "deny":["tracker.example"]}}}"#,

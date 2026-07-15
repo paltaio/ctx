@@ -682,7 +682,7 @@ async fn shutdown_daemon(socket: &Path, sid: &str) -> Result<(), String> {
         .map_err(|e| format!("cannot connect for cleanup: {e}"))?;
     let mut client = Framed::new(stream, FrameCodec);
     let steps = [
-        ("h", Request::Hello(Hello { proto: vec![1] })),
+        ("h", Request::Hello(Hello { proto: vec![2] })),
         (
             "kill",
             Request::SessionKill(SessionKill {

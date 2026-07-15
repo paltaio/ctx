@@ -115,7 +115,7 @@ mod tests {
 
     fn frame(sid: &str, seq: u64) -> EventFrame {
         EventFrame {
-            v: 1,
+            v: 2,
             sid: sid.to_owned(),
             seq,
             r#type: "log".to_owned(),

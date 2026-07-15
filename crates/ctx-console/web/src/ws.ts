@@ -43,7 +43,7 @@ export class WireClient {
     const promise = new Promise<T>((resolve, reject) => {
       this.pending.set(id, { resolve: resolve as (d: unknown) => void, reject });
     });
-    const frame: RequestFrame = { kind: "req", v: 1, id, type, data };
+    const frame: RequestFrame = { kind: "req", v: 2, id, type, data };
     ws.send(JSON.stringify(frame));
     return promise;
   }
@@ -54,7 +54,7 @@ export class WireClient {
     this.ws = ws;
     ws.onopen = () => {
       // hello must be the first request on every (re)connection
-      this.request("hello", { proto: [1] }).then(
+      this.request("hello", { proto: [2] }).then(
         () => {
           this.attempts = 0;
           this.handlers.onReady();

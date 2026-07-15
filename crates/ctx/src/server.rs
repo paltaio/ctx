@@ -406,9 +406,9 @@ impl Server {
             .is_some_and(|tool_owner| tool_owner == owner)
     }
 
-    /// Handles the mandatory first frame. Returns whether version 1 was
-    /// negotiated; on anything else the reply is already written and the
-    /// connection must close.
+    /// Handles the mandatory first frame. Returns whether the protocol
+    /// version was negotiated; on anything else the reply is already
+    /// written and the connection must close.
     async fn negotiate<R, W>(
         &self,
         frames: &mut FrameReader<R>,
@@ -1835,7 +1835,7 @@ mod tests {
         };
 
         let mut client = Framed::new(client_io, FrameCodec);
-        let hello = Request::Hello(Hello { proto: vec![1] });
+        let hello = Request::Hello(Hello { proto: vec![2] });
         client
             .send(&Frame::Req(ReqFrame::new("h", &hello).unwrap()))
             .await

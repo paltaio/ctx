@@ -352,6 +352,21 @@ async fn drain_events<T: AsyncRead + AsyncWrite + Unpin>(
 async fn hello_negotiates_version_and_build() {
     let d = daemon().await;
     let mut client = connect(&d.socket).await;
+    send_req(&mut client, "c1", &Request::Hello(Hello { proto: vec![2] })).await;
+    let res = next_res(&mut client).await;
+    assert_eq!(res.id, "c1");
+    assert!(res.ok);
+    assert_eq!(res.v, 2);
+    assert_eq!(
+        res.data.unwrap(),
+        json!({"proto": 2, "build": env!("CARGO_PKG_VERSION")})
+    );
+}
+
+#[tokio::test]
+async fn hello_selects_the_spoken_version_from_a_mixed_offer() {
+    let d = daemon().await;
+    let mut client = connect(&d.socket).await;
     send_req(
         &mut client,
         "c1",
@@ -359,21 +374,18 @@ async fn hello_negotiates_version_and_build() {
     )
     .await;
     let res = next_res(&mut client).await;
-    assert_eq!(res.id, "c1");
     assert!(res.ok);
-    assert_eq!(
-        res.data.unwrap(),
-        json!({"proto": 1, "build": env!("CARGO_PKG_VERSION")})
-    );
+    assert_eq!(res.data.unwrap()["proto"], 2);
 }
 
 #[tokio::test]
 async fn unsupported_proto_version_is_rejected() {
     let d = daemon().await;
     let mut client = connect(&d.socket).await;
-    send_req(&mut client, "c1", &Request::Hello(Hello { proto: vec![2] })).await;
+    send_req(&mut client, "c1", &Request::Hello(Hello { proto: vec![1] })).await;
     let res = next_res(&mut client).await;
     assert_eq!(error_code(&res), ErrorCode::Unsupported);
+    assert_eq!(res.error.unwrap().message, "no common protocol version");
     assert_closed(&mut client).await;
 }
 
@@ -400,7 +412,7 @@ async fn unknown_and_unimplemented_ops_are_unsupported() {
     hello(&mut client).await;
 
     let unknown = Frame::Req(ReqFrame {
-        v: 1,
+        v: 2,
         id: "c1".into(),
         r#type: "bogus.op".into(),
         data: json!({}),
@@ -478,11 +490,13 @@ async fn attach_backfills_then_streams_live_without_gaps_or_duplicates() {
         let event = next_event(&mut client).await;
         assert_eq!(event.sid, "s1");
         assert_eq!(event.seq, expected);
+        assert_eq!(event.v, 2);
     }
 
     let published = publish_next(&d, "s1", "live one");
     let event = next_event(&mut client).await;
     assert_eq!(event.seq, 6);
+    assert_eq!(event.v, 2);
     assert_eq!(event, published);
     assert_quiet(&mut client).await;
 }
@@ -706,12 +720,12 @@ async fn connection_handler_runs_over_an_in_memory_stream() {
     };
 
     let mut client = Framed::new(client_io, FrameCodec);
-    send_req(&mut client, "h", &Request::Hello(Hello { proto: vec![1] })).await;
+    send_req(&mut client, "h", &Request::Hello(Hello { proto: vec![2] })).await;
     let res = next_res(&mut client).await;
     assert!(res.ok);
     assert_eq!(
         res.data.unwrap(),
-        json!({"proto": 1, "build": env!("CARGO_PKG_VERSION")})
+        json!({"proto": 2, "build": env!("CARGO_PKG_VERSION")})
     );
 
     send_req(
