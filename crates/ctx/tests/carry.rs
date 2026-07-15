@@ -381,6 +381,7 @@ fn irrelevant_events_shuffled_into_the_log_change_nothing() {
             agent_id: AGENT.to_owned(),
             level: "info".to_owned(),
             message: "NOISE".to_owned(),
+            id: None,
         }),
         Event::AgentReasoning(AgentReasoning {
             agent_id: AGENT.to_owned(),

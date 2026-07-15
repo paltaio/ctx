@@ -358,6 +358,10 @@ pub struct Notify {
     pub agent_id: String,
     pub level: String,
     pub message: String,
+    /// Agent-chosen correlation id, carried through verbatim; renderers
+    /// may coalesce successive notifies sharing one `(agent_id, id)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 /// A login flow needs something relayed to a human.

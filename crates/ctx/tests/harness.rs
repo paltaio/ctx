@@ -234,6 +234,58 @@ async fn a_valid_token_attributes_the_call_and_rides_the_exec_env() {
 }
 
 #[tokio::test]
+async fn a_notify_id_rides_the_event_and_absent_stays_absent() {
+    let rig = rig(&[long_turn()]);
+    let (sid, socket, token) = rig.start(create_spec("notify ids")).await;
+
+    let response = call(
+        socket.clone(),
+        request(
+            "notify",
+            &token,
+            json!({"message": "3 of 5 patched", "id": "patch-progress"}),
+        ),
+    )
+    .await;
+    assert!(is_ok(&response), "got {response}");
+    let response = call(
+        socket,
+        request("notify", &token, json!({"message": "done"})),
+    )
+    .await;
+    assert!(is_ok(&response), "got {response}");
+
+    wait_until(&rig.store, &sid, |e| notify_count(e) == 2).await;
+    let frames = rig.store.events_after(&sid, 0).unwrap();
+    let notifies: Vec<_> = frames.iter().filter(|f| f.r#type == "notify").collect();
+    assert_eq!(notifies.len(), 2);
+    assert_eq!(notifies[0].data["id"], json!("patch-progress"));
+    assert_eq!(notifies[0].data["message"], json!("3 of 5 patched"));
+    // An id-less notify serializes with no `id` key at all.
+    assert!(
+        notifies[1].data.get("id").is_none(),
+        "got {}",
+        notifies[1].data
+    );
+}
+
+#[tokio::test]
+async fn an_empty_notify_id_is_rejected() {
+    let rig = rig(&[long_turn()]);
+    let (sid, socket, token) = rig.start(create_spec("empty id")).await;
+
+    let response = call(
+        socket,
+        request("notify", &token, json!({"message": "hi", "id": ""})),
+    )
+    .await;
+    assert_eq!(err_code(&response), "invalid");
+    assert_eq!(err_message(&response), "invalid id: must not be empty");
+    let events = decode(&rig.store.events_after(&sid, 0).unwrap());
+    assert_eq!(notify_count(&events), 0);
+}
+
+#[tokio::test]
 async fn a_two_question_form_round_trips_and_an_in_window_answer_is_stamped() {
     let rig = rig(&[long_turn()]);
     let (sid, socket, token) = rig.start(create_spec("ask away")).await;

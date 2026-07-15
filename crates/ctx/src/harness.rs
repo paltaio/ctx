@@ -891,35 +891,40 @@ impl HarnessServer {
             Ok(args) => args,
             Err(response) => return response,
         };
+        if args.id.as_deref() == Some("") {
+            return Response::err(ErrorCode::Invalid, "invalid id: must not be empty");
+        }
+        let mut gate_args = json!({"level": args.level, "message": args.message});
+        if let Some(id) = &args.id {
+            gate_args["id"] = json!(id);
+        }
         if let Some(response) = self
-            .gate_op(
-                sid,
-                agent,
-                "notify",
-                json!({"level": args.level, "message": args.message}),
-                {
-                    let manager = Arc::clone(&self.manager);
-                    let sid = sid.to_owned();
-                    let agent = agent.to_owned();
-                    let level = args.level.clone();
-                    let message = args.message.clone();
-                    Box::new(move || {
-                        Box::pin(async move {
-                            match manager.notify(&sid, &agent, &level, &message).await {
-                                Ok(()) => "notification sent".to_owned(),
-                                Err(e) => format!("notify failed: {e}"),
-                            }
-                        })
+            .gate_op(sid, agent, "notify", gate_args, {
+                let manager = Arc::clone(&self.manager);
+                let sid = sid.to_owned();
+                let agent = agent.to_owned();
+                let level = args.level.clone();
+                let message = args.message.clone();
+                let id = args.id.clone();
+                Box::new(move || {
+                    Box::pin(async move {
+                        match manager
+                            .notify(&sid, &agent, &level, &message, id.as_deref())
+                            .await
+                        {
+                            Ok(()) => "notification sent".to_owned(),
+                            Err(e) => format!("notify failed: {e}"),
+                        }
                     })
-                },
-            )
+                })
+            })
             .await
         {
             return response;
         }
         match self
             .manager
-            .notify(sid, agent, &args.level, &args.message)
+            .notify(sid, agent, &args.level, &args.message, args.id.as_deref())
             .await
         {
             Ok(()) => Response::ok_empty(),
@@ -2312,6 +2317,9 @@ struct NotifyArgs {
     #[serde(default = "default_level")]
     level: String,
     message: String,
+    /// Agent-chosen correlation id, carried onto the event verbatim.
+    #[serde(default)]
+    id: Option<String>,
 }
 
 fn default_level() -> String {

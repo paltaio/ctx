@@ -1414,11 +1414,13 @@ impl SessionManager {
         agent: &str,
         level: &str,
         message: &str,
+        id: Option<&str>,
     ) -> Result<(), SessionError> {
         self.command(sid, |reply| Cmd::Notify {
             agent: agent.to_owned(),
             level: level.to_owned(),
             message: message.to_owned(),
+            id: id.map(str::to_owned),
             reply,
         })
         .await

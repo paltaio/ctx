@@ -179,6 +179,7 @@ pub(super) enum Cmd {
         agent: String,
         level: String,
         message: String,
+        id: Option<String>,
         reply: Reply<()>,
     },
     ListAgents {
@@ -1641,9 +1642,10 @@ impl SessionTask {
                 agent,
                 level,
                 message,
+                id,
                 reply,
             } => {
-                let result = self.handle_notify(agent, level, message).await;
+                let result = self.handle_notify(agent, level, message, id).await;
                 let _ = reply.send(result);
             }
             Cmd::ListAgents { reply } => {
@@ -2832,6 +2834,7 @@ impl SessionTask {
         agent: String,
         level: String,
         message: String,
+        id: Option<String>,
     ) -> Result<(), SessionError> {
         self.guard_killed()?;
         let Some(entry) = self.agents.get(&agent) else {
@@ -2844,6 +2847,7 @@ impl SessionTask {
             agent_id: agent,
             level,
             message,
+            id,
         }))
         .await;
         Ok(())
