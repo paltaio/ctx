@@ -1456,11 +1456,13 @@ impl SessionManager {
 
     /// Joins one of the caller's descendant agents, as `ctx wait` on an
     /// agent id. An already-terminal child answers immediately with its
-    /// stored terminal notice - consuming the copy still queued for a
-    /// direct-parent caller, never reviving - and a live child hands back
-    /// a receiver its terminal notice resolves. A join is not a pending
-    /// wait: it registers nothing and never rests the session at
-    /// waiting-input.
+    /// stored terminal notice, never reviving, and a live child hands
+    /// back a receiver its terminal notice resolves. With `consume`, a
+    /// delivery to the direct parent removes the notice copy still queued
+    /// for it; without it, consumption is left to
+    /// [`SessionManager::consume_notice`] at payload delivery. A join is
+    /// not a pending wait: it registers nothing and never rests the
+    /// session at waiting-input.
     ///
     /// # Errors
     ///
@@ -1471,8 +1473,33 @@ impl SessionManager {
         sid: &str,
         caller: &str,
         target: &str,
+        consume: bool,
     ) -> Result<AgentJoin, SessionError> {
         self.command(sid, |reply| Cmd::Join {
+            caller: caller.to_owned(),
+            target: target.to_owned(),
+            consume,
+            reply,
+        })
+        .await
+    }
+
+    /// Consumes the target agent's queued terminal notice from the
+    /// caller's injection queue, under the direct-parent rule; a
+    /// non-parent caller, a live target, or an already drained queue is
+    /// a no-op. A wait invokes this when it delivers the target's
+    /// payload, so the notice lands exactly once.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session.
+    pub(crate) async fn consume_notice(
+        &self,
+        sid: &str,
+        caller: &str,
+        target: &str,
+    ) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::ConsumeNotice {
             caller: caller.to_owned(),
             target: target.to_owned(),
             reply,

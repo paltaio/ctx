@@ -223,7 +223,16 @@ pub(super) enum Cmd {
     Join {
         caller: String,
         target: String,
+        /// Whether a delivery to the direct parent consumes the queued
+        /// terminal notice at join time; a non-consuming join leaves
+        /// consumption to [`Cmd::ConsumeNotice`] at payload delivery.
+        consume: bool,
         reply: Reply<AgentJoin>,
+    },
+    ConsumeNotice {
+        caller: String,
+        target: String,
+        reply: Reply<()>,
     },
     RegisterPending {
         agent: String,
@@ -486,6 +495,10 @@ struct EngineRebind {
 /// One blocked `ctx wait` join on a child agent.
 struct Joiner {
     caller: String,
+    /// Whether a delivery to the direct parent consumes the queued
+    /// terminal notice when the join resolves; a non-consuming joiner
+    /// leaves consumption to the delivery call.
+    consume: bool,
     tx: oneshot::Sender<String>,
 }
 
@@ -1685,10 +1698,19 @@ impl SessionTask {
             Cmd::Join {
                 caller,
                 target,
+                consume,
                 reply,
             } => {
-                let result = self.handle_join(&caller, &target);
+                let result = self.handle_join(&caller, &target, consume);
                 let _ = reply.send(result);
+            }
+            Cmd::ConsumeNotice {
+                caller,
+                target,
+                reply,
+            } => {
+                self.handle_consume_notice(&caller, &target);
+                let _ = reply.send(Ok(()));
             }
             Cmd::RegisterPending {
                 agent,
@@ -1761,6 +1783,7 @@ impl SessionTask {
             | Cmd::Stop { reply, .. }
             | Cmd::RegisterPending { reply, .. }
             | Cmd::DetachPending { reply, .. }
+            | Cmd::ConsumeNotice { reply, .. }
             | Cmd::SetTools { reply, .. } => deny(reply),
             Cmd::Spawn { reply, .. } => deny(reply),
             Cmd::Join { reply, .. } => deny(reply),
@@ -2888,8 +2911,16 @@ impl SessionTask {
 
     /// An agent-join `ctx wait`: answers a terminal target from its
     /// stored notice, or registers the caller for the target's terminal
-    /// transition.
-    fn handle_join(&mut self, caller: &str, target: &str) -> Result<AgentJoin, SessionError> {
+    /// transition. A consuming join removes the direct parent's queued
+    /// notice copy as it delivers; a non-consuming one leaves the queue
+    /// untouched and consumption to [`SessionTask::handle_consume_notice`]
+    /// at payload delivery.
+    fn handle_join(
+        &mut self,
+        caller: &str,
+        target: &str,
+        consume: bool,
+    ) -> Result<AgentJoin, SessionError> {
         self.guard_killed()?;
         if !self.agents.contains_key(target) {
             return Err(SessionError::AgentNotFound {
@@ -2911,7 +2942,7 @@ impl SessionTask {
             })
         });
         if let Some((notice, direct_parent)) = ready {
-            if direct_parent {
+            if consume && direct_parent {
                 self.consume_queued(caller, &notice);
             }
             return Ok(AgentJoin::Ready(notice));
@@ -2921,9 +2952,28 @@ impl SessionTask {
         joiners.retain(|joiner| !joiner.tx.is_closed());
         joiners.push(Joiner {
             caller: caller.to_owned(),
+            consume,
             tx,
         });
         Ok(AgentJoin::Pending(rx))
+    }
+
+    /// Removes the target's queued terminal notice from the caller's
+    /// injection queue, under the direct-parent rule: a wait that
+    /// delivered the target's payload consumes the queued copy so the
+    /// notice lands exactly once. A non-parent caller, a live target, or
+    /// an already drained queue is a no-op.
+    fn handle_consume_notice(&mut self, caller: &str, target: &str) {
+        let Some(agent) = self.agents.get(target) else {
+            return;
+        };
+        if agent.parent.as_deref() != Some(caller) {
+            return;
+        }
+        let Some(notice) = agent.notice.clone() else {
+            return;
+        };
+        self.consume_queued(caller, &notice);
     }
 
     /// Removes an agent's still-queued copy of a notice, so a resolved
@@ -2938,8 +2988,9 @@ impl SessionTask {
     }
 
     /// Resolves every open join on a finished agent with its terminal
-    /// notice; a join delivered to the direct parent consumes the copy
-    /// queued for it, so the notice lands exactly once.
+    /// notice; a consuming join delivered to the direct parent consumes
+    /// the copy queued for it, so the notice lands exactly once, while a
+    /// non-consuming join leaves consumption to the delivery call.
     fn resolve_joins(&mut self, id: &str) {
         let Some(joiners) = self.joins.remove(id) else {
             return;
@@ -2954,7 +3005,7 @@ impl SessionTask {
         };
         for joiner in joiners {
             let to_parent = parent.as_deref() == Some(joiner.caller.as_str());
-            if joiner.tx.send(notice.clone()).is_ok() && to_parent {
+            if joiner.tx.send(notice.clone()).is_ok() && to_parent && joiner.consume {
                 self.consume_queued(&joiner.caller, &notice);
             }
         }
@@ -4596,7 +4647,8 @@ impl SessionTask {
     /// pending waits, records its terminal notice, and announces the
     /// finish. With `notify`, the notice is queued as an injection to the
     /// direct parent; open joins on the agent resolve either way, and a
-    /// join delivered to the direct parent consumes the queued notice.
+    /// consuming join delivered to the direct parent consumes the queued
+    /// notice.
     async fn finish_agent(
         &mut self,
         id: &str,

@@ -10,7 +10,8 @@
 //!
 //! - `{"ok": true, "data": {...}}` (data may be absent)
 //! - `{"ok": true, "detached": "<id>"}` - a blocking window lapsed; the
-//!   answer will arrive later and can be polled with the `wait` op
+//!   answer will arrive later and can be polled with the `wait` op. The
+//!   `wait` op's own detach is always an array of the still-pending ids.
 //! - `{"ok": false, "error": {"code": "...", "message": "..."}}`
 //!
 //! The shapes are internal to ctx and versionless; unknown fields are
@@ -31,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -1095,15 +1096,22 @@ impl HarnessServer {
         }
     }
 
-    /// Polls a detached question or tool call - the answer or result when
-    /// it is (or becomes) resolved within the timeout, the detach notice
-    /// again otherwise - or joins a child agent when the id names one;
-    /// the host resolves the id's kind. Detached approvals are not
-    /// pollable; their outcome is always injected.
+    /// Waits on one or more ids sharing one id space - detached questions,
+    /// detached tool calls, and child agents; the host resolves each id's
+    /// kind, eagerly and in array order, before anything blocks. The call
+    /// then races the ids under one window: `any` delivers the first
+    /// completed id's result, `all` (the default) delivers every id's
+    /// result once the last completes, and a lapsed window reports the
+    /// still-pending ids as the detach array instead. Detached approvals
+    /// are not pollable; their outcome is always injected.
     async fn op_wait(&self, sid: &str, agent: &str, args: Value) -> Response {
         let args: WaitArgs = match parse(args) {
             Ok(args) => args,
             Err(response) => return response,
+        };
+        let (ids, mode) = match validate_wait(&args) {
+            Ok(validated) => validated,
+            Err(message) => return Response::err(ErrorCode::Invalid, message),
         };
         // The question policy window caps how long one wait may hold the
         // connection; an agent that wants longer polls again.
@@ -1112,83 +1120,70 @@ impl HarnessServer {
             Err(e) => return session_err(&e),
         };
         let window = self.window(args.timeout_s.map_or(ceiling, |t| t.min(ceiling)));
-        let question = {
-            let questions = self.questions();
-            questions
-                .get(&args.id)
-                .filter(|q| q.sid == sid)
-                .map(|q| q.tx.subscribe())
-        };
-        if let Some(mut rx) = question {
-            return match tokio::time::timeout(window, rx.wait_for(Option::is_some)).await {
-                Ok(Ok(outcome)) => render_question_outcome(
-                    &args.id,
-                    outcome.clone().expect("waited for an outcome"),
-                ),
-                Ok(Err(_)) => Response::err(ErrorCode::Internal, "question state dropped"),
-                Err(_elapsed) => Response::detached(args.id),
+        // Joins register non-consuming: a queued terminal notice is
+        // consumed only when this wait delivers the child's payload, so a
+        // lapse leaves every notice in place for the turn boundary.
+        let mut targets = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let question = {
+                let questions = self.questions();
+                questions
+                    .get(id)
+                    .filter(|q| q.sid == sid)
+                    .map(|q| q.tx.subscribe())
             };
-        }
-        let callback = {
-            let callbacks = self.callbacks();
-            callbacks
-                .get(&args.id)
-                .filter(|c| c.sid == sid)
-                .map(|c| c.result.subscribe())
-        };
-        if let Some(mut rx) = callback {
-            return match tokio::time::timeout(window, rx.wait_for(Option::is_some)).await {
-                Ok(Ok(outcome)) => deliver(outcome.clone().expect("waited for a result")),
-                Ok(Err(_)) => Response::err(ErrorCode::Internal, "callback state dropped"),
-                Err(_elapsed) => Response::detached(args.id),
-            };
-        }
-        match self.manager.join_agent(sid, agent, &args.id).await {
-            Ok(join) => self.join_child(sid, agent, &args.id, join, window).await,
-            Err(SessionError::AgentNotFound { .. }) => {
-                Response::err(ErrorCode::NotFound, format!("no pending wait {}", args.id))
+            if let Some(rx) = question {
+                targets.push(WaitTarget::Question(rx));
+                continue;
             }
-            Err(e) => session_err(&e),
+            let callback = {
+                let callbacks = self.callbacks();
+                callbacks
+                    .get(id)
+                    .filter(|c| c.sid == sid)
+                    .map(|c| c.result.subscribe())
+            };
+            if let Some(rx) = callback {
+                targets.push(WaitTarget::Callback(rx));
+                continue;
+            }
+            match self.manager.join_agent(sid, agent, id, false).await {
+                Ok(AgentJoin::Ready(notice)) => targets.push(WaitTarget::AgentReady(notice)),
+                Ok(AgentJoin::Pending(rx)) => targets.push(WaitTarget::AgentPending(rx)),
+                Err(SessionError::AgentNotFound { .. }) => {
+                    return Response::err(ErrorCode::NotFound, format!("no pending wait {id}"));
+                }
+                Err(e) => return session_err(&e),
+            }
         }
-    }
-
-    /// Joins a child agent for a wait, bracketed by the helper-op tool
-    /// events: blocks up to the window for the child's terminal notice
-    /// and reports the detach notice on lapse, after which a later wait
-    /// on the same child is an ordinary poll.
-    async fn join_child(
-        &self,
-        sid: &str,
-        agent: &str,
-        target: &str,
-        join: AgentJoin,
-        window: Duration,
-    ) -> Response {
+        // The whole call rides one helper-op tool bracket; the started
+        // args echo the request, `mode` present iff the caller sent it.
         let call_id = format!("c{}", self.next_call.fetch_add(1, Ordering::Relaxed));
+        let mut started = json!({ "ids": ids });
+        if let Some(mode) = mode {
+            started["mode"] = json!(mode.as_str());
+        }
         if let Err(e) = self
             .manager
-            .helper_tool_started(sid, agent, &call_id, "wait", json!({"agent": target}))
+            .helper_tool_started(sid, agent, &call_id, "wait", started)
             .await
         {
             return session_err(&e);
         }
-        let response = match join {
-            AgentJoin::Ready(notice) => Response::answer(&notice),
-            AgentJoin::Pending(mut rx) => match tokio::time::timeout(window, &mut rx).await {
-                Ok(Ok(notice)) => Response::answer(&notice),
-                Ok(Err(_)) => Response::err(ErrorCode::Internal, "agent join dropped"),
-                // The window lapsed; a notice that raced its end is
-                // delivered rather than dropped with the receiver.
-                Err(_elapsed) => match rx.try_recv() {
-                    Ok(notice) => Response::answer(&notice),
-                    Err(_) => Response::detached(target.to_owned()),
-                },
-            },
-        };
+        let response = self
+            .run_wait(
+                sid,
+                agent,
+                &ids,
+                mode.unwrap_or(WaitMode::All),
+                targets,
+                window,
+            )
+            .await;
         let (ok, result, error) = if let Some(error) = &response.error {
             (false, None, Some(error.message.clone()))
-        } else if let Some(id) = &response.detached {
-            (true, Some(json!({ "detached": id })), None)
+        } else if let Some(detached) = &response.detached {
+            (true, Some(json!({ "detached": detached })), None)
         } else {
             (true, response.data.clone(), None)
         };
@@ -1197,6 +1192,114 @@ impl HarnessServer {
             .helper_tool_finished(sid, &call_id, ok, result, error)
             .await;
         response
+    }
+
+    /// Races the resolved wait targets under one deadline and assembles
+    /// the response: the first completed result under `any`, every result
+    /// under `all`, or the still-pending ids as the detach array on
+    /// lapse. Ids already complete at call time win ties in array order.
+    async fn run_wait(
+        &self,
+        sid: &str,
+        caller: &str,
+        ids: &[String],
+        mode: WaitMode,
+        mut targets: Vec<WaitTarget>,
+        window: Duration,
+    ) -> Response {
+        let deadline = Instant::now() + window;
+        let mut results: Vec<Option<Value>> =
+            targets.iter_mut().map(WaitTarget::poll_now).collect();
+        loop {
+            if let Some(response) = self
+                .settle_wait(sid, caller, ids, mode, &targets, &results)
+                .await
+            {
+                return response;
+            }
+            // Both modes leave at least one target pending here, so the
+            // race is never empty.
+            let pending: Vec<_> = targets
+                .iter_mut()
+                .enumerate()
+                .filter(|(i, _)| results[*i].is_none())
+                .map(|(i, target)| Box::pin(async move { (i, target.resolved().await) }))
+                .collect();
+            let race = futures_util::future::select_all(pending);
+            match tokio::time::timeout_at(deadline, race).await {
+                Ok(((i, Ok(result)), _, _)) => results[i] = Some(result),
+                Ok(((_, Err(response)), _, _)) => return response,
+                Err(_elapsed) => break,
+            }
+        }
+        // The window lapsed; completions that raced its end are delivered
+        // rather than dropped.
+        for (i, target) in targets.iter_mut().enumerate() {
+            if results[i].is_none() {
+                results[i] = target.poll_now();
+            }
+        }
+        if let Some(response) = self
+            .settle_wait(sid, caller, ids, mode, &targets, &results)
+            .await
+        {
+            return response;
+        }
+        // A lapse consumes nothing: results that did land return on a
+        // later wait or inject at the turn boundary.
+        let stragglers: Vec<String> = ids
+            .iter()
+            .zip(&results)
+            .filter(|(_, result)| result.is_none())
+            .map(|(id, _)| id.clone())
+            .collect();
+        Response::detached_ids(&stragglers)
+    }
+
+    /// Assembles the wait response once its mode is satisfied - the first
+    /// completed id for `any`, all of them for `all` - consuming each
+    /// delivered agent id's queued terminal notice under the direct-parent
+    /// rule. `None` while the mode still wants more completions.
+    async fn settle_wait(
+        &self,
+        sid: &str,
+        caller: &str,
+        ids: &[String],
+        mode: WaitMode,
+        targets: &[WaitTarget],
+        results: &[Option<Value>],
+    ) -> Option<Response> {
+        match mode {
+            WaitMode::Any => {
+                let (i, result) = results
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, result)| result.as_ref().map(|r| (i, r)))?;
+                if targets[i].is_agent() {
+                    let _ = self.manager.consume_notice(sid, caller, &ids[i]).await;
+                }
+                let mut data = serde_json::Map::new();
+                data.insert("id".to_owned(), json!(ids[i]));
+                if let Value::Object(fields) = result {
+                    data.extend(fields.clone());
+                }
+                Some(Response::ok(Value::Object(data)))
+            }
+            WaitMode::All => {
+                if results.iter().any(Option::is_none) {
+                    return None;
+                }
+                let mut entries = serde_json::Map::new();
+                for (i, id) in ids.iter().enumerate() {
+                    if targets[i].is_agent() {
+                        let _ = self.manager.consume_notice(sid, caller, id).await;
+                    }
+                    let result = results[i].clone().expect("every result is complete");
+                    entries.insert(id.clone(), result);
+                }
+                Some(Response::ok(json!({ "results": entries })))
+            }
+        }
     }
 
     /// Invokes a registered callback tool: an ask-first tool goes through
@@ -1954,6 +2057,130 @@ fn deliver(outcome: CallbackOutcome) -> Response {
     }
 }
 
+/// A wait's per-call mode: deliver the first completed id, or every id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitMode {
+    Any,
+    All,
+}
+
+impl WaitMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::All => "all",
+        }
+    }
+}
+
+/// Validates a wait's raw `ids` and `mode` values in order: ids an array
+/// of strings, nonempty, duplicate-free; mode `any` or `all` when
+/// present.
+fn validate_wait(args: &WaitArgs) -> Result<(Vec<String>, Option<WaitMode>), String> {
+    let Some(raw) = &args.ids else {
+        return Err("invalid ids: missing".to_owned());
+    };
+    let Some(items) = raw.as_array() else {
+        return Err("invalid ids: must be an array of strings".to_owned());
+    };
+    let mut ids: Vec<String> = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(id) = item.as_str() else {
+            return Err("invalid ids: must be an array of strings".to_owned());
+        };
+        ids.push(id.to_owned());
+    }
+    if ids.is_empty() {
+        return Err("invalid ids: must not be empty".to_owned());
+    }
+    for (index, id) in ids.iter().enumerate() {
+        if ids[..index].contains(id) {
+            return Err(format!("invalid ids: duplicate \"{id}\""));
+        }
+    }
+    let mode = match &args.mode {
+        None => None,
+        Some(Value::String(mode)) => match mode.as_str() {
+            "any" => Some(WaitMode::Any),
+            "all" => Some(WaitMode::All),
+            other => return Err(format!("invalid mode: \"{other}\"")),
+        },
+        Some(_) => return Err("invalid mode: must be a string".to_owned()),
+    };
+    Ok((ids, mode))
+}
+
+/// One wait id's resolved subscription: the watch or join the wait races,
+/// carrying enough to shape the id's result object.
+enum WaitTarget {
+    Question(watch::Receiver<Option<QuestionOutcome>>),
+    Callback(watch::Receiver<Option<CallbackOutcome>>),
+    /// The child was already terminal at resolution; the payload is its
+    /// stored terminal notice.
+    AgentReady(String),
+    AgentPending(oneshot::Receiver<String>),
+}
+
+impl WaitTarget {
+    /// Whether the id names a child agent, and so carries the
+    /// terminal-notice consumption semantics.
+    fn is_agent(&self) -> bool {
+        matches!(self, Self::AgentReady(_) | Self::AgentPending(_))
+    }
+
+    /// The id's result object when it is already complete, without
+    /// blocking.
+    fn poll_now(&mut self) -> Option<Value> {
+        match self {
+            Self::Question(rx) => rx.borrow().clone().map(question_result),
+            Self::Callback(rx) => rx.borrow().clone().map(callback_result),
+            Self::AgentReady(notice) => Some(json!({ "notice": notice })),
+            Self::AgentPending(rx) => rx.try_recv().ok().map(|notice| json!({ "notice": notice })),
+        }
+    }
+
+    /// Blocks until the id completes and returns its result object; a
+    /// dropped channel fails the whole wait.
+    async fn resolved(&mut self) -> Result<Value, Response> {
+        match self {
+            Self::Question(rx) => match rx.wait_for(Option::is_some).await {
+                Ok(outcome) => Ok(question_result(
+                    outcome.clone().expect("waited for an outcome"),
+                )),
+                Err(_) => Err(Response::err(ErrorCode::Internal, "question state dropped")),
+            },
+            Self::Callback(rx) => match rx.wait_for(Option::is_some).await {
+                Ok(outcome) => Ok(callback_result(
+                    outcome.clone().expect("waited for a result"),
+                )),
+                Err(_) => Err(Response::err(ErrorCode::Internal, "callback state dropped")),
+            },
+            Self::AgentReady(notice) => Ok(json!({ "notice": notice })),
+            Self::AgentPending(rx) => match rx.await {
+                Ok(notice) => Ok(json!({ "notice": notice })),
+                Err(_) => Err(Response::err(ErrorCode::Internal, "agent join dropped")),
+            },
+        }
+    }
+}
+
+/// A question outcome as a wait result object.
+fn question_result(outcome: QuestionOutcome) -> Value {
+    match outcome {
+        QuestionOutcome::Answer(answers) => json!({ "answers": answers }),
+        QuestionOutcome::Expired => json!({ "expired": true }),
+    }
+}
+
+/// A callback outcome as a wait result object; a failure is data, not an
+/// error response.
+fn callback_result(outcome: CallbackOutcome) -> Value {
+    match outcome {
+        Ok(value) => json!({ "result": value }),
+        Err(message) => json!({ "error": message }),
+    }
+}
+
 /// One helper request line.
 #[derive(Debug, Deserialize)]
 struct HelperRequest {
@@ -1970,8 +2197,10 @@ struct Response {
     ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     data: Option<Value>,
+    /// The detach notice: a string for every op but `wait`, whose detach
+    /// is always an array of still-pending ids.
     #[serde(skip_serializing_if = "Option::is_none")]
-    detached: Option<String>,
+    detached: Option<Box<Value>>,
     /// The id of a question whose `ttl_s` lapsed; the helper renders the
     /// expiry notice and exits nonzero.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2001,17 +2230,25 @@ impl Response {
         }
     }
 
-    fn answer(answer: &str) -> Self {
-        Self::ok(json!({ "answer": answer }))
-    }
-
     /// The detach notice: the blocking window lapsed and the id can be
     /// polled with `wait`.
     fn detached(id: String) -> Self {
         Self {
             ok: true,
             data: None,
-            detached: Some(id),
+            detached: Some(Box::new(Value::String(id))),
+            expired: None,
+            error: None,
+        }
+    }
+
+    /// The `wait` op's detach notice: the window lapsed with these ids
+    /// still pending.
+    fn detached_ids(ids: &[String]) -> Self {
+        Self {
+            ok: true,
+            data: None,
+            detached: Some(Box::new(json!(ids))),
             expired: None,
             error: None,
         }
@@ -2108,7 +2345,12 @@ struct SpawnArgs {
 
 #[derive(Debug, Deserialize)]
 struct WaitArgs {
-    id: String,
+    /// The id array, kept raw so validation can name the failing rule.
+    #[serde(default)]
+    ids: Option<Value>,
+    /// `any` or `all`, kept raw for the same reason; absent means `all`.
+    #[serde(default)]
+    mode: Option<Value>,
     #[serde(default)]
     timeout_s: Option<u64>,
 }

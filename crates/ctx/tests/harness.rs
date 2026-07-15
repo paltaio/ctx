@@ -318,13 +318,14 @@ async fn a_lapsed_window_detaches_and_a_late_answer_injects_and_serves_wait() {
     let events = decode(&rig.store.events_after(&sid, 0).unwrap());
     assert_eq!(asked_ids(&events), vec![id.clone()]);
 
-    // Waiting on the still-unanswered id times out into the same notice.
+    // Waiting on the still-unanswered id times out into the detach
+    // array, the wait op's own shape.
     let response = call(
         socket.clone(),
-        request("wait", &token, json!({"id": id, "timeout_s": 1})),
+        request("wait", &token, json!({"ids": [id], "timeout_s": 1})),
     )
     .await;
-    assert_eq!(response["detached"].as_str(), Some(id.as_str()));
+    assert_eq!(response["detached"], json!([id]));
 
     // The turn ends, nothing runs, and the detached wait suspends the
     // session; the late answer - the bare-string shorthand for the
@@ -341,12 +342,12 @@ async fn a_lapsed_window_detaches_and_a_late_answer_injects_and_serves_wait() {
     // resumed turn still runs.
     let response = call(
         socket,
-        request("wait", &token, json!({"id": id, "timeout_s": 1})),
+        request("wait", &token, json!({"ids": [id], "timeout_s": 1})),
     )
     .await;
     assert!(is_ok(&response), "got {response}");
     assert_eq!(
-        response["data"]["answers"],
+        response["data"]["results"][&id]["answers"],
         json!({"q": {"text": "go ahead", "source": "operator"}})
     );
 
@@ -485,15 +486,15 @@ async fn wait_on_an_expired_question_yields_the_expiry_notice() {
     let id = response["expired"].as_str().unwrap().to_owned();
     wait_until(&rig.store, &sid, |e| !expired_ids(e).is_empty()).await;
 
-    // Polling the expired id returns the expiry, not an answer or a detach
-    // notice.
+    // Polling the expired id delivers the expiry as result data, not an
+    // answer or a detach notice; delivery keeps the response ok.
     let response = call(
         socket,
-        request("wait", &token, json!({"id": id, "timeout_s": 1})),
+        request("wait", &token, json!({"ids": [id], "timeout_s": 1})),
     )
     .await;
-    assert!(!is_ok(&response), "got {response}");
-    assert_eq!(response["expired"].as_str(), Some(id.as_str()));
+    assert!(is_ok(&response), "got {response}");
+    assert_eq!(response["data"]["results"][&id], json!({"expired": true}));
 }
 
 #[tokio::test]
@@ -1253,13 +1254,13 @@ async fn ask_and_wait_windows_are_capped_by_the_policy_ceiling() {
             request(
                 "wait",
                 &token,
-                json!({"id": id, "timeout_s": 1_000_000_u64}),
+                json!({"ids": [id], "timeout_s": 1_000_000_u64}),
             ),
         ),
     )
     .await
     .expect("the wait should time out at the policy ceiling");
-    assert_eq!(response["detached"].as_str(), Some(id.as_str()));
+    assert_eq!(response["detached"], json!([id]));
 }
 
 #[tokio::test]
@@ -1598,10 +1599,11 @@ async fn an_approval_timeout_under_wait_detaches_and_a_late_allow_injects_the_ou
     // A detached approval is not pollable; its outcome is only injected.
     let response = call(
         socket,
-        request("wait", &token, json!({"id": id, "timeout_s": 1})),
+        request("wait", &token, json!({"ids": [id], "timeout_s": 1})),
     )
     .await;
     assert_eq!(err_code(&response), "not_found");
+    assert_eq!(err_message(&response), format!("no pending wait {id}"));
 
     // The root turn ends with only the detached approval outstanding.
     wait_state(&rig.store, &sid, SessionState::Suspended).await;
@@ -2292,21 +2294,21 @@ async fn wait_polls_a_detached_tool_call_and_picks_up_its_late_result() {
     // Still unresolved: the wait times out into the notice again.
     let response = call(
         socket.clone(),
-        request("wait", &token, json!({"id": id, "timeout_s": 1})),
+        request("wait", &token, json!({"ids": [id], "timeout_s": 1})),
     )
     .await;
-    assert_eq!(response["detached"].as_str(), Some(id.as_str()));
+    assert_eq!(response["detached"], json!([id]));
 
     rig.harness.tool_result(&id, Ok(json!(5))).await.unwrap();
     let response = call(
         socket.clone(),
-        request("wait", &token, json!({"id": id, "timeout_s": 1})),
+        request("wait", &token, json!({"ids": [id], "timeout_s": 1})),
     )
     .await;
     assert!(is_ok(&response), "got {response}");
-    assert_eq!(response["data"]["result"], 5);
+    assert_eq!(response["data"]["results"][&id]["result"], 5);
 
-    let response = call(socket, request("wait", &token, json!({"id": "x9"}))).await;
+    let response = call(socket, request("wait", &token, json!({"ids": ["x9"]}))).await;
     assert_eq!(err_code(&response), "not_found");
     assert_eq!(err_message(&response), "no pending wait x9");
 }
@@ -2334,9 +2336,12 @@ async fn wait_joins_a_child_and_consumes_its_terminal_notice() {
         .await
         .unwrap();
 
-    let response = call(socket, request("wait", &token, json!({"id": "a2"}))).await;
+    let response = call(socket, request("wait", &token, json!({"ids": ["a2"]}))).await;
     assert!(is_ok(&response), "got {response}");
-    assert_eq!(response["data"]["answer"], "Agent a2 completed: child done");
+    assert_eq!(
+        response["data"]["results"]["a2"]["notice"],
+        "Agent a2 completed: child done"
+    );
 
     // Exactly once: the resolved wait consumed the queued notice, so no
     // summary turn follows the root turn's end.
@@ -2378,12 +2383,16 @@ async fn wait_on_an_already_terminal_child_returns_the_payload_without_reviving(
     .await;
 
     let payload = "Agent a2 completed: child done";
-    let response = call(socket.clone(), request("wait", &token, json!({"id": "a2"}))).await;
-    assert_eq!(response["data"]["answer"], payload);
+    let response = call(
+        socket.clone(),
+        request("wait", &token, json!({"ids": ["a2"]})),
+    )
+    .await;
+    assert_eq!(response["data"]["results"]["a2"]["notice"], payload);
 
     // A repeat wait returns the same payload from stored state.
-    let response = call(socket, request("wait", &token, json!({"id": "a2"}))).await;
-    assert_eq!(response["data"]["answer"], payload);
+    let response = call(socket, request("wait", &token, json!({"ids": ["a2"]}))).await;
+    assert_eq!(response["data"]["results"]["a2"]["notice"], payload);
 
     // The joins never revived the child: no resume turn ran and its one
     // finish stands.
@@ -2415,10 +2424,10 @@ async fn wait_on_a_failed_child_reports_the_failure_and_stays_ok() {
 
     // The failed child resolves the wait with its status and message; the
     // exit code reports the wait, not the child.
-    let response = call(socket, request("wait", &token, json!({"id": "a2"}))).await;
+    let response = call(socket, request("wait", &token, json!({"ids": ["a2"]}))).await;
     assert!(is_ok(&response), "got {response}");
     assert_eq!(
-        response["data"]["answer"],
+        response["data"]["results"]["a2"]["notice"],
         "Agent a2 failed: engine reported a failed turn"
     );
 }
@@ -2455,13 +2464,13 @@ async fn a_lapsed_join_detaches_and_the_notice_injects_at_the_boundary() {
             request(
                 "wait",
                 &token,
-                json!({"id": "a2", "timeout_s": 1_000_000_u64}),
+                json!({"ids": ["a2"], "timeout_s": 1_000_000_u64}),
             ),
         ),
     )
     .await
     .expect("the join should detach at the policy ceiling");
-    assert_eq!(response["detached"], "a2");
+    assert_eq!(response["detached"], json!(["a2"]));
 
     // The child finishes after the lapse; its notice arrives as the
     // ordinary turn-boundary injection.
@@ -2493,8 +2502,12 @@ async fn a_rewait_after_detach_polls_the_stored_state_and_consumes_the_notice() 
         .await
         .unwrap();
 
-    let response = call(socket.clone(), request("wait", &token, json!({"id": "a2"}))).await;
-    assert_eq!(response["detached"], "a2");
+    let response = call(
+        socket.clone(),
+        request("wait", &token, json!({"ids": ["a2"]})),
+    )
+    .await;
+    assert_eq!(response["detached"], json!(["a2"]));
     wait_until(&rig.store, &sid, |events| {
         events
             .iter()
@@ -2504,8 +2517,11 @@ async fn a_rewait_after_detach_polls_the_stored_state_and_consumes_the_notice() 
 
     // The re-wait is an ordinary poll: it takes the payload and consumes
     // the queued notice, so the root's turn end completes the session.
-    let response = call(socket, request("wait", &token, json!({"id": "a2"}))).await;
-    assert_eq!(response["data"]["answer"], "Agent a2 completed: child done");
+    let response = call(socket, request("wait", &token, json!({"ids": ["a2"]}))).await;
+    assert_eq!(
+        response["data"]["results"]["a2"]["notice"],
+        "Agent a2 completed: child done"
+    );
     wait_state(&rig.store, &sid, SessionState::Completed).await;
     assert_eq!(rig.engine.specs().len(), 2);
 }
@@ -2527,7 +2543,7 @@ async fn wait_reaches_descendants_only_and_unknown_agent_ids_are_not_found() {
     // Ancestors and siblings are out of reach.
     let response = call(
         socket.clone(),
-        request("wait", &token_a2, json!({"id": "a1"})),
+        request("wait", &token_a2, json!({"ids": ["a1"]})),
     )
     .await;
     assert_eq!(err_code(&response), "denied");
@@ -2537,12 +2553,12 @@ async fn wait_reaches_descendants_only_and_unknown_agent_ids_are_not_found() {
     );
     let response = call(
         socket.clone(),
-        request("wait", &token_a2, json!({"id": "a3"})),
+        request("wait", &token_a2, json!({"ids": ["a3"]})),
     )
     .await;
     assert_eq!(err_code(&response), "denied");
 
-    let response = call(socket, request("wait", &token_root, json!({"id": "a9"}))).await;
+    let response = call(socket, request("wait", &token_root, json!({"ids": ["a9"]}))).await;
     assert_eq!(err_code(&response), "not_found");
     assert_eq!(err_message(&response), "no pending wait a9");
 }
@@ -2575,8 +2591,11 @@ async fn a_wait_on_a_deeper_descendant_consumes_nothing() {
         .await
         .unwrap();
 
-    let response = call(socket, request("wait", &token_root, json!({"id": "a3"}))).await;
-    assert_eq!(response["data"]["answer"], "Agent a3 completed: leaf done");
+    let response = call(socket, request("wait", &token_root, json!({"ids": ["a3"]}))).await;
+    assert_eq!(
+        response["data"]["results"]["a3"]["notice"],
+        "Agent a3 completed: leaf done"
+    );
 
     // The direct parent still receives its boundary notice.
     wait_state(&rig.store, &sid, SessionState::Completed).await;
@@ -2584,6 +2603,373 @@ async fn a_wait_on_a_deeper_descendant_consumes_nothing() {
     assert_eq!(specs.len(), 5);
     assert_eq!(specs[3].prompt, "Agent a3 completed: leaf done");
     assert_eq!(specs[4].prompt, "Agent a2 completed: noted");
+}
+
+#[tokio::test]
+async fn wait_all_over_two_children_delivers_both_and_consumes_exactly_once() {
+    let rig = rig(&[
+        // Root: idles past the wait, then ends; both notices consumed
+        // leaves nothing to deliver, so the turn end completes the
+        // session.
+        lines(&[
+            sleep_line(1500),
+            final_line("root done"),
+            EXIT_OK.to_owned(),
+        ]),
+        lines(&[sleep_line(300), final_line("left done"), EXIT_OK.to_owned()]),
+        lines(&[
+            sleep_line(500),
+            final_line("right done"),
+            EXIT_OK.to_owned(),
+        ]),
+    ]);
+    let (sid, socket, token) = rig.start(create_spec("orchestrate")).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("left"))
+        .await
+        .unwrap();
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("right"))
+        .await
+        .unwrap();
+
+    // Mode defaults to all: the wait resolves once the slower child ends,
+    // with one result per requested id.
+    let response = call(
+        socket,
+        request("wait", &token, json!({"ids": ["a2", "a3"]})),
+    )
+    .await;
+    assert!(is_ok(&response), "got {response}");
+    assert_eq!(
+        response["data"],
+        json!({"results": {
+            "a2": {"notice": "Agent a2 completed: left done"},
+            "a3": {"notice": "Agent a3 completed: right done"},
+        }})
+    );
+
+    // Exactly once: the delivery consumed both queued notices, so no
+    // boundary turn follows the root turn's end.
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(rig.engine.specs().len(), 3);
+}
+
+#[tokio::test]
+async fn wait_any_delivers_the_first_finisher_and_leaves_the_other_notice_queued() {
+    let rig = rig(&[
+        lines(&[
+            sleep_line(1200),
+            final_line("root done"),
+            EXIT_OK.to_owned(),
+        ]),
+        lines(&[sleep_line(300), final_line("fast done"), EXIT_OK.to_owned()]),
+        lines(&[sleep_line(600), final_line("slow done"), EXIT_OK.to_owned()]),
+        // Root turn 2: the boundary delivery of the slow child's notice,
+        // untouched by the any-resolution.
+        lines(&[final_line("noted"), EXIT_OK.to_owned()]),
+    ]);
+    let (sid, socket, token) = rig.start(create_spec("orchestrate")).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("fast"))
+        .await
+        .unwrap();
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("slow"))
+        .await
+        .unwrap();
+
+    let response = call(
+        socket,
+        request("wait", &token, json!({"ids": ["a2", "a3"], "mode": "any"})),
+    )
+    .await;
+    assert!(is_ok(&response), "got {response}");
+    assert_eq!(
+        response["data"],
+        json!({"id": "a2", "notice": "Agent a2 completed: fast done"})
+    );
+
+    // Only the finisher's notice was consumed; the other child's arrives
+    // as the ordinary turn-boundary injection.
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 4);
+    assert_eq!(specs[3].prompt, "Agent a3 completed: slow done");
+}
+
+#[tokio::test]
+async fn a_lapsed_multi_wait_lists_stragglers_and_consumes_nothing() {
+    let mut spec = create_spec("orchestrate");
+    spec.policies = question_policy(30);
+    let rig = rig(&[
+        lines(&[sleep_line(900), final_line("root done"), EXIT_OK.to_owned()]),
+        lines(&[
+            sleep_line(200),
+            final_line("quick done"),
+            EXIT_OK.to_owned(),
+        ]),
+        long_turn(),
+        // Root turn 2: the lapse consumed nothing, so the resolved
+        // child's notice injects at the boundary.
+        lines(&[final_line("noted"), EXIT_OK.to_owned()]),
+    ]);
+    let (sid, socket, token) = rig.start(spec).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("quick"))
+        .await
+        .unwrap();
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("endless"))
+        .await
+        .unwrap();
+
+    // The quick child resolves inside the window, the endless one never
+    // does: the lapse lists only the straggler.
+    let response = call(
+        socket.clone(),
+        request("wait", &token, json!({"ids": ["a2", "a3"]})),
+    )
+    .await;
+    assert!(is_ok(&response), "got {response}");
+    assert_eq!(response["detached"], json!(["a3"]));
+
+    // Nothing was consumed: the resolved child's notice still reaches the
+    // root as its next turn.
+    wait_until(&rig.store, &sid, |_| rig.engine.specs().len() == 4).await;
+    assert_eq!(
+        rig.engine.specs()[3].prompt,
+        "Agent a2 completed: quick done"
+    );
+
+    // A later wait returns the already-resolved id's payload from stored
+    // state.
+    let response = call(socket, request("wait", &token, json!({"ids": ["a2"]}))).await;
+    assert_eq!(
+        response["data"]["results"]["a2"]["notice"],
+        "Agent a2 completed: quick done"
+    );
+}
+
+#[tokio::test]
+async fn a_multi_wait_mixes_agents_and_detached_questions() {
+    let mut spec = create_spec("mixed kinds");
+    spec.policies = question_policy(60);
+    let rig = rig(&[
+        long_turn(),
+        lines(&[
+            sleep_line(300),
+            final_line("child done"),
+            EXIT_OK.to_owned(),
+        ]),
+    ]);
+    let (sid, socket, token) = rig.start(spec).await;
+
+    // A question detached by its shortened block window.
+    let response = call(
+        socket.clone(),
+        request(
+            "ask",
+            &token,
+            json!({
+                "questions": [{"id": "q", "prompt": "Proceed?", "freeform": true}],
+                "block_s": 1,
+            }),
+        ),
+    )
+    .await;
+    let id = response["detached"].as_str().unwrap().to_owned();
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("help out"))
+        .await
+        .unwrap();
+    rig.harness.answer_question(&id, json!("go")).await.unwrap();
+
+    // One call, both kinds: the answered question's stamped answers and
+    // the child's terminal notice.
+    let response = call(socket, request("wait", &token, json!({"ids": [id, "a2"]}))).await;
+    assert!(is_ok(&response), "got {response}");
+    let results = &response["data"]["results"];
+    assert_eq!(results.as_object().unwrap().len(), 2);
+    assert_eq!(
+        results[&id],
+        json!({"answers": {"q": {"text": "go", "source": "operator"}}})
+    );
+    assert_eq!(
+        results["a2"],
+        json!({"notice": "Agent a2 completed: child done"})
+    );
+}
+
+#[tokio::test]
+async fn a_failed_callback_rides_wait_payloads_as_error_data() {
+    let mut spec = create_spec("fragile tool");
+    spec.policies = policies(|p| {
+        p.question = Some(QuestionPolicy {
+            block_s: 2,
+            ttl_s: None,
+        });
+        p.tool_timeout_s = 1000;
+    });
+    let rig = rig(&[
+        long_turn(),
+        lines(&[final_line("child done"), EXIT_OK.to_owned()]),
+    ]);
+    let (sid, socket, token) = rig.start(spec).await;
+    rig.harness
+        .register_tools(&sid, "w1", vec![tool_spec("lookup", None)])
+        .await
+        .unwrap();
+
+    let response = call(
+        socket.clone(),
+        request("tool", &token, json!({"name": "lookup"})),
+    )
+    .await;
+    let id = response["detached"].as_str().unwrap().to_owned();
+    rig.harness
+        .tool_result(&id, Err("boom".to_owned()))
+        .await
+        .unwrap();
+
+    // A one-element wait delivers the failure as result data, response
+    // ok.
+    let response = call(
+        socket.clone(),
+        request("wait", &token, json!({"ids": [id]})),
+    )
+    .await;
+    assert!(is_ok(&response), "got {response}");
+    assert_eq!(response["data"]["results"][&id], json!({"error": "boom"}));
+
+    // The same failure inside a wider all payload, still ok.
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("help out"))
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == "a2"))
+    })
+    .await;
+    let response = call(socket, request("wait", &token, json!({"ids": [id, "a2"]}))).await;
+    assert!(is_ok(&response), "got {response}");
+    let results = &response["data"]["results"];
+    assert_eq!(results.as_object().unwrap().len(), 2);
+    assert_eq!(results[&id], json!({"error": "boom"}));
+    assert_eq!(
+        results["a2"],
+        json!({"notice": "Agent a2 completed: child done"})
+    );
+}
+
+#[tokio::test]
+async fn wait_validation_rejects_bad_ids_and_modes_with_the_named_field() {
+    let rig = rig(&[long_turn()]);
+    let (_, socket, token) = rig.start(create_spec("bad waits")).await;
+
+    let cases = [
+        // The removed single-id shape is an ordinary missing-ids failure.
+        (json!({"id": "a2"}), "invalid ids: missing"),
+        (json!({}), "invalid ids: missing"),
+        (
+            json!({"ids": "a2"}),
+            "invalid ids: must be an array of strings",
+        ),
+        (
+            json!({"ids": [1]}),
+            "invalid ids: must be an array of strings",
+        ),
+        (json!({"ids": []}), "invalid ids: must not be empty"),
+        (
+            json!({"ids": ["a2", "a2"]}),
+            "invalid ids: duplicate \"a2\"",
+        ),
+        (
+            json!({"ids": ["a2"], "mode": "sometimes"}),
+            "invalid mode: \"sometimes\"",
+        ),
+        (
+            json!({"ids": ["a2"], "mode": 5}),
+            "invalid mode: must be a string",
+        ),
+    ];
+    for (args, message) in cases {
+        let response = call(socket.clone(), request("wait", &token, args.clone())).await;
+        assert_eq!(err_code(&response), "invalid", "for {args}");
+        assert_eq!(err_message(&response), message, "for {args}");
+    }
+}
+
+#[tokio::test]
+async fn wait_brackets_carry_the_ids_and_the_mode_iff_sent() {
+    let rig = rig(&[
+        long_turn(),
+        lines(&[final_line("child done"), EXIT_OK.to_owned()]),
+    ]);
+    let (sid, socket, token) = rig.start(create_spec("bracketed")).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("help out"))
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == "a2"))
+    })
+    .await;
+
+    let response = call(
+        socket.clone(),
+        request("wait", &token, json!({"ids": ["a2"], "mode": "any"})),
+    )
+    .await;
+    assert_eq!(
+        response["data"],
+        json!({"id": "a2", "notice": "Agent a2 completed: child done"})
+    );
+    let response = call(socket, request("wait", &token, json!({"ids": ["a2"]}))).await;
+    assert!(is_ok(&response), "got {response}");
+
+    // One tool bracket per invocation: args carry the ids always and the
+    // mode exactly when the caller sent one.
+    let events = wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::ToolFinished(_)))
+            .count()
+            == 2
+    })
+    .await;
+    let brackets: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolStarted(t) if t.tool == "wait" && t.agent_id == "a1" => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(brackets.len(), 2);
+    assert_eq!(brackets[0].args, json!({"ids": ["a2"], "mode": "any"}));
+    assert_eq!(brackets[1].args, json!({"ids": ["a2"]}));
+    let finished: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolFinished(f) => Some(f.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finished.len(), 2);
+    assert_eq!(finished[0].call_id, brackets[0].call_id);
+    assert!(finished.iter().all(|f| f.ok));
+    assert_eq!(
+        finished[0].result,
+        Some(json!({"id": "a2", "notice": "Agent a2 completed: child done"}))
+    );
+    assert_eq!(
+        finished[1].result,
+        Some(json!({"results": {"a2": {"notice": "Agent a2 completed: child done"}}}))
+    );
 }
 
 #[tokio::test]
