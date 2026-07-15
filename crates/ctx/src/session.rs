@@ -1462,9 +1462,8 @@ impl SessionManager {
     /// Joins one of the caller's descendant agents, as `ctx wait` on an
     /// agent id. An already-terminal child answers immediately with its
     /// stored terminal notice, never reviving, and a live child hands
-    /// back a receiver its terminal notice resolves. With `consume`, a
-    /// delivery to the direct parent removes the notice copy still queued
-    /// for it; without it, consumption is left to
+    /// back a receiver its terminal notice resolves. A join never
+    /// consumes the queued notice copy; consumption happens through
     /// [`SessionManager::consume_notice`] at payload delivery. A join is
     /// not a pending wait: it registers nothing and never rests the
     /// session at waiting-input.
@@ -1478,12 +1477,10 @@ impl SessionManager {
         sid: &str,
         caller: &str,
         target: &str,
-        consume: bool,
     ) -> Result<AgentJoin, SessionError> {
         self.command(sid, |reply| Cmd::Join {
             caller: caller.to_owned(),
             target: target.to_owned(),
-            consume,
             reply,
         })
         .await

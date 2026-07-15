@@ -49,7 +49,7 @@ Answers print to stdout as JSON keyed by question id (a single question's simple
 - `ctx fetch <url> [--method M] [--header NAME:VALUE]... [--data @FILE|TEXT]`: HTTP request through the host, subject to the session's egress policy; a refused domain names the policy in its error.
 - `ctx result [--file PATH]`: submit the session's final result; reads stdin without --file. Root agent only.
 - `ctx tool <name> --json '<args>'`: invoke a registered tool.
-- `ctx wait <id> [--timeout S]`: join one of your child agents, or poll a detached ask or tool call.";
+- `ctx wait <id>... [--any | --all] [--timeout S]`: join your child agents, or poll detached asks and tool calls; ids may mix kinds. `--all` (the default) delivers every result together, `--any` the first one.";
 
 /// What a session-static prologue is built from: the session's
 /// configured caps and shared inputs, never any agent's remaining

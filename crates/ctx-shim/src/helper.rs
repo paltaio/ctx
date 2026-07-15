@@ -5,7 +5,7 @@
 //! to agents), writes one request line, and reads the one response line.
 //! Success prints the payload to stdout - raw text where the payload is
 //! text, compact JSON for structured data - and exits 0. A lapsed blocking
-//! window prints a detach notice with the pollable id and exits 0. Errors
+//! window prints a detach notice with the pollable ids and exits 0. Errors
 //! are one line on stderr with a nonzero exit.
 
 use std::io::Read;
@@ -34,7 +34,7 @@ usage: ctx ask <prompt> [--option TEXT]... [--multi] [--allow-other] [--block S]
        ctx fetch <url> [--method M] [--header NAME:VALUE]... [--data @FILE|TEXT] [--proxy URL]
        ctx result [--file PATH]
        ctx tool <name> [--json JSON]
-       ctx wait <id> [--timeout S]";
+       ctx wait <id>... [--any | --all] [--timeout S]";
 
 pub(crate) fn run(op: &str, args: &[String]) -> ExitCode {
     let call = match build_call(op, args, &mut std::io::stdin()) {
@@ -63,17 +63,31 @@ pub(crate) fn run(op: &str, args: &[String]) -> ExitCode {
     };
     match classify(response) {
         Outcome::Data(data) => {
+            if call.op == "wait"
+                && let Some(data) = &data
+            {
+                return match render_wait(&call.args, data) {
+                    Ok(text) => {
+                        println!("{text}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(reason) => {
+                        eprintln!("ctx: {reason}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
             if let Some(text) = render(&call, data) {
                 println!("{text}");
             }
             ExitCode::SUCCESS
         }
-        Outcome::Detached(id) => {
-            println!("detached: {id} (poll with ctx wait {id})");
+        Outcome::Detached(ids) => {
+            println!("{}", detach_line(&ids));
             ExitCode::SUCCESS
         }
         Outcome::Expired(id) => {
-            eprintln!("ctx: question {id} expired with no answer; proceed on your own judgment");
+            eprintln!("ctx: {}", expired_reason(&id));
             ExitCode::FAILURE
         }
         Outcome::Error(reason) => {
@@ -339,13 +353,31 @@ fn tool_call(args: &[String], stdin: &mut dyn Read) -> Result<Call, String> {
 }
 
 fn wait_call(args: &[String]) -> Result<Call, String> {
-    let parsed = scan(args, &[], &["--timeout"])?;
-    let mut body = json!({});
-    if let Some(timeout) = parsed.one("--timeout")? {
-        body["timeout_s"] = json!(seconds("--timeout", timeout)?);
+    let parsed = scan(args, &["--any", "--all"], &["--timeout"])?;
+    if parsed.on("--any") && parsed.on("--all") {
+        return Err("--any and --all are mutually exclusive".to_owned());
     }
-    let [id] = exact(parsed.positionals, ["<id>"])?;
-    body["id"] = json!(id);
+    if parsed.positionals.is_empty() {
+        return Err("missing <id>".to_owned());
+    }
+    let mode = if parsed.on("--any") {
+        Some("any")
+    } else if parsed.on("--all") {
+        Some("all")
+    } else {
+        None
+    };
+    let timeout = match parsed.one("--timeout")? {
+        Some(value) => Some(seconds("--timeout", value)?),
+        None => None,
+    };
+    let mut body = json!({ "ids": parsed.positionals });
+    if let Some(mode) = mode {
+        body["mode"] = json!(mode);
+    }
+    if let Some(timeout) = timeout {
+        body["timeout_s"] = json!(timeout);
+    }
     Ok(Call {
         op: "wait",
         args: body,
@@ -446,8 +478,10 @@ fn seconds(flag: &str, value: &str) -> Result<u64, String> {
 enum Outcome {
     /// `{"ok": true}`, with data when the op returns any.
     Data(Option<Value>),
-    /// `{"ok": true, "detached": id}`: the blocking window lapsed.
-    Detached(String),
+    /// `{"ok": true, "detached": ...}`: the blocking window lapsed. The
+    /// wait op lists its still-pending ids as an array, one-element calls
+    /// included; every other op names its one pollable id as a string.
+    Detached(Vec<String>),
     /// `{"expired": id}`: the question's `ttl_s` lapsed unanswered.
     Expired(String),
     /// `{"ok": false, "error": {...}}`, reduced to its readable reason.
@@ -459,8 +493,17 @@ fn classify(mut response: Value) -> Outcome {
         return Outcome::Expired(id.to_owned());
     }
     if response["ok"].as_bool() == Some(true) {
-        if let Some(id) = response["detached"].as_str() {
-            return Outcome::Detached(id.to_owned());
+        match &response["detached"] {
+            Value::String(id) => return Outcome::Detached(vec![id.clone()]),
+            Value::Array(ids) => {
+                return Outcome::Detached(
+                    ids.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect(),
+                );
+            }
+            _ => {}
         }
         let data = match response.get_mut("data") {
             Some(data) if !data.is_null() => Some(data.take()),
@@ -477,12 +520,24 @@ fn classify(mut response: Value) -> Outcome {
     Outcome::Error(reason)
 }
 
+/// The stderr reason for a question that expired unanswered, shared by
+/// the top-level expiry response and the single-id wait payload.
+fn expired_reason(id: &str) -> String {
+    format!("question {id} expired with no answer; proceed on your own judgment")
+}
+
+/// The detach notice line: the still-pollable ids and how to poll them.
+fn detach_line(ids: &[String]) -> String {
+    let ids = ids.join(" ");
+    format!("detached: {ids} (poll with ctx wait {ids})")
+}
+
 /// Shapes an op's response data for stdout; `None` prints nothing.
 fn render(call: &Call, data: Option<Value>) -> Option<String> {
     let data = data?;
     match call.op {
         "ask" => Some(render_form_answer(&call.args["questions"], &data)),
-        "wait" | "tool" => Some(render_result(&data)),
+        "tool" => Some(render_result(&data)),
         "spawn" => Some(match data.get("agent").and_then(Value::as_str) {
             Some(agent) => agent.to_owned(),
             None => data.to_string(),
@@ -537,7 +592,7 @@ fn render_form_answer(questions: &Value, data: &Value) -> String {
     answers.to_string()
 }
 
-/// A wait or tool payload: raw text when the result is text, compact
+/// A tool or wait payload: raw text when the result is text, compact
 /// JSON otherwise.
 fn render_result(data: &Value) -> String {
     match data.get("result") {
@@ -545,6 +600,40 @@ fn render_result(data: &Value) -> String {
         Some(value) => value.to_string(),
         None => data.to_string(),
     }
+}
+
+/// Shapes a delivered wait payload against the ids this call sent. With
+/// several ids the response's data object prints as compact JSON on one
+/// line whatever the mode; a negative outcome inside it is data, not a
+/// failure. With exactly one id the result renders by kind: an agent
+/// notice raw, an answered question's delivered answers object as
+/// compact JSON (the wait holds no form spec, so a single freeform
+/// answer prints the same way), a resolved callback via the result
+/// rule, while a question expiry or a failed callback becomes the `Err`
+/// reason printed to stderr at exit 1.
+fn render_wait(args: &Value, data: &Value) -> Result<String, String> {
+    let ids = args["ids"].as_array().map_or(&[][..], Vec::as_slice);
+    let [id] = ids else {
+        return Ok(data.to_string());
+    };
+    let id = id.as_str().unwrap_or_default();
+    let result = data
+        .get("results")
+        .and_then(|results| results.get(id))
+        .unwrap_or(data);
+    if let Some(notice) = result.get("notice").and_then(Value::as_str) {
+        return Ok(notice.to_owned());
+    }
+    if let Some(answers) = result.get("answers") {
+        return Ok(answers.to_string());
+    }
+    if result.get("expired").and_then(Value::as_bool) == Some(true) {
+        return Err(expired_reason(id));
+    }
+    if let Some(error) = result.get("error").and_then(Value::as_str) {
+        return Err(error.to_owned());
+    }
+    Ok(render_result(result))
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -690,10 +779,10 @@ mod tests {
         let (sock, _server) = scripted_server(dir.path(), "{\"ok\":true,\"detached\":\"q7\"}\n");
         let call = build("ask", &["deploy?".to_owned()]).unwrap();
         let response = request(&sock, "tok", &call).await.unwrap();
-        let Outcome::Detached(id) = classify(response) else {
+        let Outcome::Detached(ids) = classify(response) else {
             panic!("expected a detach notice");
         };
-        assert_eq!(id, "q7");
+        assert_eq!(ids, ["q7"]);
     }
 
     #[tokio::test]
@@ -1146,5 +1235,160 @@ mod tests {
         ];
         let err = build("tool", &args).unwrap_err();
         assert!(err.contains("not valid JSON"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn wait_builds_multi_id_args() {
+        let args: Vec<String> = ["a1", "q2", "--any", "--timeout", "30"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let call = build("wait", &args).unwrap();
+        assert_eq!(call.op, "wait");
+        assert_eq!(
+            call.args,
+            json!({ "ids": ["a1", "q2"], "mode": "any", "timeout_s": 30 })
+        );
+
+        let args: Vec<String> = ["a1", "q2", "--all"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let call = build("wait", &args).unwrap();
+        assert_eq!(call.args, json!({ "ids": ["a1", "q2"], "mode": "all" }));
+    }
+
+    #[test]
+    fn a_single_id_wait_sends_a_one_element_array() {
+        let call = build("wait", &["a1".to_owned()]).unwrap();
+        assert_eq!(call.args, json!({ "ids": ["a1"] }));
+
+        // Either mode flag is legal with a single id.
+        let call = build("wait", &["a1".to_owned(), "--any".to_owned()]).unwrap();
+        assert_eq!(call.args, json!({ "ids": ["a1"], "mode": "any" }));
+    }
+
+    #[test]
+    fn wait_any_and_all_are_mutually_exclusive() {
+        let args: Vec<String> = ["a1", "--any", "--all"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let err = build("wait", &args).unwrap_err();
+        assert_eq!(err, "--any and --all are mutually exclusive");
+    }
+
+    #[test]
+    fn wait_without_ids_is_a_usage_error() {
+        let err = build("wait", &[]).unwrap_err();
+        assert_eq!(err, "missing <id>");
+    }
+
+    /// The wire args a `ctx wait` on the given argv would send.
+    fn wait_args(argv: &[&str]) -> Value {
+        let argv: Vec<String> = argv.iter().map(ToString::to_string).collect();
+        build("wait", &argv).unwrap().args
+    }
+
+    #[test]
+    fn a_multi_id_wait_renders_its_data_as_compact_json() {
+        let args = wait_args(&["a1", "a2"]);
+        let all = json!({ "results": {
+            "a1": { "notice": "Agent a1 completed: done" },
+            "a2": { "expired": true },
+        }});
+        assert_eq!(render_wait(&args, &all).unwrap(), all.to_string());
+
+        let any = json!({ "id": "a3", "notice": "Agent a3 completed: done" });
+        assert_eq!(render_wait(&args, &any).unwrap(), any.to_string());
+    }
+
+    #[test]
+    fn a_single_id_wait_prints_an_agent_notice_raw() {
+        let args = wait_args(&["a3"]);
+        let all = json!({ "results": { "a3": { "notice": "Agent a3 completed: done" } } });
+        assert_eq!(
+            render_wait(&args, &all).unwrap(),
+            "Agent a3 completed: done"
+        );
+
+        let any = json!({ "id": "a3", "notice": "Agent a3 completed: done" });
+        assert_eq!(
+            render_wait(&args, &any).unwrap(),
+            "Agent a3 completed: done"
+        );
+    }
+
+    #[test]
+    fn a_single_id_answered_question_prints_compact_json() {
+        // A single freeform question included: the wait holds no form
+        // spec, so the answers object never renders raw.
+        let args = wait_args(&["q7"]);
+        let answers = json!({ "q": { "text": "yes", "source": "operator" } });
+        let data = json!({ "results": { "q7": { "answers": answers } } });
+        assert_eq!(render_wait(&args, &data).unwrap(), answers.to_string());
+    }
+
+    #[test]
+    fn a_single_id_question_expiry_is_a_failure() {
+        let args = wait_args(&["q7"]);
+        let data = json!({ "results": { "q7": { "expired": true } } });
+        assert_eq!(
+            render_wait(&args, &data).unwrap_err(),
+            "question q7 expired with no answer; proceed on your own judgment"
+        );
+    }
+
+    #[test]
+    fn a_single_id_callback_result_follows_the_result_rule() {
+        let args = wait_args(&["t1"]);
+        let text = json!({ "results": { "t1": { "result": "plain text" } } });
+        assert_eq!(render_wait(&args, &text).unwrap(), "plain text");
+
+        let structured = json!({ "results": { "t1": { "result": { "a": 1 } } } });
+        assert_eq!(render_wait(&args, &structured).unwrap(), "{\"a\":1}");
+    }
+
+    #[test]
+    fn a_failed_callback_fails_one_id_but_rides_a_multi_payload() {
+        let single = wait_args(&["t1"]);
+        let data = json!({ "results": { "t1": { "error": "boom" } } });
+        assert_eq!(render_wait(&single, &data).unwrap_err(), "boom");
+
+        let multi = wait_args(&["t1", "a2"]);
+        let data = json!({ "results": {
+            "t1": { "error": "boom" },
+            "a2": { "notice": "Agent a2 completed: done" },
+        }});
+        assert_eq!(render_wait(&multi, &data).unwrap(), data.to_string());
+    }
+
+    #[test]
+    fn a_wait_detach_lists_the_pending_ids() {
+        let response: Value =
+            serde_json::from_str("{\"ok\":true,\"detached\":[\"a1\",\"a2\"]}").unwrap();
+        let Outcome::Detached(ids) = classify(response) else {
+            panic!("expected a detach notice");
+        };
+        assert_eq!(ids, ["a1", "a2"]);
+        assert_eq!(
+            detach_line(&ids),
+            "detached: a1 a2 (poll with ctx wait a1 a2)"
+        );
+
+        let response: Value = serde_json::from_str("{\"ok\":true,\"detached\":[\"q7\"]}").unwrap();
+        let Outcome::Detached(ids) = classify(response) else {
+            panic!("expected a detach notice");
+        };
+        assert_eq!(detach_line(&ids), "detached: q7 (poll with ctx wait q7)");
+    }
+
+    #[test]
+    fn an_expired_response_is_classified_unchanged() {
+        let response: Value = serde_json::from_str("{\"expired\":\"q7\"}").unwrap();
+        let Outcome::Expired(id) = classify(response) else {
+            panic!("expected an expiry");
+        };
+        assert_eq!(id, "q7");
     }
 }

@@ -1168,7 +1168,7 @@ impl HarnessServer {
                 targets.push(WaitTarget::Callback(rx));
                 continue;
             }
-            match self.manager.join_agent(sid, agent, id, false).await {
+            match self.manager.join_agent(sid, agent, id).await {
                 Ok(AgentJoin::Ready(notice)) => targets.push(WaitTarget::AgentReady(notice)),
                 Ok(AgentJoin::Pending(rx)) => targets.push(WaitTarget::AgentPending(rx)),
                 Err(SessionError::AgentNotFound { .. }) => {
