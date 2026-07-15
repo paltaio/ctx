@@ -258,6 +258,10 @@ function ToolCard({ item }: { item: Extract<Item, { kind: "tool" }> }) {
 
 const NOTIFY_GLYPH: Record<string, string> = { info: "i", warn: "!", error: G.cross };
 
+function count(n: number, noun: string): string {
+  return `${n} ${noun}${n === 1 ? "" : "s"}`;
+}
+
 export function TimelineItem({ sid, item }: { sid: string; item: Item }) {
   switch (item.kind) {
     case "divider":
@@ -317,6 +321,34 @@ export function TimelineItem({ sid, item }: { sid: string; item: Item }) {
           </span>
         </div>
       );
+    case "engine-switch":
+      return (
+        <div class="tl-divider tl-divider-engine">
+          <span class="tl-divider-label">
+            {item.agentId} {G.dot} {item.from ? `${item.from} \u2192 ` : "switched to "}
+            {item.engine}/{item.model}
+          </span>
+        </div>
+      );
+    case "carry": {
+      const e = item.elision;
+      const cuts: string[] = [];
+      if (e.messagesTrimmed) cuts.push(`${count(e.messagesTrimmed, "message")} trimmed`);
+      if (e.toolLinesDropped) cuts.push(`${count(e.toolLinesDropped, "tool line")} dropped`);
+      if (e.turnsCollapsed) cuts.push(`${count(e.turnsCollapsed, "turn")} collapsed`);
+      if (e.inputsDropped) cuts.push(`${count(e.inputsDropped, "input")} dropped`);
+      if (e.floorOverrun) cuts.push("budget floor overrun");
+      return (
+        <Row glyph={G.dot} glyphClass="g-dim" depth={item.depth}>
+          <span class="sys-row num">
+            <span class="sys-label">carry</span> {fmtTokens(item.tokens)} tokens to {item.engine}{" "}
+            {G.dot} budget {fmtTokens(item.budget)} of {fmtTokens(item.window)} window
+            {item.fallback ? " (assumed)" : ""}
+            {cuts.length > 0 ? ` ${G.dot} elided: ${cuts.join(", ")}` : ""}
+          </span>
+        </Row>
+      );
+    }
     case "agent-start":
       return (
         <Row glyph={G.agentStart} glyphClass="g-dim" depth={item.depth}>

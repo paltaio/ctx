@@ -838,7 +838,8 @@ code {
   background: rgba(224, 101, 92, 0.18);
 }
 
-.tl-divider-profile .tl-divider-label {
+.tl-divider-profile .tl-divider-label,
+.tl-divider-engine .tl-divider-label {
   color: var(--accent);
 }
 
@@ -2035,7 +2036,8 @@ select.input {
   color: var(--text-faint);
 }
 
-.composer-model {
+.composer-model,
+.composer-engine {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -2043,7 +2045,8 @@ select.input {
   flex: none;
 }
 
-.composer-model-label {
+.composer-model-label,
+.composer-engine-label {
   font-size: 11px;
   color: var(--text-faint);
   user-select: none;
@@ -2058,6 +2061,24 @@ select.input {
 
 .composer-model-input:disabled {
   opacity: 0.6;
+}
+
+.composer-engine-select {
+  width: auto;
+  height: 36px;
+  padding: 0 24px 0 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.composer-engine-select:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+/* no override picked: the blank follow option reads like a placeholder */
+.composer-engine-follow {
+  color: var(--text-faint);
 }
 
 .composer-send {
@@ -2106,7 +2127,8 @@ select.input {
 @media (max-width: 700px) {
   .topbar-stat,
   .topbar-engine,
-  .composer-model-label {
+  .composer-model-label,
+  .composer-engine-label {
     display: none;
   }
 

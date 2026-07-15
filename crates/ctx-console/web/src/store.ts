@@ -31,6 +31,16 @@ export interface LiveTurn {
   running: boolean;
 }
 
+// What an engine-switch carry replay cut to fit its budget; tool lines
+// sum the old-turn and recent-tail tiers.
+export interface CarryElision {
+  messagesTrimmed: number;
+  toolLinesDropped: number;
+  turnsCollapsed: number;
+  inputsDropped: number;
+  floorOverrun: boolean;
+}
+
 export type Item =
   | { kind: "divider"; seq: number; state: WireSessionState; reason?: string }
   | { kind: "interrupted"; seq: number; agentId: string }
@@ -104,6 +114,26 @@ export type Item =
   | { kind: "notify"; seq: number; agentId: string; level: string; message: string }
   | { kind: "input"; seq: number; agentId: string; depth: number; text: string; pending: boolean }
   | { kind: "profile"; seq: number; engine: string; profile: string }
+  | {
+      kind: "engine-switch";
+      seq: number;
+      agentId: string;
+      from?: string;
+      engine: string;
+      model: string;
+    }
+  | {
+      kind: "carry";
+      seq: number;
+      agentId: string;
+      depth: number;
+      engine: string;
+      tokens: number;
+      budget: number;
+      window: number;
+      fallback: boolean;
+      elision: CarryElision;
+    }
   | {
       kind: "login";
       seq: number;
@@ -230,6 +260,45 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
     case "agent.model": {
       const info = t.agents[agentId];
       if (info) t.agents = { ...t.agents, [agentId]: { ...info, model: str(d.model) } };
+      break;
+    }
+    case "agent.engine": {
+      // an engine rebind resolves the model too; agent.model never fires with it
+      const info = t.agents[agentId];
+      const engine = str(d.engine);
+      if (info) {
+        t.agents = { ...t.agents, [agentId]: { ...info, engine, model: str(d.model) } };
+      }
+      t.items.push({
+        kind: "engine-switch",
+        seq: ev.seq,
+        agentId,
+        from: info && info.engine !== engine ? info.engine : undefined,
+        engine,
+        model: str(d.model),
+      });
+      break;
+    }
+    case "agent.carry": {
+      const e = (d.elision ?? {}) as Record<string, unknown>;
+      t.items.push({
+        kind: "carry",
+        seq: ev.seq,
+        agentId,
+        depth,
+        engine: str(d.engine),
+        tokens: num(d.tokens),
+        budget: num(d.budget),
+        window: num(d.window),
+        fallback: d.fallback === true,
+        elision: {
+          messagesTrimmed: num(e.messages_trimmed),
+          toolLinesDropped: num(e.old_tool_lines_dropped) + num(e.tail_tool_lines_dropped),
+          turnsCollapsed: num(e.turns_collapsed),
+          inputsDropped: num(e.inputs_dropped),
+          floorOverrun: e.floor_overrun === true,
+        },
+      });
       break;
     }
     case "agent.text": {

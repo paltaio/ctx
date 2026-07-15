@@ -142,6 +142,9 @@ export interface SessionRunData {
   messages: string[];
   // rebinds the target agent's model at its next turn boundary
   model?: string;
+  // rebinds the target agent's engine at the same boundary; the model
+  // then resolves for the new engine
+  engine?: string;
 }
 
 export interface SessionInterruptData {

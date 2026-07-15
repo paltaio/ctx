@@ -13,7 +13,7 @@ import {
   uploadFile,
 } from "../actions";
 import { attachmentNote } from "../attachments";
-import { asEngineId } from "../engines";
+import { ENGINE_IDS, asEngineId } from "../engines";
 import { fmtBytes, fmtCost, fmtTokens } from "../format";
 import type { AppState, Item, Timeline } from "../store";
 import { getState, patch } from "../store";
@@ -221,6 +221,7 @@ function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolea
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [runBusy, setRunBusy] = useState(false);
   const [model, setModel] = useState("");
+  const [engine, setEngine] = useState("");
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [dragOver, setDragOver] = useState(false);
   const nextDraft = useRef(1);
@@ -229,13 +230,18 @@ function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolea
   const ref = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  // the model the root agent runs on now; a blank override keeps it, a
-  // different one rebinds it on the next turn the composer starts
-  const rootModel = Object.values(t.agents).find((a) => a.depth === 0)?.model ?? "";
+  // the engine and model the root agent runs on now; a blank override
+  // keeps them, a different one rebinds on the next turn the composer
+  // starts. Picking the current engine is not a switch, so it is omitted
+  // from the send just like an unchanged model.
+  const rootAgent = Object.values(t.agents).find((a) => a.depth === 0);
+  const rootModel = rootAgent?.model ?? "";
+  const rootEngine = rootAgent?.engine ?? "";
   const rebind = () => {
     const m = model.trim();
     return m && m !== rootModel ? m : undefined;
   };
+  const rebindEngine = () => (engine && engine !== rootEngine ? engine : undefined);
 
   const questionOpen = t.state === "waiting_input" && hasOpenQuestion(t);
   // sending to a completed or failed session reopens it; only killed is terminal
@@ -302,7 +308,7 @@ function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolea
     const value = text.trim();
     if ((!value && ready.length === 0) || disabled || uploading) return;
     setBusy(true);
-    sendText(sid, withAttachments(value), rebind())
+    sendText(sid, withAttachments(value), rebind(), rebindEngine())
       .then(() => {
         setText("");
         consumeAttachments();
@@ -338,7 +344,7 @@ function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolea
       const el = ref.current;
       if (el) el.style.height = "auto";
       interruptSession(sid)
-        .then(() => sendText(sid, steer, rebind()))
+        .then(() => sendText(sid, steer, rebind(), rebindEngine()))
         .catch(() => undefined)
         .finally(() => ref.current?.focus());
     } else {
@@ -366,6 +372,7 @@ function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolea
       sid,
       drafts.map((d) => d.text),
       rebind(),
+      rebindEngine(),
     )
       .then(() => setDrafts([]))
       .catch(() => undefined)
@@ -499,6 +506,27 @@ function Composer({ sid, t, wsDown }: { sid: string; t: Timeline; wsDown: boolea
           </button>
         )}
         <label
+          class="composer-engine"
+          title={`run the next message on this engine; blank keeps the current engine (${rootEngine || "current"})`}
+        >
+          <span class="composer-engine-label mono">engine</span>
+          <select
+            class={`input mono composer-engine-select${engine ? "" : " composer-engine-follow"}`}
+            value={engine}
+            aria-label="engine for the next message"
+            disabled={killed || wsDown}
+            onChange={(e) => setEngine((e.target as HTMLSelectElement).value)}
+          >
+            {/* blank follows the session's engine, like the model input's placeholder */}
+            <option value="">{rootEngine ? `${rootEngine} (current)` : "current"}</option>
+            {ENGINE_IDS.map((id) => (
+              <option value={id} key={id}>
+                {id}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label
           class="composer-model"
           title={`run the next message on this model; blank keeps the current model (${rootModel || "default"})`}
         >
@@ -568,12 +596,12 @@ export function SessionScreen({ s }: { s: AppState }) {
     if (el && stuckRef.current) el.scrollTop = el.scrollHeight;
   }, [itemCount, lastSeq]);
 
-  // The engine whose account this session runs under: from the session
-  // list entry, or the root agent when the entry has not landed yet
-  // (a session opened straight from create).
+  // The engine whose account this session runs under: the root agent's
+  // current engine (it follows a mid-session rebind), or the session
+  // list entry's create-time engine until the root agent has started.
   const sess = s.sessions.find((x) => x.session === sid);
   const rootInfo = Object.values(s.timelines[sid]?.agents ?? {}).find((a) => a.depth === 0);
-  const engine = asEngineId(sess?.engine ?? "") ?? asEngineId(rootInfo?.engine ?? "");
+  const engine = asEngineId(rootInfo?.engine ?? "") ?? asEngineId(sess?.engine ?? "");
   // the session config carries the account chosen at create time; a
   // session.profile event (tracked on the timeline) supersedes it after
   // a mid-session switch.
