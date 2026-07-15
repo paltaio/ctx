@@ -55,7 +55,7 @@ const WAIT: Duration = Duration::from_secs(5);
 const QUIET: Duration = Duration::from_millis(100);
 
 struct Daemon {
-    _dir: TempDir,
+    dir: TempDir,
     socket: PathBuf,
     store: Arc<FsStore>,
     server: Server,
@@ -74,7 +74,7 @@ async fn daemon() -> Daemon {
     };
     wait_for_socket(&socket).await;
     Daemon {
-        _dir: dir,
+        dir,
         socket,
         store,
         server,
@@ -555,6 +555,70 @@ async fn reattach_does_not_duplicate_events() {
     }
     let live = publish_next(&d, "s1", "after reattach");
     assert_eq!(next_event(&mut client).await, live);
+    assert_quiet(&mut client).await;
+}
+
+#[tokio::test]
+async fn attach_replays_a_stored_flat_question_asked_frame_verbatim() {
+    let d = daemon().await;
+    d.store
+        .create_session("s1", &meta(SessionState::Running))
+        .unwrap();
+
+    // A question.asked frame stored before the event carried a questions
+    // array uses the flat shape under its original v stamp. Attach replays
+    // stored frames as they are, so the old frame reaches the wire unchanged.
+    let flat_data = json!({
+        "question_id": "q-1",
+        "agent_id": "root",
+        "prompt": "pick a color",
+        "options": ["red", "blue"],
+        "multi": false,
+        "allow_other": true,
+    });
+    let line = serde_json::to_string(&json!({
+        "v": 1,
+        "sid": "s1",
+        "seq": 1,
+        "type": "question.asked",
+        "data": flat_data.clone(),
+    }))
+    .unwrap();
+    let events_path = d
+        .dir
+        .path()
+        .join("state")
+        .join("sessions")
+        .join("s1")
+        .join("events.jsonl");
+    std::fs::write(&events_path, format!("{line}\n")).unwrap();
+    d.store.append_event("s1", &log_event("current")).unwrap();
+
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+    send_req(
+        &mut client,
+        "c1",
+        &Request::SessionAttach(SessionAttach {
+            session: "s1".into(),
+            after_seq: 0,
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok);
+    assert_eq!(res.data.unwrap(), json!({"last_seq": 2}));
+
+    let old = next_event(&mut client).await;
+    assert_eq!(old.v, 1);
+    assert_eq!(old.sid, "s1");
+    assert_eq!(old.seq, 1);
+    assert_eq!(old.r#type, "question.asked");
+    assert_eq!(old.data, flat_data);
+
+    let current = next_event(&mut client).await;
+    assert_eq!(current.seq, 2);
+    assert_eq!(current.v, 2);
     assert_quiet(&mut client).await;
 }
 

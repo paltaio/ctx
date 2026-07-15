@@ -17,7 +17,8 @@ use ctx::harness::AnswerError;
 use ctx::image::cache::FetchError;
 use ctx::sandbox::SandboxDriver;
 use ctx::session::SessionError;
-use ctx::wire::{ErrorCode, Event, SessionState, ToolSpec};
+use ctx::store::SessionMeta;
+use ctx::wire::{ErrorCode, Event, Log, SessionState, ToolSpec};
 use ctx::{Ctx, CtxError, EventStream, SessionSpec};
 use serde_json::{Value, json};
 
@@ -462,6 +463,70 @@ async fn the_store_tail_exposes_a_diverged_reattach_seq() {
     let stale = sess.events_after(cached);
     assert_eq!(stale.last_seq(), cached);
     assert!(sess.last_seq().await.unwrap() < cached);
+}
+
+#[tokio::test]
+async fn the_event_stream_skips_a_stored_flat_question_asked_without_ending() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    let ctx = build_ctx(dir.path(), &driver).await;
+
+    // A question.asked frame stored before the event carried a questions
+    // array uses the flat shape; it fails typed decode, so the stream drops
+    // it and keeps delivering what follows.
+    let store = ctx.store();
+    store
+        .create_session(
+            "s-old",
+            &SessionMeta {
+                config: spec("old log"),
+                state: SessionState::Completed,
+                agents: BTreeMap::new(),
+                pins: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    let line = serde_json::to_string(&json!({
+        "v": 1,
+        "sid": "s-old",
+        "seq": 1,
+        "type": "question.asked",
+        "data": {
+            "question_id": "q-1",
+            "agent_id": "root",
+            "prompt": "pick a color",
+            "options": ["red", "blue"],
+            "multi": false,
+            "allow_other": true,
+        },
+    }))
+    .unwrap();
+    std::fs::write(
+        dir.path()
+            .join("sessions")
+            .join("s-old")
+            .join("events.jsonl"),
+        format!("{line}\n"),
+    )
+    .unwrap();
+    store
+        .append_event(
+            "s-old",
+            &Event::Log(Log {
+                level: "info".to_owned(),
+                message: "still readable".to_owned(),
+            }),
+        )
+        .unwrap();
+
+    let sess = ctx.session("s-old").await.unwrap();
+    let mut events = sess.events();
+    let event = events.next().await.expect("stream ended on the old frame");
+    assert!(
+        matches!(&event, Event::Log(log) if log.message == "still readable"),
+        "expected the log event, got {event:?}"
+    );
+    assert_eq!(events.last_seq(), 2);
 }
 
 #[tokio::test]
