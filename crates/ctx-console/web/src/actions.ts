@@ -18,6 +18,7 @@ import type {
   FileListing,
   ImageStatus,
   LoginStatus,
+  QuestionAnswers,
   SessionInterruptData,
   SessionRunData,
   SessionSummary,
@@ -608,14 +609,14 @@ export function rawFileUrl(sid: string, path: string, download = false): string 
 export async function answerQuestion(
   sid: string,
   questionId: string,
-  answer: unknown,
+  answers: QuestionAnswers,
 ): Promise<void> {
   try {
-    await req("question.answer", { question_id: questionId, answer });
+    await req("question.answer", { question_id: questionId, answers });
     updateItem(
       sid,
       (it) => it.kind === "question" && it.questionId === questionId,
-      (it) => (it.kind === "question" ? { ...it, answered: true, answer, error: undefined } : it),
+      (it) => (it.kind === "question" ? { ...it, answered: true, answers, error: undefined } : it),
     );
   } catch (err) {
     updateItem(

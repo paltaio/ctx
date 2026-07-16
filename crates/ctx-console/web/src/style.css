@@ -167,6 +167,12 @@ code {
   justify-content: flex-start;
   font-family: var(--mono);
   font-size: 13px;
+  height: auto;
+  min-height: 32px;
+  padding-top: 6px;
+  padding-bottom: 6px;
+  flex-wrap: wrap;
+  text-align: left;
 }
 
 .btn-option:hover:not(:disabled) {
@@ -1643,6 +1649,18 @@ select.input {
 .ask-prompt {
   font-size: 14px;
   line-height: 1.5;
+}
+
+.ask-q {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ask-opt-detail {
+  font-family: var(--sans);
+  font-size: 12px;
+  color: var(--text-muted);
 }
 
 .ask-options {

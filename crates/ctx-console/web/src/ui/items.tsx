@@ -3,7 +3,8 @@ import type { ComponentChildren } from "preact";
 import { answerApproval, answerQuestion, rawFileUrl } from "../actions";
 import { fileName, isImagePath, splitAttachments } from "../attachments";
 import { argsCommand, argsPaths, compactJson, fmtCost, fmtTokens, prettyJson } from "../format";
-import type { Item } from "../store";
+import type { Item, QuestionSpec } from "../store";
+import type { QuestionAnswer, QuestionAnswers } from "../wire";
 import { Spinner } from "./bits";
 
 const G = {
@@ -59,33 +60,91 @@ function JsonBlock({ value, label }: { value: unknown; label: string }) {
   return <pre class="code-block">{text}</pre>;
 }
 
+// The operator's in-progress entries for one question of a form.
+interface AnswerDraft {
+  selected: string[];
+  other: string;
+  notes: string;
+  text: string;
+}
+
+const EMPTY_DRAFT: AnswerDraft = { selected: [], other: "", notes: "", text: "" };
+
+// Turns a draft into the answer object to submit, or undefined when the
+// question was left unanswered and must stay out of the request.
+function draftAnswer(q: QuestionSpec, d: AnswerDraft): QuestionAnswer | undefined {
+  if (!q.options) {
+    const text = d.text.trim();
+    return text ? { text } : undefined;
+  }
+  const a: QuestionAnswer = {};
+  if (d.selected.length > 0) a.selected = d.selected;
+  const other = d.other.trim();
+  if (q.allowOther && other) a.other = other;
+  if (a.selected === undefined && a.other === undefined) return undefined;
+  const notes = d.notes.trim();
+  if (q.notes && notes) a.notes = notes;
+  return a;
+}
+
+function answerLine(q: QuestionSpec, a: QuestionAnswer | undefined): string {
+  if (!a) return "no answer";
+  if (!q.options) return `answer: ${a.text ?? ""}`;
+  const parts = [...(a.selected ?? [])];
+  if (a.other !== undefined) parts.push(a.other);
+  const notes = a.notes !== undefined ? ` (${a.notes})` : "";
+  return `answer: ${parts.join(", ")}${notes}`;
+}
+
 function QuestionCard({ sid, item }: { sid: string; item: Extract<Item, { kind: "question" }> }) {
-  const [picked, setPicked] = useState<Set<string>>(new Set());
-  const [other, setOther] = useState("");
+  const [drafts, setDrafts] = useState<Record<string, AnswerDraft>>({});
   const [busy, setBusy] = useState(false);
 
-  const send = (answer: unknown) => {
+  const send = (answers: QuestionAnswers) => {
     setBusy(true);
-    void answerQuestion(sid, item.questionId, answer).finally(() => setBusy(false));
+    void answerQuestion(sid, item.questionId, answers).finally(() => setBusy(false));
   };
 
-  const submitMulti = () => {
-    const values = [...picked];
-    if (other.trim()) values.push(other.trim());
-    send(values);
+  const setDraft = (id: string, part: Partial<AnswerDraft>) => {
+    setDrafts((ds) => ({ ...ds, [id]: { ...(ds[id] ?? EMPTY_DRAFT), ...part } }));
   };
 
-  const toggle = (opt: string) => {
-    const next = new Set(picked);
-    if (next.has(opt)) next.delete(opt);
-    else next.add(opt);
-    setPicked(next);
+  const toggle = (q: QuestionSpec, label: string) => {
+    setDrafts((ds) => {
+      const d = ds[q.id] ?? EMPTY_DRAFT;
+      const had = d.selected.includes(label);
+      const selected = q.multi
+        ? had
+          ? d.selected.filter((l) => l !== label)
+          : [...d.selected, label]
+        : had
+          ? []
+          : [label];
+      return { ...ds, [q.id]: { ...d, selected } };
+    });
+  };
+
+  const collect = (): QuestionAnswers => {
+    const answers: QuestionAnswers = {};
+    for (const q of item.questions) {
+      const a = draftAnswer(q, drafts[q.id] ?? EMPTY_DRAFT);
+      if (a) answers[q.id] = a;
+    }
+    return answers;
+  };
+
+  const submit = () => {
+    if (busy || item.answered) return;
+    const answers = collect();
+    if (Object.keys(answers).length > 0) send(answers);
   };
 
   const disabled = item.answered || busy;
-  // A question without options can only be answered as text, whatever
-  // allow_other says: the operator must always have a way to reply.
-  const freeText = item.allowOther || !item.options;
+  const lone = item.questions.length === 1 ? item.questions[0] : undefined;
+  // A lone single-select question with no free input answers straight
+  // from its option buttons; everything else drafts and submits as one.
+  const oneClick =
+    lone !== undefined && lone.options !== undefined && !lone.multi && !lone.allowOther && !lone.notes;
   return (
     <div class={`ask-card${item.answered ? " ask-done" : ""}`} role="group" aria-label="question from agent">
       <div class="ask-head">
@@ -93,69 +152,96 @@ function QuestionCard({ sid, item }: { sid: string; item: Extract<Item, { kind: 
         {!item.answered && <span class="ask-wait">session is waiting on you</span>}
         {item.answered && <span class="ask-answered">answered</span>}
       </div>
-      <p class="ask-prompt">{item.prompt}</p>
-      {item.options && !item.multi && (
-        <div class="ask-options">
-          {item.options.map((opt) => (
-            <button
-              key={opt}
-              class={`btn btn-option${item.answered && item.answer === opt ? " btn-option-picked" : ""}`}
-              disabled={disabled}
-              onClick={() => send(opt)}
-            >
-              {opt}
-            </button>
-          ))}
-        </div>
-      )}
-      {item.options && item.multi && (
-        <div class="ask-options ask-multi">
-          {item.options.map((opt) => (
-            <label key={opt} class="ask-check">
+      {item.questions.map((q) => {
+        const d = drafts[q.id] ?? EMPTY_DRAFT;
+        const got = item.answers?.[q.id];
+        return (
+          <div key={q.id} class="ask-q">
+            <p class="ask-prompt">{q.prompt}</p>
+            {q.options && !q.multi && (
+              <div class="ask-options">
+                {q.options.map((opt) => (
+                  <button
+                    key={opt.label}
+                    class={`btn btn-option${(item.answered ? got?.selected?.includes(opt.label) === true : d.selected.includes(opt.label)) ? " btn-option-picked" : ""}`}
+                    disabled={disabled}
+                    onClick={() =>
+                      oneClick ? send({ [q.id]: { selected: [opt.label] } }) : toggle(q, opt.label)
+                    }
+                  >
+                    {opt.label}
+                    {opt.detail && <span class="ask-opt-detail">{opt.detail}</span>}
+                  </button>
+                ))}
+              </div>
+            )}
+            {q.options && q.multi && (
+              <div class="ask-options ask-multi">
+                {q.options.map((opt) => (
+                  <label key={opt.label} class="ask-check">
+                    <input
+                      type="checkbox"
+                      disabled={disabled}
+                      checked={
+                        item.answered
+                          ? got?.selected?.includes(opt.label) === true
+                          : d.selected.includes(opt.label)
+                      }
+                      onChange={() => toggle(q, opt.label)}
+                    />
+                    {opt.label}
+                    {opt.detail && <span class="ask-opt-detail">{opt.detail}</span>}
+                  </label>
+                ))}
+              </div>
+            )}
+            {q.options && q.allowOther && !item.answered && (
               <input
-                type="checkbox"
+                class="input mono"
+                placeholder="Or type another answer"
+                value={d.other}
                 disabled={disabled}
-                checked={
-                  item.answered
-                    ? Array.isArray(item.answer) && (item.answer as unknown[]).includes(opt)
-                    : picked.has(opt)
-                }
-                onChange={() => toggle(opt)}
+                onInput={(e) => setDraft(q.id, { other: (e.target as HTMLInputElement).value })}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && lone === q) submit();
+                }}
               />
-              {opt}
-            </label>
-          ))}
-        </div>
-      )}
-      {freeText && !item.answered && (
-        <div class="ask-other">
-          <input
-            class="input mono"
-            placeholder={item.options ? "Or type another answer" : "Type your answer"}
-            value={other}
-            disabled={disabled}
-            onInput={(e) => setOther((e.target as HTMLInputElement).value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !item.multi && other.trim()) send(other.trim());
-            }}
-          />
-        </div>
-      )}
-      {!item.answered && (item.multi || freeText) && (
+            )}
+            {q.options && q.notes && !item.answered && (
+              <input
+                class="input"
+                placeholder="Notes (optional, sent with a selection)"
+                value={d.notes}
+                disabled={disabled}
+                onInput={(e) => setDraft(q.id, { notes: (e.target as HTMLInputElement).value })}
+              />
+            )}
+            {!q.options && !item.answered && (
+              <input
+                class="input mono"
+                placeholder="Type your answer"
+                value={d.text}
+                disabled={disabled}
+                onInput={(e) => setDraft(q.id, { text: (e.target as HTMLInputElement).value })}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && lone === q) submit();
+                }}
+              />
+            )}
+            {item.answered && <p class="ask-final mono">{answerLine(q, got)}</p>}
+          </div>
+        );
+      })}
+      {!item.answered && !oneClick && (
         <div class="ask-actions">
           <button
             class="btn btn-primary btn-sm"
-            disabled={disabled || (item.multi ? picked.size === 0 && !other.trim() : !other.trim())}
-            onClick={() => (item.multi ? submitMulti() : send(other.trim()))}
+            disabled={disabled || Object.keys(collect()).length === 0}
+            onClick={submit}
           >
             {busy ? <Spinner /> : "Answer"}
           </button>
         </div>
-      )}
-      {item.answered && item.answer !== undefined && (
-        <p class="ask-final mono">
-          answer: {Array.isArray(item.answer) ? (item.answer as string[]).join(", ") : String(item.answer)}
-        </p>
       )}
       {item.error && <p class="form-error">{item.error}</p>}
     </div>

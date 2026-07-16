@@ -7,6 +7,7 @@ import type {
   EventFrame,
   ImageStatus,
   ModelChoice,
+  QuestionAnswers,
   SessionSummary,
   WireSessionState,
 } from "./wire";
@@ -39,6 +40,21 @@ export interface CarryElision {
   turnsCollapsed: number;
   inputsDropped: number;
   floorOverrun: boolean;
+}
+
+export interface QuestionOption {
+  label: string;
+  detail?: string;
+}
+
+// One question of an ask form; `options` absent means freeform text.
+export interface QuestionSpec {
+  id: string;
+  prompt: string;
+  options?: QuestionOption[];
+  multi: boolean;
+  allowOther: boolean;
+  notes: boolean;
 }
 
 export type Item =
@@ -91,12 +107,9 @@ export type Item =
       agentId: string;
       depth: number;
       questionId: string;
-      prompt: string;
-      options?: string[];
-      multi: boolean;
-      allowOther: boolean;
+      questions: QuestionSpec[];
       answered: boolean;
-      answer?: unknown;
+      answers?: QuestionAnswers;
       error?: string;
     }
   | {
@@ -217,6 +230,45 @@ function str(v: unknown): string {
 
 function num(v: unknown): number {
   return typeof v === "number" ? v : 0;
+}
+
+function parseQuestion(v: unknown): QuestionSpec | undefined {
+  if (v === null || typeof v !== "object") return undefined;
+  const q = v as Record<string, unknown>;
+  if (typeof q.id !== "string" || typeof q.prompt !== "string") return undefined;
+  let options: QuestionOption[] | undefined;
+  if (Array.isArray(q.options)) {
+    options = [];
+    for (const raw of q.options as unknown[]) {
+      if (raw === null || typeof raw !== "object") continue;
+      const o = raw as Record<string, unknown>;
+      if (typeof o.label !== "string") continue;
+      options.push({
+        label: o.label,
+        detail: typeof o.detail === "string" ? o.detail : undefined,
+      });
+    }
+    if (options.length === 0) options = undefined;
+  }
+  if (!options && q.freeform !== true) return undefined;
+  return {
+    id: q.id,
+    prompt: q.prompt,
+    options,
+    multi: options !== undefined && q.multi === true,
+    allowOther: options !== undefined && q.allow_other === true,
+    notes: options !== undefined && q.notes === true,
+  };
+}
+
+function parseQuestions(v: unknown): QuestionSpec[] {
+  if (!Array.isArray(v)) return [];
+  const out: QuestionSpec[] = [];
+  for (const q of v) {
+    const parsed = parseQuestion(q);
+    if (parsed) out.push(parsed);
+  }
+  return out;
 }
 
 export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
@@ -409,16 +461,28 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
       break;
     }
     case "question.asked": {
+      const questions = parseQuestions(d.questions);
+      if (questions.length === 0) {
+        // Backfilled frames from old logs carry flat fields instead of a
+        // questions array and can no longer be answered; show the prompt
+        // as a plain line instead of an answerable form.
+        t.items.push({
+          kind: "system",
+          seq: ev.seq,
+          sev: "dim",
+          label: "question",
+          text: str(d.prompt),
+          isLog: false,
+        });
+        break;
+      }
       t.items.push({
         kind: "question",
         seq: ev.seq,
         agentId,
         depth,
         questionId: str(d.question_id),
-        prompt: str(d.prompt),
-        options: Array.isArray(d.options) ? (d.options as string[]) : undefined,
-        multi: d.multi === true,
-        allowOther: d.allow_other === true,
+        questions,
         answered: false,
       });
       break;

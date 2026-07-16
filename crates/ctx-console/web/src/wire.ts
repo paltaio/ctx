@@ -6,9 +6,11 @@ export interface RequestFrame {
   data: unknown;
 }
 
+// Incoming frames carry `v: number`, not a literal: backfilled events
+// replay with the stamp they were persisted under.
 export interface ResponseOk {
   kind: "res";
-  v: 2;
+  v: number;
   id: string;
   ok: true;
   data: unknown;
@@ -16,7 +18,7 @@ export interface ResponseOk {
 
 export interface ResponseErr {
   kind: "res";
-  v: 2;
+  v: number;
   id: string;
   ok: false;
   error: { code: string; message: string };
@@ -26,7 +28,7 @@ export type Response = ResponseOk | ResponseErr;
 
 export interface EventFrame {
   kind: "event";
-  v: 2;
+  v: number;
   sid: string;
   seq: number;
   type: string;
@@ -152,6 +154,20 @@ export interface SessionInterruptData {
   // omitted stops every running turn in the session
   agent?: string;
 }
+
+// One question's answer in a `question.answer` request: `selected`,
+// `other`, and `notes` answer an option question; `text` answers a
+// freeform question.
+export interface QuestionAnswer {
+  selected?: string[];
+  other?: string;
+  notes?: string;
+  text?: string;
+}
+
+// The `answers` object of a `question.answer` request, keyed by question
+// id; questions left unanswered are absent.
+export type QuestionAnswers = Record<string, QuestionAnswer>;
 
 export interface FileEntry {
   name: string;
