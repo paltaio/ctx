@@ -26,12 +26,12 @@ const DEFAULT_HARNESS_SOCK: &str = "/ctx/sock/harness.sock";
 pub(crate) const USAGE: &str = "\
 usage: ctx ask <prompt> [--option TEXT]... [--multi] [--allow-other] [--block S]
        ctx form [--file PATH] [--block S]
-       ctx notify [--level LEVEL] <message>
+       ctx notify [--level LEVEL] [--id ID] <message>
        ctx spawn --prompt TEXT [--agent NAME] [--engine ENGINE] [--model MODEL] [--effort EFFORT]
        ctx send <agent> <text>
        ctx agents
        ctx stop <agent>
-       ctx fetch <url> [--method M] [--header NAME:VALUE]... [--data @FILE|TEXT] [--proxy URL]
+       ctx fetch <url> [--method M] [--header NAME:VALUE]... [--data TEXT] [--out PATH] [--proxy URL]
        ctx result [--file PATH]
        ctx tool <name> [--json JSON]
        ctx wait <id>... [--any | --all] [--timeout S]";
@@ -77,6 +77,20 @@ pub(crate) fn run(op: &str, args: &[String]) -> ExitCode {
                     }
                 };
             }
+            if let Some(out) = &call.out
+                && let Some(data) = &data
+            {
+                return match write_fetch_out(out, data) {
+                    Ok(line) => {
+                        println!("{line}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(reason) => {
+                        eprintln!("ctx: {reason}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
             if let Some(text) = render(&call, data) {
                 println!("{text}");
             }
@@ -97,11 +111,13 @@ pub(crate) fn run(op: &str, args: &[String]) -> ExitCode {
     }
 }
 
-/// One harness request: the op and its args, ready for the wire.
+/// One harness request: the op and its args, ready for the wire, plus
+/// the shim-local `fetch --out` path, which never crosses the socket.
 #[derive(Debug)]
 struct Call {
     op: &'static str,
     args: Value,
+    out: Option<String>,
 }
 
 fn build_call(op: &str, args: &[String], stdin: &mut dyn Read) -> Result<Call, String> {
@@ -181,6 +197,7 @@ fn ask_call(args: &[String]) -> Result<Call, String> {
     Ok(Call {
         op: "ask",
         args: body,
+        out: None,
     })
 }
 
@@ -215,20 +232,26 @@ fn form_call(args: &[String], stdin: &mut dyn Read) -> Result<Call, String> {
     Ok(Call {
         op: "ask",
         args: document,
+        out: None,
     })
 }
 
 fn notify_call(args: &[String]) -> Result<Call, String> {
-    let parsed = scan(args, &[], &["--level"])?;
+    let parsed = scan(args, &[], &["--level", "--id"])?;
     let mut body = json!({});
     if let Some(level) = parsed.one("--level")? {
         body["level"] = json!(level);
+    }
+    // An empty --id ships as-is; the host rejects it.
+    if let Some(id) = parsed.one("--id")? {
+        body["id"] = json!(id);
     }
     let [message] = exact(parsed.positionals, ["<message>"])?;
     body["message"] = json!(message);
     Ok(Call {
         op: "notify",
         args: body,
+        out: None,
     })
 }
 
@@ -262,6 +285,7 @@ fn spawn_call(args: &[String], stdin: &mut dyn Read) -> Result<Call, String> {
     Ok(Call {
         op: "spawn",
         args: body,
+        out: None,
     })
 }
 
@@ -272,6 +296,7 @@ fn send_call(args: &[String], stdin: &mut dyn Read) -> Result<Call, String> {
     Ok(Call {
         op: "send",
         args: json!({ "agent": agent, "text": text }),
+        out: None,
     })
 }
 
@@ -281,6 +306,7 @@ fn agents_call(args: &[String]) -> Result<Call, String> {
     Ok(Call {
         op: "agents",
         args: json!({}),
+        out: None,
     })
 }
 
@@ -290,11 +316,16 @@ fn stop_call(args: &[String]) -> Result<Call, String> {
     Ok(Call {
         op: "stop",
         args: json!({ "agent": agent }),
+        out: None,
     })
 }
 
 fn fetch_call(args: &[String], stdin: &mut dyn Read) -> Result<Call, String> {
-    let parsed = scan(args, &[], &["--method", "--header", "--data", "--proxy"])?;
+    let parsed = scan(
+        args,
+        &[],
+        &["--method", "--header", "--data", "--out", "--proxy"],
+    )?;
     let mut body = json!({});
     if let Some(method) = parsed.one("--method")? {
         body["method"] = json!(method);
@@ -309,11 +340,13 @@ fn fetch_call(args: &[String], stdin: &mut dyn Read) -> Result<Call, String> {
     if let Some(proxy) = parsed.one("--proxy")? {
         body["proxy"] = json!(proxy);
     }
+    let out = parsed.one("--out")?.map(str::to_owned);
     let [url] = exact(parsed.positionals, ["<url>"])?;
     body["url"] = json!(url);
     Ok(Call {
         op: "fetch",
         args: body,
+        out,
     })
 }
 
@@ -332,6 +365,7 @@ fn result_call(args: &[String]) -> Result<Call, String> {
     Ok(Call {
         op: "result",
         args: json!({ "payload": payload(&content) }),
+        out: None,
     })
 }
 
@@ -349,6 +383,7 @@ fn tool_call(args: &[String], stdin: &mut dyn Read) -> Result<Call, String> {
     Ok(Call {
         op: "tool",
         args: body,
+        out: None,
     })
 }
 
@@ -381,6 +416,7 @@ fn wait_call(args: &[String]) -> Result<Call, String> {
     Ok(Call {
         op: "wait",
         args: body,
+        out: None,
     })
 }
 
@@ -636,6 +672,21 @@ fn render_wait(args: &Value, data: &Value) -> Result<String, String> {
     Ok(render_result(result))
 }
 
+/// Writes a fetched body's bytes to the `--out` path and builds the
+/// one-line summary: status, content-type (`-` when the header is
+/// absent), bytes written, and the path, with a trailing `truncated`
+/// token when the harness capped the body.
+fn write_fetch_out(path: &str, data: &Value) -> Result<String, String> {
+    let body = data["body"].as_str().unwrap_or_default();
+    std::fs::write(path, body).map_err(|e| format!("cannot write {path:?}: {e}"))?;
+    let content_type = data["headers"]["content-type"].as_str().unwrap_or("-");
+    let mut line = format!("{} {content_type} {} -> {path}", data["status"], body.len());
+    if data["truncated"].as_bool() == Some(true) {
+        line.push_str(" truncated");
+    }
+    Ok(line)
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn invoke(socket: &Path, token: &str, call: &Call) -> Result<Value, String> {
     request(socket, token, call).await
@@ -750,6 +801,7 @@ mod tests {
         let call = Call {
             op: "notify",
             args: json!({ "message": "done" }),
+            out: None,
         };
         request(&sock, "tok-1", &call).await.unwrap();
         let seen = server.await.unwrap();
@@ -795,6 +847,7 @@ mod tests {
         let call = Call {
             op: "agents",
             args: json!({}),
+            out: None,
         };
         let response = request(&sock, "bad", &call).await.unwrap();
         let Outcome::Error(reason) = classify(response) else {
@@ -809,6 +862,7 @@ mod tests {
         let call = Call {
             op: "agents",
             args: json!({}),
+            out: None,
         };
         let err = request(&dir.path().join("gone.sock"), "tok", &call)
             .await
@@ -829,6 +883,7 @@ mod tests {
         let call = Call {
             op: "agents",
             args: json!({}),
+            out: None,
         };
         let err = request(&path, "tok", &call).await.unwrap_err();
         assert!(
@@ -995,6 +1050,94 @@ mod tests {
                 "data": "{\"a\":1}",
             })
         );
+    }
+
+    #[test]
+    fn notify_id_lands_in_args_and_absent_stays_absent() {
+        let args: Vec<String> = ["--level", "warn", "--id", "patch-progress", "3 of 5"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let call = build("notify", &args).unwrap();
+        assert_eq!(
+            call.args,
+            json!({ "message": "3 of 5", "level": "warn", "id": "patch-progress" })
+        );
+
+        let call = build("notify", &["done".to_owned()]).unwrap();
+        assert_eq!(call.args, json!({ "message": "done" }));
+    }
+
+    #[test]
+    fn an_empty_notify_id_ships_for_the_host_to_reject() {
+        let args: Vec<String> = ["--id", "", "done"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let call = build("notify", &args).unwrap();
+        assert_eq!(call.args, json!({ "message": "done", "id": "" }));
+    }
+
+    #[test]
+    fn fetch_out_stays_off_the_wire() {
+        let args = vec![
+            "https://example.com".to_owned(),
+            "--out".to_owned(),
+            "page.html".to_owned(),
+        ];
+        let call = build("fetch", &args).unwrap();
+        assert_eq!(call.args, json!({ "url": "https://example.com" }));
+        assert_eq!(call.out.as_deref(), Some("page.html"));
+
+        let call = build("fetch", &["https://example.com".to_owned()]).unwrap();
+        assert_eq!(call.out, None);
+    }
+
+    #[test]
+    fn fetch_out_writes_the_body_and_summarizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.html").display().to_string();
+        let data = json!({
+            "status": 200,
+            "headers": { "content-type": "text/html" },
+            "body": "<html>ok</html>",
+            "truncated": false,
+        });
+        let line = write_fetch_out(&path, &data).unwrap();
+        assert_eq!(line, format!("200 text/html 15 -> {path}"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "<html>ok</html>");
+    }
+
+    #[test]
+    fn fetch_out_marks_truncation_and_a_missing_content_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("body").display().to_string();
+        let data = json!({ "status": 502, "headers": {}, "body": "abc", "truncated": true });
+        let line = write_fetch_out(&path, &data).unwrap();
+        assert_eq!(line, format!("502 - 3 -> {path} truncated"));
+    }
+
+    #[test]
+    fn an_unwritable_fetch_out_path_is_a_write_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("missing-dir/page.html")
+            .display()
+            .to_string();
+        let data = json!({ "status": 200, "headers": {}, "body": "x", "truncated": false });
+        let err = write_fetch_out(&path, &data).unwrap_err();
+        assert!(
+            err.starts_with(&format!("cannot write {path:?}:")),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn fetch_without_out_renders_the_full_response() {
+        let call = build("fetch", &["https://example.com".to_owned()]).unwrap();
+        let data = json!({ "status": 200, "headers": {}, "body": "ok", "truncated": false });
+        assert_eq!(render(&call, Some(data.clone())).unwrap(), data.to_string());
     }
 
     #[test]

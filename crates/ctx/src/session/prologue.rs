@@ -41,12 +41,12 @@ ctx form <<'EOF'
                {\"id\": \"reason\", \"prompt\": \"Ticket ref?\", \"freeform\": true}]}
 EOF
 Answers print to stdout as JSON keyed by question id (a single question's simple answer prints raw); detach and polling work as with `ctx ask`.
-- `ctx notify [--level info|warn|error] <message>`: send the operator a status update.
+- `ctx notify [--level info|warn|error] [--id ID] <message>`: send the operator a status update; reuse the same opaque `--id` across updates so renderers can coalesce them into one line.
 - `ctx spawn --prompt TEXT [--agent NAME] [--engine ENGINE] [--model MODEL] [--effort EFFORT]`: start a child agent; prints its agent id, and when the child finishes its summary or failure arrives as a message. `--agent` applies a session agent definition as defaults; `--engine` is required when neither it nor a definition names one.
 - `ctx send <agent> <text>`: queue a message for another agent's next turn.
 - `ctx agents`: list this session's agents, one JSON object per line.
 - `ctx stop <agent>`: stop one of your descendant agents.
-- `ctx fetch <url> [--method M] [--header NAME:VALUE]... [--data @FILE|TEXT]`: HTTP request through the host, subject to the session's egress policy; a refused domain names the policy in its error.
+- `ctx fetch <url> [--method M] [--header NAME:VALUE]... [--data @FILE|TEXT] [--out PATH]`: HTTP request through the host, subject to the session's egress policy; a refused domain names the policy in its error. `--out PATH` writes the response body to a file and prints a one-line summary instead of the full response.
 - `ctx result [--file PATH]`: submit the session's final result; reads stdin without --file. Root agent only.
 - `ctx tool <name> --json '<args>'`: invoke a registered tool.
 - `ctx wait <id>... [--any | --all] [--timeout S]`: join your child agents, or poll detached asks and tool calls; ids may mix kinds. `--all` (the default) delivers every result together, `--any` the first one.";
