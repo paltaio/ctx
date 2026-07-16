@@ -46,10 +46,11 @@ Answers print to stdout as JSON keyed by question id (a single question's simple
 - `ctx send <agent> <text>`: queue a message for another agent's next turn.
 - `ctx agents`: list this session's agents, one JSON object per line.
 - `ctx stop <agent>`: stop one of your descendant agents.
-- `ctx fetch <url> [--method M] [--header NAME:VALUE]... [--data @FILE|TEXT] [--out PATH]`: HTTP request through the host, subject to the session's egress policy; a refused domain names the policy in its error. `--out PATH` writes the response body to a file and prints a one-line summary instead of the full response.
+- `ctx fetch <url> [--method M] [--header NAME:VALUE]... [--data TEXT] [--out PATH]`: HTTP request through the host, subject to the session's egress policy; a refused domain names the policy in its error. `--out PATH` writes the response body to a file and prints a one-line summary instead of the full response.
 - `ctx result [--file PATH]`: submit the session's final result; reads stdin without --file. Root agent only.
 - `ctx tool <name> --json '<args>'`: invoke a registered tool.
-- `ctx wait <id>... [--any | --all] [--timeout S]`: join your child agents, or poll detached asks and tool calls; ids may mix kinds. `--all` (the default) delivers every result together, `--any` the first one.";
+- `ctx wait <id>... [--any | --all] [--timeout S]`: join your child agents, or poll detached asks and tool calls; ids may mix kinds. `--all` (the default) delivers every result together, `--any` the first one.
+The argument slots `spawn --prompt`, `send <text>`, `tool --json`, and `fetch --data` expand a leading `@`: `@PATH` reads the file, `@-` reads stdin.";
 
 /// What a session-static prologue is built from: the session's
 /// configured caps and shared inputs, never any agent's remaining
