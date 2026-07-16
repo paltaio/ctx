@@ -34,6 +34,10 @@ use common_fake::{
     EXIT_OK, Rig, ScriptEngine, create_spec, decode, final_line, lines, rate_limit_line,
     session_line, sleep_line, spawn_spec, text_line, unix_now, usage_line, wait_state, wait_until,
 };
+#[path = "common/helper.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_helper;
+use common_helper::{call, request};
 
 fn rig_with(scripts: &[String], config: ManagerConfig) -> Rig {
     common_fake::rig_with(ScriptEngine::new(scripts), config, HarnessConfig::default())
@@ -2372,4 +2376,201 @@ async fn a_continuation_nudge_is_not_emitted_as_agent_input() {
         inputs(&events),
         vec![("a1".to_owned(), "fragile".to_owned())]
     );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one choreography drives the ask, notify, and multi-wait assertions"
+)]
+async fn a_form_notify_and_multi_wait_turn_persists_the_golden_stream() {
+    let rig = rig(&[
+        // Root: idles past the whole helper choreography, then ends
+        // quietly.
+        lines(&[
+            sleep_line(4000),
+            final_line("root done"),
+            EXIT_OK.to_owned(),
+        ]),
+        lines(&[
+            sleep_line(400),
+            final_line("errand one done"),
+            EXIT_OK.to_owned(),
+        ]),
+        lines(&[
+            sleep_line(400),
+            final_line("errand two done"),
+            EXIT_OK.to_owned(),
+        ]),
+    ]);
+    let (sid, socket, token) = rig.start(create_spec("orchestrate")).await;
+
+    let form = json!([
+        {
+            "id": "scope",
+            "prompt": "Which machines?",
+            "options": [{"label": "all"}, {"label": "linux-only"}],
+            "multi": true,
+            "allow_other": true,
+            "notes": true,
+        },
+        {"id": "reason", "prompt": "Ticket ref?", "freeform": true},
+    ]);
+    let ask = tokio::spawn(call(
+        socket.clone(),
+        request("ask", &token, json!({"questions": form})),
+    ));
+    let events = wait_until(&rig.store, &sid, |events| {
+        events.iter().any(|e| matches!(e, Event::QuestionAsked(_)))
+    })
+    .await;
+    let question_id = events
+        .iter()
+        .find_map(|e| match e {
+            Event::QuestionAsked(q) => Some(q.question_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    rig.harness
+        .answer_question(
+            &question_id,
+            json!({
+                "scope": {"selected": ["all"], "notes": "skip db-3"},
+                "reason": {"text": "OPS-441"},
+            }),
+        )
+        .await
+        .unwrap();
+    let response = ask.await.unwrap();
+    assert!(response["ok"].as_bool().unwrap(), "got {response}");
+
+    let response = call(
+        socket.clone(),
+        request(
+            "notify",
+            &token,
+            json!({"message": "3 of 5 patched", "id": "patch-progress"}),
+        ),
+    )
+    .await;
+    assert!(response["ok"].as_bool().unwrap(), "got {response}");
+
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("first errand"))
+        .await
+        .unwrap();
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("second errand"))
+        .await
+        .unwrap();
+    let notice_two = "Agent a2 completed: errand one done";
+    let notice_three = "Agent a3 completed: errand two done";
+    let response = call(
+        socket,
+        request("wait", &token, json!({"ids": ["a2", "a3"], "mode": "all"})),
+    )
+    .await;
+    assert!(response["ok"].as_bool().unwrap(), "got {response}");
+    assert_eq!(
+        response["data"],
+        json!({"results": {
+            "a2": {"notice": notice_two},
+            "a3": {"notice": notice_three},
+        }})
+    );
+
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let frames = rig.store.events_after(&sid, 0).unwrap();
+    let type_at = |wanted: &str| -> Vec<usize> {
+        frames
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.r#type == wanted)
+            .map(|(at, _)| at)
+            .collect()
+    };
+
+    // The ask persisted the validated form unflattened: the questions
+    // array beside the ids, with no flat prompt or options keys.
+    let asked_at = type_at("question.asked");
+    assert_eq!(asked_at.len(), 1);
+    assert_eq!(
+        frames[asked_at[0]].data,
+        json!({
+            "question_id": question_id,
+            "agent_id": "a1",
+            "questions": form,
+        })
+    );
+
+    // The notify event carries the agent-chosen id verbatim.
+    let notify_at = type_at("notify");
+    assert_eq!(notify_at.len(), 1);
+    assert_eq!(
+        frames[notify_at[0]].data,
+        json!({
+            "agent_id": "a1",
+            "level": "info",
+            "message": "3 of 5 patched",
+            "id": "patch-progress",
+        })
+    );
+
+    // The multi-wait rode one helper-op bracket: the started args carry
+    // the ids array plus the mode the caller sent, and the finished
+    // result is the delivered payload.
+    let started_at = type_at("tool.started");
+    assert_eq!(started_at.len(), 1);
+    let started = &frames[started_at[0]].data;
+    assert_eq!(started["agent_id"], "a1");
+    assert_eq!(started["tool"], "wait");
+    assert_eq!(started["args"], json!({"ids": ["a2", "a3"], "mode": "all"}));
+    let finished_at = type_at("tool.finished");
+    assert_eq!(finished_at.len(), 1);
+    let finished = &frames[finished_at[0]].data;
+    assert_eq!(finished["call_id"], started["call_id"]);
+    assert_eq!(finished["ok"], true);
+    assert_eq!(
+        finished["result"],
+        json!({"results": {
+            "a2": {"notice": notice_two},
+            "a3": {"notice": notice_three},
+        }})
+    );
+
+    // The stream orders the turn's helper story: the ask, the notify,
+    // then the wait bracket around the delivered notices.
+    assert!(asked_at[0] < notify_at[0]);
+    assert!(notify_at[0] < started_at[0]);
+    assert!(started_at[0] < finished_at[0]);
+
+    // Exactly once per child: the notice queues at its finish, inside the
+    // wait bracket, and the delivery consumed the queued copy, so no
+    // turn re-injects it at the boundary.
+    let events = decode(&frames);
+    for (child, notice) in [("a2", notice_two), ("a3", notice_three)] {
+        let finish_at = events
+            .iter()
+            .position(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == child))
+            .unwrap();
+        let queued: Vec<usize> = events
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                matches!(e, Event::AgentInput(i) if i.agent_id == "a1" && i.text == notice)
+            })
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(queued.len(), 1, "one queued copy of {notice:?}");
+        assert!(finish_at < queued[0]);
+        assert!(queued[0] < finished_at[0]);
+    }
+    let mut starts = turn_starts(&events);
+    starts.sort();
+    assert_eq!(
+        starts,
+        vec!["a1".to_owned(), "a2".to_owned(), "a3".to_owned()],
+        "one turn per agent; no delivery turn follows the consumed notices"
+    );
+    assert_eq!(rig.engine.specs().len(), 3);
 }
