@@ -53,7 +53,7 @@ pub enum CtxError {
     Profile(#[from] ProfileError),
     #[error(transparent)]
     Engine(#[from] EngineError),
-    #[error("answer failed")]
+    #[error(transparent)]
     Answer(#[from] AnswerError),
     #[error("blocking task failed")]
     Task,

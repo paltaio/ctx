@@ -699,7 +699,10 @@ fn parse_command(line: &str) -> Option<Command> {
     match value.get("op")?.as_str()? {
         "answer" => Some(Command::Answer {
             question_id: value.get("question_id")?.as_str()?.to_owned(),
-            answers: value.get("answer")?.clone(),
+            answers: value
+                .get("answers")
+                .or_else(|| value.get("answer").filter(|v| v.is_string()))?
+                .clone(),
         }),
         "send" => Some(Command::Send {
             text: value.get("text")?.as_str()?.to_owned(),
@@ -770,10 +773,13 @@ fn relay(plan: &Plan, out: &mpsc::UnboundedSender<String>, event: &Event) {
                 "agent_id": q.agent_id,
             }),
         ),
-        Event::Notify(n) => emit(
-            out,
-            &json!({"event": "notify", "level": n.level, "message": n.message}),
-        ),
+        Event::Notify(n) => {
+            let mut line = json!({"event": "notify", "level": n.level, "message": n.message});
+            if let Some(id) = &n.id {
+                line["id"] = json!(id);
+            }
+            emit(out, &line);
+        }
         Event::SessionState(s) => emit(
             out,
             &json!({"event": "session.state", "state": s.state, "reason": s.reason}),
@@ -1021,6 +1027,100 @@ mod tests {
         assert_eq!(value["event"], "question.expired");
         assert_eq!(value["question_id"], "q7");
         assert_eq!(value["agent_id"], "a1");
+    }
+
+    #[test]
+    fn relay_surfaces_the_question_form_without_flat_keys() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        relay(
+            &plan(workspace.path()),
+            &tx,
+            &Event::QuestionAsked(ctx::wire::QuestionAsked {
+                question_id: "q7".to_owned(),
+                agent_id: "a1".to_owned(),
+                questions: vec![ctx::wire::QuestionSpec {
+                    id: "scope".to_owned(),
+                    prompt: "deploy to staging too?".to_owned(),
+                    options: Some(vec![
+                        ctx::wire::QuestionOption {
+                            label: "yes".to_owned(),
+                            detail: None,
+                        },
+                        ctx::wire::QuestionOption {
+                            label: "no".to_owned(),
+                            detail: None,
+                        },
+                    ]),
+                    freeform: None,
+                    multi: None,
+                    allow_other: None,
+                    notes: None,
+                }],
+            }),
+        );
+        let value: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(value["event"], "question.asked");
+        assert_eq!(value["question_id"], "q7");
+        assert_eq!(value["questions"][0]["id"], "scope");
+        assert_eq!(value["questions"][0]["options"][1]["label"], "no");
+        assert!(value.get("prompt").is_none(), "no flat prompt: {value}");
+        assert!(value.get("options").is_none(), "no flat options: {value}");
+    }
+
+    #[test]
+    fn relay_carries_the_notify_id_only_when_the_event_does() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let notify = |id: Option<&str>| {
+            Event::Notify(ctx::wire::Notify {
+                agent_id: "a1".to_owned(),
+                level: "info".to_owned(),
+                message: "3 of 5 patched".to_owned(),
+                id: id.map(str::to_owned),
+            })
+        };
+        relay(
+            &plan(workspace.path()),
+            &tx,
+            &notify(Some("patch-progress")),
+        );
+        let value: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(value["event"], "notify");
+        assert_eq!(value["level"], "info");
+        assert_eq!(value["message"], "3 of 5 patched");
+        assert_eq!(value["id"], "patch-progress");
+
+        relay(&plan(workspace.path()), &tx, &notify(None));
+        let value: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert!(value.get("id").is_none(), "absent stays absent: {value}");
+    }
+
+    #[test]
+    fn an_answer_command_carrying_both_keys_uses_answers() {
+        let both = json!({
+            "op": "answer",
+            "question_id": "q7",
+            "answers": {"q": {"text": "from answers"}},
+            "answer": "from legacy",
+        });
+        assert_eq!(
+            parse_command(&both.to_string()),
+            Some(Command::Answer {
+                question_id: "q7".to_owned(),
+                answers: json!({"q": {"text": "from answers"}}),
+            })
+        );
+    }
+
+    #[test]
+    fn a_non_string_under_the_legacy_answer_key_does_not_parse() {
+        let object = json!({
+            "op": "answer",
+            "question_id": "q7",
+            "answer": {"q": {"text": "wrong key"}},
+        });
+        assert_eq!(parse_command(&object.to_string()), None);
     }
 
     /// A committed git repository holding a one-task ledger.
@@ -1434,6 +1534,84 @@ mod tests {
 
         submit(&lp.ctx, &sid, done(true)).await;
         assert_eq!(lp.handle.await.unwrap().unwrap(), EXIT_COMPLETE);
+    }
+
+    /// Ask args for a one-question option form with id `scope`.
+    fn option_form() -> Value {
+        json!({"questions": [{
+            "id": "scope",
+            "prompt": "deploy to staging too?",
+            "options": [{"label": "yes"}, {"label": "no"}],
+        }]})
+    }
+
+    #[tokio::test]
+    async fn a_stdin_answers_object_resolves_a_pending_form() {
+        let workspace = tempfile::tempdir().unwrap();
+        let script = lines(&[sleep_line(2000), final_line("done"), EXIT_OK.to_owned()]);
+        let mut lp = start(plan(workspace.path()), &[script]).await;
+        let started = next_event(&mut lp.output, "iteration.started").await;
+        let sid = started["session"].as_str().unwrap().to_owned();
+
+        let token = root_token(&lp.ctx, &sid).await;
+        let socket = lp.ctx.store().run_dir(&sid).unwrap().join("harness.sock");
+        let ask = tokio::spawn(call(socket, request("ask", &token, option_form())));
+        let question = next_event(&mut lp.output, "question.asked").await;
+        let qid = question["question_id"].as_str().unwrap();
+
+        lp.input
+            .send(
+                json!({
+                    "op": "answer",
+                    "question_id": qid,
+                    "answers": {"scope": {"selected": ["no"]}},
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let response = ask.await.unwrap();
+        assert_eq!(
+            response["data"]["answers"]["scope"]["selected"][0], "no",
+            "got {response}"
+        );
+
+        submit(&lp.ctx, &sid, done(true)).await;
+        assert_eq!(lp.handle.await.unwrap().unwrap(), EXIT_COMPLETE);
+    }
+
+    #[tokio::test]
+    async fn a_bare_string_against_an_option_form_warns_and_stays_pending() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut driver_plan = plan(workspace.path());
+        driver_plan.question_max_s = Some(Duration::from_secs(1));
+        let script = lines(&[sleep_line(10_000), final_line("done"), EXIT_OK.to_owned()]);
+        let mut lp = start(driver_plan, &[script]).await;
+        let started = next_event(&mut lp.output, "iteration.started").await;
+        let sid = started["session"].as_str().unwrap().to_owned();
+
+        let token = root_token(&lp.ctx, &sid).await;
+        let socket = lp.ctx.store().run_dir(&sid).unwrap().join("harness.sock");
+        let _ask = tokio::spawn(call(socket, request("ask", &token, option_form())));
+        let question = next_event(&mut lp.output, "question.asked").await;
+        let qid = question["question_id"].as_str().unwrap().to_owned();
+
+        // The shorthand only fits a single-freeform form; the host
+        // refuses it and the warn line carries the validation reason.
+        lp.input
+            .send(json!({"op": "answer", "question_id": qid, "answer": "zebra"}).to_string())
+            .unwrap();
+        let warned = next_event(&mut lp.output, "log").await;
+        assert_eq!(warned["level"], "warn");
+        assert_eq!(
+            warned["message"],
+            format!("answer {qid} failed: invalid answers: form is not a single freeform question")
+        );
+
+        // The question stayed pending, so its deadline keeps counting
+        // and lapses.
+        let last = next_event(&mut lp.output, "loop.finished").await;
+        assert_eq!(last["cause"], "question_timeout");
+        assert_eq!(lp.handle.await.unwrap().unwrap(), EXIT_BLOCKED);
     }
 
     #[tokio::test]
