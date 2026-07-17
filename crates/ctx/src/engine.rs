@@ -332,6 +332,41 @@ pub enum ExecSpec {
     HostTask,
 }
 
+/// An observe-only native-node lifecycle operation harvested from a
+/// turn's engine stream: an engine-decided spawn joining the session's
+/// agent tree, or its engine-reported end. Nodes are keyed by the
+/// engine's own identifier for them, scoped to the turn that reports
+/// them; the session layer maps each key to an ordinary session agent
+/// id, and closes every key still open when the turn's process exits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeOp {
+    /// A native node opened under the reporting agent.
+    Open {
+        key: String,
+        /// The engine-side key of the parent node; absent parents the
+        /// node under the reporting agent itself.
+        parent: Option<String>,
+        /// The engine's label for the node.
+        name: Option<String>,
+        /// The node's model, when the engine reports one.
+        model: Option<String>,
+        /// The workflow phase the node runs, where the engine
+        /// attributes phases.
+        phase_index: Option<u32>,
+        phase_title: Option<String>,
+    },
+    /// A native node reached an engine-reported end.
+    Close { key: String, end: NativeEnd },
+}
+
+/// How a native node ended, as classified from the engine stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeEnd {
+    Completed { message: Option<String> },
+    Failed { message: String },
+    Orphaned,
+}
+
 /// A stateful normalizer for one turn's engine output stream.
 ///
 /// The caller reads the engine process's stdout and stderr line by line,
@@ -402,6 +437,13 @@ pub trait TurnParser: Send {
     /// the turn process instead.
     fn interrupt(&mut self) -> bool {
         false
+    }
+
+    /// Native-node lifecycle operations harvested from the stream and
+    /// not yet taken; drained after every fed line. Empty for engines
+    /// whose multi-agent surface is off or absent.
+    fn take_native_ops(&mut self) -> Vec<NativeOp> {
+        Vec::new()
     }
 
     /// Frames the engine process must receive on stdin, each written

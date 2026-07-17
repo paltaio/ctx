@@ -20,13 +20,13 @@ use super::{
 };
 use crate::carry::{self, CarryFraming};
 use crate::engine::{
-    Engine, ExecSpec, RateLimitSignal, SessionFile, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
-    rfc3339_utc,
+    Engine, ExecSpec, NativeEnd, NativeOp, RateLimitSignal, SessionFile, TurnEnd, TurnOutcome,
+    TurnParser, TurnSpec, rfc3339_utc,
 };
 use crate::profiles;
 use crate::sandbox::ExecStream;
 use crate::server::EventHub;
-use crate::store::{AgentMeta, PendingRebind, RawTurn, SessionMeta, Store, StoreError};
+use crate::store::{AgentMeta, NativeMeta, PendingRebind, RawTurn, SessionMeta, Store, StoreError};
 use crate::waits::Waits;
 use crate::wire::{
     AgentCarry, AgentDefinition, AgentEngine, AgentFinished, AgentInput, AgentModel, AgentSource,
@@ -320,6 +320,12 @@ enum TurnMsg {
     },
     /// The engine acknowledged delivering a ladder step mid-turn.
     Steered { agent: String, turn: u32, step: u64 },
+    /// Native-node lifecycle operations harvested from the stream.
+    Native {
+        agent: String,
+        turn: u32,
+        ops: Vec<NativeOp>,
+    },
     /// The turn's process ended.
     Ended {
         agent: String,
@@ -459,11 +465,23 @@ struct Agent {
     /// a resolved join prints, and the text of the injection queued to
     /// the direct parent.
     notice: Option<String>,
+    /// The native-node descriptor of an observe-only entry; `None` for
+    /// every ctx-driven agent. A native entry never runs turns, takes
+    /// no injection, and sits outside cap accounting.
+    native: Option<NativeMeta>,
+    /// The still-open native nodes this agent's turn stream reported,
+    /// keyed by the engine-side node key. Drained into `orphaned`
+    /// closes when the turn's process exits.
+    native_open: HashMap<String, String>,
 }
 
 impl Agent {
     fn live(&self) -> bool {
         self.finished.is_none()
+    }
+
+    fn is_native(&self) -> bool {
+        self.native.is_some()
     }
 
     /// Cancels the running turn out from under the agent, if any. The
@@ -496,6 +514,12 @@ fn turn_cap(agent: &Agent, caps: &Caps) -> Option<u32> {
         (Some(own), Some(session)) => Some(own.min(session)),
         (own, session) => own.or(session),
     }
+}
+
+/// The numeric part of an `a<n>` agent id; ids sort in creation order
+/// by it.
+fn agent_number(id: &str) -> u64 {
+    id.get(1..).and_then(|n| n.parse().ok()).unwrap_or(u64::MAX)
 }
 
 /// The terminal notice for a finished agent: names the agent and its
@@ -1029,6 +1053,21 @@ async fn forward_line(
     {
         return Err(None);
     }
+    // Node opens precede the line's events, so nothing referencing a
+    // node can outrun its `agent.started`.
+    let ops = parser.take_native_ops();
+    if !ops.is_empty()
+        && tx
+            .send(TurnMsg::Native {
+                agent: agent.to_owned(),
+                turn,
+                ops,
+            })
+            .await
+            .is_err()
+    {
+        return Err(None);
+    }
     if !events.is_empty()
         && tx
             .send(TurnMsg::Line {
@@ -1388,6 +1427,8 @@ impl SessionTask {
             rebind: None,
             finished: None,
             notice: None,
+            native: None,
+            native_open: HashMap::new(),
         };
         self.agents.insert(ROOT_AGENT.to_owned(), agent);
         self.emit(Event::AgentStarted(AgentStarted {
@@ -1422,6 +1463,10 @@ impl SessionTask {
     /// accounting, and their pending engine rebind re-armed (a rebind
     /// whose engine is no longer registered drops with a `log` warning);
     /// queues and pending waits from the previous process are gone.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one pass over the stored agent table; splitting scatters it"
+    )]
     async fn adopt(&mut self, meta: &SessionMeta, engines: &HashMap<String, Arc<dyn Engine>>) {
         let mut highest = 1;
         let mut dropped: Vec<(String, String)> = Vec::new();
@@ -1447,14 +1492,16 @@ impl SessionTask {
             if let Ok(n) = id[1..].parse::<u32>() {
                 highest = highest.max(n);
             }
-            let token = if stored.status.is_none() {
+            // Native nodes are observe-only: no helper token and no
+            // ladder, ever.
+            let token = if stored.status.is_none() && stored.native.is_none() {
                 self.tokens.mint(&self.sid, id)
             } else {
                 String::new()
             };
             // The ladder re-arms from scratch, like the death counter: its
             // in-flight state did not survive the previous process.
-            let ladder = if stored.status.is_none() {
+            let ladder = if stored.status.is_none() && stored.native.is_none() {
                 self.build_ladder(engine.as_ref(), &stored.model)
             } else {
                 None
@@ -1495,11 +1542,21 @@ impl SessionTask {
                     rebind,
                     finished: stored.status,
                     notice: None,
+                    native: stored.native.clone(),
+                    native_open: HashMap::new(),
                 },
             );
         }
         self.next_agent = highest;
-        self.total_spawns = u32::try_from(self.agents.len().saturating_sub(1)).unwrap_or(u32::MAX);
+        // Native nodes never consumed a spawn slot.
+        self.total_spawns = u32::try_from(
+            self.agents
+                .values()
+                .filter(|a| !a.is_native())
+                .count()
+                .saturating_sub(1),
+        )
+        .unwrap_or(u32::MAX);
         for (agent, engine) in dropped {
             self.emit(Event::Log(Log {
                 level: "warn".to_owned(),
@@ -1509,6 +1566,20 @@ impl SessionTask {
                 ),
             }))
             .await;
+        }
+        // A native node still open in the rebuilt tree closes orphaned:
+        // its engine process died with the previous daemon, and nothing
+        // re-attaches.
+        let mut survivors: Vec<String> = self
+            .agents
+            .iter()
+            .filter(|(_, a)| a.is_native() && a.finished.is_none())
+            .map(|(id, _)| id.clone())
+            .collect();
+        survivors.sort_by_key(|id| agent_number(id));
+        for id in survivors {
+            self.finish_agent(&id, AgentStatus::Orphaned, None, false)
+                .await;
         }
     }
 
@@ -1799,6 +1870,11 @@ impl SessionTask {
                 agent: target.to_owned(),
             });
         };
+        if entry.is_native() {
+            return Err(SessionError::ObserveOnly {
+                agent: target.to_owned(),
+            });
+        }
         // An engine naming the target's effective engine - the pending
         // rebind's target when one exists, the actual engine otherwise -
         // is not a switch: the send reduces to plain model handling. Any
@@ -2192,7 +2268,12 @@ impl SessionTask {
                 max: caps.max_depth,
             });
         }
-        let live = self.agents.values().filter(|a| a.live()).count();
+        // Native nodes sit outside cap accounting.
+        let live = self
+            .agents
+            .values()
+            .filter(|a| a.live() && !a.is_native())
+            .count();
         if live >= caps.max_live_agents as usize {
             return Err(SessionError::LiveAgentsExceeded {
                 max: caps.max_live_agents,
@@ -2254,6 +2335,8 @@ impl SessionTask {
             rebind: None,
             finished: None,
             notice: None,
+            native: None,
+            native_open: HashMap::new(),
         };
         self.agents.insert(id.clone(), agent);
         self.emit(Event::AgentStarted(AgentStarted {
@@ -2282,6 +2365,183 @@ impl SessionTask {
         Ok(id)
     }
 
+    /// Applies the native-node lifecycle operations one stream line
+    /// reported, in stream order.
+    async fn handle_native_ops(&mut self, reporter: &str, ops: Vec<NativeOp>) {
+        if !self.agents.get(reporter).is_some_and(Agent::live) {
+            return;
+        }
+        for op in ops {
+            match op {
+                NativeOp::Open {
+                    key,
+                    parent,
+                    name,
+                    model,
+                    phase_index,
+                    phase_title,
+                } => {
+                    self.open_native_node(
+                        reporter,
+                        key,
+                        parent.as_deref(),
+                        NativeMeta {
+                            name,
+                            phase_index,
+                            phase_title,
+                        },
+                        model,
+                    )
+                    .await;
+                }
+                NativeOp::Close { key, end } => {
+                    self.close_native_node(reporter, &key, end).await;
+                }
+            }
+        }
+    }
+
+    /// Opens an observe-only native node under the reporting agent, or
+    /// under one of its still-open nodes when a parent key names it.
+    /// The node gets an ordinary session agent id, one level below its
+    /// parent, but no cap consumes a slot or blocks the open: the
+    /// engine alone decides these spawns.
+    async fn open_native_node(
+        &mut self,
+        reporter: &str,
+        key: String,
+        parent_key: Option<&str>,
+        native: NativeMeta,
+        model: Option<String>,
+    ) {
+        let (engine, engine_name, parent) = {
+            let Some(rep) = self.agents.get(reporter) else {
+                return;
+            };
+            if rep.native_open.contains_key(&key) {
+                tracing::debug!(sid = %self.sid, agent = reporter, key, "native node already open");
+                return;
+            }
+            let parent = match parent_key.map(|key| rep.native_open.get(key)) {
+                Some(Some(id)) => id.clone(),
+                Some(None) => {
+                    tracing::warn!(
+                        sid = %self.sid, agent = reporter, parent_key,
+                        "native parent key is not open; parenting under the reporting agent"
+                    );
+                    reporter.to_owned()
+                }
+                None => reporter.to_owned(),
+            };
+            (Arc::clone(&rep.engine), rep.engine_name.clone(), parent)
+        };
+        let depth = self.agents.get(&parent).map_or(0, |p| p.depth) + 1;
+        self.next_agent += 1;
+        let id = format!("a{}", self.next_agent);
+        self.agents.insert(
+            id.clone(),
+            Agent {
+                parent: Some(parent.clone()),
+                depth,
+                engine,
+                engine_name: engine_name.clone(),
+                model: model.clone().unwrap_or_default(),
+                effort: None,
+                definition: None,
+                tools: None,
+                max_turns: None,
+                system_prompt_extra: None,
+                token: String::new(),
+                engine_sessions: BTreeMap::new(),
+                engine_marks: BTreeMap::new(),
+                carry_dirty: false,
+                queue: VecDeque::new(),
+                turn: None,
+                running: None,
+                ctl: None,
+                turns_used: 0,
+                spent_usd: 0.0,
+                deaths: 0,
+                rate_waited_s: 0,
+                retry: None,
+                turn_resumed: false,
+                last_raw: None,
+                last_text: None,
+                ladder: None,
+                ladder_stale: false,
+                rebind: None,
+                finished: None,
+                notice: None,
+                native: Some(native.clone()),
+                native_open: HashMap::new(),
+            },
+        );
+        if let Some(rep) = self.agents.get_mut(reporter) {
+            rep.native_open.insert(key, id.clone());
+        }
+        self.emit(Event::AgentStarted(AgentStarted {
+            agent_id: id,
+            parent_id: Some(parent),
+            engine: engine_name,
+            source: AgentSource::Native,
+            model,
+            name: native.name,
+            depth,
+            definition: None,
+            phase_index: native.phase_index,
+            phase_title: native.phase_title,
+        }))
+        .await;
+        self.sync_meta().await;
+    }
+
+    /// Closes a native node at its engine-reported end. A key that is
+    /// not open drops: the node already closed, and a later report for
+    /// the same engine-side work opens a fresh node.
+    async fn close_native_node(&mut self, reporter: &str, key: &str, end: NativeEnd) {
+        let Some(id) = self
+            .agents
+            .get_mut(reporter)
+            .and_then(|a| a.native_open.remove(key))
+        else {
+            return;
+        };
+        let (status, message) = match end {
+            NativeEnd::Completed { message } => (AgentStatus::Completed, message),
+            NativeEnd::Failed { message } => (AgentStatus::Failed, Some(message)),
+            NativeEnd::Orphaned => (AgentStatus::Orphaned, None),
+        };
+        self.finish_agent(&id, status, message, false).await;
+    }
+
+    /// Closes every still-open native node the agent's stream reported:
+    /// the reporting process is gone, and a node never outlives it.
+    async fn orphan_native_nodes(&mut self, reporter: &str) {
+        let mut open: Vec<String> = match self.agents.get_mut(reporter) {
+            Some(agent) => agent.native_open.drain().map(|(_, id)| id).collect(),
+            None => return,
+        };
+        open.sort_by_key(|id| agent_number(id));
+        for id in open {
+            self.finish_agent(&id, AgentStatus::Orphaned, None, false)
+                .await;
+        }
+    }
+
+    /// Session teardown: every open native node closes orphaned, its
+    /// reporting process ending with the session's turns.
+    async fn orphan_all_native_nodes(&mut self) {
+        let reporters: Vec<String> = self
+            .agents
+            .iter()
+            .filter(|(_, a)| !a.native_open.is_empty())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for reporter in reporters {
+            self.orphan_native_nodes(&reporter).await;
+        }
+    }
+
     async fn handle_kill(&mut self, reason: Option<String>) -> Result<(), SessionError> {
         if self.state == SessionState::Killed {
             return Ok(());
@@ -2289,6 +2549,9 @@ impl SessionTask {
         let reason = reason.as_deref().unwrap_or("killed by caller");
         self.cancel_all_turns();
         self.pendings.clear();
+        // The kill ends every reporting process, so open native nodes
+        // close orphaned, never killed.
+        self.orphan_all_native_nodes().await;
         let live: Vec<String> = self
             .agents
             .iter()
@@ -2329,8 +2592,13 @@ impl SessionTask {
     async fn handle_interrupt(&mut self, agent: Option<&str>) -> Result<(), SessionError> {
         self.guard_killed()?;
         if let Some(target) = agent {
-            if !self.agents.contains_key(target) {
+            let Some(entry) = self.agents.get(target) else {
                 return Err(SessionError::AgentNotFound {
+                    agent: target.to_owned(),
+                });
+            };
+            if entry.is_native() {
+                return Err(SessionError::ObserveOnly {
                     agent: target.to_owned(),
                 });
             }
@@ -2535,6 +2803,10 @@ impl SessionTask {
             .unwrap_or_default()
             .max_result_retries;
         if self.invalid_submits >= max {
+            // Failing the root abandons its turn, so the turn task's end
+            // report drops at the stale-turn guard and never orphans the
+            // nodes it opened; orphan them here first.
+            self.orphan_native_nodes(ROOT_AGENT).await;
             self.finish_agent(
                 ROOT_AGENT,
                 AgentStatus::Failed,
@@ -2869,14 +3141,19 @@ impl SessionTask {
             })
             .collect();
         // Spawn order: ids are "a<n>", so numeric order is creation order.
-        agents.sort_by_key(|a| a.id[1..].parse::<u64>().unwrap_or(u64::MAX));
+        agents.sort_by_key(|a| agent_number(&a.id));
         agents
     }
 
     async fn handle_stop(&mut self, caller: &str, target: &str) -> Result<(), SessionError> {
         self.guard_killed()?;
-        if !self.agents.contains_key(target) {
+        let Some(entry) = self.agents.get(target) else {
             return Err(SessionError::AgentNotFound {
+                agent: target.to_owned(),
+            });
+        };
+        if entry.is_native() {
+            return Err(SessionError::ObserveOnly {
                 agent: target.to_owned(),
             });
         }
@@ -2903,6 +3180,10 @@ impl SessionTask {
             notify,
         )
         .await;
+        // The stop cancelled the target's turn out from under it, so its
+        // end report never lands; the process's open native nodes close
+        // here instead.
+        self.orphan_native_nodes(target).await;
         self.pump().await;
         self.recompute("agent stopped").await;
         Ok(())
@@ -2915,8 +3196,13 @@ impl SessionTask {
     /// [`SessionTask::handle_consume_notice`] at payload delivery.
     fn handle_join(&mut self, caller: &str, target: &str) -> Result<AgentJoin, SessionError> {
         self.guard_killed()?;
-        if !self.agents.contains_key(target) {
+        let Some(entry) = self.agents.get(target) else {
             return Err(SessionError::AgentNotFound {
+                agent: target.to_owned(),
+            });
+        };
+        if entry.is_native() {
+            return Err(SessionError::ObserveOnly {
                 agent: target.to_owned(),
             });
         }
@@ -3025,6 +3311,7 @@ impl SessionTask {
             | TurnMsg::Session { agent, turn, .. }
             | TurnMsg::Occupancy { agent, turn, .. }
             | TurnMsg::Steered { agent, turn, .. }
+            | TurnMsg::Native { agent, turn, .. }
             | TurnMsg::Ended { agent, turn, .. } => {
                 if self.agents.get(agent).is_none_or(|a| a.turn != Some(*turn)) {
                     return;
@@ -3082,6 +3369,9 @@ impl SessionTask {
                 {
                     ladder.pending_turn_step = None;
                 }
+            }
+            TurnMsg::Native { agent, ops, .. } => {
+                self.handle_native_ops(&agent, ops).await;
             }
             TurnMsg::Ended { agent, ended, .. } => {
                 self.on_turn_ended(&agent, ended).await;
@@ -3613,6 +3903,11 @@ impl SessionTask {
         let backstop = self.settle_backstop(id);
         self.emit_turn_end_usage(id).await;
         self.flush_undelivered_step(id).await;
+        // Native nodes never outlive the process whose stream reported
+        // them: whatever this turn left open closes orphaned before the
+        // end is classified, so completion and quietness never see a
+        // live node.
+        self.orphan_native_nodes(id).await;
         match ended {
             TurnEnded::Cancelled => {
                 if backstop {
@@ -4302,8 +4597,13 @@ impl SessionTask {
             let Some(agent) = self.agents.get(id) else {
                 return;
             };
-            let live = u32::try_from(self.agents.values().filter(|a| a.live()).count())
-                .unwrap_or(u32::MAX);
+            let live = u32::try_from(
+                self.agents
+                    .values()
+                    .filter(|a| a.live() && !a.is_native())
+                    .count(),
+            )
+            .unwrap_or(u32::MAX);
             prologue::build(&prologue::PrologueInput {
                 engines: self
                     .meta
@@ -4575,10 +4875,12 @@ impl SessionTask {
     /// Whether nothing keeps the session open: no live descendants, no
     /// pending waits for any agent, no queued injections anywhere.
     fn quiet(&self) -> bool {
+        // A live native node never holds quietness open: it closes with
+        // the process that reported it.
         let descendants_done = self
             .agents
             .iter()
-            .all(|(id, a)| id == ROOT_AGENT || !a.live());
+            .all(|(id, a)| id == ROOT_AGENT || !a.live() || a.is_native());
         let queues_empty = self.agents.values().all(|a| a.queue.is_empty());
         descendants_done && queues_empty && self.pendings.is_empty()
     }
@@ -4587,6 +4889,9 @@ impl SessionTask {
     /// agent finishes, and the armed text (or the root's last message)
     /// becomes the result.
     async fn complete(&mut self, armed: ArmedResult, reason: &str) {
+        // The teardown ends every reporting process, so open native
+        // nodes close orphaned, never killed.
+        self.orphan_all_native_nodes().await;
         let descendants: Vec<String> = self
             .agents
             .iter()
@@ -4687,6 +4992,11 @@ impl SessionTask {
     /// cap-exceeded, or orphaned) discards the message with a `log`
     /// event, so a dead branch can never wedge the session.
     async fn inject(&mut self, id: &str, message: String) {
+        // A native node takes no injection: the engine delivers into its
+        // conversation itself.
+        if self.agents.get(id).is_some_and(Agent::is_native) {
+            return;
+        }
         match self.agents.get(id).map(|a| a.finished) {
             None => return,
             Some(Some(AgentStatus::Killed | AgentStatus::CapExceeded | AgentStatus::Orphaned)) => {
@@ -4867,6 +5177,7 @@ impl SessionTask {
                         }),
                         turns_used: a.turns_used,
                         spent_usd: a.spent_usd,
+                        native: a.native.clone(),
                     },
                 )
             })

@@ -128,6 +128,28 @@ pub struct AgentMeta {
     /// restored on adoption so the cap survives a daemon restart.
     #[serde(default)]
     pub spent_usd: f64,
+    /// The native-node descriptor, present exactly on observe-only rows
+    /// whose `agent.started` carried source `native`. A row still open
+    /// here at adoption closes `orphaned`: its engine process died with
+    /// the previous daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<NativeMeta>,
+}
+
+/// What an observe-only native node carries beyond an ordinary agent
+/// row; the row's `engine` and `model` name the engine whose stream
+/// reported it and the model it reported, empty when none was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeMeta {
+    /// The engine's label for the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The workflow phase the node runs, where the engine attributes
+    /// phases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_title: Option<String>,
 }
 
 /// An agent row's pending engine rebind: the target engine and the model
@@ -185,6 +207,8 @@ struct AgentMetaCompat {
     turns_used: u32,
     #[serde(default)]
     spent_usd: f64,
+    #[serde(default)]
+    native: Option<NativeMeta>,
 }
 
 impl From<AgentMetaCompat> for AgentMeta {
@@ -210,6 +234,7 @@ impl From<AgentMetaCompat> for AgentMeta {
             pending_rebind: raw.pending_rebind,
             turns_used: raw.turns_used,
             spent_usd: raw.spent_usd,
+            native: raw.native,
         }
     }
 }

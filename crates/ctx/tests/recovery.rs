@@ -59,6 +59,7 @@ fn stored_meta(state: SessionState, engine_session: Option<&str>) -> SessionMeta
                 pending_rebind: None,
                 turns_used: 0,
                 spent_usd: 0.0,
+                native: None,
             },
         )]),
         pins: BTreeMap::new(),

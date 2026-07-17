@@ -18,6 +18,13 @@
 //!   the turn as rate limited.
 //! - `{"lost_session": true}` flags the resumed engine session as gone
 //!   engine-side.
+//! - `{"native_open": {"key": "<k>", "parent": "<k>"?, "name": "<text>"?,
+//!   "model": "<id>"?, "phase_index": <n>?, "phase_title": "<text>"?}}`
+//!   opens a native node under the turn's agent (or under the node
+//!   keyed `parent`).
+//! - `{"native_close": {"key": "<k>", "status": "completed" | "failed" |
+//!   "orphaned", "message": "<text>"?}}` closes a native node; `failed`
+//!   requires a message.
 //!
 //! Anything else - unknown event types, unknown records, unparseable
 //! lines - degrades to a `log` event and never fails the turn.
@@ -42,8 +49,8 @@ use serde_json::Value;
 
 use super::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx,
-    LoginFlow, LoginPromptDetail, ModelInfo, Profile, Sandbox, TurnOutcome, TurnParser, TurnSpec,
-    UsageInfo, degraded, remove_credentials_file,
+    LoginFlow, LoginPromptDetail, ModelInfo, NativeEnd, NativeOp, Profile, Sandbox, TurnOutcome,
+    TurnParser, TurnSpec, UsageInfo, degraded, remove_credentials_file,
 };
 use crate::wire::Event;
 
@@ -215,11 +222,50 @@ impl Engine for FakeEngine {
     }
 }
 
+/// The open op a `native_open` record carries; `None` when the record
+/// is malformed.
+fn native_open(open: &Value) -> Option<NativeOp> {
+    let key = open.get("key").and_then(Value::as_str)?;
+    let text = |field: &str| open.get(field).and_then(Value::as_str).map(str::to_owned);
+    Some(NativeOp::Open {
+        key: key.to_owned(),
+        parent: text("parent"),
+        name: text("name"),
+        model: text("model"),
+        phase_index: open
+            .get("phase_index")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok()),
+        phase_title: text("phase_title"),
+    })
+}
+
+/// The close op a `native_close` record carries; `None` when the record
+/// is malformed, `failed` without a message included.
+fn native_close(close: &Value) -> Option<NativeOp> {
+    let key = close.get("key").and_then(Value::as_str)?;
+    let message = close
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let end = match close.get("status").and_then(Value::as_str) {
+        Some("completed") => NativeEnd::Completed { message },
+        Some("failed") => NativeEnd::Failed { message: message? },
+        Some("orphaned") => NativeEnd::Orphaned,
+        _ => return None,
+    };
+    Some(NativeOp::Close {
+        key: key.to_owned(),
+        end,
+    })
+}
+
 /// The fake stream normalizer; one per turn.
 #[derive(Debug, Default)]
 pub struct FakeParser {
     outcome: TurnOutcome,
     occupancy: Option<u64>,
+    native_ops: Vec<NativeOp>,
 }
 
 impl TurnParser for FakeParser {
@@ -278,6 +324,24 @@ impl TurnParser for FakeParser {
                 None => vec![degraded(line)],
             };
         }
+        if let Some(open) = record.get("native_open") {
+            return match native_open(open) {
+                Some(op) => {
+                    self.native_ops.push(op);
+                    Vec::new()
+                }
+                None => vec![degraded(line)],
+            };
+        }
+        if let Some(close) = record.get("native_close") {
+            return match native_close(close) {
+                Some(op) => {
+                    self.native_ops.push(op);
+                    Vec::new()
+                }
+                None => vec![degraded(line)],
+            };
+        }
         if let Some(signal) = record.get("rate_limit") {
             self.outcome.rate_limit = Some(super::RateLimitSignal {
                 reset_unix: signal.get("reset_unix").and_then(Value::as_i64),
@@ -298,6 +362,10 @@ impl TurnParser for FakeParser {
 
     fn occupancy(&self) -> Option<u64> {
         self.occupancy
+    }
+
+    fn take_native_ops(&mut self) -> Vec<NativeOp> {
+        std::mem::take(&mut self.native_ops)
     }
 
     fn finish(self: Box<Self>) -> TurnOutcome {

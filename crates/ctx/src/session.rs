@@ -79,6 +79,8 @@ pub enum SessionError {
     AgentFinished { agent: String },
     #[error("agent {agent} is not a descendant of the caller")]
     NotDescendant { agent: String },
+    #[error("agent {agent} is an observe-only native node")]
+    ObserveOnly { agent: String },
     #[error("spawn would exceed max depth {max}")]
     DepthExceeded { max: u32 },
     #[error("spawn would exceed max live agents {max}")]
@@ -152,6 +154,7 @@ impl SessionError {
             | Self::InvalidAgents { .. }
             | Self::EngineUnnamed
             | Self::RebindInvalid { .. }
+            | Self::ObserveOnly { .. }
             | Self::ToolsUnsupported { .. }
             | Self::ResultInvalid { .. }
             | Self::EngineNotInSession { .. }

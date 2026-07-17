@@ -476,6 +476,7 @@ async fn adoption_restores_the_definition_fields_for_later_execs() {
         pending_rebind: None,
         turns_used: u32::from(definition.is_some()),
         spent_usd: 0.0,
+        native: None,
     };
     let meta = SessionMeta {
         config: create_spec("adopted"),

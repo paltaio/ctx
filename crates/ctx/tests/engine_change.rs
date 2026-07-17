@@ -70,6 +70,7 @@ fn stored_meta(pending: Option<(&str, &str)>) -> SessionMeta {
                 }),
                 turns_used: 0,
                 spent_usd: 0.0,
+                native: None,
             },
         )]),
         pins: BTreeMap::new(),

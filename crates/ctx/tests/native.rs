@@ -1,0 +1,467 @@
+//! Observe-only native nodes in the agent tree: open/close lifecycles
+//! reported by the turn stream, cap exclusion, orphan-on-exit, adoption
+//! orphaning, and the observe-only rejections on every driving surface.
+
+#![expect(clippy::unwrap_used, clippy::panic, reason = "tests fail loudly")]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use ctx::server::EventHub;
+use ctx::session::{LocalProcessRunner, ManagerConfig, SessionError, SessionManager};
+use ctx::store::{AgentMeta, FsStore, NativeMeta, SessionMeta, Store};
+use ctx::wire::{AgentFinished, AgentSource, AgentStarted, AgentStatus, Caps, Event, SessionState};
+use serde_json::{Value, json};
+
+#[path = "common/fake.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_fake;
+#[path = "common/helper.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_helper;
+
+use common_fake::{
+    EXIT_OK, Rig, create_spec, final_line, lines, long_turn, rig, sleep_line, spawn_spec,
+    wait_state, wait_until,
+};
+use common_helper::{call, request};
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "call sites hand over fresh json! values"
+)]
+fn native_open(fields: Value) -> String {
+    json!({ "native_open": fields }).to_string()
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "call sites hand over fresh json! values"
+)]
+fn native_close(fields: Value) -> String {
+    json!({ "native_close": fields }).to_string()
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "builds the Option-typed caps field"
+)]
+fn caps(f: impl FnOnce(&mut Caps)) -> Option<Caps> {
+    let mut caps = Caps::default();
+    f(&mut caps);
+    Some(caps)
+}
+
+fn started<'a>(events: &'a [Event], id: &str) -> &'a AgentStarted {
+    events
+        .iter()
+        .find_map(|e| match e {
+            Event::AgentStarted(s) if s.agent_id == id => Some(s),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no agent.started for {id}: {events:#?}"))
+}
+
+fn finished<'a>(events: &'a [Event], id: &str) -> &'a AgentFinished {
+    events
+        .iter()
+        .find_map(|e| match e {
+            Event::AgentFinished(f) if f.agent_id == id => Some(f),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no agent.finished for {id}: {events:#?}"))
+}
+
+async fn wait_started(rig: &Rig, sid: &str, id: &str) -> Vec<Event> {
+    wait_until(&rig.store, sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentStarted(s) if s.agent_id == id))
+    })
+    .await
+}
+
+#[tokio::test]
+async fn native_nodes_open_and_close_with_reported_statuses() {
+    let rig = rig(&[lines(&[
+        native_open(json!({"key": "w1", "name": "research-run", "model": "m-x"})),
+        native_open(
+            json!({"key": "w1.1", "parent": "w1", "phase_index": 1, "phase_title": "Explore"}),
+        ),
+        native_close(json!({"key": "w1.1", "status": "completed", "message": "explored"})),
+        native_close(json!({"key": "w1", "status": "failed", "message": "run aborted"})),
+        final_line("done"),
+        EXIT_OK.to_owned(),
+    ])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("observe"))
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let run = started(&events, "a2");
+    assert_eq!(run.source, AgentSource::Native);
+    assert_eq!(run.parent_id.as_deref(), Some("a1"));
+    assert_eq!(run.depth, 1);
+    assert_eq!(run.engine, "fake");
+    assert_eq!(run.name.as_deref(), Some("research-run"));
+    assert_eq!(run.model.as_deref(), Some("m-x"));
+    let child = started(&events, "a3");
+    assert_eq!(child.source, AgentSource::Native);
+    assert_eq!(child.parent_id.as_deref(), Some("a2"));
+    assert_eq!(child.depth, 2);
+    assert_eq!(child.model, None);
+    assert_eq!(child.phase_index, Some(1));
+    assert_eq!(child.phase_title.as_deref(), Some("Explore"));
+
+    let child_end = finished(&events, "a3");
+    assert_eq!(child_end.status, AgentStatus::Completed);
+    assert_eq!(child_end.message.as_deref(), Some("explored"));
+    let run_end = finished(&events, "a2");
+    assert_eq!(run_end.status, AgentStatus::Failed);
+    assert_eq!(run_end.message.as_deref(), Some("run aborted"));
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::AgentFinished(f) if f.status == AgentStatus::Orphaned)),
+        "both nodes closed by report, none orphaned"
+    );
+    // Observe-only: node closes queue nothing toward the reporter.
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::AgentInput(i) if i.agent_id != "a1")),
+        "got {events:#?}"
+    );
+
+    // The nodes ride the meta agent table like any agent.
+    let meta = rig.store.read_meta(&sid).unwrap();
+    let run_row = &meta.agents["a2"];
+    assert_eq!(
+        run_row.native.as_ref().unwrap().name.as_deref(),
+        Some("research-run")
+    );
+    assert_eq!(run_row.status, Some(AgentStatus::Failed));
+    assert_eq!(run_row.model, "m-x");
+    let child_row = &meta.agents["a3"];
+    assert_eq!(child_row.parent_id.as_deref(), Some("a2"));
+    assert_eq!(child_row.native.as_ref().unwrap().phase_index, Some(1));
+    assert_eq!(child_row.status, Some(AgentStatus::Completed));
+
+    // And they list.
+    let agents = rig.manager.list_agents(&sid).await.unwrap();
+    let row = |id: &str| agents.iter().find(|a| a.id == id).unwrap();
+    assert_eq!(row("a2").state, "failed");
+    assert_eq!(row("a2").parent.as_deref(), Some("a1"));
+    assert_eq!(row("a3").state, "completed");
+}
+
+#[tokio::test]
+async fn native_nodes_bypass_every_spawn_cap() {
+    let mut spec = create_spec("capped");
+    spec.caps = caps(|c| {
+        c.max_depth = 1;
+        c.max_live_agents = 1;
+        c.max_total_spawns = 0;
+    });
+    let rig = rig(&[lines(&[
+        native_open(json!({"key": "n1"})),
+        native_open(json!({"key": "n2", "parent": "n1"})),
+        sleep_line(1500),
+        native_close(json!({"key": "n2", "status": "completed"})),
+        native_close(json!({"key": "n1", "status": "completed"})),
+        EXIT_OK.to_owned(),
+    ])]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    let events = wait_started(&rig, &sid, "a3").await;
+    // The session sits at every cap, yet both nodes opened; the nested
+    // one sits past max_depth.
+    assert_eq!(started(&events, "a2").depth, 1);
+    assert_eq!(started(&events, "a3").depth, 2);
+
+    // The caps still bind ctx spawns: the root alone fills the live
+    // slots, the open nodes counting for nothing.
+    let err = rig
+        .manager
+        .spawn_agent(&sid, "a1", spawn_spec("one ctx child"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SessionError::LiveAgentsExceeded { max: 1 }),
+        "got {err:?}"
+    );
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::AgentFinished(f) if f.status == AgentStatus::CapExceeded)),
+        "no cap attaches to a native node"
+    );
+}
+
+#[tokio::test]
+async fn native_nodes_consume_no_live_agent_slot() {
+    let mut spec = create_spec("busy");
+    spec.caps = caps(|c| c.max_live_agents = 2);
+    let rig = rig(&[
+        lines(&[
+            native_open(json!({"key": "n1"})),
+            sleep_line(2000),
+            EXIT_OK.to_owned(),
+        ]),
+        long_turn(),
+    ]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_started(&rig, &sid, "a2").await;
+
+    // With the open node counted, the second live slot would be gone.
+    let id = rig
+        .manager
+        .spawn_agent(&sid, "a1", spawn_spec("ctx child"))
+        .await
+        .unwrap();
+    assert_eq!(id, "a3");
+}
+
+#[tokio::test]
+async fn completion_orphans_a_native_node_left_open() {
+    let rig = rig(&[lines(&[
+        native_open(json!({"key": "n1", "name": "background"})),
+        final_line("done"),
+        EXIT_OK.to_owned(),
+    ])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("finish over it"))
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    // The open node never held completion; it closed orphaned with the
+    // turn's process.
+    assert_eq!(finished(&events, "a2").status, AgentStatus::Orphaned);
+    assert_eq!(finished(&events, "a1").status, AgentStatus::Completed);
+    let meta = rig.store.read_meta(&sid).unwrap();
+    assert_eq!(meta.agents["a2"].status, Some(AgentStatus::Orphaned));
+    assert_eq!(meta.state, SessionState::Completed);
+}
+
+#[tokio::test]
+async fn exhausted_result_retries_orphan_open_native_nodes() {
+    let mut spec = create_spec("hopeless");
+    spec.result_schema = Some(json!({
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}},
+        "required": ["ok"],
+        "additionalProperties": false,
+    }));
+    spec.caps = caps(|c| c.max_result_retries = 1);
+    let rig = rig(&[lines(&[
+        native_open(json!({"key": "n1", "name": "background"})),
+        sleep_line(5000),
+        EXIT_OK.to_owned(),
+    ])]);
+    let (sid, socket, token) = rig.start(spec).await;
+    wait_started(&rig, &sid, "a2").await;
+
+    // The single invalid submit spends the whole retry budget.
+    let response = call(
+        socket,
+        request("result", &token, json!({"payload": {"nope": 1}})),
+    )
+    .await;
+    assert_eq!(response["ok"], Value::Bool(false), "got {response}");
+    assert_eq!(response["error"]["code"], "invalid", "got {response}");
+
+    // Failing the root mid-turn closes the node it opened as orphaned.
+    let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
+    assert_eq!(finished(&events, "a2").status, AgentStatus::Orphaned);
+    let root = finished(&events, "a1");
+    assert_eq!(root.status, AgentStatus::Failed);
+    assert_eq!(root.message.as_deref(), Some("result retries exhausted"));
+    let meta = rig.store.read_meta(&sid).unwrap();
+    assert_eq!(meta.agents["a2"].status, Some(AgentStatus::Orphaned));
+}
+
+#[tokio::test]
+async fn adoption_orphans_surviving_open_native_nodes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+    let row = |parent: Option<&str>, depth: u32, native: Option<NativeMeta>| AgentMeta {
+        parent_id: parent.map(str::to_owned),
+        engine: "fake".to_owned(),
+        model: String::new(),
+        effort: None,
+        definition: None,
+        tools: None,
+        max_turns: None,
+        system_prompt_extra: None,
+        depth,
+        status: None,
+        engine_sessions: BTreeMap::new(),
+        engine_marks: BTreeMap::new(),
+        pending_rebind: None,
+        turns_used: 0,
+        spent_usd: 0.0,
+        native,
+    };
+    let meta = SessionMeta {
+        config: create_spec("recover"),
+        state: SessionState::Running,
+        agents: BTreeMap::from([
+            ("a1".to_owned(), row(None, 0, None)),
+            (
+                "a2".to_owned(),
+                row(
+                    Some("a1"),
+                    1,
+                    Some(NativeMeta {
+                        name: Some("bg-task".to_owned()),
+                        phase_index: None,
+                        phase_title: None,
+                    }),
+                ),
+            ),
+        ]),
+        pins: BTreeMap::new(),
+    };
+    store.create_session("s-nat", &meta).unwrap();
+
+    let engine = common_fake::ScriptEngine::new(&[]);
+    let manager = SessionManager::new(
+        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::new(EventHub::default()),
+        Arc::new(LocalProcessRunner::new()),
+        ManagerConfig::default(),
+    );
+    manager.register_engine(Arc::clone(&engine) as Arc<dyn ctx::engine::Engine>);
+    manager.adopt_session("s-nat").await.unwrap();
+
+    let events = wait_until(&store, "s-nat", |events| {
+        events.iter().any(|e| {
+            matches!(e, Event::AgentFinished(f)
+                if f.agent_id == "a2" && f.status == AgentStatus::Orphaned)
+        })
+    })
+    .await;
+    assert_eq!(finished(&events, "a2").message, None);
+    let meta = store.read_meta("s-nat").unwrap();
+    assert_eq!(meta.agents["a2"].status, Some(AgentStatus::Orphaned));
+    assert!(meta.agents["a2"].native.is_some(), "the row stays native");
+    assert_eq!(
+        meta.agents["a1"].status, None,
+        "the live agent is untouched"
+    );
+    let agents = manager.list_agents("s-nat").await.unwrap();
+    let node = agents.iter().find(|a| a.id == "a2").unwrap();
+    assert_eq!(node.state, "orphaned");
+}
+
+#[tokio::test]
+async fn wire_requests_naming_a_native_node_fail_invalid() {
+    let rig = rig(&[lines(&[
+        native_open(json!({"key": "n1"})),
+        sleep_line(5000),
+        EXIT_OK.to_owned(),
+    ])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("hands off"))
+        .await
+        .unwrap();
+    wait_started(&rig, &sid, "a2").await;
+
+    let err = rig
+        .manager
+        .send(&sid, Some("a2"), "hello", None, None, true)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SessionError::ObserveOnly { .. }),
+        "got {err:?}"
+    );
+    assert!(err.to_string().contains("observe-only"), "got {err}");
+    let err = rig
+        .manager
+        .run(&sid, Some("a2"), vec!["hello".to_owned()], None, None, true)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SessionError::ObserveOnly { .. }),
+        "got {err:?}"
+    );
+    let err = rig.manager.interrupt(&sid, Some("a2")).await.unwrap_err();
+    assert!(
+        matches!(err, SessionError::ObserveOnly { .. }),
+        "got {err:?}"
+    );
+
+    // An agent-omitted interrupt is untouched by the node's presence,
+    // and cutting the reporting turn orphans the open node.
+    rig.manager.interrupt(&sid, None).await.unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events.iter().any(|e| {
+            matches!(e, Event::AgentFinished(f)
+                if f.agent_id == "a2" && f.status == AgentStatus::Orphaned)
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn helper_ops_against_a_native_node_fail_observe_only() {
+    let rig = rig(&[
+        lines(&[
+            native_open(json!({"key": "n1"})),
+            sleep_line(5000),
+            EXIT_OK.to_owned(),
+        ]),
+        long_turn(),
+    ]);
+    let (sid, socket, token) = rig.start(create_spec("hands off")).await;
+    wait_started(&rig, &sid, "a2").await;
+    // A ctx child, so the multi-id wait below carries one valid id.
+    let child = rig
+        .manager
+        .spawn_agent(&sid, "a1", spawn_spec("ctx child"))
+        .await
+        .unwrap();
+    assert_eq!(child, "a3");
+
+    let expect_observe_only = |response: &Value| {
+        assert_eq!(response["ok"], Value::Bool(false), "got {response}");
+        assert_eq!(response["error"]["code"], "invalid", "got {response}");
+        assert_eq!(
+            response["error"]["message"], "agent a2 is an observe-only native node",
+            "got {response}"
+        );
+    };
+
+    let response = call(
+        socket.clone(),
+        request("send", &token, json!({"agent": "a2", "text": "hi"})),
+    )
+    .await;
+    expect_observe_only(&response);
+    let response = call(
+        socket.clone(),
+        request("stop", &token, json!({"agent": "a2"})),
+    )
+    .await;
+    expect_observe_only(&response);
+    let response = call(
+        socket.clone(),
+        request("wait", &token, json!({"ids": ["a2"], "timeout_s": 1})),
+    )
+    .await;
+    expect_observe_only(&response);
+    // A native id anywhere in a multi-id wait fails the same way.
+    let response = call(
+        socket,
+        request("wait", &token, json!({"ids": ["a3", "a2"], "timeout_s": 1})),
+    )
+    .await;
+    expect_observe_only(&response);
+}

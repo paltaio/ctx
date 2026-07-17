@@ -225,6 +225,7 @@ async fn a_reopened_root_adopted_after_restart_rearms_the_ladder() {
                 pending_rebind: None,
                 turns_used: 1,
                 spent_usd: 0.0,
+                native: None,
             },
         )]),
         pins: BTreeMap::new(),
