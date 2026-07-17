@@ -10,7 +10,10 @@ use std::sync::Arc;
 use ctx::server::EventHub;
 use ctx::session::{LocalProcessRunner, ManagerConfig, SessionError, SessionManager};
 use ctx::store::{AgentMeta, FsStore, NativeMeta, SessionMeta, Store};
-use ctx::wire::{AgentFinished, AgentSource, AgentStarted, AgentStatus, Caps, Event, SessionState};
+use ctx::wire::{
+    AgentFinished, AgentSource, AgentStarted, AgentStatus, Caps, EngineDeathPolicy, Event,
+    Policies, SessionState,
+};
 use serde_json::{Value, json};
 
 #[path = "common/fake.rs"]
@@ -525,6 +528,145 @@ async fn exhausted_result_retries_orphan_open_native_nodes() {
     .await;
     let meta = rig.store.read_meta(&sid).unwrap();
     assert_eq!(meta.agents["a2"].status, Some(AgentStatus::Orphaned));
+}
+
+#[tokio::test]
+async fn an_interrupt_orphans_the_open_node_without_transcript_backfill() {
+    let rig = rig(&[lines(&[
+        native_open(json!({"key": "n1", "name": "cut short", "transcript": "tails/n1.jsonl"})),
+        sleep_line(30_000),
+        EXIT_OK.to_owned(),
+    ])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("interrupt me"))
+        .await
+        .unwrap();
+    wait_started(&rig, &sid, "a2").await;
+
+    // A transcript line with no trailing newline: a live poll never
+    // consumes it, so it is deterministically unread when the interrupt
+    // cuts the turn.
+    let dir = rig
+        .store
+        .engine_state_dir(&sid, "fake")
+        .unwrap()
+        .join("tails");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("n1.jsonl"), "{\"text\":\"unread\"}").unwrap();
+
+    rig.manager.interrupt(&sid, None).await.unwrap();
+    let events = wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::TurnInterrupted(t) if t.agent_id == "a1"))
+    })
+    .await;
+    // The node closed orphaned with its process; the interrupted agent
+    // stays live on its turn.interrupted.
+    assert_eq!(finished(&events, "a2").status, AgentStatus::Orphaned);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == "a1")),
+        "the interrupted agent stays live: {events:#?}"
+    );
+    // The unread line dies with the node: an orphan close backfills no
+    // transcript.
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            Event::AgentText(t) if t.agent_id == "a2"
+        ) || matches!(e, Event::AgentInput(i) if i.agent_id == "a2")),
+        "got {events:#?}"
+    );
+    let events = wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Failed)),
+        "the session survives the interrupt"
+    );
+}
+
+#[tokio::test]
+async fn a_crash_orphans_the_open_node_and_the_resume_opens_a_fresh_one() {
+    let mut spec = create_spec("crashy");
+    spec.policies = Some(Policies {
+        engine_death: Some(EngineDeathPolicy { resume_attempts: 1 }),
+        ..Policies::default()
+    });
+    let rig = rig(&[
+        lines(&[
+            native_open(json!({"key": "n1", "name": "first run"})),
+            "#exit 1".to_owned(),
+        ]),
+        lines(&[
+            native_open(json!({"key": "n1", "name": "second run"})),
+            native_update(json!({"key": "n1", "update": {"task_id": "t1", "phase": "updated"}})),
+            native_close(json!({"key": "n1", "status": "completed"})),
+            final_line("done"),
+            EXIT_OK.to_owned(),
+        ]),
+    ]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    // The crash closed the node orphaned, and the death resumed.
+    assert_eq!(finished(&events, "a2").status, AgentStatus::Orphaned);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::EngineDied(a) if a.agent_id == "a1")),
+        "the crash surfaced as an engine death: {events:#?}"
+    );
+    // The resume's traffic for the same engine-side key opens a fresh
+    // node with its own lifecycle; nothing re-attaches to the orphan.
+    let fresh = started(&events, "a3");
+    assert_eq!(fresh.source, AgentSource::Native);
+    assert_eq!(fresh.parent_id.as_deref(), Some("a1"));
+    assert_eq!(fresh.name.as_deref(), Some("second run"));
+    assert_eq!(finished(&events, "a3").status, AgentStatus::Completed);
+    let update = events
+        .iter()
+        .find_map(|e| match e {
+            Event::TaskUpdate(u) if u.task_id == "t1" => Some(u),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(update.agent_id, "a3", "the update rides the fresh node");
+    assert_eq!(finished(&events, "a1").status, AgentStatus::Completed);
+
+    // The orphaned node is terminal: exactly one finish, and no later
+    // event attributes to its id.
+    let frames = rig.store.events_after(&sid, 0).unwrap();
+    let closes: Vec<usize> = frames
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.r#type == "agent.finished" && f.data["agent_id"] == "a2")
+        .map(|(at, _)| at)
+        .collect();
+    let [orphan_at] = closes[..] else {
+        panic!("expected one close for a2, got {closes:?}");
+    };
+    assert!(
+        frames[orphan_at + 1..]
+            .iter()
+            .all(|f| f.data["agent_id"] != "a2"),
+        "no event follows the orphaned node's close"
+    );
+    // The meta projection trails the event log; wait for the statuses
+    // to land before asserting on them.
+    wait_until(&rig.store, &sid, |_| {
+        let meta = rig.store.read_meta(&sid).unwrap();
+        ["a2", "a3"]
+            .into_iter()
+            .all(|id| meta.agents.get(id).is_some_and(|a| a.status.is_some()))
+    })
+    .await;
+    let meta = rig.store.read_meta(&sid).unwrap();
+    assert_eq!(meta.agents["a2"].status, Some(AgentStatus::Orphaned));
+    assert_eq!(meta.agents["a3"].status, Some(AgentStatus::Completed));
 }
 
 #[tokio::test]
