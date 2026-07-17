@@ -80,11 +80,35 @@ pub struct AgentStarted {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
     pub engine: String,
-    pub model: String,
+    #[serde(default)]
+    pub source: AgentSource,
+    /// Always present under source `ctx`; present under `native` only
+    /// when the engine reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The engine's label for a native node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub depth: u32,
     /// The agent definition applied by the spawn, absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub definition: Option<String>,
+    /// The workflow phase this child runs, absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_title: Option<String>,
+}
+
+/// Who brought an agent into being.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentSource {
+    /// The root and every ctx-driven spawned agent.
+    #[default]
+    Ctx,
+    /// An engine-decided observe-only node.
+    Native,
 }
 
 /// External input accepted into an agent's turn queue: the session's
@@ -403,6 +427,7 @@ pub enum AgentStatus {
     Failed,
     Killed,
     CapExceeded,
+    Orphaned,
 }
 
 /// The root agent's final answer; `structured` is present when the session

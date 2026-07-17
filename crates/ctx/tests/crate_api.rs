@@ -701,14 +701,17 @@ async fn codex_sessions_resolve_the_configured_default_model() {
         .unwrap();
     let started = root_started(&sess).await;
     assert_eq!(started.engine, "codex");
-    assert_eq!(started.model, "gpt-5.5-codex");
+    assert_eq!(started.model.as_deref(), Some("gpt-5.5-codex"));
 
     // An explicit model beats the configured default.
     let sess = ctx
         .create_session(codex_spec("override the model", Some("gpt-6-codex")))
         .await
         .unwrap();
-    assert_eq!(root_started(&sess).await.model, "gpt-6-codex");
+    assert_eq!(
+        root_started(&sess).await.model.as_deref(),
+        Some("gpt-6-codex")
+    );
 }
 
 #[tokio::test]

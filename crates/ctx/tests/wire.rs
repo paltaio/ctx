@@ -8,15 +8,16 @@ use std::collections::BTreeMap;
 
 use ctx::egress::EgressMode;
 use ctx::wire::{
-    AgentCarry, AgentDefinition, AgentEngine, AgentFinished, AgentStatus, AgentText, ApprovalMode,
-    ApprovalPolicy, ApprovalTimeout, Caps, CarryElision, ContextBudget, ContextBudgetPolicy,
-    ContextStep, DecodeError, EgressSpec, EngineBinaryStatus, EngineDeathPolicy, ErrorCode, Event,
-    EventFrame, Frame, FrameCodec, FrameReader, FrameWriter, Hello, ImageReport, ImageStatusOk,
-    Policies, ProfileAuth, ProfileAuthState, QuestionAsked, QuestionExpired, QuestionOption,
-    QuestionPolicy, QuestionSpec, RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction,
-    ReqFrame, Request, ResFrame, SessionBroken, SessionCreate, SessionInterrupt, SessionRun,
-    SessionSend, SessionState, SessionStateChange, TaskPhase, TaskUpdate, TaskUsage, ToolRegister,
-    ToolSpec, ToolStarted, TurnInterrupted, TurnUsage, Usage,
+    AgentCarry, AgentDefinition, AgentEngine, AgentFinished, AgentSource, AgentStarted,
+    AgentStatus, AgentText, ApprovalMode, ApprovalPolicy, ApprovalTimeout, Caps, CarryElision,
+    ContextBudget, ContextBudgetPolicy, ContextStep, DecodeError, EgressSpec, EngineBinaryStatus,
+    EngineDeathPolicy, ErrorCode, Event, EventFrame, Frame, FrameCodec, FrameReader, FrameWriter,
+    Hello, ImageReport, ImageStatusOk, Policies, ProfileAuth, ProfileAuthState, QuestionAsked,
+    QuestionExpired, QuestionOption, QuestionPolicy, QuestionSpec, RateLimitAction,
+    RateLimitPolicy, RateLimited, RateLimitedAction, ReqFrame, Request, ResFrame, SessionBroken,
+    SessionCreate, SessionInterrupt, SessionRun, SessionSend, SessionState, SessionStateChange,
+    TaskPhase, TaskUpdate, TaskUsage, ToolRegister, ToolSpec, ToolStarted, TurnInterrupted,
+    TurnUsage, Usage,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -507,6 +508,18 @@ fn enum_wire_names() {
         json!("cap-exceeded")
     );
     assert_eq!(
+        serde_json::to_value(AgentStatus::Orphaned).unwrap(),
+        json!("orphaned")
+    );
+    assert_eq!(
+        serde_json::to_value(AgentSource::Ctx).unwrap(),
+        json!("ctx")
+    );
+    assert_eq!(
+        serde_json::to_value(AgentSource::Native).unwrap(),
+        json!("native")
+    );
+    assert_eq!(
         serde_json::to_value(SessionState::WaitingInput).unwrap(),
         json!("waiting_input")
     );
@@ -840,6 +853,81 @@ fn an_agent_engine_event_round_trips() {
 }
 
 #[test]
+fn an_agent_started_event_round_trips() {
+    let started = Event::AgentStarted(AgentStarted {
+        agent_id: "a1".into(),
+        parent_id: None,
+        engine: "beta".into(),
+        source: AgentSource::Ctx,
+        model: Some("fake-1".into()),
+        name: None,
+        depth: 0,
+        definition: None,
+        phase_index: None,
+        phase_title: None,
+    });
+    assert_eq!(started.wire_type(), "agent.started");
+    assert_eq!(
+        started.to_data().unwrap(),
+        json!({"agent_id":"a1","engine":"beta","source":"ctx","model":"fake-1","depth":0})
+    );
+    let frame = EventFrame::new("s1", 4, &started).unwrap();
+    let text = serde_json::to_string(&Frame::Event(frame)).unwrap();
+    let Frame::Event(parsed) = serde_json::from_str::<Frame>(&text).unwrap() else {
+        panic!("expected an event frame");
+    };
+    assert_eq!(
+        Event::decode(&parsed.r#type, &parsed.data).unwrap(),
+        started
+    );
+
+    // A native node may carry no model; the engine's label and the
+    // phase fields ride instead.
+    let native = Event::AgentStarted(AgentStarted {
+        agent_id: "a2".into(),
+        parent_id: Some("a1".into()),
+        engine: "beta".into(),
+        source: AgentSource::Native,
+        model: None,
+        name: Some("scout".into()),
+        depth: 1,
+        definition: None,
+        phase_index: Some(2),
+        phase_title: Some("survey".into()),
+    });
+    assert_eq!(
+        native.to_data().unwrap(),
+        json!({"agent_id":"a2","parent_id":"a1","engine":"beta","source":"native",
+            "name":"scout","depth":1,"phase_index":2,"phase_title":"survey"})
+    );
+    let frame = EventFrame::new("s1", 5, &native).unwrap();
+    let text = serde_json::to_string(&Frame::Event(frame)).unwrap();
+    let Frame::Event(parsed) = serde_json::from_str::<Frame>(&text).unwrap() else {
+        panic!("expected an event frame");
+    };
+    assert_eq!(Event::decode(&parsed.r#type, &parsed.data).unwrap(), native);
+}
+
+#[test]
+fn an_orphaned_agent_finish_round_trips() {
+    let event = Event::AgentFinished(AgentFinished {
+        agent_id: "a2".into(),
+        status: AgentStatus::Orphaned,
+        message: None,
+    });
+    assert_eq!(
+        event.to_data().unwrap(),
+        json!({"agent_id":"a2","status":"orphaned"})
+    );
+    let frame = EventFrame::new("s1", 6, &event).unwrap();
+    let text = serde_json::to_string(&Frame::Event(frame)).unwrap();
+    let Frame::Event(parsed) = serde_json::from_str::<Frame>(&text).unwrap() else {
+        panic!("expected an event frame");
+    };
+    assert_eq!(Event::decode(&parsed.r#type, &parsed.data).unwrap(), event);
+}
+
+#[test]
 fn an_agent_carry_event_round_trips() {
     let event = Event::AgentCarry(AgentCarry {
         agent_id: "a1".into(),
@@ -904,6 +992,52 @@ fn an_agent_carry_event_tolerates_unknown_fields() {
         carry.elision.messages_trimmed, 0,
         "absent elision fields default"
     );
+}
+
+#[test]
+fn an_agent_started_frame_tolerates_fields_a_consumer_lacks() {
+    // The payload shape of a consumer built before the source, name,
+    // and phase fields existed.
+    #[derive(Debug, serde::Deserialize)]
+    struct BareAgentStarted {
+        agent_id: String,
+        #[serde(default)]
+        parent_id: Option<String>,
+        engine: String,
+        model: String,
+        depth: u32,
+        #[serde(default)]
+        definition: Option<String>,
+    }
+
+    let line = r#"{"v":2,"kind":"event","sid":"s1","seq":8,"type":"agent.started",
+        "data":{"agent_id":"a2","parent_id":"a1","engine":"beta","source":"ctx",
+        "model":"fake-1","name":"scout","depth":1,"phase_index":2,"phase_title":"survey"}}"#;
+    let Frame::Event(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
+        panic!("expected an event frame");
+    };
+    let bare: BareAgentStarted = serde_json::from_value(frame.data).unwrap();
+    assert_eq!(bare.agent_id, "a2");
+    assert_eq!(bare.parent_id.as_deref(), Some("a1"));
+    assert_eq!(bare.engine, "beta");
+    assert_eq!(bare.model, "fake-1");
+    assert_eq!(bare.depth, 1);
+    assert_eq!(bare.definition, None);
+}
+
+#[test]
+fn an_agent_started_frame_without_source_defaults_to_ctx() {
+    // A frame written before the source field existed was always a
+    // ctx-driven agent.
+    let line = r#"{"v":2,"kind":"event","sid":"s1","seq":8,"type":"agent.started",
+        "data":{"agent_id":"a1","engine":"beta","model":"fake-1","depth":0}}"#;
+    let Frame::Event(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
+        panic!("expected an event frame");
+    };
+    let Event::AgentStarted(started) = Event::decode(&frame.r#type, &frame.data).unwrap() else {
+        panic!("expected agent.started");
+    };
+    assert_eq!(started.source, AgentSource::Ctx);
 }
 
 #[test]

@@ -29,13 +29,13 @@ use crate::server::EventHub;
 use crate::store::{AgentMeta, PendingRebind, RawTurn, SessionMeta, Store, StoreError};
 use crate::waits::Waits;
 use crate::wire::{
-    AgentCarry, AgentDefinition, AgentEngine, AgentFinished, AgentInput, AgentModel, AgentStarted,
-    AgentStatus, ApprovalRequested, Caps, ContextBudget, ContextBudgetPolicy, ContextStep,
-    ContextUsage, EgressSpec, EngineAttempt, Event, EventFrame, LockConflict, Log, Notify,
-    Policies, QuestionAsked, QuestionExpired, RateLimitAction, RateLimitPolicy, RateLimited,
-    RateLimitedAction, SessionBroken, SessionCreate, SessionProfile, SessionResult, SessionState,
-    SessionStateChange, ToolCallback, ToolFinished, ToolSpec, ToolStarted, TurnInterrupted,
-    TurnStarted, Usage,
+    AgentCarry, AgentDefinition, AgentEngine, AgentFinished, AgentInput, AgentModel, AgentSource,
+    AgentStarted, AgentStatus, ApprovalRequested, Caps, ContextBudget, ContextBudgetPolicy,
+    ContextStep, ContextUsage, EgressSpec, EngineAttempt, Event, EventFrame, LockConflict, Log,
+    Notify, Policies, QuestionAsked, QuestionExpired, RateLimitAction, RateLimitPolicy,
+    RateLimited, RateLimitedAction, SessionBroken, SessionCreate, SessionProfile, SessionResult,
+    SessionState, SessionStateChange, ToolCallback, ToolFinished, ToolSpec, ToolStarted,
+    TurnInterrupted, TurnStarted, Usage,
 };
 
 /// The root agent's id; agents are numbered in spawn order.
@@ -508,6 +508,7 @@ fn terminal_notice(id: &str, status: AgentStatus, detail: Option<&str>) -> Strin
         AgentStatus::Failed => "failed",
         AgentStatus::Killed => "killed",
         AgentStatus::CapExceeded => "exceeded its cap",
+        AgentStatus::Orphaned => "orphaned",
     };
     match detail {
         Some(detail) => format!("Agent {id} {status}: {detail}"),
@@ -1393,9 +1394,13 @@ impl SessionTask {
             agent_id: ROOT_AGENT.to_owned(),
             parent_id: None,
             engine: engine_name,
-            model,
+            source: AgentSource::Ctx,
+            model: Some(model),
+            name: None,
             depth: 0,
             definition: None,
+            phase_index: None,
+            phase_title: None,
         }))
         .await;
         // The create prompt is external input to the root agent, so it
@@ -1821,7 +1826,7 @@ impl SessionTask {
         match entry.finished {
             // Terminal agents never revive; the send is refused rather
             // than queued toward an agent that can never take it.
-            Some(AgentStatus::Killed | AgentStatus::CapExceeded) => {
+            Some(AgentStatus::Killed | AgentStatus::CapExceeded | AgentStatus::Orphaned) => {
                 return Err(SessionError::AgentFinished {
                     agent: target.to_owned(),
                 });
@@ -2255,9 +2260,13 @@ impl SessionTask {
             agent_id: id.clone(),
             parent_id: Some(parent.to_owned()),
             engine: spec.engine,
-            model,
+            source: AgentSource::Ctx,
+            model: Some(model),
+            name: None,
             depth,
             definition: spec.definition,
+            phase_index: None,
+            phase_title: None,
         }))
         .await;
         // The spawn prompt is the child's opening instruction, external
@@ -2851,6 +2860,7 @@ impl SessionTask {
                     Some(AgentStatus::Failed) => "failed",
                     Some(AgentStatus::Killed) => "killed",
                     Some(AgentStatus::CapExceeded) => "cap-exceeded",
+                    Some(AgentStatus::Orphaned) => "orphaned",
                     None if a.running.is_some() => "running",
                     None => "idle",
                 }
@@ -4673,13 +4683,13 @@ impl SessionTask {
 
     /// Queues a message for an agent's next turn boundary and kicks it.
     /// A completed or failed target revives first, the message becoming
-    /// the input of its resume turn; a terminal target (killed or
-    /// cap-exceeded) discards the message with a `log` event, so a dead
-    /// branch can never wedge the session.
+    /// the input of its resume turn; a terminal target (killed,
+    /// cap-exceeded, or orphaned) discards the message with a `log`
+    /// event, so a dead branch can never wedge the session.
     async fn inject(&mut self, id: &str, message: String) {
         match self.agents.get(id).map(|a| a.finished) {
             None => return,
-            Some(Some(AgentStatus::Killed | AgentStatus::CapExceeded)) => {
+            Some(Some(AgentStatus::Killed | AgentStatus::CapExceeded | AgentStatus::Orphaned)) => {
                 self.emit(Event::Log(Log {
                     level: "info".to_owned(),
                     message: format!("agent {id} is terminal; injected message discarded"),

@@ -37,9 +37,9 @@ use std::time::Duration;
 use ctx::config::{Config, SandboxConfig};
 use ctx::sandbox::{DeploymentScope, DockerDriver, SESSION_LABEL, STATE_DIR_LABEL, SandboxDriver};
 use ctx::wire::{
-    AgentStarted, AgentStatus, Event, Frame, FrameCodec, Hello, LockConflict, QuestionAnswer,
-    QuestionAsked, ReqFrame, Request, ResFrame, SessionAttach, SessionKill, SessionResult,
-    SessionState, Shutdown,
+    AgentSource, AgentStarted, AgentStatus, Event, Frame, FrameCodec, Hello, LockConflict,
+    QuestionAnswer, QuestionAsked, ReqFrame, Request, ResFrame, SessionAttach, SessionKill,
+    SessionResult, SessionState, Shutdown,
 };
 use ctx::{Ctx, EventStream, Session, SessionSpec};
 use futures_util::{FutureExt, SinkExt, StreamExt};
@@ -299,9 +299,13 @@ async fn expect_agent_started(
             agent_id: agent_id.to_owned(),
             parent_id: parent_id.map(str::to_owned),
             engine: demo.engine.to_owned(),
-            model: demo.model.to_owned(),
+            source: AgentSource::Ctx,
+            model: Some(demo.model.to_owned()),
+            name: None,
             depth,
             definition: None,
+            phase_index: None,
+            phase_title: None,
         }
     );
 }
@@ -362,9 +366,13 @@ async fn expect_spawn(flow: &mut impl Flow, cursor: &mut Cursor, demo: &Demo) {
             agent_id: "a2".to_owned(),
             parent_id: Some("a1".to_owned()),
             engine: demo.engine.to_owned(),
-            model: demo.model.to_owned(),
+            source: AgentSource::Ctx,
+            model: Some(demo.model.to_owned()),
+            name: None,
             depth: 1,
             definition: None,
+            phase_index: None,
+            phase_title: None,
         }
     );
 }
@@ -1001,9 +1009,13 @@ async fn expect_definition_child(flow: &mut impl Flow, demo: &Demo) {
             agent_id: "a2".to_owned(),
             parent_id: Some("a1".to_owned()),
             engine: demo.engine.to_owned(),
-            model: demo.model.to_owned(),
+            source: AgentSource::Ctx,
+            model: Some(demo.model.to_owned()),
+            name: None,
             depth: 1,
             definition: Some("scout".to_owned()),
+            phase_index: None,
+            phase_title: None,
         }
     );
     let mut cursor = Cursor::default();
