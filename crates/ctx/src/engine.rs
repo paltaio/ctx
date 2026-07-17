@@ -338,7 +338,7 @@ pub enum ExecSpec {
 /// engine's own identifier for them, scoped to the turn that reports
 /// them; the session layer maps each key to an ordinary session agent
 /// id, and closes every key still open when the turn's process exits.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum NativeOp {
     /// A native node opened under the reporting agent.
     Open {
@@ -354,6 +354,11 @@ pub enum NativeOp {
         /// attributes phases.
         phase_index: Option<u32>,
         phase_title: Option<String>,
+        /// Where the node's live transcript can be tailed: a path
+        /// relative to the session's engine-state dir. `None` for a
+        /// node with no per-node transcript source, which stays at the
+        /// lifecycle floor.
+        transcript: Option<String>,
     },
     /// A `task.update` for the engine-side task backing a node: the
     /// session layer stamps the node's agent id and emits it, so task
@@ -366,6 +371,11 @@ pub enum NativeOp {
         /// layer to stamp.
         update: TaskUpdate,
     },
+    /// Events normalized from a node's transcript tail, attributed by
+    /// the session layer to the node open under `key`. Built by the
+    /// turn driver as it feeds tailed lines through
+    /// [`TurnParser::feed_transcript_line`], never by a parser itself.
+    Events { key: String, events: Vec<Event> },
     /// A native node reached an engine-reported end.
     Close { key: String, end: NativeEnd },
 }
@@ -454,6 +464,19 @@ pub trait TurnParser: Send {
     /// not yet taken; drained after every fed line. Empty for engines
     /// whose multi-agent surface is off or absent.
     fn take_native_ops(&mut self) -> Vec<NativeOp> {
+        Vec::new()
+    }
+
+    /// Consumes one line of a native node's transcript source, keyed by
+    /// the node's engine-side key, and returns the normalized events it
+    /// yields. The caller persists each line to the raw log before
+    /// feeding it, as with [`TurnParser::feed_line`]. A line outside
+    /// the expected shape must degrade quietly - typed events stop, the
+    /// node stays at its lifecycle floor - and never fail the turn. The
+    /// default consumes nothing, for engines with no per-node
+    /// transcript sources.
+    fn feed_transcript_line(&mut self, key: &str, line: &str) -> Vec<Event> {
+        let _ = (key, line);
         Vec::new()
     }
 

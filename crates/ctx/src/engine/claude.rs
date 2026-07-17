@@ -33,8 +33,8 @@ use super::{
 };
 use crate::sandbox::{ExecHandle, SandboxError, SandboxId};
 use crate::wire::{
-    AgentReasoning, AgentText, EngineAttempt, Event, Log, TaskPhase, TaskUpdate, TaskUsage,
-    ToolFinished, ToolStarted, error_chain,
+    AgentInput, AgentReasoning, AgentText, EngineAttempt, Event, Log, TaskPhase, TaskUpdate,
+    TaskUsage, ToolFinished, ToolStarted, error_chain,
 };
 
 /// The claude CLI's fixed path inside the sandbox: the pinned version's
@@ -161,6 +161,11 @@ pub(crate) const USAGE_WINDOW: Duration = Duration::from_mins(5);
 /// through one gate, so concurrent reads and the poller fetch one at a
 /// time, spaced, instead of hitting the rate-limited endpoint at once.
 const USAGE_MIN_SPACING: Duration = Duration::from_millis(750);
+
+/// The sidechain transcript root under the session's engine-state dir:
+/// the engine's `projects/<cwd-slug>` for the fixed `/workspace` cwd,
+/// reached host-side through the profile's shadow-home symlinks.
+const TRANSCRIPT_ROOT: &str = "projects/-workspace";
 
 /// The context window for `[1m]` model names.
 const WINDOW_1M: u64 = 1_000_000;
@@ -1180,6 +1185,8 @@ pub struct ClaudeParser {
     native_tasks: HashMap<String, NativeTask>,
     /// Native-node lifecycle ops harvested and not yet taken.
     native_ops: Vec<NativeOp>,
+    /// Per-node sidechain transcript state, keyed by the node key.
+    sidechains: HashMap<String, SidechainState>,
 }
 
 /// What kind of native node a task backs.
@@ -1189,8 +1196,22 @@ enum NativeTask {
     Agent,
     /// A workflow run: its children are keyed by engine agent id,
     /// tracked from first appearance in a `workflow_progress` snapshot
-    /// to close (`true` once closed).
-    Workflow { children: HashMap<String, bool> },
+    /// to close (`true` once closed). The run id, harvested from the
+    /// launch `tool_result`, roots the children's transcript paths.
+    Workflow {
+        run_id: Option<String>,
+        children: HashMap<String, bool>,
+    },
+}
+
+/// One native node's sidechain feed state.
+#[derive(Debug, Default)]
+struct SidechainState {
+    /// Format drift killed the feed: the node stays at its lifecycle
+    /// floor and later lines yield nothing.
+    dead: bool,
+    /// Tool calls already announced from this transcript, by id.
+    tools_started: Vec<String>,
 }
 
 impl TurnParser for ClaudeParser {
@@ -1213,10 +1234,42 @@ impl TurnParser for ClaudeParser {
             Some("system") => self.on_system(&record, line),
             Some("stream_event") => self.on_stream_event(&record, line),
             Some("assistant") => self.on_assistant(&record),
-            Some("user") => on_user(&record),
+            Some("user") => {
+                self.harvest_workflow_run(&record);
+                on_user(&record)
+            }
             Some("result") => self.on_result(&record),
             Some("rate_limit_event") => self.on_rate_limit(&record),
             _ => vec![degraded(line)],
+        }
+    }
+
+    fn feed_transcript_line(&mut self, key: &str, line: &str) -> Vec<Event> {
+        let state = self.sidechains.entry(key.to_owned()).or_default();
+        if state.dead {
+            return Vec::new();
+        }
+        let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line) else {
+            // Format drift: the feed dies quietly and the node stands
+            // on its lifecycle floor.
+            state.dead = true;
+            return Vec::new();
+        };
+        match record.get("type").and_then(Value::as_str) {
+            Some("assistant") => {
+                let Some(content) = record
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_array)
+                else {
+                    return Vec::new();
+                };
+                assistant_events(content, &mut state.tools_started)
+            }
+            Some("user") => sidechain_user_events(&record),
+            // Attachment lines are raw-log-only, and any other line
+            // shape puts nothing typed on the stream.
+            _ => Vec::new(),
         }
     }
 
@@ -1238,6 +1291,23 @@ impl TurnParser for ClaudeParser {
 }
 
 impl ClaudeParser {
+    /// Records a workflow launch's run id from the user line carrying
+    /// its `tool_result`: the structured `tool_use_result` names the
+    /// workflow task and the `wf_<run>` directory its children's
+    /// sidechain transcripts nest under.
+    fn harvest_workflow_run(&mut self, record: &Map<String, Value>) {
+        let Some(result) = record.get("tool_use_result").and_then(Value::as_object) else {
+            return;
+        };
+        let task = result.get("taskId").and_then(Value::as_str);
+        let run = result.get("runId").and_then(Value::as_str);
+        if let (Some(task), Some(run)) = (task, run)
+            && let Some(NativeTask::Workflow { run_id, .. }) = self.native_tasks.get_mut(task)
+        {
+            *run_id = Some(run.to_owned());
+        }
+    }
+
     /// Records the message's session id when it carries a valid one;
     /// every streamed message restates it, and the stream is the
     /// authoritative source.
@@ -1339,47 +1409,10 @@ impl ClaudeParser {
         else {
             return Vec::new();
         };
-        let mut events = Vec::new();
-        for block in content {
-            match block.get("type").and_then(Value::as_str) {
-                Some("text") => {
-                    let text = block.get("text").and_then(Value::as_str).unwrap_or("");
-                    if text.is_empty() {
-                        continue;
-                    }
-                    self.outcome.final_text = Some(text.to_owned());
-                    events.push(Event::AgentText(AgentText {
-                        agent_id: String::new(),
-                        text: text.to_owned(),
-                        r#final: Some(true),
-                    }));
-                }
-                Some("thinking") => {
-                    let summary = block.get("thinking").and_then(Value::as_str).unwrap_or("");
-                    if !summary.is_empty() {
-                        events.push(Event::AgentReasoning(AgentReasoning {
-                            agent_id: String::new(),
-                            summary: summary.to_owned(),
-                        }));
-                    }
-                }
-                Some("tool_use") => {
-                    let Some(id) = block.get("id").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    if self.tools_started.iter().any(|seen| seen == id) {
-                        continue;
-                    }
-                    self.tools_started.push(id.to_owned());
-                    let name = block.get("name").and_then(Value::as_str).unwrap_or("");
-                    events.push(Event::ToolStarted(ToolStarted {
-                        agent_id: String::new(),
-                        call_id: id.to_owned(),
-                        tool: normalize_tool(name),
-                        args: block.get("input").cloned().unwrap_or(Value::Null),
-                    }));
-                }
-                _ => {}
+        let events = assistant_events(content, &mut self.tools_started);
+        for event in &events {
+            if let Event::AgentText(text) = event {
+                self.outcome.final_text = Some(text.text.clone());
             }
         }
         events
@@ -1485,32 +1518,115 @@ fn on_user(record: &Map<String, Value>) -> Vec<Event> {
     else {
         return Vec::new();
     };
+    content.iter().filter_map(tool_result_event).collect()
+}
+
+/// The `tool.finished` a `tool_result` block closes its pair with; `None`
+/// for any other block.
+fn tool_result_event(block: &Value) -> Option<Event> {
+    if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+        return None;
+    }
+    let call_id = block.get("tool_use_id").and_then(Value::as_str)?;
+    let is_error = block
+        .get("is_error")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let payload = block.get("content").cloned();
+    let (result, error) = if is_error {
+        (None, Some(flatten_text(payload.as_ref())))
+    } else {
+        (payload, None)
+    };
+    Some(Event::ToolFinished(ToolFinished {
+        call_id: call_id.to_owned(),
+        ok: !is_error,
+        result,
+        error,
+    }))
+}
+
+/// Normalizes one assistant message's content blocks: whole-text
+/// snapshots, thinking blocks, and first-seen tool starts, deduplicated
+/// against `tools_started`.
+fn assistant_events(content: &[Value], tools_started: &mut Vec<String>) -> Vec<Event> {
     let mut events = Vec::new();
     for block in content {
-        if block.get("type").and_then(Value::as_str) != Some("tool_result") {
-            continue;
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                let text = block.get("text").and_then(Value::as_str).unwrap_or("");
+                if text.is_empty() {
+                    continue;
+                }
+                events.push(Event::AgentText(AgentText {
+                    agent_id: String::new(),
+                    text: text.to_owned(),
+                    r#final: Some(true),
+                }));
+            }
+            Some("thinking") => {
+                let summary = block.get("thinking").and_then(Value::as_str).unwrap_or("");
+                if !summary.is_empty() {
+                    events.push(Event::AgentReasoning(AgentReasoning {
+                        agent_id: String::new(),
+                        summary: summary.to_owned(),
+                    }));
+                }
+            }
+            Some("tool_use") => {
+                let Some(id) = block.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if tools_started.iter().any(|seen| seen == id) {
+                    continue;
+                }
+                tools_started.push(id.to_owned());
+                let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                events.push(Event::ToolStarted(ToolStarted {
+                    agent_id: String::new(),
+                    call_id: id.to_owned(),
+                    tool: normalize_tool(name),
+                    args: block.get("input").cloned().unwrap_or(Value::Null),
+                }));
+            }
+            _ => {}
         }
-        let Some(call_id) = block.get("tool_use_id").and_then(Value::as_str) else {
-            continue;
-        };
-        let is_error = block
-            .get("is_error")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let payload = block.get("content").cloned();
-        let (result, error) = if is_error {
-            (None, Some(flatten_text(payload.as_ref())))
-        } else {
-            (payload, None)
-        };
-        events.push(Event::ToolFinished(ToolFinished {
-            call_id: call_id.to_owned(),
-            ok: !is_error,
-            result,
-            error,
-        }));
     }
     events
+}
+
+/// A sidechain user line's events under the locked mapping: text - the
+/// message body or its text blocks - is the node's `agent.input` (the
+/// first is the node's prompt), and `tool_result` blocks close their
+/// `tool.*` pairs exactly as the parent stream's do.
+fn sidechain_user_events(record: &Map<String, Value>) -> Vec<Event> {
+    let content = record.get("message").and_then(|m| m.get("content"));
+    match content {
+        Some(Value::String(text)) if !text.is_empty() => {
+            vec![Event::AgentInput(AgentInput {
+                agent_id: String::new(),
+                text: text.clone(),
+            })]
+        }
+        Some(Value::Array(blocks)) => {
+            let mut events = Vec::new();
+            let text: String = blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !text.is_empty() {
+                events.push(Event::AgentInput(AgentInput {
+                    agent_id: String::new(),
+                    text,
+                }));
+            }
+            events.extend(blocks.iter().filter_map(tool_result_event));
+            events
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// The `task.update` payload one background-task lifecycle line
@@ -1562,23 +1678,35 @@ impl ClaudeParser {
         let Some(update) = task_payload(record, TaskPhase::Started) else {
             return vec![degraded(line)];
         };
-        let name = match record.get("task_type").and_then(Value::as_str) {
+        let (name, transcript) = match record.get("task_type").and_then(Value::as_str) {
             Some("local_agent") => {
                 self.native_tasks
                     .insert(update.task_id.clone(), NativeTask::Agent);
-                update.description.clone()
+                // The subagent's sidechain file is keyed by the task id
+                // under the parent engine session.
+                let transcript = self.outcome.engine_session.as_deref().map(|session| {
+                    format!(
+                        "{TRANSCRIPT_ROOT}/{session}/subagents/agent-{}.jsonl",
+                        update.task_id
+                    )
+                });
+                (update.description.clone(), transcript)
             }
             Some("local_workflow") => {
                 self.native_tasks.insert(
                     update.task_id.clone(),
                     NativeTask::Workflow {
+                        run_id: None,
                         children: HashMap::new(),
                     },
                 );
-                record
+                // The run node has no per-node transcript file; its
+                // children do.
+                let name = record
                     .get("workflow_name")
                     .and_then(Value::as_str)
-                    .map(str::to_owned)
+                    .map(str::to_owned);
+                (name, None)
             }
             _ => return vec![Event::TaskUpdate(update)],
         };
@@ -1589,6 +1717,7 @@ impl ClaudeParser {
             model: None,
             phase_index: None,
             phase_title: None,
+            transcript,
         });
         self.native_ops.push(NativeOp::Update {
             key: update.task_id.clone(),
@@ -1664,7 +1793,8 @@ impl ClaudeParser {
         let (Some(run), Some(progress)) = (run, progress) else {
             return Vec::new();
         };
-        let Some(NativeTask::Workflow { children }) = self.native_tasks.get_mut(run) else {
+        let session = self.outcome.engine_session.clone();
+        let Some(NativeTask::Workflow { run_id, children }) = self.native_tasks.get_mut(run) else {
             return Vec::new();
         };
         let mut ops = Vec::new();
@@ -1681,6 +1811,16 @@ impl ClaudeParser {
             let text = |name: &str| entry.get(name).and_then(Value::as_str).map(str::to_owned);
             if !children.contains_key(agent) {
                 children.insert(agent.to_owned(), false);
+                // The child's sidechain file nests under the run dir,
+                // named by its engine agent id; a child observed before
+                // the run id is known opens without a transcript and
+                // stays at the lifecycle floor.
+                let transcript = match (run_id.as_deref(), session.as_deref()) {
+                    (Some(run_dir), Some(session)) => Some(format!(
+                        "{TRANSCRIPT_ROOT}/{session}/subagents/workflows/{run_dir}/agent-{agent}.jsonl"
+                    )),
+                    _ => None,
+                };
                 ops.push(NativeOp::Open {
                     key: agent.to_owned(),
                     parent: Some(run.to_owned()),
@@ -1691,6 +1831,7 @@ impl ClaudeParser {
                         .and_then(Value::as_u64)
                         .and_then(|v| u32::try_from(v).ok()),
                     phase_title: text("phaseTitle"),
+                    transcript,
                 });
             }
             let count = |name: &str| entry.get(name).and_then(Value::as_u64);

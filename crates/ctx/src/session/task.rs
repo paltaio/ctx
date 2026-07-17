@@ -14,6 +14,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::runner::{OutputLine, ProcessRunner, RunningProcess};
+use super::transcript::TranscriptTails;
 use super::{
     AGENT_TOKEN_ENV, AgentInfo, AgentJoin, AgentTokens, AskSpec, ManagerConfig, PendingKind,
     PendingResolution, ResolvedSpawn, SessionError, locks, prologue,
@@ -61,6 +62,9 @@ const BATCH_SEPARATOR: &str = "\n\n";
 /// How long a turn process may outlive its stdout stream before it is
 /// terminated.
 const EXIT_GRACE: Duration = Duration::from_secs(5);
+
+/// How often a turn's open transcript tails are polled for new lines.
+const TRANSCRIPT_POLL: Duration = Duration::from_millis(250);
 
 /// The rate-limit retry delay, in policy seconds, when the engine
 /// reported no parseable reset time.
@@ -875,6 +879,7 @@ fn attribute(event: Event, agent: &str) -> Event {
     let slot = match &mut event {
         Event::AgentText(e) => Some(&mut e.agent_id),
         Event::AgentReasoning(e) => Some(&mut e.agent_id),
+        Event::AgentInput(e) => Some(&mut e.agent_id),
         Event::ToolStarted(e) => Some(&mut e.agent_id),
         Event::TaskUpdate(e) => Some(&mut e.agent_id),
         Event::ToolCallback(e) => Some(&mut e.agent_id),
@@ -944,6 +949,13 @@ struct Announced {
     occupancy: Option<u64>,
     window: Option<u64>,
     steered: u64,
+}
+
+/// The per-turn feed state threaded through the line loop: the announce
+/// dedupe and the native-node transcript tails.
+struct FeedState {
+    announced: Announced,
+    tails: TranscriptTails,
 }
 
 /// Forwards the parser's newly harvested engine session id, occupancy
@@ -1020,7 +1032,7 @@ async fn forward_line(
     line: OutputLine,
     mut raw: RawTurn,
     parser: &mut dyn TurnParser,
-    announced: &mut Announced,
+    feed: &mut FeedState,
     tx: &mpsc::Sender<TurnMsg>,
 ) -> Result<RawTurn, Option<TurnEnded>> {
     // The raw log gets the line before the parser does, so the verbatim
@@ -1046,7 +1058,7 @@ async fn forward_line(
         parser.engine_session(),
         (parser.occupancy(), parser.context_window()),
         parser.steered(),
-        announced,
+        &mut feed.announced,
         tx,
     )
     .await
@@ -1056,6 +1068,7 @@ async fn forward_line(
     // Node opens precede the line's events, so nothing referencing a
     // node can outrun its `agent.started`.
     let ops = parser.take_native_ops();
+    let (raw, ops) = splice_transcripts(raw, ops, parser, &mut feed.tails).await?;
     if !ops.is_empty()
         && tx
             .send(TurnMsg::Native {
@@ -1079,6 +1092,108 @@ async fn forward_line(
             .is_err()
     {
         // The session task is gone; bail.
+        return Err(None);
+    }
+    Ok(raw)
+}
+
+/// Registers the transcript tails a batch's opens name and splices
+/// close-time backfill in: a close whose node has a tail first drains
+/// the file's unread lines into a node-keyed events op ahead of the
+/// close, so everything the transcript carried lands before the node
+/// finishes.
+async fn splice_transcripts(
+    mut raw: RawTurn,
+    ops: Vec<NativeOp>,
+    parser: &mut dyn TurnParser,
+    tails: &mut TranscriptTails,
+) -> Result<(RawTurn, Vec<NativeOp>), Option<TurnEnded>> {
+    let mut spliced = Vec::with_capacity(ops.len());
+    for op in ops {
+        match &op {
+            NativeOp::Open {
+                key,
+                transcript: Some(rel),
+                ..
+            } => tails.open(key, rel),
+            NativeOp::Close { key, .. } => {
+                if let Some(lines) = tails.finish(key).await
+                    && !lines.is_empty()
+                {
+                    let (returned, events) = feed_transcript(raw, key, lines, parser).await?;
+                    raw = returned;
+                    if !events.is_empty() {
+                        spliced.push(NativeOp::Events {
+                            key: key.clone(),
+                            events,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        spliced.push(op);
+    }
+    Ok((raw, spliced))
+}
+
+/// Raw-logs one node's tailed transcript lines, then normalizes them
+/// through the parser's transcript feed; raw persistence precedes
+/// parsing, the stdout rule.
+async fn feed_transcript(
+    raw: RawTurn,
+    key: &str,
+    lines: Vec<String>,
+    parser: &mut dyn TurnParser,
+) -> Result<(RawTurn, Vec<Event>), Option<TurnEnded>> {
+    let appended = tokio::task::spawn_blocking(move || {
+        let mut raw = raw;
+        for line in &lines {
+            let _ = raw.append_line(line);
+        }
+        (raw, lines)
+    })
+    .await;
+    let Ok((raw, lines)) = appended else {
+        return Err(Some(TurnEnded::NotRun {
+            detail: "raw log task failed".to_owned(),
+        }));
+    };
+    let events = lines
+        .iter()
+        .flat_map(|line| parser.feed_transcript_line(key, line))
+        .collect();
+    Ok((raw, events))
+}
+
+/// Polls every open transcript tail once, forwarding each node's new
+/// lines as a node-keyed events op.
+async fn poll_transcripts(
+    agent: &str,
+    turn: u32,
+    mut raw: RawTurn,
+    parser: &mut dyn TurnParser,
+    tails: &mut TranscriptTails,
+    tx: &mpsc::Sender<TurnMsg>,
+) -> Result<RawTurn, Option<TurnEnded>> {
+    let mut ops = Vec::new();
+    for (key, lines) in tails.read_new().await {
+        let (returned, events) = feed_transcript(raw, &key, lines, parser).await?;
+        raw = returned;
+        if !events.is_empty() {
+            ops.push(NativeOp::Events { key, events });
+        }
+    }
+    if !ops.is_empty()
+        && tx
+            .send(TurnMsg::Native {
+                agent: agent.to_owned(),
+                turn,
+                ops,
+            })
+            .await
+            .is_err()
+    {
         return Err(None);
     }
     Ok(raw)
@@ -1124,6 +1239,9 @@ struct TurnJob {
     runner: Arc<dyn ProcessRunner>,
     parser: Box<dyn TurnParser>,
     raw: RawTurn,
+    /// The turn's native-node transcript tails, rooted at the engine's
+    /// session-owned state dir.
+    tails: TranscriptTails,
     stall: Duration,
     turn_max: Duration,
     token: CancellationToken,
@@ -1204,11 +1322,16 @@ async fn spawn_process(
 }
 
 /// Drives one engine process: streams its output lines, persists each
-/// raw line before parsing it, forwards normalized events, and reports
-/// how the turn ended. Cancellation and stalls terminate the process;
-/// mid-turn control messages hand ladder steps and the backstop
-/// interrupt to the parser, and a parser that reports the turn over is
-/// shut down through the stdin-closing exit wait.
+/// raw line before parsing it, forwards normalized events, polls the
+/// open transcript tails, and reports how the turn ended. Cancellation
+/// and stalls terminate the process; mid-turn control messages hand
+/// ladder steps and the backstop interrupt to the parser, and a parser
+/// that reports the turn over is shut down through the stdin-closing
+/// exit wait.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one select loop; splitting scatters its exit paths"
+)]
 async fn run_turn(job: TurnJob) {
     let TurnJob {
         sid,
@@ -1218,6 +1341,7 @@ async fn run_turn(job: TurnJob) {
         runner,
         mut parser,
         mut raw,
+        tails,
         stall,
         turn_max,
         token,
@@ -1235,10 +1359,17 @@ async fn run_turn(job: TurnJob) {
             return;
         }
     };
-    let mut announced = Announced::default();
+    let mut feed = FeedState {
+        announced: Announced::default(),
+        tails,
+    };
     // A drained control channel is disabled rather than re-polled: recv
     // on a closed channel resolves immediately and would spin the loop.
     let mut ctl_open = true;
+    // Transcript tails poll on their own clock: the parent stream can
+    // sit quiet for a child's whole run while its file keeps growing.
+    let mut tail_poll = tokio::time::interval(TRANSCRIPT_POLL);
+    tail_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The wall-clock ceiling on this invocation, anchored now and ticking
     // through the whole streaming phase regardless of line activity.
     let deadline = tokio::time::Instant::now() + turn_max;
@@ -1270,6 +1401,28 @@ async fn run_turn(job: TurnJob) {
                 }
                 continue;
             }
+            _ = tail_poll.tick(), if feed.tails.active() => {
+                match poll_transcripts(
+                    &agent,
+                    turn,
+                    raw,
+                    parser.as_mut(),
+                    &mut feed.tails,
+                    &tx,
+                )
+                .await
+                {
+                    Ok(returned) => raw = returned,
+                    Err(bail) => {
+                        process.terminate().await;
+                        if let Some(end) = bail {
+                            let _ = tx.send(ended(end)).await;
+                        }
+                        return;
+                    }
+                }
+                continue;
+            }
             next = tokio::time::timeout(stall, process.next_line()) => next,
         };
         let line = match next {
@@ -1288,17 +1441,7 @@ async fn run_turn(job: TurnJob) {
                 return;
             }
         };
-        match forward_line(
-            &agent,
-            turn,
-            line,
-            raw,
-            parser.as_mut(),
-            &mut announced,
-            &tx,
-        )
-        .await
-        {
+        match forward_line(&agent, turn, line, raw, parser.as_mut(), &mut feed, &tx).await {
             Ok(returned) => raw = returned,
             Err(bail) => {
                 process.terminate().await;
@@ -2380,6 +2523,9 @@ impl SessionTask {
                     model,
                     phase_index,
                     phase_title,
+                    // The transcript source is the turn driver's to
+                    // tail; the node itself records none of it.
+                    transcript: _,
                 } => {
                     self.open_native_node(
                         reporter,
@@ -2396,6 +2542,9 @@ impl SessionTask {
                 }
                 NativeOp::Update { key, update } => {
                     self.native_task_update(reporter, &key, update).await;
+                }
+                NativeOp::Events { key, events } => {
+                    self.native_events(reporter, &key, events).await;
                 }
                 NativeOp::Close { key, end } => {
                     self.close_native_node(reporter, &key, end).await;
@@ -2416,6 +2565,30 @@ impl SessionTask {
             .cloned()
             .unwrap_or_else(|| reporter.to_owned());
         self.emit(Event::TaskUpdate(update)).await;
+    }
+
+    /// Emits a native node's transcript events under its agent id, and
+    /// feeds any file writes they carry to the lock observer as the
+    /// node's writes. Events for a key with no open node drop: the node
+    /// already closed, and its transcript is not the reporter's
+    /// conversation.
+    async fn native_events(&mut self, reporter: &str, key: &str, events: Vec<Event>) {
+        let Some(id) = self
+            .agents
+            .get(reporter)
+            .and_then(|a| a.native_open.get(key))
+            .cloned()
+        else {
+            return;
+        };
+        for event in events {
+            let event = attribute(event, &id);
+            let written = locks::written_path(&event);
+            self.emit(event).await;
+            if let Some(path) = written {
+                self.observe_write(&id, path).await;
+            }
+        }
     }
 
     /// Opens an observe-only native node under the reporting agent, or
@@ -4568,6 +4741,19 @@ impl SessionTask {
         }
     }
 
+    /// The engine-state dir an agent's native-node transcript tails
+    /// resolve against; `None` - the agent gone or the dir unresolvable
+    /// - just leaves the turn's nodes at the lifecycle floor.
+    async fn transcript_root(&self, id: &str) -> Option<PathBuf> {
+        let engine = self.agents.get(id).map(|a| a.engine_name.clone())?;
+        let store = Arc::clone(&self.store);
+        let sid = self.sid.clone();
+        tokio::task::spawn_blocking(move || store.engine_state_dir(&sid, &engine).ok())
+            .await
+            .ok()
+            .flatten()
+    }
+
     /// Runs one engine invocation for an agent: builds the spec with the
     /// remaining allowances, opens the raw log, and spawns the turn task.
     async fn start_turn(&mut self, id: &str, prompt: String) {
@@ -4676,6 +4862,7 @@ impl SessionTask {
             runner: Arc::clone(&self.runner),
             parser,
             raw,
+            tails: TranscriptTails::new(self.transcript_root(id).await),
             stall: self.manager.stall_timeout,
             turn_max: Duration::from_secs(self.turn_max_s()),
             token,

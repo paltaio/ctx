@@ -143,7 +143,16 @@ async fn native_nodes_open_and_close_with_reported_statuses() {
         "got {events:#?}"
     );
 
-    // The nodes ride the meta agent table like any agent.
+    // The nodes ride the meta agent table like any agent. The meta
+    // projection trails the event log; wait for the statuses to land
+    // before asserting on them.
+    wait_until(&rig.store, &sid, |_| {
+        let meta = rig.store.read_meta(&sid).unwrap();
+        ["a2", "a3"]
+            .into_iter()
+            .all(|id| meta.agents.get(id).is_some_and(|a| a.status.is_some()))
+    })
+    .await;
     let meta = rig.store.read_meta(&sid).unwrap();
     let run_row = &meta.agents["a2"];
     assert_eq!(
@@ -205,6 +214,170 @@ async fn task_updates_for_a_backed_task_attribute_to_the_node() {
     // The node's lifecycle stands around the update.
     assert_eq!(started(&events, "a2").name.as_deref(), Some("bg-agent"));
     assert_eq!(finished(&events, "a2").status, AgentStatus::Completed);
+}
+
+#[tokio::test]
+async fn transcript_lines_stream_to_the_open_node_and_precede_its_close() {
+    let rig = rig(&[lines(&[
+        native_open(json!({"key": "n1", "name": "tailed", "transcript": "tails/n1.jsonl"})),
+        sleep_line(3000),
+        native_close(json!({"key": "n1", "status": "completed"})),
+        final_line("done"),
+        EXIT_OK.to_owned(),
+    ])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("tail me"))
+        .await
+        .unwrap();
+    wait_started(&rig, &sid, "a2").await;
+
+    // The transcript file appears and grows while the node is open.
+    let dir = rig
+        .store
+        .engine_state_dir(&sid, "fake")
+        .unwrap()
+        .join("tails");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("n1.jsonl");
+    std::fs::write(
+        &file,
+        "{\"input\":\"do the sub-task\"}\n{\"text\":\"working\"}\n",
+    )
+    .unwrap();
+
+    // The tail streams mid-run: both events land, node-attributed,
+    // before the node closes.
+    let events = wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentText(t) if t.agent_id == "a2" && t.text == "working"))
+    })
+    .await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentInput(i) if i.agent_id == "a2" && i.text == "do the sub-task")),
+        "the first transcript input rides the node: {events:#?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == "a2")),
+        "the tail streamed while the node was still open"
+    );
+
+    // A line landing near the close is still emitted ahead of the
+    // node's finish - live when a poll catches it, backfilled at close
+    // otherwise - and exactly once either way.
+    let mut grown = std::fs::read(&file).unwrap();
+    grown.extend_from_slice(b"{\"text\":\"late\"}\n");
+    std::fs::write(&file, grown).unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let late_at = events
+        .iter()
+        .position(|e| matches!(e, Event::AgentText(t) if t.agent_id == "a2" && t.text == "late"))
+        .expect("the late line was emitted");
+    let finished_at = events
+        .iter()
+        .position(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == "a2"))
+        .expect("the node finished");
+    assert!(late_at < finished_at, "transcript lines precede the close");
+    for text in ["working", "late"] {
+        let count = events
+            .iter()
+            .filter(|e| matches!(e, Event::AgentText(t) if t.agent_id == "a2" && t.text == text))
+            .count();
+        assert_eq!(count, 1, "{text} emitted exactly once");
+    }
+}
+
+#[tokio::test]
+async fn lines_unread_at_close_backfill_before_the_node_finishes() {
+    // The whole transcript exists before the node opens, and the close
+    // follows the open on the next stream line: nothing is left for a
+    // live poll, so the lines land through the close-time backfill. The
+    // final line has no trailing newline; the close reads it whole.
+    let rig = rig(&[lines(&[
+        sleep_line(1500),
+        native_open(json!({"key": "n1", "name": "backfilled", "transcript": "tails/n1.jsonl"})),
+        native_close(json!({"key": "n1", "status": "completed"})),
+        final_line("done"),
+        EXIT_OK.to_owned(),
+    ])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("backfill"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+    let dir = rig
+        .store
+        .engine_state_dir(&sid, "fake")
+        .unwrap()
+        .join("tails");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("n1.jsonl"),
+        "{\"input\":\"seeded\"}\n{\"text\":\"one\"}\n{\"text\":\"tail\"}",
+    )
+    .unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let finished_at = events
+        .iter()
+        .position(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == "a2"))
+        .expect("the node finished");
+    let input_at = events
+        .iter()
+        .position(|e| matches!(e, Event::AgentInput(i) if i.agent_id == "a2" && i.text == "seeded"))
+        .expect("the prompt input was backfilled");
+    assert!(input_at < finished_at);
+    for text in ["one", "tail"] {
+        let at = events
+            .iter()
+            .position(|e| matches!(e, Event::AgentText(t) if t.agent_id == "a2" && t.text == text))
+            .unwrap_or_else(|| panic!("{text} was not backfilled: {events:#?}"));
+        assert!(at < finished_at, "{text} lands before the node's finish");
+    }
+}
+
+#[tokio::test]
+async fn an_absent_transcript_leaves_the_node_at_the_lifecycle_floor() {
+    let rig = rig(&[lines(&[
+        native_open(json!({"key": "n1", "name": "floored", "transcript": "tails/never.jsonl"})),
+        native_update(
+            json!({"key": "n1", "update": {"task_id": "n1", "phase": "updated", "status": "running"}}),
+        ),
+        native_close(json!({"key": "n1", "status": "completed"})),
+        final_line("done"),
+        EXIT_OK.to_owned(),
+    ])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("no file"))
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    // The floor stands - started, task.update, finished - and the
+    // absent file fails nothing.
+    assert_eq!(started(&events, "a2").name.as_deref(), Some("floored"));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::TaskUpdate(u) if u.agent_id == "a2")),
+        "got {events:#?}"
+    );
+    assert_eq!(finished(&events, "a2").status, AgentStatus::Completed);
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            Event::AgentText(t) if t.agent_id == "a2"
+        ) || matches!(e, Event::AgentInput(i) if i.agent_id == "a2")),
+        "no transcript events for the node: {events:#?}"
+    );
+    assert_eq!(finished(&events, "a1").status, AgentStatus::Completed);
 }
 
 #[tokio::test]
@@ -293,6 +466,14 @@ async fn completion_orphans_a_native_node_left_open() {
     // turn's process.
     assert_eq!(finished(&events, "a2").status, AgentStatus::Orphaned);
     assert_eq!(finished(&events, "a1").status, AgentStatus::Completed);
+    // The meta projection trails the event log; wait for the status
+    // and state to land before asserting on them.
+    wait_until(&rig.store, &sid, |_| {
+        let meta = rig.store.read_meta(&sid).unwrap();
+        meta.state == SessionState::Completed
+            && meta.agents.get("a2").is_some_and(|a| a.status.is_some())
+    })
+    .await;
     let meta = rig.store.read_meta(&sid).unwrap();
     assert_eq!(meta.agents["a2"].status, Some(AgentStatus::Orphaned));
     assert_eq!(meta.state, SessionState::Completed);
@@ -331,6 +512,17 @@ async fn exhausted_result_retries_orphan_open_native_nodes() {
     let root = finished(&events, "a1");
     assert_eq!(root.status, AgentStatus::Failed);
     assert_eq!(root.message.as_deref(), Some("result retries exhausted"));
+    // The meta projection trails the event log; wait for the status to
+    // land before asserting on it.
+    wait_until(&rig.store, &sid, |_| {
+        rig.store
+            .read_meta(&sid)
+            .unwrap()
+            .agents
+            .get("a2")
+            .is_some_and(|a| a.status.is_some())
+    })
+    .await;
     let meta = rig.store.read_meta(&sid).unwrap();
     assert_eq!(meta.agents["a2"].status, Some(AgentStatus::Orphaned));
 }

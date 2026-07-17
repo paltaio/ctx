@@ -19,9 +19,14 @@
 //! - `{"lost_session": true}` flags the resumed engine session as gone
 //!   engine-side.
 //! - `{"native_open": {"key": "<k>", "parent": "<k>"?, "name": "<text>"?,
-//!   "model": "<id>"?, "phase_index": <n>?, "phase_title": "<text>"?}}`
+//!   "model": "<id>"?, "phase_index": <n>?, "phase_title": "<text>"?,
+//!   "transcript": "<relpath>"?}}`
 //!   opens a native node under the turn's agent (or under the node
-//!   keyed `parent`).
+//!   keyed `parent`); `transcript` names the node's tailable transcript
+//!   file relative to the session's engine-state dir. Transcript lines
+//!   normalize as `{"input": "<text>"}` -> `agent.input` and
+//!   `{"text": "<text>"}` -> final `agent.text`; anything else yields
+//!   nothing.
 //! - `{"native_update": {"key": "<k>", "update": {task.update fields}}}`
 //!   emits a `task.update` attributed to the node keyed `<k>`; the
 //!   update's `agent_id` is stamped by the session layer.
@@ -240,6 +245,7 @@ fn native_open(open: &Value) -> Option<NativeOp> {
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok()),
         phase_title: text("phase_title"),
+        transcript: text("transcript"),
     })
 }
 
@@ -394,6 +400,26 @@ impl TurnParser for FakeParser {
 
     fn take_native_ops(&mut self) -> Vec<NativeOp> {
         std::mem::take(&mut self.native_ops)
+    }
+
+    fn feed_transcript_line(&mut self, _key: &str, line: &str) -> Vec<Event> {
+        let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line) else {
+            return Vec::new();
+        };
+        if let Some(text) = record.get("input").and_then(Value::as_str) {
+            return vec![Event::AgentInput(crate::wire::AgentInput {
+                agent_id: String::new(),
+                text: text.to_owned(),
+            })];
+        }
+        if let Some(text) = record.get("text").and_then(Value::as_str) {
+            return vec![Event::AgentText(crate::wire::AgentText {
+                agent_id: String::new(),
+                text: text.to_owned(),
+                r#final: Some(true),
+            })];
+        }
+        Vec::new()
     }
 
     fn finish(self: Box<Self>) -> TurnOutcome {

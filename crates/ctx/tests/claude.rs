@@ -37,6 +37,19 @@ fn parse_fixture_with_ops(name: &str) -> (Vec<Event>, Vec<NativeOp>, TurnOutcome
     common_turn::parse_fixture_with_ops(Box::new(ClaudeParser::default()), "claude", name)
 }
 
+/// The lines of a captured sidechain transcript fixture.
+fn sidechain_lines(name: &str) -> Vec<String> {
+    fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/claude")
+            .join(name),
+    )
+    .unwrap()
+    .lines()
+    .map(str::to_owned)
+    .collect()
+}
+
 fn spec(engine_session: Option<&str>) -> TurnSpec {
     common_turn::spec("haiku", engine_session)
 }
@@ -619,6 +632,7 @@ fn a_foreground_subagent_derives_a_native_node() {
             model,
             phase_index,
             phase_title,
+            transcript,
         },
         NativeOp::Update {
             key: k1,
@@ -642,6 +656,13 @@ fn a_foreground_subagent_derives_a_native_node() {
     assert_eq!(name.as_deref(), Some("Simple test agent"));
     assert_eq!(model, &None);
     assert_eq!((*phase_index, phase_title.as_deref()), (None, None));
+    assert_eq!(
+        transcript.as_deref(),
+        Some(
+            "projects/-workspace/9614ae75-655b-42fe-8a18-4702398c6932/subagents/agent-a8f5c421f926daf89.jsonl"
+        ),
+        "the sidechain path derives from the fixed cwd slug, the harvested session, and the task id"
+    );
     for k in [k1, k2, k3, k4] {
         assert_eq!(k, key);
     }
@@ -757,6 +778,7 @@ fn a_workflow_derives_a_run_node_and_phase_tagged_children() {
             parent: None,
             name: run_name,
             model: None,
+            transcript: run_transcript,
             ..
         },
         NativeOp::Update {
@@ -770,6 +792,7 @@ fn a_workflow_derives_a_run_node_and_phase_tagged_children() {
             model: m1,
             phase_index: pi1,
             phase_title: pt1,
+            transcript: t1,
         },
         NativeOp::Update {
             key: u1,
@@ -788,6 +811,7 @@ fn a_workflow_derives_a_run_node_and_phase_tagged_children() {
             parent: p2,
             phase_index: pi2,
             phase_title: pt2,
+            transcript: t2,
             ..
         },
         NativeOp::Update {
@@ -822,6 +846,10 @@ fn a_workflow_derives_a_run_node_and_phase_tagged_children() {
     assert_eq!(run, "wfgujqdrm");
     assert_eq!(run_name.as_deref(), Some("test-workflow"));
     assert_eq!(run_started.phase, TaskPhase::Started);
+    assert_eq!(
+        run_transcript, &None,
+        "the run node has no per-node transcript file"
+    );
 
     // Children open from their first workflow_progress appearance,
     // phase-tagged and modeled from the entry, parented under the run.
@@ -830,9 +858,23 @@ fn a_workflow_derives_a_run_node_and_phase_tagged_children() {
     assert_eq!(label1.as_deref(), Some("Reply with only the word ok"));
     assert_eq!(m1.as_deref(), Some("claude-haiku-4-5-20251001"));
     assert_eq!((*pi1, pt1.as_deref()), (Some(1), Some("Agent 1")));
+    // The run id comes from the launch tool_result; the child paths
+    // nest under its wf_<run> dir.
+    assert_eq!(
+        t1.as_deref(),
+        Some(
+            "projects/-workspace/a8d24a94-3c85-4778-aa48-0403af43c33a/subagents/workflows/wf_1517b156-499/agent-a70face798cea205f.jsonl"
+        )
+    );
     assert_eq!(child2, "aac1442b1d80f0544");
     assert_eq!(p2.as_deref(), Some("wfgujqdrm"));
     assert_eq!((*pi2, pt2.as_deref()), (Some(2), Some("Agent 2")));
+    assert_eq!(
+        t2.as_deref(),
+        Some(
+            "projects/-workspace/a8d24a94-3c85-4778-aa48-0403af43c33a/subagents/workflows/wf_1517b156-499/agent-aac1442b1d80f0544.jsonl"
+        )
+    );
 
     // Child updates carry the run's task id and phase updated; the
     // terminal state rides the close, never a finished phase.
@@ -925,6 +967,120 @@ fn a_failed_task_notification_closes_the_node_failed() {
         &NativeEnd::Failed {
             message: "failed: it broke".to_owned()
         }
+    );
+}
+
+#[test]
+fn a_sidechain_transcript_normalizes_under_the_locked_mapping() {
+    let mut parser = ClaudeParser::default();
+    let per_line: Vec<Vec<Event>> = sidechain_lines("native-sidechain-subagent.jsonl")
+        .iter()
+        .map(|line| parser.feed_transcript_line("a887be1d8efe890e3", line))
+        .collect();
+
+    // The first user text line is the node's prompt, its opening
+    // agent.input; the session layer stamps the node's id.
+    let [Event::AgentInput(prompt)] = per_line[0].as_slice() else {
+        panic!("unexpected events for the prompt line: {:?}", per_line[0]);
+    };
+    assert_eq!(
+        prompt.text,
+        "Count from 1 to 10, one number per line, thinking briefly between each number. \
+         Then tell me you are done."
+    );
+    assert!(prompt.agent_id.is_empty());
+
+    // Attachment lines are raw-log-only: no typed event, no log noise.
+    assert!(per_line[1].is_empty(), "got {:?}", per_line[1]);
+    assert!(per_line[2].is_empty(), "got {:?}", per_line[2]);
+
+    // Assistant snapshots normalize as whole final text frames; this
+    // capture's thinking blocks are signature-only, so they yield
+    // nothing, like the parent stream's.
+    let texts: Vec<&str> = per_line
+        .iter()
+        .flatten()
+        .filter_map(|e| match e {
+            Event::AgentText(t) => {
+                assert_eq!(t.r#final, Some(true));
+                Some(t.text.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts.len(), 11, "one text frame per assistant message");
+    assert_eq!(texts[0], "1");
+    assert_eq!(texts[10], "I am done.");
+    assert!(
+        !per_line
+            .iter()
+            .flatten()
+            .any(|e| matches!(e, Event::AgentReasoning(_) | Event::Log(_))),
+        "empty thinking and attachments yield nothing"
+    );
+
+    // The child's conversation never bleeds into the parent's outcome.
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.final_text, None);
+}
+
+#[test]
+fn a_workflow_agents_sidechain_normalizes_the_same_way() {
+    let mut parser = ClaudeParser::default();
+    let events: Vec<Event> = sidechain_lines("native-sidechain-workflow-agent.jsonl")
+        .iter()
+        .flat_map(|line| parser.feed_transcript_line("a70face798cea205f", line))
+        .collect();
+
+    let [Event::AgentInput(prompt), Event::AgentText(text)] = events.as_slice() else {
+        panic!("unexpected events: {events:?}");
+    };
+    assert_eq!(prompt.text, "Reply with only the word ok");
+    assert_eq!(text.text, "ok");
+}
+
+#[test]
+fn sidechain_thinking_and_tool_pairs_normalize_like_the_parent_streams() {
+    let mut parser = ClaudeParser::default();
+    let events = parser.feed_transcript_line(
+        "k1",
+        r#"{"isSidechain":true,"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"count carefully"},{"type":"tool_use","id":"toolu_s1","name":"Edit","input":{"file_path":"/workspace/a.rs"}}]}}"#,
+    );
+    let [Event::AgentReasoning(reasoning), Event::ToolStarted(tool)] = events.as_slice() else {
+        panic!("unexpected events: {events:?}");
+    };
+    assert_eq!(reasoning.summary, "count carefully");
+    assert_eq!(tool.call_id, "toolu_s1");
+    assert_eq!(tool.tool, "edit", "tool names normalize");
+    assert_eq!(tool.args["file_path"], "/workspace/a.rs");
+
+    // The tool_result-bearing user line closes the pair exactly as the
+    // parent stream's would.
+    let events = parser.feed_transcript_line(
+        "k1",
+        r#"{"isSidechain":true,"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_s1","content":"ok","is_error":false}]}}"#,
+    );
+    let [Event::ToolFinished(finish)] = events.as_slice() else {
+        panic!("unexpected events: {events:?}");
+    };
+    assert_eq!(finish.call_id, "toolu_s1");
+    assert!(finish.ok);
+}
+
+#[test]
+fn sidechain_format_drift_degrades_that_node_only() {
+    let mut parser = ClaudeParser::default();
+    let text_line = r#"{"isSidechain":true,"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}"#;
+
+    assert!(parser.feed_transcript_line("k1", "not json").is_empty());
+    assert!(
+        parser.feed_transcript_line("k1", text_line).is_empty(),
+        "the drifted node's feed stays dead"
+    );
+    let events = parser.feed_transcript_line("k2", text_line);
+    assert!(
+        matches!(events.as_slice(), [Event::AgentText(t)] if t.text == "ok"),
+        "another node's feed is untouched: {events:?}"
     );
 }
 

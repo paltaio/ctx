@@ -36,6 +36,7 @@ mod prologue;
 mod reaper;
 mod runner;
 mod task;
+mod transcript;
 
 pub use reaper::{IdleReaper, ReaperConfig};
 pub use runner::{
