@@ -16,9 +16,10 @@ import { attachmentNote } from "../attachments";
 import { ENGINE_IDS, asEngineId } from "../engines";
 import { fmtBytes, fmtCost, fmtTokens } from "../format";
 import type { AppState, Item, Timeline } from "../store";
-import { getState, patch } from "../store";
+import { agentItems, getState, patch } from "../store";
 import type { EngineProfile } from "../wire";
 import { FINISHED_STATES } from "../wire";
+import { AgentRail, DrillBar, DrillTasks, rebased } from "./agents";
 import { ContextGauge, EgressChip, QuotaChip, Spinner, StateChip, TurnMeter } from "./bits";
 import { FilesPanel } from "./files";
 import { TimelineItem } from "./items";
@@ -603,6 +604,10 @@ export function SessionScreen({ s }: { s: AppState }) {
   const stuckRef = useRef(true);
   const [unstuck, setUnstuck] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);
+  // the drilled agent's id; undefined shows the whole-session timeline
+  const [agentSel, setAgentSel] = useState<string | undefined>(undefined);
+
+  useEffect(() => setAgentSel(undefined), [sid]);
 
   const itemCount = t?.items.length ?? 0;
   const lastSeq = t?.lastSeq ?? 0;
@@ -610,7 +615,7 @@ export function SessionScreen({ s }: { s: AppState }) {
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (el && stuckRef.current) el.scrollTop = el.scrollHeight;
-  }, [itemCount, lastSeq]);
+  }, [itemCount, lastSeq, agentSel]);
 
   // The engine whose account this session runs under: the root agent's
   // current engine (it follows a mid-session rebind), or the session
@@ -656,7 +661,19 @@ export function SessionScreen({ s }: { s: AppState }) {
   const hiddenLogs = t.items.filter(
     (it) => it.kind === "system" && it.isLog && it.sev === "dim",
   ).length;
-  const items = visibleItems(t, s.showSystem);
+  // a stale selection (session switch race) falls back to the whole view
+  const sel = agentSel !== undefined && t.agents[agentSel] ? agentSel : undefined;
+  const selInfo = sel !== undefined ? t.agents[sel] : undefined;
+  const items =
+    sel !== undefined
+      ? agentItems(t, sel).map((it) => rebased(it, selInfo?.depth ?? 0))
+      : visibleItems(t, s.showSystem);
+  const pickAgent = (id?: string) => {
+    setAgentSel(id);
+    // a fresh view starts pinned to the live tail
+    stuckRef.current = true;
+    setUnstuck(false);
+  };
   const authed = engine ? s.profiles[engine].filter((p) => p.status === "authenticated") : [];
   const expired = engine ? s.profiles[engine].filter((p) => p.status === "expired") : [];
   const egress = s.sessionEgress[sid];
@@ -757,13 +774,23 @@ export function SessionScreen({ s }: { s: AppState }) {
         </div>
       )}
       <div class="session-body">
+        {t.agentOrder.length > 1 && <AgentRail t={t} sel={sel} onPick={pickAgent} />}
         <div class="session-main">
+          {sel !== undefined && <DrillBar t={t} sel={sel} onPick={pickAgent} />}
+          {sel !== undefined && <DrillTasks t={t} sel={sel} />}
           <div class="timeline-wrap">
             <div class="timeline" ref={scrollRef} onScroll={onScroll}>
               {items.length === 0 ? (
-                <div class="timeline-empty">
-                  <Spinner /> Waiting for the first event from this session.
-                </div>
+                sel !== undefined ? (
+                  <div class="timeline-empty">
+                    {selInfo?.status === "live" && <Spinner />} No events from this agent
+                    {selInfo?.status === "live" ? " yet." : "."}
+                  </div>
+                ) : (
+                  <div class="timeline-empty">
+                    <Spinner /> Waiting for the first event from this session.
+                  </div>
+                )
               ) : (
                 items.map((it) => <TimelineItem sid={sid} item={it} key={it.seq} />)
               )}
@@ -783,14 +810,16 @@ export function SessionScreen({ s }: { s: AppState }) {
             )}
           </div>
           <div class="session-footer">
-            <label class="sys-toggle">
-              <input
-                type="checkbox"
-                checked={s.showSystem}
-                onChange={(e) => patch({ showSystem: (e.target as HTMLInputElement).checked })}
-              />
-              system events{hiddenLogs > 0 && !s.showSystem ? ` (${hiddenLogs} hidden)` : ""}
-            </label>
+            {sel === undefined && (
+              <label class="sys-toggle">
+                <input
+                  type="checkbox"
+                  checked={s.showSystem}
+                  onChange={(e) => patch({ showSystem: (e.target as HTMLInputElement).checked })}
+                />
+                system events{hiddenLogs > 0 && !s.showSystem ? ` (${hiddenLogs} hidden)` : ""}
+              </label>
+            )}
             {s.wsStatus !== "open" && <span class="ws-badge">reconnecting</span>}
             {s.sendError && <span class="form-error footer-error">{s.sendError}</span>}
           </div>

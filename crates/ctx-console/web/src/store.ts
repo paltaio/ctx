@@ -789,6 +789,34 @@ export function agentChildren(t: Timeline, parentId: string | undefined): string
   return t.agentOrder.filter((id) => t.agents[id]?.parentId === parentId);
 }
 
+// The items attributed to one agent, in timeline order.
+export function agentItems(t: Timeline, agentId: string): Item[] {
+  return t.items.filter((it) => "agentId" in it && it.agentId === agentId);
+}
+
+// The ancestor chain from the root down to the agent, both inclusive;
+// cycles and missing parents end the walk.
+export function agentPath(t: Timeline, agentId: string): string[] {
+  const path: string[] = [];
+  let cur: string | undefined = agentId;
+  while (cur !== undefined && !path.includes(cur)) {
+    path.unshift(cur);
+    cur = t.agents[cur]?.parentId;
+  }
+  return path;
+}
+
+// The tasks whose latest update attributed them to the agent, in
+// first-update order.
+export function agentTasks(t: Timeline, agentId: string): { id: string; task: TaskInfo }[] {
+  const out: { id: string; task: TaskInfo }[] = [];
+  for (const id of t.taskOrder) {
+    const task = t.tasks[id];
+    if (task && task.agentId === agentId) out.push({ id, task });
+  }
+  return out;
+}
+
 // One phase of a workflow run and the child agents running it.
 export interface WorkflowPhase {
   index?: number;
