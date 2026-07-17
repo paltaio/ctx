@@ -1090,28 +1090,27 @@ async fn definition_spawn_codex_by_name() {
     .await;
 }
 
-/// The scout definition's claude tools list; Bash stays granted so the
-/// child could still reach the helper CLI.
+/// The scout definition's claude tools list; it omits `Bash`, so the
+/// child cannot reach the helper CLI.
 const NARROWED_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
 
-/// The standard allowlist tools the definition omits.
-const NARROWED_OUT: [&str; 6] = [
+/// The standard allowlist tools the definition omits; the list leaves
+/// out `Task`, `Agent`, and `Workflow`, so the child loses the native
+/// spawn surface.
+const NARROWED_OUT: [&str; 9] = [
     "Bash",
     "Write",
     "Edit",
     "WebSearch",
     "WebFetch",
     "TodoWrite",
-];
-
-/// The containment entries, never grantable.
-const CONTAINMENT: [&str; 5] = [
     "Task",
     "Agent",
     "Workflow",
-    "AskUserQuestion",
-    "ExitPlanMode",
 ];
+
+/// The containment entries, never grantable.
+const CONTAINMENT: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
 
 /// The narrowed-exec smoke on claude: the spawned definition's child
 /// runs with the definition's tools list, and its `system/init` stream

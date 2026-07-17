@@ -58,9 +58,9 @@ fn a_first_turn_builds_the_headless_exec() {
         "--session-id",
         session,
         "--disallowedTools",
-        "Task,Agent,Workflow,AskUserQuestion,ExitPlanMode",
+        "AskUserQuestion,ExitPlanMode",
         "--allowedTools",
-        "Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,TodoWrite",
+        "Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,TodoWrite,Task,Agent,Workflow",
         "--permission-mode",
         "dontAsk",
         "--setting-sources",
@@ -79,7 +79,6 @@ fn a_first_turn_builds_the_headless_exec() {
         ("NO_PROXY", "127.0.0.1,localhost"),
         ("DISABLE_AUTOUPDATER", "1"),
         ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
-        ("CLAUDE_CODE_DISABLE_WORKFLOWS", "1"),
     ];
     assert_eq!(
         env,
@@ -186,11 +185,12 @@ fn a_tools_list_narrows_through_removal() {
     assert_eq!(
         flag_value(&argv, "--disallowedTools"),
         Some(
-            "Task,Agent,Workflow,AskUserQuestion,ExitPlanMode,\
-             Bash,Write,Edit,Glob,WebSearch,WebFetch,TodoWrite"
+            "AskUserQuestion,ExitPlanMode,\
+             Bash,Write,Edit,Glob,WebSearch,WebFetch,TodoWrite,Task,Agent,Workflow"
         ),
         "the containment entries stay appended and every standard \
-         allowlist tool outside the list moves onto the disallow argv"
+         allowlist tool outside the list moves onto the disallow argv, \
+         the native spawn surface included"
     );
 }
 

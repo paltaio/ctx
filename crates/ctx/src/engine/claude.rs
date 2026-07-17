@@ -2,10 +2,10 @@
 //! normalizes the CLI's stream-json output.
 //!
 //! Turns run headless with the tool allowlist and `--permission-mode
-//! dontAsk`, so native tools execute without prompts; `Task`, `Agent`,
-//! `Workflow`, `AskUserQuestion`, and `ExitPlanMode` are disallowed so
-//! subagents, orchestration, and questions go through the harness
-//! helpers. The prompt rides on stdin.
+//! dontAsk`, so native tools execute without prompts; the engine's own
+//! subagent and workflow tools stay on and allowlisted, while
+//! `AskUserQuestion` and `ExitPlanMode` are disallowed so questions go
+//! through the harness helpers. The prompt rides on stdin.
 //!
 //! First turns mint a fresh session id and pass it as `--session-id`, so
 //! the engine session is known from the exec's argv before the stream
@@ -43,17 +43,14 @@ const BIN: &str = "/ctx/engine-bin/claude/claude";
 
 /// Containment tools removed from the model's context outright, on
 /// every exec.
-const DISALLOWED_TOOLS: [&str; 5] = [
-    "Task",
-    "Agent",
-    "Workflow",
-    "AskUserQuestion",
-    "ExitPlanMode",
-];
+const DISALLOWED_TOOLS: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
 
 /// The standard allowlist: native tools granted permission to run
 /// without prompts. A definition `tools` list narrows within it.
-const ALLOWED_TOOLS: [&str; 9] = [
+/// `Task` and `Agent` name the same subagent tool; both ride the list
+/// so a pin bump flipping the registered name cannot drop the grant,
+/// and a definition must omit both for the surface to go away.
+const ALLOWED_TOOLS: [&str; 12] = [
     "Bash",
     "Read",
     "Write",
@@ -63,6 +60,9 @@ const ALLOWED_TOOLS: [&str; 9] = [
     "WebSearch",
     "WebFetch",
     "TodoWrite",
+    "Task",
+    "Agent",
+    "Workflow",
 ];
 
 /// The shim binary baked into the sandbox image; the steer hook command
@@ -830,7 +830,6 @@ fn claude_env() -> Vec<(String, String)> {
         [
             ("DISABLE_AUTOUPDATER", "1"),
             ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
-            ("CLAUDE_CODE_DISABLE_WORKFLOWS", "1"),
         ]
         .map(|(k, v)| (k.to_owned(), v.to_owned())),
     );

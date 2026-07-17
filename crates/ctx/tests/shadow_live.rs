@@ -61,9 +61,9 @@ fn claude_exec(session_id: &str) -> ExecSpec {
         "--session-id",
         session_id,
         "--disallowedTools",
-        "Task,Agent,Workflow,AskUserQuestion,ExitPlanMode",
+        "AskUserQuestion,ExitPlanMode",
         "--allowedTools",
-        "Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,TodoWrite",
+        "Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,TodoWrite,Task,Agent,Workflow",
         "--permission-mode",
         "dontAsk",
         "--setting-sources",
@@ -78,7 +78,6 @@ fn claude_exec(session_id: &str) -> ExecSpec {
         ("NO_PROXY", "127.0.0.1,localhost"),
         ("DISABLE_AUTOUPDATER", "1"),
         ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
-        ("CLAUDE_CODE_DISABLE_WORKFLOWS", "1"),
     ];
     ExecSpec::Sandbox {
         argv: argv.iter().map(ToString::to_string).collect(),
