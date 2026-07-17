@@ -3,10 +3,17 @@
 //! fixture-stream parse driver.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use ctx::engine::{ExecSpec, TurnOutcome, TurnParser, TurnSpec};
+use ctx::engine::{ExecSpec, NativeOp, TurnOutcome, TurnParser, TurnSpec};
 use ctx::wire::Event;
+
+fn fixture_path(dir: &str, name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(dir)
+        .join(name)
+}
 
 /// Runs a captured CLI stream from `tests/fixtures/<dir>/<name>` through
 /// the parser and returns the events with the finished outcome.
@@ -15,15 +22,28 @@ pub(crate) fn parse_fixture(
     dir: &str,
     name: &str,
 ) -> (Vec<Event>, TurnOutcome) {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(dir)
-        .join(name);
     let mut events = Vec::new();
-    for line in fs::read_to_string(&path).unwrap().lines() {
+    for line in fs::read_to_string(fixture_path(dir, name)).unwrap().lines() {
         events.extend(parser.feed_line(line));
     }
     (events, parser.finish())
+}
+
+/// Like [`parse_fixture`], also collecting the native-node ops the
+/// stream yields, drained after every fed line as the runner drains
+/// them.
+pub(crate) fn parse_fixture_with_ops(
+    mut parser: Box<dyn TurnParser>,
+    dir: &str,
+    name: &str,
+) -> (Vec<Event>, Vec<NativeOp>, TurnOutcome) {
+    let mut events = Vec::new();
+    let mut ops = Vec::new();
+    for line in fs::read_to_string(fixture_path(dir, name)).unwrap().lines() {
+        events.extend(parser.feed_line(line));
+        ops.extend(parser.take_native_ops());
+    }
+    (events, ops, parser.finish())
 }
 
 /// A baseline turn spec on the given model; tests override the rest via

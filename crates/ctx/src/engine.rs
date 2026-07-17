@@ -26,7 +26,7 @@ use crate::sandbox::{
     BindMount, ExecChunk, ExecHandle, MountMode, SandboxDriver, SandboxError, SandboxId,
     SandboxSpec, grant_to_sandbox_user,
 };
-use crate::wire::{Event, Log, error_chain};
+use crate::wire::{Event, Log, TaskUpdate, error_chain};
 
 pub mod claude;
 pub mod codex;
@@ -354,6 +354,17 @@ pub enum NativeOp {
         /// attributes phases.
         phase_index: Option<u32>,
         phase_title: Option<String>,
+    },
+    /// A `task.update` for the engine-side task backing a node: the
+    /// session layer stamps the node's agent id and emits it, so task
+    /// progress attributes to the node instead of the reporting agent.
+    /// A key no node is open under falls back to the reporting agent,
+    /// the plain-task attribution.
+    Update {
+        key: String,
+        /// The update payload; `agent_id` is left empty for the session
+        /// layer to stamp.
+        update: TaskUpdate,
     },
     /// A native node reached an engine-reported end.
     Close { key: String, end: NativeEnd },

@@ -9,7 +9,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use ctx::engine::claude::{ClaudeEngine, ClaudeParser, is_uuid, run_login_flow};
-use ctx::engine::{AccountInfo, Engine, EngineError, TurnEnd, TurnOutcome, TurnParser, TurnSpec};
+use ctx::engine::{
+    AccountInfo, Engine, EngineError, NativeEnd, NativeOp, TurnEnd, TurnOutcome, TurnParser,
+    TurnSpec,
+};
 use ctx::wire::{Event, TaskPhase, TaskUsage};
 use tokio::time::timeout;
 
@@ -28,6 +31,10 @@ use common_turn::{TurnExec, flag_value, sandbox_exec};
 
 fn parse_fixture(name: &str) -> (Vec<Event>, TurnOutcome) {
     common_turn::parse_fixture(Box::new(ClaudeParser::default()), "claude", name)
+}
+
+fn parse_fixture_with_ops(name: &str) -> (Vec<Event>, Vec<NativeOp>, TurnOutcome) {
+    common_turn::parse_fixture_with_ops(Box::new(ClaudeParser::default()), "claude", name)
 }
 
 fn spec(engine_session: Option<&str>) -> TurnSpec {
@@ -570,13 +577,20 @@ fn background_task_lifecycle_lines_map_to_task_updates() {
         })
     );
 
-    // Unknown task-ish subtypes degrade like any unknown subtype.
+    // task_progress and background_tasks_changed are consumed for node
+    // derivation and task bookkeeping; nothing typed rides them.
     let events =
         parser.feed_line(r#"{"type":"system","subtype":"task_progress","task_id":"b1g5pzdvg"}"#);
-    let [Event::Log(log)] = events.as_slice() else {
-        panic!("expected one log event, got {events:?}");
-    };
-    assert_eq!(log.level, "warn");
+    assert!(events.is_empty(), "expected no events, got {events:?}");
+    let events =
+        parser.feed_line(r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#);
+    assert!(events.is_empty(), "expected no events, got {events:?}");
+
+    // A local_bash task backs no native node.
+    assert!(
+        parser.take_native_ops().is_empty(),
+        "an unrecognized task_type stays plain task traffic"
+    );
 }
 
 #[test]
@@ -587,6 +601,331 @@ fn a_task_line_without_a_task_id_degrades_to_log() {
         panic!("expected one log event, got {events:?}");
     };
     assert_eq!(log.level, "warn");
+}
+
+#[test]
+fn a_foreground_subagent_derives_a_native_node() {
+    let (events, ops, outcome) = parse_fixture_with_ops("native-foreground.jsonl");
+
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::TaskUpdate(_))),
+        "a node-backed task puts no task.update on the carrying stream"
+    );
+    let [
+        NativeOp::Open {
+            key,
+            parent,
+            name,
+            model,
+            phase_index,
+            phase_title,
+        },
+        NativeOp::Update {
+            key: k1,
+            update: started,
+        },
+        NativeOp::Update {
+            key: k2,
+            update: updated,
+        },
+        NativeOp::Update {
+            key: k3,
+            update: finished,
+        },
+        NativeOp::Close { key: k4, end },
+    ] = ops.as_slice()
+    else {
+        panic!("unexpected ops: {ops:#?}");
+    };
+    assert_eq!(key, "a8f5c421f926daf89");
+    assert_eq!(parent, &None);
+    assert_eq!(name.as_deref(), Some("Simple test agent"));
+    assert_eq!(model, &None);
+    assert_eq!((*phase_index, phase_title.as_deref()), (None, None));
+    for k in [k1, k2, k3, k4] {
+        assert_eq!(k, key);
+    }
+    assert_eq!(started.phase, TaskPhase::Started);
+    assert_eq!(started.task_id, "a8f5c421f926daf89");
+    assert_eq!(
+        started.call_id.as_deref(),
+        Some("toolu_016T7dgJpZyi1toy8CbKFmxn")
+    );
+    assert!(
+        started.agent_id.is_empty(),
+        "the session layer stamps the node's id"
+    );
+    assert_eq!(updated.phase, TaskPhase::Updated);
+    assert_eq!(updated.status.as_deref(), Some("completed"));
+    assert_eq!(finished.phase, TaskPhase::Finished);
+    assert_eq!(finished.status.as_deref(), Some("completed"));
+    assert_eq!(finished.summary.as_deref(), Some("ok"));
+    assert_eq!(
+        finished.usage,
+        Some(TaskUsage {
+            tokens: 10890,
+            tool_uses: 0,
+            duration_ms: 1392,
+        })
+    );
+    assert_eq!(
+        end,
+        &NativeEnd::Completed {
+            message: Some("ok".to_owned())
+        }
+    );
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+}
+
+#[test]
+fn a_background_subagent_derives_a_native_node_with_ptid_suppressed() {
+    let (events, ops, outcome) = parse_fixture_with_ops("native-background.jsonl");
+
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::TaskUpdate(_))),
+        "a node-backed task puts no task.update on the carrying stream"
+    );
+    // The child's inline PTID traffic stays off the typed stream: its
+    // "ok" snapshot never surfaces as the parent's text.
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::AgentText(t) if t.r#final == Some(true) && t.text == "ok")),
+        "interior child text leaked into the typed stream"
+    );
+    let [
+        NativeOp::Open {
+            key, parent, name, ..
+        },
+        NativeOp::Update {
+            update: started, ..
+        },
+        NativeOp::Update {
+            update: updated, ..
+        },
+        NativeOp::Update {
+            update: finished, ..
+        },
+        NativeOp::Close { key: closed, end },
+    ] = ops.as_slice()
+    else {
+        panic!("unexpected ops: {ops:#?}");
+    };
+    assert_eq!(key, "a827a20bcc07a0067");
+    assert_eq!(parent, &None);
+    assert_eq!(name.as_deref(), Some("Test background agent response"));
+    assert_eq!(started.phase, TaskPhase::Started);
+    assert_eq!(updated.status.as_deref(), Some("completed"));
+    assert_eq!(finished.phase, TaskPhase::Finished);
+    assert_eq!(
+        finished.usage,
+        Some(TaskUsage {
+            tokens: 10304,
+            tool_uses: 0,
+            duration_ms: 1408,
+        })
+    );
+    assert_eq!(closed, key);
+    assert_eq!(
+        end,
+        &NativeEnd::Completed {
+            message: Some("ok".to_owned())
+        }
+    );
+    assert_eq!(
+        outcome.final_text.as_deref(),
+        Some("The background agent has completed successfully. Its result is: **ok**"),
+        "the parent's own final text survives the suppression"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one captured stream drives the whole derivation sequence"
+)]
+fn a_workflow_derives_a_run_node_and_phase_tagged_children() {
+    let (events, ops, outcome) = parse_fixture_with_ops("native-workflow.jsonl");
+
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::TaskUpdate(_))),
+        "workflow task traffic rides node-attributed ops only"
+    );
+    let [
+        NativeOp::Open {
+            key: run,
+            parent: None,
+            name: run_name,
+            model: None,
+            ..
+        },
+        NativeOp::Update {
+            update: run_started,
+            ..
+        },
+        NativeOp::Open {
+            key: child1,
+            parent: p1,
+            name: label1,
+            model: m1,
+            phase_index: pi1,
+            phase_title: pt1,
+        },
+        NativeOp::Update {
+            key: u1,
+            update: child1_start,
+        },
+        NativeOp::Update {
+            update: child1_done,
+            ..
+        },
+        NativeOp::Close {
+            key: c1,
+            end: child1_end,
+        },
+        NativeOp::Open {
+            key: child2,
+            parent: p2,
+            phase_index: pi2,
+            phase_title: pt2,
+            ..
+        },
+        NativeOp::Update {
+            update: child2_start,
+            ..
+        },
+        NativeOp::Update {
+            update: child2_done,
+            ..
+        },
+        NativeOp::Close {
+            key: c2,
+            end: child2_end,
+        },
+        NativeOp::Update {
+            update: run_updated,
+            ..
+        },
+        NativeOp::Update {
+            update: run_finished,
+            ..
+        },
+        NativeOp::Close {
+            key: run_closed,
+            end: run_end,
+        },
+    ] = ops.as_slice()
+    else {
+        panic!("unexpected ops: {ops:#?}");
+    };
+
+    assert_eq!(run, "wfgujqdrm");
+    assert_eq!(run_name.as_deref(), Some("test-workflow"));
+    assert_eq!(run_started.phase, TaskPhase::Started);
+
+    // Children open from their first workflow_progress appearance,
+    // phase-tagged and modeled from the entry, parented under the run.
+    assert_eq!(child1, "a70face798cea205f");
+    assert_eq!(p1.as_deref(), Some("wfgujqdrm"));
+    assert_eq!(label1.as_deref(), Some("Reply with only the word ok"));
+    assert_eq!(m1.as_deref(), Some("claude-haiku-4-5-20251001"));
+    assert_eq!((*pi1, pt1.as_deref()), (Some(1), Some("Agent 1")));
+    assert_eq!(child2, "aac1442b1d80f0544");
+    assert_eq!(p2.as_deref(), Some("wfgujqdrm"));
+    assert_eq!((*pi2, pt2.as_deref()), (Some(2), Some("Agent 2")));
+
+    // Child updates carry the run's task id and phase updated; the
+    // terminal state rides the close, never a finished phase.
+    for update in [child1_start, child2_start] {
+        assert_eq!(update.task_id, "wfgujqdrm");
+        assert_eq!(update.phase, TaskPhase::Updated);
+        assert_eq!(update.status.as_deref(), Some("start"));
+        assert_eq!(
+            update.description.as_deref(),
+            Some("Reply with only the word ok")
+        );
+        assert_eq!(update.usage, None);
+    }
+    assert_eq!(u1, child1);
+    assert_eq!(child1_done.status.as_deref(), Some("done"));
+    assert_eq!(child1_done.summary.as_deref(), Some("ok"));
+    assert_eq!(
+        child1_done.usage,
+        Some(TaskUsage {
+            tokens: 8950,
+            tool_uses: 0,
+            duration_ms: 1308,
+        })
+    );
+    assert_eq!(c1, child1);
+    assert_eq!(
+        child1_end,
+        &NativeEnd::Completed {
+            message: Some("ok".to_owned())
+        }
+    );
+    assert_eq!(child2_done.status.as_deref(), Some("done"));
+    assert_eq!(c2, child2);
+    assert_eq!(
+        child2_end,
+        &NativeEnd::Completed {
+            message: Some("ok".to_owned())
+        }
+    );
+
+    // The run closes at its notification, the summary riding both the
+    // finished update and the close message.
+    assert_eq!(run_updated.status.as_deref(), Some("completed"));
+    assert_eq!(run_finished.phase, TaskPhase::Finished);
+    let summary = "Dynamic workflow \"Run two agents sequentially with haiku model\" completed";
+    assert_eq!(run_finished.summary.as_deref(), Some(summary));
+    assert_eq!(
+        run_finished.usage,
+        Some(TaskUsage {
+            tokens: 17901,
+            tool_uses: 0,
+            duration_ms: 2545,
+        })
+    );
+    assert_eq!(run_closed, run);
+    assert_eq!(
+        run_end,
+        &NativeEnd::Completed {
+            message: Some(summary.to_owned())
+        }
+    );
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+}
+
+#[test]
+fn a_failed_task_notification_closes_the_node_failed() {
+    let mut parser = ClaudeParser::default();
+    parser.feed_line(
+        r#"{"type":"system","subtype":"task_started","task_id":"t9","task_type":"local_agent","description":"doomed"}"#,
+    );
+    parser.take_native_ops();
+
+    let events = parser.feed_line(
+        r#"{"type":"system","subtype":"task_notification","task_id":"t9","status":"failed","summary":"it broke"}"#,
+    );
+    assert!(events.is_empty(), "expected no events, got {events:?}");
+    let ops = parser.take_native_ops();
+    let [
+        NativeOp::Update { update, .. },
+        NativeOp::Close { key, end },
+    ] = ops.as_slice()
+    else {
+        panic!("unexpected ops: {ops:#?}");
+    };
+    assert_eq!(update.phase, TaskPhase::Finished);
+    assert_eq!(update.summary.as_deref(), Some("it broke"));
+    assert_eq!(key, "t9");
+    assert_eq!(
+        end,
+        &NativeEnd::Failed {
+            message: "failed: it broke".to_owned()
+        }
+    );
 }
 
 #[test]

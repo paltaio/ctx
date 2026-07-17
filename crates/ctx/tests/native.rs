@@ -38,6 +38,14 @@ fn native_open(fields: Value) -> String {
     clippy::needless_pass_by_value,
     reason = "call sites hand over fresh json! values"
 )]
+fn native_update(fields: Value) -> String {
+    json!({ "native_update": fields }).to_string()
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "call sites hand over fresh json! values"
+)]
 fn native_close(fields: Value) -> String {
     json!({ "native_close": fields }).to_string()
 }
@@ -155,6 +163,48 @@ async fn native_nodes_open_and_close_with_reported_statuses() {
     assert_eq!(row("a2").state, "failed");
     assert_eq!(row("a2").parent.as_deref(), Some("a1"));
     assert_eq!(row("a3").state, "completed");
+}
+
+#[tokio::test]
+async fn task_updates_for_a_backed_task_attribute_to_the_node() {
+    let rig = rig(&[lines(&[
+        native_open(json!({"key": "t1", "name": "bg-agent"})),
+        native_update(
+            json!({"key": "t1", "update": {"task_id": "t1", "phase": "updated", "status": "running"}}),
+        ),
+        // An update whose key no node is open under falls back to the
+        // reporting agent.
+        native_update(json!({"key": "unopened", "update": {"task_id": "t2", "phase": "updated"}})),
+        native_close(json!({"key": "t1", "status": "completed"})),
+        final_line("done"),
+        EXIT_OK.to_owned(),
+    ])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("attributed"))
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let update = |task_id: &str| {
+        events
+            .iter()
+            .find_map(|e| match e {
+                Event::TaskUpdate(u) if u.task_id == task_id => Some(u),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no task.update for {task_id}: {events:#?}"))
+    };
+    let attributed = update("t1");
+    assert_eq!(
+        attributed.agent_id, "a2",
+        "the update carries the node's agent id"
+    );
+    assert_eq!(attributed.status.as_deref(), Some("running"));
+    assert_eq!(update("t2").agent_id, "a1");
+    // The node's lifecycle stands around the update.
+    assert_eq!(started(&events, "a2").name.as_deref(), Some("bg-agent"));
+    assert_eq!(finished(&events, "a2").status, AgentStatus::Completed);
 }
 
 #[tokio::test]
@@ -347,6 +397,14 @@ async fn adoption_orphans_surviving_open_native_nodes() {
     })
     .await;
     assert_eq!(finished(&events, "a2").message, None);
+    // The meta projection trails the event log; wait for the status to
+    // land before asserting on it.
+    wait_until(&store, "s-nat", |_| {
+        store.read_meta("s-nat").unwrap().agents["a2"]
+            .status
+            .is_some()
+    })
+    .await;
     let meta = store.read_meta("s-nat").unwrap();
     assert_eq!(meta.agents["a2"].status, Some(AgentStatus::Orphaned));
     assert!(meta.agents["a2"].native.is_some(), "the row stays native");

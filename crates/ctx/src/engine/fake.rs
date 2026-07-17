@@ -22,6 +22,9 @@
 //!   "model": "<id>"?, "phase_index": <n>?, "phase_title": "<text>"?}}`
 //!   opens a native node under the turn's agent (or under the node
 //!   keyed `parent`).
+//! - `{"native_update": {"key": "<k>", "update": {task.update fields}}}`
+//!   emits a `task.update` attributed to the node keyed `<k>`; the
+//!   update's `agent_id` is stamped by the session layer.
 //! - `{"native_close": {"key": "<k>", "status": "completed" | "failed" |
 //!   "orphaned", "message": "<text>"?}}` closes a native node; `failed`
 //!   requires a message.
@@ -240,6 +243,22 @@ fn native_open(open: &Value) -> Option<NativeOp> {
     })
 }
 
+/// The update op a `native_update` record carries; `None` when the
+/// record is malformed. The update's `agent_id` is stamped by the
+/// session layer, so the script may omit it.
+fn native_update(update: &Value) -> Option<NativeOp> {
+    let key = update.get("key").and_then(Value::as_str)?;
+    let mut fields = update.get("update")?.clone();
+    fields
+        .as_object_mut()?
+        .entry("agent_id")
+        .or_insert(Value::String(String::new()));
+    Some(NativeOp::Update {
+        key: key.to_owned(),
+        update: serde_json::from_value(fields).ok()?,
+    })
+}
+
 /// The close op a `native_close` record carries; `None` when the record
 /// is malformed, `failed` without a message included.
 fn native_close(close: &Value) -> Option<NativeOp> {
@@ -326,6 +345,15 @@ impl TurnParser for FakeParser {
         }
         if let Some(open) = record.get("native_open") {
             return match native_open(open) {
+                Some(op) => {
+                    self.native_ops.push(op);
+                    Vec::new()
+                }
+                None => vec![degraded(line)],
+            };
+        }
+        if let Some(update) = record.get("native_update") {
+            return match native_update(update) {
                 Some(op) => {
                     self.native_ops.push(op);
                     Vec::new()

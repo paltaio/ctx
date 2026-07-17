@@ -12,7 +12,7 @@
 //! confirms it; the parser re-harvests the id from every streamed message
 //! that carries one, which is the authoritative source.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -26,10 +26,10 @@ use tokio_util::sync::CancellationToken;
 use super::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, IoStep,
     LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink,
-    ModelInfo, Profile, RateLimitSignal, Sandbox, SteerFiles, ToolSurface, TurnEnd, TurnOutcome,
-    TurnParser, TurnSpec, TurnUsage, UsageInfo, degraded, failed, line_echoes_value, nonempty,
-    now_unix_ms, oauth_status, proxy_env, read_credentials_json, remove_credentials_file,
-    rfc3339_utc, run_login_scaffold, unsupported, uuid_v4,
+    ModelInfo, NativeEnd, NativeOp, Profile, RateLimitSignal, Sandbox, SteerFiles, ToolSurface,
+    TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo, degraded, failed,
+    line_echoes_value, nonempty, now_unix_ms, oauth_status, proxy_env, read_credentials_json,
+    remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported, uuid_v4,
 };
 use crate::sandbox::{ExecHandle, SandboxError, SandboxId};
 use crate::wire::{
@@ -1176,6 +1176,21 @@ pub struct ClaudeParser {
     /// `User-Agent` can track the running CLI; `None` for parsers built
     /// directly in tests.
     version_sink: Option<Arc<std::sync::Mutex<Option<String>>>>,
+    /// The tasks backing native nodes this turn, keyed by task id.
+    native_tasks: HashMap<String, NativeTask>,
+    /// Native-node lifecycle ops harvested and not yet taken.
+    native_ops: Vec<NativeOp>,
+}
+
+/// What kind of native node a task backs.
+#[derive(Debug)]
+enum NativeTask {
+    /// A plain subagent; its node is keyed by the task id.
+    Agent,
+    /// A workflow run: its children are keyed by engine agent id,
+    /// tracked from first appearance in a `workflow_progress` snapshot
+    /// to close (`true` once closed).
+    Workflow { children: HashMap<String, bool> },
 }
 
 impl TurnParser for ClaudeParser {
@@ -1211,6 +1226,10 @@ impl TurnParser for ClaudeParser {
 
     fn occupancy(&self) -> Option<u64> {
         self.occupancy
+    }
+
+    fn take_native_ops(&mut self) -> Vec<NativeOp> {
+        std::mem::take(&mut self.native_ops)
     }
 
     fn finish(self: Box<Self>) -> TurnOutcome {
@@ -1282,12 +1301,14 @@ impl ClaudeParser {
                     detail,
                 })]
             }
-            // Request-cycle and thinking-budget telemetry; the raw log
-            // keeps the payloads.
-            Some("status" | "thinking_tokens") => Vec::new(),
-            Some("task_started") => task_update(record, TaskPhase::Started, line),
-            Some("task_updated") => task_update(record, TaskPhase::Updated, line),
-            Some("task_notification") => task_update(record, TaskPhase::Finished, line),
+            // Request-cycle and thinking-budget telemetry, and
+            // background-task bookkeeping; the raw log keeps the
+            // payloads.
+            Some("status" | "thinking_tokens" | "background_tasks_changed") => Vec::new(),
+            Some("task_started") => self.on_task_started(record, line),
+            Some("task_updated") => self.on_task_updated(record, line),
+            Some("task_notification") => self.on_task_notification(record, line),
+            Some("task_progress") => self.on_task_progress(record),
             _ => vec![degraded(line)],
         }
     }
@@ -1492,15 +1513,14 @@ fn on_user(record: &Map<String, Value>) -> Vec<Event> {
     events
 }
 
-/// Maps one background-task lifecycle line onto a `task.update` event.
-/// Shape-driven: `task_type` is never interpreted, fields beyond the
-/// mapped set stay in the raw log only, and a line without a task id
-/// degrades. `status` reads the top-level field or `patch.status`,
-/// whichever the line carries, and passes through unmapped.
-fn task_update(record: &Map<String, Value>, phase: TaskPhase, line: &str) -> Vec<Event> {
-    let Some(task_id) = record.get("task_id").and_then(Value::as_str) else {
-        return vec![degraded(line)];
-    };
+/// The `task.update` payload one background-task lifecycle line
+/// carries, `agent_id` left empty for the caller to attribute. Fields
+/// beyond the mapped set stay in the raw log only; a line without a
+/// task id yields `None`. `status` reads the top-level field or
+/// `patch.status`, whichever the line carries, and passes through
+/// unmapped.
+fn task_payload(record: &Map<String, Value>, phase: TaskPhase) -> Option<TaskUpdate> {
+    let task_id = record.get("task_id").and_then(Value::as_str)?;
     let field = |name: &str| record.get(name).and_then(Value::as_str).map(str::to_owned);
     let status = field("status").or_else(|| {
         record
@@ -1517,7 +1537,7 @@ fn task_update(record: &Map<String, Value>, phase: TaskPhase, line: &str) -> Vec
             duration_ms: count("duration_ms"),
         }
     });
-    vec![Event::TaskUpdate(TaskUpdate {
+    Some(TaskUpdate {
         agent_id: String::new(),
         task_id: task_id.to_owned(),
         phase,
@@ -1526,7 +1546,189 @@ fn task_update(record: &Map<String, Value>, phase: TaskPhase, line: &str) -> Vec
         description: field("description"),
         summary: field("summary"),
         usage,
-    })]
+    })
+}
+
+impl ClaudeParser {
+    /// Maps a `task_started` line, opening the native node the task
+    /// backs when its `task_type` names one: `local_agent` opens a
+    /// subagent node named by the task description, `local_workflow` a
+    /// workflow-run node named by the engine-reported workflow name.
+    /// Any other task type backs no node, and its `task.update` stays
+    /// plain task traffic on the carrying agent's stream. A task
+    /// backing a node routes its update through the ops channel so it
+    /// attributes to the node.
+    fn on_task_started(&mut self, record: &Map<String, Value>, line: &str) -> Vec<Event> {
+        let Some(update) = task_payload(record, TaskPhase::Started) else {
+            return vec![degraded(line)];
+        };
+        let name = match record.get("task_type").and_then(Value::as_str) {
+            Some("local_agent") => {
+                self.native_tasks
+                    .insert(update.task_id.clone(), NativeTask::Agent);
+                update.description.clone()
+            }
+            Some("local_workflow") => {
+                self.native_tasks.insert(
+                    update.task_id.clone(),
+                    NativeTask::Workflow {
+                        children: HashMap::new(),
+                    },
+                );
+                record
+                    .get("workflow_name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            }
+            _ => return vec![Event::TaskUpdate(update)],
+        };
+        self.native_ops.push(NativeOp::Open {
+            key: update.task_id.clone(),
+            parent: None,
+            name,
+            model: None,
+            phase_index: None,
+            phase_title: None,
+        });
+        self.native_ops.push(NativeOp::Update {
+            key: update.task_id.clone(),
+            update,
+        });
+        Vec::new()
+    }
+
+    /// Maps a `task_updated` line; a task backing a native node routes
+    /// its update through the ops channel.
+    fn on_task_updated(&mut self, record: &Map<String, Value>, line: &str) -> Vec<Event> {
+        let Some(update) = task_payload(record, TaskPhase::Updated) else {
+            return vec![degraded(line)];
+        };
+        if self.native_tasks.contains_key(&update.task_id) {
+            self.native_ops.push(NativeOp::Update {
+                key: update.task_id.clone(),
+                update,
+            });
+            return Vec::new();
+        }
+        vec![Event::TaskUpdate(update)]
+    }
+
+    /// Maps a `task_notification` line, closing the node the task backs
+    /// when one exists: status `completed` closes it completed with the
+    /// summary as the finished message, any other status closes it
+    /// failed with `"<status>: <summary>"` when the summary is
+    /// non-empty and `"<status>"` otherwise, `"unknown"` standing in
+    /// for an absent status. The summary rides both the notification's
+    /// `task.update` and the finished message.
+    fn on_task_notification(&mut self, record: &Map<String, Value>, line: &str) -> Vec<Event> {
+        let Some(update) = task_payload(record, TaskPhase::Finished) else {
+            return vec![degraded(line)];
+        };
+        if self.native_tasks.remove(&update.task_id).is_none() {
+            return vec![Event::TaskUpdate(update)];
+        }
+        let key = update.task_id.clone();
+        let end = match update.status.as_deref() {
+            Some("completed") => NativeEnd::Completed {
+                message: update.summary.clone(),
+            },
+            status => {
+                let status = status.unwrap_or("unknown");
+                let message = match update.summary.as_deref() {
+                    Some(summary) if !summary.is_empty() => format!("{status}: {summary}"),
+                    _ => status.to_owned(),
+                };
+                NativeEnd::Failed { message }
+            }
+        };
+        self.native_ops.push(NativeOp::Update {
+            key: key.clone(),
+            update,
+        });
+        self.native_ops.push(NativeOp::Close { key, end });
+        Vec::new()
+    }
+
+    /// Consumes a `task_progress` snapshot, the live per-agent workflow
+    /// observability channel: each `workflow_agent` entry opens a child
+    /// node under the run on first appearance, its evolving state,
+    /// previews, and usage ride node-attributed updates carrying the
+    /// run's task id and phase `updated`, and an entry whose state
+    /// reaches `done` closes its child completed with the result
+    /// preview as the message. Nothing typed rides the carrying agent's
+    /// stream, and a snapshot for a task backing no run is bookkeeping
+    /// only.
+    fn on_task_progress(&mut self, record: &Map<String, Value>) -> Vec<Event> {
+        let run = record.get("task_id").and_then(Value::as_str);
+        let progress = record.get("workflow_progress").and_then(Value::as_array);
+        let (Some(run), Some(progress)) = (run, progress) else {
+            return Vec::new();
+        };
+        let Some(NativeTask::Workflow { children }) = self.native_tasks.get_mut(run) else {
+            return Vec::new();
+        };
+        let mut ops = Vec::new();
+        for entry in progress {
+            if entry.get("type").and_then(Value::as_str) != Some("workflow_agent") {
+                continue;
+            }
+            let Some(agent) = entry.get("agentId").and_then(Value::as_str) else {
+                continue;
+            };
+            if children.get(agent).copied().unwrap_or(false) {
+                continue;
+            }
+            let text = |name: &str| entry.get(name).and_then(Value::as_str).map(str::to_owned);
+            if !children.contains_key(agent) {
+                children.insert(agent.to_owned(), false);
+                ops.push(NativeOp::Open {
+                    key: agent.to_owned(),
+                    parent: Some(run.to_owned()),
+                    name: text("label"),
+                    model: text("model"),
+                    phase_index: entry
+                        .get("phaseIndex")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok()),
+                    phase_title: text("phaseTitle"),
+                });
+            }
+            let count = |name: &str| entry.get(name).and_then(Value::as_u64);
+            let usage = match (count("tokens"), count("toolCalls"), count("durationMs")) {
+                (None, None, None) => None,
+                (tokens, tool_calls, duration_ms) => Some(TaskUsage {
+                    tokens: tokens.unwrap_or(0),
+                    tool_uses: tool_calls.unwrap_or(0),
+                    duration_ms: duration_ms.unwrap_or(0),
+                }),
+            };
+            let update = TaskUpdate {
+                agent_id: String::new(),
+                task_id: run.to_owned(),
+                phase: TaskPhase::Updated,
+                call_id: None,
+                status: text("state"),
+                description: text("promptPreview"),
+                summary: text("resultPreview"),
+                usage,
+            };
+            let done = update.status.as_deref() == Some("done");
+            let message = update.summary.clone();
+            ops.push(NativeOp::Update {
+                key: agent.to_owned(),
+                update,
+            });
+            if done {
+                children.insert(agent.to_owned(), true);
+                ops.push(NativeOp::Close {
+                    key: agent.to_owned(),
+                    end: NativeEnd::Completed { message },
+                });
+            }
+        }
+        self.native_ops.extend(ops);
+        Vec::new()
+    }
 }
 
 impl ClaudeParser {

@@ -34,8 +34,8 @@ use crate::wire::{
     ContextStep, ContextUsage, EgressSpec, EngineAttempt, Event, EventFrame, LockConflict, Log,
     Notify, Policies, QuestionAsked, QuestionExpired, RateLimitAction, RateLimitPolicy,
     RateLimited, RateLimitedAction, SessionBroken, SessionCreate, SessionProfile, SessionResult,
-    SessionState, SessionStateChange, ToolCallback, ToolFinished, ToolSpec, ToolStarted,
-    TurnInterrupted, TurnStarted, Usage,
+    SessionState, SessionStateChange, TaskUpdate, ToolCallback, ToolFinished, ToolSpec,
+    ToolStarted, TurnInterrupted, TurnStarted, Usage,
 };
 
 /// The root agent's id; agents are numbered in spawn order.
@@ -2394,11 +2394,28 @@ impl SessionTask {
                     )
                     .await;
                 }
+                NativeOp::Update { key, update } => {
+                    self.native_task_update(reporter, &key, update).await;
+                }
                 NativeOp::Close { key, end } => {
                     self.close_native_node(reporter, &key, end).await;
                 }
             }
         }
+    }
+
+    /// Emits a node-attributed `task.update`: the task backs the node
+    /// open under `key`, so the update carries that node's agent id. A
+    /// key no node is open under attributes to the reporting agent, the
+    /// plain-task behavior.
+    async fn native_task_update(&mut self, reporter: &str, key: &str, mut update: TaskUpdate) {
+        update.agent_id = self
+            .agents
+            .get(reporter)
+            .and_then(|a| a.native_open.get(key))
+            .cloned()
+            .unwrap_or_else(|| reporter.to_owned());
+        self.emit(Event::TaskUpdate(update)).await;
     }
 
     /// Opens an observe-only native node under the reporting agent, or

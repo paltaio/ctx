@@ -29,6 +29,7 @@ mod common_driver;
 #[path = "common/login.rs"]
 mod common_login;
 #[path = "common/turn.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_turn;
 use common_driver::FakeDriver;
 use common_login::{LOGIN_WAIT, assert_run_dir_cleaned, login_env, login_rig};
