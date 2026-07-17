@@ -440,7 +440,8 @@ export function TimelineItem({ sid, item }: { sid: string; item: Item }) {
         <Row glyph={G.agentStart} glyphClass="g-dim" depth={item.depth}>
           <span class="sys-row">
             {item.depth > 0 ? "subagent" : "agent"} <span class="mono">{item.agentId}</span> started{" "}
-            {G.dot} {item.engine}/{item.model}
+            {G.dot} {item.engine}
+            {item.model ? `/${item.model}` : ""}
           </span>
         </Row>
       );

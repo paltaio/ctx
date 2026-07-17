@@ -2,6 +2,8 @@ import { useEffect, useReducer } from "preact/hooks";
 import type { EngineId } from "./engines";
 import { perEngine } from "./engines";
 import type {
+  AgentEndStatus,
+  AgentSource,
   EgressPolicy,
   EngineProfile,
   EventFrame,
@@ -9,15 +11,54 @@ import type {
   ModelChoice,
   QuestionAnswers,
   SessionSummary,
+  TaskPhase,
   WireSessionState,
 } from "./wire";
+import { asAgentEndStatus, asAgentSource, asTaskPhase } from "./wire";
+
+// "live" until the agent's finished event lands.
+export type AgentNodeStatus = "live" | AgentEndStatus;
 
 export interface AgentInfo {
   engine: string;
-  model: string;
+  // absent on native nodes the engine reported no model for
+  model?: string;
   depth: number;
   parentId?: string;
+  source: AgentSource;
+  // the engine's label for a native node
+  name?: string;
+  // the workflow phase a native child runs, absent otherwise
+  phaseIndex?: number;
+  phaseTitle?: string;
+  status: AgentNodeStatus;
+  startedSeq: number;
+  finishedSeq?: number;
+}
+
+// Engine-reported resource totals for one task.
+export interface TaskUsage {
+  tokens: number;
+  toolUses: number;
+  durationMs: number;
+}
+
+// One engine-managed task folded to its latest state: each optional
+// field keeps the last value an update carried. `task.update` is
+// best-effort - no pairing, ordering, or terminality guarantee - so any
+// phase may arrive first or never, and a terminal status may ride an
+// updated.
+export interface TaskInfo {
+  // the agent the latest update attributed the task to
+  agentId: string;
+  phase: TaskPhase;
+  callId?: string;
   status?: string;
+  description?: string;
+  summary?: string;
+  usage?: TaskUsage;
+  firstSeq: number;
+  lastSeq: number;
 }
 
 // Live per-turn throughput for the header readout. Input is exact from the
@@ -191,6 +232,11 @@ export interface Timeline {
   lastSeq: number;
   state: WireSessionState;
   agents: Record<string, AgentInfo>;
+  // agent ids in first-appearance order; child order derives from it
+  agentOrder: string[];
+  // engine-managed tasks folded from task.update, keyed by task id
+  tasks: Record<string, TaskInfo>;
+  taskOrder: string[];
   items: Item[];
   callIdx: Record<string, number>;
   openText: Record<string, number>;
@@ -210,6 +256,9 @@ export function emptyTimeline(sid: string): Timeline {
     lastSeq: 0,
     state: "created",
     agents: {},
+    agentOrder: [],
+    tasks: {},
+    taskOrder: [],
     items: [],
     callIdx: {},
     openText: {},
@@ -261,6 +310,12 @@ function parseQuestion(v: unknown): QuestionSpec | undefined {
   };
 }
 
+function parseTaskUsage(v: unknown): TaskUsage | undefined {
+  if (v === null || typeof v !== "object") return undefined;
+  const u = v as Record<string, unknown>;
+  return { tokens: num(u.tokens), toolUses: num(u.tool_uses), durationMs: num(u.duration_ms) };
+}
+
 function parseQuestions(v: unknown): QuestionSpec[] {
   if (!Array.isArray(v)) return [];
   const out: QuestionSpec[] = [];
@@ -293,10 +348,17 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
     case "agent.started": {
       const info: AgentInfo = {
         engine: str(d.engine),
-        model: str(d.model),
+        model: d.model === undefined ? undefined : str(d.model),
         depth: num(d.depth),
         parentId: d.parent_id === undefined ? undefined : str(d.parent_id),
+        source: asAgentSource(str(d.source)),
+        name: d.name === undefined ? undefined : str(d.name),
+        phaseIndex: typeof d.phase_index === "number" ? d.phase_index : undefined,
+        phaseTitle: d.phase_title === undefined ? undefined : str(d.phase_title),
+        status: "live",
+        startedSeq: ev.seq,
       };
+      if (!(agentId in t.agents)) t.agentOrder = [...t.agentOrder, agentId];
       t.agents = { ...t.agents, [agentId]: info };
       t.items.push({
         kind: "agent-start",
@@ -304,7 +366,7 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
         agentId,
         depth: info.depth,
         engine: info.engine,
-        model: info.model,
+        model: info.model ?? "",
         parentId: info.parentId,
       });
       break;
@@ -448,6 +510,26 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
       }
       break;
     }
+    case "task.update": {
+      // Folded state only; the task strip renders from `tasks`, not the
+      // item list.
+      const taskId = str(d.task_id);
+      const prevTask = t.tasks[taskId];
+      const task: TaskInfo = {
+        agentId: agentId || (prevTask?.agentId ?? ""),
+        phase: asTaskPhase(str(d.phase)) ?? prevTask?.phase ?? "updated",
+        callId: d.call_id === undefined ? prevTask?.callId : str(d.call_id),
+        status: d.status === undefined ? prevTask?.status : str(d.status),
+        description: d.description === undefined ? prevTask?.description : str(d.description),
+        summary: d.summary === undefined ? prevTask?.summary : str(d.summary),
+        usage: parseTaskUsage(d.usage) ?? prevTask?.usage,
+        firstSeq: prevTask?.firstSeq ?? ev.seq,
+        lastSeq: ev.seq,
+      };
+      if (!prevTask) t.taskOrder = [...t.taskOrder, taskId];
+      t.tasks = { ...t.tasks, [taskId]: task };
+      break;
+    }
     case "tool.callback": {
       t.items.push({
         kind: "callback",
@@ -581,7 +663,13 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
     }
     case "agent.finished": {
       const info = t.agents[agentId];
-      if (info) t.agents = { ...t.agents, [agentId]: { ...info, status: str(d.status) } };
+      const status = asAgentEndStatus(str(d.status));
+      if (info) {
+        t.agents = {
+          ...t.agents,
+          [agentId]: { ...info, status: status ?? info.status, finishedSeq: ev.seq },
+        };
+      }
       t.items.push({
         kind: "agent-end",
         seq: ev.seq,
@@ -693,6 +781,49 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
     }
   }
   return t;
+}
+
+// The ids of an agent's children (the roots for undefined), in
+// first-appearance order.
+export function agentChildren(t: Timeline, parentId: string | undefined): string[] {
+  return t.agentOrder.filter((id) => t.agents[id]?.parentId === parentId);
+}
+
+// One phase of a workflow run and the child agents running it.
+export interface WorkflowPhase {
+  index?: number;
+  title?: string;
+  agentIds: string[];
+}
+
+export interface WorkflowRun {
+  // the run node's agent id
+  runId: string;
+  phases: WorkflowPhase[];
+}
+
+// The workflow runs of a session's agent tree: a native node with
+// phase-tagged native children is a run, its children grouped by phase.
+// Phases order by index (index-less ones after, by first appearance);
+// agents within a phase keep first-appearance order.
+export function workflowRuns(t: Timeline): WorkflowRun[] {
+  const runs: WorkflowRun[] = [];
+  for (const runId of t.agentOrder) {
+    if (t.agents[runId]?.source !== "native") continue;
+    const phases: WorkflowPhase[] = [];
+    for (const id of t.agentOrder) {
+      const a = t.agents[id];
+      if (!a || a.parentId !== runId || a.source !== "native") continue;
+      if (a.phaseIndex === undefined && a.phaseTitle === undefined) continue;
+      const phase = phases.find((p) => p.index === a.phaseIndex && p.title === a.phaseTitle);
+      if (phase) phase.agentIds.push(id);
+      else phases.push({ index: a.phaseIndex, title: a.phaseTitle, agentIds: [id] });
+    }
+    if (phases.length === 0) continue;
+    phases.sort((x, y) => (x.index ?? Infinity) - (y.index ?? Infinity));
+    runs.push({ runId, phases });
+  }
+  return runs;
 }
 
 export type Screen = "boot" | "accounts" | "setup" | "sessions" | "session";

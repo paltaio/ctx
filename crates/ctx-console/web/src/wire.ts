@@ -53,6 +53,37 @@ export const FINISHED_STATES: ReadonlySet<WireSessionState> = new Set([
   "killed",
 ]);
 
+// Who brought an agent into being: the root and every ctx-driven spawn,
+// or an engine-decided observe-only node.
+export type AgentSource = "ctx" | "native";
+
+export function asAgentSource(value: string): AgentSource {
+  // frames persisted before the field existed carry no source
+  return value === "native" ? "native" : "ctx";
+}
+
+// How an agent's conversation ended.
+export type AgentEndStatus = "completed" | "failed" | "killed" | "cap-exceeded" | "orphaned";
+
+const AGENT_END_STATUSES: ReadonlySet<string> = new Set([
+  "completed",
+  "failed",
+  "killed",
+  "cap-exceeded",
+  "orphaned",
+]);
+
+export function asAgentEndStatus(value: string): AgentEndStatus | undefined {
+  return AGENT_END_STATUSES.has(value) ? (value as AgentEndStatus) : undefined;
+}
+
+// A task's lifecycle phase: started, updated, or finished.
+export type TaskPhase = "started" | "updated" | "finished";
+
+export function asTaskPhase(value: string): TaskPhase | undefined {
+  return value === "started" || value === "updated" || value === "finished" ? value : undefined;
+}
+
 export interface SessionSummary {
   session: string;
   state: WireSessionState;
