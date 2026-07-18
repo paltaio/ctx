@@ -32,6 +32,8 @@ export interface AgentInfo {
   phaseIndex?: number;
   phaseTitle?: string;
   status: AgentNodeStatus;
+  // the engine's parting message, from agent.finished
+  endMessage?: string;
   startedSeq: number;
   finishedSeq?: number;
 }
@@ -58,6 +60,18 @@ export interface TaskInfo {
   summary?: string;
   usage?: TaskUsage;
   firstSeq: number;
+  lastSeq: number;
+}
+
+// The task.update stream read per attributed node: the latest status,
+// summary, and usage an update carrying this agent id delivered. Tasks
+// can be shared across nodes (a workflow run and its children ride one
+// task), so the task-keyed merge cannot answer "what did THIS node
+// last report" - this fold can.
+export interface TaskView {
+  status?: string;
+  summary?: string;
+  usage?: TaskUsage;
   lastSeq: number;
 }
 
@@ -237,6 +251,8 @@ export interface Timeline {
   // engine-managed tasks folded from task.update, keyed by task id
   tasks: Record<string, TaskInfo>;
   taskOrder: string[];
+  // the same stream folded per attributed agent id
+  taskViews: Record<string, TaskView>;
   items: Item[];
   callIdx: Record<string, number>;
   openText: Record<string, number>;
@@ -259,6 +275,7 @@ export function emptyTimeline(sid: string): Timeline {
     agentOrder: [],
     tasks: {},
     taskOrder: [],
+    taskViews: {},
     items: [],
     callIdx: {},
     openText: {},
@@ -528,6 +545,18 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
       };
       if (!prevTask) t.taskOrder = [...t.taskOrder, taskId];
       t.tasks = { ...t.tasks, [taskId]: task };
+      if (agentId) {
+        const prevView = t.taskViews[agentId];
+        t.taskViews = {
+          ...t.taskViews,
+          [agentId]: {
+            status: d.status === undefined ? prevView?.status : str(d.status),
+            summary: d.summary === undefined ? prevView?.summary : str(d.summary),
+            usage: parseTaskUsage(d.usage) ?? prevView?.usage,
+            lastSeq: ev.seq,
+          },
+        };
+      }
       break;
     }
     case "tool.callback": {
@@ -667,7 +696,12 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
       if (info) {
         t.agents = {
           ...t.agents,
-          [agentId]: { ...info, status: status ?? info.status, finishedSeq: ev.seq },
+          [agentId]: {
+            ...info,
+            status: status ?? info.status,
+            endMessage: d.message === undefined ? info.endMessage : str(d.message),
+            finishedSeq: ev.seq,
+          },
         };
       }
       t.items.push({
@@ -804,6 +838,21 @@ export function agentPath(t: Timeline, agentId: string): string[] {
     cur = t.agents[cur]?.parentId;
   }
   return path;
+}
+
+// A task's settled/running read, on the wire's best-effort terms: a
+// terminal status may ride an updated, and a finished phase may never
+// arrive, so status strings and the phase both count as evidence.
+export type TaskState = "running" | "done" | "failed";
+
+const TASK_FAILED: ReadonlySet<string> = new Set(["failed", "error", "stopped", "killed", "cancelled"]);
+const TASK_DONE: ReadonlySet<string> = new Set(["completed", "done", "success"]);
+
+export function taskState(task: TaskInfo): TaskState {
+  const s = task.status?.toLowerCase();
+  if (s !== undefined && TASK_FAILED.has(s)) return "failed";
+  if (task.phase === "finished" || (s !== undefined && TASK_DONE.has(s))) return "done";
+  return "running";
 }
 
 // The tasks whose latest update attributed them to the agent, in

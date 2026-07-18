@@ -16,10 +16,11 @@ import { attachmentNote } from "../attachments";
 import { ENGINE_IDS, asEngineId } from "../engines";
 import { fmtBytes, fmtCost, fmtTokens } from "../format";
 import type { AppState, Item, Timeline } from "../store";
-import { agentItems, getState, patch } from "../store";
+import { agentItems, getState, patch, workflowRuns } from "../store";
 import type { EngineProfile } from "../wire";
 import { FINISHED_STATES } from "../wire";
-import { AgentRail, DrillBar, DrillTasks, rebased } from "./agents";
+import { AgentRail, DrillBar, DrillTasks, TaskStrip, rebased } from "./agents";
+import { WorkflowView } from "./workflow";
 import { ContextGauge, EgressChip, QuotaChip, Spinner, StateChip, TurnMeter } from "./bits";
 import { FilesPanel } from "./files";
 import { TimelineItem } from "./items";
@@ -664,6 +665,8 @@ export function SessionScreen({ s }: { s: AppState }) {
   // a stale selection (session switch race) falls back to the whole view
   const sel = agentSel !== undefined && t.agents[agentSel] ? agentSel : undefined;
   const selInfo = sel !== undefined ? t.agents[sel] : undefined;
+  // drilling into a workflow-run node adds the phase-grouped progress view
+  const run = sel !== undefined ? workflowRuns(t).find((r) => r.runId === sel) : undefined;
   const items =
     sel !== undefined
       ? agentItems(t, sel).map((it) => rebased(it, selInfo?.depth ?? 0))
@@ -777,7 +780,10 @@ export function SessionScreen({ s }: { s: AppState }) {
         {t.agentOrder.length > 1 && <AgentRail t={t} sel={sel} onPick={pickAgent} />}
         <div class="session-main">
           {sel !== undefined && <DrillBar t={t} sel={sel} onPick={pickAgent} />}
-          {sel !== undefined && <DrillTasks t={t} sel={sel} />}
+          {/* the run view carries the run's own task readout, so the chip strip yields to it */}
+          {sel !== undefined && !run && <DrillTasks t={t} sel={sel} />}
+          {run && <WorkflowView t={t} run={run} onPick={pickAgent} />}
+          {sel === undefined && <TaskStrip t={t} />}
           <div class="timeline-wrap">
             <div class="timeline" ref={scrollRef} onScroll={onScroll}>
               {items.length === 0 ? (

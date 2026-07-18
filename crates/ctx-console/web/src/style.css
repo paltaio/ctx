@@ -2128,22 +2128,6 @@ select.input {
   background: var(--surface-2);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .g-pulse,
-  .stream-cursor,
-  .wordmark-cursor,
-  .chip-dot,
-  .turn-meter-dot,
-  .agent-dot,
-  .drill-task .agent-dot {
-    animation: none;
-  }
-
-  .gauge-fill {
-    transition: none;
-  }
-}
-
 @media (max-width: 700px) {
   .topbar-stat,
   .topbar-engine,
@@ -2386,14 +2370,17 @@ select.input {
   height: 6px;
 }
 
-.task-dot-started,
-.task-dot-updated {
+.task-dot-running {
   background: var(--accent);
   animation: pulse 1.4s var(--ease) infinite;
 }
 
-.task-dot-finished {
+.task-dot-done {
   background: var(--ok);
+}
+
+.task-dot-failed {
+  background: var(--err);
 }
 
 .drill-task-text {
@@ -2406,10 +2393,183 @@ select.input {
   color: var(--text-faint);
 }
 
+.drill-task-summary {
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 36ch;
+}
+
 .drill-task-usage {
   font-size: 10px;
   color: var(--text-faint);
   white-space: nowrap;
+}
+
+/* session-level task strip */
+
+.task-strip {
+  max-height: 92px;
+  overflow-y: auto;
+}
+
+.task-strip-label {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  line-height: 22px;
+  color: var(--text-faint);
+  user-select: none;
+}
+
+/* workflow progress view */
+
+.wf-view {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 16px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-1);
+  max-height: 42vh;
+  overflow-y: auto;
+}
+
+.wf-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+.wf-label {
+  flex: none;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-faint);
+}
+
+.wf-name {
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wf-head .agent-status {
+  margin-left: 0;
+}
+
+.wf-usage {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+
+.wf-summary {
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow-wrap: break-word;
+}
+
+.wf-phase {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.wf-phase + .wf-phase {
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+
+.wf-phase-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 8px 2px;
+}
+
+.wf-phase-idx {
+  flex: none;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--text-faint);
+}
+
+.wf-phase-live {
+  color: var(--accent);
+}
+
+.wf-phase-title {
+  font-size: 12px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wf-agent {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 4px 8px;
+  background: none;
+  border: none;
+  border-radius: var(--radius);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur) var(--ease);
+}
+
+.wf-agent:hover {
+  background: var(--surface-2);
+}
+
+.wf-agent-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.wf-agent-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.wf-agent-state {
+  flex: none;
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.wf-agent-preview {
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wf-agent-usage {
+  font-size: 10px;
+  color: var(--text-faint);
 }
 
 /* files panel */
@@ -2609,5 +2769,23 @@ select.input {
     bottom: 0;
     z-index: 10;
     box-shadow: -12px 0 32px rgba(0, 0, 0, 0.45);
+  }
+}
+
+/* last so its stills win over every animated dot defined above */
+
+@media (prefers-reduced-motion: reduce) {
+  .g-pulse,
+  .stream-cursor,
+  .wordmark-cursor,
+  .chip-dot,
+  .turn-meter-dot,
+  .agent-dot,
+  .drill-task .agent-dot {
+    animation: none;
+  }
+
+  .gauge-fill {
+    transition: none;
   }
 }

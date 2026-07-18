@@ -15,6 +15,13 @@ export function fmtCost(usd: number): string {
   return `$${usd.toFixed(2)}`;
 }
 
+export function fmtDuration(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const s = ms / 1000;
+  if (s < 60) return `${trim1(s)}s`;
+  return `${Math.floor(s / 60)}m ${Math.floor(s % 60)}s`;
+}
+
 export function fmtBytes(n: number): string {
   if (n >= 1024 * 1024 * 1024) return `${trim1(n / (1024 * 1024 * 1024))} GB`;
   if (n >= 1024 * 1024) return `${trim1(n / (1024 * 1024))} MB`;
