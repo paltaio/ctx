@@ -1435,6 +1435,10 @@ select.input {
   color: var(--warn);
 }
 
+.tl-divider-diverged .tl-divider-label {
+  color: var(--warn);
+}
+
 .thinking summary {
   cursor: pointer;
   color: var(--text-faint);

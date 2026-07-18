@@ -33,8 +33,8 @@ use super::{
 };
 use crate::sandbox::{ExecHandle, SandboxError, SandboxId};
 use crate::wire::{
-    AgentInput, AgentReasoning, AgentText, EngineAttempt, Event, Log, TaskPhase, TaskUpdate,
-    TaskUsage, ToolFinished, ToolStarted, error_chain,
+    AgentInput, AgentModelDiverged, AgentReasoning, AgentText, EngineAttempt, Event, Log,
+    TaskPhase, TaskUpdate, TaskUsage, ToolFinished, ToolStarted, error_chain,
 };
 
 /// The claude CLI's fixed path inside the sandbox: the pinned version's
@@ -621,6 +621,14 @@ impl Engine for ClaudeEngine {
         })
     }
 
+    fn runtime_window(&self) -> bool {
+        // Every turn-end `result` carries the served model's real window
+        // as `modelUsage.<served>.contextWindow`; the ladder rescales to
+        // it, correcting both a provider-forced model swap and the plain
+        // name-derived under-window for a model the `windows` map misses.
+        true
+    }
+
     fn steer_files(&self, agent: &str) -> Option<SteerFiles> {
         // Per-agent names, greppable in the run dir: the settings file
         // registers a PostToolUse hook whose command carries the agent's
@@ -1177,6 +1185,21 @@ pub struct ClaudeParser {
     /// Whether the turn's realtime `turn.usage` readout has been emitted;
     /// it fires once, at the first `message_start` that carries usage.
     turn_usage_emitted: bool,
+    /// The model this turn requested, from `system/init.model` and the
+    /// leading `fallback` block's `from`; the divergence compare's left
+    /// side.
+    requested_model: Option<String>,
+    /// The model actually serving the turn, from each assistant
+    /// `message.model` and the `fallback` block's `to`; latest wins.
+    served_model: Option<String>,
+    /// Whether this turn's `agent.model_diverged` has fired; it fires
+    /// once, on the first assistant event whose served id differs from
+    /// the requested one.
+    diverged_emitted: bool,
+    /// The served model's context window harvested from the turn-end
+    /// `result`'s `modelUsage.<served>.contextWindow`; surfaced through
+    /// [`TurnParser::context_window`] once the result is parsed.
+    runtime_window: Option<u64>,
     /// Where a parsed `claude_code_version` is published so the usage
     /// `User-Agent` can track the running CLI; `None` for parsers built
     /// directly in tests.
@@ -1281,6 +1304,10 @@ impl TurnParser for ClaudeParser {
         self.occupancy
     }
 
+    fn context_window(&self) -> Option<u64> {
+        self.runtime_window
+    }
+
     fn take_native_ops(&mut self) -> Vec<NativeOp> {
         std::mem::take(&mut self.native_ops)
     }
@@ -1323,6 +1350,12 @@ impl ClaudeParser {
         match record.get("subtype").and_then(Value::as_str) {
             Some("init") => {
                 let model = record.get("model").and_then(Value::as_str).unwrap_or("?");
+                // `init.model` is the requested id, not the serving one:
+                // it does not flip on a provider swap, so it anchors the
+                // divergence compare's requested side.
+                if model != "?" {
+                    self.requested_model = Some(model.to_owned());
+                }
                 let version = record
                     .get("claude_code_version")
                     .and_then(Value::as_str)
@@ -1373,8 +1406,17 @@ impl ClaudeParser {
             }
             // Request-cycle and thinking-budget telemetry, and
             // background-task bookkeeping; the raw log keeps the
-            // payloads.
-            Some("status" | "thinking_tokens" | "background_tasks_changed") => Vec::new(),
+            // payloads. `model_refusal_fallback` joins them but for a
+            // stronger reason: it is deliberately suppressed from the
+            // normalized wire so its claude-shaped refusal category,
+            // explanation, and request id never leak onto an
+            // engine-agnostic core. The served id it carries is already
+            // surfaced as `agent.model_diverged` from the assistant
+            // stream, and the raw log keeps the record verbatim.
+            Some(
+                "status" | "thinking_tokens" | "background_tasks_changed"
+                | "model_refusal_fallback",
+            ) => Vec::new(),
             Some("task_started") => self.on_task_started(record, line),
             Some("task_updated") => self.on_task_updated(record, line),
             Some("task_notification") => self.on_task_notification(record, line),
@@ -1384,11 +1426,11 @@ impl ClaudeParser {
     }
 
     fn on_assistant(&mut self, record: &Map<String, Value>) -> Vec<Event> {
+        let message = record.get("message");
         // Every assistant snapshot's message.usage carries the three
         // input-side counters; their sum is the conversation's occupancy,
         // a whole-conversation snapshot where the latest wins.
-        if let Some(usage) = record
-            .get("message")
+        if let Some(usage) = message
             .and_then(|m| m.get("usage"))
             .and_then(Value::as_object)
         {
@@ -1402,20 +1444,74 @@ impl ClaudeParser {
             .sum();
             self.occupancy = Some(tokens);
         }
-        let Some(content) = record
-            .get("message")
+        // The serving model rides every assistant snapshot's message.model.
+        if let Some(model) = message.and_then(|m| m.get("model")).and_then(Value::as_str) {
+            self.served_model = Some(model.to_owned());
+        }
+        let content = message
             .and_then(|m| m.get("content"))
-            .and_then(Value::as_array)
-        else {
-            return Vec::new();
-        };
-        let events = assistant_events(content, &mut self.tools_started);
-        for event in &events {
-            if let Event::AgentText(text) = event {
-                self.outcome.final_text = Some(text.text.clone());
+            .and_then(Value::as_array);
+        // The leading `fallback` block restates both ids directly; it is
+        // the earliest and most explicit signal, so it seeds the requested
+        // side when init.model was missing and confirms the served side.
+        if let Some(content) = content {
+            for block in content {
+                if block.get("type").and_then(Value::as_str) != Some("fallback") {
+                    continue;
+                }
+                if let Some(from) = block
+                    .get("from")
+                    .and_then(|f| f.get("model"))
+                    .and_then(Value::as_str)
+                {
+                    self.requested_model.get_or_insert_with(|| from.to_owned());
+                }
+                if let Some(to) = block
+                    .get("to")
+                    .and_then(|t| t.get("model"))
+                    .and_then(Value::as_str)
+                {
+                    self.served_model = Some(to.to_owned());
+                }
             }
         }
+        let mut events = self.divergence_event();
+        if let Some(content) = content {
+            let normalized = assistant_events(content, &mut self.tools_started);
+            for event in &normalized {
+                if let Event::AgentText(text) = event {
+                    self.outcome.final_text = Some(text.text.clone());
+                }
+            }
+            events.extend(normalized);
+        }
         events
+    }
+
+    /// Emits `agent.model_diverged` once per turn, on the first assistant
+    /// event whose served id differs from the requested one; never when
+    /// they match, and never twice. Both ids are the stream's own
+    /// resolved ids, so a ctx alias never enters the compare.
+    fn divergence_event(&mut self) -> Vec<Event> {
+        if self.diverged_emitted {
+            return Vec::new();
+        }
+        let (Some(requested), Some(served)) = (
+            self.requested_model.as_deref(),
+            self.served_model.as_deref(),
+        ) else {
+            return Vec::new();
+        };
+        if requested == served {
+            return Vec::new();
+        }
+        let (requested, served) = (requested.to_owned(), served.to_owned());
+        self.diverged_emitted = true;
+        vec![Event::AgentModelDiverged(AgentModelDiverged {
+            agent_id: String::new(),
+            requested,
+            served,
+        })]
     }
 
     fn on_result(&mut self, record: &Map<String, Value>) -> Vec<Event> {
@@ -1423,8 +1519,42 @@ impl ClaudeParser {
             self.outcome.final_text = Some(text.to_owned());
         }
         self.outcome.usage = result_usage(record);
+        let events = self.harvest_runtime_window(record);
         self.outcome.end = Some(classify_result(record));
-        Vec::new()
+        events
+    }
+
+    /// Harvests the served model's real context window from the turn-end
+    /// `result`: `modelUsage.<served>.contextWindow`, keyed by the model
+    /// the assistant stream reported serving, never the sole `modelUsage`
+    /// key - a turn may bill more than one model. The value surfaces
+    /// through [`TurnParser::context_window`] and rescales the ladder. A
+    /// served id present in `modelUsage` without a window, or absent from
+    /// it, leaves the name-derived window and logs the gap.
+    fn harvest_runtime_window(&mut self, record: &Map<String, Value>) -> Vec<Event> {
+        let Some(served) = self.served_model.clone() else {
+            return Vec::new();
+        };
+        let Some(per_model) = record.get("modelUsage").and_then(Value::as_object) else {
+            return Vec::new();
+        };
+        match per_model
+            .get(&served)
+            .and_then(|usage| usage.get("contextWindow"))
+            .and_then(Value::as_u64)
+        {
+            Some(window) => {
+                self.runtime_window = Some(window);
+                Vec::new()
+            }
+            None => vec![Event::Log(Log {
+                level: "info".to_owned(),
+                message: format!(
+                    "claude result: served model {served} has no contextWindow in modelUsage; \
+                     keeping the name-derived window"
+                ),
+            })],
+        }
     }
 }
 

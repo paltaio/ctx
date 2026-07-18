@@ -37,6 +37,40 @@ fn parse_fixture_with_ops(name: &str) -> (Vec<Event>, Vec<NativeOp>, TurnOutcome
     common_turn::parse_fixture_with_ops(Box::new(ClaudeParser::default()), "claude", name)
 }
 
+/// Feeds a captured stream through a fresh parser and returns the
+/// events, the parser's harvested runtime context window, and the
+/// finished outcome. The window is read before `finish` consumes the
+/// parser, so a turn-end `result` window is visible.
+fn parse_fixture_windowed(name: &str) -> (Vec<Event>, Option<u64>, TurnOutcome) {
+    let mut parser = ClaudeParser::default();
+    let mut events = Vec::new();
+    for line in fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/claude")
+            .join(name),
+    )
+    .unwrap()
+    .lines()
+    {
+        events.extend(parser.feed_line(line));
+    }
+    let window = parser.context_window();
+    let outcome = Box::new(parser).finish();
+    (events, window, outcome)
+}
+
+/// The `(requested, served)` pairs of the stream's `agent.model_diverged`
+/// events.
+fn diverged(events: &[Event]) -> Vec<(&str, &str)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::AgentModelDiverged(d) => Some((d.requested.as_str(), d.served.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The lines of a captured sidechain transcript fixture.
 fn sidechain_lines(name: &str) -> Vec<String> {
     fs::read_to_string(
@@ -488,12 +522,72 @@ fn resume_turns_keep_the_engine_session() {
 }
 
 #[test]
+fn a_declined_turn_emits_one_divergence_and_harvests_the_served_window() {
+    let (events, window, outcome) = parse_fixture_windowed("fallback-refusal.jsonl");
+    // The provider re-served the requested Fable turn on Opus; the swap
+    // surfaces exactly once, on the first assistant event, as the served
+    // id differing from the requested one.
+    assert_eq!(
+        diverged(&events),
+        vec![("claude-fable-5", "claude-opus-4-8")]
+    );
+    // The window is the served model's real one, harvested from
+    // `result.modelUsage["claude-opus-4-8"].contextWindow`.
+    assert_eq!(window, Some(1_000_000));
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    // The refusal record and its category never reach the normalized
+    // stream: no event carries the claude-shaped refusal vocabulary.
+    for event in &events {
+        if let Event::Log(log) = event {
+            assert!(
+                !log.message.contains("refusal") && !log.message.contains("reasoning_extraction"),
+                "the refusal record stays raw-log-only: {log:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_baseline_fable_turn_reports_no_divergence_and_harvests_its_window() {
+    let (events, window, _) = parse_fixture_windowed("fallback-baseline.jsonl");
+    // A benign Fable turn is served on Fable; served equals requested, so
+    // no divergence fires.
+    assert!(diverged(&events).is_empty(), "no swap, no divergence");
+    // The runtime window still corrects the name rule, which mis-derives
+    // an unmapped Fable pin to 200,000 against the real 1,000,000.
+    assert_eq!(window, Some(1_000_000));
+}
+
+#[test]
+fn a_sticky_pair_re_emits_divergence_on_both_turns() {
+    // Per-turn parsers, because routing is server-side sticky and each
+    // turn independently re-declares the served model; the adapter keeps
+    // no cross-turn state.
+    let (first, w1, _) = parse_fixture_windowed("fallback-sticky-1.jsonl");
+    let (second, w2, _) = parse_fixture_windowed("fallback-sticky-2.jsonl");
+    assert_eq!(
+        diverged(&first),
+        vec![("claude-fable-5", "claude-opus-4-8")]
+    );
+    assert_eq!(
+        diverged(&second),
+        vec![("claude-fable-5", "claude-opus-4-8")]
+    );
+    assert_eq!(w1, Some(1_000_000));
+    assert_eq!(w2, Some(1_000_000));
+}
+
+#[test]
 fn every_fixture_line_is_recognized() {
     for name in [
         "basic-turn.jsonl",
         "tool-use.jsonl",
         "resume-turn-1.jsonl",
         "resume-turn-2.jsonl",
+        "fallback-refusal.jsonl",
+        "fallback-baseline.jsonl",
+        "fallback-sticky-1.jsonl",
+        "fallback-sticky-2.jsonl",
     ] {
         let (events, _) = parse_fixture(name);
         for event in &events {

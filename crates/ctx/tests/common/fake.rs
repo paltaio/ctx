@@ -49,6 +49,10 @@ pub(crate) struct ScriptEngine {
     /// [`CodexAppServerParser`], and the exec keeps stdin open for the
     /// drive's frames.
     app_server: bool,
+    /// Whether the engine reports its context window at runtime through
+    /// the parser, so a static-windowed ladder rescales when the parsed
+    /// stream reports one. Independent of the app-server drive.
+    runtime_window: bool,
     /// The tool-restriction surface the engine claims; `None` mirrors an
     /// engine with no per-invocation restriction mechanism.
     surface: Option<ToolSurface>,
@@ -81,6 +85,7 @@ impl ScriptEngine {
             steer: false,
             parser: None,
             app_server: false,
+            runtime_window: false,
             surface: None,
             char_cap: None,
             scripts: Mutex::new(scripts.iter().cloned().collect()),
@@ -136,6 +141,21 @@ impl ScriptEngine {
     pub(crate) fn codex_parsed(scripts: &[String]) -> Arc<Self> {
         Arc::new(Self {
             parser: Some(|| Box::new(ctx::engine::codex::CodexParser::default())),
+            ..Self::base(scripts)
+        })
+    }
+
+    /// An engine whose turns parse through the real claude normalizer and
+    /// report their context window at runtime, so a captured claude
+    /// stream drives divergence detection and the ladder rescale end to
+    /// end. The static `window` stands in for the name-derived arm-time
+    /// value the runtime `contextWindow` corrects; the scripts must play
+    /// claude stream-json output.
+    pub(crate) fn claude_parsed(window: u64, scripts: &[String]) -> Arc<Self> {
+        Arc::new(Self {
+            parser: Some(|| Box::new(ctx::engine::claude::ClaudeParser::default())),
+            window: Some(window),
+            runtime_window: true,
             ..Self::base(scripts)
         })
     }
@@ -231,7 +251,7 @@ impl Engine for ScriptEngine {
     }
 
     fn runtime_window(&self) -> bool {
-        self.app_server
+        self.app_server || self.runtime_window
     }
 
     fn tool_surface(&self) -> Option<ToolSurface> {

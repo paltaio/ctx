@@ -416,6 +416,14 @@ export function TimelineItem({ sid, item }: { sid: string; item: Item }) {
           </span>
         </div>
       );
+    case "model-diverged":
+      return (
+        <div class="tl-divider tl-divider-diverged">
+          <span class="tl-divider-label">
+            {item.agentId} {G.dot} {`${item.requested} \u2192 ${item.served}`} {G.dot} provider-forced
+          </span>
+        </div>
+      );
     case "carry": {
       const e = item.elision;
       const cuts: string[] = [];

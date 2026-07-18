@@ -191,6 +191,13 @@ export type Item =
       model: string;
     }
   | {
+      kind: "model-diverged";
+      seq: number;
+      agentId: string;
+      requested: string;
+      served: string;
+    }
+  | {
       kind: "carry";
       seq: number;
       agentId: string;
@@ -407,6 +414,16 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
         from: info && info.engine !== engine ? info.engine : undefined,
         engine,
         model: str(d.model),
+      });
+      break;
+    }
+    case "agent.model_diverged": {
+      t.items.push({
+        kind: "model-diverged",
+        seq: ev.seq,
+        agentId,
+        requested: str(d.requested),
+        served: str(d.served),
       });
       break;
     }

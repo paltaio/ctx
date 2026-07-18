@@ -878,6 +878,7 @@ fn attribute(event: Event, agent: &str) -> Event {
     let mut event = event;
     let slot = match &mut event {
         Event::AgentText(e) => Some(&mut e.agent_id),
+        Event::AgentModelDiverged(e) => Some(&mut e.agent_id),
         Event::AgentReasoning(e) => Some(&mut e.agent_id),
         Event::AgentInput(e) => Some(&mut e.agent_id),
         Event::ToolStarted(e) => Some(&mut e.agent_id),

@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::time::Duration;
 
 use ctx::harness::HarnessConfig;
@@ -70,6 +71,58 @@ fn finishes(events: &[Event]) -> Vec<(String, AgentStatus)> {
             _ => None,
         })
         .collect()
+}
+
+/// The contents of a captured claude stream fixture, replayed as a fake
+/// engine script.
+fn claude_fixture(name: &str) -> String {
+    std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/claude")
+            .join(name),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_provider_model_swap_surfaces_and_rescales_the_ladder() {
+    // The name-derived arm-time window a Fable pin mis-derives to; the
+    // captured turn's result reports the served Opus model's real
+    // 1,000,000-token window, which the ladder rescales to.
+    const NAME_DERIVED: u64 = 200_000;
+    let engine =
+        ScriptEngine::claude_parsed(NAME_DERIVED, &[claude_fixture("fallback-refusal.jsonl")]);
+    let rig = rig(engine);
+    let sid = rig
+        .manager
+        .create_session(create_spec("induce the swap"))
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    // The divergence surfaces as one wire event stamped with the agent's
+    // real id, carrying the stream's own requested and served ids.
+    let diverged: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::AgentModelDiverged(d) => Some(d),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(diverged.len(), 1, "one swap, one event: {events:#?}");
+    assert_eq!(diverged[0].agent_id, "a1");
+    assert_eq!(diverged[0].requested, "claude-fable-5");
+    assert_eq!(diverged[0].served, "claude-opus-4-8");
+
+    // The ladder rescales to the served model's runtime window: the last
+    // context.usage reports 1,000,000, not the name-derived 200,000.
+    let windows: Vec<u64> = context_usage(&events).iter().map(|(_, w, _)| *w).collect();
+    assert!(!windows.is_empty(), "the turn reported occupancy");
+    assert_eq!(
+        *windows.last().unwrap(),
+        1_000_000,
+        "the ladder rescaled to the served window: {windows:?}"
+    );
 }
 
 #[tokio::test]
