@@ -623,7 +623,10 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
     }
     case "agent.input": {
       // Inputs enqueue; the agent's next turn.started marks them consumed.
-      t.items.push({ kind: "input", seq: ev.seq, agentId, depth, text: str(d.text), pending: true });
+      // Native nodes never emit turn.started - their inputs arrive already
+      // consumed.
+      const pending = t.agents[agentId]?.source !== "native";
+      t.items.push({ kind: "input", seq: ev.seq, agentId, depth, text: str(d.text), pending });
       break;
     }
     case "turn.started": {
