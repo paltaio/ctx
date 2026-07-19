@@ -272,17 +272,18 @@ fn login_env(
     })
 }
 
-/// Assembles the claude adapter from config: the model-window map, and
+/// Assembles the claude adapter from config: the window settings, and
 /// the login wiring when one is built.
 fn build_claude(
     engine_configs: &BTreeMap<String, crate::config::EngineConfig>,
     login: Option<LoginEnv>,
 ) -> Arc<ClaudeEngine> {
-    let windows = engine_configs
-        .get("claude")
-        .map(|e| e.windows.clone())
-        .unwrap_or_default();
+    let engine_config = engine_configs.get("claude");
+    let windows = engine_config.map(|e| e.windows.clone()).unwrap_or_default();
     let mut claude = ClaudeEngine::with_windows(windows);
+    if let Some(window) = engine_config.and_then(|e| e.default_window) {
+        claude = claude.with_default_window(window);
+    }
     if let Some(env) = login {
         claude = claude.with_login(env);
     }

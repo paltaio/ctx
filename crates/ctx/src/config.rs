@@ -139,6 +139,10 @@ pub struct EngineConfig {
     /// Model string to context-window size in tokens, matched exactly;
     /// unmatched names fall back to the engine's built-in rule.
     pub windows: BTreeMap<String, u64>,
+    /// Context window in tokens for models that neither the `windows`
+    /// map nor the engine's model-name rule covers; codex reports its
+    /// window at runtime and ignores this key.
+    pub default_window: Option<u64>,
 }
 
 /// Session defaults (`[defaults]`), applied when a
@@ -261,6 +265,7 @@ mod tests {
             default_model = "opus"
             version = "2.1.201"
             windows = { "claude-opus-4-6" = 300000 }
+            default_window = 180000
             [engines.codex]
             default_model = "gpt-5.5"
 
@@ -292,8 +297,10 @@ mod tests {
         );
         assert_eq!(config.engines["claude"].version.as_deref(), Some("2.1.201"));
         assert_eq!(config.engines["claude"].windows["claude-opus-4-6"], 300_000);
+        assert_eq!(config.engines["claude"].default_window, Some(180_000));
         assert_eq!(config.engines["codex"].version, None);
         assert!(config.engines["codex"].windows.is_empty());
+        assert_eq!(config.engines["codex"].default_window, None);
         assert_eq!(config.defaults.caps.max_depth, 2);
         assert_eq!(config.defaults.caps.max_budget_usd, Some(1.5));
         assert_eq!(

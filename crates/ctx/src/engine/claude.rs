@@ -170,7 +170,8 @@ const TRANSCRIPT_ROOT: &str = "projects/-workspace";
 /// The context window for `[1m]` model names.
 const WINDOW_1M: u64 = 1_000_000;
 
-/// The context window for every other model name.
+/// The context window when neither the map, the `[1m]` rule, nor a
+/// configured default names one.
 const WINDOW_DEFAULT: u64 = 200_000;
 
 /// The claude engine adapter.
@@ -179,6 +180,9 @@ pub struct ClaudeEngine {
     /// Model string to context window in tokens, matched exactly; the
     /// `[1m]` rule covers unmatched names.
     windows: BTreeMap<String, u64>,
+    /// Window for models the map and the `[1m]` rule both miss; absent,
+    /// [`WINDOW_DEFAULT`] stands.
+    default_window: Option<u64>,
     /// The wiring login flows run against; without it login is
     /// unsupported.
     login: Option<LoginEnv>,
@@ -246,6 +250,14 @@ impl ClaudeEngine {
             windows,
             ..Self::default()
         }
+    }
+
+    /// Sets the window for models the map and the `[1m]` rule both miss,
+    /// from `[engines.claude].default_window`.
+    #[must_use]
+    pub fn with_default_window(mut self, window: u64) -> Self {
+        self.default_window = Some(window);
+        self
     }
 
     /// Arms login flows with the core wiring they run against.
@@ -617,7 +629,7 @@ impl Engine for ClaudeEngine {
         Some(if model.ends_with("[1m]") {
             WINDOW_1M
         } else {
-            WINDOW_DEFAULT
+            self.default_window.unwrap_or(WINDOW_DEFAULT)
         })
     }
 

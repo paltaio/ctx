@@ -339,6 +339,31 @@ fn the_window_map_wins_and_the_1m_rule_covers_the_rest() {
 }
 
 #[test]
+fn default_window_covers_models_the_map_and_name_rule_miss() {
+    let engine = ClaudeEngine::with_windows(std::collections::BTreeMap::from([(
+        "haiku".to_owned(),
+        123_000,
+    )]))
+    .with_default_window(500_000);
+    assert_eq!(
+        engine.context_window("haiku"),
+        Some(123_000),
+        "the map still wins"
+    );
+    assert_eq!(
+        engine.context_window("claude-sonnet-4-5[1m]"),
+        Some(1_000_000),
+        "the name rule outranks the default"
+    );
+    assert_eq!(engine.context_window("glm-5"), Some(500_000));
+    assert_eq!(
+        ClaudeEngine::new().context_window("glm-5"),
+        Some(200_000),
+        "unset falls to the built-in window"
+    );
+}
+
+#[test]
 fn steer_files_register_the_hook_with_container_paths_in_argv() {
     let files = ClaudeEngine::new()
         .steer_files("a2")
