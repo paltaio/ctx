@@ -123,7 +123,7 @@ fn an_unknown_kit_is_not_found() {
 #[test]
 fn a_name_violating_the_grammar_is_invalid() {
     let tmp = TempDir::new().unwrap();
-    for name in ["", ".", "..", "a/b", "a\\b"] {
+    for name in ["", ".", "..", "a/b", "a\\b", "spaced name", "a.b"] {
         let err = kits::resolve(tmp.path(), name).unwrap_err();
         assert!(
             matches!(err, KitError::InvalidName { .. }),
@@ -222,9 +222,24 @@ fn a_bad_mcp_server_name_is_rejected() {
 }
 
 #[test]
+fn a_delimiter_bearing_server_name_is_rejected() {
+    // Server names splice into comma-joined tool-permission values, so
+    // the grammar admits no separator a permission entry could absorb.
+    for name in ["x,NotebookEdit", "spaced name", "docs.search"] {
+        let detail = manifest_error(
+            &format!("[[mcp]]\nname = \"{name}\"\ntransport = \"http\"\nurl = \"https://x\"\n"),
+            &[],
+        );
+        assert_eq!(detail, format!("mcp server name {name:?} is invalid"));
+    }
+}
+
+#[test]
 fn a_bad_skill_name_is_rejected() {
-    let detail = manifest_error("[[skills]]\nname = \"../escape\"\n", &[]);
-    assert_eq!(detail, "skill name \"../escape\" is invalid");
+    for name in ["../escape", "spaced skill", "a.b"] {
+        let detail = manifest_error(&format!("[[skills]]\nname = \"{name}\"\n"), &[]);
+        assert_eq!(detail, format!("skill name {name:?} is invalid"));
+    }
 }
 
 #[test]

@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::profiles::valid_profile_name;
 use crate::sandbox::grant_to_sandbox_user;
 
 /// The kits root under the state directory, sibling of `profiles/`.
@@ -115,6 +114,16 @@ pub struct McpServer {
     pub egress: Vec<String>,
 }
 
+impl KitSkill {
+    /// Whether the skill materializes for `engine`: an entry whose
+    /// `engines` list names it, or any list-less entry.
+    pub fn for_engine(&self, engine: &str) -> bool {
+        self.engines
+            .as_ref()
+            .is_none_or(|engines| engines.iter().any(|e| e == engine))
+    }
+}
+
 /// How an MCP server is reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -130,14 +139,26 @@ pub struct ResolvedKit {
     pub manifest: KitManifest,
 }
 
+/// Whether a name fits the kit grammar shared by kit, skill, and MCP
+/// server names: ASCII alphanumerics, `_`, and `-` only. Tighter than
+/// the profile grammar because these names splice into surfaces whose
+/// separators must stay inert - server names into the engines'
+/// comma-joined tool-permission values in particular.
+fn valid_kit_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// The named kit's directory under the state directory.
 ///
 /// # Errors
 ///
-/// Returns [`KitError::InvalidName`] when the name violates the
-/// profile-name grammar.
+/// Returns [`KitError::InvalidName`] when the name violates the kit
+/// grammar.
 pub fn kit_dir(state_dir: &Path, name: &str) -> Result<PathBuf, KitError> {
-    if !valid_profile_name(name) {
+    if !valid_kit_name(name) {
         return Err(KitError::InvalidName {
             name: name.to_owned(),
         });
@@ -157,8 +178,8 @@ pub fn memory_dir(state_dir: &Path, name: &str) -> PathBuf {
 ///
 /// # Errors
 ///
-/// Returns [`KitError::InvalidName`] when the name violates the
-/// profile-name grammar, and an error for a filesystem failure.
+/// Returns [`KitError::InvalidName`] when the name violates the kit
+/// grammar, and an error for a filesystem failure.
 pub fn ensure_memory(state_dir: &Path, name: &str) -> Result<PathBuf, KitError> {
     let memory = kit_dir(state_dir, name)?.join(MEMORY_DIR);
     fs::create_dir_all(&memory).map_err(|e| KitError::Io {
@@ -182,12 +203,7 @@ pub fn skills_for_engine(
     kit.manifest
         .skills
         .iter()
-        .filter(|skill| {
-            skill
-                .engines
-                .as_ref()
-                .is_none_or(|engines| engines.iter().any(|e| e == engine))
-        })
+        .filter(|skill| skill.for_engine(engine))
         .map(|skill| (skill.name.clone(), skills_root.join(&skill.name)))
         .collect()
 }
@@ -195,10 +211,10 @@ pub fn skills_for_engine(
 /// Materializes one kit skill directory at `target/<name>`, replacing
 /// whatever sits there: the copy lands under a sibling scratch name and
 /// renames into place, so a reader never sees a half-copied skill. The
-/// scratch name carries the `.env.json` suffix the skill-name grammar
-/// forbids, so no sibling skill, however named, can occupy the scratch
-/// path. Every created entry is handed to the sandbox user. Blocking;
-/// call off the runtime.
+/// scratch name carries dots the skill-name grammar forbids, so no
+/// sibling skill, however named, can occupy the scratch path. Every
+/// created entry is handed to the sandbox user. Blocking; call off the
+/// runtime.
 ///
 /// # Errors
 ///
@@ -296,7 +312,7 @@ fn validate(dir: &Path, path: &Path, manifest: &KitManifest) -> Result<(), KitEr
     let mut skill_names = BTreeSet::new();
     for skill in &manifest.skills {
         let name = &skill.name;
-        if !valid_profile_name(name) {
+        if !valid_kit_name(name) {
             return invalid(format!("skill name {name:?} is invalid"));
         }
         if !skill_names.insert(name) {
@@ -309,7 +325,7 @@ fn validate(dir: &Path, path: &Path, manifest: &KitManifest) -> Result<(), KitEr
     let mut server_names = BTreeSet::new();
     for server in &manifest.mcp {
         let name = &server.name;
-        if !valid_profile_name(name) {
+        if !valid_kit_name(name) {
             return invalid(format!("mcp server name {name:?} is invalid"));
         }
         if !server_names.insert(name) {

@@ -972,6 +972,124 @@ headers = { Authorization = "Bearer mcp-token" }
 }
 
 #[tokio::test]
+async fn claude_kit_sessions_author_the_mcp_config_and_plugin() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_cache_entry(dir.path(), "9.9.9");
+
+    // The kit on disk: one stdio server, one http server, and three
+    // skills - one for every skills engine, one pinned to claude, one
+    // pinned to codex.
+    let kit_dir = dir.path().join("kits/tools");
+    std::fs::create_dir_all(kit_dir.join("skills/notes/references")).unwrap();
+    std::fs::write(kit_dir.join("skills/notes/SKILL.md"), "# notes\n").unwrap();
+    std::fs::write(kit_dir.join("skills/notes/references/deep.md"), "deep\n").unwrap();
+    std::fs::create_dir_all(kit_dir.join("skills/webdev")).unwrap();
+    std::fs::write(kit_dir.join("skills/webdev/SKILL.md"), "# claude\n").unwrap();
+    std::fs::create_dir_all(kit_dir.join("skills/codex-only")).unwrap();
+    std::fs::write(kit_dir.join("skills/codex-only/SKILL.md"), "# codex\n").unwrap();
+    std::fs::write(
+        kit_dir.join("kit.toml"),
+        r#"[[skills]]
+name = "notes"
+
+[[skills]]
+name = "webdev"
+engines = ["claude"]
+
+[[skills]]
+name = "codex-only"
+engines = ["codex"]
+
+[[mcp]]
+name = "context7"
+transport = "stdio"
+command = "npx"
+args = ["-y", "@upstash/context7-mcp"]
+env = { API_KEY = "ctx7-key" }
+
+[[mcp]]
+name = "search"
+transport = "http"
+url = "https://mcp.example.com/mcp"
+headers = { Authorization = "Bearer mcp-token" }
+"#,
+    )
+    .unwrap();
+
+    // Env values in the profile and session layers must never reach the
+    // authored config; the byte-exact assertion below proves it.
+    ctx::profiles::save_env(
+        dir.path(),
+        "claude",
+        "default",
+        &ctx::profiles::ProfileEnv {
+            env: BTreeMap::from([("ANTHROPIC_API_KEY".to_owned(), "sk-secret".to_owned())]),
+            ..ctx::profiles::ProfileEnv::default()
+        },
+    )
+    .unwrap();
+
+    let mut config = config(dir.path());
+    config.engines.insert(
+        "claude".to_owned(),
+        ctx::config::EngineConfig {
+            default_model: None,
+            version: Some("9.9.9".to_owned()),
+            ..ctx::config::EngineConfig::default()
+        },
+    );
+    let driver = Arc::new(FakeDriver::new());
+    let ctx = Ctx::builder()
+        .config(config)
+        .engine(Arc::new(FakeEngine::new(SLOW_SCRIPT)))
+        .driver(Arc::clone(&driver) as Arc<dyn SandboxDriver>)
+        .build()
+        .await
+        .unwrap();
+
+    let mut spec = spec_with_claude_profile("use the kit");
+    spec.kit = Some("tools".to_owned());
+    spec.env = BTreeMap::from([("APP_SESSION_TOKEN".to_owned(), "session-secret".to_owned())]);
+    let sess = ctx.create_session(spec).await.unwrap();
+    root_started(&sess).await;
+
+    let engine_dir = dir
+        .path()
+        .join("sessions")
+        .join(sess.id())
+        .join("engine/claude");
+    assert_eq!(
+        std::fs::read_to_string(engine_dir.join("mcp.json")).unwrap(),
+        "{\"mcpServers\":{\
+         \"context7\":{\"args\":[\"-y\",\"@upstash/context7-mcp\"],\
+         \"command\":\"npx\",\"env\":{\"API_KEY\":\"ctx7-key\"}},\
+         \"search\":{\"headers\":{\"Authorization\":\"Bearer mcp-token\"},\
+         \"type\":\"http\",\"url\":\"https://mcp.example.com/mcp\"}}}\n"
+    );
+    let plugin = engine_dir.join("plugins/tools");
+    assert_eq!(
+        std::fs::read_to_string(plugin.join(".claude-plugin/plugin.json")).unwrap(),
+        "{\"name\":\"tools\"}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(plugin.join("skills/notes/SKILL.md")).unwrap(),
+        "# notes\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(plugin.join("skills/notes/references/deep.md")).unwrap(),
+        "deep\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(plugin.join("skills/webdev/SKILL.md")).unwrap(),
+        "# claude\n"
+    );
+    assert!(
+        !plugin.join("skills/codex-only").exists(),
+        "a codex-only skill must not materialize into the claude plugin"
+    );
+}
+
+#[tokio::test]
 async fn claude_sessions_write_no_session_files() {
     let dir = tempfile::tempdir().unwrap();
     seed_cache_entry(dir.path(), "9.9.9");

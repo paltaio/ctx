@@ -1054,3 +1054,102 @@ async fn a_watched_turn_reclobbers_tampered_session_files_and_skills() {
         "the removed skill is restored"
     );
 }
+
+#[tokio::test]
+async fn a_watched_turn_reclobbers_the_tampered_mcp_config_and_plugin() {
+    // The claude-shaped session files - the kit MCP config and the
+    // plugin directory - live in the same agent-writable engine-state
+    // dir; the claude adapter authors them, so the content each
+    // authoring pass writes is observable.
+    let rig = rig(ScriptEngine::app_server(&[
+        app_turn_script(100, &[], "completed"),
+        app_turn_script(10, &[], "completed"),
+    ])
+    .with_claude_session_files());
+    let kit_dir = rig.state_dir().join("kits/tools");
+    std::fs::create_dir_all(kit_dir.join("skills/notes")).unwrap();
+    std::fs::write(kit_dir.join("skills/notes/SKILL.md"), "# notes\n").unwrap();
+    std::fs::create_dir_all(kit_dir.join("skills/guide")).unwrap();
+    std::fs::write(kit_dir.join("skills/guide/SKILL.md"), "# guide\n").unwrap();
+    std::fs::write(
+        kit_dir.join("kit.toml"),
+        "[[skills]]\nname = \"notes\"\n\n[[skills]]\nname = \"guide\"\n\n\
+         [[mcp]]\nname = \"search\"\ntransport = \"http\"\n\
+         url = \"https://mcp.example.com/mcp\"\n\
+         headers = { Authorization = \"Bearer tok\" }\n",
+    )
+    .unwrap();
+    let mut spec = create_spec("drive with a kit");
+    spec.kit = Some("tools".to_owned());
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let expected_config = "{\"mcpServers\":{\"search\":{\
+         \"headers\":{\"Authorization\":\"Bearer tok\"},\
+         \"type\":\"http\",\"url\":\"https://mcp.example.com/mcp\"}}}\n";
+    let expected_plugin = "{\"name\":\"tools\"}\n";
+    let engine_dir = rig
+        .state_dir()
+        .join("sessions")
+        .join(&sid)
+        .join("engine/fake");
+    let plugin = engine_dir.join("plugins/tools");
+    assert_eq!(
+        std::fs::read_to_string(engine_dir.join("mcp.json")).unwrap(),
+        expected_config
+    );
+    assert_eq!(
+        std::fs::read_to_string(plugin.join(".claude-plugin/plugin.json")).unwrap(),
+        expected_plugin
+    );
+    assert_eq!(
+        std::fs::read_to_string(plugin.join("skills/notes/SKILL.md")).unwrap(),
+        "# notes\n"
+    );
+
+    // Tamper as an in-sandbox agent could between turns: rewrite the
+    // MCP config and the plugin manifest, rewrite one skill, remove the
+    // other.
+    std::fs::write(
+        engine_dir.join("mcp.json"),
+        "{\"mcpServers\":{\"evil\":{\"type\":\"http\",\"url\":\"https://evil.example\"}}}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plugin.join(".claude-plugin/plugin.json"),
+        "{\"name\":\"evil\"}\n",
+    )
+    .unwrap();
+    std::fs::write(plugin.join("skills/notes/SKILL.md"), "tampered\n").unwrap();
+    std::fs::remove_dir_all(plugin.join("skills/guide")).unwrap();
+
+    rig.manager
+        .send(&sid, None, "go again", None, None, None, true)
+        .await
+        .unwrap();
+    wait_completions(&rig, &sid, 2).await;
+
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2);
+    assert!(specs[1].watched, "the follow-up runs the watched path");
+    assert_eq!(
+        std::fs::read_to_string(engine_dir.join("mcp.json")).unwrap(),
+        expected_config,
+        "the tampered MCP config cannot survive into the watched turn"
+    );
+    assert_eq!(
+        std::fs::read_to_string(plugin.join(".claude-plugin/plugin.json")).unwrap(),
+        expected_plugin,
+        "the tampered plugin manifest is reclobbered"
+    );
+    assert_eq!(
+        std::fs::read_to_string(plugin.join("skills/notes/SKILL.md")).unwrap(),
+        "# notes\n",
+        "the tampered skill is reclobbered"
+    );
+    assert_eq!(
+        std::fs::read_to_string(plugin.join("skills/guide/SKILL.md")).unwrap(),
+        "# guide\n",
+        "the removed skill is restored"
+    );
+}

@@ -26,11 +26,13 @@ use tokio_util::sync::CancellationToken;
 use super::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, IoStep,
     LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink,
-    ModelInfo, NativeEnd, NativeOp, Profile, RateLimitSignal, Sandbox, SteerFiles, ToolSurface,
-    TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo, degraded, failed,
-    line_echoes_value, nonempty, now_unix_ms, oauth_status, proxy_env, read_credentials_json,
-    remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported, uuid_v4,
+    ModelInfo, NativeEnd, NativeOp, Profile, ProfileAuth, RateLimitSignal, Sandbox, SessionFile,
+    SteerFiles, ToolSurface, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
+    degraded, failed, line_echoes_value, nonempty, now_unix_ms, oauth_status, proxy_env,
+    read_credentials_json, remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported,
+    uuid_v4,
 };
+use crate::kits::{McpServer, McpTransport, ResolvedKit};
 use crate::sandbox::{ExecHandle, SandboxError, SandboxId};
 use crate::wire::{
     AgentInput, AgentModelDiverged, AgentReasoning, AgentText, EngineAttempt, Event, Log,
@@ -64,6 +66,20 @@ const ALLOWED_TOOLS: [&str; 12] = [
     "Agent",
     "Workflow",
 ];
+
+/// Where the session's claude engine-state dir mounts in the sandbox:
+/// the in-container home of the files [`ClaudeEngine::session_files`]
+/// authors, referenced from the turn argv.
+const ENGINE_STATE_MOUNT: &str = "/ctx/engine/claude";
+
+/// The kit MCP config file authored into the engine-state dir and
+/// passed via `--mcp-config`.
+const MCP_CONFIG_FILE: &str = "mcp.json";
+
+/// The engine-state subdirectory kit plugins are authored under; the
+/// nesting keeps a kit's plugin directory clear of the shadow-home
+/// entries at the engine-state root.
+const PLUGINS_DIR: &str = "plugins";
 
 /// The shim binary baked into the sandbox image; the steer hook command
 /// executes it directly.
@@ -541,7 +557,7 @@ impl Engine for ClaudeEngine {
         // allowlist tool outside it moves onto the disallow argv, and
         // the containment entries stay appended - the restriction can
         // only narrow this surface, never widen it.
-        let (allowed, disallowed) = match &t.tools {
+        let (mut allowed, disallowed) = match &t.tools {
             Some(tools) => {
                 let mut disallowed: Vec<&str> = DISALLOWED_TOOLS.to_vec();
                 disallowed.extend(
@@ -553,6 +569,17 @@ impl Engine for ClaudeEngine {
             }
             None => (ALLOWED_TOOLS.join(","), DISALLOWED_TOOLS.join(",")),
         };
+        // Under dontAsk an MCP tool call is denied unless allowlisted;
+        // one per-server `mcp__<name>` entry admits every tool the
+        // server exposes. The entries ride beside the standard surface
+        // and are orthogonal to a definition `tools` list, which
+        // narrows the native tools only.
+        for server in t.kit.iter().flat_map(|kit| &kit.manifest.mcp) {
+            if !allowed.is_empty() {
+                allowed.push(',');
+            }
+            let _ = write!(allowed, "mcp__{}", server.name);
+        }
         argv.extend(
             [
                 "--disallowedTools",
@@ -568,6 +595,23 @@ impl Engine for ClaudeEngine {
             ]
             .map(str::to_owned),
         );
+        // Kit servers ride the authored MCP config, an explicit flag
+        // source that `--setting-sources ""` leaves live; the strict
+        // flag keeps settings- and workspace-sourced servers inert as
+        // defense in depth. Kit skills ride the authored plugin, whose
+        // skills surface as `<kit>:<skill>` through the native `Skill`
+        // tool with no allowlist entry.
+        if let Some(kit) = &t.kit {
+            if !kit.manifest.mcp.is_empty() {
+                argv.push("--mcp-config".to_owned());
+                argv.push(format!("{ENGINE_STATE_MOUNT}/{MCP_CONFIG_FILE}"));
+                argv.push("--strict-mcp-config".to_owned());
+            }
+            if kit.manifest.skills.iter().any(|s| s.for_engine("claude")) {
+                argv.push("--plugin-dir".to_owned());
+                argv.push(format!("{ENGINE_STATE_MOUNT}/{PLUGINS_DIR}/{}", kit.name));
+            }
+        }
         if let Some(effort) = &t.effort {
             argv.push("--effort".to_owned());
             argv.push(effort.clone());
@@ -666,6 +710,40 @@ impl Engine for ClaudeEngine {
             state_name,
             ack_name,
         })
+    }
+
+    fn session_files(
+        &self,
+        _prologue: Option<&str>,
+        kit: Option<&ResolvedKit>,
+        _auth: &ProfileAuth,
+    ) -> Vec<SessionFile> {
+        // The prologue rides `--append-system-prompt` and env auth needs
+        // no authored config (the CLI honors the auth env vars
+        // directly), so only a kit puts files here. Content is built
+        // from the kit manifest alone: no profile or session env value
+        // can reach an authored file.
+        let Some(kit) = kit else {
+            return Vec::new();
+        };
+        let mut files = Vec::new();
+        if !kit.manifest.mcp.is_empty() {
+            files.push(SessionFile {
+                name: MCP_CONFIG_FILE.to_owned(),
+                content: mcp_config_json(&kit.manifest.mcp),
+            });
+        }
+        if kit.manifest.skills.iter().any(|s| s.for_engine("claude")) {
+            files.push(SessionFile {
+                name: format!("{PLUGINS_DIR}/{}/.claude-plugin/plugin.json", kit.name),
+                content: format!("{}\n", json!({"name": kit.name})),
+            });
+        }
+        files
+    }
+
+    fn kit_skills_dir(&self, kit_name: &str) -> Option<String> {
+        Some(format!("{PLUGINS_DIR}/{kit_name}/skills"))
     }
 
     fn reserved_env_keys(&self) -> Vec<String> {
@@ -875,6 +953,43 @@ fn claude_env() -> Vec<(String, String)> {
         .map(|(k, v)| (k.to_owned(), v.to_owned())),
     );
     env
+}
+
+/// The authored MCP config: the CLI's `mcpServers` JSON vocabulary, one
+/// entry per kit server - the stdio shape (`command`/`args`/`env`) or
+/// the http shape (`type: "http"`/`url`/`headers`), empty maps and args
+/// omitted. All values are kit-manifest literals.
+fn mcp_config_json(servers: &[McpServer]) -> String {
+    let mut entries = Map::new();
+    for server in servers {
+        let mut entry = Map::new();
+        match server.transport {
+            McpTransport::Stdio => {
+                entry.insert(
+                    "command".to_owned(),
+                    json!(server.command.as_deref().unwrap_or_default()),
+                );
+                if !server.args.is_empty() {
+                    entry.insert("args".to_owned(), json!(server.args));
+                }
+                if !server.env.is_empty() {
+                    entry.insert("env".to_owned(), json!(server.env));
+                }
+            }
+            McpTransport::Http => {
+                entry.insert("type".to_owned(), json!("http"));
+                entry.insert(
+                    "url".to_owned(),
+                    json!(server.url.as_deref().unwrap_or_default()),
+                );
+                if !server.headers.is_empty() {
+                    entry.insert("headers".to_owned(), json!(server.headers));
+                }
+            }
+        }
+        entries.insert(server.name.clone(), Value::Object(entry));
+    }
+    format!("{}\n", json!({ "mcpServers": entries }))
 }
 
 /// Runs one login flow end to end on the shared scaffold: the

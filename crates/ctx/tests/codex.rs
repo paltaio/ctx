@@ -345,7 +345,10 @@ fn a_kit_without_mcp_servers_authors_the_pinned_config_alone() {
 
 #[test]
 fn kit_skills_target_the_codex_skills_shadow_dir() {
-    assert_eq!(CodexEngine::new().kit_skills_dir(), Some("skills"));
+    assert_eq!(
+        CodexEngine::new().kit_skills_dir("tools").as_deref(),
+        Some("skills")
+    );
 }
 
 /// An env-kind [`ProfileAuth`] carrying the given merged env pairs.

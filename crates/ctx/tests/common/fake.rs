@@ -153,6 +153,16 @@ impl ScriptEngine {
         self
     }
 
+    /// Delegates session-file authoring and the kit-skills target to
+    /// the claude adapter, so rig tests can watch a driven turn
+    /// re-author the kit MCP config and plugin directory; call on a
+    /// freshly built engine, before it is shared.
+    pub(crate) fn with_claude_session_files(mut self: Arc<Self>) -> Arc<Self> {
+        Arc::get_mut(&mut self).unwrap().files_adapter =
+            Some(Arc::new(ctx::engine::claude::ClaudeEngine::new()));
+        self
+    }
+
     /// Adds an adapter-declared reserved env key beyond [`SCRIPT_ENV`];
     /// call on a freshly built engine, before it is shared.
     pub(crate) fn with_reserved_key(mut self: Arc<Self>, key: &str) -> Arc<Self> {
@@ -345,10 +355,10 @@ impl Engine for ScriptEngine {
             })
     }
 
-    fn kit_skills_dir(&self) -> Option<&'static str> {
+    fn kit_skills_dir(&self, kit_name: &str) -> Option<String> {
         self.files_adapter
             .as_ref()
-            .and_then(|adapter| adapter.kit_skills_dir())
+            .and_then(|adapter| adapter.kit_skills_dir(kit_name))
     }
 
     fn steer_files(&self, agent: &str) -> Option<SteerFiles> {

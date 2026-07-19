@@ -10,9 +10,11 @@ use std::time::Duration;
 
 use ctx::engine::claude::{ClaudeEngine, ClaudeParser, is_uuid, run_login_flow};
 use ctx::engine::{
-    AccountInfo, Engine, EngineError, NativeEnd, NativeOp, TurnEnd, TurnOutcome, TurnParser,
-    TurnSpec,
+    AccountInfo, Engine, EngineError, NativeEnd, NativeOp, ProfileAuth, TurnEnd, TurnOutcome,
+    TurnParser, TurnSpec,
 };
+use ctx::kits::{KitManifest, KitSkill, McpServer, McpTransport, ResolvedKit};
+use ctx::profiles::ProfileKind;
 use ctx::wire::{Event, TaskPhase, TaskUsage};
 use tokio::time::timeout;
 
@@ -311,6 +313,200 @@ fn steer_settings_ride_the_settings_flag() {
         flag_value(&argv, "--setting-sources"),
         Some(""),
         "the settings exception leaves workspace settings inert"
+    );
+}
+
+/// A kit named `tools` carrying the given servers and skills.
+fn kit(mcp: Vec<McpServer>, skills: Vec<KitSkill>) -> ResolvedKit {
+    ResolvedKit {
+        name: "tools".to_owned(),
+        manifest: KitManifest {
+            mcp,
+            skills,
+            ..KitManifest::default()
+        },
+    }
+}
+
+fn stdio_server(name: &str) -> McpServer {
+    McpServer {
+        name: name.to_owned(),
+        transport: McpTransport::Stdio,
+        command: Some("npx".to_owned()),
+        args: vec!["-y".to_owned(), "@upstash/context7-mcp".to_owned()],
+        env: std::collections::BTreeMap::from([("API_KEY".to_owned(), "ctx7-key".to_owned())]),
+        url: None,
+        headers: std::collections::BTreeMap::new(),
+        egress: Vec::new(),
+    }
+}
+
+fn http_server(name: &str) -> McpServer {
+    McpServer {
+        name: name.to_owned(),
+        transport: McpTransport::Http,
+        command: None,
+        args: Vec::new(),
+        env: std::collections::BTreeMap::new(),
+        url: Some("https://mcp.example.com/mcp".to_owned()),
+        headers: std::collections::BTreeMap::from([(
+            "Authorization".to_owned(),
+            "Bearer tok".to_owned(),
+        )]),
+        egress: Vec::new(),
+    }
+}
+
+fn skill(name: &str, engines: Option<&[&str]>) -> KitSkill {
+    KitSkill {
+        name: name.to_owned(),
+        engines: engines.map(|list| list.iter().map(|e| (*e).to_owned()).collect()),
+    }
+}
+
+#[test]
+fn a_kit_turn_carries_mcp_config_allowlist_and_plugin_dir() {
+    let turn = TurnSpec {
+        kit: Some(kit(
+            vec![stdio_server("context7"), http_server("search")],
+            vec![skill("notes", None), skill("deploy", Some(&["codex"]))],
+        )),
+        ..spec(None)
+    };
+    let argv = sandbox_exec(ClaudeEngine::new().turn_command(&turn)).argv;
+
+    assert_eq!(
+        flag_value(&argv, "--mcp-config"),
+        Some("/ctx/engine/claude/mcp.json")
+    );
+    assert!(argv.iter().any(|a| a == "--strict-mcp-config"));
+    assert_eq!(
+        flag_value(&argv, "--allowedTools"),
+        Some(
+            "Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,TodoWrite,Task,Agent,Workflow,\
+             mcp__context7,mcp__search"
+        ),
+        "one mcp__<name> entry per kit server, beside the standard surface"
+    );
+    assert_eq!(
+        flag_value(&argv, "--plugin-dir"),
+        Some("/ctx/engine/claude/plugins/tools")
+    );
+    assert_eq!(
+        flag_value(&argv, "--setting-sources"),
+        Some(""),
+        "the kit surface never widens setting sources"
+    );
+}
+
+#[test]
+fn a_kitless_turn_carries_no_kit_flags() {
+    let argv = sandbox_exec(ClaudeEngine::new().turn_command(&spec(None))).argv;
+    for flag in ["--mcp-config", "--strict-mcp-config", "--plugin-dir"] {
+        assert!(
+            !argv.iter().any(|a| a == flag),
+            "{flag} absent without a kit"
+        );
+    }
+    assert!(
+        !flag_value(&argv, "--allowedTools")
+            .unwrap()
+            .contains("mcp__"),
+        "no server entries without a kit"
+    );
+}
+
+#[test]
+fn a_kit_with_nothing_for_claude_adds_no_kit_flags() {
+    let turn = TurnSpec {
+        kit: Some(kit(Vec::new(), vec![skill("deploy", Some(&["codex"]))])),
+        ..spec(None)
+    };
+    let argv = sandbox_exec(ClaudeEngine::new().turn_command(&turn)).argv;
+    for flag in ["--mcp-config", "--strict-mcp-config", "--plugin-dir"] {
+        assert!(!argv.iter().any(|a| a == flag), "{flag} absent");
+    }
+}
+
+#[test]
+fn kit_server_entries_ride_beside_a_narrowed_tools_list() {
+    let turn = TurnSpec {
+        tools: Some(vec!["Read".to_owned(), "Grep".to_owned()]),
+        kit: Some(kit(vec![http_server("search")], Vec::new())),
+        ..spec(None)
+    };
+    let argv = sandbox_exec(ClaudeEngine::new().turn_command(&turn)).argv;
+    assert_eq!(
+        flag_value(&argv, "--allowedTools"),
+        Some("Read,Grep,mcp__search"),
+        "a definition tools list narrows the native surface only"
+    );
+    assert!(
+        !flag_value(&argv, "--disallowedTools")
+            .unwrap()
+            .contains("mcp__"),
+        "server entries never move onto the disallow argv"
+    );
+}
+
+#[test]
+fn kit_mcp_servers_author_the_native_mcp_config() {
+    // An env-kind profile's values must never reach the authored file;
+    // the byte-exact assertion proves the content is kit literals only.
+    let auth = ProfileAuth {
+        kind: ProfileKind::Env,
+        env: std::collections::BTreeMap::from([
+            ("ANTHROPIC_API_KEY".to_owned(), "sk-secret".to_owned()),
+            (
+                "ANTHROPIC_BASE_URL".to_owned(),
+                "https://proxy.example".to_owned(),
+            ),
+        ]),
+    };
+    let kit = kit(
+        vec![stdio_server("context7"), http_server("search")],
+        Vec::new(),
+    );
+    let files = ClaudeEngine::new().session_files(Some("prologue"), Some(&kit), &auth);
+    let [config] = files.as_slice() else {
+        panic!("expected only mcp.json, got {files:?}");
+    };
+    assert_eq!(config.name, "mcp.json");
+    assert_eq!(
+        config.content,
+        "{\"mcpServers\":{\
+         \"context7\":{\"args\":[\"-y\",\"@upstash/context7-mcp\"],\
+         \"command\":\"npx\",\"env\":{\"API_KEY\":\"ctx7-key\"}},\
+         \"search\":{\"headers\":{\"Authorization\":\"Bearer tok\"},\
+         \"type\":\"http\",\"url\":\"https://mcp.example.com/mcp\"}}}\n"
+    );
+}
+
+#[test]
+fn kit_claude_skills_author_the_plugin_manifest() {
+    let kit = kit(
+        Vec::new(),
+        vec![skill("notes", None), skill("deploy", Some(&["codex"]))],
+    );
+    let files = ClaudeEngine::new().session_files(None, Some(&kit), &ProfileAuth::default());
+    let [plugin] = files.as_slice() else {
+        panic!("expected only the plugin manifest, got {files:?}");
+    };
+    assert_eq!(plugin.name, "plugins/tools/.claude-plugin/plugin.json");
+    assert_eq!(plugin.content, "{\"name\":\"tools\"}\n");
+}
+
+#[test]
+fn a_kitless_session_authors_no_files() {
+    let files = ClaudeEngine::new().session_files(Some("prologue"), None, &ProfileAuth::default());
+    assert!(files.is_empty(), "got {files:?}");
+}
+
+#[test]
+fn kit_skills_target_the_kit_plugin_dir() {
+    assert_eq!(
+        ClaudeEngine::new().kit_skills_dir("tools").as_deref(),
+        Some("plugins/tools/skills")
     );
 }
 

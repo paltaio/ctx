@@ -187,10 +187,12 @@ pub trait Engine: Send + Sync {
         Vec::new()
     }
 
-    /// The directory under the engine-state dir where kit skill
-    /// directories materialize, beside whatever the engine keeps there
-    /// itself; `None` for an engine without a native skills surface.
-    fn kit_skills_dir(&self) -> Option<&'static str> {
+    /// The directory under the engine-state dir where the named kit's
+    /// skill directories materialize, beside whatever the engine keeps
+    /// there itself; `None` for an engine without a native skills
+    /// surface.
+    fn kit_skills_dir(&self, kit_name: &str) -> Option<String> {
+        let _ = kit_name;
         None
     }
 
@@ -297,6 +299,10 @@ pub struct TurnSpec {
     /// The in-container path of the agent's steer settings file, when a
     /// context-budget ladder is armed for it.
     pub steer_settings: Option<String>,
+    /// The session's kit snapshot, for engines whose kit surface rides
+    /// the turn exec instead of authored config alone; `None` for a
+    /// kit-less session.
+    pub kit: Option<ResolvedKit>,
     /// Whether a context-budget ladder watches this turn. Engines with a
     /// driven control surface run watched turns under it, so escalation
     /// steps and the kill backstop reach the turn mid-flight.

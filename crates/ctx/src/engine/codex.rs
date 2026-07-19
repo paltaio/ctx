@@ -257,8 +257,8 @@ impl Engine for CodexEngine {
         files
     }
 
-    fn kit_skills_dir(&self) -> Option<&'static str> {
-        Some("skills")
+    fn kit_skills_dir(&self, _kit_name: &str) -> Option<String> {
+        Some("skills".to_owned())
     }
 
     fn reserved_env_keys(&self) -> Vec<String> {

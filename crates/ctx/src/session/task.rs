@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -27,7 +27,7 @@ use crate::engine::{
 };
 use crate::kits::{self, ResolvedKit};
 use crate::profiles;
-use crate::sandbox::ExecStream;
+use crate::sandbox::{ExecStream, grant_to_sandbox_user};
 use crate::server::EventHub;
 use crate::store::{AgentMeta, NativeMeta, PendingRebind, RawTurn, SessionMeta, Store, StoreError};
 use crate::waits::Waits;
@@ -886,15 +886,17 @@ async fn initial_seq(start: &Start, store: &Arc<dyn Store>, sid: &str) -> u64 {
     }
 }
 
-/// One engine's kit-skill materialization: the target directory name
+/// One engine's kit-skill materialization: the target directory path
 /// under its engine-state dir, and the skills to land there as name and
 /// source-directory pairs.
-type SkillsJob = (&'static str, Vec<(String, PathBuf)>);
+type SkillsJob = (String, Vec<(String, PathBuf)>);
 
 /// Writes one engine's session-owned files into its engine-state dir,
 /// each through a sibling temp file and an atomic rename, then
 /// materializes its kit skills, each replacing whatever sits under its
-/// name in the target directory.
+/// name in the target directory. A file named with a subpath gets its
+/// parent directories created, each handed to the sandbox user so the
+/// engine can traverse them whatever uid the daemon runs as.
 fn write_engine_files(
     store: &dyn Store,
     sid: &str,
@@ -908,6 +910,13 @@ fn write_engine_files(
         .engine_state_dir(sid, engine)
         .map_err(|e| e.to_string())?;
     for file in files {
+        if let Some(parent) = Path::new(&file.name)
+            .parent()
+            .filter(|p| *p != Path::new(""))
+        {
+            create_granted_dirs(&dir, parent)
+                .map_err(|e| format!("cannot create {}: {e}", dir.join(parent).display()))?;
+        }
         let path = dir.join(&file.name);
         let tmp = dir.join(format!("{}.tmp", file.name));
         let written = (|| {
@@ -922,10 +931,28 @@ fn write_engine_files(
         written.map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     }
     if let Some((target, skills)) = skills {
+        create_granted_dirs(&dir, Path::new(target))
+            .map_err(|e| format!("cannot create {}: {e}", dir.join(target).display()))?;
         let target = dir.join(target);
         for (name, source) in skills {
             kits::materialize_skill(source, &target, name)
                 .map_err(|e| format!("cannot materialize skill {name}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Creates `relative`'s directory chain under `root`, handing each
+/// newly created level to the sandbox user; existing levels are left
+/// untouched.
+fn create_granted_dirs(root: &Path, relative: &Path) -> std::io::Result<()> {
+    let mut dir = root.to_owned();
+    for component in relative.components() {
+        dir.push(component);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => grant_to_sandbox_user(&dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(())
@@ -1567,14 +1594,16 @@ impl SessionTask {
             .map(|(name, engine)| {
                 let auth = self.profile_auth(name);
                 let files = engine.session_files(Some(&prologue), kit, &auth);
-                let skills = match (engine.kit_skills_dir(), kit) {
-                    (Some(target), Some(kit)) => Some((
-                        target,
-                        kits::skills_for_engine(&self.manager.state_dir, kit, name),
-                    ))
-                    .filter(|(_, skills)| !skills.is_empty()),
-                    _ => None,
-                };
+                let skills = kit
+                    .and_then(|kit| {
+                        engine.kit_skills_dir(&kit.name).map(|target| {
+                            (
+                                target,
+                                kits::skills_for_engine(&self.manager.state_dir, kit, name),
+                            )
+                        })
+                    })
+                    .filter(|(_, skills)| !skills.is_empty());
                 (name.clone(), files, skills)
             })
             .filter(|(_, files, skills)| !files.is_empty() || skills.is_some())
@@ -5226,6 +5255,7 @@ impl SessionTask {
                 .filter(|ladder| ladder.backstop == Backstop::Armed)
                 .and_then(|ladder| ladder.steer.as_ref())
                 .map(|paths| paths.settings.clone()),
+            kit: self.meta.kit.clone(),
             watched: armed,
         };
         agent.turn_resumed = spec.engine_session.is_some();
