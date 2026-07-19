@@ -6,6 +6,7 @@
 
 #![expect(clippy::unwrap_used, clippy::panic, reason = "tests fail loudly")]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -17,6 +18,7 @@ use ctx::engine::{
     AccountInfo, AuthStatus, Engine, EngineError, ExecSpec, LoginCtx, LoginInputs, LoginSink,
     TurnEnd, TurnOutcome, TurnParser, TurnSpec,
 };
+use ctx::kits::{KitManifest, McpServer, McpTransport, ResolvedKit};
 use ctx::sandbox::SandboxDriver;
 use ctx::wire::Event;
 use tokio::sync::mpsc;
@@ -236,7 +238,7 @@ fn the_definition_extra_prepends_only_to_fresh_thread_prompts() {
 #[test]
 fn session_files_pin_settings_and_carry_the_prologue() {
     let engine = CodexEngine::new();
-    let files = engine.session_files(Some("harness instructions\nwith lines"));
+    let files = engine.session_files(Some("harness instructions\nwith lines"), None);
     let [config, agents] = files.as_slice() else {
         panic!("expected config.toml and AGENTS.md, got {files:?}");
     };
@@ -251,11 +253,94 @@ fn session_files_pin_settings_and_carry_the_prologue() {
 
 #[test]
 fn no_prologue_means_no_agents_file() {
-    let files = CodexEngine::new().session_files(None);
+    let files = CodexEngine::new().session_files(None, None);
     let [config] = files.as_slice() else {
         panic!("expected only config.toml, got {files:?}");
     };
     assert_eq!(config.name, "config.toml");
+}
+
+/// A kit named `tools` carrying the given servers.
+fn kit_with_servers(mcp: Vec<McpServer>) -> ResolvedKit {
+    ResolvedKit {
+        name: "tools".to_owned(),
+        manifest: KitManifest {
+            mcp,
+            ..KitManifest::default()
+        },
+    }
+}
+
+#[test]
+fn kit_mcp_servers_author_native_stdio_and_http_tables() {
+    let kit = kit_with_servers(vec![
+        McpServer {
+            name: "context7".to_owned(),
+            transport: McpTransport::Stdio,
+            command: Some("npx".to_owned()),
+            args: vec!["-y".to_owned(), "@upstash/context7-mcp".to_owned()],
+            env: BTreeMap::from([("API_KEY".to_owned(), "k\"1".to_owned())]),
+            url: None,
+            headers: BTreeMap::new(),
+            egress: Vec::new(),
+        },
+        McpServer {
+            name: "docs.search".to_owned(),
+            transport: McpTransport::Http,
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: Some("https://mcp.example.com/mcp".to_owned()),
+            headers: BTreeMap::from([
+                ("Authorization".to_owned(), "Bearer tok".to_owned()),
+                ("X-Api-Key".to_owned(), "abc".to_owned()),
+            ]),
+            egress: Vec::new(),
+        },
+    ]);
+    let files = CodexEngine::new().session_files(None, Some(&kit));
+    let [config] = files.as_slice() else {
+        panic!("expected only config.toml, got {files:?}");
+    };
+    assert_eq!(
+        config.content,
+        "web_search = \"cached\"\nfeatures.multi_agent = false\n\
+         \n\
+         [mcp_servers.context7]\n\
+         command = \"npx\"\n\
+         args = [\"-y\", \"@upstash/context7-mcp\"]\n\
+         \n\
+         [mcp_servers.context7.env]\n\
+         API_KEY = \"k\\\"1\"\n\
+         \n\
+         [mcp_servers.\"docs.search\"]\n\
+         url = \"https://mcp.example.com/mcp\"\n\
+         \n\
+         [mcp_servers.\"docs.search\".http_headers]\n\
+         Authorization = \"Bearer tok\"\n\
+         X-Api-Key = \"abc\"\n"
+    );
+}
+
+#[test]
+fn a_kit_without_mcp_servers_authors_the_pinned_config_alone() {
+    // The kit's `[env]` map is a turn-env layer, not config content, so
+    // its values must never reach the authored file.
+    let mut kit = kit_with_servers(Vec::new());
+    kit.manifest.env = BTreeMap::from([("APP_TOKEN".to_owned(), "kit-env-value".to_owned())]);
+    let files = CodexEngine::new().session_files(None, Some(&kit));
+    let [config] = files.as_slice() else {
+        panic!("expected only config.toml, got {files:?}");
+    };
+    assert_eq!(
+        config.content,
+        "web_search = \"cached\"\nfeatures.multi_agent = false\n"
+    );
+}
+
+#[test]
+fn kit_skills_target_the_codex_skills_shadow_dir() {
+    assert_eq!(CodexEngine::new().kit_skills_dir(), Some("skills"));
 }
 
 #[test]

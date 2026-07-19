@@ -17,6 +17,7 @@ use ctx::engine::{
     UsageInfo,
 };
 use ctx::harness::{HarnessConfig, HarnessServer};
+use ctx::kits::ResolvedKit;
 use ctx::server::EventHub;
 use ctx::session::{
     LocalProcessRunner, ManagerConfig, OutputLine, ProcessError, ProcessRunner, RunningProcess,
@@ -65,6 +66,10 @@ pub(crate) struct ScriptEngine {
     extra_reserved: Vec<String>,
     /// Base-URL env keys the engine declares.
     base_urls: &'static [&'static str],
+    /// The adapter this engine delegates session-file authoring and
+    /// the kit-skills target to; rig tests use it to watch a driven
+    /// turn re-author them.
+    files_adapter: Option<Arc<dyn Engine>>,
     scripts: Mutex<VecDeque<String>>,
     specs: Mutex<Vec<TurnSpec>>,
 }
@@ -97,6 +102,7 @@ impl ScriptEngine {
             char_cap: None,
             extra_reserved: Vec::new(),
             base_urls: &[],
+            files_adapter: None,
             scripts: Mutex::new(scripts.iter().cloned().collect()),
             specs: Mutex::new(Vec::new()),
         }
@@ -134,6 +140,16 @@ impl ScriptEngine {
     /// before it is shared.
     pub(crate) fn with_char_cap(mut self: Arc<Self>, char_cap: u64) -> Arc<Self> {
         Arc::get_mut(&mut self).unwrap().char_cap = Some(char_cap);
+        self
+    }
+
+    /// Delegates session-file authoring and the kit-skills target to
+    /// the codex adapter, so rig tests can watch the files each
+    /// authoring pass writes; call on a freshly built engine, before
+    /// it is shared.
+    pub(crate) fn with_codex_session_files(mut self: Arc<Self>) -> Arc<Self> {
+        Arc::get_mut(&mut self).unwrap().files_adapter =
+            Some(Arc::new(ctx::engine::codex::CodexEngine::new()));
         self
     }
 
@@ -314,6 +330,22 @@ impl Engine for ScriptEngine {
 
     fn base_url_keys(&self) -> &'static [&'static str] {
         self.base_urls
+    }
+
+    fn session_files(
+        &self,
+        prologue: Option<&str>,
+        kit: Option<&ResolvedKit>,
+    ) -> Vec<ctx::engine::SessionFile> {
+        self.files_adapter
+            .as_ref()
+            .map_or_else(Vec::new, |adapter| adapter.session_files(prologue, kit))
+    }
+
+    fn kit_skills_dir(&self) -> Option<&'static str> {
+        self.files_adapter
+            .as_ref()
+            .and_then(|adapter| adapter.kit_skills_dir())
     }
 
     fn steer_files(&self, agent: &str) -> Option<SteerFiles> {

@@ -80,7 +80,7 @@ fn turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
 /// symlinks.
 fn author_session_files(state: &Path, sid: &str, engine: &CodexEngine) {
     let dir = state.join("sessions").join(sid).join("engine/codex");
-    for file in engine.session_files(None) {
+    for file in engine.session_files(None, None) {
         fs::write(dir.join(&file.name), file.content).unwrap();
     }
 }

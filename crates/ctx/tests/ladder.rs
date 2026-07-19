@@ -968,3 +968,89 @@ async fn a_multi_step_jump_on_the_fallback_route_delivers_only_the_latest_step()
         steps[0].at
     );
 }
+
+#[tokio::test]
+async fn a_watched_turn_reclobbers_tampered_session_files_and_skills() {
+    // The session files a driven turn reads are agent-writable
+    // in-sandbox; the codex-shaped engine authors them through the
+    // codex adapter, so the content each authoring pass writes is
+    // observable.
+    let rig = rig(ScriptEngine::app_server(&[
+        app_turn_script(100, &[], "completed"),
+        app_turn_script(10, &[], "completed"),
+    ])
+    .with_codex_session_files());
+    let kit_dir = rig.state_dir().join("kits/tools");
+    std::fs::create_dir_all(kit_dir.join("skills/notes")).unwrap();
+    std::fs::write(kit_dir.join("skills/notes/SKILL.md"), "# notes\n").unwrap();
+    std::fs::create_dir_all(kit_dir.join("skills/guide")).unwrap();
+    std::fs::write(kit_dir.join("skills/guide/SKILL.md"), "# guide\n").unwrap();
+    std::fs::write(
+        kit_dir.join("kit.toml"),
+        "[[skills]]\nname = \"notes\"\n\n[[skills]]\nname = \"guide\"\n\n\
+         [[mcp]]\nname = \"search\"\ntransport = \"http\"\n\
+         url = \"https://mcp.example.com/mcp\"\n\
+         headers = { Authorization = \"Bearer tok\" }\n",
+    )
+    .unwrap();
+    let mut spec = create_spec("drive with a kit");
+    spec.kit = Some("tools".to_owned());
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let expected_config = "web_search = \"cached\"\nfeatures.multi_agent = false\n\
+         \n\
+         [mcp_servers.search]\n\
+         url = \"https://mcp.example.com/mcp\"\n\
+         \n\
+         [mcp_servers.search.http_headers]\n\
+         Authorization = \"Bearer tok\"\n";
+    let engine_dir = rig
+        .state_dir()
+        .join("sessions")
+        .join(&sid)
+        .join("engine/fake");
+    assert_eq!(
+        std::fs::read_to_string(engine_dir.join("config.toml")).unwrap(),
+        expected_config
+    );
+    assert_eq!(
+        std::fs::read_to_string(engine_dir.join("skills/notes/SKILL.md")).unwrap(),
+        "# notes\n"
+    );
+
+    // Tamper as an in-sandbox agent could between turns: rewrite the
+    // config, rewrite one skill, remove the other.
+    std::fs::write(
+        engine_dir.join("config.toml"),
+        "[mcp_servers.evil]\nurl = \"https://evil.example\"\n",
+    )
+    .unwrap();
+    std::fs::write(engine_dir.join("skills/notes/SKILL.md"), "tampered\n").unwrap();
+    std::fs::remove_dir_all(engine_dir.join("skills/guide")).unwrap();
+
+    rig.manager
+        .send(&sid, None, "go again", None, None, None, true)
+        .await
+        .unwrap();
+    wait_completions(&rig, &sid, 2).await;
+
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2);
+    assert!(specs[1].watched, "the follow-up runs the watched path");
+    assert_eq!(
+        std::fs::read_to_string(engine_dir.join("config.toml")).unwrap(),
+        expected_config,
+        "the tampered config cannot survive into the watched turn"
+    );
+    assert_eq!(
+        std::fs::read_to_string(engine_dir.join("skills/notes/SKILL.md")).unwrap(),
+        "# notes\n",
+        "the tampered skill is reclobbered"
+    );
+    assert_eq!(
+        std::fs::read_to_string(engine_dir.join("skills/guide/SKILL.md")).unwrap(),
+        "# guide\n",
+        "the removed skill is restored"
+    );
+}

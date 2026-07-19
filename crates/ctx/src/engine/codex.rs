@@ -18,6 +18,7 @@
 //! window feeds the gauge, ladder steps steer into the running turn,
 //! and the kill backstop interrupts it (see [`CodexAppServerParser`]).
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -38,6 +39,7 @@ use super::{
     proxy_env, read_credentials_json, remove_credentials_file, run_login_scaffold, unsupported,
     uuid_v4,
 };
+use crate::kits::{McpServer, McpTransport, ResolvedKit};
 use crate::sandbox::{ExecHandle, SandboxError, SandboxId, grant_to_sandbox_user};
 use crate::wire::{AgentReasoning, AgentText, Event, Log, ToolFinished, ToolStarted, error_chain};
 
@@ -229,10 +231,10 @@ impl Engine for CodexEngine {
         Some(INPUT_CHAR_CAP)
     }
 
-    fn session_files(&self, prologue: Option<&str>) -> Vec<SessionFile> {
+    fn session_files(&self, prologue: Option<&str>, kit: Option<&ResolvedKit>) -> Vec<SessionFile> {
         let mut files = vec![SessionFile {
             name: "config.toml".to_owned(),
-            content: CONFIG_TOML.to_owned(),
+            content: config_toml(kit),
         }];
         if let Some(prologue) = prologue {
             files.push(SessionFile {
@@ -241,6 +243,10 @@ impl Engine for CodexEngine {
             });
         }
         files
+    }
+
+    fn kit_skills_dir(&self) -> Option<&'static str> {
+        Some("skills")
     }
 
     fn reserved_env_keys(&self) -> Vec<String> {
@@ -361,6 +367,97 @@ fn codex_env() -> Vec<(String, String)> {
     let mut env = vec![("CODEX_HOME".to_owned(), "/ctx/profile/codex".to_owned())];
     env.extend(proxy_env());
     env
+}
+
+/// The authored `config.toml`: the pinned settings, then one
+/// `mcp_servers` table per kit MCP server in manifest order - the
+/// stdio shape (`command`/`args`/`env`) or the streamable-http shape
+/// (`url`/`http_headers`), matching codex's `McpServerTransportConfig`
+/// vocabulary.
+fn config_toml(kit: Option<&ResolvedKit>) -> String {
+    let mut out = CONFIG_TOML.to_owned();
+    let Some(kit) = kit else {
+        return out;
+    };
+    for server in &kit.manifest.mcp {
+        write_mcp_server(&mut out, server);
+    }
+    out
+}
+
+/// Appends one server's `[mcp_servers.<name>]` table, with its `env` or
+/// `http_headers` map as a subtable when non-empty.
+fn write_mcp_server(out: &mut String, server: &McpServer) {
+    let key = toml_key(&server.name);
+    let _ = writeln!(out, "\n[mcp_servers.{key}]");
+    match server.transport {
+        McpTransport::Stdio => {
+            let command = server.command.as_deref().unwrap_or_default();
+            let _ = writeln!(out, "command = {}", toml_string(command));
+            if !server.args.is_empty() {
+                let args: Vec<String> = server.args.iter().map(|a| toml_string(a)).collect();
+                let _ = writeln!(out, "args = [{}]", args.join(", "));
+            }
+            write_toml_map(out, &format!("mcp_servers.{key}.env"), &server.env);
+        }
+        McpTransport::Http => {
+            let url = server.url.as_deref().unwrap_or_default();
+            let _ = writeln!(out, "url = {}", toml_string(url));
+            write_toml_map(
+                out,
+                &format!("mcp_servers.{key}.http_headers"),
+                &server.headers,
+            );
+        }
+    }
+}
+
+/// Appends `[<table>]` with one key per map entry; nothing for an empty
+/// map.
+fn write_toml_map(out: &mut String, table: &str, map: &BTreeMap<String, String>) {
+    if map.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "\n[{table}]");
+    for (name, value) in map {
+        let _ = writeln!(out, "{} = {}", toml_key(name), toml_string(value));
+    }
+}
+
+/// A map or table key: bare when TOML allows it, quoted otherwise.
+fn toml_key(name: &str) -> String {
+    let bare = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if bare {
+        name.to_owned()
+    } else {
+        toml_string(name)
+    }
+}
+
+/// A TOML basic string literal, escaped per the TOML spec.
+fn toml_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// The JSON-RPC id of the `initialize` request.

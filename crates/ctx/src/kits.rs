@@ -169,6 +169,83 @@ pub fn ensure_memory(state_dir: &Path, name: &str) -> Result<PathBuf, KitError> 
     Ok(memory)
 }
 
+/// The skill directories of `kit` that materialize for `engine`, as
+/// name and source-directory pairs in manifest order: entries whose
+/// `engines` list names it, plus every list-less entry. Callers gate on
+/// the engine actually having a skills surface.
+pub fn skills_for_engine(
+    state_dir: &Path,
+    kit: &ResolvedKit,
+    engine: &str,
+) -> Vec<(String, PathBuf)> {
+    let skills_root = state_dir.join(KITS_DIR).join(&kit.name).join(SKILLS_DIR);
+    kit.manifest
+        .skills
+        .iter()
+        .filter(|skill| {
+            skill
+                .engines
+                .as_ref()
+                .is_none_or(|engines| engines.iter().any(|e| e == engine))
+        })
+        .map(|skill| (skill.name.clone(), skills_root.join(&skill.name)))
+        .collect()
+}
+
+/// Materializes one kit skill directory at `target/<name>`, replacing
+/// whatever sits there: the copy lands under a sibling scratch name and
+/// renames into place, so a reader never sees a half-copied skill. The
+/// scratch name carries the `.env.json` suffix the skill-name grammar
+/// forbids, so no sibling skill, however named, can occupy the scratch
+/// path. Every created entry is handed to the sandbox user. Blocking;
+/// call off the runtime.
+///
+/// # Errors
+///
+/// Returns the filesystem failure that stopped the copy or the swap.
+pub fn materialize_skill(source: &Path, target: &Path, name: &str) -> io::Result<()> {
+    fs::create_dir_all(target)?;
+    grant_to_sandbox_user(target);
+    let stage = target.join(format!(".stage-{name}.env.json"));
+    remove_any(&stage)?;
+    copy_dir(source, &stage)?;
+    let dest = target.join(name);
+    remove_any(&dest)?;
+    fs::rename(&stage, &dest)
+}
+
+/// Removes whatever sits at `path`, directory or file; absence is fine.
+fn remove_any(path: &Path) -> io::Result<()> {
+    let result = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(e) => Err(e),
+    };
+    match result {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Copies a directory tree, following symlinks into plain content, each
+/// created entry handed to the sandbox user.
+fn copy_dir(source: &Path, dest: &Path) -> io::Result<()> {
+    fs::create_dir_all(dest)?;
+    grant_to_sandbox_user(dest);
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dest.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir(&from, &to)?;
+        } else {
+            fs::copy(&from, &to)?;
+            grant_to_sandbox_user(&to);
+        }
+    }
+    Ok(())
+}
+
 /// Reads and validates the named kit's manifest.
 ///
 /// # Errors

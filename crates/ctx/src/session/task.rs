@@ -25,7 +25,7 @@ use crate::engine::{
     Engine, ExecSpec, NativeEnd, NativeOp, RateLimitSignal, SessionFile, TurnEnd, TurnOutcome,
     TurnParser, TurnSpec, rfc3339_utc,
 };
-use crate::kits::ResolvedKit;
+use crate::kits::{self, ResolvedKit};
 use crate::profiles;
 use crate::sandbox::ExecStream;
 use crate::server::EventHub;
@@ -886,13 +886,21 @@ async fn initial_seq(start: &Start, store: &Arc<dyn Store>, sid: &str) -> u64 {
     }
 }
 
+/// One engine's kit-skill materialization: the target directory name
+/// under its engine-state dir, and the skills to land there as name and
+/// source-directory pairs.
+type SkillsJob = (&'static str, Vec<(String, PathBuf)>);
+
 /// Writes one engine's session-owned files into its engine-state dir,
-/// each through a sibling temp file and an atomic rename.
+/// each through a sibling temp file and an atomic rename, then
+/// materializes its kit skills, each replacing whatever sits under its
+/// name in the target directory.
 fn write_engine_files(
     store: &dyn Store,
     sid: &str,
     engine: &str,
     files: &[SessionFile],
+    skills: Option<&SkillsJob>,
 ) -> Result<(), String> {
     use std::io::Write as _;
 
@@ -912,6 +920,13 @@ fn write_engine_files(
             std::fs::rename(&tmp, &path)
         })();
         written.map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    }
+    if let Some((target, skills)) = skills {
+        let target = dir.join(target);
+        for (name, source) in skills {
+            kits::materialize_skill(source, &target, name)
+                .map_err(|e| format!("cannot materialize skill {name}: {e}"))?;
+        }
     }
     Ok(())
 }
@@ -1544,18 +1559,30 @@ impl SessionTask {
     /// the engine runs without the update.
     async fn write_session_files(&mut self) {
         let prologue = self.static_prologue();
-        let jobs: Vec<(String, Vec<SessionFile>)> = self
+        let kit = self.meta.kit.as_ref();
+        let jobs: Vec<(String, Vec<SessionFile>, Option<SkillsJob>)> = self
             .profile_engines
             .iter()
-            .map(|(name, engine)| (name.clone(), engine.session_files(Some(&prologue))))
-            .filter(|(_, files)| !files.is_empty())
+            .map(|(name, engine)| {
+                let files = engine.session_files(Some(&prologue), kit);
+                let skills = match (engine.kit_skills_dir(), kit) {
+                    (Some(target), Some(kit)) => Some((
+                        target,
+                        kits::skills_for_engine(&self.manager.state_dir, kit, name),
+                    ))
+                    .filter(|(_, skills)| !skills.is_empty()),
+                    _ => None,
+                };
+                (name.clone(), files, skills)
+            })
+            .filter(|(_, files, skills)| !files.is_empty() || skills.is_some())
             .collect();
-        for (engine, files) in jobs {
+        for (engine, files, skills) in jobs {
             let store = Arc::clone(&self.store);
             let sid = self.sid.clone();
             let name = engine.clone();
             let written = tokio::task::spawn_blocking(move || {
-                write_engine_files(store.as_ref(), &sid, &name, &files)
+                write_engine_files(store.as_ref(), &sid, &name, &files, skills.as_ref())
             })
             .await;
             let failure = match written {

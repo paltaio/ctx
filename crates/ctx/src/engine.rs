@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 use crate::egress::EgressPolicy;
 use crate::egress::proxy::EgressProxy;
 use crate::image::cache::BinaryCache;
+use crate::kits::ResolvedKit;
 use crate::sandbox::{
     BindMount, ExecChunk, ExecHandle, MountMode, SandboxDriver, SandboxError, SandboxId,
     SandboxSpec, grant_to_sandbox_user,
@@ -170,11 +171,19 @@ pub trait Engine: Send + Sync {
     /// The session-owned files an engine reads from its home, authored
     /// into the session's engine-state dir before the engine's first
     /// turn; the profile's shadow-home symlinks surface them under the
-    /// engine's home inside the sandbox. Empty for an engine that
-    /// carries everything on the turn exec.
-    fn session_files(&self, prologue: Option<&str>) -> Vec<SessionFile> {
-        let _ = prologue;
+    /// engine's home inside the sandbox. A session's kit rides in so
+    /// the adapter can fold the kit's servers into its native config.
+    /// Empty for an engine that carries everything on the turn exec.
+    fn session_files(&self, prologue: Option<&str>, kit: Option<&ResolvedKit>) -> Vec<SessionFile> {
+        let _ = (prologue, kit);
         Vec::new()
+    }
+
+    /// The directory under the engine-state dir where kit skill
+    /// directories materialize, beside whatever the engine keeps there
+    /// itself; `None` for an engine without a native skills surface.
+    fn kit_skills_dir(&self) -> Option<&'static str> {
+        None
     }
 
     /// Starts a login flow for a profile.

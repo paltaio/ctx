@@ -820,6 +820,14 @@ async fn codex_session_files_land_at_creation_and_rewrite_on_tool_register() {
         .filter(|path| path.extension().is_some_and(|ext| ext == "tmp"))
         .collect();
     assert_eq!(leftovers, Vec::<PathBuf>::new());
+    // A kit-less session materializes nothing into the pre-created
+    // skills shadow target.
+    assert_eq!(
+        std::fs::read_dir(engine_dir.join("skills"))
+            .unwrap()
+            .count(),
+        0
+    );
 
     // The fake engine's instant exits burn the root's resume attempts
     // until the session fails; once it settles, no further turn start
@@ -849,6 +857,118 @@ async fn codex_session_files_land_at_creation_and_rewrite_on_tool_register() {
         agents.contains("Session caps: 7 total spawns, 4 live agent slots, max depth 2"),
         "the adopt rewrite keeps the session-static prologue, got:\n{agents}"
     );
+}
+
+#[tokio::test]
+async fn codex_kit_sessions_author_mcp_servers_and_matching_skills() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+
+    // The kit on disk: one stdio server, one http server, and three
+    // skills - one for every skills engine, one pinned to codex, one
+    // pinned to claude.
+    let kit_dir = dir.path().join("kits/tools");
+    std::fs::create_dir_all(kit_dir.join("skills/notes/references")).unwrap();
+    std::fs::write(kit_dir.join("skills/notes/SKILL.md"), "# notes\n").unwrap();
+    std::fs::write(kit_dir.join("skills/notes/references/deep.md"), "deep\n").unwrap();
+    std::fs::create_dir_all(kit_dir.join("skills/codex-only")).unwrap();
+    std::fs::write(kit_dir.join("skills/codex-only/SKILL.md"), "# codex\n").unwrap();
+    std::fs::create_dir_all(kit_dir.join("skills/webdev")).unwrap();
+    std::fs::write(kit_dir.join("skills/webdev/SKILL.md"), "# claude\n").unwrap();
+    std::fs::write(
+        kit_dir.join("kit.toml"),
+        r#"[[skills]]
+name = "notes"
+
+[[skills]]
+name = "codex-only"
+engines = ["codex"]
+
+[[skills]]
+name = "webdev"
+engines = ["claude"]
+
+[[mcp]]
+name = "context7"
+transport = "stdio"
+command = "npx"
+args = ["-y", "@upstash/context7-mcp"]
+env = { API_KEY = "ctx7-key" }
+
+[[mcp]]
+name = "search"
+transport = "http"
+url = "https://mcp.example.com/mcp"
+headers = { Authorization = "Bearer mcp-token" }
+"#,
+    )
+    .unwrap();
+
+    // Env values in the profile and session layers must never reach the
+    // authored config; the byte-exact assertion below proves it.
+    ctx::profiles::save_env(
+        dir.path(),
+        "codex",
+        "default",
+        &ctx::profiles::ProfileEnv {
+            env: BTreeMap::from([("APP_PROFILE_TOKEN".to_owned(), "profile-secret".to_owned())]),
+            ..ctx::profiles::ProfileEnv::default()
+        },
+    )
+    .unwrap();
+
+    let ctx = build_codex_ctx(codex_config(dir.path(), Some("gpt-5.5-codex")), &driver).await;
+    let mut spec = codex_spec("use the kit", None);
+    spec.kit = Some("tools".to_owned());
+    spec.env = BTreeMap::from([("APP_SESSION_TOKEN".to_owned(), "session-secret".to_owned())]);
+    let sess = ctx.create_session(spec).await.unwrap();
+    root_started(&sess).await;
+    // Every turn attempt on this fake driver dies instantly and each
+    // watched retry re-authors the session files; wait for the session
+    // to settle so no authoring pass races the reads below.
+    let mut events = sess.events();
+    wait_state(&mut events, SessionState::Failed).await;
+
+    let engine_dir = dir
+        .path()
+        .join("sessions")
+        .join(sess.id())
+        .join("engine/codex");
+    assert_eq!(
+        std::fs::read_to_string(engine_dir.join("config.toml")).unwrap(),
+        "web_search = \"cached\"\nfeatures.multi_agent = false\n\
+         \n\
+         [mcp_servers.context7]\n\
+         command = \"npx\"\n\
+         args = [\"-y\", \"@upstash/context7-mcp\"]\n\
+         \n\
+         [mcp_servers.context7.env]\n\
+         API_KEY = \"ctx7-key\"\n\
+         \n\
+         [mcp_servers.search]\n\
+         url = \"https://mcp.example.com/mcp\"\n\
+         \n\
+         [mcp_servers.search.http_headers]\n\
+         Authorization = \"Bearer mcp-token\"\n"
+    );
+    let skills = engine_dir.join("skills");
+    assert_eq!(
+        std::fs::read_to_string(skills.join("notes/SKILL.md")).unwrap(),
+        "# notes\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(skills.join("notes/references/deep.md")).unwrap(),
+        "deep\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(skills.join("codex-only/SKILL.md")).unwrap(),
+        "# codex\n"
+    );
+    assert!(
+        !skills.join("webdev").exists(),
+        "a claude-only skill must not materialize for codex"
+    );
+    assert!(!skills.join(".stage-notes.env.json").exists());
 }
 
 #[tokio::test]

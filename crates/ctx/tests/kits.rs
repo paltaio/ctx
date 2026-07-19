@@ -280,3 +280,30 @@ fn a_reserved_key_in_kit_env_parses() {
     let kit = kits::resolve(tmp.path(), "tools").unwrap();
     assert_eq!(kit.manifest.env["HTTP_PROXY"], "http://x");
 }
+
+/// Skill names may end in any suffix the grammar allows, so a pair like
+/// `notes` and `notes.tmp` must both survive materialization: the
+/// scratch path one skill stages through can never be another skill's
+/// materialized directory.
+#[test]
+fn skills_whose_names_shadow_a_naive_scratch_path_materialize_intact() {
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("skills");
+    fs::create_dir_all(source.join("notes")).unwrap();
+    fs::write(source.join("notes/SKILL.md"), "# notes\n").unwrap();
+    fs::create_dir_all(source.join("notes.tmp")).unwrap();
+    fs::write(source.join("notes.tmp/SKILL.md"), "# notes.tmp\n").unwrap();
+    let target = tmp.path().join("out");
+
+    kits::materialize_skill(&source.join("notes.tmp"), &target, "notes.tmp").unwrap();
+    kits::materialize_skill(&source.join("notes"), &target, "notes").unwrap();
+
+    assert_eq!(
+        fs::read_to_string(target.join("notes/SKILL.md")).unwrap(),
+        "# notes\n"
+    );
+    assert_eq!(
+        fs::read_to_string(target.join("notes.tmp/SKILL.md")).unwrap(),
+        "# notes.tmp\n"
+    );
+}
