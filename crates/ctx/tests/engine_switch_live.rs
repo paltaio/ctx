@@ -256,7 +256,7 @@ async fn a_switch_back_across_a_restart_resumes_the_stored_claude_session_with_a
 
         // The first switch: a fresh codex thread whose rollout must
         // carry the full replay of the claude turn.
-        sess.send_with_engine(INTERIM_PROMPT, "codex", Some(CODEX_MODEL))
+        sess.send_with_engine(INTERIM_PROMPT, "codex", Some(CODEX_MODEL), None)
             .await
             .unwrap();
         wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 2).await;
@@ -304,7 +304,7 @@ async fn a_switch_back_across_a_restart_resumes_the_stored_claude_session_with_a
         eprintln!("core restarted, session {sid} adopted");
 
         sess2
-            .send_with_engine(RECALL_PROMPT, "claude", Some(CLAUDE_MODEL))
+            .send_with_engine(RECALL_PROMPT, "claude", Some(CLAUDE_MODEL), None)
             .await
             .unwrap();
         let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 3).await;
@@ -405,7 +405,7 @@ async fn codex_exec_resume_survives_interim_workspace_changes() {
 
         // The interim claude turn modifies the workspace underneath the
         // stored codex thread.
-        sess.send_with_engine(EDIT_PROMPT, "claude", Some(CLAUDE_MODEL))
+        sess.send_with_engine(EDIT_PROMPT, "claude", Some(CLAUDE_MODEL), None)
             .await
             .unwrap();
         wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 2).await;
@@ -416,7 +416,7 @@ async fn codex_exec_resume_survives_interim_workspace_changes() {
         );
         eprintln!("interim claude turn edited the workspace");
 
-        sess.send_with_engine(READ_PROMPT, "codex", Some(CODEX_MODEL))
+        sess.send_with_engine(READ_PROMPT, "codex", Some(CODEX_MODEL), None)
             .await
             .unwrap();
         let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 3).await;

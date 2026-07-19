@@ -840,7 +840,7 @@ impl SessionManager {
         }
         registry.quiesce(sid).await?;
         self.adopt_session(sid).await?;
-        self.send(sid, None, text, None, None, false).await
+        self.send(sid, None, text, None, None, None, false).await
     }
 
     /// Drops a session's task handle: the task winds down and later
@@ -906,13 +906,15 @@ impl SessionManager {
     /// completed or failed child revives it: the message becomes the
     /// input of a resume turn on its stored engine session. With
     /// `model`, the target agent's model is rebound at that boundary;
-    /// with `engine`, its engine is, running the send's model, the
-    /// agent's current model when the effective engine (a pending
-    /// rebind's target, else the actual one) is unchanged, else the
-    /// target engine's default. With `reopen`, a send to the root agent
-    /// reopens a completed or failed session; reopening belongs to wire
-    /// callers, so harness sends pass false and are refused on a
-    /// finished root agent.
+    /// with `effort`, its engine-opaque reasoning effort is; with
+    /// `engine`, its engine is, running the send's model, the agent's
+    /// current model when the effective engine (a pending rebind's
+    /// target, else the actual one) is unchanged, else the target
+    /// engine's default, and the send's effort when given, as the
+    /// switch resets effort otherwise. With `reopen`, a send to the
+    /// root agent reopens a completed or failed session; reopening
+    /// belongs to wire callers, so harness sends pass false and are
+    /// refused on a finished root agent.
     ///
     /// # Errors
     ///
@@ -921,20 +923,34 @@ impl SessionManager {
     /// without `reopen`, or an engine rebind whose target is not
     /// registered, has no profile named at creation, or resolves no
     /// model.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the parameters mirror the wire request's fields"
+    )]
     pub async fn send(
         &self,
         sid: &str,
         agent: Option<&str>,
         text: &str,
         model: Option<&str>,
+        effort: Option<&str>,
         engine: Option<&str>,
         reopen: bool,
     ) -> Result<(), SessionError> {
-        tracing::debug!(sid, ?agent, ?model, ?engine, reopen, "user message queued");
+        tracing::debug!(
+            sid,
+            ?agent,
+            ?model,
+            ?effort,
+            ?engine,
+            reopen,
+            "user message queued"
+        );
         self.command(sid, |reply| Cmd::Send {
             agent: agent.map(str::to_owned),
             texts: vec![text.to_owned()],
             model: model.map(str::to_owned),
+            effort: effort.map(str::to_owned),
             engine: engine.map(str::to_owned),
             reopen,
             reply,
@@ -954,12 +970,17 @@ impl SessionManager {
     /// Returns an error for a missing session or agent, a killed or
     /// cap-exceeded agent, a killed session, or a finished root agent
     /// without `reopen`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the parameters mirror the wire request's fields"
+    )]
     pub async fn run(
         &self,
         sid: &str,
         agent: Option<&str>,
         messages: Vec<String>,
         model: Option<&str>,
+        effort: Option<&str>,
         engine: Option<&str>,
         reopen: bool,
     ) -> Result<(), SessionError> {
@@ -968,6 +989,7 @@ impl SessionManager {
             ?agent,
             count = messages.len(),
             ?model,
+            ?effort,
             ?engine,
             reopen,
             "user batch queued"
@@ -976,6 +998,7 @@ impl SessionManager {
             agent: agent.map(str::to_owned),
             texts: messages,
             model: model.map(str::to_owned),
+            effort: effort.map(str::to_owned),
             engine: engine.map(str::to_owned),
             reopen,
             reply,

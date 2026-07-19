@@ -122,25 +122,32 @@ pub struct AgentInput {
     pub text: String,
 }
 
-/// A send rebound an agent's model; the agent's next turn runs on it,
-/// while a turn already running keeps its built model. Never emitted by
-/// a send that switches the engine; [`AgentEngine`] carries the
-/// resolved model then.
+/// A send rebound an agent's model, its effort, or both; the payload is
+/// the agent's resulting (model, effort) binding, so an effort-only
+/// rebind carries the unchanged model. The agent's next turn runs on
+/// the binding, while a turn already running keeps its built one. Never
+/// emitted by a send that switches the engine; [`AgentEngine`] carries
+/// the resolved binding then.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentModel {
     pub agent_id: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 /// A send rebound an agent's engine, carrying the model resolved for
-/// the new engine; the rebind takes effect at the agent's next turn
-/// boundary, where a turn already running first finishes on the old
-/// engine.
+/// the new engine and the effort the new binding runs (the send's own,
+/// as the switch resets the engine-opaque effort otherwise); the rebind
+/// takes effect at the agent's next turn boundary, where a turn already
+/// running first finishes on the old engine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentEngine {
     pub agent_id: String,
     pub engine: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 /// The provider served a model other than the one this turn requested:

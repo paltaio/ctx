@@ -86,8 +86,9 @@ pub struct AgentMeta {
     pub parent_id: Option<String>,
     pub engine: String,
     pub model: String,
-    /// The agent's engine-opaque reasoning effort, bound at creation;
-    /// restored on adoption so it survives a daemon restart.
+    /// The agent's engine-opaque reasoning effort, bound at creation
+    /// and rebindable by sends exactly as the model is; restored on
+    /// adoption so it survives a daemon restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// The agent definition applied at spawn, with its resolved fields
@@ -152,12 +153,14 @@ pub struct NativeMeta {
     pub phase_title: Option<String>,
 }
 
-/// An agent row's pending engine rebind: the target engine and the model
-/// resolved for it at accept time.
+/// An agent row's pending engine rebind: the target engine and the
+/// (model, effort) binding resolved for it at accept time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PendingRebind {
     pub engine: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 /// The readable shapes of an agent row's engine sessions: the map, or

@@ -286,7 +286,7 @@ async fn a_reopened_root_adopted_after_restart_rearms_the_ladder() {
     rig.store.create_session(sid, &meta).unwrap();
     rig.manager.adopt_session(sid).await.unwrap();
     rig.manager
-        .send(sid, None, "go again", None, None, true)
+        .send(sid, None, "go again", None, None, None, true)
         .await
         .unwrap();
 

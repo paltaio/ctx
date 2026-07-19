@@ -2,12 +2,15 @@
 //! at its next turn boundary against the fake engine: the rescale of the
 //! window-scaled ladder is immediate when the agent is idle and deferred
 //! to the boundary when a turn is running, and a send without a model
-//! leaves both untouched.
+//! leaves both untouched. A send's effort rebinds the same way: alone it
+//! emits one `agent.model` carrying the unchanged model, beside a model
+//! it rides the same single event, and it never touches the ladder.
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
 use ctx::harness::HarnessConfig;
 use ctx::session::ManagerConfig;
+use ctx::store::Store;
 use ctx::wire::{Event, SessionState};
 
 #[path = "common/fake.rs"]
@@ -38,6 +41,17 @@ fn usage_windows(events: &[Event]) -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// The root agent's `agent.model` payloads as `(model, effort)`.
+fn model_rebinds(events: &[Event]) -> Vec<(String, Option<String>)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::AgentModel(m) if m.agent_id == "a1" => Some((m.model.clone(), m.effort.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn a_send_with_a_model_rebinds_it_and_rescales_the_idle_ladder() {
     let rig = rig(ScriptEngine::windowed_by_model(
@@ -57,7 +71,15 @@ async fn a_send_with_a_model_rebinds_it_and_rescales_the_idle_ladder() {
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
     rig.manager
-        .send(&sid, None, "switch to fake-2", Some("fake-2"), None, true)
+        .send(
+            &sid,
+            None,
+            "switch to fake-2",
+            Some("fake-2"),
+            None,
+            None,
+            true,
+        )
         .await
         .unwrap();
     let events = wait_until(&rig.store, &sid, |events| {
@@ -111,7 +133,7 @@ async fn a_send_without_a_model_leaves_the_model_and_ladder_untouched() {
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
     rig.manager
-        .send(&sid, None, "keep going", None, None, true)
+        .send(&sid, None, "keep going", None, None, None, true)
         .await
         .unwrap();
     let events = wait_until(&rig.store, &sid, |events| {
@@ -169,7 +191,15 @@ async fn a_model_send_during_a_running_turn_defers_the_rescale_to_the_boundary()
 
     // A live, running agent takes the send without reopen.
     rig.manager
-        .send(&sid, None, "switch mid-turn", Some("fake-2"), None, false)
+        .send(
+            &sid,
+            None,
+            "switch mid-turn",
+            Some("fake-2"),
+            None,
+            None,
+            false,
+        )
         .await
         .unwrap();
 
@@ -198,5 +228,199 @@ async fn a_model_send_during_a_running_turn_defers_the_rescale_to_the_boundary()
             |e| matches!(e, Event::AgentModel(m) if m.agent_id == "a1" && m.model == "fake-2")
         ),
         "the mid-turn rebind is logged as an agent.model event"
+    );
+}
+
+#[tokio::test]
+async fn an_effort_only_send_rebinds_it_against_the_unchanged_model() {
+    let rig = rig(ScriptEngine::windowed_by_model(
+        &[("fake-1", W1)],
+        false,
+        &[
+            lines(&[occupancy_line(100), EXIT_OK.to_owned()]),
+            lines(&[occupancy_line(300), EXIT_OK.to_owned()]),
+        ],
+    ));
+    let sid = rig
+        .manager
+        .create_session(create_spec("start on fake-1"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    rig.manager
+        .send(&sid, None, "think hard", None, Some("high"), None, true)
+        .await
+        .unwrap();
+    let events = wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed))
+            .count()
+            == 2
+    })
+    .await;
+
+    assert_eq!(
+        model_rebinds(&events),
+        vec![("fake-1".to_owned(), Some("high".to_owned()))],
+        "the effort-only rebind emits one agent.model carrying the unchanged model"
+    );
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[0].effort, None);
+    assert_eq!(
+        specs[1].effort.as_deref(),
+        Some("high"),
+        "the resume turn runs on the rebound effort"
+    );
+    assert_eq!(specs[1].model, "fake-1", "the model stays put");
+    for (_, window) in usage_windows(&events) {
+        assert_eq!(window, W1, "an effort rebind never touches the ladder");
+    }
+    assert_eq!(
+        rig.store.read_meta(&sid).unwrap().agents["a1"]
+            .effort
+            .as_deref(),
+        Some("high"),
+        "the rebound effort persists in the agent record"
+    );
+}
+
+#[tokio::test]
+async fn an_idle_rebind_persists_in_the_agent_meta_without_a_turn() {
+    let rig = rig(ScriptEngine::windowed_by_model(
+        &[("fake-1", W1), ("fake-2", W2)],
+        false,
+        &[lines(&[occupancy_line(100), EXIT_OK.to_owned()])],
+    ));
+    let sid = rig
+        .manager
+        .create_session(create_spec("start on fake-1"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    // An empty batch records the rebind and runs nothing.
+    rig.manager
+        .run(
+            &sid,
+            None,
+            Vec::new(),
+            Some("fake-2"),
+            Some("high"),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+    let meta = rig.store.read_meta(&sid).unwrap();
+    assert_eq!(
+        meta.agents["a1"].model, "fake-2",
+        "the rebound model persists before any turn runs"
+    );
+    assert_eq!(
+        meta.agents["a1"].effort.as_deref(),
+        Some("high"),
+        "the rebound effort persists beside it"
+    );
+    assert_eq!(rig.engine.specs().len(), 1, "no turn ran for the rebind");
+}
+
+#[tokio::test]
+async fn a_send_with_model_and_effort_emits_one_agent_model_event() {
+    let rig = rig(ScriptEngine::windowed_by_model(
+        &[("fake-1", W1), ("fake-2", W2)],
+        false,
+        &[
+            lines(&[occupancy_line(100), EXIT_OK.to_owned()]),
+            lines(&[occupancy_line(300), EXIT_OK.to_owned()]),
+        ],
+    ));
+    let sid = rig
+        .manager
+        .create_session(create_spec("start on fake-1"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "new binding",
+            Some("fake-2"),
+            Some("high"),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    let events = wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed))
+            .count()
+            == 2
+    })
+    .await;
+
+    assert_eq!(
+        model_rebinds(&events),
+        vec![("fake-2".to_owned(), Some("high".to_owned()))],
+        "a model+effort send emits exactly one agent.model with the resulting binding"
+    );
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[1].model, "fake-2");
+    assert_eq!(specs[1].effort.as_deref(), Some("high"));
+}
+
+#[tokio::test]
+async fn an_effort_send_during_a_running_turn_lands_at_the_boundary() {
+    let rig = rig(ScriptEngine::windowed_by_model(
+        &[("fake-1", W1)],
+        false,
+        &[
+            lines(&[
+                occupancy_line(100),
+                sleep_line(800),
+                occupancy_line(150),
+                EXIT_OK.to_owned(),
+            ]),
+            lines(&[occupancy_line(300), EXIT_OK.to_owned()]),
+        ],
+    ));
+    let mut spec = create_spec("run long on fake-1");
+    spec.effort = Some("low".to_owned());
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        usage_windows(events).contains(&(100, W1))
+    })
+    .await;
+
+    rig.manager
+        .send(&sid, None, "push harder", None, Some("high"), None, false)
+        .await
+        .unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(
+        model_rebinds(&events),
+        vec![("fake-1".to_owned(), Some("high".to_owned()))],
+        "the mid-turn accept is logged against the unchanged model"
+    );
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(
+        specs[0].effort.as_deref(),
+        Some("low"),
+        "the running turn keeps its already-built effort"
+    );
+    assert_eq!(
+        specs[1].effort.as_deref(),
+        Some("high"),
+        "the rebind takes effect at the next turn"
     );
 }

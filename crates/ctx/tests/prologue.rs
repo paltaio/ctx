@@ -171,7 +171,7 @@ async fn registered_tools_appear_in_later_prologues() {
         .await
         .unwrap();
     rig.manager
-        .send(&sid, None, "go on", None, None, true)
+        .send(&sid, None, "go on", None, None, None, true)
         .await
         .unwrap();
 

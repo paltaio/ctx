@@ -767,7 +767,7 @@ async fn wire_requests_naming_a_native_node_fail_invalid() {
 
     let err = rig
         .manager
-        .send(&sid, Some("a2"), "hello", None, None, true)
+        .send(&sid, Some("a2"), "hello", None, None, None, true)
         .await
         .unwrap_err();
     assert!(
@@ -777,7 +777,15 @@ async fn wire_requests_naming_a_native_node_fail_invalid() {
     assert!(err.to_string().contains("observe-only"), "got {err}");
     let err = rig
         .manager
-        .run(&sid, Some("a2"), vec!["hello".to_owned()], None, None, true)
+        .run(
+            &sid,
+            Some("a2"),
+            vec!["hello".to_owned()],
+            None,
+            None,
+            None,
+            true,
+        )
         .await
         .unwrap_err();
     assert!(

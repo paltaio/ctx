@@ -60,8 +60,8 @@ pub struct SessionCreate {
     pub engine: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// The root agent's engine-opaque reasoning effort, bound for the
-    /// agent's life; `session.send` rebinds model only.
+    /// The root agent's engine-opaque reasoning effort; `session.send`
+    /// rebinds it as it rebinds the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     pub prompt: String,
@@ -153,6 +153,11 @@ pub struct SessionSend {
     /// boundary. Omitting it keeps the agent's current model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Rebinds the target agent's engine-opaque reasoning effort at the
+    /// same boundary. Omitting it keeps the agent's current effort,
+    /// except across an engine switch, which resets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// Rebinds the target agent's engine at the same boundary, running
     /// the send's model, the agent's current model when the effective
     /// engine (a pending rebind's target, else the actual one) is
@@ -175,6 +180,11 @@ pub struct SessionRun {
     /// boundary. Omitting it keeps the agent's current model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Rebinds the target agent's engine-opaque reasoning effort at the
+    /// same boundary. Omitting it keeps the agent's current effort,
+    /// except across an engine switch, which resets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// Rebinds the target agent's engine at the same boundary, running
     /// the run's model, the agent's current model when the effective
     /// engine (a pending rebind's target, else the actual one) is

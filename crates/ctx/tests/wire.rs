@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use ctx::egress::EgressMode;
 use ctx::wire::{
-    AgentCarry, AgentDefinition, AgentEngine, AgentFinished, AgentSource, AgentStarted,
+    AgentCarry, AgentDefinition, AgentEngine, AgentFinished, AgentModel, AgentSource, AgentStarted,
     AgentStatus, AgentText, ApprovalMode, ApprovalPolicy, ApprovalTimeout, Caps, CarryElision,
     ContextBudget, ContextBudgetPolicy, ContextStep, DecodeError, EgressSpec, EngineBinaryStatus,
     EngineDeathPolicy, ErrorCode, Event, EventFrame, Frame, FrameCodec, FrameReader, FrameWriter,
@@ -701,6 +701,7 @@ fn request_payload_round_trips() {
             text: "switch over".into(),
             agent: Some("a2".into()),
             model: Some("fake-2".into()),
+            effort: Some("high".into()),
             engine: Some("beta".into()),
         }),
         Request::SessionSend(SessionSend {
@@ -708,6 +709,7 @@ fn request_payload_round_trips() {
             text: "stay put".into(),
             agent: None,
             model: None,
+            effort: None,
             engine: None,
         }),
         Request::SessionRun(SessionRun {
@@ -715,6 +717,7 @@ fn request_payload_round_trips() {
             agent: None,
             messages: vec!["one".into(), "two".into()],
             model: Some("fake-2".into()),
+            effort: Some("low".into()),
             engine: Some("beta".into()),
         }),
         Request::SessionRun(SessionRun {
@@ -722,6 +725,7 @@ fn request_payload_round_trips() {
             agent: None,
             messages: Vec::new(),
             model: None,
+            effort: None,
             engine: None,
         }),
         Request::Shutdown(ctx::wire::Shutdown {}),
@@ -787,6 +791,7 @@ fn unknown_fields_are_ignored() {
     assert_eq!(send.text, "hi");
     assert_eq!(send.agent, None);
     assert_eq!(send.model, None, "an absent model defaults to none");
+    assert_eq!(send.effort, None, "an absent effort defaults to none");
     assert_eq!(send.engine, None, "an absent engine defaults to none");
 
     let line = r#"{"v":2,"kind":"event","sid":"s1","seq":3,"type":"log","shard":2,
@@ -843,9 +848,70 @@ fn a_send_and_a_run_carry_an_optional_engine() {
         text: "hi".into(),
         agent: None,
         model: None,
+        effort: None,
         engine: None,
     });
     assert_eq!(bare.to_data().unwrap(), json!({"session":"s1","text":"hi"}));
+}
+
+#[test]
+fn a_send_and_a_run_carry_an_optional_effort() {
+    // Effort rides a send alone, without a model or an engine.
+    let line = r#"{"v":2,"kind":"req","id":"c7","type":"session.send",
+        "data":{"session":"s1","text":"hi","effort":"high"}}"#;
+    let Frame::Req(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
+        panic!("expected a req frame");
+    };
+    let Request::SessionSend(send) = Request::decode(&frame.r#type, &frame.data).unwrap() else {
+        panic!("expected session.send");
+    };
+    assert_eq!(send.effort.as_deref(), Some("high"));
+    assert_eq!(send.model, None);
+    assert_eq!(send.engine, None);
+
+    let line = r#"{"v":2,"kind":"req","id":"c8","type":"session.run",
+        "data":{"session":"s1","messages":["go"],"model":"fake-2","effort":"low","engine":"beta"}}"#;
+    let Frame::Req(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
+        panic!("expected a req frame");
+    };
+    let Request::SessionRun(run) = Request::decode(&frame.r#type, &frame.data).unwrap() else {
+        panic!("expected session.run");
+    };
+    assert_eq!(run.effort.as_deref(), Some("low"));
+    assert_eq!(run.model.as_deref(), Some("fake-2"));
+    assert_eq!(run.engine.as_deref(), Some("beta"));
+}
+
+#[test]
+fn an_agent_model_event_round_trips() {
+    // A model-only rebind's payload carries no effort field.
+    let bare = Event::AgentModel(AgentModel {
+        agent_id: "a1".into(),
+        model: "fake-2".into(),
+        effort: None,
+    });
+    assert_eq!(bare.wire_type(), "agent.model");
+    assert_eq!(
+        bare.to_data().unwrap(),
+        json!({"agent_id":"a1","model":"fake-2"})
+    );
+
+    // An effort-carrying rebind's payload is the full binding.
+    let bound = Event::AgentModel(AgentModel {
+        agent_id: "a1".into(),
+        model: "fake-2".into(),
+        effort: Some("high".into()),
+    });
+    assert_eq!(
+        bound.to_data().unwrap(),
+        json!({"agent_id":"a1","model":"fake-2","effort":"high"})
+    );
+    let frame = EventFrame::new("s1", 4, &bound).unwrap();
+    let text = serde_json::to_string(&Frame::Event(frame)).unwrap();
+    let Frame::Event(parsed) = serde_json::from_str::<Frame>(&text).unwrap() else {
+        panic!("expected an event frame");
+    };
+    assert_eq!(Event::decode(&parsed.r#type, &parsed.data).unwrap(), bound);
 }
 
 #[test]
@@ -854,6 +920,7 @@ fn an_agent_engine_event_round_trips() {
         agent_id: "a1".into(),
         engine: "beta".into(),
         model: "fake-2".into(),
+        effort: None,
     });
     assert_eq!(event.wire_type(), "agent.engine");
     assert_eq!(
@@ -866,6 +933,24 @@ fn an_agent_engine_event_round_trips() {
         panic!("expected an event frame");
     };
     assert_eq!(Event::decode(&parsed.r#type, &parsed.data).unwrap(), event);
+
+    // A switch whose send supplied an effort carries it in the payload.
+    let bound = Event::AgentEngine(AgentEngine {
+        agent_id: "a1".into(),
+        engine: "beta".into(),
+        model: "fake-2".into(),
+        effort: Some("high".into()),
+    });
+    assert_eq!(
+        bound.to_data().unwrap(),
+        json!({"agent_id":"a1","engine":"beta","model":"fake-2","effort":"high"})
+    );
+    let frame = EventFrame::new("s1", 5, &bound).unwrap();
+    let text = serde_json::to_string(&Frame::Event(frame)).unwrap();
+    let Frame::Event(parsed) = serde_json::from_str::<Frame>(&text).unwrap() else {
+        panic!("expected an event frame");
+    };
+    assert_eq!(Event::decode(&parsed.r#type, &parsed.data).unwrap(), bound);
 }
 
 #[test]

@@ -102,9 +102,13 @@ pub(super) enum Cmd {
         /// Rebinds the target agent's model when set, taking effect at
         /// its next turn boundary.
         model: Option<String>,
+        /// Rebinds the target agent's engine-opaque reasoning effort
+        /// when set, at the same boundary.
+        effort: Option<String>,
         /// Rebinds the target agent's engine when set, validated at
         /// accept and applied at its next turn boundary; the send's
-        /// model (or the target engine's default) rides the rebind.
+        /// model and effort (or the target engine's default model and a
+        /// reset effort) ride the rebind.
         engine: Option<String>,
         /// Whether a root send may reopen a completed or failed session;
         /// only the wire path passes true.
@@ -508,12 +512,13 @@ impl Agent {
     }
 }
 
-/// An accepted engine rebind: the adapter it swaps in and the model
-/// resolved for it at accept time.
+/// An accepted engine rebind: the adapter it swaps in and the (model,
+/// effort) binding resolved for it at accept time.
 struct EngineRebind {
     engine: Arc<dyn Engine>,
     engine_name: String,
     model: String,
+    effort: Option<String>,
 }
 
 /// The kit env layer beneath a turn exec's env; kits are not built
@@ -1667,6 +1672,7 @@ impl SessionTask {
                         engine: Arc::clone(adapter),
                         engine_name: pending.engine.clone(),
                         model: pending.model.clone(),
+                        effort: pending.effort.clone(),
                     });
                 } else {
                     dropped.push((id.clone(), pending.engine.clone()));
@@ -1784,12 +1790,13 @@ impl SessionTask {
                 agent,
                 texts,
                 model,
+                effort,
                 engine,
                 reopen,
                 reply,
             } => {
                 let result = self
-                    .handle_send(agent.as_deref(), texts, model, engine, reopen)
+                    .handle_send(agent.as_deref(), texts, model, effort, engine, reopen)
                     .await;
                 let _ = reply.send(result);
             }
@@ -2044,6 +2051,7 @@ impl SessionTask {
         agent: Option<&str>,
         texts: Vec<String>,
         model: Option<String>,
+        effort: Option<String>,
         engine: Option<String>,
         reopen: bool,
     ) -> Result<(), SessionError> {
@@ -2061,25 +2069,35 @@ impl SessionTask {
         }
         // An engine naming the target's effective engine - the pending
         // rebind's target when one exists, the actual engine otherwise -
-        // is not a switch: the send reduces to plain model handling. Any
-        // other engine, including the actual one while a rebind is
-        // pending, is a switch accept: it validates and resolves its
-        // model now, before anything mutates, so a refused rebind leaves
-        // no side effects; the model rides the rebind instead of the
-        // plain model path, and `agent.engine` is the only event the
-        // send emits.
+        // is not a switch: the send reduces to plain model and effort
+        // handling. Any other engine, including the actual one while a
+        // rebind is pending, is a switch accept: it validates and
+        // resolves its model now, before anything mutates, so a refused
+        // rebind leaves no side effects; the model and effort ride the
+        // rebind instead of the plain binding path, and `agent.engine`
+        // is the only event the send emits.
         let mut model = model;
+        let mut effort = effort;
         let effective = entry
             .rebind
             .as_ref()
             .map_or(entry.engine_name.as_str(), |r| r.engine_name.as_str());
         let rebind = match &engine {
             Some(name) if *name != effective => {
-                // Model names are engine-opaque, so the agent's current
-                // model rides the accept only when the target is the
-                // engine the agent actually runs (a switch-back).
+                // Model names and effort are engine-opaque, so the
+                // agent's current ones ride the accept only when the
+                // target is the engine the agent actually runs (a
+                // switch-back); any other switch resets effort unless
+                // the send supplies one.
                 let carry = (entry.engine_name == *name).then(|| entry.model.clone());
-                Some(self.prepare_rebind(name, model.take().or(carry))?)
+                let effort_carry = (entry.engine_name == *name)
+                    .then(|| entry.effort.clone())
+                    .flatten();
+                Some(self.prepare_rebind(
+                    name,
+                    model.take().or(carry),
+                    effort.take().or(effort_carry),
+                )?)
             }
             _ => None,
         };
@@ -2104,7 +2122,7 @@ impl SessionTask {
                 // rebinds still record and apply, ready for a later
                 // revival.
                 if texts.is_empty() {
-                    self.accept_rebinds(target, rebind, model).await;
+                    self.accept_rebinds(target, rebind, model, effort).await;
                     self.pump().await;
                     self.recompute("rebind recorded").await;
                     return Ok(());
@@ -2123,7 +2141,7 @@ impl SessionTask {
         // old-model ladder revive built; recorded before the queueing,
         // the switch-expiry notices ride ahead of the send's own texts
         // into the first post-switch turn.
-        self.accept_rebinds(target, rebind, model).await;
+        self.accept_rebinds(target, rebind, model, effort).await;
         let queued = if let Some(entry) = self.agents.get_mut(target) {
             entry.queue.extend(texts.iter().cloned());
             self.kick.push(target.to_owned());
@@ -2155,20 +2173,23 @@ impl SessionTask {
 
     /// Records a send's accepted rebinds against the target: an engine
     /// rebind emits `agent.engine`, lands in the agent's rebind slot,
-    /// and applies at once when no turn runs; a plain model rebind
-    /// rides [`Self::rebind_model`]. A send carries at most one of the
-    /// two - an engine rebind consumes the send's model.
+    /// and applies at once when no turn runs; a plain model or effort
+    /// rebind rides [`Self::rebind_binding`]. A send carries at most
+    /// one of the two - an engine rebind consumes the send's model and
+    /// effort.
     async fn accept_rebinds(
         &mut self,
         target: &str,
         rebind: Option<EngineRebind>,
         model: Option<String>,
+        effort: Option<String>,
     ) {
         if let Some(rebind) = rebind {
             self.emit(Event::AgentEngine(AgentEngine {
                 agent_id: target.to_owned(),
                 engine: rebind.engine_name.clone(),
                 model: rebind.model.clone(),
+                effort: rebind.effort.clone(),
             }))
             .await;
             if let Some(entry) = self.agents.get_mut(target) {
@@ -2182,8 +2203,8 @@ impl SessionTask {
                 self.sync_meta().await;
             }
         }
-        if let Some(new_model) = model {
-            self.rebind_model(target, new_model).await;
+        if model.is_some() || effort.is_some() {
+            self.rebind_binding(target, model, effort).await;
         }
     }
 
@@ -2226,79 +2247,106 @@ impl SessionTask {
         }
     }
 
-    /// Rebinds the target's model when it differs, emitting
-    /// `agent.model`. The next [`TurnSpec`] reads the model fresh, so a
-    /// running turn keeps its already-built model and only the next
-    /// turn switches. While an engine rebind is pending the model
-    /// rides its slot instead. The ladder is window-scaled: rebuilt now
-    /// when the target is idle, or rescaled at the next turn boundary
-    /// when a turn is running so the live ladder is not dropped
-    /// mid-flight.
-    async fn rebind_model(&mut self, target: &str, new_model: String) {
-        // A pending engine rebind owns the boundary: the model lands in
-        // its slot, not on the agent, so the boundary applies the last
-        // accepted model. The event still marks the accept.
-        let pending = match self.agents.get_mut(target).and_then(|a| a.rebind.as_mut()) {
-            Some(rebind) => {
-                if rebind.model == new_model {
-                    return;
-                }
-                rebind.model.clone_from(&new_model);
-                true
+    /// Rebinds the target's model, effort, or both when they differ,
+    /// emitting one `agent.model` carrying the resulting (model,
+    /// effort) binding - an effort-only rebind carries the unchanged
+    /// model. The next [`TurnSpec`] reads the binding fresh, so a
+    /// running turn keeps its already-built one and only the next turn
+    /// switches. While an engine rebind is pending the binding rides
+    /// its slot instead. The ladder is window-scaled by model: rebuilt
+    /// now when the model changes on an idle target, or rescaled at the
+    /// next turn boundary when a turn is running so the live ladder is
+    /// not dropped mid-flight; effort never touches it.
+    async fn rebind_binding(
+        &mut self,
+        target: &str,
+        model: Option<String>,
+        effort: Option<String>,
+    ) {
+        // A pending engine rebind owns the boundary: the binding lands
+        // in its slot, not on the agent, so the boundary applies the
+        // last accepted one. The event still marks the accept.
+        if let Some(rebind) = self.agents.get_mut(target).and_then(|a| a.rebind.as_mut()) {
+            let model = model.filter(|m| rebind.model != *m);
+            let effort = effort.filter(|e| rebind.effort.as_deref() != Some(e.as_str()));
+            if model.is_none() && effort.is_none() {
+                return;
             }
-            None => false,
-        };
-        if pending {
+            if let Some(model) = model {
+                rebind.model = model;
+            }
+            if effort.is_some() {
+                rebind.effort = effort;
+            }
+            let (model, effort) = (rebind.model.clone(), rebind.effort.clone());
             self.emit(Event::AgentModel(AgentModel {
                 agent_id: target.to_owned(),
-                model: new_model,
+                model,
+                effort,
             }))
             .await;
-            // The persisted pending rebind carries the slot's model.
+            // The persisted pending rebind carries the slot's binding.
             self.sync_meta().await;
             return;
         }
-        let needs_rebind = self
-            .agents
-            .get(target)
-            .is_some_and(|a| a.model != new_model);
-        if !needs_rebind {
+        let Some(agent) = self.agents.get(target) else {
+            return;
+        };
+        let model = model.filter(|m| agent.model != *m);
+        let effort = effort.filter(|e| agent.effort.as_deref() != Some(e.as_str()));
+        if model.is_none() && effort.is_none() {
             return;
         }
-        let running = self.agents.get(target).is_some_and(|a| a.running.is_some());
-        let rebuilt = if running {
-            None
-        } else {
-            let engine = self.agents.get(target).map(|a| Arc::clone(&a.engine));
-            engine.and_then(|e| self.build_ladder(e.as_ref(), &new_model))
-        };
-        if let Some(entry) = self.agents.get_mut(target) {
-            entry.model.clone_from(&new_model);
-            if running {
-                entry.ladder_stale = true;
+        let running = agent.running.is_some();
+        if let Some(new_model) = model {
+            let rebuilt = if running {
+                None
             } else {
-                entry.ladder = rebuilt;
-                entry.ladder_stale = false;
+                let engine = Arc::clone(&agent.engine);
+                self.build_ladder(engine.as_ref(), &new_model)
+            };
+            if let Some(entry) = self.agents.get_mut(target) {
+                entry.model = new_model;
+                if running {
+                    entry.ladder_stale = true;
+                } else {
+                    entry.ladder = rebuilt;
+                    entry.ladder_stale = false;
+                }
             }
         }
+        if effort.is_some()
+            && let Some(entry) = self.agents.get_mut(target)
+        {
+            entry.effort = effort;
+        }
+        let Some(agent) = self.agents.get(target) else {
+            return;
+        };
         self.emit(Event::AgentModel(AgentModel {
             agent_id: target.to_owned(),
-            model: new_model,
+            model: agent.model.clone(),
+            effort: agent.effort.clone(),
         }))
         .await;
+        // The rebound binding must survive a daemon restart from this
+        // moment, not from the next turn's projection write.
+        self.sync_meta().await;
     }
 
-    /// Validates a send's engine rebind and resolves the model the new
-    /// engine will run: the model the caller resolved (the send's
+    /// Validates a send's engine rebind and resolves the binding the
+    /// new engine will run: the model the caller resolved (the send's
     /// explicit model, or the agent's current one on a switch-back),
-    /// else the target engine's default. The target engine must be
-    /// registered and have had its profile named at session creation -
-    /// engine sessions and credential mounts exist per profiled engine
-    /// only.
+    /// else the target engine's default, and the effort the caller
+    /// resolved the same way - `None` is the switch's reset. The target
+    /// engine must be registered and have had its profile named at
+    /// session creation - engine sessions and credential mounts exist
+    /// per profiled engine only.
     fn prepare_rebind(
         &self,
         engine: &str,
         model: Option<String>,
+        effort: Option<String>,
     ) -> Result<EngineRebind, SessionError> {
         if !self.meta.config.profiles.contains_key(engine) {
             return Err(SessionError::RebindInvalid {
@@ -2321,25 +2369,26 @@ impl SessionTask {
             engine: Arc::clone(adapter),
             engine_name: engine.to_owned(),
             model,
+            effort,
         })
     }
 
     /// Applies a pending engine rebind once the agent has no running
     /// turn. A slot naming an engine other than the agent's swaps the
-    /// engine and its resolved model, resets the engine-opaque effort,
+    /// engine and its resolved (model, effort) binding - the
+    /// engine-opaque effort resets unless the slot carries one -
     /// rescales the ladder to the new model's window, expires the
     /// agent's pending waits, and fires a scheduled rate-limit retry at
     /// once - the new engine is not rate-limited, so its sleeper is
     /// cancelled, the charged wait refunded, and the continuation nudge
     /// rides a zero-wait retry. A slot naming the agent's own engine (a
     /// switch-back accepted while the first rebind was still pending) is
-    /// inert: its model lands and the ladder rescales when the model
-    /// changed, but no native session ends - waits, effort, and any
-    /// scheduled retry stay untouched. The agent row persists either
-    /// way, and the next turn resolves its engine session from the
-    /// current engine's slot - a stored session resumes, none starts
-    /// fresh. A no-op while a turn runs; every turn boundary calls back
-    /// in.
+    /// inert: its binding lands and the ladder rescales when the model
+    /// changed, but no native session ends - waits and any scheduled
+    /// retry stay untouched. The agent row persists either way, and the
+    /// next turn resolves its engine session from the current engine's
+    /// slot - a stored session resumes, none starts fresh. A no-op
+    /// while a turn runs; every turn boundary calls back in.
     async fn maybe_apply_rebind(&mut self, id: &str) {
         let (inert, escaped_retry) = {
             let Some(agent) = self.agents.get_mut(id) else {
@@ -2356,13 +2405,16 @@ impl SessionTask {
                     agent.model = rebind.model;
                     agent.ladder_stale = true;
                 }
+                agent.effort = rebind.effort;
                 (true, false)
             } else {
                 agent.engine = rebind.engine;
                 agent.engine_name = rebind.engine_name;
                 agent.model = rebind.model;
-                // Effort is engine-opaque; it never carries across engines.
-                agent.effort = None;
+                // Effort is engine-opaque; it never carries across
+                // engines, so the slot's effort is the send's own or
+                // the reset.
+                agent.effort = rebind.effort;
                 // The swap changes which engine's mark is current, and
                 // interim events may sit past it: the next resume must
                 // read the log to decide its bridge.
@@ -5502,6 +5554,7 @@ impl SessionTask {
                         pending_rebind: a.rebind.as_ref().map(|r| PendingRebind {
                             engine: r.engine_name.clone(),
                             model: r.model.clone(),
+                            effort: r.effort.clone(),
                         }),
                         turns_used: a.turns_used,
                         spent_usd: a.spent_usd,

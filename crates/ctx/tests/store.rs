@@ -6,7 +6,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use ctx::store::{AgentMeta, FsStore, SessionMeta, Store, StoreError};
+use ctx::store::{AgentMeta, FsStore, PendingRebind, SessionMeta, Store, StoreError};
 use ctx::wire::{Event, Log, SessionCreate, SessionState};
 use tempfile::TempDir;
 
@@ -223,6 +223,57 @@ fn agent_meta_without_effort_deserializes_with_none() {
     fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
 
     assert_eq!(store.read_meta("s1").unwrap().agents["a1"].effort, None);
+}
+
+#[test]
+fn a_pending_rebind_round_trips_its_effort() {
+    let tmp = TempDir::new().unwrap();
+    let store = FsStore::open(tmp.path()).unwrap();
+    let mut meta = meta();
+    let mut agent = agent_meta(BTreeMap::new());
+    agent.pending_rebind = Some(PendingRebind {
+        engine: "codex".into(),
+        model: "gpt-5.4-mini".into(),
+        effort: Some("low".into()),
+    });
+    meta.agents.insert("a1".into(), agent.clone());
+    store.create_session("s1", &meta).unwrap();
+
+    assert_eq!(
+        store.read_meta("s1").unwrap().agents["a1"].pending_rebind,
+        agent.pending_rebind
+    );
+}
+
+#[test]
+fn a_pending_rebind_without_effort_deserializes_with_none() {
+    let tmp = TempDir::new().unwrap();
+    let store = FsStore::open(tmp.path()).unwrap();
+    let mut meta = meta();
+    let mut agent = agent_meta(BTreeMap::new());
+    agent.pending_rebind = Some(PendingRebind {
+        engine: "codex".into(),
+        model: "gpt-5.4-mini".into(),
+        effort: None,
+    });
+    meta.agents.insert("a1".into(), agent);
+    store.create_session("s1", &meta).unwrap();
+
+    let path = tmp.path().join("sessions/s1/meta.json");
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(
+        !value["agents"]["a1"]["pending_rebind"]
+            .as_object()
+            .unwrap()
+            .contains_key("effort"),
+        "an absent effort never serializes"
+    );
+
+    let read = store.read_meta("s1").unwrap();
+    assert_eq!(
+        read.agents["a1"].pending_rebind.as_ref().unwrap().effort,
+        None
+    );
 }
 
 fn agent_meta(engine_sessions: BTreeMap<String, String>) -> AgentMeta {

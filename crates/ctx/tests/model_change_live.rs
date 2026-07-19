@@ -95,7 +95,9 @@ async fn a_send_with_a_model_resumes_the_conversation_on_the_new_model() {
         wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
 
         // The rebind rides the follow-up send: reopen the root on sonnet.
-        sess.send_with_model(RECALL_PROMPT, "sonnet").await.unwrap();
+        sess.send_with_model(RECALL_PROMPT, "sonnet", None)
+            .await
+            .unwrap();
         wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 2).await;
 
         // The verbatim engine stream names the model each turn actually

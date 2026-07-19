@@ -1084,23 +1084,28 @@ impl Session {
     pub async fn send(&self, text: &str) -> Result<(), CtxError> {
         self.inner
             .manager
-            .send(&self.sid, None, text, None, None, true)
+            .send(&self.sid, None, text, None, None, None, true)
             .await?;
         Ok(())
     }
 
     /// Like [`Session::send`], with a model override: the root agent is
-    /// rebound to `model` at its next turn boundary, so the queued
-    /// message runs on it.
+    /// rebound to `model` - and to `effort` when given - at its next
+    /// turn boundary, so the queued message runs on the new binding.
     ///
     /// # Errors
     ///
     /// Returns an error for a killed session or one without a live task
     /// in this process.
-    pub async fn send_with_model(&self, text: &str, model: &str) -> Result<(), CtxError> {
+    pub async fn send_with_model(
+        &self,
+        text: &str,
+        model: &str,
+        effort: Option<&str>,
+    ) -> Result<(), CtxError> {
         self.inner
             .manager
-            .send(&self.sid, None, text, Some(model), None, true)
+            .send(&self.sid, None, text, Some(model), effort, None, true)
             .await?;
         Ok(())
     }
@@ -1110,6 +1115,8 @@ impl Session {
     /// when given, its current model when the effective engine (a
     /// pending rebind's target, else the actual one) is unchanged, else
     /// the engine's default model, so the queued message runs on it.
+    /// The switch resets the engine-opaque effort unless `effort`
+    /// supplies one.
     ///
     /// # Errors
     ///
@@ -1121,10 +1128,11 @@ impl Session {
         text: &str,
         engine: &str,
         model: Option<&str>,
+        effort: Option<&str>,
     ) -> Result<(), CtxError> {
         self.inner
             .manager
-            .send(&self.sid, None, text, model, Some(engine), true)
+            .send(&self.sid, None, text, model, effort, Some(engine), true)
             .await?;
         Ok(())
     }

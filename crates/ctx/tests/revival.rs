@@ -115,6 +115,7 @@ async fn a_send_revives_a_completed_worker_with_the_findings_as_its_resume_input
             "findings: rename the flag",
             None,
             None,
+            None,
             false,
         )
         .await
@@ -160,7 +161,7 @@ async fn a_revived_worker_at_its_turn_cap_finishes_cap_exceeded() {
     // The send revives the worker, but its cumulative turn allowance is
     // spent: delivery finishes it as cap-exceeded without an engine run.
     rig.manager
-        .send(&sid, Some("a2"), "one more fix", None, None, false)
+        .send(&sid, Some("a2"), "one more fix", None, None, None, false)
         .await
         .unwrap();
     let events = wait_until(&rig.store, &sid, |events| {
@@ -177,7 +178,7 @@ async fn a_revived_worker_at_its_turn_cap_finishes_cap_exceeded() {
     // Cap-exceeded is terminal: a further send is a conflict.
     let err = rig
         .manager
-        .send(&sid, Some("a2"), "again", None, None, false)
+        .send(&sid, Some("a2"), "again", None, None, None, false)
         .await
         .unwrap_err();
     assert!(
@@ -214,7 +215,7 @@ async fn a_cap_exceeded_child_notifies_its_parent() {
         .unwrap();
     wait_finish_count(&rig.store, &sid, "a2", 1).await;
     rig.manager
-        .send(&sid, Some("a2"), "one more fix", None, None, false)
+        .send(&sid, Some("a2"), "one more fix", None, None, None, false)
         .await
         .unwrap();
     wait_finish_count(&rig.store, &sid, "a2", 2).await;
@@ -222,7 +223,7 @@ async fn a_cap_exceeded_child_notifies_its_parent() {
     // The second revival finds the child's turn allowance spent: it
     // finishes cap-exceeded, and the cap notice reaches the parent.
     rig.manager
-        .send(&sid, Some("a2"), "again", None, None, false)
+        .send(&sid, Some("a2"), "again", None, None, None, false)
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| {
@@ -278,7 +279,7 @@ async fn a_child_recompletion_cascades_revival_to_the_root_and_a_fresh_result_wi
     // A wire send revives the completed child; the session returns to
     // running without resuming the root.
     rig.manager
-        .send(&sid, Some("a2"), "one more fix", None, None, true)
+        .send(&sid, Some("a2"), "one more fix", None, None, None, true)
         .await
         .unwrap();
     let events = wait_until(&rig.store, &sid, |e| results(e).len() == 2).await;
@@ -369,7 +370,7 @@ async fn injections_to_a_killed_agent_are_discarded_and_completion_stays_quiet()
     // A send to the killed agent is refused outright.
     let err = rig
         .manager
-        .send(&sid, Some("a2"), "wake up", None, None, true)
+        .send(&sid, Some("a2"), "wake up", None, None, None, true)
         .await
         .unwrap_err();
     assert!(
@@ -407,6 +408,7 @@ async fn a_send_to_a_live_child_of_a_failed_session_returns_it_to_running() {
             &sid,
             Some("a2"),
             "focus on the flaky suite",
+            None,
             None,
             None,
             false,

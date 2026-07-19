@@ -420,7 +420,7 @@ async fn the_tighter_of_definition_and_session_turn_caps_binds() {
     // The revival send has no turn allowance left: the child finishes
     // cap-exceeded instead of running a second turn.
     rig.manager
-        .send(&sid, Some("a2"), "again", None, None, false)
+        .send(&sid, Some("a2"), "again", None, None, None, false)
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| {
@@ -491,7 +491,7 @@ async fn adoption_restores_the_definition_fields_for_later_execs() {
 
     rig.manager.adopt_session("s-def").await.unwrap();
     rig.manager
-        .send("s-def", Some("a2"), "pick it up", None, None, false)
+        .send("s-def", Some("a2"), "pick it up", None, None, None, false)
         .await
         .unwrap();
     let specs = wait_specs(&rig, 1).await;

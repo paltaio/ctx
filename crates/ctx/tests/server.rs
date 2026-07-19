@@ -434,6 +434,7 @@ async fn unknown_and_unimplemented_ops_are_unsupported() {
             text: "hi".into(),
             agent: None,
             model: None,
+            effort: None,
             engine: None,
         }),
     )
@@ -1109,6 +1110,7 @@ async fn send_reopens_a_completed_session() {
             text: "go again".into(),
             agent: None,
             model: None,
+            effort: None,
             engine: None,
         }),
     )
@@ -1186,6 +1188,7 @@ async fn a_send_and_a_run_rebind_the_engine_over_the_wire() {
             text: "switch to beta".into(),
             agent: None,
             model: Some("fake-2".into()),
+            effort: None,
             engine: Some("beta".into()),
         }),
     )
@@ -1213,6 +1216,7 @@ async fn a_send_and_a_run_rebind_the_engine_over_the_wire() {
             agent: None,
             messages: Vec::new(),
             model: Some("fake-1".into()),
+            effort: None,
             engine: Some("alpha".into()),
         }),
     )
@@ -1264,6 +1268,7 @@ async fn attach_to_a_broken_session_replays_backfill_then_the_seq_zero_broken_fr
             text: "again".into(),
             agent: None,
             model: None,
+            effort: None,
             engine: None,
         }),
     )
@@ -1379,6 +1384,7 @@ async fn a_break_while_attached_delivers_the_seq_zero_broken_frame_live() {
             text: "again".into(),
             agent: None,
             model: None,
+            effort: None,
             engine: None,
         }),
     )
@@ -1415,6 +1421,7 @@ async fn attach_to_a_broken_session_replays_the_full_log_past_a_stale_snapshot()
                 text: "again".into(),
                 agent: None,
                 model: None,
+                effort: None,
                 engine: None,
             }),
         )
@@ -1432,6 +1439,7 @@ async fn attach_to_a_broken_session_replays_the_full_log_past_a_stale_snapshot()
             text: "boom".into(),
             agent: None,
             model: None,
+            effort: None,
             engine: None,
         }),
     )
@@ -1657,6 +1665,7 @@ async fn send_resumes_an_orphaned_session_and_rebinds_its_sockets() {
             text: "carry on".into(),
             agent: None,
             model: None,
+            effort: None,
             engine: None,
         }),
     )
@@ -3232,6 +3241,7 @@ async fn set_profile_switches_the_mount_and_resumes_the_same_conversation() {
             text: "carry on".into(),
             agent: None,
             model: None,
+            effort: None,
             engine: None,
         }),
     )
