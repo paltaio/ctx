@@ -75,6 +75,7 @@ fn stored_meta(pending: Option<(&str, &str)>) -> SessionMeta {
             },
         )]),
         pins: BTreeMap::new(),
+        kit: None,
     }
 }
 

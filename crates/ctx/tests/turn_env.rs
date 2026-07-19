@@ -18,7 +18,9 @@ use ctx::wire::SessionState;
 #[path = "common/fake.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
-use common_fake::{EXIT_OK, create_spec, final_line, lines, rig, wait_state, wait_until};
+use common_fake::{
+    EXIT_OK, create_spec, final_line, lines, rig, wait_state, wait_until, write_kit,
+};
 
 /// The env of one recorded sandbox exec, as a map.
 fn env_of(spec: &ExecSpec) -> BTreeMap<String, String> {
@@ -73,6 +75,32 @@ async fn profile_and_session_env_merge_beneath_the_adapter_in_order() {
 }
 
 #[tokio::test]
+async fn kit_env_is_the_lowest_layer_beneath_profile_and_session() {
+    let script = lines(&[final_line("done"), EXIT_OK.to_owned()]);
+    let rig = rig(&[script]);
+    write_kit(
+        rig.state_dir(),
+        "tools",
+        "[env]\nAPP_KIT = \"k\"\nAPP_VS_PROFILE = \"from-kit\"\nAPP_VS_SESSION = \"from-kit\"\n",
+    );
+    write_profile_env(
+        &rig,
+        "fake",
+        BTreeMap::from([("APP_VS_PROFILE".to_owned(), "from-profile".to_owned())]),
+    );
+    let mut spec = create_spec("do it");
+    spec.kit = Some("tools".to_owned());
+    spec.env = BTreeMap::from([("APP_VS_SESSION".to_owned(), "from-session".to_owned())]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let env = env_of(&rig.runner.specs()[0]);
+    assert_eq!(env["APP_KIT"], "k", "a kit-only key reaches the exec");
+    assert_eq!(env["APP_VS_PROFILE"], "from-profile", "profile beats kit");
+    assert_eq!(env["APP_VS_SESSION"], "from-session", "session beats kit");
+}
+
+#[tokio::test]
 async fn a_hand_edited_profile_env_file_cannot_override_reserved_keys() {
     let script = lines(&[final_line("done"), EXIT_OK.to_owned()]);
     let rig = rig(std::slice::from_ref(&script));
@@ -97,6 +125,26 @@ async fn a_hand_edited_profile_env_file_cannot_override_reserved_keys() {
     assert_eq!(env[SCRIPT_ENV], script, "the adapter's script value wins");
     assert_ne!(env[AGENT_TOKEN_ENV], "stolen");
     assert!(!env[AGENT_TOKEN_ENV].is_empty());
+}
+
+#[tokio::test]
+async fn a_kit_env_reserved_key_is_outranked_not_rejected() {
+    let script = lines(&[final_line("done"), EXIT_OK.to_owned()]);
+    let rig = rig(std::slice::from_ref(&script));
+    // Kit env is filesystem-authored and lowest-precedence, so a
+    // reserved key passes create and merge order buries it.
+    write_kit(
+        rig.state_dir(),
+        "tools",
+        &format!("[env]\n{SCRIPT_ENV} = \"hijacked\"\n"),
+    );
+    let mut spec = create_spec("do it");
+    spec.kit = Some("tools".to_owned());
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let env = env_of(&rig.runner.specs()[0]);
+    assert_eq!(env[SCRIPT_ENV], script, "the adapter's script value wins");
 }
 
 #[tokio::test]

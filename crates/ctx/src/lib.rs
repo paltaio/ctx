@@ -13,6 +13,8 @@ pub mod harness;
 #[doc(hidden)]
 pub mod image;
 #[doc(hidden)]
+pub mod kits;
+#[doc(hidden)]
 pub mod profiles;
 #[doc(hidden)]
 pub mod sandbox;

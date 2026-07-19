@@ -25,6 +25,7 @@ use crate::engine::{
     Engine, ExecSpec, NativeEnd, NativeOp, RateLimitSignal, SessionFile, TurnEnd, TurnOutcome,
     TurnParser, TurnSpec, rfc3339_utc,
 };
+use crate::kits::ResolvedKit;
 use crate::profiles;
 use crate::sandbox::ExecStream;
 use crate::server::EventHub;
@@ -294,6 +295,8 @@ pub(super) enum Start {
         /// The engine-binary pins resolved at creation, mirrored from
         /// the stored meta.
         pins: BTreeMap<String, String>,
+        /// The kit resolved at creation, mirrored from the stored meta.
+        kit: Option<ResolvedKit>,
     },
     Adopt {
         meta: SessionMeta,
@@ -519,12 +522,6 @@ struct EngineRebind {
     engine_name: String,
     model: String,
     effort: Option<String>,
-}
-
-/// The kit env layer beneath a turn exec's env; kits are not built
-/// yet, so it is always empty.
-fn kit_env() -> BTreeMap<String, String> {
-    BTreeMap::new()
 }
 
 /// Merges the embedder env layers into an exec's env, lowest first:
@@ -781,12 +778,15 @@ pub(super) async fn run(seed: SessionSeed) {
     } = seed;
     let (turn_tx, mut turn_rx) = mpsc::channel(64);
     let (meta, state, next_turn) = match &start {
-        Start::Fresh { config, pins, .. } => (
+        Start::Fresh {
+            config, pins, kit, ..
+        } => (
             SessionMeta {
                 config: config.clone(),
                 state: SessionState::Created,
                 agents: BTreeMap::new(),
                 pins: pins.clone(),
+                kit: kit.clone(),
             },
             SessionState::Created,
             0,
@@ -1529,6 +1529,7 @@ impl SessionTask {
             tools: &self.tools,
             result_schema: self.meta.config.result_schema.as_ref(),
             extra: self.meta.config.system_prompt_extra.as_deref(),
+            kit_prologue: self.kit_prologue(),
             helpers_mounted: self.manager.helpers_mounted,
         })
     }
@@ -4940,38 +4941,8 @@ impl SessionTask {
             self.write_session_files().await;
         }
         let caps = self.meta.config.caps.clone().unwrap_or_default();
-        let prologue = {
-            let Some(agent) = self.agents.get(id) else {
-                return;
-            };
-            let live = u32::try_from(
-                self.agents
-                    .values()
-                    .filter(|a| a.live() && !a.is_native())
-                    .count(),
-            )
-            .unwrap_or(u32::MAX);
-            prologue::build(&prologue::PrologueInput {
-                engines: self
-                    .meta
-                    .config
-                    .profiles
-                    .keys()
-                    .map(String::as_str)
-                    .collect(),
-                spawns_left: caps.max_total_spawns.saturating_sub(self.total_spawns),
-                live_slots_left: caps.max_live_agents.saturating_sub(live),
-                depth_left: caps.max_depth.saturating_sub(agent.depth),
-                definitions: self.meta.config.agents.as_ref(),
-                tools: &self.tools,
-                result_schema: if id == ROOT_AGENT {
-                    self.meta.config.result_schema.as_ref()
-                } else {
-                    None
-                },
-                extra: self.meta.config.system_prompt_extra.as_deref(),
-                helpers_mounted: self.manager.helpers_mounted,
-            })
+        let Some(prologue) = self.turn_prologue(id, &caps) else {
+            return;
         };
         let Some((exec, parser)) = self.prepare_turn(id, prompt, &caps, prologue) else {
             return;
@@ -5151,6 +5122,41 @@ impl SessionTask {
             .map_or_else(|| Policies::default().carry_budget, |p| p.carry_budget)
     }
 
+    /// Assembles the prologue for an agent's turn from its remaining
+    /// allowances; `None` for an unknown agent.
+    fn turn_prologue(&self, id: &str, caps: &Caps) -> Option<String> {
+        let agent = self.agents.get(id)?;
+        let live = u32::try_from(
+            self.agents
+                .values()
+                .filter(|a| a.live() && !a.is_native())
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+        Some(prologue::build(&prologue::PrologueInput {
+            engines: self
+                .meta
+                .config
+                .profiles
+                .keys()
+                .map(String::as_str)
+                .collect(),
+            spawns_left: caps.max_total_spawns.saturating_sub(self.total_spawns),
+            live_slots_left: caps.max_live_agents.saturating_sub(live),
+            depth_left: caps.max_depth.saturating_sub(agent.depth),
+            definitions: self.meta.config.agents.as_ref(),
+            tools: &self.tools,
+            result_schema: if id == ROOT_AGENT {
+                self.meta.config.result_schema.as_ref()
+            } else {
+                None
+            },
+            extra: self.meta.config.system_prompt_extra.as_deref(),
+            kit_prologue: self.kit_prologue(),
+            helpers_mounted: self.manager.helpers_mounted,
+        }))
+    }
+
     /// Builds an agent's next turn: the spec with its remaining
     /// allowances and ladder surfaces, the adapter's exec (the agent's
     /// harness token added), and the turn's parser. Counts the
@@ -5198,13 +5204,33 @@ impl SessionTask {
             merge_embedder_env(
                 env,
                 [
-                    &kit_env(),
+                    &self.kit_env(),
                     &self.profile_env(&engine_name),
                     &self.meta.config.env,
                 ],
             );
         }
         Some((exec, parser))
+    }
+
+    /// The kit env layer for a turn: the manifest snapshot resolved at
+    /// session creation. A session without a kit yields an empty layer.
+    fn kit_env(&self) -> BTreeMap<String, String> {
+        self.meta
+            .kit
+            .as_ref()
+            .map(|kit| kit.manifest.env.clone())
+            .unwrap_or_default()
+    }
+
+    /// The kit's prologue text; `None` without a kit or when the
+    /// manifest carries none.
+    fn kit_prologue(&self) -> Option<&str> {
+        self.meta
+            .kit
+            .as_ref()
+            .and_then(|kit| kit.manifest.kit.prologue.as_deref())
+            .filter(|text| !text.is_empty())
     }
 
     /// The profile env layer for a turn on the named engine, read fresh

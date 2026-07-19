@@ -28,6 +28,8 @@ pub(super) struct PrologueInput<'a> {
     pub result_schema: Option<&'a Value>,
     /// The embedder's `system_prompt_extra`, appended verbatim.
     pub extra: Option<&'a str>,
+    /// The kit's prologue text, appended after the session prologue.
+    pub kit_prologue: Option<&'a str>,
     /// Whether the daemon mounts a helpers directory at `/ctx/bin`.
     pub helpers_mounted: bool,
 }
@@ -73,6 +75,8 @@ pub(super) struct StaticPrologueInput<'a> {
     pub result_schema: Option<&'a Value>,
     /// The embedder's `system_prompt_extra`, appended verbatim.
     pub extra: Option<&'a str>,
+    /// The kit's prologue text, appended after the session prologue.
+    pub kit_prologue: Option<&'a str>,
     /// Whether the daemon mounts a helpers directory at `/ctx/bin`.
     pub helpers_mounted: bool,
 }
@@ -95,6 +99,7 @@ pub(super) fn build(input: &PrologueInput<'_>) -> String {
         push_result_contract(&mut text, schema);
     }
     push_extra(&mut text, input.extra);
+    push_extra(&mut text, input.kit_prologue);
     text
 }
 
@@ -120,6 +125,7 @@ pub(super) fn build_static(input: &StaticPrologueInput<'_>) -> String {
         text.push_str(" Only the root agent's `ctx result` is accepted.");
     }
     push_extra(&mut text, input.extra);
+    push_extra(&mut text, input.kit_prologue);
     text
 }
 

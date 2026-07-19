@@ -2036,6 +2036,7 @@ mod tests {
                 prompt: "p".into(),
                 profiles: BTreeMap::from([("claude".into(), "default".into())]),
                 env: BTreeMap::new(),
+                kit: None,
                 workspace: None,
                 caps: None,
                 policies: None,
@@ -2050,6 +2051,7 @@ mod tests {
             state: SessionState::Running,
             agents: BTreeMap::new(),
             pins: BTreeMap::new(),
+            kit: None,
         }
     }
 

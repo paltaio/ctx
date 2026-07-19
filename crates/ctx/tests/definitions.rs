@@ -486,6 +486,7 @@ async fn adoption_restores_the_definition_fields_for_later_execs() {
             ("a2".to_owned(), agent(Some("worker"))),
         ]),
         pins: BTreeMap::new(),
+        kit: None,
     };
     rig.store.create_session("s-def", &meta).unwrap();
 

@@ -4,7 +4,7 @@
 //! builders for the `ctx-fake-engine` CLI, and event-log polling.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -903,7 +903,16 @@ pub(crate) fn create_spec(prompt: &str) -> SessionCreate {
         egress: None,
         system_prompt_extra: None,
         context: None,
+        kit: None,
     }
+}
+
+/// Writes `kits/<name>/kit.toml` under the given state dir, so a
+/// create naming the kit resolves it.
+pub(crate) fn write_kit(state_dir: &Path, name: &str, manifest: &str) {
+    let dir = state_dir.join("kits").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("kit.toml"), manifest).unwrap();
 }
 
 pub(crate) fn spawn_spec(prompt: &str) -> SpawnSpec {

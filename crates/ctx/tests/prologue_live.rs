@@ -175,6 +175,7 @@ async fn the_prologue_alone_drives_ask_and_result_through_the_sandbox() {
             egress: None,
             system_prompt_extra: None,
             context: None,
+            kit: None,
         })
         .await
         .unwrap();

@@ -186,6 +186,7 @@ async fn start_severed_session(profile_map: &BTreeMap<String, String>) -> Severe
             egress: None,
             system_prompt_extra: None,
             context: None,
+            kit: None,
         })
         .await
         .unwrap();

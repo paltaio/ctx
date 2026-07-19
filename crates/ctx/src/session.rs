@@ -22,6 +22,7 @@ use tokio_util::task::TaskTracker;
 use crate::egress::{EgressMode, EgressPolicy};
 use crate::engine::{CORE_RESERVED_ENV_KEYS, Engine, reserved_env_union};
 use crate::image::cache::FetchError;
+use crate::kits::{self, KitError, ResolvedKit};
 use crate::sandbox::{SandboxError, SandboxRegistry};
 use crate::server::EventHub;
 use crate::store::{SessionMeta, Store, StoreError};
@@ -58,6 +59,14 @@ pub enum SessionError {
     RootFinished { agent: String },
     #[error("no engine {engine}")]
     UnknownEngine { engine: String },
+    #[error("no kit {name}")]
+    KitNotFound { name: String },
+    #[error("invalid kit {name}")]
+    InvalidKit {
+        name: String,
+        #[source]
+        source: KitError,
+    },
     #[error("no profile mounted for engine {engine}")]
     NoProfile { engine: String },
     #[error("session does not use engine {engine}")]
@@ -134,6 +143,7 @@ impl SessionError {
             | Self::UnknownDefinition { .. }
             | Self::PendingNotFound { .. }
             | Self::UnknownEngine { .. }
+            | Self::KitNotFound { .. }
             | Self::Store(StoreError::NotFound { .. }) => ErrorCode::NotFound,
             Self::NoProfile { .. }
             | Self::NoModel { .. }
@@ -162,6 +172,7 @@ impl SessionError {
             | Self::ToolsUnsupported { .. }
             | Self::ResultInvalid { .. }
             | Self::EngineNotInSession { .. }
+            | Self::InvalidKit { .. }
             | Self::Store(StoreError::InvalidName { .. }) => ErrorCode::Invalid,
             Self::ResultSubmitted => ErrorCode::Stale,
             Self::BinaryFetch(e) => e.wire_code(),
@@ -492,6 +503,7 @@ impl SessionManager {
                 });
             }
         }
+        let kit = self.resolve_kit(spec.kit.as_deref()).await?;
         let engine = self.resolve_engine(&spec.engine, &spec)?;
         let model = self.resolve_model(&spec.engine, spec.model.as_deref())?;
         let engine_name = spec.engine.clone();
@@ -515,6 +527,7 @@ impl SessionManager {
                 state: SessionState::Created,
                 agents: BTreeMap::new(),
                 pins: pins.clone(),
+                kit: kit.clone(),
             };
             let store = Arc::clone(&self.store);
             let candidate = sid.clone();
@@ -528,7 +541,7 @@ impl SessionManager {
         // turn can provision a sandbox; creation blocks on the fetch,
         // with progress on the session's stream.
         if let Err(e) = self.ensure_binaries(&sid, &pins).await {
-            self.fail_created(&sid, &spec, &pins, &e).await;
+            self.fail_created(&sid, &spec, &pins, kit, &e).await;
             return Err(e);
         }
         let profile_engines = self.profile_engines(spec.profiles.keys());
@@ -540,6 +553,7 @@ impl SessionManager {
                 engine,
                 model,
                 pins,
+                kit,
             },
             profile_engines,
             store: Arc::clone(&self.store),
@@ -555,6 +569,30 @@ impl SessionManager {
         self.tasks.spawn(task::run(seed));
         tracing::info!(sid, engine = engine_name, "session task started");
         Ok(sid)
+    }
+
+    /// Resolves the named kit's manifest for a create; `None` when the
+    /// spec names none. An unknown kit fails `not_found`; a manifest
+    /// that cannot be parsed or validated fails the create.
+    async fn resolve_kit(&self, name: Option<&str>) -> Result<Option<ResolvedKit>, SessionError> {
+        let Some(name) = name else {
+            return Ok(None);
+        };
+        let state_dir = self.config.state_dir.clone();
+        let owned = name.to_owned();
+        let resolved = tokio::task::spawn_blocking(move || kits::resolve(&state_dir, &owned))
+            .await
+            .map_err(|_| SessionError::Internal {
+                detail: "kit resolution task failed".to_owned(),
+            })?;
+        match resolved {
+            Ok(kit) => Ok(Some(kit)),
+            Err(KitError::NotFound { name }) => Err(SessionError::KitNotFound { name }),
+            Err(e) => Err(SessionError::InvalidKit {
+                name: name.to_owned(),
+                source: e,
+            }),
+        }
     }
 
     /// Blocks until every pinned binary is in the host cache, through
@@ -584,6 +622,7 @@ impl SessionManager {
         sid: &str,
         spec: &SessionCreate,
         pins: &BTreeMap<String, String>,
+        kit: Option<ResolvedKit>,
         error: &SessionError,
     ) {
         let event = Event::SessionState(SessionStateChange {
@@ -595,6 +634,7 @@ impl SessionManager {
             state: SessionState::Failed,
             agents: BTreeMap::new(),
             pins: pins.clone(),
+            kit,
         };
         let store = Arc::clone(&self.store);
         let owned = sid.to_owned();

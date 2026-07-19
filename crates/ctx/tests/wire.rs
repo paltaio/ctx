@@ -158,6 +158,7 @@ fn full_session_create() -> Request {
         egress: None,
         system_prompt_extra: None,
         context: None,
+        kit: Some("tools".into()),
     }))
 }
 
@@ -174,6 +175,7 @@ fn session_create_frame_shape() {
                 "effort":"high",
                 "prompt":"do the thing",
                 "profiles":{"claude":"default","codex":"work"},
+                "kit":"tools",
                 "caps":{
                     "max_depth":3,
                     "max_live_agents":5,

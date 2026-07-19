@@ -940,6 +940,7 @@ async fn adoption_restores_engine_marks_and_the_bridge_slices_from_them() {
             },
         )]),
         pins: BTreeMap::new(),
+        kit: None,
     };
     rig.store.create_session("s-marks", &meta).unwrap();
     // The stored log: one turn on beta, then one on alpha, each engine's
@@ -1060,6 +1061,7 @@ async fn an_adopted_agent_starts_dirty_so_a_due_bridge_still_delivers() {
             },
         )]),
         pins: BTreeMap::new(),
+        kit: None,
     };
     rig.store.create_session("s-dirty", &meta).unwrap();
     // The stored log: one turn on alpha, then a beta interim turn past

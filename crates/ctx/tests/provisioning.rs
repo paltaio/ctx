@@ -238,6 +238,7 @@ async fn the_state_label_is_a_digest_of_the_sandbox_config() {
         state: SessionState::Created,
         agents: BTreeMap::new(),
         pins: BTreeMap::new(),
+        kit: None,
     };
 
     let with_driver = Arc::new(FakeDriver::new());
@@ -298,6 +299,7 @@ async fn a_bad_helpers_dir_fails_provisioning_naming_the_path() {
                     state: SessionState::Created,
                     agents: BTreeMap::new(),
                     pins: BTreeMap::new(),
+                    kit: None,
                 },
             )
             .unwrap();

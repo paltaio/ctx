@@ -539,10 +539,12 @@ fn session_creation_pre_creates_the_shadow_target_dirs() {
             egress: None,
             system_prompt_extra: None,
             context: None,
+            kit: None,
         },
         state: SessionState::Created,
         agents: BTreeMap::new(),
         pins: BTreeMap::new(),
+        kit: None,
     };
     store.create_session("s1", &meta).unwrap();
 

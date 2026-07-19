@@ -185,6 +185,7 @@ impl Keepalive {
             egress: None,
             system_prompt_extra: None,
             context: None,
+            kit: None,
         };
         let sess = self
             .ctx

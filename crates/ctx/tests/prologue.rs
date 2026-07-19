@@ -18,7 +18,7 @@ use serde_json::json;
 mod common_fake;
 use common_fake::{
     EXIT_OK, Rig, ScriptEngine, create_spec, final_line, lines, rig, rig_with, sleep_line,
-    slow_turn, spawn_spec, wait_state,
+    slow_turn, spawn_spec, wait_state, write_kit,
 };
 
 /// Waits until the engine has been asked to run `n` turns, then returns
@@ -200,6 +200,36 @@ async fn system_prompt_extra_lands_verbatim_at_the_end() {
     assert!(
         prologue.ends_with("EMBEDDER EXTRA: always answer in French."),
         "the extra closes the prologue verbatim: {prologue}"
+    );
+}
+
+#[tokio::test]
+async fn a_kit_prologue_is_appended_after_the_session_prologue() {
+    let rig = rig(&[lines(&[final_line("done"), EXIT_OK.to_owned()])]);
+    write_kit(
+        rig.state_dir(),
+        "tools",
+        "[kit]\nprologue = \"KIT RULES: prefer the bundled skills.\"\n",
+    );
+    let mut spec = create_spec("kitted");
+    spec.system_prompt_extra = Some("EMBEDDER EXTRA: always answer in French.".to_owned());
+    spec.kit = Some("tools".to_owned());
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let specs = rig.engine.specs();
+    let prologue = specs[0].prologue.as_deref().unwrap();
+    assert!(
+        prologue.ends_with("KIT RULES: prefer the bundled skills."),
+        "the kit prologue closes the text: {prologue}"
+    );
+    let extra_at = prologue
+        .find("EMBEDDER EXTRA")
+        .expect("the session extra is still present");
+    let kit_at = prologue.find("KIT RULES").unwrap();
+    assert!(
+        extra_at < kit_at,
+        "the kit prologue follows the session prologue: {prologue}"
     );
 }
 

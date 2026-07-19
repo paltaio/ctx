@@ -710,6 +710,7 @@ async fn adoption_orphans_surviving_open_native_nodes() {
             ),
         ]),
         pins: BTreeMap::new(),
+        kit: None,
     };
     store.create_session("s-nat", &meta).unwrap();
 

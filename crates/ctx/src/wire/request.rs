@@ -72,6 +72,11 @@ pub struct SessionCreate {
     /// session meta and never appear on a response.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// The kit the session uses; its manifest is resolved at create,
+    /// an unknown name failing `not_found`, and the resolved snapshot
+    /// rides the session meta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kit: Option<String>,
     /// Host directory mounted at `/workspace` in place of the
     /// session-owned workspace. Must be an absolute path to an existing
     /// directory; it is never created.

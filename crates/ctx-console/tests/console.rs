@@ -375,10 +375,12 @@ fn running_meta() -> SessionMeta {
             egress: None,
             system_prompt_extra: None,
             context: None,
+            kit: None,
         },
         state: SessionState::Running,
         agents: BTreeMap::new(),
         pins: BTreeMap::new(),
+        kit: None,
     }
 }
 

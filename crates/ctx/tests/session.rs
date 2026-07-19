@@ -35,6 +35,7 @@ mod common_fake;
 use common_fake::{
     EXIT_OK, Rig, ScriptEngine, create_spec, decode, final_line, lines, rate_limit_line,
     session_line, sleep_line, spawn_spec, text_line, unix_now, usage_line, wait_state, wait_until,
+    write_kit,
 };
 #[path = "common/helper.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
@@ -2640,4 +2641,61 @@ async fn a_form_notify_and_multi_wait_turn_persists_the_golden_stream() {
         "one turn per agent; no delivery turn follows the consumed notices"
     );
     assert_eq!(rig.engine.specs().len(), 3);
+}
+
+#[tokio::test]
+async fn create_with_an_unknown_kit_fails_not_found() {
+    let rig = rig(&[]);
+    let mut spec = create_spec("kitted");
+    spec.kit = Some("ghost".to_owned());
+
+    let err = rig.manager.create_session(spec).await.unwrap_err();
+    assert!(
+        matches!(&err, SessionError::KitNotFound { name } if name == "ghost"),
+        "got {err:?}"
+    );
+    assert!(
+        rig.store.list_sessions().unwrap().sessions.is_empty(),
+        "no session record survives the failed create"
+    );
+}
+
+#[tokio::test]
+async fn create_with_a_broken_kit_manifest_fails_with_the_kit_error() {
+    let rig = rig(&[]);
+    write_kit(
+        rig.state_dir(),
+        "tools",
+        "[[mcp]]\nname = \"c7\"\ntransport = \"stdio\"\n",
+    );
+    let mut spec = create_spec("kitted");
+    spec.kit = Some("tools".to_owned());
+
+    let err = rig.manager.create_session(spec).await.unwrap_err();
+    assert!(
+        matches!(&err, SessionError::InvalidKit { name, .. } if name == "tools"),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_created_session_records_the_resolved_kit_in_its_meta() {
+    let rig = rig(&[lines(&[final_line("done"), EXIT_OK.to_owned()])]);
+    write_kit(
+        rig.state_dir(),
+        "tools",
+        "[kit]\nprologue = \"KIT RULES\"\n\n[env]\nAPP_KIT = \"k\"\n",
+    );
+    let mut spec = create_spec("kitted");
+    spec.kit = Some("tools".to_owned());
+
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let meta = rig.store.read_meta(&sid).unwrap();
+    assert_eq!(meta.config.kit.as_deref(), Some("tools"));
+    let kit = meta.kit.expect("the resolved kit rides the meta");
+    assert_eq!(kit.name, "tools");
+    assert_eq!(kit.manifest.kit.prologue.as_deref(), Some("KIT RULES"));
+    assert_eq!(kit.manifest.env["APP_KIT"], "k");
 }

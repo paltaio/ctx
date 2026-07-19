@@ -147,10 +147,12 @@ fn meta(state: SessionState) -> SessionMeta {
             egress: None,
             system_prompt_extra: None,
             context: None,
+            kit: None,
         },
         state,
         agents: BTreeMap::new(),
         pins: BTreeMap::from([("claude".into(), "2.1.201".into())]),
+        kit: None,
     }
 }
 
@@ -1626,6 +1628,7 @@ async fn send_resumes_an_orphaned_session_and_rebinds_its_sockets() {
             },
         )]),
         pins: BTreeMap::new(),
+        kit: None,
     };
     d.ctx.store().create_session("s-orph", &meta).unwrap();
     *d.driver.listing.lock().unwrap() = vec![SandboxInfo {
@@ -1772,6 +1775,7 @@ async fn tool_register_adopts_a_stored_session() {
             },
         )]),
         pins: BTreeMap::new(),
+        kit: None,
     };
     d.ctx.store().create_session("s-reg", &meta).unwrap();
     *d.driver.listing.lock().unwrap() = vec![SandboxInfo {
@@ -1848,6 +1852,7 @@ async fn adoption_never_binds_another_deployments_container() {
             },
         )]),
         pins: BTreeMap::new(),
+        kit: None,
     };
     d.ctx.store().create_session("s-shared", &meta).unwrap();
     *d.driver.listing.lock().unwrap() = vec![SandboxInfo {
@@ -3338,4 +3343,45 @@ async fn set_profile_while_running_applies_at_the_turn_boundary() {
         d.ctx.store().read_meta(&sid).unwrap().config.profiles["fake"],
         "acct2"
     );
+}
+
+#[tokio::test]
+async fn session_create_resolves_its_kit_and_rejects_an_unknown_one() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    let create = |kit: &str| {
+        Request::SessionCreate(Box::new(SessionSpec {
+            engine: "fake".into(),
+            model: Some("fake-1".into()),
+            prompt: "do the thing".into(),
+            profiles: BTreeMap::from([("fake".into(), "default".into())]),
+            kit: Some(kit.into()),
+            ..SessionSpec::default()
+        }))
+    };
+    send_req(&mut client, "c1", &create("ghost")).await;
+    let res = next_res(&mut client).await;
+    assert_eq!(error_code(&res), ErrorCode::NotFound);
+
+    let kit_dir = d.dir.path().join("state/kits/tools");
+    std::fs::create_dir_all(&kit_dir).unwrap();
+    std::fs::write(
+        kit_dir.join("kit.toml"),
+        "[kit]\nprologue = \"KIT RULES\"\n",
+    )
+    .unwrap();
+    send_req(&mut client, "c2", &create("tools")).await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "create failed: {res:?}");
+    let sid = res.data.unwrap()["session"].as_str().unwrap().to_owned();
+
+    let meta_path = d.dir.path().join(format!("state/sessions/{sid}/meta.json"));
+    let meta: SessionMeta =
+        serde_json::from_str(&std::fs::read_to_string(meta_path).unwrap()).unwrap();
+    assert_eq!(meta.config.kit.as_deref(), Some("tools"));
+    let kit = meta.kit.expect("the resolved kit rides the meta");
+    assert_eq!(kit.name, "tools");
+    assert_eq!(kit.manifest.kit.prologue.as_deref(), Some("KIT RULES"));
 }

@@ -63,6 +63,7 @@ fn stored_meta(state: SessionState, engine_session: Option<&str>) -> SessionMeta
             },
         )]),
         pins: BTreeMap::new(),
+        kit: None,
     }
 }
 

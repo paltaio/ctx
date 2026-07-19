@@ -1,0 +1,242 @@
+//! Kits: named, engine-agnostic capability bundles under the state
+//! directory, each a `kits/<name>/` directory carrying a `kit.toml`
+//! manifest and one directory per skill under `skills/`. A session
+//! names at most one kit at create; the manifest is resolved there and
+//! snapshotted into the session meta, so the layers a session runs
+//! under never shift when the kit directory is edited.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::profiles::valid_profile_name;
+
+/// The kits root under the state directory, sibling of `profiles/`.
+const KITS_DIR: &str = "kits";
+
+/// The manifest file inside a kit directory.
+const MANIFEST_FILE: &str = "kit.toml";
+
+/// The skills root inside a kit directory.
+const SKILLS_DIR: &str = "skills";
+
+/// A failure in a kit operation.
+#[derive(Debug, thiserror::Error)]
+pub enum KitError {
+    #[error("invalid name {name:?}")]
+    InvalidName { name: String },
+    #[error("no kit {name}")]
+    NotFound { name: String },
+    #[error("io error at {}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("invalid toml in {}", path.display())]
+    Toml {
+        path: PathBuf,
+        #[source]
+        source: Box<toml::de::Error>,
+    },
+    #[error("invalid manifest in {}: {detail}", path.display())]
+    Manifest { path: PathBuf, detail: String },
+}
+
+/// A parsed `kit.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KitManifest {
+    #[serde(default)]
+    pub kit: KitSection,
+    /// Literal env values, the lowest-precedence turn-env layer: every
+    /// other layer, ctx-owned keys included, outranks it by merge
+    /// order, so a reserved key here is simply overridden, never an
+    /// error.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub skills: Vec<KitSkill>,
+    #[serde(default)]
+    pub mcp: Vec<McpServer>,
+}
+
+/// The `[kit]` section.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KitSection {
+    /// Extra prologue text, appended after the session prologue.
+    #[serde(default)]
+    pub prologue: Option<String>,
+}
+
+/// One `[[skills]]` entry: a skill directory the kit ships.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KitSkill {
+    /// The directory name under the kit's `skills/`.
+    pub name: String,
+    /// The engines the skill materializes for; omitted means every
+    /// engine that supports skills.
+    #[serde(default)]
+    pub engines: Option<Vec<String>>,
+}
+
+/// One `[[mcp]]` entry: an MCP server the kit declares.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServer {
+    pub name: String,
+    pub transport: McpTransport,
+    /// The server process to run; stdio only.
+    #[serde(default)]
+    pub command: Option<String>,
+    /// Arguments for `command`; stdio only.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// The server process env, literal values; stdio only.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// The server endpoint; http only.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Request headers, literal values; http only.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// Hosts the server needs the session egress policy to admit.
+    #[serde(default)]
+    pub egress: Vec<String>,
+}
+
+/// How an MCP server is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpTransport {
+    Stdio,
+    Http,
+}
+
+/// A kit resolved at session creation: its name and manifest snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedKit {
+    pub name: String,
+    pub manifest: KitManifest,
+}
+
+/// The named kit's directory under the state directory.
+///
+/// # Errors
+///
+/// Returns [`KitError::InvalidName`] when the name violates the
+/// profile-name grammar.
+pub fn kit_dir(state_dir: &Path, name: &str) -> Result<PathBuf, KitError> {
+    if !valid_profile_name(name) {
+        return Err(KitError::InvalidName {
+            name: name.to_owned(),
+        });
+    }
+    Ok(state_dir.join(KITS_DIR).join(name))
+}
+
+/// Reads and validates the named kit's manifest.
+///
+/// # Errors
+///
+/// Returns [`KitError::NotFound`] when no kit directory exists, and an
+/// error for an invalid name, an unreadable or unparsable manifest, or
+/// a manifest violating the schema.
+pub fn resolve(state_dir: &Path, name: &str) -> Result<ResolvedKit, KitError> {
+    let dir = kit_dir(state_dir, name)?;
+    if !dir.is_dir() {
+        return Err(KitError::NotFound {
+            name: name.to_owned(),
+        });
+    }
+    let path = dir.join(MANIFEST_FILE);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(KitError::Manifest {
+                path,
+                detail: "kit.toml is missing".to_owned(),
+            });
+        }
+        Err(e) => return Err(KitError::Io { path, source: e }),
+    };
+    let manifest: KitManifest = toml::from_str(&text).map_err(|e| KitError::Toml {
+        path: path.clone(),
+        source: Box::new(e),
+    })?;
+    validate(&dir, &path, &manifest)?;
+    Ok(ResolvedKit {
+        name: name.to_owned(),
+        manifest,
+    })
+}
+
+/// Checks what the schema alone cannot: skill and MCP server names are
+/// unique, skill names resolve to directories under the kit's
+/// `skills/`, and each MCP server carries only the fields of its
+/// transport.
+fn validate(dir: &Path, path: &Path, manifest: &KitManifest) -> Result<(), KitError> {
+    let invalid = |detail: String| {
+        Err(KitError::Manifest {
+            path: path.to_owned(),
+            detail,
+        })
+    };
+    let mut skill_names = BTreeSet::new();
+    for skill in &manifest.skills {
+        let name = &skill.name;
+        if !valid_profile_name(name) {
+            return invalid(format!("skill name {name:?} is invalid"));
+        }
+        if !skill_names.insert(name) {
+            return invalid(format!("duplicate skill {name:?}"));
+        }
+        if !dir.join(SKILLS_DIR).join(name).is_dir() {
+            return invalid(format!("skill {name:?} has no skills/{name} directory"));
+        }
+    }
+    let mut server_names = BTreeSet::new();
+    for server in &manifest.mcp {
+        let name = &server.name;
+        if !valid_profile_name(name) {
+            return invalid(format!("mcp server name {name:?} is invalid"));
+        }
+        if !server_names.insert(name) {
+            return invalid(format!("duplicate mcp server {name:?}"));
+        }
+        match server.transport {
+            McpTransport::Stdio => {
+                if server.command.is_none() {
+                    return invalid(format!("mcp server {name}: stdio requires command"));
+                }
+                if server.url.is_some() {
+                    return invalid(format!("mcp server {name}: url is http-only"));
+                }
+                if !server.headers.is_empty() {
+                    return invalid(format!("mcp server {name}: headers is http-only"));
+                }
+            }
+            McpTransport::Http => {
+                if server.url.is_none() {
+                    return invalid(format!("mcp server {name}: http requires url"));
+                }
+                if server.command.is_some() {
+                    return invalid(format!("mcp server {name}: command is stdio-only"));
+                }
+                if !server.args.is_empty() {
+                    return invalid(format!("mcp server {name}: args is stdio-only"));
+                }
+                if !server.env.is_empty() {
+                    return invalid(format!("mcp server {name}: env is stdio-only"));
+                }
+            }
+        }
+    }
+    Ok(())
+}

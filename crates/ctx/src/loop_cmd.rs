@@ -549,6 +549,7 @@ fn session_spec(plan: &Plan, handoff: Option<&str>) -> SessionSpec {
         egress: None,
         system_prompt_extra: None,
         context: None,
+        kit: None,
     }
 }
 

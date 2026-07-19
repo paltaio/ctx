@@ -11,6 +11,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
+use crate::kits::ResolvedKit;
 use crate::sandbox::grant_to_sandbox_user;
 use crate::wire::{AgentStatus, Event, EventFrame, SessionCreate, SessionState};
 
@@ -76,6 +77,10 @@ pub struct SessionMeta {
     /// creates.
     #[serde(default)]
     pub pins: BTreeMap<String, String>,
+    /// The kit resolved at session creation: its manifest snapshot,
+    /// which the session reads for its whole life.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kit: Option<ResolvedKit>,
 }
 
 /// One agent's row in the meta projection, keyed by agent id.

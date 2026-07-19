@@ -29,10 +29,12 @@ fn meta() -> SessionMeta {
             egress: None,
             system_prompt_extra: None,
             context: None,
+            kit: None,
         },
         state: SessionState::Created,
         agents: BTreeMap::new(),
         pins: BTreeMap::from([("claude".into(), "2.1.201".into())]),
+        kit: None,
     }
 }
 

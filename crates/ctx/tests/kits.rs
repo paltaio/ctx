@@ -1,0 +1,282 @@
+//! Kit manifest parsing and validation: the `kit.toml` schema, its
+//! defaults, and the precise rejection of manifests that violate it.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "tests unwrap and panic on failure"
+)]
+
+use std::fs;
+use std::path::Path;
+
+use ctx::kits::{self, KitError, McpTransport};
+use tempfile::TempDir;
+
+/// Writes `kits/<name>/kit.toml` with the given manifest text, plus one
+/// `skills/<skill>/` directory per listed skill.
+fn write_kit(state_dir: &Path, name: &str, manifest: &str, skills: &[&str]) {
+    let dir = state_dir.join("kits").join(name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("kit.toml"), manifest).unwrap();
+    for skill in skills {
+        fs::create_dir_all(dir.join("skills").join(skill)).unwrap();
+    }
+}
+
+/// Resolves a kit named `tools` carrying the given manifest, expecting a
+/// manifest rejection, and returns the error's detail text.
+fn manifest_error(manifest: &str, skills: &[&str]) -> String {
+    let tmp = TempDir::new().unwrap();
+    write_kit(tmp.path(), "tools", manifest, skills);
+    match kits::resolve(tmp.path(), "tools") {
+        Err(KitError::Manifest { detail, .. }) => detail,
+        other => panic!("expected a manifest error, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_full_manifest_parses_with_every_section() {
+    let tmp = TempDir::new().unwrap();
+    write_kit(
+        tmp.path(),
+        "tools",
+        r#"
+[kit]
+prologue = "Use the mounted skills."
+
+[env]
+APP_KIT = "k"
+
+[[skills]]
+name = "react"
+engines = ["claude"]
+
+[[skills]]
+name = "sql"
+
+[[mcp]]
+name = "context7"
+transport = "stdio"
+command = "npx"
+args = ["-y", "@upstash/context7-mcp"]
+env = { API_KEY = "secret" }
+egress = ["mcp.context7.com"]
+
+[[mcp]]
+name = "exa"
+transport = "http"
+url = "https://mcp.exa.ai/mcp"
+headers = { Authorization = "Bearer token" }
+egress = ["mcp.exa.ai"]
+"#,
+        &["react", "sql"],
+    );
+
+    let kit = kits::resolve(tmp.path(), "tools").unwrap();
+    assert_eq!(kit.name, "tools");
+    let manifest = &kit.manifest;
+    assert_eq!(
+        manifest.kit.prologue.as_deref(),
+        Some("Use the mounted skills.")
+    );
+    assert_eq!(manifest.env["APP_KIT"], "k");
+    assert_eq!(manifest.skills.len(), 2);
+    assert_eq!(manifest.skills[0].name, "react");
+    assert_eq!(manifest.skills[0].engines, Some(vec!["claude".to_owned()]));
+    assert_eq!(manifest.skills[1].name, "sql");
+    assert_eq!(manifest.skills[1].engines, None);
+    let stdio = &manifest.mcp[0];
+    assert_eq!(stdio.name, "context7");
+    assert_eq!(stdio.transport, McpTransport::Stdio);
+    assert_eq!(stdio.command.as_deref(), Some("npx"));
+    assert_eq!(stdio.args, vec!["-y", "@upstash/context7-mcp"]);
+    assert_eq!(stdio.env["API_KEY"], "secret");
+    assert_eq!(stdio.egress, vec!["mcp.context7.com"]);
+    let http = &manifest.mcp[1];
+    assert_eq!(http.name, "exa");
+    assert_eq!(http.transport, McpTransport::Http);
+    assert_eq!(http.url.as_deref(), Some("https://mcp.exa.ai/mcp"));
+    assert_eq!(http.headers["Authorization"], "Bearer token");
+    assert_eq!(http.egress, vec!["mcp.exa.ai"]);
+}
+
+#[test]
+fn absent_sections_default_empty() {
+    let tmp = TempDir::new().unwrap();
+    write_kit(tmp.path(), "bare", "", &[]);
+
+    let kit = kits::resolve(tmp.path(), "bare").unwrap();
+    assert_eq!(kit.manifest.kit.prologue, None);
+    assert!(kit.manifest.env.is_empty());
+    assert!(kit.manifest.skills.is_empty());
+    assert!(kit.manifest.mcp.is_empty());
+}
+
+#[test]
+fn an_unknown_kit_is_not_found() {
+    let tmp = TempDir::new().unwrap();
+    let err = kits::resolve(tmp.path(), "ghost").unwrap_err();
+    assert!(matches!(err, KitError::NotFound { name } if name == "ghost"));
+}
+
+#[test]
+fn a_name_violating_the_grammar_is_invalid() {
+    let tmp = TempDir::new().unwrap();
+    for name in ["", ".", "..", "a/b", "a\\b"] {
+        let err = kits::resolve(tmp.path(), name).unwrap_err();
+        assert!(
+            matches!(err, KitError::InvalidName { .. }),
+            "{name:?} should be invalid, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn a_kit_directory_without_a_manifest_is_rejected() {
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("kits/tools")).unwrap();
+    let err = kits::resolve(tmp.path(), "tools").unwrap_err();
+    assert!(
+        matches!(&err, KitError::Manifest { detail, .. } if detail == "kit.toml is missing"),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn an_unknown_transport_is_rejected() {
+    let tmp = TempDir::new().unwrap();
+    write_kit(
+        tmp.path(),
+        "tools",
+        "[[mcp]]\nname = \"x\"\ntransport = \"tcp\"\ncommand = \"x\"\n",
+        &[],
+    );
+    let err = kits::resolve(tmp.path(), "tools").unwrap_err();
+    assert!(matches!(err, KitError::Toml { .. }), "got {err:?}");
+}
+
+#[test]
+fn a_non_string_env_value_is_rejected() {
+    let tmp = TempDir::new().unwrap();
+    write_kit(tmp.path(), "tools", "[env]\nPORT = 8080\n", &[]);
+    let err = kits::resolve(tmp.path(), "tools").unwrap_err();
+    assert!(matches!(err, KitError::Toml { .. }), "got {err:?}");
+}
+
+#[test]
+fn an_unknown_manifest_key_is_rejected() {
+    let tmp = TempDir::new().unwrap();
+    write_kit(tmp.path(), "tools", "[kit]\nprolog = \"typo\"\n", &[]);
+    let err = kits::resolve(tmp.path(), "tools").unwrap_err();
+    assert!(matches!(err, KitError::Toml { .. }), "got {err:?}");
+}
+
+#[test]
+fn a_stdio_server_missing_its_command_is_rejected() {
+    let detail = manifest_error("[[mcp]]\nname = \"c7\"\ntransport = \"stdio\"\n", &[]);
+    assert_eq!(detail, "mcp server c7: stdio requires command");
+}
+
+#[test]
+fn a_stdio_server_with_http_fields_is_rejected() {
+    let detail = manifest_error(
+        "[[mcp]]\nname = \"c7\"\ntransport = \"stdio\"\ncommand = \"npx\"\nurl = \"https://x\"\n",
+        &[],
+    );
+    assert_eq!(detail, "mcp server c7: url is http-only");
+
+    let detail = manifest_error(
+        "[[mcp]]\nname = \"c7\"\ntransport = \"stdio\"\ncommand = \"npx\"\nheaders = { A = \"b\" }\n",
+        &[],
+    );
+    assert_eq!(detail, "mcp server c7: headers is http-only");
+}
+
+#[test]
+fn an_http_server_missing_its_url_is_rejected() {
+    let detail = manifest_error("[[mcp]]\nname = \"exa\"\ntransport = \"http\"\n", &[]);
+    assert_eq!(detail, "mcp server exa: http requires url");
+}
+
+#[test]
+fn an_http_server_with_stdio_fields_is_rejected() {
+    let head = "[[mcp]]\nname = \"exa\"\ntransport = \"http\"\nurl = \"https://x\"\n";
+    for (field, line) in [
+        ("command", "command = \"npx\"\n"),
+        ("args", "args = [\"-y\"]\n"),
+        ("env", "env = { A = \"b\" }\n"),
+    ] {
+        let detail = manifest_error(&format!("{head}{line}"), &[]);
+        assert_eq!(detail, format!("mcp server exa: {field} is stdio-only"));
+    }
+}
+
+#[test]
+fn a_bad_mcp_server_name_is_rejected() {
+    let detail = manifest_error(
+        "[[mcp]]\nname = \"a/b\"\ntransport = \"http\"\nurl = \"https://x\"\n",
+        &[],
+    );
+    assert_eq!(detail, "mcp server name \"a/b\" is invalid");
+}
+
+#[test]
+fn a_bad_skill_name_is_rejected() {
+    let detail = manifest_error("[[skills]]\nname = \"../escape\"\n", &[]);
+    assert_eq!(detail, "skill name \"../escape\" is invalid");
+}
+
+#[test]
+fn a_duplicate_skill_name_is_rejected() {
+    let detail = manifest_error(
+        "[[skills]]\nname = \"react\"\n\n[[skills]]\nname = \"react\"\n",
+        &["react"],
+    );
+    assert_eq!(detail, "duplicate skill \"react\"");
+}
+
+#[test]
+fn a_duplicate_mcp_server_name_is_rejected() {
+    let detail = manifest_error(
+        "[[mcp]]\nname = \"exa\"\ntransport = \"http\"\nurl = \"https://x\"\n\n[[mcp]]\nname = \"exa\"\ntransport = \"http\"\nurl = \"https://y\"\n",
+        &[],
+    );
+    assert_eq!(detail, "duplicate mcp server \"exa\"");
+}
+
+#[test]
+fn a_skill_without_a_directory_is_rejected() {
+    let detail = manifest_error("[[skills]]\nname = \"react\"\n", &[]);
+    assert_eq!(detail, "skill \"react\" has no skills/react directory");
+}
+
+#[test]
+fn a_resolved_kit_round_trips_through_json() {
+    let tmp = TempDir::new().unwrap();
+    write_kit(
+        tmp.path(),
+        "tools",
+        "[kit]\nprologue = \"p\"\n\n[env]\nA = \"1\"\n\n[[mcp]]\nname = \"exa\"\ntransport = \"http\"\nurl = \"https://x\"\n",
+        &[],
+    );
+    let kit = kits::resolve(tmp.path(), "tools").unwrap();
+    let json = serde_json::to_string(&kit).unwrap();
+    let parsed: kits::ResolvedKit = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed, kit);
+}
+
+/// A kit env map is filesystem-authored and lowest-precedence, so a
+/// reserved key parses; the merge order, not validation, outranks it.
+#[test]
+fn a_reserved_key_in_kit_env_parses() {
+    let tmp = TempDir::new().unwrap();
+    write_kit(
+        tmp.path(),
+        "tools",
+        "[env]\nHTTP_PROXY = \"http://x\"\n",
+        &[],
+    );
+    let kit = kits::resolve(tmp.path(), "tools").unwrap();
+    assert_eq!(kit.manifest.env["HTTP_PROXY"], "http://x");
+}

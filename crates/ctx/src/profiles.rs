@@ -536,10 +536,15 @@ fn engine_state_mount(engine: &str) -> String {
     format!("/ctx/engine/{engine}")
 }
 
+/// Whether a name fits the profile-name grammar, which kit names share:
+/// a safe single path component that cannot alias a profile's sibling
+/// env file.
+pub(crate) fn valid_profile_name(name: &str) -> bool {
+    valid_name(name) && !name.ends_with(ENV_FILE_SUFFIX)
+}
+
 fn check_name(name: &str) -> Result<(), ProfileError> {
-    // A name ending in the env-file suffix would alias another
-    // profile's sibling env file.
-    if !valid_name(name) || name.ends_with(ENV_FILE_SUFFIX) {
+    if !valid_profile_name(name) {
         return Err(ProfileError::InvalidName {
             name: name.to_owned(),
         });

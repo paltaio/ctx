@@ -152,10 +152,12 @@ fn session_meta(
             egress: None,
             system_prompt_extra: None,
             context: None,
+            kit: None,
         },
         state: SessionState::Created,
         agents: BTreeMap::new(),
         pins: engine.pins(),
+        kit: None,
     }
 }
 
