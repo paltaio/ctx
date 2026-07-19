@@ -135,6 +135,7 @@ fn path_escaping_components_are_rejected() {
                 None,
                 &BTreeMap::new(),
                 &BTreeMap::new(),
+                None,
                 None
             )
             .unwrap_err(),
@@ -142,8 +143,16 @@ fn path_escaping_components_are_rejected() {
         ));
         let profiles = BTreeMap::from([(bad.to_owned(), "default".to_owned())]);
         assert!(matches!(
-            profiles::session_mounts(tmp.path(), "s1", None, &profiles, &BTreeMap::new(), None)
-                .unwrap_err(),
+            profiles::session_mounts(
+                tmp.path(),
+                "s1",
+                None,
+                &profiles,
+                &BTreeMap::new(),
+                None,
+                None
+            )
+            .unwrap_err(),
             ProfileError::InvalidName { .. }
         ));
     }
@@ -154,7 +163,8 @@ fn session_mounts_bind_workspace_socket_profile_and_engine_state() {
     let state = Path::new("/state");
     let profiles = BTreeMap::from([("claude".to_owned(), "default".to_owned())]);
     let mounts =
-        profiles::session_mounts(state, "s1", None, &profiles, &BTreeMap::new(), None).unwrap();
+        profiles::session_mounts(state, "s1", None, &profiles, &BTreeMap::new(), None, None)
+            .unwrap();
 
     let rw = |host: &str, container: &str| BindMount {
         host: PathBuf::from(host),
@@ -177,7 +187,7 @@ fn a_pinned_engine_gains_a_read_only_engine_bin_mount() {
     let state = Path::new("/state");
     let profiles = BTreeMap::from([("claude".to_owned(), "default".to_owned())]);
     let pins = BTreeMap::from([("claude".to_owned(), "2.1.201".to_owned())]);
-    let mounts = profiles::session_mounts(state, "s1", None, &profiles, &pins, None).unwrap();
+    let mounts = profiles::session_mounts(state, "s1", None, &profiles, &pins, None, None).unwrap();
 
     assert_eq!(
         mounts.last().unwrap(),
@@ -200,6 +210,7 @@ fn a_helpers_dir_gains_a_read_only_ctx_bin_mount() {
         None,
         &profiles,
         &BTreeMap::new(),
+        None,
         Some(helpers),
     )
     .unwrap();
@@ -215,11 +226,55 @@ fn a_helpers_dir_gains_a_read_only_ctx_bin_mount() {
 }
 
 #[test]
+fn a_kit_gains_a_read_write_memory_mount() {
+    let state = Path::new("/state");
+    let profiles = BTreeMap::from([("claude".to_owned(), "default".to_owned())]);
+    let mounts = profiles::session_mounts(
+        state,
+        "s1",
+        None,
+        &profiles,
+        &BTreeMap::new(),
+        Some("notes"),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(
+        mounts.last().unwrap(),
+        &BindMount {
+            host: PathBuf::from("/state/kits/notes/memory"),
+            container: "/ctx/memory".to_owned(),
+            mode: MountMode::ReadWrite,
+        }
+    );
+}
+
+#[test]
+fn a_path_escaping_kit_name_is_rejected() {
+    let state = Path::new("/state");
+    let profiles = BTreeMap::from([("claude".to_owned(), "default".to_owned())]);
+    assert!(matches!(
+        profiles::session_mounts(
+            state,
+            "s1",
+            None,
+            &profiles,
+            &BTreeMap::new(),
+            Some("../evil"),
+            None,
+        )
+        .unwrap_err(),
+        ProfileError::InvalidName { .. }
+    ));
+}
+
+#[test]
 fn a_pin_for_an_unprofiled_engine_mounts_nothing() {
     let state = Path::new("/state");
     let profiles = BTreeMap::from([("fake".to_owned(), "default".to_owned())]);
     let pins = BTreeMap::from([("claude".to_owned(), "2.1.201".to_owned())]);
-    let mounts = profiles::session_mounts(state, "s1", None, &profiles, &pins, None).unwrap();
+    let mounts = profiles::session_mounts(state, "s1", None, &profiles, &pins, None, None).unwrap();
 
     assert!(
         mounts
@@ -235,7 +290,7 @@ fn a_path_escaping_pin_version_is_rejected() {
     let profiles = BTreeMap::from([("claude".to_owned(), "default".to_owned())]);
     let pins = BTreeMap::from([("claude".to_owned(), "../evil".to_owned())]);
     assert!(matches!(
-        profiles::session_mounts(state, "s1", None, &profiles, &pins, None).unwrap_err(),
+        profiles::session_mounts(state, "s1", None, &profiles, &pins, None, None).unwrap_err(),
         ProfileError::InvalidName { .. }
     ));
 }
@@ -251,6 +306,7 @@ fn an_external_workspace_path_mounts_in_place_of_the_session_owned_one() {
         Some(external),
         &profiles,
         &BTreeMap::new(),
+        None,
         None,
     )
     .unwrap();
@@ -273,7 +329,8 @@ fn every_profiled_engine_gets_its_mount_pair() {
         ("codex".to_owned(), "work".to_owned()),
     ]);
     let mounts =
-        profiles::session_mounts(state, "s1", None, &profiles, &BTreeMap::new(), None).unwrap();
+        profiles::session_mounts(state, "s1", None, &profiles, &BTreeMap::new(), None, None)
+            .unwrap();
     let containers: Vec<&str> = mounts.iter().map(|m| m.container.as_str()).collect();
     assert_eq!(
         containers,

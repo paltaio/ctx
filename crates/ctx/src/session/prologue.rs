@@ -32,6 +32,9 @@ pub(super) struct PrologueInput<'a> {
     pub kit_prologue: Option<&'a str>,
     /// Whether the daemon mounts a helpers directory at `/ctx/bin`.
     pub helpers_mounted: bool,
+    /// Whether the session's kit mounts its memory directory at
+    /// `/ctx/memory`.
+    pub kit_memory: bool,
 }
 
 /// The helper command reference: one usage entry per operation.
@@ -79,11 +82,14 @@ pub(super) struct StaticPrologueInput<'a> {
     pub kit_prologue: Option<&'a str>,
     /// Whether the daemon mounts a helpers directory at `/ctx/bin`.
     pub helpers_mounted: bool,
+    /// Whether the session's kit mounts its memory directory at
+    /// `/ctx/memory`.
+    pub kit_memory: bool,
 }
 
 /// Assembles the prologue text for one agent's turn.
 pub(super) fn build(input: &PrologueInput<'_>) -> String {
-    let mut text = header(input.helpers_mounted);
+    let mut text = header(input.helpers_mounted, input.kit_memory);
     let _ = write!(
         text,
         "\n\nSpawning: engines available: {}. Remaining caps: {} spawns, {} live agent slots, \
@@ -108,7 +114,7 @@ pub(super) fn build(input: &PrologueInput<'_>) -> String {
 /// result contract scoped to the root agent, since every agent of the
 /// session reads the same text.
 pub(super) fn build_static(input: &StaticPrologueInput<'_>) -> String {
-    let mut text = header(input.helpers_mounted);
+    let mut text = header(input.helpers_mounted, input.kit_memory);
     let _ = write!(
         text,
         "\n\nSpawning: engines available: {}. Session caps: {} total spawns, {} live agent \
@@ -133,13 +139,19 @@ pub(super) fn build_static(input: &StaticPrologueInput<'_>) -> String {
 const PARTITION: &str = "When children work in parallel, partition the files between them: \
      give each child its own set of paths, and never let two agents edit the same file.";
 
-fn header(helpers_mounted: bool) -> String {
+fn header(helpers_mounted: bool, kit_memory: bool) -> String {
     let mut text = String::from(
         "ctx harness instructions.\n\n\
          The shared session workspace is /workspace; do all file work there.\n\n",
     );
     if helpers_mounted {
         text.push_str("Embedder-provided helper CLIs are mounted at /ctx/bin.\n\n");
+    }
+    if kit_memory {
+        text.push_str(
+            "A memory directory is mounted read-write at /ctx/memory; \
+             files there outlive this session and are shared with other sessions.\n\n",
+        );
     }
     text.push_str(
         "The `ctx` CLI handles everything outside your native tools; run it with your shell tool:\n",

@@ -87,6 +87,10 @@ async fn every_turn_carries_the_harness_prologue() {
         !prologue.contains("/ctx/bin"),
         "no helpers line without a mounted helpers dir"
     );
+    assert!(
+        !prologue.contains("/ctx/memory"),
+        "no memory line without a kit"
+    );
 }
 
 #[tokio::test]
@@ -230,6 +234,23 @@ async fn a_kit_prologue_is_appended_after_the_session_prologue() {
     assert!(
         extra_at < kit_at,
         "the kit prologue follows the session prologue: {prologue}"
+    );
+}
+
+#[tokio::test]
+async fn a_kit_session_announces_the_memory_mount_in_the_header() {
+    let rig = rig(&[lines(&[final_line("done"), EXIT_OK.to_owned()])]);
+    write_kit(rig.state_dir(), "notes", "");
+    let mut spec = create_spec("remember");
+    spec.kit = Some("notes".to_owned());
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let specs = rig.engine.specs();
+    let prologue = specs[0].prologue.as_deref().unwrap();
+    assert!(
+        prologue.contains("A memory directory is mounted read-write at /ctx/memory"),
+        "the memory mount is announced: {prologue}"
     );
 }
 

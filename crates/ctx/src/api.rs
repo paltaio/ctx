@@ -20,6 +20,7 @@ use crate::engine::codex::CodexEngine;
 use crate::engine::{Engine, EngineError, LoginEnv, ModelInfo, UsageInfo};
 use crate::harness::{AnswerError, HarnessConfig, HarnessError, HarnessServer};
 use crate::image::cache::{BinaryCache, FetchError, resolved_pins};
+use crate::kits;
 use crate::profiles::{self, ProfileError};
 use crate::sandbox::{
     BindMount, DeploymentScope, DockerDriver, SandboxDriver, SandboxError, SandboxId,
@@ -528,12 +529,21 @@ async fn provision(
             )));
         }
     }
+    let kit = meta.kit.as_ref().map(|kit| kit.name.clone());
+    if let Some(name) = kit.clone() {
+        let state_dir = scope.state_dir.clone();
+        tokio::task::spawn_blocking(move || kits::ensure_memory(&state_dir, &name))
+            .await
+            .map_err(|_| fail("memory dir task failed".to_owned()))?
+            .map_err(|e| fail(e.to_string()))?;
+    }
     let mounts = profiles::session_mounts(
         &scope.state_dir,
         sid,
         meta.config.workspace.as_deref().map(Path::new),
         &meta.config.profiles,
         &meta.pins,
+        kit.as_deref(),
         sandbox.helpers_dir.as_deref(),
     )
     .map_err(|e| fail(e.to_string()))?;

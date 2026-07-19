@@ -310,7 +310,8 @@ pub(crate) async fn create_sandbox(
     spec.extra_labels
         .push(("ctx.test".to_owned(), "1".to_owned()));
     spec.mounts =
-        profiles::session_mounts(state, sid, None, profile_map, &engine.pins(), None).unwrap();
+        profiles::session_mounts(state, sid, None, profile_map, &engine.pins(), None, None)
+            .unwrap();
     driver
         .create(&spec)
         .await

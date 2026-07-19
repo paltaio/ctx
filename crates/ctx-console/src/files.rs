@@ -104,6 +104,7 @@ impl Workspaces {
             &meta.config.profiles,
             &meta.pins,
             None,
+            None,
         )
         .map_err(|e| FilesError::Internal(error_chain(&e)))?;
         mounts

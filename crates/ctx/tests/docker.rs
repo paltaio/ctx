@@ -8,11 +8,14 @@
 //! its containers even when an assertion fails. Nothing else on the daemon
 //! is touched.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use ctx::engine::ExecSpec;
+use ctx::profiles;
 use ctx::sandbox::{DockerDriver, SESSION_LABEL, SandboxDriver, SandboxId, SandboxSpec};
 use futures_util::FutureExt;
 
@@ -48,18 +51,17 @@ fn sh(script: &str) -> ExecSpec {
     }
 }
 
-/// Creates a sandbox, runs the test body, and destroys the sandbox even
-/// when the body panics.
-async fn with_sandbox<F, Fut>(body: F)
+/// Creates a sandbox from the spec, runs the test body, and destroys
+/// the sandbox even when the body panics.
+async fn with_sandbox<F, Fut>(spec: SandboxSpec, body: F)
 where
     F: FnOnce(DockerDriver, SandboxId) -> Fut,
     Fut: Future<Output = ()>,
 {
     ensure_image().await;
     let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
-    let sid = test_sid();
     let id = driver
-        .create(&test_spec(&sid))
+        .create(&spec)
         .await
         .expect("the sandbox should create and start");
 
@@ -77,7 +79,7 @@ where
 #[tokio::test]
 #[ignore = "requires the local docker daemon"]
 async fn an_exec_streams_both_outputs_and_reports_the_exit_code() {
-    with_sandbox(|driver, id| async move {
+    with_sandbox(test_spec(&test_sid()), |driver, id| async move {
         let mut handle = driver
             .exec(&id, &sh("echo out; echo err 1>&2; exit 7"))
             .await
@@ -94,7 +96,7 @@ async fn an_exec_streams_both_outputs_and_reports_the_exit_code() {
 #[tokio::test]
 #[ignore = "requires the local docker daemon"]
 async fn an_exec_carries_its_env_and_working_dir() {
-    with_sandbox(|driver, id| async move {
+    with_sandbox(test_spec(&test_sid()), |driver, id| async move {
         let spec = ExecSpec::Sandbox {
             argv: vec![
                 "/bin/sh".to_owned(),
@@ -121,7 +123,7 @@ async fn an_exec_carries_its_env_and_working_dir() {
 #[tokio::test]
 #[ignore = "requires the local docker daemon"]
 async fn an_exec_receives_its_stdin_payload_and_sees_eof() {
-    with_sandbox(|driver, id| async move {
+    with_sandbox(test_spec(&test_sid()), |driver, id| async move {
         let spec = ExecSpec::Sandbox {
             argv: vec!["cat".to_owned()],
             env: vec![],
@@ -146,7 +148,7 @@ async fn an_exec_receives_its_stdin_payload_and_sees_eof() {
 #[tokio::test]
 #[ignore = "requires the local docker daemon"]
 async fn an_interactive_exec_accepts_stdin_writes_until_wait_closes_it() {
-    with_sandbox(|driver, id| async move {
+    with_sandbox(test_spec(&test_sid()), |driver, id| async move {
         let spec = ExecSpec::Sandbox {
             argv: vec!["cat".to_owned()],
             env: vec![],
@@ -183,7 +185,7 @@ async fn an_interactive_exec_accepts_stdin_writes_until_wait_closes_it() {
 #[tokio::test]
 #[ignore = "requires the local docker daemon"]
 async fn kill_terminates_a_cooperative_process_within_the_grace() {
-    with_sandbox(|driver, id| async move {
+    with_sandbox(test_spec(&test_sid()), |driver, id| async move {
         let mut handle = driver
             .exec(&id, &sh("sleep 300"))
             .await
@@ -204,7 +206,7 @@ async fn kill_terminates_a_cooperative_process_within_the_grace() {
 #[tokio::test]
 #[ignore = "requires the local docker daemon"]
 async fn kill_escalates_to_sigkill_when_sigterm_is_ignored() {
-    with_sandbox(|driver, id| async move {
+    with_sandbox(test_spec(&test_sid()), |driver, id| async move {
         let mut handle = driver
             .exec(&id, &sh("trap '' TERM; sleep 300"))
             .await
@@ -223,6 +225,81 @@ async fn kill_escalates_to_sigkill_when_sigterm_is_ignored() {
             "SIGKILL should end the process promptly, took {elapsed:?}"
         );
     })
+    .await;
+}
+
+/// A spec mounted like a session sandbox: the session mount table
+/// composed from the state dir, every host source pre-created.
+fn session_spec(state: &Path, sid: &str, kit: Option<&str>) -> SandboxSpec {
+    let mut spec = test_spec(sid);
+    spec.mounts = profiles::session_mounts(
+        state,
+        sid,
+        None,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        kit,
+        None,
+    )
+    .expect("the mount table should compose");
+    for mount in &spec.mounts {
+        std::fs::create_dir_all(&mount.host).expect("the mount source should create");
+    }
+    spec
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon"]
+async fn a_kit_sandbox_mounts_the_memory_directory_read_write() {
+    let state = tempfile::tempdir().expect("the state dir should create");
+    std::fs::create_dir_all(state.path().join("kits/notes")).expect("the kit dir should create");
+    std::fs::write(state.path().join("kits/notes/kit.toml"), "")
+        .expect("the manifest should write");
+    let memory =
+        ctx::kits::ensure_memory(state.path(), "notes").expect("the memory dir should create");
+
+    let sid = test_sid();
+    with_sandbox(
+        session_spec(state.path(), &sid, Some("notes")),
+        |driver, id| {
+            let memory = memory.clone();
+            async move {
+                let mut handle = driver
+                    .exec(
+                        &id,
+                        &sh("test -w /ctx/memory && echo persisted > /ctx/memory/note.txt"),
+                    )
+                    .await
+                    .expect("the exec should start");
+                drain(handle.as_mut()).await;
+                let code = handle.wait().await.expect("the exit code should report");
+                assert_eq!(code, 0, "/ctx/memory should exist and be writable");
+                let text = std::fs::read_to_string(memory.join("note.txt"))
+                    .expect("the in-sandbox write should land host-side");
+                assert_eq!(text, "persisted\n");
+            }
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon"]
+async fn a_kit_less_sandbox_has_no_memory_mount() {
+    let state = tempfile::tempdir().expect("the state dir should create");
+    let sid = test_sid();
+    with_sandbox(
+        session_spec(state.path(), &sid, None),
+        |driver, id| async move {
+            let mut handle = driver
+                .exec(&id, &sh("test -e /ctx/memory"))
+                .await
+                .expect("the exec should start");
+            drain(handle.as_mut()).await;
+            let code = handle.wait().await.expect("the exit code should report");
+            assert_ne!(code, 0, "/ctx/memory should not exist without a kit");
+        },
+    )
     .await;
 }
 

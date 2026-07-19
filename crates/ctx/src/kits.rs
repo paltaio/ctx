@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::profiles::valid_profile_name;
+use crate::sandbox::grant_to_sandbox_user;
 
 /// The kits root under the state directory, sibling of `profiles/`.
 const KITS_DIR: &str = "kits";
@@ -22,6 +23,9 @@ const MANIFEST_FILE: &str = "kit.toml";
 
 /// The skills root inside a kit directory.
 const SKILLS_DIR: &str = "skills";
+
+/// The persistent memory root inside a kit directory.
+const MEMORY_DIR: &str = "memory";
 
 /// A failure in a kit operation.
 #[derive(Debug, thiserror::Error)]
@@ -139,6 +143,30 @@ pub fn kit_dir(state_dir: &Path, name: &str) -> Result<PathBuf, KitError> {
         });
     }
     Ok(state_dir.join(KITS_DIR).join(name))
+}
+
+/// The named kit's persistent memory directory. Path construction only;
+/// callers validate the name.
+pub fn memory_dir(state_dir: &Path, name: &str) -> PathBuf {
+    state_dir.join(KITS_DIR).join(name).join(MEMORY_DIR)
+}
+
+/// Creates the named kit's memory directory when absent and hands it to
+/// the sandbox user, so the mount source exists and is writable before
+/// any container binds it. Blocking; call off the runtime.
+///
+/// # Errors
+///
+/// Returns [`KitError::InvalidName`] when the name violates the
+/// profile-name grammar, and an error for a filesystem failure.
+pub fn ensure_memory(state_dir: &Path, name: &str) -> Result<PathBuf, KitError> {
+    let memory = kit_dir(state_dir, name)?.join(MEMORY_DIR);
+    fs::create_dir_all(&memory).map_err(|e| KitError::Io {
+        path: memory.clone(),
+        source: e,
+    })?;
+    grant_to_sandbox_user(&memory);
+    Ok(memory)
 }
 
 /// Reads and validates the named kit's manifest.
