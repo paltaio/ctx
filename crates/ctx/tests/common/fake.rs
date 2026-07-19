@@ -520,10 +520,15 @@ pub(crate) fn rig(scripts: &[String]) -> Rig {
 
 pub(crate) fn rig_with(
     engine: Arc<ScriptEngine>,
-    manager_config: ManagerConfig,
+    mut manager_config: ManagerConfig,
     harness_config: HarnessConfig,
 ) -> Rig {
     let dir = tempfile::tempdir().unwrap();
+    // The rig dir doubles as the daemon state dir unless the config
+    // names one, so profile files resolve against it.
+    if manager_config.state_dir.as_os_str().is_empty() {
+        dir.path().clone_into(&mut manager_config.state_dir);
+    }
     let store = Arc::new(FsStore::open(dir.path()).unwrap());
     let runner = RecordingRunner::new();
     let manager = Arc::new(SessionManager::new(

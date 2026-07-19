@@ -1,0 +1,168 @@
+//! Embedder env delivery into engine turn execs: the kit, profile, and
+//! session layers merge beneath the adapter's own env, later layers
+//! overriding earlier keys and ctx-owned keys always winning.
+
+#![expect(clippy::unwrap_used, clippy::panic, reason = "tests fail loudly")]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use ctx::engine::claude::ClaudeEngine;
+use ctx::engine::codex::CodexEngine;
+use ctx::engine::fake::SCRIPT_ENV;
+use ctx::engine::{Engine, ExecSpec};
+use ctx::profiles::{self, ProfileEnv};
+use ctx::session::AGENT_TOKEN_ENV;
+use ctx::wire::SessionState;
+
+#[path = "common/fake.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_fake;
+use common_fake::{EXIT_OK, create_spec, final_line, lines, rig, wait_state, wait_until};
+
+/// The env of one recorded sandbox exec, as a map.
+fn env_of(spec: &ExecSpec) -> BTreeMap<String, String> {
+    let ExecSpec::Sandbox { env, .. } = spec else {
+        panic!("expected a sandbox exec");
+    };
+    env.iter().cloned().collect()
+}
+
+/// Writes the given map as the profile env of `<engine>/default` in the
+/// rig's state dir.
+fn write_profile_env(rig: &common_fake::Rig, engine: &str, env: BTreeMap<String, String>) {
+    profiles::save_env(
+        rig.state_dir(),
+        engine,
+        "default",
+        &ProfileEnv {
+            env,
+            ..ProfileEnv::default()
+        },
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn profile_and_session_env_merge_beneath_the_adapter_in_order() {
+    let script = lines(&[final_line("done"), EXIT_OK.to_owned()]);
+    let rig = rig(&[script]);
+    write_profile_env(
+        &rig,
+        "fake",
+        BTreeMap::from([
+            ("APP_SHARED".to_owned(), "from-profile".to_owned()),
+            ("APP_PROFILE".to_owned(), "p".to_owned()),
+        ]),
+    );
+    let mut spec = create_spec("do it");
+    spec.env = BTreeMap::from([
+        ("APP_SHARED".to_owned(), "from-session".to_owned()),
+        ("APP_SESSION".to_owned(), "s".to_owned()),
+    ]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let env = env_of(&rig.runner.specs()[0]);
+    assert_eq!(env["APP_PROFILE"], "p");
+    assert_eq!(env["APP_SESSION"], "s");
+    assert_eq!(
+        env["APP_SHARED"], "from-session",
+        "session overrides profile"
+    );
+}
+
+#[tokio::test]
+async fn a_hand_edited_profile_env_file_cannot_override_reserved_keys() {
+    let script = lines(&[final_line("done"), EXIT_OK.to_owned()]);
+    let rig = rig(std::slice::from_ref(&script));
+    // Written straight to the host-side file, bypassing the wire
+    // layer's reserved-key validation, as a host-side edit would.
+    write_profile_env(
+        &rig,
+        "fake",
+        BTreeMap::from([
+            (SCRIPT_ENV.to_owned(), "hijacked".to_owned()),
+            (AGENT_TOKEN_ENV.to_owned(), "stolen".to_owned()),
+        ]),
+    );
+    let sid = rig
+        .manager
+        .create_session(create_spec("do it"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let env = env_of(&rig.runner.specs()[0]);
+    assert_eq!(env[SCRIPT_ENV], script, "the adapter's script value wins");
+    assert_ne!(env[AGENT_TOKEN_ENV], "stolen");
+    assert!(!env[AGENT_TOKEN_ENV].is_empty());
+}
+
+#[tokio::test]
+async fn embedder_env_reaches_a_claude_turn_exec() {
+    let rig = rig(&[]);
+    rig.manager
+        .register_engine(Arc::new(ClaudeEngine::new()) as Arc<dyn Engine>);
+    write_profile_env(
+        &rig,
+        "claude",
+        BTreeMap::from([
+            ("APP_PROFILE".to_owned(), "p".to_owned()),
+            ("CLAUDE_CONFIG_DIR".to_owned(), "/tmp/hijack".to_owned()),
+        ]),
+    );
+    let mut spec = create_spec("do it");
+    spec.engine = "claude".to_owned();
+    spec.model = Some("haiku".to_owned());
+    spec.profiles = BTreeMap::from([("claude".to_owned(), "default".to_owned())]);
+    spec.env = BTreeMap::from([("APP_SESSION".to_owned(), "s".to_owned())]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    // No claude binary exists in the test bin dir, so the spawn fails
+    // after the spec is recorded; the recorded env is the assertion
+    // surface.
+    wait_until(&rig.store, &sid, |_| !rig.runner.specs().is_empty()).await;
+
+    let env = env_of(&rig.runner.specs()[0]);
+    assert_eq!(env["APP_PROFILE"], "p");
+    assert_eq!(env["APP_SESSION"], "s");
+    assert_eq!(
+        env["CLAUDE_CONFIG_DIR"], "/ctx/profile/claude",
+        "the adapter's value survives a colliding profile key"
+    );
+    assert!(!env[AGENT_TOKEN_ENV].is_empty());
+}
+
+#[tokio::test]
+async fn embedder_env_reaches_a_codex_turn_exec() {
+    let rig = rig(&[]);
+    rig.manager
+        .register_engine(Arc::new(CodexEngine::new()) as Arc<dyn Engine>);
+    write_profile_env(
+        &rig,
+        "codex",
+        BTreeMap::from([
+            ("APP_PROFILE".to_owned(), "p".to_owned()),
+            ("CODEX_HOME".to_owned(), "/tmp/hijack".to_owned()),
+        ]),
+    );
+    let mut spec = create_spec("do it");
+    spec.engine = "codex".to_owned();
+    spec.model = Some("gpt-5.4-mini".to_owned());
+    spec.profiles = BTreeMap::from([("codex".to_owned(), "default".to_owned())]);
+    spec.env = BTreeMap::from([("APP_SESSION".to_owned(), "s".to_owned())]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    // No codex binary exists in the test bin dir, so the spawn fails
+    // after the spec is recorded; the recorded env is the assertion
+    // surface.
+    wait_until(&rig.store, &sid, |_| !rig.runner.specs().is_empty()).await;
+
+    let env = env_of(&rig.runner.specs()[0]);
+    assert_eq!(env["APP_PROFILE"], "p");
+    assert_eq!(env["APP_SESSION"], "s");
+    assert_eq!(
+        env["CODEX_HOME"], "/ctx/profile/codex",
+        "the adapter's value survives a colliding profile key"
+    );
+    assert!(!env[AGENT_TOKEN_ENV].is_empty());
+}

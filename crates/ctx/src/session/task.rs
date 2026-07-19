@@ -511,6 +511,26 @@ struct EngineRebind {
     model: String,
 }
 
+/// The kit env layer beneath a turn exec's env; kits are not built
+/// yet, so it is always empty.
+fn kit_env() -> BTreeMap<String, String> {
+    BTreeMap::new()
+}
+
+/// Merges the embedder env layers into an exec's env, lowest first:
+/// kit, profile, session, with later layers overriding earlier keys.
+/// The exec's own entries - the adapter env and the agent token - merge
+/// last, so by construction no embedder layer can override a reserved
+/// key.
+fn merge_embedder_env(env: &mut Vec<(String, String)>, layers: [&BTreeMap<String, String>; 3]) {
+    let mut merged: BTreeMap<String, String> = BTreeMap::new();
+    for layer in layers {
+        merged.extend(layer.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    merged.extend(env.drain(..));
+    *env = merged.into_iter().collect();
+}
+
 /// The agent's effective turn cap: the tighter of its definition's
 /// `max_turns` and the session's `max_turns_per_agent`.
 fn turn_cap(agent: &Agent, caps: &Caps) -> Option<u32> {
@@ -5047,11 +5067,43 @@ impl SessionTask {
         agent.turn_resumed = spec.engine_session.is_some();
         agent.turns_used += 1;
         let mut exec = agent.engine.turn_command(&spec);
-        if let ExecSpec::Sandbox { env, .. } = &mut exec {
-            env.push((AGENT_TOKEN_ENV.to_owned(), agent.token.clone()));
-        }
         let parser = agent.engine.turn_parser(&spec);
+        let token = agent.token.clone();
+        let engine_name = agent.engine_name.clone();
+        if let ExecSpec::Sandbox { env, .. } = &mut exec {
+            env.push((AGENT_TOKEN_ENV.to_owned(), token));
+            merge_embedder_env(
+                env,
+                [
+                    &kit_env(),
+                    &self.profile_env(&engine_name),
+                    &self.meta.config.env,
+                ],
+            );
+        }
         Some((exec, parser))
+    }
+
+    /// The profile env layer for a turn on the named engine, read fresh
+    /// from the profile's host-side env file at each turn build. A
+    /// session without a profile for the engine, or an unreadable file,
+    /// yields an empty layer.
+    fn profile_env(&self, engine: &str) -> BTreeMap<String, String> {
+        let Some(name) = self.meta.config.profiles.get(engine) else {
+            return BTreeMap::new();
+        };
+        match profiles::load_env(&self.manager.state_dir, engine, name) {
+            Ok(profile) => profile.env,
+            Err(e) => {
+                tracing::warn!(
+                    sid = %self.sid,
+                    engine,
+                    error = %e,
+                    "profile env unreadable; the turn runs without it"
+                );
+                BTreeMap::new()
+            }
+        }
     }
 
     /// Opens a turn's raw log through the blocking store.
