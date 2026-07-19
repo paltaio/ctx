@@ -35,10 +35,12 @@ pub(crate) struct ScriptEngine {
     /// context-budget ladder.
     window: Option<u64>,
     /// Per-model window overrides. When set, `context_window` looks the
-    /// model up here (a miss reports no window) instead of `window`, so a
-    /// test can give two models different windows and watch a rebind
-    /// rescale the ladder.
+    /// model up here (a miss falls back to `default_window`, else reports
+    /// no window) instead of `window`, so a test can give two models
+    /// different windows and watch a rebind rescale the ladder.
     model_windows: Option<BTreeMap<String, u64>>,
+    /// The window a model missing from `model_windows` falls back to.
+    default_window: Option<u64>,
     /// Whether the engine claims a steer-file channel for mid-turn
     /// escalation delivery.
     steer: bool,
@@ -86,6 +88,7 @@ impl ScriptEngine {
             domains: Vec::new(),
             window: None,
             model_windows: None,
+            default_window: None,
             steer: false,
             parser: None,
             app_server: false,
@@ -117,6 +120,13 @@ impl ScriptEngine {
             window: Some(window),
             ..Self::base(scripts)
         })
+    }
+
+    /// Sets the window a model missing from the per-model map falls
+    /// back to; call on a freshly built engine, before it is shared.
+    pub(crate) fn with_default_window(mut self: Arc<Self>, window: u64) -> Arc<Self> {
+        Arc::get_mut(&mut self).unwrap().default_window = Some(window);
+        self
     }
 
     /// Adds a per-input character cap, so a test can watch the carry
@@ -198,7 +208,8 @@ impl ScriptEngine {
 
     /// An engine reporting a distinct context window per model, so a test
     /// can watch a model rebind rescale the ladder. A model absent from
-    /// the map reports no window.
+    /// the map reports the `with_default_window` fallback when set, else
+    /// no window.
     pub(crate) fn windowed_by_model(
         windows: &[(&str, u64)],
         steer: bool,
@@ -290,7 +301,7 @@ impl Engine for ScriptEngine {
 
     fn context_window(&self, model: &str) -> Option<u64> {
         match &self.model_windows {
-            Some(map) => map.get(model).copied(),
+            Some(map) => map.get(model).copied().or(self.default_window),
             None => self.window,
         }
     }

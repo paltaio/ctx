@@ -1,6 +1,7 @@
 //! The context-budget ladder against the fake engine: threshold
 //! escalation, `context.usage` throttling, steer-file delivery with the
-//! turn-end fallback, the kill backstop, and creation-time validation.
+//! turn-end fallback, the kill backstop, the model-rebind window
+//! re-arm, and creation-time validation.
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
@@ -22,7 +23,7 @@ use ctx::wire::{
 mod common_fake;
 use common_fake::{
     EXIT_OK, Rig, ScriptEngine, create_spec, final_line, lines, occupancy_line, rig_with,
-    sleep_line, wait_state,
+    sleep_line, wait_state, wait_until,
 };
 
 /// The handoff nudge a backstop-interrupted agent is resumed with.
@@ -122,6 +123,112 @@ async fn a_provider_model_swap_surfaces_and_rescales_the_ladder() {
         *windows.last().unwrap(),
         1_000_000,
         "the ladder rescaled to the served window: {windows:?}"
+    );
+}
+
+/// Waits for the session to complete `n` times.
+async fn wait_completions(rig: &Rig, sid: &str, n: usize) -> Vec<Event> {
+    wait_until(&rig.store, sid, |events| {
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed))
+            .count()
+            == n
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_model_rebind_rearms_the_window_from_the_windows_map() {
+    // fake-2's window doubles fake-1's; the resume turn's occupancy of
+    // 600 sits past fake-1's 510-token kill backstop, so a ladder left
+    // on the old window would kill the turn instead of gauging it.
+    let rig = rig(ScriptEngine::windowed_by_model(
+        &[("fake-1", 1000), ("fake-2", 2000)],
+        false,
+        &[
+            lines(&[occupancy_line(100), EXIT_OK.to_owned()]),
+            lines(&[occupancy_line(600), EXIT_OK.to_owned()]),
+        ],
+    ));
+    let sid = rig
+        .manager
+        .create_session(create_spec("start on fake-1"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "switch to fake-2",
+            Some("fake-2"),
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    let events = wait_completions(&rig, &sid, 2).await;
+
+    let usage = context_usage(&events);
+    assert!(
+        usage.contains(&(100, 1000, 500)),
+        "the first turn's ladder is armed on fake-1's window: {usage:?}"
+    );
+    assert!(
+        usage.contains(&(600, 2000, 1000)),
+        "the rebound turn's ladder is re-armed on fake-2's window: {usage:?}"
+    );
+    assert!(
+        finishes(&events)
+            .iter()
+            .all(|(_, status)| *status == AgentStatus::Completed),
+        "no backstop fired across the rebind: {events:#?}"
+    );
+}
+
+#[tokio::test]
+async fn a_rebind_to_a_model_the_map_misses_arms_the_default_window() {
+    let rig = rig(ScriptEngine::windowed_by_model(
+        &[("fake-1", 1000)],
+        false,
+        &[
+            lines(&[occupancy_line(100), EXIT_OK.to_owned()]),
+            lines(&[occupancy_line(600), EXIT_OK.to_owned()]),
+        ],
+    )
+    .with_default_window(4000));
+    let sid = rig
+        .manager
+        .create_session(create_spec("start on fake-1"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "switch to fake-9",
+            Some("fake-9"),
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    let events = wait_completions(&rig, &sid, 2).await;
+
+    let usage = context_usage(&events);
+    assert!(
+        usage.contains(&(100, 1000, 500)),
+        "the first turn's ladder is armed on fake-1's mapped window: {usage:?}"
+    );
+    assert!(
+        usage.contains(&(600, 4000, 2000)),
+        "the unmapped model's ladder is armed on the default window: {usage:?}"
     );
 }
 
