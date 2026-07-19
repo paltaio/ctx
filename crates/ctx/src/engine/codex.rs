@@ -243,6 +243,20 @@ impl Engine for CodexEngine {
         files
     }
 
+    fn reserved_env_keys(&self) -> Vec<String> {
+        codex_env().into_iter().map(|(key, _)| key).collect()
+    }
+
+    // Declaration order is contract: env-kind auth names the first key
+    // present non-empty in its provider entry.
+    fn required_auth_keys(&self) -> &'static [&'static str] {
+        &["OPENAI_API_KEY", "CODEX_API_KEY"]
+    }
+
+    fn base_url_keys(&self) -> &'static [&'static str] {
+        &["OPENAI_BASE_URL"]
+    }
+
     async fn login(&self, l: LoginCtx<'_>) -> Result<LoginFlow, EngineError> {
         let method = match l.method {
             "device-auth" => LoginMethod::DeviceAuth,

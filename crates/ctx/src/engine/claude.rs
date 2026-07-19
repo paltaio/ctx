@@ -656,6 +656,22 @@ impl Engine for ClaudeEngine {
         })
     }
 
+    fn reserved_env_keys(&self) -> Vec<String> {
+        claude_env().into_iter().map(|(key, _)| key).collect()
+    }
+
+    fn required_auth_keys(&self) -> &'static [&'static str] {
+        &[
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_AUTH_TOKEN",
+        ]
+    }
+
+    fn base_url_keys(&self) -> &'static [&'static str] {
+        &["ANTHROPIC_BASE_URL"]
+    }
+
     async fn login(&self, l: LoginCtx<'_>) -> Result<LoginFlow, EngineError> {
         if l.method != "oauth" {
             return Err(unsupported(&format!("login method {}", l.method)));
@@ -1414,7 +1430,9 @@ impl ClaudeParser {
             // surfaced as `agent.model_diverged` from the assistant
             // stream, and the raw log keeps the record verbatim.
             Some(
-                "status" | "thinking_tokens" | "background_tasks_changed"
+                "status"
+                | "thinking_tokens"
+                | "background_tasks_changed"
                 | "model_refusal_fallback",
             ) => Vec::new(),
             Some("task_started") => self.on_task_started(record, line),

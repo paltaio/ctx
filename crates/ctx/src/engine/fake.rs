@@ -148,6 +148,10 @@ impl Engine for FakeEngine {
         Box::new(FakeParser::default())
     }
 
+    fn reserved_env_keys(&self) -> Vec<String> {
+        vec![SCRIPT_ENV.to_owned()]
+    }
+
     async fn login(&self, l: LoginCtx<'_>) -> Result<LoginFlow, EngineError> {
         let Some(expected) = self.login_code.clone() else {
             return Err(EngineError::Unsupported {

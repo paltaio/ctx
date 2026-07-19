@@ -5,6 +5,7 @@
 //! event vocabulary; the session manager owns processes, retries,
 //! approvals, caps, and locks.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
@@ -127,6 +128,25 @@ pub trait Engine: Send + Sync {
     /// path; `None` means no per-input cap.
     fn input_char_cap(&self) -> Option<u64> {
         None
+    }
+
+    /// The env keys the adapter's own env construction sets on every
+    /// exec, unioned with [`CORE_RESERVED_ENV_KEYS`] into the engine's
+    /// contribution to the reserved set ([`reserved_env_union`]).
+    fn reserved_env_keys(&self) -> Vec<String>;
+
+    /// The env keys that can carry the engine's auth on an env-kind
+    /// profile, in declaration order; any one present non-empty
+    /// authenticates the profile. Empty for an engine without env
+    /// auth.
+    fn required_auth_keys(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// The env keys naming the engine's provider base URL, whose
+    /// values admit their host into the session's egress allow set.
+    fn base_url_keys(&self) -> &'static [&'static str] {
+        &[]
     }
 
     /// The per-agent files a context-budget ladder needs in the session
@@ -885,6 +905,28 @@ pub(crate) fn proxy_env() -> [(String, String); 3] {
         ("NO_PROXY", "127.0.0.1,localhost"),
     ]
     .map(|(k, v)| (k.to_owned(), v.to_owned()))
+}
+
+/// The env keys the core itself sets on every exec: the proxy triple
+/// ([`proxy_env`]) and the agent token, reserved from embedder env
+/// maps alongside each adapter's declared keys.
+pub const CORE_RESERVED_ENV_KEYS: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    crate::session::AGENT_TOKEN_ENV,
+];
+
+/// One engine's contribution to the reserved env-key set: the union of
+/// the adapter's declared keys ([`Engine::reserved_env_keys`]) and
+/// [`CORE_RESERVED_ENV_KEYS`]. Write-time validation checks profile
+/// env against its own engine's union, and session env against the
+/// union across all registered engines, since session env survives
+/// engine switches.
+pub fn reserved_env_union(engine: &dyn Engine) -> BTreeSet<String> {
+    let mut keys: BTreeSet<String> = engine.reserved_env_keys().into_iter().collect();
+    keys.extend(CORE_RESERVED_ENV_KEYS.iter().map(|k| (*k).to_owned()));
+    keys
 }
 
 /// The [`EngineError::Unsupported`] for the named management operation.

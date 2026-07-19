@@ -94,6 +94,26 @@ fn a_first_turn_builds_the_headless_exec() {
 }
 
 #[test]
+fn the_adapter_declares_its_env_key_vocabulary() {
+    let engine = CodexEngine::new();
+
+    let mut reserved = engine.reserved_env_keys();
+    reserved.sort();
+    let mut expected = ["CODEX_HOME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"]
+        .map(str::to_owned)
+        .to_vec();
+    expected.sort();
+    assert_eq!(reserved, expected);
+
+    // Order is contract: env-kind auth selects the first present key.
+    assert_eq!(
+        engine.required_auth_keys(),
+        ["OPENAI_API_KEY", "CODEX_API_KEY"]
+    );
+    assert_eq!(engine.base_url_keys(), ["OPENAI_BASE_URL"]);
+}
+
+#[test]
 fn a_resume_turn_resumes_the_stored_thread_without_cd() {
     let stored = "0f2c1b8e-6d0f-4a4e-9b34-b81c1f0a3a77";
     let turn = TurnSpec {

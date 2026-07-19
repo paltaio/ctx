@@ -269,6 +269,10 @@ impl Engine for ScriptEngine {
         }
     }
 
+    fn reserved_env_keys(&self) -> Vec<String> {
+        vec![SCRIPT_ENV.to_owned()]
+    }
+
     fn steer_files(&self, agent: &str) -> Option<SteerFiles> {
         if !self.steer {
             return None;

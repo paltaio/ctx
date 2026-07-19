@@ -8,8 +8,10 @@
     reason = "tests unwrap and panic on failure"
 )]
 
+use std::collections::BTreeSet;
+
 use ctx::engine::fake::{FakeEngine, FakeParser, SCRIPT_ENV};
-use ctx::engine::{Engine, ExecSpec, TurnEnd, TurnParser, TurnSpec, TurnUsage};
+use ctx::engine::{Engine, ExecSpec, TurnEnd, TurnParser, TurnSpec, TurnUsage, reserved_env_union};
 use ctx::sandbox::{SandboxDriver, SandboxError, SandboxSpec};
 use ctx::wire::{AgentReasoning, AgentText, Event, ToolFinished, ToolStarted};
 use serde_json::json;
@@ -152,6 +154,23 @@ fn a_resume_spec_produces_the_resume_exec() {
     };
     assert_eq!(argv, vec!["ctx-fake-engine", "--resume", "es-9"]);
     assert_eq!(env.len(), 1);
+}
+
+#[test]
+fn the_reserved_union_joins_adapter_and_core_keys() {
+    let engine = FakeEngine::new("");
+    let union = reserved_env_union(&engine);
+    let expected: BTreeSet<String> = [
+        SCRIPT_ENV,
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "CTX_AGENT",
+    ]
+    .map(str::to_owned)
+    .into_iter()
+    .collect();
+    assert_eq!(union, expected);
 }
 
 /// An interactive exec spec playing the given fake-engine script.

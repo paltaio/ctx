@@ -143,6 +143,36 @@ fn a_first_turn_builds_the_headless_exec() {
 }
 
 #[test]
+fn the_adapter_declares_its_env_key_vocabulary() {
+    let engine = ClaudeEngine::new();
+
+    let mut reserved = engine.reserved_env_keys();
+    reserved.sort();
+    let mut expected = [
+        "CLAUDE_CONFIG_DIR",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "DISABLE_AUTOUPDATER",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    expected.sort();
+    assert_eq!(reserved, expected);
+
+    assert_eq!(
+        engine.required_auth_keys(),
+        [
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_AUTH_TOKEN"
+        ]
+    );
+    assert_eq!(engine.base_url_keys(), ["ANTHROPIC_BASE_URL"]);
+}
+
+#[test]
 fn a_resume_turn_resumes_the_stored_session() {
     let stored = "5dee42c4-1ea8-4927-b3f2-13edbb2bceb9";
     let argv = sandbox_exec(ClaudeEngine::new().turn_command(&spec(Some(stored)))).argv;
