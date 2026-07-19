@@ -18,12 +18,12 @@ use ctx::sandbox::{SandboxDriver, SandboxId, SandboxInfo, SandboxSpec};
 use ctx::server::{ServeError, Server};
 use ctx::store::{AgentMeta, FsStore, SessionMeta, Store};
 use ctx::wire::{
-    EngineHealth, EngineLogin, EngineLogout, EngineModels, EngineStatus, ErrorCode, Event,
-    EventFrame, Frame, FrameCodec, Hello, ImageBuild, ImageFetch, Log, LoginCancel, LoginInput,
-    ProfileCreate, ProfileDelete, ProfileEnv, ProfileList, ProfileSetEnv, QuestionAnswer, ReqFrame,
-    Request, ResFrame, SessionAttach, SessionCreate, SessionDelete, SessionDetach, SessionList,
-    SessionRun, SessionSend, SessionSetProfile, SessionState, Shutdown, ToolRegister, ToolResult,
-    ToolSpec,
+    EngineHealth, EngineLogin, EngineLogout, EngineModels, EngineStatus, EngineUsage, ErrorCode,
+    Event, EventFrame, Frame, FrameCodec, Hello, ImageBuild, ImageFetch, Log, LoginCancel,
+    LoginInput, ProfileCreate, ProfileDelete, ProfileEnv, ProfileList, ProfileSetEnv,
+    QuestionAnswer, ReqFrame, Request, ResFrame, SessionAttach, SessionCreate, SessionDelete,
+    SessionDetach, SessionList, SessionRun, SessionSend, SessionSetProfile, SessionState, Shutdown,
+    ToolRegister, ToolResult, ToolSpec,
 };
 use ctx::{Ctx, SessionSpec};
 use futures_util::{SinkExt, StreamExt};
@@ -2580,6 +2580,306 @@ async fn engine_logout_is_a_no_op_on_a_missing_profile_and_invalid_on_an_unknown
     .await;
     let res = next_res(&mut client).await;
     assert_eq!(error_code(&res), ErrorCode::Invalid);
+}
+
+/// Creates an env-kind profile over the wire and replaces its env map.
+async fn create_env_profile<T: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut Client<T>,
+    engine: &str,
+    name: &str,
+    env: &[(&str, &str)],
+) {
+    send_req(
+        client,
+        "env-create",
+        &Request::ProfileCreate(ProfileCreate {
+            engine: engine.into(),
+            name: name.into(),
+            kind: Some(ProfileKind::Env),
+        }),
+    )
+    .await;
+    let res = next_res(client).await;
+    assert!(res.ok, "profile.create failed: {res:?}");
+    if env.is_empty() {
+        return;
+    }
+    send_req(
+        client,
+        "env-set",
+        &Request::ProfileSetEnv(ProfileSetEnv {
+            engine: engine.into(),
+            name: name.into(),
+            env: env
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        }),
+    )
+    .await;
+    let res = next_res(client).await;
+    assert!(res.ok, "profile.set_env failed: {res:?}");
+}
+
+#[tokio::test]
+async fn engine_login_is_invalid_on_an_env_profile() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    for (engine, method) in [("claude", "oauth"), ("codex", "device-auth")] {
+        create_env_profile(&mut client, engine, "keys", &[]).await;
+        send_req(
+            &mut client,
+            "c1",
+            &Request::EngineLogin(EngineLogin {
+                engine: engine.into(),
+                profile: "keys".into(),
+                method: method.into(),
+            }),
+        )
+        .await;
+        let res = next_res(&mut client).await;
+        assert_eq!(error_code(&res), ErrorCode::Invalid, "{engine}: {res:?}");
+        assert!(
+            res.error.as_ref().unwrap().message.contains("login"),
+            "{engine}: {res:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn engine_logout_is_invalid_on_an_env_profile_and_keeps_its_env() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    for (engine, key) in [("claude", "ANTHROPIC_API_KEY"), ("codex", "OPENAI_API_KEY")] {
+        create_env_profile(&mut client, engine, "keys", &[(key, "sk-test")]).await;
+        send_req(
+            &mut client,
+            "c1",
+            &Request::EngineLogout(EngineLogout {
+                engine: engine.into(),
+                profile: Some("keys".into()),
+            }),
+        )
+        .await;
+        let res = next_res(&mut client).await;
+        assert_eq!(error_code(&res), ErrorCode::Invalid, "{engine}: {res:?}");
+
+        // The refusal left the env map alone.
+        send_req(
+            &mut client,
+            "c2",
+            &Request::ProfileEnv(ProfileEnv {
+                engine: engine.into(),
+                name: "keys".into(),
+            }),
+        )
+        .await;
+        let res = next_res(&mut client).await;
+        assert_eq!(res.data.unwrap(), json!({"keys": [key]}), "{engine}");
+    }
+}
+
+#[tokio::test]
+async fn engine_usage_is_unsupported_on_an_env_profile() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    for engine in ["claude", "codex"] {
+        create_env_profile(&mut client, engine, "keys", &[]).await;
+        send_req(
+            &mut client,
+            "c1",
+            &Request::EngineUsage(EngineUsage {
+                engine: engine.into(),
+                profile: Some("keys".into()),
+            }),
+        )
+        .await;
+        let res = next_res(&mut client).await;
+        assert_eq!(
+            error_code(&res),
+            ErrorCode::Unsupported,
+            "{engine}: {res:?}"
+        );
+        assert!(
+            res.error.as_ref().unwrap().message.contains("env profile"),
+            "{engine}: {res:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn engine_models_is_unsupported_on_an_env_profile() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    for engine in ["claude", "codex"] {
+        create_env_profile(&mut client, engine, "keys", &[]).await;
+        send_req(
+            &mut client,
+            "c1",
+            &Request::EngineModels(EngineModels {
+                engine: engine.into(),
+                profile: Some("keys".into()),
+            }),
+        )
+        .await;
+        let res = next_res(&mut client).await;
+        assert_eq!(
+            error_code(&res),
+            ErrorCode::Unsupported,
+            "{engine}: {res:?}"
+        );
+        assert!(
+            res.error.as_ref().unwrap().message.contains("env profile"),
+            "{engine}: {res:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn engine_status_reads_an_env_profiles_auth_from_its_env_map() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    // Any declared auth key suffices; an empty value or an undeclared
+    // key does not authenticate.
+    let cases = [
+        (
+            "claude",
+            "primary",
+            "ANTHROPIC_API_KEY",
+            "sk-test",
+            "authenticated",
+        ),
+        (
+            "claude",
+            "token",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "tok",
+            "authenticated",
+        ),
+        (
+            "claude",
+            "blank",
+            "ANTHROPIC_API_KEY",
+            "",
+            "unauthenticated",
+        ),
+        ("claude", "other", "SOME_OTHER_KEY", "x", "unauthenticated"),
+        (
+            "codex",
+            "primary",
+            "OPENAI_API_KEY",
+            "sk-test",
+            "authenticated",
+        ),
+        ("codex", "alt", "CODEX_API_KEY", "sk-test", "authenticated"),
+        ("codex", "blank", "OPENAI_API_KEY", "", "unauthenticated"),
+    ];
+    for (engine, name, key, value, status) in cases {
+        create_env_profile(&mut client, engine, name, &[(key, value)]).await;
+        send_req(
+            &mut client,
+            "c1",
+            &Request::EngineStatus(EngineStatus {
+                engine: engine.into(),
+                profile: Some(name.into()),
+            }),
+        )
+        .await;
+        let res = next_res(&mut client).await;
+        assert!(res.ok, "{engine}/{name}: engine.status failed: {res:?}");
+        // The exact shape also pins the account fields empty: none of
+        // the optional fields reach the wire.
+        assert_eq!(
+            res.data.unwrap(),
+            json!({"engine": engine, "profiles": [{"name": name, "status": status}]}),
+            "{engine}/{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn engine_status_sweeps_env_profiles_beside_oauth_profiles() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    // An oauth profile with live credential artifacts and an account
+    // identity.
+    send_req(
+        &mut client,
+        "c1",
+        &Request::ProfileCreate(ProfileCreate {
+            engine: "claude".into(),
+            name: "legacy".into(),
+            kind: None,
+        }),
+    )
+    .await;
+    assert!(next_res(&mut client).await.ok);
+    let legacy_dir = d.dir.path().join("state/profiles/claude/legacy");
+    let credentials = json!({"claudeAiOauth": {
+        "accessToken": "x",
+        "refreshToken": "r",
+        "expiresAt": 4_102_444_800_000_i64,
+        "subscriptionType": "max",
+    }});
+    std::fs::write(
+        legacy_dir.join(".credentials.json"),
+        credentials.to_string(),
+    )
+    .unwrap();
+    let config = json!({"oauthAccount": {
+        "emailAddress": "dev@example.com",
+        "subscriptionCreatedAt": "2026-01-05T12:00:00.000Z",
+    }});
+    std::fs::write(legacy_dir.join(".claude.json"), config.to_string()).unwrap();
+
+    // Two env profiles beside it: one authenticated, one without any
+    // auth key.
+    create_env_profile(
+        &mut client,
+        "claude",
+        "proxy",
+        &[("ANTHROPIC_API_KEY", "sk-test")],
+    )
+    .await;
+    create_env_profile(&mut client, "claude", "empty", &[]).await;
+
+    send_req(
+        &mut client,
+        "c2",
+        &Request::EngineStatus(EngineStatus {
+            engine: "claude".into(),
+            profile: None,
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "engine.status failed: {res:?}");
+    assert_eq!(
+        res.data.unwrap(),
+        json!({"engine": "claude", "profiles": [
+            {"name": "empty", "status": "unauthenticated"},
+            {
+                "name": "legacy",
+                "status": "authenticated",
+                "email": "dev@example.com",
+                "plan": "max",
+                "subscribed_since": "2026-01-05T12:00:00.000Z",
+            },
+            {"name": "proxy", "status": "authenticated"},
+        ]})
+    );
 }
 
 #[tokio::test]

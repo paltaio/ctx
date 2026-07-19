@@ -1,7 +1,7 @@
 //! The wire server: the per-connection protocol over any byte transport,
 //! the unix-socket accept loop, and the stdio single-connection mode.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -20,8 +20,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::api::{Ctx, CtxError, Session};
 use crate::engine::{
-    AuthStatus, EngineError, LoginCtx, LoginFlow, LoginInputs, LoginPromptDetail, LoginSink,
-    reserved_env_union,
+    AuthStatus, Engine, EngineError, LoginCtx, LoginFlow, LoginInputs, LoginPromptDetail,
+    LoginSink, reserved_env_union,
 };
 use crate::harness::AnswerError;
 use crate::image::cache::fetch_targets;
@@ -1061,7 +1061,15 @@ async fn set_profile_res(core: &Ctx, id: &str, switch: SessionSetProfile) -> Res
             format!("session does not use engine {engine}"),
         );
     }
-    match adapter.auth_status(&resolved).await {
+    let stored = match stored_profile_env(core, id, &engine, &profile).await {
+        Ok(stored) => stored,
+        Err(res) => return res,
+    };
+    let auth = match stored.kind {
+        ProfileKind::Env => Ok(env_auth_status(adapter.as_ref(), &stored.env)),
+        ProfileKind::Oauth => adapter.auth_status(&resolved).await,
+    };
+    match auth {
         Ok(AuthStatus::Authenticated) => {}
         Ok(_) => {
             return ResFrame::error(
@@ -1421,8 +1429,71 @@ fn login_cancel_res(id: &str, cancel: &LoginCancel, conn: &Connection) -> ResFra
     ResFrame::ok_empty(id)
 }
 
-/// Answers `engine.status` from the adapter's token-free inspection:
-/// the named profile, or every materialized profile of the engine.
+/// Reads a profile's stored kind and env map off the loop; a profile
+/// without an env file is `oauth` with an empty map. The error side is
+/// the response frame to write.
+async fn stored_profile_env(
+    core: &Ctx,
+    id: &str,
+    engine: &str,
+    name: &str,
+) -> Result<profiles::ProfileEnv, ResFrame> {
+    let state_dir = core.state_dir().to_owned();
+    let engine = engine.to_owned();
+    let name = name.to_owned();
+    let joined =
+        tokio::task::spawn_blocking(move || profiles::load_env(&state_dir, &engine, &name)).await;
+    match joined {
+        Ok(Ok(stored)) => Ok(stored),
+        Ok(Err(e)) => Err(ResFrame::error(id, profile_code(&e), error_chain(&e))),
+        Err(_) => Err(ResFrame::error(
+            id,
+            ErrorCode::Internal,
+            "profile task failed",
+        )),
+    }
+}
+
+/// Refuses a management operation on an env-kind profile with the
+/// given code and message; an oauth profile passes through. The error
+/// side is the response frame to write.
+async fn refuse_env_profile(
+    core: &Ctx,
+    id: &str,
+    engine: &str,
+    name: &str,
+    refusal: ErrorCode,
+    message: impl FnOnce() -> String,
+) -> Result<(), ResFrame> {
+    match stored_profile_env(core, id, engine, name).await {
+        Ok(stored) if stored.kind == ProfileKind::Env => {
+            Err(ResFrame::error(id, refusal, message()))
+        }
+        Ok(_) => Ok(()),
+        Err(res) => Err(res),
+    }
+}
+
+/// An env-kind profile's auth state: authenticated when any of the
+/// adapter's declared auth keys is present non-empty in the profile's
+/// env map. The adapter's artifact-reading inspection is never
+/// consulted; an env profile has no credential artifacts.
+fn env_auth_status(adapter: &dyn Engine, env: &BTreeMap<String, String>) -> AuthStatus {
+    let authenticated = adapter
+        .required_auth_keys()
+        .iter()
+        .any(|key| env.get(*key).is_some_and(|value| !value.is_empty()));
+    if authenticated {
+        AuthStatus::Authenticated
+    } else {
+        AuthStatus::Unauthenticated
+    }
+}
+
+/// Answers `engine.status` from token-free inspection: the named
+/// profile, or every materialized profile of the engine. An oauth
+/// profile answers from the adapter's credential artifacts; an env
+/// profile answers from its env map, with the account fields unknown.
 async fn engine_status_res(core: &Ctx, id: &str, status: EngineStatus) -> ResFrame {
     let Some(engine) = core.manager().engine(&status.engine) else {
         return ResFrame::error(
@@ -1450,6 +1521,21 @@ async fn engine_status_res(core: &Ctx, id: &str, status: EngineStatus) -> ResFra
             Ok(profile) => profile,
             Err(e) => return ResFrame::error(id, profile_code(&e), error_chain(&e)),
         };
+        let stored = match stored_profile_env(core, id, &status.engine, &name).await {
+            Ok(stored) => stored,
+            Err(res) => return res,
+        };
+        if stored.kind == ProfileKind::Env {
+            rows.push(ProfileAuth {
+                name,
+                status: auth_state(env_auth_status(engine.as_ref(), &stored.env)),
+                email: None,
+                plan: None,
+                paid_until: None,
+                subscribed_since: None,
+            });
+            continue;
+        }
         match engine.auth_status(&profile).await {
             Ok(auth) => {
                 let account = engine.account(&profile).await;
@@ -1480,6 +1566,18 @@ const DEFAULT_PROFILE: &str = "default";
 
 async fn engine_models_res(core: &Ctx, id: &str, models: EngineModels) -> ResFrame {
     let profile = models.profile.as_deref().unwrap_or(DEFAULT_PROFILE);
+    if let Err(res) = refuse_env_profile(
+        core,
+        id,
+        &models.engine,
+        profile,
+        ErrorCode::Unsupported,
+        || format!("env profile {profile} has no model listing"),
+    )
+    .await
+    {
+        return res;
+    }
     match core.engine_models(&models.engine, profile).await {
         Ok(list) => ok_res(
             id,
@@ -1505,6 +1603,18 @@ async fn engine_models_res(core: &Ctx, id: &str, models: EngineModels) -> ResFra
 
 async fn engine_usage_res(core: &Ctx, id: &str, usage: EngineUsage) -> ResFrame {
     let profile = usage.profile.as_deref().unwrap_or(DEFAULT_PROFILE);
+    if let Err(res) = refuse_env_profile(
+        core,
+        id,
+        &usage.engine,
+        profile,
+        ErrorCode::Unsupported,
+        || format!("env profile {profile} has no usage report"),
+    )
+    .await
+    {
+        return res;
+    }
     match core.engine_usage(&usage.engine, profile).await {
         Ok(info) => ok_res(
             id,
@@ -1524,9 +1634,23 @@ async fn engine_usage_res(core: &Ctx, id: &str, usage: EngineUsage) -> ResFrame 
 }
 
 /// Answers `engine.logout` with the adapter's host-side credential
-/// removal; a profile already logged out answers ok all the same.
+/// removal; a profile already logged out answers ok all the same. An
+/// env profile refuses: it has no credential artifacts, and its env
+/// map is removed only by `profile.delete`.
 async fn engine_logout_res(core: &Ctx, id: &str, logout: EngineLogout) -> ResFrame {
     let profile = logout.profile.as_deref().unwrap_or(DEFAULT_PROFILE);
+    if let Err(res) = refuse_env_profile(
+        core,
+        id,
+        &logout.engine,
+        profile,
+        ErrorCode::Invalid,
+        || format!("env profile {profile} has no logout; profile.delete removes it"),
+    )
+    .await
+    {
+        return res;
+    }
     match core.engine_logout(&logout.engine, profile).await {
         Ok(()) => ResFrame::ok_empty(id),
         // Invalid to match engine.status's unknown-engine answer.
@@ -1565,6 +1689,15 @@ async fn login_setup(core: &Ctx, id: &str, login: EngineLogin) -> Result<LoginSe
             format!("unknown engine {}", login.engine),
         ));
     };
+    refuse_env_profile(
+        core,
+        id,
+        &login.engine,
+        &login.profile,
+        ErrorCode::Invalid,
+        || format!("env profile {} has no login flow", login.profile),
+    )
+    .await?;
     let profile = {
         let state_dir = core.state_dir().to_owned();
         let engine_id = login.engine.clone();
