@@ -320,6 +320,155 @@ fn profile_env_roundtrips_through_a_sibling_file() {
 }
 
 #[test]
+fn create_materializes_an_empty_profile_and_refuses_a_second() {
+    let tmp = TempDir::new().unwrap();
+    let profile = profiles::create(tmp.path(), "claude", "work", ProfileKind::Oauth).unwrap();
+    assert!(profile.dir.is_dir());
+    // The same materialization a login target gets.
+    assert_shadow_link(&profile.dir, "claude", "projects");
+    // An oauth create writes no env file; absence means oauth.
+    assert!(!tmp.path().join("profiles/claude/work.env.json").exists());
+
+    assert!(matches!(
+        profiles::create(tmp.path(), "claude", "work", ProfileKind::Oauth).unwrap_err(),
+        ProfileError::Exists { .. }
+    ));
+}
+
+#[test]
+fn an_oauth_create_removes_a_stale_sibling_env_file() {
+    let tmp = TempDir::new().unwrap();
+    // An env file orphaned by an interrupted delete: no profile dir.
+    profiles::save_env(
+        tmp.path(),
+        "fake",
+        "work",
+        &ProfileEnv {
+            kind: ProfileKind::Env,
+            env: BTreeMap::from([("K".to_owned(), "stale".to_owned())]),
+        },
+    )
+    .unwrap();
+    assert!(!tmp.path().join("profiles/fake/work").exists());
+
+    profiles::create(tmp.path(), "fake", "work", ProfileKind::Oauth).unwrap();
+    assert!(!tmp.path().join("profiles/fake/work.env.json").exists());
+    let env = profiles::load_env(tmp.path(), "fake", "work").unwrap();
+    assert_eq!(env.kind, ProfileKind::Oauth);
+    assert!(env.env.is_empty());
+}
+
+#[test]
+fn a_name_aliasing_an_env_file_path_is_rejected() {
+    let tmp = TempDir::new().unwrap();
+    assert!(matches!(
+        profiles::create(tmp.path(), "fake", "x.env.json", ProfileKind::Oauth).unwrap_err(),
+        ProfileError::InvalidName { .. }
+    ));
+
+    // The profile whose env file that name would alias is unaffected.
+    profiles::create(tmp.path(), "fake", "x", ProfileKind::Oauth).unwrap();
+    profiles::set_env(
+        tmp.path(),
+        "fake",
+        "x",
+        BTreeMap::from([("K".to_owned(), "v".to_owned())]),
+    )
+    .unwrap();
+    assert_eq!(
+        profiles::env_names(tmp.path(), "fake", "x").unwrap(),
+        vec!["K".to_owned()]
+    );
+}
+
+#[test]
+fn an_env_kind_create_persists_the_kind_with_an_empty_map() {
+    let tmp = TempDir::new().unwrap();
+    profiles::create(tmp.path(), "fake", "work", ProfileKind::Env).unwrap();
+    let env = profiles::load_env(tmp.path(), "fake", "work").unwrap();
+    assert_eq!(env.kind, ProfileKind::Env);
+    assert!(env.env.is_empty());
+}
+
+#[test]
+fn set_env_replaces_the_whole_map_and_keeps_the_kind() {
+    let tmp = TempDir::new().unwrap();
+    profiles::create(tmp.path(), "fake", "work", ProfileKind::Env).unwrap();
+    profiles::set_env(
+        tmp.path(),
+        "fake",
+        "work",
+        BTreeMap::from([
+            ("A".to_owned(), "1".to_owned()),
+            ("B".to_owned(), "2".to_owned()),
+        ]),
+    )
+    .unwrap();
+    profiles::set_env(
+        tmp.path(),
+        "fake",
+        "work",
+        BTreeMap::from([("C".to_owned(), "3".to_owned())]),
+    )
+    .unwrap();
+
+    let env = profiles::load_env(tmp.path(), "fake", "work").unwrap();
+    assert_eq!(env.kind, ProfileKind::Env);
+    assert_eq!(env.env, BTreeMap::from([("C".to_owned(), "3".to_owned())]));
+    assert_eq!(
+        profiles::env_names(tmp.path(), "fake", "work").unwrap(),
+        vec!["C".to_owned()]
+    );
+}
+
+#[test]
+fn set_env_and_env_names_are_not_found_on_a_missing_profile() {
+    let tmp = TempDir::new().unwrap();
+    assert!(matches!(
+        profiles::set_env(tmp.path(), "fake", "ghost", BTreeMap::new()).unwrap_err(),
+        ProfileError::NotFound { .. }
+    ));
+    assert!(matches!(
+        profiles::env_names(tmp.path(), "fake", "ghost").unwrap_err(),
+        ProfileError::NotFound { .. }
+    ));
+}
+
+#[test]
+fn delete_removes_the_directory_and_the_sibling_env_file() {
+    let tmp = TempDir::new().unwrap();
+    profiles::create(tmp.path(), "fake", "work", ProfileKind::Env).unwrap();
+    profiles::set_env(
+        tmp.path(),
+        "fake",
+        "work",
+        BTreeMap::from([("K".to_owned(), "v".to_owned())]),
+    )
+    .unwrap();
+    let file = tmp.path().join("profiles/fake/work.env.json");
+    assert!(file.is_file());
+
+    profiles::delete(tmp.path(), "fake", "work").unwrap();
+    assert!(!tmp.path().join("profiles/fake/work").exists());
+    assert!(!file.exists());
+
+    // A recreated profile inherits neither kind nor env.
+    profiles::create(tmp.path(), "fake", "work", ProfileKind::Oauth).unwrap();
+    let env = profiles::load_env(tmp.path(), "fake", "work").unwrap();
+    assert_eq!(env.kind, ProfileKind::Oauth);
+    assert!(env.env.is_empty());
+}
+
+#[test]
+fn deleting_a_missing_profile_is_not_found() {
+    let tmp = TempDir::new().unwrap();
+    assert!(matches!(
+        profiles::delete(tmp.path(), "fake", "ghost").unwrap_err(),
+        ProfileError::NotFound { .. }
+    ));
+}
+
+#[test]
 fn a_profile_without_an_env_file_is_oauth_with_no_env() {
     let tmp = TempDir::new().unwrap();
     let env = profiles::load_env(tmp.path(), "claude", "default").unwrap();

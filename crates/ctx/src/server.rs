@@ -21,11 +21,12 @@ use tokio_util::sync::CancellationToken;
 use crate::api::{Ctx, CtxError, Session};
 use crate::engine::{
     AuthStatus, EngineError, LoginCtx, LoginFlow, LoginInputs, LoginPromptDetail, LoginSink,
+    reserved_env_union,
 };
 use crate::harness::AnswerError;
 use crate::image::cache::fetch_targets;
 use crate::image::{BuildRequest, ImageBuilder, ImageError, StatusReport};
-use crate::profiles::{self, ProfileError};
+use crate::profiles::{self, ProfileError, ProfileKind};
 use crate::session::SessionError;
 use crate::store::{Store, StoreError};
 use crate::wire::{
@@ -33,10 +34,11 @@ use crate::wire::{
     EngineStatus, EngineStatusOk, EngineUsage, EngineUsageOk, ErrorCode, Event, EventFrame,
     FetchedBinary, Frame, FrameCodec, FrameReader, FrameWriter, FramingError, Hello, HelloOk,
     ImageFetch, ImageFetchOk, ImageReport, ImageStatusOk, LoginCancel, LoginDone, LoginInput,
-    LoginPrompt, ModelSummary, PROTO_VERSION, ProfileAuth, ProfileAuthState, ProfileListOk,
-    ProfileSummary, ReqFrame, Request, ResFrame, SessionAttach, SessionAttachOk, SessionBroken,
-    SessionCreateOk, SessionListOk, SessionRun, SessionSend, SessionSetProfile, SessionState,
-    SessionSummary, ToolSpec, error_chain,
+    LoginPrompt, ModelSummary, PROTO_VERSION, ProfileAuth, ProfileAuthState, ProfileCreate,
+    ProfileEnv, ProfileEnvOk, ProfileListOk, ProfileSetEnv, ProfileSummary, ReqFrame, Request,
+    ResFrame, SessionAttach, SessionAttachOk, SessionBroken, SessionCreateOk, SessionListOk,
+    SessionRun, SessionSend, SessionSetProfile, SessionState, SessionSummary, ToolSpec,
+    error_chain,
 };
 
 mod hub;
@@ -758,6 +760,9 @@ impl Server {
                 let applied = core.harness().tool_result(&result.call_id, outcome).await;
                 answer_res(id, applied.map(|_| ()))
             }
+            Request::ProfileCreate(create) => profile_create_res(core, id, create).await,
+            Request::ProfileSetEnv(set) => profile_set_env_res(core, id, set).await,
+            Request::ProfileEnv(env) => profile_env_res(core, id, env).await,
             Request::ProfileList(list) => profile_list_res(core, id, list.engine).await,
             Request::ProfileDelete(delete) => {
                 profile_delete_res(core, id, delete.engine, delete.name).await
@@ -1213,21 +1218,110 @@ async fn image_fetch_res(core: &Ctx, id: &str, fetch: ImageFetch) -> ResFrame {
     ok_res(id, &ImageFetchOk { fetched })
 }
 
-/// Lists materialized profiles.
+/// Lists materialized profiles with their kinds.
 async fn profile_list_res(core: &Ctx, id: &str, engine: Option<String>) -> ResFrame {
     let state_dir = core.state_dir().to_owned();
-    let joined =
-        tokio::task::spawn_blocking(move || profiles::list(&state_dir, engine.as_deref())).await;
+    let joined = tokio::task::spawn_blocking(move || {
+        let listed = profiles::list(&state_dir, engine.as_deref())?;
+        let mut rows = Vec::new();
+        for (engine, name) in listed {
+            // A hand-corrupted env file degrades its row to the default
+            // kind; one bad profile never fails the whole enumeration.
+            let kind = profiles::load_env(&state_dir, &engine, &name).map_or_else(
+                |e| {
+                    tracing::warn!(engine, name, error = %e, "profile env unreadable; kind reads oauth");
+                    ProfileKind::default()
+                },
+                |env| env.kind,
+            );
+            rows.push(ProfileSummary { engine, name, kind });
+        }
+        Ok::<_, ProfileError>(rows)
+    })
+    .await;
     match joined {
-        Ok(Ok(profiles)) => ok_res(
+        Ok(Ok(profiles)) => ok_res(id, &ProfileListOk { profiles }),
+        Ok(Err(e)) => ResFrame::error(id, profile_code(&e), error_chain(&e)),
+        Err(_) => ResFrame::error(id, ErrorCode::Internal, "profile task failed"),
+    }
+}
+
+/// Creates an empty profile of the requested kind.
+async fn profile_create_res(core: &Ctx, id: &str, create: ProfileCreate) -> ResFrame {
+    if core.manager().engine(&create.engine).is_none() {
+        return ResFrame::error(
             id,
-            &ProfileListOk {
-                profiles: profiles
-                    .into_iter()
-                    .map(|(engine, name)| ProfileSummary { engine, name })
-                    .collect(),
-            },
-        ),
+            ErrorCode::Invalid,
+            format!("unknown engine {}", create.engine),
+        );
+    }
+    let state_dir = core.state_dir().to_owned();
+    let kind = create.kind.unwrap_or_default();
+    let joined = tokio::task::spawn_blocking(move || {
+        profiles::create(&state_dir, &create.engine, &create.name, kind)
+    })
+    .await;
+    match joined {
+        Ok(Ok(_)) => ResFrame::ok_empty(id),
+        Ok(Err(e)) => ResFrame::error(id, profile_code(&e), error_chain(&e)),
+        Err(_) => ResFrame::error(id, ErrorCode::Internal, "profile task failed"),
+    }
+}
+
+/// Replaces a profile's env map in full, validated against the
+/// profile's own engine: a reserved key or an unparseable value in a
+/// declared base-URL key is refused naming the key. The stored kind is
+/// untouched, and the values never appear on any response.
+async fn profile_set_env_res(core: &Ctx, id: &str, set: ProfileSetEnv) -> ResFrame {
+    let Some(adapter) = core.manager().engine(&set.engine) else {
+        return ResFrame::error(
+            id,
+            ErrorCode::Invalid,
+            format!("unknown engine {}", set.engine),
+        );
+    };
+    let reserved = reserved_env_union(adapter.as_ref());
+    for key in set.env.keys() {
+        if reserved.contains(key) {
+            return ResFrame::error(
+                id,
+                ErrorCode::Invalid,
+                format!("invalid env: {key} is reserved"),
+            );
+        }
+    }
+    for key in adapter.base_url_keys() {
+        if let Some(value) = set.env.get(*key)
+            && let Err(detail) = crate::egress::admission_from_url(value)
+        {
+            return ResFrame::error(
+                id,
+                ErrorCode::Invalid,
+                format!("invalid env: {key}: {detail}"),
+            );
+        }
+    }
+    let state_dir = core.state_dir().to_owned();
+    let joined = tokio::task::spawn_blocking(move || {
+        profiles::set_env(&state_dir, &set.engine, &set.name, set.env)
+    })
+    .await;
+    match joined {
+        Ok(Ok(())) => ResFrame::ok_empty(id),
+        Ok(Err(e)) => ResFrame::error(id, profile_code(&e), error_chain(&e)),
+        Err(_) => ResFrame::error(id, ErrorCode::Internal, "profile task failed"),
+    }
+}
+
+/// Reports a profile's env key names; the values stay host-side.
+async fn profile_env_res(core: &Ctx, id: &str, env: ProfileEnv) -> ResFrame {
+    let state_dir = core.state_dir().to_owned();
+    let joined = tokio::task::spawn_blocking(move || {
+        profiles::env_names(&state_dir, &env.engine, &env.name)
+    })
+    .await;
+    match joined {
+        Ok(Ok(keys)) => ok_res(id, &ProfileEnvOk { keys }),
         Ok(Err(e)) => ResFrame::error(id, profile_code(&e), error_chain(&e)),
         Err(_) => ResFrame::error(id, ErrorCode::Internal, "profile task failed"),
     }
@@ -1268,6 +1362,7 @@ fn profile_code(e: &ProfileError) -> ErrorCode {
     match e {
         ProfileError::InvalidName { .. } => ErrorCode::Invalid,
         ProfileError::NotFound { .. } => ErrorCode::NotFound,
+        ProfileError::Exists { .. } => ErrorCode::Conflict,
         ProfileError::ShadowOccupied { .. }
         | ProfileError::Io { .. }
         | ProfileError::Json { .. } => ErrorCode::Internal,

@@ -45,6 +45,8 @@ pub enum ProfileError {
     InvalidName { name: String },
     #[error("no profile {engine}/{name}")]
     NotFound { engine: String, name: String },
+    #[error("profile {engine}/{name} already exists")]
+    Exists { engine: String, name: String },
     #[error("{} exists and is not a shadow symlink", path.display())]
     ShadowOccupied { path: PathBuf },
     #[error("io error at {}", path.display())]
@@ -205,6 +207,55 @@ pub fn ensure(state_dir: &Path, engine: &str, name: &str) -> Result<Profile, Pro
     Ok(profile)
 }
 
+/// Creates an empty profile of the given kind, materialized exactly as
+/// a login target ([`ensure`]) so a later login or mount finds the same
+/// directory. An `env`-kind profile persists its kind through the
+/// sibling env file with an empty map; an `oauth` profile writes no env
+/// file, absence meaning `oauth`, and removes any stale sibling env
+/// file an interrupted delete left behind.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::Exists`] when the profile already exists,
+/// and an error for an invalid component or a filesystem failure.
+pub fn create(
+    state_dir: &Path,
+    engine: &str,
+    name: &str,
+    kind: ProfileKind,
+) -> Result<Profile, ProfileError> {
+    let profile = profile(state_dir, engine, name)?;
+    if profile.dir.exists() {
+        return Err(ProfileError::Exists {
+            engine: engine.to_owned(),
+            name: name.to_owned(),
+        });
+    }
+    let profile = ensure(state_dir, engine, name)?;
+    match kind {
+        ProfileKind::Env => save_env(
+            state_dir,
+            engine,
+            name,
+            &ProfileEnv {
+                kind,
+                env: BTreeMap::new(),
+            },
+        )?,
+        ProfileKind::Oauth => {
+            // Absence of the env file is what marks the profile oauth,
+            // so a stale one left by an interrupted delete must go.
+            let env_path = env_file(state_dir, engine, name)?;
+            match fs::remove_file(&env_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_err(&env_path, e)),
+            }
+        }
+    }
+    Ok(profile)
+}
+
 /// Lists materialized profiles as engine and name pairs, sorted; with an
 /// engine, only that engine's. Missing directories list as empty.
 ///
@@ -231,20 +282,34 @@ pub fn list(state_dir: &Path, engine: Option<&str>) -> Result<Vec<(String, Strin
     Ok(profiles)
 }
 
-/// Deletes one profile's directory tree, credentials included.
+/// Deletes one profile: its directory tree, credentials included, and
+/// its sibling env file, so a later profile of the same name inherits
+/// neither kind nor env. The env file is removed even when the
+/// directory is already gone.
 ///
 /// # Errors
 ///
 /// Returns [`ProfileError::NotFound`] when the profile does not exist.
 pub fn delete(state_dir: &Path, engine: &str, name: &str) -> Result<(), ProfileError> {
     let profile = profile(state_dir, engine, name)?;
-    match fs::remove_dir_all(&profile.dir) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(ProfileError::NotFound {
+    let removed = match fs::remove_dir_all(&profile.dir) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(io_err(&profile.dir, e)),
+    };
+    let env_path = env_file(state_dir, engine, name)?;
+    match fs::remove_file(&env_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_err(&env_path, e)),
+    }
+    if removed {
+        Ok(())
+    } else {
+        Err(ProfileError::NotFound {
             engine: engine.to_owned(),
             name: name.to_owned(),
-        }),
-        Err(e) => Err(io_err(&profile.dir, e)),
+        })
     }
 }
 
@@ -334,6 +399,50 @@ pub fn save_env(
     file.sync_data().map_err(|e| io_err(&tmp, e))?;
     drop(file);
     fs::rename(&tmp, &path).map_err(|e| io_err(&path, e))
+}
+
+/// Replaces a profile's env map in full, keeping its stored kind.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::NotFound`] when the profile does not exist,
+/// and an error for an invalid component, an unreadable env file, or a
+/// filesystem failure.
+pub fn set_env(
+    state_dir: &Path,
+    engine: &str,
+    name: &str,
+    env: BTreeMap<String, String>,
+) -> Result<(), ProfileError> {
+    let mut stored = existing_env(state_dir, engine, name)?;
+    stored.env = env;
+    save_env(state_dir, engine, name, &stored)
+}
+
+/// The names of a profile's env keys, sorted; the values stay in the
+/// host-side file.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::NotFound`] when the profile does not exist,
+/// and an error for an invalid component or an unreadable env file.
+pub fn env_names(state_dir: &Path, engine: &str, name: &str) -> Result<Vec<String>, ProfileError> {
+    Ok(existing_env(state_dir, engine, name)?
+        .env
+        .into_keys()
+        .collect())
+}
+
+/// Loads the env of a profile that must already be materialized.
+fn existing_env(state_dir: &Path, engine: &str, name: &str) -> Result<ProfileEnv, ProfileError> {
+    let profile = profile(state_dir, engine, name)?;
+    if !profile.dir.is_dir() {
+        return Err(ProfileError::NotFound {
+            engine: engine.to_owned(),
+            name: name.to_owned(),
+        });
+    }
+    load_env(state_dir, engine, name)
 }
 
 /// The names of a directory's subdirectories; a missing directory has
@@ -428,7 +537,9 @@ fn engine_state_mount(engine: &str) -> String {
 }
 
 fn check_name(name: &str) -> Result<(), ProfileError> {
-    if !valid_name(name) {
+    // A name ending in the env-file suffix would alias another
+    // profile's sibling env file.
+    if !valid_name(name) || name.ends_with(ENV_FILE_SUFFIX) {
         return Err(ProfileError::InvalidName {
             name: name.to_owned(),
         });

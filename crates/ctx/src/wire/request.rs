@@ -8,6 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::egress::EgressMode;
+use crate::profiles::ProfileKind;
 
 wire_enum! {
     /// Every request the protocol defines, keyed by its wire type.
@@ -35,6 +36,9 @@ wire_enum! {
         "engine.models" => EngineModels(EngineModels),
         "engine.usage" => EngineUsage(EngineUsage),
         "engine.health" => EngineHealth(EngineHealth),
+        "profile.create" => ProfileCreate(ProfileCreate),
+        "profile.set_env" => ProfileSetEnv(ProfileSetEnv),
+        "profile.env" => ProfileEnv(ProfileEnv),
         "profile.list" => ProfileList(ProfileList),
         "profile.delete" => ProfileDelete(ProfileDelete),
         "image.build" => ImageBuild(ImageBuild),
@@ -354,6 +358,32 @@ pub struct EngineHealth {
     pub engine: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+}
+
+/// Creates an empty credential profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileCreate {
+    pub engine: String,
+    pub name: String,
+    /// How the profile authenticates; absent means `oauth`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ProfileKind>,
+}
+
+/// Replaces a profile's env map in full. Write-only: no response ever
+/// echoes the values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSetEnv {
+    pub engine: String,
+    pub name: String,
+    pub env: BTreeMap<String, String>,
+}
+
+/// Reports a profile's env key names, never values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileEnv {
+    pub engine: String,
+    pub name: String,
 }
 
 /// Lists credential profiles, optionally for one engine.

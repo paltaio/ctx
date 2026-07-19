@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::SessionState;
+use crate::profiles::ProfileKind;
 
 /// Successful `hello`: the selected protocol version and the server build.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,6 +135,17 @@ pub struct ProfileListOk {
 pub struct ProfileSummary {
     pub engine: String,
     pub name: String,
+    /// How the profile authenticates its engine; a profile without an
+    /// env file reads `oauth`.
+    #[serde(default)]
+    pub kind: ProfileKind,
+}
+
+/// Successful `profile.env`: the env map's key names, sorted. The
+/// values never appear on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileEnvOk {
+    pub keys: Vec<String>,
 }
 
 /// Successful `image.status`: the environment image's presence and build

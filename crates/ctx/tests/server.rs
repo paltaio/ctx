@@ -13,15 +13,17 @@ use std::time::Duration;
 use ctx::config::Config;
 use ctx::engine::fake::{self, FakeEngine};
 use ctx::engine::{AccountInfo, Engine};
+use ctx::profiles::ProfileKind;
 use ctx::sandbox::{SandboxDriver, SandboxId, SandboxInfo, SandboxSpec};
 use ctx::server::{ServeError, Server};
 use ctx::store::{AgentMeta, FsStore, SessionMeta, Store};
 use ctx::wire::{
     EngineHealth, EngineLogin, EngineLogout, EngineModels, EngineStatus, ErrorCode, Event,
     EventFrame, Frame, FrameCodec, Hello, ImageBuild, ImageFetch, Log, LoginCancel, LoginInput,
-    ProfileList, QuestionAnswer, ReqFrame, Request, ResFrame, SessionAttach, SessionCreate,
-    SessionDelete, SessionDetach, SessionList, SessionRun, SessionSend, SessionSetProfile,
-    SessionState, Shutdown, ToolRegister, ToolResult, ToolSpec,
+    ProfileCreate, ProfileDelete, ProfileEnv, ProfileList, ProfileSetEnv, QuestionAnswer, ReqFrame,
+    Request, ResFrame, SessionAttach, SessionCreate, SessionDelete, SessionDetach, SessionList,
+    SessionRun, SessionSend, SessionSetProfile, SessionState, Shutdown, ToolRegister, ToolResult,
+    ToolSpec,
 };
 use ctx::{Ctx, SessionSpec};
 use futures_util::{SinkExt, StreamExt};
@@ -1991,8 +1993,362 @@ async fn profile_list_reports_materialized_profiles() {
     assert!(res.ok, "profile.list failed: {res:?}");
     assert_eq!(
         res.data.unwrap(),
-        json!({"profiles": [{"engine": "fake", "name": "default"}]})
+        json!({"profiles": [{"engine": "fake", "name": "default", "kind": "oauth"}]})
     );
+}
+
+#[tokio::test]
+async fn profile_create_conflicts_on_an_existing_profile_and_rejects_bad_input() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    let create = |name: &str| {
+        Request::ProfileCreate(ProfileCreate {
+            engine: "fake".into(),
+            name: name.into(),
+            kind: None,
+        })
+    };
+    send_req(&mut client, "c1", &create("work")).await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "create failed: {res:?}");
+    assert!(res.data.is_none(), "create echoes nothing: {res:?}");
+    // The directory a login or mount would use is materialized.
+    assert!(d.dir.path().join("state/profiles/fake/work").is_dir());
+
+    send_req(&mut client, "c2", &create("work")).await;
+    let res = next_res(&mut client).await;
+    assert_eq!(error_code(&res), ErrorCode::Conflict);
+
+    send_req(&mut client, "c3", &create("bad/name")).await;
+    let res = next_res(&mut client).await;
+    assert_eq!(error_code(&res), ErrorCode::Invalid);
+
+    send_req(
+        &mut client,
+        "c4",
+        &Request::ProfileCreate(ProfileCreate {
+            engine: "ghost".into(),
+            name: "work".into(),
+            kind: None,
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert_eq!(error_code(&res), ErrorCode::Invalid);
+}
+
+#[tokio::test]
+async fn profile_list_reports_each_profiles_kind() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    send_req(
+        &mut client,
+        "c1",
+        &Request::ProfileCreate(ProfileCreate {
+            engine: "fake".into(),
+            name: "auth".into(),
+            kind: None,
+        }),
+    )
+    .await;
+    assert!(next_res(&mut client).await.ok);
+    send_req(
+        &mut client,
+        "c2",
+        &Request::ProfileCreate(ProfileCreate {
+            engine: "fake".into(),
+            name: "keys".into(),
+            kind: Some(ProfileKind::Env),
+        }),
+    )
+    .await;
+    assert!(next_res(&mut client).await.ok);
+
+    send_req(
+        &mut client,
+        "c3",
+        &Request::ProfileList(ProfileList { engine: None }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "profile.list failed: {res:?}");
+    assert_eq!(
+        res.data.unwrap(),
+        json!({"profiles": [
+            {"engine": "fake", "name": "auth", "kind": "oauth"},
+            {"engine": "fake", "name": "keys", "kind": "env"},
+        ]})
+    );
+}
+
+#[tokio::test]
+async fn profile_set_env_replaces_the_map_and_profile_env_reports_names_only() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    send_req(
+        &mut client,
+        "c1",
+        &Request::ProfileCreate(ProfileCreate {
+            engine: "fake".into(),
+            name: "keys".into(),
+            kind: Some(ProfileKind::Env),
+        }),
+    )
+    .await;
+    assert!(next_res(&mut client).await.ok);
+
+    let set_env = |env: &[(&str, &str)]| {
+        Request::ProfileSetEnv(ProfileSetEnv {
+            engine: "fake".into(),
+            name: "keys".into(),
+            env: env
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        })
+    };
+    let get_env = Request::ProfileEnv(ProfileEnv {
+        engine: "fake".into(),
+        name: "keys".into(),
+    });
+
+    send_req(
+        &mut client,
+        "c2",
+        &set_env(&[("A", "secret-1"), ("B", "secret-2")]),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "set_env failed: {res:?}");
+    assert!(res.data.is_none(), "set_env echoes nothing: {res:?}");
+
+    // Key names only, sorted; the values never appear on the wire.
+    send_req(&mut client, "c3", &get_env).await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "profile.env failed: {res:?}");
+    assert_eq!(res.data.unwrap(), json!({"keys": ["A", "B"]}));
+
+    // A second set replaces the whole map: the old keys are gone.
+    send_req(&mut client, "c4", &set_env(&[("C", "secret-3")])).await;
+    assert!(next_res(&mut client).await.ok);
+    send_req(&mut client, "c5", &get_env).await;
+    let res = next_res(&mut client).await;
+    assert_eq!(res.data.unwrap(), json!({"keys": ["C"]}));
+
+    // The stored kind survives every replace.
+    send_req(
+        &mut client,
+        "c6",
+        &Request::ProfileList(ProfileList {
+            engine: Some("fake".into()),
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert_eq!(
+        res.data.unwrap(),
+        json!({"profiles": [{"engine": "fake", "name": "keys", "kind": "env"}]})
+    );
+}
+
+#[tokio::test]
+async fn profile_set_env_rejects_reserved_and_unparseable_base_url_keys_by_name() {
+    let engine: Arc<dyn Engine> =
+        common_fake::ScriptEngine::new(&[]).with_base_url_keys(&["FAKE_BASE_URL"]);
+    let d = daemon_with(vec![engine]).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    send_req(
+        &mut client,
+        "c1",
+        &Request::ProfileCreate(ProfileCreate {
+            engine: "fake".into(),
+            name: "keys".into(),
+            kind: Some(ProfileKind::Env),
+        }),
+    )
+    .await;
+    assert!(next_res(&mut client).await.ok);
+
+    let set_env = |name: &str, key: &str, value: &str| {
+        Request::ProfileSetEnv(ProfileSetEnv {
+            engine: "fake".into(),
+            name: name.into(),
+            env: BTreeMap::from([(key.to_owned(), value.to_owned())]),
+        })
+    };
+
+    // An adapter-declared reserved key, refused by name.
+    send_req(&mut client, "c2", &set_env("keys", fake::SCRIPT_ENV, "x")).await;
+    let res = next_res(&mut client).await;
+    assert_eq!(error_code(&res), ErrorCode::Invalid);
+    assert!(
+        res.error
+            .as_ref()
+            .unwrap()
+            .message
+            .contains(fake::SCRIPT_ENV),
+        "rejection must name the key: {res:?}"
+    );
+
+    // A core reserved key, same shape.
+    send_req(&mut client, "c3", &set_env("keys", "HTTP_PROXY", "x")).await;
+    let res = next_res(&mut client).await;
+    assert_eq!(error_code(&res), ErrorCode::Invalid);
+    assert!(res.error.as_ref().unwrap().message.contains("HTTP_PROXY"));
+
+    // An unparseable value in a declared base-URL key, refused by name.
+    send_req(
+        &mut client,
+        "c4",
+        &set_env("keys", "FAKE_BASE_URL", "not a url"),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert_eq!(error_code(&res), ErrorCode::Invalid);
+    assert!(
+        res.error
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("FAKE_BASE_URL"),
+        "rejection must name the key: {res:?}"
+    );
+
+    // A parseable base URL is accepted.
+    send_req(
+        &mut client,
+        "c5",
+        &set_env("keys", "FAKE_BASE_URL", "https://proxy.example"),
+    )
+    .await;
+    assert!(next_res(&mut client).await.ok);
+
+    // An unknown profile is not_found; an unknown engine is invalid.
+    send_req(&mut client, "c6", &set_env("ghost", "A", "1")).await;
+    let res = next_res(&mut client).await;
+    assert_eq!(error_code(&res), ErrorCode::NotFound);
+    send_req(
+        &mut client,
+        "c7",
+        &Request::ProfileSetEnv(ProfileSetEnv {
+            engine: "ghost".into(),
+            name: "keys".into(),
+            env: BTreeMap::new(),
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert_eq!(error_code(&res), ErrorCode::Invalid);
+}
+
+#[tokio::test]
+async fn profile_env_is_not_found_on_a_missing_profile() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    send_req(
+        &mut client,
+        "c1",
+        &Request::ProfileEnv(ProfileEnv {
+            engine: "fake".into(),
+            name: "ghost".into(),
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert_eq!(error_code(&res), ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn profile_delete_removes_the_sibling_env_file_and_a_recreate_starts_clean() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    send_req(
+        &mut client,
+        "c1",
+        &Request::ProfileCreate(ProfileCreate {
+            engine: "fake".into(),
+            name: "keys".into(),
+            kind: Some(ProfileKind::Env),
+        }),
+    )
+    .await;
+    assert!(next_res(&mut client).await.ok);
+    send_req(
+        &mut client,
+        "c2",
+        &Request::ProfileSetEnv(ProfileSetEnv {
+            engine: "fake".into(),
+            name: "keys".into(),
+            env: BTreeMap::from([("A".to_owned(), "secret".to_owned())]),
+        }),
+    )
+    .await;
+    assert!(next_res(&mut client).await.ok);
+    let env_file = d.dir.path().join("state/profiles/fake/keys.env.json");
+    assert!(env_file.is_file());
+
+    send_req(
+        &mut client,
+        "c3",
+        &Request::ProfileDelete(ProfileDelete {
+            engine: "fake".into(),
+            name: "keys".into(),
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "delete failed: {res:?}");
+    assert!(!env_file.exists(), "the sibling env file must go too");
+    assert!(!d.dir.path().join("state/profiles/fake/keys").exists());
+
+    // A recreated profile inherits neither kind nor env.
+    send_req(
+        &mut client,
+        "c4",
+        &Request::ProfileCreate(ProfileCreate {
+            engine: "fake".into(),
+            name: "keys".into(),
+            kind: None,
+        }),
+    )
+    .await;
+    assert!(next_res(&mut client).await.ok);
+    send_req(
+        &mut client,
+        "c5",
+        &Request::ProfileList(ProfileList {
+            engine: Some("fake".into()),
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert_eq!(
+        res.data.unwrap(),
+        json!({"profiles": [{"engine": "fake", "name": "keys", "kind": "oauth"}]})
+    );
+    send_req(
+        &mut client,
+        "c6",
+        &Request::ProfileEnv(ProfileEnv {
+            engine: "fake".into(),
+            name: "keys".into(),
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert_eq!(res.data.unwrap(), json!({"keys": []}));
 }
 
 #[tokio::test]

@@ -84,17 +84,17 @@ pub use request::{
     AgentDefinition, ApprovalAnswer, ApprovalMode, ApprovalPolicy, ApprovalTimeout, Caps,
     ContextBudget, ContextBudgetPolicy, ContextStep, EgressSpec, EngineDeathPolicy, EngineHealth,
     EngineLogin, EngineLogout, EngineModels, EngineStatus, EngineUsage, Hello, ImageBuild,
-    ImageFetch, ImageStatus, LoginCancel, LoginInput, Policies, ProfileDelete, ProfileList,
-    QuestionAnswer, QuestionPolicy, RESERVED_TOOL_NAMES, RateLimitAction, RateLimitPolicy, Request,
-    SessionAttach, SessionCreate, SessionDelete, SessionDetach, SessionInterrupt, SessionKill,
-    SessionList, SessionRun, SessionSend, SessionSetProfile, Shutdown, ToolRegister, ToolResult,
-    ToolSpec,
+    ImageFetch, ImageStatus, LoginCancel, LoginInput, Policies, ProfileCreate, ProfileDelete,
+    ProfileEnv, ProfileList, ProfileSetEnv, QuestionAnswer, QuestionPolicy, RESERVED_TOOL_NAMES,
+    RateLimitAction, RateLimitPolicy, Request, SessionAttach, SessionCreate, SessionDelete,
+    SessionDetach, SessionInterrupt, SessionKill, SessionList, SessionRun, SessionSend,
+    SessionSetProfile, Shutdown, ToolRegister, ToolResult, ToolSpec,
 };
 pub use response::{
     EngineBinaryStatus, EngineLoginOk, EngineModelsOk, EngineStatusOk, EngineUsageOk,
     FetchedBinary, HelloOk, ImageFetchOk, ImageReport, ImageStatusOk, ModelSummary, ProfileAuth,
-    ProfileAuthState, ProfileListOk, ProfileSummary, SessionAttachOk, SessionCreateOk,
-    SessionListOk, SessionSummary,
+    ProfileAuthState, ProfileEnvOk, ProfileListOk, ProfileSummary, SessionAttachOk,
+    SessionCreateOk, SessionListOk, SessionSummary,
 };
 
 /// The protocol version carried in every frame's `v` field.
