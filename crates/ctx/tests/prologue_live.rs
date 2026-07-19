@@ -164,6 +164,7 @@ async fn the_prologue_alone_drives_ask_and_result_through_the_sandbox() {
             effort: None,
             prompt: PROMPT.to_owned(),
             profiles: profile_map.clone(),
+            env: BTreeMap::new(),
             workspace: None,
             caps: None,
             policies: None,

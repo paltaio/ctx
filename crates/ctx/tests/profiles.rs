@@ -379,6 +379,7 @@ fn session_creation_pre_creates_the_shadow_target_dirs() {
                 ("claude".into(), "default".into()),
                 ("codex".into(), "work".into()),
             ]),
+            env: BTreeMap::new(),
             workspace: None,
             caps: None,
             policies: None,

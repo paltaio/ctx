@@ -14,7 +14,7 @@
 //! It lives here in the console process, not in the ctx library: it is a
 //! consumer of the public `Ctx` API, not core session behaviour.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -174,6 +174,7 @@ impl Keepalive {
             effort: None,
             prompt: KEEPALIVE_PROMPT.to_owned(),
             profiles: [(ENGINE.to_owned(), profile.to_owned())].into(),
+            env: BTreeMap::new(),
             workspace: Some(workspace),
             caps: None,
             policies: None,

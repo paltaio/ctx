@@ -96,6 +96,7 @@ fn full_session_create() -> Request {
         effort: Some("high".into()),
         prompt: "do the thing".into(),
         profiles,
+        env: BTreeMap::new(),
         workspace: None,
         caps: Some(Caps {
             max_budget_usd: Some(2.5),
@@ -254,6 +255,21 @@ fn session_create_egress_decodes_from_raw_json() {
         Request::decode("session.create", &bogus),
         Err(DecodeError::Payload(_))
     ));
+}
+
+#[test]
+fn session_create_env_defaults_empty_and_decodes_when_given() {
+    let absent = json!({"engine":"fake","prompt":"p","profiles":{}});
+    let Request::SessionCreate(create) = Request::decode("session.create", &absent).unwrap() else {
+        panic!("expected session.create");
+    };
+    assert!(create.env.is_empty());
+
+    let given = json!({"engine":"fake","prompt":"p","profiles":{},"env":{"APP_FLAG":"on"}});
+    let Request::SessionCreate(create) = Request::decode("session.create", &given).unwrap() else {
+        panic!("expected session.create");
+    };
+    assert_eq!(create.env["APP_FLAG"], "on");
 }
 
 #[test]

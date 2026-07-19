@@ -134,6 +134,7 @@ fn meta(state: SessionState) -> SessionMeta {
             effort: None,
             prompt: "count the machines".into(),
             profiles: BTreeMap::from([("claude".into(), "default".into())]),
+            env: BTreeMap::new(),
             workspace: None,
             caps: None,
             policies: None,
@@ -462,6 +463,29 @@ async fn session_list_returns_seeded_session_with_state() {
     .await;
     let res = next_res(&mut client).await;
     assert!(res.ok);
+    assert_eq!(
+        res.data.unwrap(),
+        json!({"sessions": [{"session": "s1", "state": "running", "engine": "claude", "pins": {"claude": "2.1.201"}, "profiles": {"claude": "default"}}]})
+    );
+}
+
+#[tokio::test]
+async fn session_list_never_carries_session_env_values() {
+    let d = daemon().await;
+    let mut meta = meta(SessionState::Running);
+    meta.config.env = BTreeMap::from([("APP_KEY".into(), "env-secret".into())]);
+    d.store.create_session("s1", &meta).unwrap();
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+    send_req(
+        &mut client,
+        "c1",
+        &Request::SessionList(SessionList { filter: None }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok);
+    // The row shape is exactly the summary; env never rides a response.
     assert_eq!(
         res.data.unwrap(),
         json!({"sessions": [{"session": "s1", "state": "running", "engine": "claude", "pins": {"claude": "2.1.201"}, "profiles": {"claude": "default"}}]})

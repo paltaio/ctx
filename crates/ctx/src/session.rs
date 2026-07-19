@@ -7,7 +7,7 @@
 //! manager produces is appended to the store before it is published to the
 //! hub.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -20,7 +20,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::task::TaskTracker;
 
 use crate::egress::{EgressMode, EgressPolicy};
-use crate::engine::Engine;
+use crate::engine::{Engine, reserved_env_union};
 use crate::image::cache::FetchError;
 use crate::sandbox::{SandboxError, SandboxRegistry};
 use crate::server::EventHub;
@@ -102,6 +102,8 @@ pub enum SessionError {
     InvalidWorkspace { detail: String },
     #[error("invalid tools[{index}].name: \"{name}\" is a reserved harness tool name")]
     ReservedToolName { index: usize, name: String },
+    #[error("invalid env: {key} is reserved")]
+    ReservedEnvKey { key: String },
     #[error("root agent only")]
     RootOnly,
     #[error("already submitted")]
@@ -152,6 +154,7 @@ impl SessionError {
             | Self::InvalidEgress { .. }
             | Self::InvalidWorkspace { .. }
             | Self::ReservedToolName { .. }
+            | Self::ReservedEnvKey { .. }
             | Self::InvalidAgents { .. }
             | Self::EngineUnnamed
             | Self::RebindInvalid { .. }
@@ -445,6 +448,7 @@ impl SessionManager {
             });
         }
         validate_egress(&spec)?;
+        self.validate_env(&spec)?;
         // An external workspace is mounted, never created: a bad path
         // caught here would otherwise surface as a Docker mount failure
         // on the first turn.
@@ -1061,6 +1065,26 @@ impl SessionManager {
             }
         }
         Ok(resolved)
+    }
+
+    /// Rejects session env naming a reserved key. Session env survives
+    /// engine switches, so keys are checked against the reserved union
+    /// across every registered engine, not just the create's engine.
+    fn validate_env(&self, spec: &SessionCreate) -> Result<(), SessionError> {
+        if spec.env.is_empty() {
+            return Ok(());
+        }
+        let reserved: BTreeSet<String> = self
+            .engines_lock()
+            .values()
+            .flat_map(|engine| reserved_env_union(engine.as_ref()))
+            .collect();
+        for key in spec.env.keys() {
+            if reserved.contains(key) {
+                return Err(SessionError::ReservedEnvKey { key: key.clone() });
+            }
+        }
+        Ok(())
     }
 
     /// Rejects an invalid `agents` map while the caller can still fix

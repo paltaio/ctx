@@ -141,6 +141,7 @@ fn session_meta(
             effort: None,
             prompt: prompt.into(),
             profiles: profiles.clone(),
+            env: BTreeMap::new(),
             workspace: None,
             caps: None,
             policies: None,

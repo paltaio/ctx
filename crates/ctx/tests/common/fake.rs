@@ -59,6 +59,8 @@ pub(crate) struct ScriptEngine {
     /// The per-input character cap the engine claims; `None` mirrors an
     /// engine with no input-channel cap.
     char_cap: Option<u64>,
+    /// Reserved env keys the engine declares beyond [`SCRIPT_ENV`].
+    extra_reserved: Vec<String>,
     scripts: Mutex<VecDeque<String>>,
     specs: Mutex<Vec<TurnSpec>>,
 }
@@ -88,6 +90,7 @@ impl ScriptEngine {
             runtime_window: false,
             surface: None,
             char_cap: None,
+            extra_reserved: Vec::new(),
             scripts: Mutex::new(scripts.iter().cloned().collect()),
             specs: Mutex::new(Vec::new()),
         }
@@ -118,6 +121,16 @@ impl ScriptEngine {
     /// before it is shared.
     pub(crate) fn with_char_cap(mut self: Arc<Self>, char_cap: u64) -> Arc<Self> {
         Arc::get_mut(&mut self).unwrap().char_cap = Some(char_cap);
+        self
+    }
+
+    /// Adds an adapter-declared reserved env key beyond [`SCRIPT_ENV`];
+    /// call on a freshly built engine, before it is shared.
+    pub(crate) fn with_reserved_key(mut self: Arc<Self>, key: &str) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .unwrap()
+            .extra_reserved
+            .push(key.to_owned());
         self
     }
 
@@ -270,7 +283,9 @@ impl Engine for ScriptEngine {
     }
 
     fn reserved_env_keys(&self) -> Vec<String> {
-        vec![SCRIPT_ENV.to_owned()]
+        let mut keys = vec![SCRIPT_ENV.to_owned()];
+        keys.extend(self.extra_reserved.iter().cloned());
+        keys
     }
 
     fn steer_files(&self, agent: &str) -> Option<SteerFiles> {
@@ -844,6 +859,7 @@ pub(crate) fn create_spec(prompt: &str) -> SessionCreate {
         effort: None,
         prompt: prompt.to_owned(),
         profiles: BTreeMap::from([("fake".to_owned(), "default".to_owned())]),
+        env: BTreeMap::new(),
         workspace: None,
         caps: None,
         policies: None,

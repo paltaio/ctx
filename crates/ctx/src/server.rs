@@ -1792,6 +1792,7 @@ mod tests {
                 effort: None,
                 prompt: "p".into(),
                 profiles: BTreeMap::from([("claude".into(), "default".into())]),
+                env: BTreeMap::new(),
                 workspace: None,
                 caps: None,
                 policies: None,

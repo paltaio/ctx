@@ -175,6 +175,7 @@ async fn start_severed_session(profile_map: &BTreeMap<String, String>) -> Severe
             effort: None,
             prompt: PROMPT.to_owned(),
             profiles: profile_map.clone(),
+            env: BTreeMap::new(),
             workspace: None,
             caps: None,
             policies: None,

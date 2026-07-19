@@ -4,12 +4,14 @@
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use ctx::engine::ExecSpec;
+use ctx::engine::fake::SCRIPT_ENV;
+use ctx::engine::{Engine, ExecSpec};
 use ctx::harness::HarnessConfig;
 use ctx::sandbox::{
     ExecChunk, ExecHandle, ExecStream, SandboxDriver, SandboxError, SandboxId, SandboxInfo,
@@ -329,6 +331,61 @@ async fn an_invalid_external_workspace_is_refused_at_create() {
         rig.manager.create_session(missing).await.unwrap_err(),
         SessionError::InvalidWorkspace { .. }
     ));
+}
+
+#[tokio::test]
+async fn a_benign_session_env_persists_in_the_meta() {
+    let rig = rig(&[]);
+    let mut spec = create_spec("do it");
+    spec.env = BTreeMap::from([("APP_FLAG".to_owned(), "on".to_owned())]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+
+    let meta = rig.store.read_meta(&sid).unwrap();
+    assert_eq!(meta.config.env["APP_FLAG"], "on");
+}
+
+#[tokio::test]
+async fn a_reserved_env_key_is_refused_at_create_naming_it() {
+    let rig = rig(&[]);
+
+    let mut core = create_spec("do it");
+    core.env = BTreeMap::from([("HTTP_PROXY".to_owned(), "http://proxy".to_owned())]);
+    let err = rig.manager.create_session(core).await.unwrap_err();
+    assert!(
+        matches!(err, SessionError::ReservedEnvKey { .. }),
+        "got {err:?}"
+    );
+    assert_eq!(err.to_string(), "invalid env: HTTP_PROXY is reserved");
+
+    let mut declared = create_spec("do it");
+    declared.env = BTreeMap::from([(SCRIPT_ENV.to_owned(), "x".to_owned())]);
+    let err = rig.manager.create_session(declared).await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!("invalid env: {SCRIPT_ENV} is reserved")
+    );
+
+    // Rejection precedes any resource creation: no session dir exists.
+    let sessions = rig.state_dir().join("sessions");
+    assert!(
+        !sessions.exists() || std::fs::read_dir(&sessions).unwrap().next().is_none(),
+        "a rejected create left a session dir"
+    );
+}
+
+#[tokio::test]
+async fn session_env_checks_reserved_keys_across_all_registered_engines() {
+    let rig = rig(&[]);
+    let beta = ScriptEngine::configured("beta", &[], &[]).with_reserved_key("BETA_TOKEN");
+    rig.manager.register_engine(beta as Arc<dyn Engine>);
+
+    // The session's own engine does not reserve BETA_TOKEN; the union
+    // across registered engines still refuses it, since session env
+    // survives an engine switch onto beta.
+    let mut spec = create_spec("do it");
+    spec.env = BTreeMap::from([("BETA_TOKEN".to_owned(), "t".to_owned())]);
+    let err = rig.manager.create_session(spec).await.unwrap_err();
+    assert_eq!(err.to_string(), "invalid env: BETA_TOKEN is reserved");
 }
 
 #[tokio::test]

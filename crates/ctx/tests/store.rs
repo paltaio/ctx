@@ -18,6 +18,7 @@ fn meta() -> SessionMeta {
             effort: None,
             prompt: "count the machines".into(),
             profiles: BTreeMap::from([("claude".into(), "default".into())]),
+            env: BTreeMap::new(),
             workspace: None,
             caps: None,
             policies: None,
@@ -162,6 +163,27 @@ fn meta_written_before_pins_existed_deserializes_with_none() {
     let read = store.read_meta("s1").unwrap();
     assert!(read.pins.is_empty());
     assert_eq!(read.config, meta().config);
+}
+
+#[test]
+fn session_env_rides_the_meta_and_old_meta_without_it_loads_empty() {
+    let tmp = TempDir::new().unwrap();
+    let store = FsStore::open(tmp.path()).unwrap();
+    let mut meta = meta();
+    meta.config.env = BTreeMap::from([("APP_KEY".into(), "on-disk-value".into())]);
+    store.create_session("s1", &meta).unwrap();
+
+    let path = tmp.path().join("sessions/s1/meta.json");
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        value["config"]["env"],
+        serde_json::json!({"APP_KEY": "on-disk-value"})
+    );
+    assert_eq!(store.read_meta("s1").unwrap(), meta);
+
+    value["config"].as_object_mut().unwrap().remove("env");
+    fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    assert!(store.read_meta("s1").unwrap().config.env.is_empty());
 }
 
 #[test]
