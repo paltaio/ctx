@@ -1268,7 +1268,9 @@ fn profile_code(e: &ProfileError) -> ErrorCode {
     match e {
         ProfileError::InvalidName { .. } => ErrorCode::Invalid,
         ProfileError::NotFound { .. } => ErrorCode::NotFound,
-        ProfileError::ShadowOccupied { .. } | ProfileError::Io { .. } => ErrorCode::Internal,
+        ProfileError::ShadowOccupied { .. }
+        | ProfileError::Io { .. }
+        | ProfileError::Json { .. } => ErrorCode::Internal,
     }
 }
 

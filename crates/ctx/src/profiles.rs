@@ -13,9 +13,11 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 use crate::engine::Profile;
 use crate::sandbox::{BindMount, MountMode, grant_to_sandbox_user};
@@ -23,6 +25,9 @@ use crate::store::{ENGINE_DIR, RUN_DIR, SESSIONS_DIR, WORKSPACE_DIR, valid_name}
 
 /// The profiles root under the state directory, sibling of `sessions/`.
 const PROFILES_DIR: &str = "profiles";
+
+/// The suffix a profile's name takes to form its env-file name.
+const ENV_FILE_SUFFIX: &str = ".env.json";
 
 /// Where the session workspace mounts in the sandbox.
 const WORKSPACE_MOUNT: &str = "/workspace";
@@ -48,10 +53,23 @@ pub enum ProfileError {
         #[source]
         source: io::Error,
     },
+    #[error("invalid json in {}", path.display())]
+    Json {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
 }
 
 fn io_err(path: &Path, source: io::Error) -> ProfileError {
     ProfileError::Io {
+        path: path.to_owned(),
+        source,
+    }
+}
+
+fn json_err(path: &Path, source: serde_json::Error) -> ProfileError {
+    ProfileError::Json {
         path: path.to_owned(),
         source,
     }
@@ -228,6 +246,94 @@ pub fn delete(state_dir: &Path, engine: &str, name: &str) -> Result<(), ProfileE
         }),
         Err(e) => Err(io_err(&profile.dir, e)),
     }
+}
+
+/// How a profile authenticates its engine: `oauth` through credential
+/// files in the mounted profile directory, `env` through the profile
+/// env map alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileKind {
+    #[default]
+    Oauth,
+    Env,
+}
+
+/// A profile's host-side metadata: its kind and env map. Stored at
+/// `profiles/<engine>/<name>.env.json`, a sibling of the profile
+/// directory, so no sandbox mount ever contains it; only the daemon
+/// reads the values.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileEnv {
+    #[serde(default)]
+    pub kind: ProfileKind,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+/// The profile's env-file path: `profiles/<engine>/<name>.env.json`.
+fn env_file(state_dir: &Path, engine: &str, name: &str) -> Result<PathBuf, ProfileError> {
+    check_name(engine)?;
+    check_name(name)?;
+    Ok(state_dir
+        .join(PROFILES_DIR)
+        .join(engine)
+        .join(format!("{name}{ENV_FILE_SUFFIX}")))
+}
+
+/// Reads a profile's env file. A profile without one is kind `oauth`
+/// with an empty map.
+///
+/// # Errors
+///
+/// Returns an error for an invalid component, an unreadable file, or
+/// invalid json.
+pub fn load_env(state_dir: &Path, engine: &str, name: &str) -> Result<ProfileEnv, ProfileError> {
+    let path = env_file(state_dir, engine, name)?;
+    let data = match fs::read(&path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ProfileEnv::default()),
+        Err(e) => return Err(io_err(&path, e)),
+    };
+    serde_json::from_slice(&data).map_err(|e| json_err(&path, e))
+}
+
+/// Writes a profile's env file, mode 0600, creating the engine
+/// directory if missing.
+///
+/// # Errors
+///
+/// Returns an error for an invalid component or a filesystem failure.
+pub fn save_env(
+    state_dir: &Path,
+    engine: &str,
+    name: &str,
+    env: &ProfileEnv,
+) -> Result<(), ProfileError> {
+    let path = env_file(state_dir, engine, name)?;
+    let dir = state_dir.join(PROFILES_DIR).join(engine);
+    fs::create_dir_all(&dir).map_err(|e| io_err(&dir, e))?;
+    let tmp = dir.join(format!("{name}{ENV_FILE_SUFFIX}.tmp"));
+    let mut data = serde_json::to_vec_pretty(env).map_err(|e| json_err(&path, e))?;
+    data.push(b'\n');
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| io_err(&tmp, e))?;
+    // The open mode applies only on creation; a tmp file left by a
+    // crashed save keeps its old permissions, so clamp before the
+    // values land.
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|e| io_err(&tmp, e))?;
+    file.write_all(&data).map_err(|e| io_err(&tmp, e))?;
+    // Synced before the rename so the rename can never publish a
+    // partial file under the env-file name.
+    file.sync_data().map_err(|e| io_err(&tmp, e))?;
+    drop(file);
+    fs::rename(&tmp, &path).map_err(|e| io_err(&path, e))
 }
 
 /// The names of a directory's subdirectories; a missing directory has

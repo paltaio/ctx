@@ -5,7 +5,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use ctx::profiles::{self, ProfileError, ShadowKind};
+use ctx::profiles::{self, ProfileEnv, ProfileError, ProfileKind, ShadowKind};
 use ctx::sandbox::{BindMount, MountMode};
 use ctx::store::{FsStore, SessionMeta, Store};
 use ctx::wire::{SessionCreate, SessionState};
@@ -287,6 +287,82 @@ fn every_profiled_engine_gets_its_mount_pair() {
         ]
     );
     assert_eq!(mounts[4].host, PathBuf::from("/state/profiles/codex/work"));
+}
+
+#[test]
+fn profile_env_roundtrips_through_a_sibling_file() {
+    let tmp = TempDir::new().unwrap();
+    let profile = profiles::ensure(tmp.path(), "claude", "work").unwrap();
+    let env = ProfileEnv {
+        kind: ProfileKind::Env,
+        env: BTreeMap::from([
+            ("API_KEY".to_owned(), "sk-test".to_owned()),
+            ("BASE_URL".to_owned(), "https://proxy.example".to_owned()),
+        ]),
+    };
+    profiles::save_env(tmp.path(), "claude", "work", &env).unwrap();
+
+    // A sibling of the profile directory, outside every mounted path.
+    let file = tmp.path().join("profiles/claude/work.env.json");
+    assert!(file.is_file());
+    assert_eq!(file.parent(), profile.dir.parent());
+    assert!(!profile.dir.join("work.env.json").exists());
+
+    let raw = fs::read_to_string(&file).unwrap();
+    assert!(
+        raw.contains(r#""kind": "env""#),
+        "kind should serialize lowercase: {raw}"
+    );
+    assert_eq!(
+        profiles::load_env(tmp.path(), "claude", "work").unwrap(),
+        env
+    );
+}
+
+#[test]
+fn a_profile_without_an_env_file_is_oauth_with_no_env() {
+    let tmp = TempDir::new().unwrap();
+    let env = profiles::load_env(tmp.path(), "claude", "default").unwrap();
+    assert_eq!(env.kind, ProfileKind::Oauth);
+    assert!(env.env.is_empty());
+}
+
+#[test]
+fn an_unparseable_env_file_is_an_error_not_a_default() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("profiles/claude");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("default.env.json"), b"not json").unwrap();
+
+    let err = profiles::load_env(tmp.path(), "claude", "default").unwrap_err();
+    assert!(matches!(err, ProfileError::Json { path, .. } if path == dir.join("default.env.json")));
+}
+
+#[test]
+fn save_env_clamps_the_file_to_owner_only() {
+    let tmp = TempDir::new().unwrap();
+    profiles::save_env(tmp.path(), "claude", "default", &ProfileEnv::default()).unwrap();
+
+    let mode = fs::metadata(tmp.path().join("profiles/claude/default.env.json"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn env_file_names_never_escape_the_profiles_root() {
+    let tmp = TempDir::new().unwrap();
+    for bad in ["", ".", "..", "a/b", "a\\b"] {
+        assert!(matches!(
+            profiles::load_env(tmp.path(), bad, "default").unwrap_err(),
+            ProfileError::InvalidName { .. }
+        ));
+        assert!(matches!(
+            profiles::save_env(tmp.path(), "claude", bad, &ProfileEnv::default()).unwrap_err(),
+            ProfileError::InvalidName { .. }
+        ));
+    }
 }
 
 #[test]
