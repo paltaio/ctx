@@ -195,6 +195,7 @@ impl CtxBuilder {
             manager.register_engine(engine);
         }
         install_binary_ensurer(&manager, &binaries, &store, &hub);
+        install_egress_refresher(&manager, &proxy);
         install_provisioner(
             &registry, &driver, &store, &hub, &binaries, &sandbox, &scope,
         );
@@ -377,6 +378,29 @@ fn install_binary_ensurer(
                 .map(|_| ())
                 .map_err(SessionError::BinaryFetch)
         })
+    }));
+}
+
+/// Installs the egress-refresh hook: when a session task reports its
+/// admissions changed (an applied profile switch), the recomposed
+/// policy is swapped into the session's serving proxy.
+fn install_egress_refresher(manager: &Arc<SessionManager>, proxy: &Arc<EgressProxy>) {
+    let weak = Arc::downgrade(manager);
+    let proxy = Arc::clone(proxy);
+    manager.set_egress_refresher(Box::new(move |sid| {
+        let Some(manager) = weak.upgrade() else {
+            return;
+        };
+        let proxy = Arc::clone(&proxy);
+        let sid = sid.to_owned();
+        // Spawned: the caller is the session task itself, and the
+        // policy read queries that task.
+        tokio::spawn(async move {
+            match manager.egress_policy(&sid).await {
+                Ok(policy) => proxy.update_policy(&sid, policy),
+                Err(e) => tracing::warn!(sid, error = %e, "egress policy refresh failed"),
+            }
+        });
     }));
 }
 

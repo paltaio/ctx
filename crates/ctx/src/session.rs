@@ -20,7 +20,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::task::TaskTracker;
 
 use crate::egress::{EgressMode, EgressPolicy};
-use crate::engine::{Engine, reserved_env_union};
+use crate::engine::{CORE_RESERVED_ENV_KEYS, Engine, reserved_env_union};
 use crate::image::cache::FetchError;
 use crate::sandbox::{SandboxError, SandboxRegistry};
 use crate::server::EventHub;
@@ -241,6 +241,13 @@ pub type BinaryEnsurer = Box<
         + Sync,
 >;
 
+/// Refreshes a session's live egress enforcement after its policy
+/// inputs change: called with the session id by the session task when a
+/// profile switch applies. The installed hook must not call back into
+/// the session synchronously; it re-reads the composed policy on its
+/// own task and swaps it into the serving proxy.
+pub type EgressRefresher = Box<dyn Fn(&str) + Send + Sync>;
+
 /// What one spawned agent starts from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpawnSpec {
@@ -385,6 +392,9 @@ pub struct SessionManager {
     tasks: TaskTracker,
     next_sid: AtomicU64,
     binaries: Mutex<Option<BinaryEnsurer>>,
+    /// Shared with every session task, so a hook installed after tasks
+    /// exist still reaches them.
+    egress_refresh: Arc<Mutex<Option<EgressRefresher>>>,
 }
 
 impl SessionManager {
@@ -407,6 +417,7 @@ impl SessionManager {
             tasks: TaskTracker::new(),
             next_sid: AtomicU64::new(1),
             binaries: Mutex::new(None),
+            egress_refresh: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -426,6 +437,17 @@ impl SessionManager {
     /// nothing.
     pub fn set_binary_ensurer(&self, ensurer: BinaryEnsurer) {
         *self.binaries.lock().unwrap_or_else(PoisonError::into_inner) = Some(ensurer);
+    }
+
+    /// Installs the hook that carries a recomputed egress policy into
+    /// live enforcement when a session's admissions change; without one
+    /// the change still reaches every policy read through
+    /// [`SessionManager::egress_policy`].
+    pub fn set_egress_refresher(&self, refresher: EgressRefresher) {
+        *self
+            .egress_refresh
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(refresher);
     }
 
     /// Creates a session, starts its root agent, and returns the session
@@ -526,6 +548,7 @@ impl SessionManager {
             manager: self.config.clone(),
             tokens: Arc::clone(&self.tokens),
             waits: Arc::clone(&self.waits),
+            egress_refresh: Arc::clone(&self.egress_refresh),
             commands: rx,
         };
         self.sessions_lock().insert(sid.clone(), tx);
@@ -651,6 +674,7 @@ impl SessionManager {
             manager: self.config.clone(),
             tokens: Arc::clone(&self.tokens),
             waits: Arc::clone(&self.waits),
+            egress_refresh: Arc::clone(&self.egress_refresh),
             commands: rx,
         };
         {
@@ -1067,21 +1091,39 @@ impl SessionManager {
         Ok(resolved)
     }
 
-    /// Rejects session env naming a reserved key. Session env survives
-    /// engine switches, so keys are checked against the reserved union
-    /// across every registered engine, not just the create's engine.
+    /// Rejects session env naming a reserved key, and a base-URL key
+    /// whose value can derive no egress admission. Session env survives
+    /// engine switches, so both checks run against every registered
+    /// engine, not just the create's engine.
     fn validate_env(&self, spec: &SessionCreate) -> Result<(), SessionError> {
         if spec.env.is_empty() {
             return Ok(());
         }
-        let reserved: BTreeSet<String> = self
-            .engines_lock()
-            .values()
-            .flat_map(|engine| reserved_env_union(engine.as_ref()))
+        let engines = self.engines_lock();
+        let mut reserved: BTreeSet<String> = CORE_RESERVED_ENV_KEYS
+            .iter()
+            .map(|k| (*k).to_owned())
             .collect();
+        reserved.extend(
+            engines
+                .values()
+                .flat_map(|engine| reserved_env_union(engine.as_ref())),
+        );
         for key in spec.env.keys() {
             if reserved.contains(key) {
                 return Err(SessionError::ReservedEnvKey { key: key.clone() });
+            }
+        }
+        for engine in engines.values() {
+            for key in engine.base_url_keys() {
+                if let Some(value) = spec.env.get(*key)
+                    && let Err(detail) = crate::egress::admission_from_url(value)
+                {
+                    return Err(SessionError::InvalidEgress {
+                        field: "env",
+                        detail: format!("{key}: {detail}"),
+                    });
+                }
             }
         }
         Ok(())
@@ -1179,13 +1221,15 @@ impl SessionManager {
     /// engine's domains; the mode is the session's explicit choice, the
     /// daemon default, or allowlist; allow unions the daemon
     /// `extra_allow`, the legacy `egress_extra`, and the session's
-    /// `egress.allow`; deny unions the daemon and session lists.
+    /// `egress.allow`, extended by the session's base-URL env
+    /// admissions; deny unions the daemon and session lists.
     ///
     /// # Errors
     ///
     /// Returns an error for a missing session.
-    pub(crate) async fn egress_policy(&self, sid: &str) -> Result<EgressPolicy, SessionError> {
-        let (egress, extra) = self.command(sid, |reply| Cmd::EgressSpec { reply }).await?;
+    pub async fn egress_policy(&self, sid: &str) -> Result<EgressPolicy, SessionError> {
+        let (egress, extra, admissions) =
+            self.command(sid, |reply| Cmd::EgressSpec { reply }).await?;
         let providers: Vec<String> = {
             let engines = self.engines_lock();
             engines
@@ -1202,11 +1246,14 @@ impl SessionManager {
         deny.extend(egress.deny);
         // Entries were validated at create and Ctx build; a failure here
         // means one slipped past validation.
-        EgressPolicy::compose(providers, mode, &allow, &deny).map_err(|detail| {
-            SessionError::Internal {
-                detail: format!("egress policy composition failed: {detail}"),
-            }
-        })
+        let mut policy =
+            EgressPolicy::compose(providers, mode, &allow, &deny).map_err(|detail| {
+                SessionError::Internal {
+                    detail: format!("egress policy composition failed: {detail}"),
+                }
+            })?;
+        policy.admit_env(&admissions);
+        Ok(policy)
     }
 
     /// Emits `tool.started` for a helper operation attributed to an agent.

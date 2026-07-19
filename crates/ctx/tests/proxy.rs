@@ -92,6 +92,27 @@ async fn a_plain_request_off_the_allowlist_is_a_403_naming_the_domain() {
 }
 
 #[tokio::test]
+async fn a_policy_update_admits_a_previously_refused_host_on_new_connections() {
+    let port = origin("hello").await;
+    let proxy = start(&["allowed.example"]).await;
+    let request = format!(
+        "GET http://127.0.0.1:{port}/hello HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    let refused = roundtrip(&proxy.socket, &request).await;
+    assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+    assert!(
+        refused.contains("domain 127.0.0.1 is not in the egress allowlist"),
+        "{refused}"
+    );
+    proxy
+        .server
+        .update_policy("s1", EgressPolicy::new(["127.0.0.1".to_owned()]));
+    let admitted = roundtrip(&proxy.socket, &request).await;
+    assert!(admitted.starts_with("HTTP/1.1 200"), "{admitted}");
+    assert!(admitted.ends_with("hello"), "{admitted}");
+}
+
+#[tokio::test]
 async fn connect_off_port_443_is_refused_for_a_bare_allowlist_entry() {
     // A live listener stands in for a real target: the pin must reject
     // its port before any tunnel opens.

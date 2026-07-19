@@ -15,6 +15,11 @@
 //! paths, a ported deny blocks exactly that `host:port` pair on both.
 //! Allow-entry ports constrain CONNECT only; plain-HTTP forwards accept
 //! any port of an allowed host.
+//!
+//! Base-URL env values declared by adapters extend a session's allow
+//! surface as [`EnvAdmission`]s: an https URL admits CONNECT to its
+//! host and port, an http URL admits only the plain-HTTP forward path
+//! to its host. Deny still wins over both.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -94,6 +99,40 @@ enum Parsed {
     Host(HostEntry),
 }
 
+/// One egress admission derived from an adapter-declared base-URL env
+/// value: what the URL's scheme and authority grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvAdmission {
+    /// An https base URL: CONNECT to exactly this host and port.
+    Connect { host: String, port: u16 },
+    /// An http base URL: the plain-HTTP forward path to this host,
+    /// port-agnostic like every forward; CONNECT is not admitted.
+    Forward { host: String },
+}
+
+/// Derives the admission a base-URL env value grants: the URL's host,
+/// with its explicit port or the scheme default (443 https, 80 http).
+///
+/// # Errors
+///
+/// Returns a message naming why the value can admit nothing: not a
+/// URL, no host, or a scheme other than http and https.
+pub fn admission_from_url(value: &str) -> Result<EnvAdmission, String> {
+    let url = reqwest::Url::parse(value.trim()).map_err(|e| format!("not a valid url: {e}"))?;
+    let Some(host) = url.host_str() else {
+        return Err("url has no host".to_owned());
+    };
+    let host = normalize(host);
+    match url.scheme() {
+        "https" => Ok(EnvAdmission::Connect {
+            host,
+            port: url.port().unwrap_or(DEFAULT_TLS_PORT),
+        }),
+        "http" => Ok(EnvAdmission::Forward { host }),
+        other => Err(format!("scheme {other} admits nothing; use http or https")),
+    }
+}
+
 /// A session's egress policy, consulted with a target host and port.
 #[derive(Debug, Clone, Default)]
 pub struct EgressPolicy {
@@ -101,6 +140,9 @@ pub struct EgressPolicy {
     /// Engine provider domains: always allowed, immune to deny.
     providers: HashSet<String>,
     allow: Vec<HostEntry>,
+    /// Hosts admitted on the plain-HTTP forward path only, from
+    /// http-scheme base-URL env values; CONNECT never consults them.
+    forward: HashSet<String>,
     deny: Vec<HostEntry>,
 }
 
@@ -149,6 +191,7 @@ impl EgressPolicy {
                 .map(|host| host.trim().to_ascii_lowercase())
                 .collect(),
             allow: Vec::new(),
+            forward: HashSet::new(),
             deny: Vec::new(),
         };
         for entry in allow {
@@ -166,9 +209,28 @@ impl EgressPolicy {
         Ok(policy)
     }
 
-    /// Checks a plain-HTTP forward target. Allow entries admit the host
-    /// on any port (entry ports constrain CONNECT only); deny entries
-    /// are port-aware.
+    /// Extends the allow surface with base-URL env admissions: a
+    /// CONNECT admission becomes a bare allow entry at 443 and a ported
+    /// one otherwise, a forward admission admits only the plain-HTTP
+    /// forward path. Additive; deny still wins by evaluation order.
+    pub fn admit_env(&mut self, admissions: &[EnvAdmission]) {
+        for admission in admissions {
+            match admission {
+                EnvAdmission::Connect { host, port } => self.allow.push(HostEntry {
+                    host: normalize(host),
+                    wildcard: false,
+                    port: (*port != DEFAULT_TLS_PORT).then_some(*port),
+                }),
+                EnvAdmission::Forward { host } => {
+                    self.forward.insert(normalize(host));
+                }
+            }
+        }
+    }
+
+    /// Checks a plain-HTTP forward target. Allow entries and env
+    /// forward admissions admit the host on any port (entry ports
+    /// constrain CONNECT only); deny entries are port-aware.
     ///
     /// # Errors
     ///
@@ -179,7 +241,10 @@ impl EgressPolicy {
             return Ok(());
         }
         self.check_deny(&host, port)?;
-        if self.open || self.allow.iter().any(|entry| entry.matches_host(&host)) {
+        if self.open
+            || self.forward.contains(&host)
+            || self.allow.iter().any(|entry| entry.matches_host(&host))
+        {
             return Ok(());
         }
         Err(EgressRefusal::NotAllowlisted { host })
@@ -345,7 +410,8 @@ fn normalize(host: &str) -> String {
 #[expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 mod tests {
     use super::{
-        EgressMode, EgressPolicy, EgressRefusal, validate_allow_entry, validate_deny_entry,
+        EgressMode, EgressPolicy, EgressRefusal, EnvAdmission, admission_from_url,
+        validate_allow_entry, validate_deny_entry,
     };
 
     fn compose(mode: EgressMode, allow: &[&str], deny: &[&str]) -> EgressPolicy {
@@ -596,6 +662,85 @@ mod tests {
         }
         assert!(validate_deny_entry("*").is_err());
         assert!(validate_deny_entry("evil.example:8443").is_ok());
+    }
+
+    #[test]
+    fn a_base_url_derives_its_host_and_port_by_scheme() {
+        assert_eq!(
+            admission_from_url("https://proxy.example"),
+            Ok(EnvAdmission::Connect {
+                host: "proxy.example".to_owned(),
+                port: 443,
+            })
+        );
+        assert_eq!(
+            admission_from_url("https://proxy.example:8443/v1"),
+            Ok(EnvAdmission::Connect {
+                host: "proxy.example".to_owned(),
+                port: 8443,
+            })
+        );
+        assert_eq!(
+            admission_from_url("http://plain.example:8080/api"),
+            Ok(EnvAdmission::Forward {
+                host: "plain.example".to_owned(),
+            })
+        );
+        for value in ["not a url", "ftp://files.example", "https://"] {
+            assert!(admission_from_url(value).is_err(), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_connect_admission_admits_exactly_its_port() {
+        let mut policy = compose(EgressMode::Allowlist, &[], &[]);
+        policy.admit_env(&[EnvAdmission::Connect {
+            host: "proxy.example".to_owned(),
+            port: 443,
+        }]);
+        assert!(policy.check_connect("proxy.example", 443).is_ok());
+        assert!(policy.check_connect("proxy.example", 8443).is_err());
+        let mut policy = compose(EgressMode::Allowlist, &[], &[]);
+        policy.admit_env(&[EnvAdmission::Connect {
+            host: "proxy.example".to_owned(),
+            port: 8443,
+        }]);
+        assert!(policy.check_connect("proxy.example", 8443).is_ok());
+        assert!(policy.check_connect("proxy.example", 443).is_err());
+    }
+
+    #[test]
+    fn a_forward_admission_never_admits_connect() {
+        let mut policy = compose(EgressMode::Allowlist, &[], &[]);
+        policy.admit_env(&[EnvAdmission::Forward {
+            host: "plain.example".to_owned(),
+        }]);
+        assert!(policy.check_forward("plain.example", 80).is_ok());
+        // Forwards are port-agnostic, like every allowed host.
+        assert!(policy.check_forward("plain.example", 8080).is_ok());
+        assert_eq!(
+            policy.check_connect("plain.example", 80),
+            Err(EgressRefusal::NotAllowlisted {
+                host: "plain.example".to_owned(),
+            })
+        );
+        assert!(policy.check_connect("plain.example", 443).is_err());
+    }
+
+    #[test]
+    fn deny_wins_over_env_admissions() {
+        let mut policy = compose(EgressMode::Allowlist, &[], &["evil.example"]);
+        policy.admit_env(&[
+            EnvAdmission::Connect {
+                host: "evil.example".to_owned(),
+                port: 443,
+            },
+            EnvAdmission::Forward {
+                host: "evil.example".to_owned(),
+            },
+        ]);
+        assert!(policy.check_connect("evil.example", 443).is_err());
+        assert!(policy.check_forward("evil.example", 80).is_err());
     }
 
     #[test]

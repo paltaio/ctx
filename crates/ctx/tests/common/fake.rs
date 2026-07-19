@@ -61,6 +61,8 @@ pub(crate) struct ScriptEngine {
     char_cap: Option<u64>,
     /// Reserved env keys the engine declares beyond [`SCRIPT_ENV`].
     extra_reserved: Vec<String>,
+    /// Base-URL env keys the engine declares.
+    base_urls: &'static [&'static str],
     scripts: Mutex<VecDeque<String>>,
     specs: Mutex<Vec<TurnSpec>>,
 }
@@ -91,6 +93,7 @@ impl ScriptEngine {
             surface: None,
             char_cap: None,
             extra_reserved: Vec::new(),
+            base_urls: &[],
             scripts: Mutex::new(scripts.iter().cloned().collect()),
             specs: Mutex::new(Vec::new()),
         }
@@ -131,6 +134,16 @@ impl ScriptEngine {
             .unwrap()
             .extra_reserved
             .push(key.to_owned());
+        self
+    }
+
+    /// Declares the engine's base-URL env keys; call on a freshly built
+    /// engine, before it is shared.
+    pub(crate) fn with_base_url_keys(
+        mut self: Arc<Self>,
+        keys: &'static [&'static str],
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self).unwrap().base_urls = keys;
         self
     }
 
@@ -286,6 +299,10 @@ impl Engine for ScriptEngine {
         let mut keys = vec![SCRIPT_ENV.to_owned()];
         keys.extend(self.extra_reserved.iter().cloned());
         keys
+    }
+
+    fn base_url_keys(&self) -> &'static [&'static str] {
+        self.base_urls
     }
 
     fn steer_files(&self, agent: &str) -> Option<SteerFiles> {

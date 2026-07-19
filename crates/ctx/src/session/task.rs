@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -16,10 +16,11 @@ use tokio_util::sync::CancellationToken;
 use super::runner::{OutputLine, ProcessRunner, RunningProcess};
 use super::transcript::TranscriptTails;
 use super::{
-    AGENT_TOKEN_ENV, AgentInfo, AgentJoin, AgentTokens, AskSpec, ManagerConfig, PendingKind,
-    PendingResolution, ResolvedSpawn, SessionError, locks, prologue,
+    AGENT_TOKEN_ENV, AgentInfo, AgentJoin, AgentTokens, AskSpec, EgressRefresher, ManagerConfig,
+    PendingKind, PendingResolution, ResolvedSpawn, SessionError, locks, prologue,
 };
 use crate::carry::{self, CarryFraming};
+use crate::egress::{EnvAdmission, admission_from_url};
 use crate::engine::{
     Engine, ExecSpec, NativeEnd, NativeOp, RateLimitSignal, SessionFile, TurnEnd, TurnOutcome,
     TurnParser, TurnSpec, rfc3339_utc,
@@ -151,9 +152,10 @@ pub(super) enum Cmd {
         reply: Reply<()>,
     },
     /// The session's egress inputs: the `egress` policy object and the
-    /// legacy `egress_extra` list, both from the create-time config.
+    /// legacy `egress_extra` list from the create-time config, plus the
+    /// current base-URL env admissions.
     EgressSpec {
-        reply: Reply<(Option<EgressSpec>, Vec<String>)>,
+        reply: Reply<(Option<EgressSpec>, Vec<String>, Vec<EnvAdmission>)>,
     },
     HelperToolStarted {
         agent: String,
@@ -271,6 +273,9 @@ pub(super) struct SessionSeed {
     /// The shared question and approval watches; an engine switch claims
     /// outcomes on them so post-switch answers read as stale.
     pub waits: Arc<Waits>,
+    /// The manager's egress-refresh hook cell, consulted when a profile
+    /// switch changes the session's base-URL env admissions.
+    pub egress_refresh: Arc<Mutex<Option<EgressRefresher>>>,
     pub commands: mpsc::Receiver<Cmd>,
 }
 
@@ -731,6 +736,14 @@ struct SessionTask {
     /// A requested credential-profile switch (engine, profile name)
     /// awaiting a turn boundary; applied the moment no turn runs.
     pending_profile: Option<(String, String)>,
+    /// Egress admissions derived from base-URL env values in the
+    /// profile and session env layers, kept apart from the config allow
+    /// entries and rebuilt whole when a profile switch applies, so no
+    /// old profile's admission can linger.
+    env_admissions: Vec<EnvAdmission>,
+    /// The manager's egress-refresh hook cell; notified after a switch
+    /// rebuilds `env_admissions`.
+    egress_refresh: Arc<Mutex<Option<EgressRefresher>>>,
     /// Set when the event log can make nothing further durable (a failed
     /// append or a raw-log open failure at turn start): the log is no
     /// longer trustworthy, so no further events are emitted.
@@ -758,6 +771,7 @@ pub(super) async fn run(seed: SessionSeed) {
         manager,
         tokens,
         waits,
+        egress_refresh,
         mut commands,
     } = seed;
     let (turn_tx, mut turn_rx) = mpsc::channel(64);
@@ -802,12 +816,17 @@ pub(super) async fn run(seed: SessionSeed) {
         last_seq,
         kick: Vec::new(),
         pending_profile: None,
+        env_admissions: Vec::new(),
+        egress_refresh,
         broken: false,
         broken_reason: None,
         closed: false,
         turns: JoinSet::new(),
         turn_tx,
     };
+    // Derived before any command can read the policy: the create path
+    // composes the proxy's policy right after the task spawns.
+    task.env_admissions = task.derive_env_admissions();
     match start {
         Start::Fresh { engine, model, .. } => task.start_root(engine, model).await,
         Start::Adopt { meta, engines, .. } => {
@@ -1827,6 +1846,7 @@ impl SessionTask {
                 let _ = reply.send(Ok((
                     self.meta.config.egress.clone(),
                     self.meta.config.egress_extra.clone().unwrap_or_default(),
+                    self.env_admissions.clone(),
                 )));
             }
             Cmd::HelperToolStarted {
@@ -2904,9 +2924,60 @@ impl SessionTask {
         // Persist the new mount before dropping the container, so a
         // reprovision (even after a crash) reads the switched profile.
         self.sync_meta().await;
+        // The new profile's env may carry different base-URL values, so
+        // the admissions rebuild and live enforcement is told to re-read
+        // the policy.
+        self.env_admissions = self.derive_env_admissions();
+        self.notify_egress_refresh();
         self.runner.recycle(&self.sid).await;
         self.emit(Event::SessionProfile(SessionProfile { engine, profile }))
             .await;
+    }
+
+    /// Derives the egress admissions the current profile and session
+    /// env grant: for each profiled engine, the values of its declared
+    /// base-URL keys in both layers. A value that derives nothing (the
+    /// profile file is host-side and never wire-validated) is logged
+    /// and admits nothing; the session runs on regardless.
+    fn derive_env_admissions(&self) -> Vec<EnvAdmission> {
+        let mut admissions = Vec::new();
+        for (engine, adapter) in &self.profile_engines {
+            let keys = adapter.base_url_keys();
+            if keys.is_empty() {
+                continue;
+            }
+            let profile = self.profile_env(engine);
+            for key in keys {
+                for env in [&profile, &self.meta.config.env] {
+                    let Some(value) = env.get(*key) else {
+                        continue;
+                    };
+                    match admission_from_url(value) {
+                        Ok(admission) => admissions.push(admission),
+                        Err(detail) => tracing::warn!(
+                            sid = %self.sid,
+                            engine,
+                            key,
+                            detail,
+                            "base-url env value admits nothing"
+                        ),
+                    }
+                }
+            }
+        }
+        admissions
+    }
+
+    /// Hands the session id to the installed egress-refresh hook, when
+    /// one exists.
+    fn notify_egress_refresh(&self) {
+        let hook = self
+            .egress_refresh
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(hook) = hook.as_ref() {
+            hook(&self.sid);
+        }
     }
 
     /// Ends the task of a finished session for good, so a session being

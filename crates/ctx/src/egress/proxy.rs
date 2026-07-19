@@ -66,6 +66,9 @@ pub struct EgressProxy {
 struct Listener {
     cancel: CancellationToken,
     socket: PathBuf,
+    /// The live policy the accept loop reads per connection;
+    /// [`EgressProxy::update_policy`] swaps it.
+    policy: Arc<Mutex<Arc<EgressPolicy>>>,
 }
 
 impl EgressProxy {
@@ -111,19 +114,32 @@ impl EgressProxy {
             .await
             .map_err(bind)?;
         let cancel = self.cancel.child_token();
+        let policy = Arc::new(Mutex::new(Arc::new(policy)));
         self.listeners().insert(
             sid.to_owned(),
             Listener {
                 cancel: cancel.clone(),
                 socket: socket.clone(),
+                policy: Arc::clone(&policy),
             },
         );
         let server = Arc::clone(self);
-        let policy = Arc::new(policy);
         let path = socket.clone();
         self.tasks
             .spawn(async move { server.accept_loop(listener, policy, path, cancel).await });
         Ok(socket)
+    }
+
+    /// Swaps the policy a session's listener enforces; connections
+    /// accepted after the swap see the new policy. A session with no
+    /// listener is a no-op.
+    pub fn update_policy(&self, sid: &str, policy: EgressPolicy) {
+        if let Some(listener) = self.listeners().get(sid) {
+            *listener
+                .policy
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Arc::new(policy);
+        }
     }
 
     /// Stops all listeners and severs open connections and tunnels.
@@ -144,7 +160,7 @@ impl EgressProxy {
     async fn accept_loop(
         self: Arc<Self>,
         listener: UnixListener,
-        policy: Arc<EgressPolicy>,
+        policy: Arc<Mutex<Arc<EgressPolicy>>>,
         socket: PathBuf,
         cancel: CancellationToken,
     ) {
@@ -166,7 +182,7 @@ impl EgressProxy {
                         }
                     };
                     let server = Arc::clone(&self);
-                    let policy = Arc::clone(&policy);
+                    let policy = Arc::clone(&*policy.lock().unwrap_or_else(PoisonError::into_inner));
                     let cancel = cancel.clone();
                     self.tasks
                         .spawn(async move { server.handle_connection(stream, policy, cancel).await });
