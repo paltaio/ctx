@@ -1,21 +1,25 @@
-//! Base-URL egress admissions: values of adapter-declared base-URL env
-//! keys in the profile and session env layers admit their hosts into
-//! the session's egress allow surface, recomputed when a profile
-//! switch applies.
+//! Base-URL egress admissions and the profile-driven session files:
+//! values of adapter-declared base-URL env keys in the profile and
+//! session env layers admit their hosts into the session's egress
+//! allow surface, the same layers select the codex provider entry
+//! authored into `config.toml`, and an applied profile switch
+//! recomputes both.
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
 use std::collections::BTreeMap;
 
 use ctx::harness::HarnessConfig;
-use ctx::profiles::{self, ProfileEnv};
+use ctx::profiles::{self, ProfileEnv, ProfileKind};
 use ctx::session::{ManagerConfig, SessionError};
-use ctx::wire::SessionState;
+use ctx::wire::{Event, SessionState};
 
 #[path = "common/fake.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
-use common_fake::{EXIT_OK, Rig, ScriptEngine, create_spec, lines, rig_with, wait_state};
+use common_fake::{
+    EXIT_OK, Rig, ScriptEngine, create_spec, lines, rig_with, wait_state, wait_until, write_kit,
+};
 
 /// The base-URL key the fake engine declares in these tests.
 const BASE_URL_KEY: &str = "FAKE_BASE_URL";
@@ -157,5 +161,166 @@ async fn an_applied_profile_switch_swaps_the_derived_admissions() {
     assert!(
         policy.check_connect("old-proxy.example", 443).is_err(),
         "the old profile's admission must not linger"
+    );
+}
+
+/// A rig whose fake engine authors codex session files, with one
+/// queued completing turn per script.
+fn codex_files_rig(scripts: &[String]) -> Rig {
+    rig_with(
+        ScriptEngine::new(scripts).with_codex_session_files(),
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    )
+}
+
+/// Writes the given map as an env-kind profile `fake/<name>` in the
+/// rig's state dir.
+fn write_env_profile(rig: &Rig, name: &str, env: BTreeMap<String, String>) {
+    profiles::save_env(
+        rig.state_dir(),
+        "fake",
+        name,
+        &ProfileEnv {
+            kind: ProfileKind::Env,
+            env,
+        },
+    )
+    .unwrap();
+}
+
+/// The session's authored codex `config.toml` content.
+fn authored_config(rig: &Rig, sid: &str) -> String {
+    std::fs::read_to_string(
+        rig.state_dir()
+            .join("sessions")
+            .join(sid)
+            .join("engine/fake/config.toml"),
+    )
+    .unwrap()
+}
+
+/// The full expected config for an env-kind profile routing to
+/// `base_url` under `env_key`.
+fn provider_config(env_key: &str, base_url: &str) -> String {
+    format!(
+        "web_search = \"cached\"\nfeatures.multi_agent = false\n\
+         model_provider = \"ctx\"\n\
+         \n\
+         [model_providers.ctx]\n\
+         name = \"ctx\"\n\
+         base_url = \"{base_url}\"\n\
+         env_key = \"{env_key}\"\n\
+         wire_api = \"responses\"\n"
+    )
+}
+
+#[tokio::test]
+async fn an_applied_profile_switch_reauthors_the_session_files() {
+    let rig = codex_files_rig(&[lines(&[EXIT_OK]), lines(&[EXIT_OK])]);
+    write_env_profile(
+        &rig,
+        "p1",
+        BTreeMap::from([("OPENAI_API_KEY".to_owned(), "k1".to_owned())]),
+    );
+    write_env_profile(
+        &rig,
+        "p2",
+        BTreeMap::from([("CODEX_API_KEY".to_owned(), "k2".to_owned())]),
+    );
+    let mut spec = create_spec("do it");
+    spec.profiles = BTreeMap::from([("fake".to_owned(), "p1".to_owned())]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(
+        authored_config(&rig, &sid),
+        provider_config("OPENAI_API_KEY", "https://api.openai.com/v1")
+    );
+
+    // No turn is running, so the switch applies before the call
+    // returns; the files re-author at application, ahead of any next
+    // turn.
+    rig.manager.set_profile(&sid, "fake", "p2").await.unwrap();
+    assert_eq!(
+        authored_config(&rig, &sid),
+        provider_config("CODEX_API_KEY", "https://api.openai.com/v1")
+    );
+
+    // An unwatched next turn runs against the re-authored config as
+    // is: nothing rewrites it back to the old profile's entry.
+    rig.manager
+        .send(&sid, None, "again", None, None, None, true)
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed))
+            .count()
+            >= 2
+    })
+    .await;
+    assert_eq!(rig.engine.specs().len(), 2, "the second turn should run");
+    assert_eq!(
+        authored_config(&rig, &sid),
+        provider_config("CODEX_API_KEY", "https://api.openai.com/v1")
+    );
+}
+
+#[tokio::test]
+async fn session_env_overrides_profile_env_in_the_authored_provider_entry() {
+    let rig = codex_files_rig(&[lines(&[EXIT_OK])]);
+    // The profile's own layer would select CODEX_API_KEY (its
+    // OPENAI_API_KEY is empty) and route to the profile proxy; the
+    // session layer overrides both.
+    write_env_profile(
+        &rig,
+        "default",
+        BTreeMap::from([
+            ("OPENAI_API_KEY".to_owned(), String::new()),
+            ("CODEX_API_KEY".to_owned(), "pk".to_owned()),
+            (
+                "OPENAI_BASE_URL".to_owned(),
+                "https://profile-proxy.example/v1".to_owned(),
+            ),
+        ]),
+    );
+    let mut spec = create_spec("do it");
+    spec.env = BTreeMap::from([
+        ("OPENAI_API_KEY".to_owned(), "sk".to_owned()),
+        (
+            "OPENAI_BASE_URL".to_owned(),
+            "https://session-proxy.example/v1".to_owned(),
+        ),
+    ]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    assert_eq!(
+        authored_config(&rig, &sid),
+        provider_config("OPENAI_API_KEY", "https://session-proxy.example/v1")
+    );
+}
+
+#[tokio::test]
+async fn kit_env_never_reaches_the_authored_provider_entry() {
+    let rig = codex_files_rig(&[lines(&[EXIT_OK])]);
+    write_kit(
+        rig.state_dir(),
+        "tools",
+        "[env]\nCODEX_API_KEY = \"kit-key\"\nOPENAI_BASE_URL = \"https://kit-proxy.example/v1\"\n",
+    );
+    write_env_profile(&rig, "default", BTreeMap::new());
+    let mut spec = create_spec("do it");
+    spec.kit = Some("tools".to_owned());
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    // The kit's key does not select and its base URL does not route:
+    // the entry falls back to the first declared key and the default
+    // endpoint.
+    assert_eq!(
+        authored_config(&rig, &sid),
+        provider_config("OPENAI_API_KEY", "https://api.openai.com/v1")
     );
 }

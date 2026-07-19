@@ -5,7 +5,7 @@
 //! event vocabulary; the session manager owns processes, retries,
 //! approvals, caps, and locks.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
@@ -24,6 +24,7 @@ use crate::egress::EgressPolicy;
 use crate::egress::proxy::EgressProxy;
 use crate::image::cache::BinaryCache;
 use crate::kits::ResolvedKit;
+use crate::profiles::ProfileKind;
 use crate::sandbox::{
     BindMount, ExecChunk, ExecHandle, MountMode, SandboxDriver, SandboxError, SandboxId,
     SandboxSpec, grant_to_sandbox_user,
@@ -172,10 +173,17 @@ pub trait Engine: Send + Sync {
     /// into the session's engine-state dir before the engine's first
     /// turn; the profile's shadow-home symlinks surface them under the
     /// engine's home inside the sandbox. A session's kit rides in so
-    /// the adapter can fold the kit's servers into its native config.
-    /// Empty for an engine that carries everything on the turn exec.
-    fn session_files(&self, prologue: Option<&str>, kit: Option<&ResolvedKit>) -> Vec<SessionFile> {
-        let _ = (prologue, kit);
+    /// the adapter can fold the kit's servers into its native config,
+    /// and the profile-auth selection so an engine whose auth or
+    /// endpoint routing lives in config can author it. Empty for an
+    /// engine that carries everything on the turn exec.
+    fn session_files(
+        &self,
+        prologue: Option<&str>,
+        kit: Option<&ResolvedKit>,
+        auth: &ProfileAuth,
+    ) -> Vec<SessionFile> {
+        let _ = (prologue, kit, auth);
         Vec::new()
     }
 
@@ -333,6 +341,18 @@ pub struct ToolSurface {
 pub struct SessionFile {
     pub name: String,
     pub content: String,
+}
+
+/// A session's auth-relevant profile selection for one engine: the
+/// mounted profile's kind and the session env merged over the profile
+/// env, kit env excluded - the same layers that admit base-URL hosts
+/// into the session's egress surface. Adapters resolve endpoint and
+/// key-name selection against their own declared keys; auth key values
+/// never enter authored files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProfileAuth {
+    pub kind: ProfileKind,
+    pub env: BTreeMap<String, String>,
 }
 
 /// How a turn executes.

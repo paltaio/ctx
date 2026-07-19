@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ctx::engine::codex::CodexEngine;
-use ctx::engine::{Engine, TurnEnd, TurnSpec};
+use ctx::engine::{Engine, ProfileAuth, TurnEnd, TurnSpec};
 use ctx::sandbox::{ExecStream, SandboxDriver};
 use ctx::wire::Event;
 
@@ -80,7 +80,7 @@ fn turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
 /// symlinks.
 fn author_session_files(state: &Path, sid: &str, engine: &CodexEngine) {
     let dir = state.join("sessions").join(sid).join("engine/codex");
-    for file in engine.session_files(None, None) {
+    for file in engine.session_files(None, None, &ProfileAuth::default()) {
         fs::write(dir.join(&file.name), file.content).unwrap();
     }
 }

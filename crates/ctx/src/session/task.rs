@@ -22,8 +22,8 @@ use super::{
 use crate::carry::{self, CarryFraming};
 use crate::egress::{EnvAdmission, admission_from_url};
 use crate::engine::{
-    Engine, ExecSpec, NativeEnd, NativeOp, RateLimitSignal, SessionFile, TurnEnd, TurnOutcome,
-    TurnParser, TurnSpec, rfc3339_utc,
+    Engine, ExecSpec, NativeEnd, NativeOp, ProfileAuth, RateLimitSignal, SessionFile, TurnEnd,
+    TurnOutcome, TurnParser, TurnSpec, rfc3339_utc,
 };
 use crate::kits::{self, ResolvedKit};
 use crate::profiles;
@@ -1555,8 +1555,9 @@ impl SessionTask {
     /// lands via a temp file and an atomic rename, so an engine reading
     /// mid-rewrite never sees a torn file. Runs at creation ahead of the
     /// first turn, again whenever a session-level prologue input
-    /// changes, and ahead of every watched turn; a failure is logged and
-    /// the engine runs without the update.
+    /// changes, when an applied profile switch changes the files'
+    /// profile-auth inputs, and ahead of every watched turn; a failure
+    /// is logged and the engine runs without the update.
     async fn write_session_files(&mut self) {
         let prologue = self.static_prologue();
         let kit = self.meta.kit.as_ref();
@@ -1564,7 +1565,8 @@ impl SessionTask {
             .profile_engines
             .iter()
             .map(|(name, engine)| {
-                let files = engine.session_files(Some(&prologue), kit);
+                let auth = self.profile_auth(name);
+                let files = engine.session_files(Some(&prologue), kit, &auth);
                 let skills = match (engine.kit_skills_dir(), kit) {
                     (Some(target), Some(kit)) => Some((
                         target,
@@ -3010,6 +3012,10 @@ impl SessionTask {
         // the policy.
         self.env_admissions = self.derive_env_admissions();
         self.notify_egress_refresh();
+        // Session files can carry per-profile provider selection, so the
+        // switch re-authors them here; the next turn, watched or not,
+        // must read the new profile's routing.
+        self.write_session_files().await;
         self.runner.recycle(&self.sid).await;
         self.emit(Event::SessionProfile(SessionProfile { engine, profile }))
             .await;
@@ -5267,11 +5273,19 @@ impl SessionTask {
     /// session without a profile for the engine, or an unreadable file,
     /// yields an empty layer.
     fn profile_env(&self, engine: &str) -> BTreeMap<String, String> {
+        self.stored_profile(engine).env
+    }
+
+    /// The mounted profile's stored kind and env for the named engine,
+    /// read fresh from the host-side env file. A session without a
+    /// profile for the engine, or an unreadable file, yields the
+    /// default: kind oauth, empty env.
+    fn stored_profile(&self, engine: &str) -> profiles::ProfileEnv {
         let Some(name) = self.meta.config.profiles.get(engine) else {
-            return BTreeMap::new();
+            return profiles::ProfileEnv::default();
         };
         match profiles::load_env(&self.manager.state_dir, engine, name) {
-            Ok(profile) => profile.env,
+            Ok(profile) => profile,
             Err(e) => {
                 tracing::warn!(
                     sid = %self.sid,
@@ -5279,8 +5293,28 @@ impl SessionTask {
                     error = %e,
                     "profile env unreadable; the turn runs without it"
                 );
-                BTreeMap::new()
+                profiles::ProfileEnv::default()
             }
+        }
+    }
+
+    /// The profile-auth selection session-file authoring hands the
+    /// engine's adapter: the mounted profile's kind and the session env
+    /// merged over the profile env, kit env excluded - the same layers
+    /// the egress admissions derive from.
+    fn profile_auth(&self, engine: &str) -> ProfileAuth {
+        let stored = self.stored_profile(engine);
+        let mut env = stored.env;
+        env.extend(
+            self.meta
+                .config
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
+        ProfileAuth {
+            kind: stored.kind,
+            env,
         }
     }
 

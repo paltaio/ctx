@@ -34,12 +34,13 @@ use tokio_util::sync::CancellationToken;
 use super::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, IoStep,
     LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink,
-    ModelInfo, Profile, Sandbox, SessionFile, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
-    TurnUsage, UsageInfo, degraded, failed, line_echoes_value, now_unix_ms, oauth_status,
+    ModelInfo, Profile, ProfileAuth, Sandbox, SessionFile, TurnEnd, TurnOutcome, TurnParser,
+    TurnSpec, TurnUsage, UsageInfo, degraded, failed, line_echoes_value, now_unix_ms, oauth_status,
     proxy_env, read_credentials_json, remove_credentials_file, run_login_scaffold, unsupported,
     uuid_v4,
 };
 use crate::kits::{McpServer, McpTransport, ResolvedKit};
+use crate::profiles::ProfileKind;
 use crate::sandbox::{ExecHandle, SandboxError, SandboxId, grant_to_sandbox_user};
 use crate::wire::{AgentReasoning, AgentText, Event, Log, ToolFinished, ToolStarted, error_chain};
 
@@ -49,6 +50,10 @@ const BIN: &str = "/ctx/engine-bin/codex/codex";
 
 /// The pinned settings every turn reads from `CODEX_HOME/config.toml`.
 const CONFIG_TOML: &str = "web_search = \"cached\"\nfeatures.multi_agent = false\n";
+
+/// The provider endpoint an env-kind profile without a base-URL key
+/// routes to.
+const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 
 /// The credential artifact a login writes into the profile.
 const AUTH_FILE: &str = "auth.json";
@@ -231,10 +236,17 @@ impl Engine for CodexEngine {
         Some(INPUT_CHAR_CAP)
     }
 
-    fn session_files(&self, prologue: Option<&str>, kit: Option<&ResolvedKit>) -> Vec<SessionFile> {
+    fn session_files(
+        &self,
+        prologue: Option<&str>,
+        kit: Option<&ResolvedKit>,
+        auth: &ProfileAuth,
+    ) -> Vec<SessionFile> {
+        let provider = (auth.kind == ProfileKind::Env)
+            .then(|| provider_entry(self.required_auth_keys(), self.base_url_keys(), &auth.env));
         let mut files = vec![SessionFile {
             name: "config.toml".to_owned(),
-            content: config_toml(kit),
+            content: config_toml(kit, provider.as_ref()),
         }];
         if let Some(prologue) = prologue {
             files.push(SessionFile {
@@ -369,13 +381,58 @@ fn codex_env() -> Vec<(String, String)> {
     env
 }
 
-/// The authored `config.toml`: the pinned settings, then one
-/// `mcp_servers` table per kit MCP server in manifest order - the
-/// stdio shape (`command`/`args`/`env`) or the streamable-http shape
-/// (`url`/`http_headers`), matching codex's `McpServerTransportConfig`
-/// vocabulary.
-fn config_toml(kit: Option<&ResolvedKit>) -> String {
+/// The routing an env-kind profile's authored provider table carries.
+/// Codex's built-in provider neither attaches env auth nor honors a
+/// base-URL env var, so env auth only works through a provider entry;
+/// `env_key` indirection keeps the key's value out of the config.
+struct ProviderEntry {
+    env_key: String,
+    base_url: String,
+}
+
+/// Resolves an env-kind profile's provider routing: `env_key` names
+/// the first declared auth key present non-empty in the merged env -
+/// the presence test env-kind auth status uses - falling back to the
+/// first declared key, so a keyless profile fails codex's pre-flight
+/// missing-variable check with no network traffic; `base_url` is the
+/// merged env's base-URL value verbatim, never path-normalized, else
+/// the default endpoint.
+fn provider_entry(
+    auth_keys: &[&str],
+    base_url_keys: &[&str],
+    env: &BTreeMap<String, String>,
+) -> ProviderEntry {
+    let env_key = auth_keys
+        .iter()
+        .find(|key| env.get(**key).is_some_and(|value| !value.is_empty()))
+        .or_else(|| auth_keys.first())
+        .copied()
+        .unwrap_or_default()
+        .to_owned();
+    let base_url = base_url_keys
+        .iter()
+        .find_map(|key| env.get(*key).filter(|value| !value.is_empty()))
+        .cloned()
+        .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned());
+    ProviderEntry { env_key, base_url }
+}
+
+/// The authored `config.toml`: the pinned settings, the provider
+/// selection and its `[model_providers.ctx]` table for an env-kind
+/// profile, then one `mcp_servers` table per kit MCP server in
+/// manifest order - the stdio shape (`command`/`args`/`env`) or the
+/// streamable-http shape (`url`/`http_headers`), matching codex's
+/// `McpServerTransportConfig` vocabulary.
+fn config_toml(kit: Option<&ResolvedKit>, provider: Option<&ProviderEntry>) -> String {
     let mut out = CONFIG_TOML.to_owned();
+    if let Some(provider) = provider {
+        // The selection is a top-level key and must precede any table.
+        out.push_str("model_provider = \"ctx\"\n");
+        out.push_str("\n[model_providers.ctx]\nname = \"ctx\"\n");
+        let _ = writeln!(out, "base_url = {}", toml_string(&provider.base_url));
+        let _ = writeln!(out, "env_key = {}", toml_string(&provider.env_key));
+        out.push_str("wire_api = \"responses\"\n");
+    }
     let Some(kit) = kit else {
         return out;
     };

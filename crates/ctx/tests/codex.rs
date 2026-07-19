@@ -16,9 +16,10 @@ use ctx::engine::codex::{
 };
 use ctx::engine::{
     AccountInfo, AuthStatus, Engine, EngineError, ExecSpec, LoginCtx, LoginInputs, LoginSink,
-    TurnEnd, TurnOutcome, TurnParser, TurnSpec,
+    ProfileAuth, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
 };
 use ctx::kits::{KitManifest, McpServer, McpTransport, ResolvedKit};
+use ctx::profiles::ProfileKind;
 use ctx::sandbox::SandboxDriver;
 use ctx::wire::Event;
 use tokio::sync::mpsc;
@@ -238,7 +239,11 @@ fn the_definition_extra_prepends_only_to_fresh_thread_prompts() {
 #[test]
 fn session_files_pin_settings_and_carry_the_prologue() {
     let engine = CodexEngine::new();
-    let files = engine.session_files(Some("harness instructions\nwith lines"), None);
+    let files = engine.session_files(
+        Some("harness instructions\nwith lines"),
+        None,
+        &ProfileAuth::default(),
+    );
     let [config, agents] = files.as_slice() else {
         panic!("expected config.toml and AGENTS.md, got {files:?}");
     };
@@ -253,7 +258,7 @@ fn session_files_pin_settings_and_carry_the_prologue() {
 
 #[test]
 fn no_prologue_means_no_agents_file() {
-    let files = CodexEngine::new().session_files(None, None);
+    let files = CodexEngine::new().session_files(None, None, &ProfileAuth::default());
     let [config] = files.as_slice() else {
         panic!("expected only config.toml, got {files:?}");
     };
@@ -298,7 +303,7 @@ fn kit_mcp_servers_author_native_stdio_and_http_tables() {
             egress: Vec::new(),
         },
     ]);
-    let files = CodexEngine::new().session_files(None, Some(&kit));
+    let files = CodexEngine::new().session_files(None, Some(&kit), &ProfileAuth::default());
     let [config] = files.as_slice() else {
         panic!("expected only config.toml, got {files:?}");
     };
@@ -328,7 +333,7 @@ fn a_kit_without_mcp_servers_authors_the_pinned_config_alone() {
     // its values must never reach the authored file.
     let mut kit = kit_with_servers(Vec::new());
     kit.manifest.env = BTreeMap::from([("APP_TOKEN".to_owned(), "kit-env-value".to_owned())]);
-    let files = CodexEngine::new().session_files(None, Some(&kit));
+    let files = CodexEngine::new().session_files(None, Some(&kit), &ProfileAuth::default());
     let [config] = files.as_slice() else {
         panic!("expected only config.toml, got {files:?}");
     };
@@ -341,6 +346,149 @@ fn a_kit_without_mcp_servers_authors_the_pinned_config_alone() {
 #[test]
 fn kit_skills_target_the_codex_skills_shadow_dir() {
     assert_eq!(CodexEngine::new().kit_skills_dir(), Some("skills"));
+}
+
+/// An env-kind [`ProfileAuth`] carrying the given merged env pairs.
+fn env_auth(pairs: &[(&str, &str)]) -> ProfileAuth {
+    ProfileAuth {
+        kind: ProfileKind::Env,
+        env: pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+    }
+}
+
+/// The authored `config.toml` content for the given profile auth.
+fn config_for(auth: &ProfileAuth) -> String {
+    let files = CodexEngine::new().session_files(None, None, auth);
+    let [config] = files.as_slice() else {
+        panic!("expected only config.toml, got {files:?}");
+    };
+    assert_eq!(config.name, "config.toml");
+    config.content.clone()
+}
+
+/// The full expected config for an env-kind profile routing to
+/// `base_url` under `env_key`.
+fn provider_config(env_key: &str, base_url: &str) -> String {
+    format!(
+        "web_search = \"cached\"\nfeatures.multi_agent = false\n\
+         model_provider = \"ctx\"\n\
+         \n\
+         [model_providers.ctx]\n\
+         name = \"ctx\"\n\
+         base_url = \"{base_url}\"\n\
+         env_key = \"{env_key}\"\n\
+         wire_api = \"responses\"\n"
+    )
+}
+
+#[test]
+fn an_env_profile_authors_the_provider_entry_naming_the_present_key() {
+    assert_eq!(
+        config_for(&env_auth(&[("OPENAI_API_KEY", "sk-value")])),
+        provider_config("OPENAI_API_KEY", "https://api.openai.com/v1")
+    );
+}
+
+#[test]
+fn the_second_declared_key_is_named_when_it_alone_is_present() {
+    assert_eq!(
+        config_for(&env_auth(&[("CODEX_API_KEY", "sk-other")])),
+        provider_config("CODEX_API_KEY", "https://api.openai.com/v1")
+    );
+}
+
+#[test]
+fn both_keys_present_names_the_first_declared() {
+    assert_eq!(
+        config_for(&env_auth(&[
+            ("CODEX_API_KEY", "sk-b"),
+            ("OPENAI_API_KEY", "sk-a"),
+        ])),
+        provider_config("OPENAI_API_KEY", "https://api.openai.com/v1")
+    );
+}
+
+#[test]
+fn no_key_present_still_authors_the_entry_naming_the_first_declared() {
+    assert_eq!(
+        config_for(&env_auth(&[])),
+        provider_config("OPENAI_API_KEY", "https://api.openai.com/v1")
+    );
+}
+
+#[test]
+fn an_empty_key_value_does_not_select_its_key() {
+    assert_eq!(
+        config_for(&env_auth(&[
+            ("OPENAI_API_KEY", ""),
+            ("CODEX_API_KEY", "sk-b"),
+        ])),
+        provider_config("CODEX_API_KEY", "https://api.openai.com/v1")
+    );
+}
+
+#[test]
+fn the_base_url_value_lands_verbatim_without_path_normalization() {
+    assert_eq!(
+        config_for(&env_auth(&[
+            ("OPENAI_API_KEY", "sk-a"),
+            (
+                "OPENAI_BASE_URL",
+                "https://proxy.example:8443/openai/compat"
+            ),
+        ])),
+        provider_config("OPENAI_API_KEY", "https://proxy.example:8443/openai/compat")
+    );
+}
+
+#[test]
+fn an_oauth_profile_authors_no_provider_entry_even_with_a_base_url() {
+    let auth = ProfileAuth {
+        kind: ProfileKind::Oauth,
+        env: BTreeMap::from([
+            ("OPENAI_API_KEY".to_owned(), "sk-a".to_owned()),
+            (
+                "OPENAI_BASE_URL".to_owned(),
+                "https://proxy.example/v1".to_owned(),
+            ),
+        ]),
+    };
+    assert_eq!(
+        config_for(&auth),
+        "web_search = \"cached\"\nfeatures.multi_agent = false\n"
+    );
+}
+
+#[test]
+fn the_provider_entry_precedes_kit_mcp_tables() {
+    let kit = kit_with_servers(vec![McpServer {
+        name: "context7".to_owned(),
+        transport: McpTransport::Stdio,
+        command: Some("npx".to_owned()),
+        args: Vec::new(),
+        env: BTreeMap::new(),
+        url: None,
+        headers: BTreeMap::new(),
+        egress: Vec::new(),
+    }]);
+    let files = CodexEngine::new().session_files(
+        None,
+        Some(&kit),
+        &env_auth(&[("OPENAI_API_KEY", "sk-a")]),
+    );
+    let [config] = files.as_slice() else {
+        panic!("expected only config.toml, got {files:?}");
+    };
+    assert_eq!(
+        config.content,
+        format!(
+            "{}\n[mcp_servers.context7]\ncommand = \"npx\"\n",
+            provider_config("OPENAI_API_KEY", "https://api.openai.com/v1")
+        )
+    );
 }
 
 #[test]

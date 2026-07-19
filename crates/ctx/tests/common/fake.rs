@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use ctx::engine::fake::{FakeParser, SCRIPT_ENV};
 use ctx::engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx,
-    LoginFlow, ModelInfo, Profile, Sandbox, SteerFiles, ToolSurface, TurnParser, TurnSpec,
-    UsageInfo,
+    LoginFlow, ModelInfo, Profile, ProfileAuth, Sandbox, SteerFiles, ToolSurface, TurnParser,
+    TurnSpec, UsageInfo,
 };
 use ctx::harness::{HarnessConfig, HarnessServer};
 use ctx::kits::ResolvedKit;
@@ -336,10 +336,13 @@ impl Engine for ScriptEngine {
         &self,
         prologue: Option<&str>,
         kit: Option<&ResolvedKit>,
+        auth: &ProfileAuth,
     ) -> Vec<ctx::engine::SessionFile> {
         self.files_adapter
             .as_ref()
-            .map_or_else(Vec::new, |adapter| adapter.session_files(prologue, kit))
+            .map_or_else(Vec::new, |adapter| {
+                adapter.session_files(prologue, kit, auth)
+            })
     }
 
     fn kit_skills_dir(&self) -> Option<&'static str> {
