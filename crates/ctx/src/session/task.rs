@@ -156,9 +156,10 @@ pub(super) enum Cmd {
         payload: Value,
         reply: Reply<()>,
     },
-    /// The session's egress inputs: the `egress` policy object and the
-    /// legacy `egress_extra` list from the create-time config, plus the
-    /// current base-URL env admissions.
+    /// The session's egress inputs: the `egress` policy object, the
+    /// create-fixed allow extras (the legacy `egress_extra` list plus
+    /// the kit's per-server egress entries), and the current base-URL
+    /// env admissions.
     EgressSpec {
         reply: Reply<(Option<EgressSpec>, Vec<String>, Vec<EnvAdmission>)>,
     },
@@ -1910,9 +1911,21 @@ impl SessionTask {
                 let _ = reply.send(result);
             }
             Cmd::EgressSpec { reply } => {
+                // Kit entries ride the create-fixed extras: the manifest
+                // snapshot in the meta never changes, so a profile
+                // switch rebuilding the env admissions cannot drop them.
+                let mut extra = self.meta.config.egress_extra.clone().unwrap_or_default();
+                if let Some(kit) = &self.meta.kit {
+                    extra.extend(
+                        kit.manifest
+                            .mcp
+                            .iter()
+                            .flat_map(|server| server.egress.iter().cloned()),
+                    );
+                }
                 let _ = reply.send(Ok((
                     self.meta.config.egress.clone(),
-                    self.meta.config.egress_extra.clone().unwrap_or_default(),
+                    extra,
                     self.env_admissions.clone(),
                 )));
             }

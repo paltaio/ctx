@@ -213,6 +213,18 @@ fn an_http_server_with_stdio_fields_is_rejected() {
 }
 
 #[test]
+fn an_invalid_mcp_egress_entry_is_rejected_naming_the_server() {
+    let detail = manifest_error(
+        "[[mcp]]\nname = \"exa\"\ntransport = \"http\"\nurl = \"https://x\"\negress = [\"https://mcp.exa.ai\"]\n",
+        &[],
+    );
+    assert_eq!(
+        detail,
+        "mcp server exa: https://mcp.exa.ai carries a scheme or path; give a bare host"
+    );
+}
+
+#[test]
 fn a_bad_mcp_server_name_is_rejected() {
     let detail = manifest_error(
         "[[mcp]]\nname = \"a/b\"\ntransport = \"http\"\nurl = \"https://x\"\n",

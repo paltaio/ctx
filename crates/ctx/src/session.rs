@@ -1283,9 +1283,10 @@ impl SessionManager {
     /// The session's egress policy. Providers are every registered
     /// engine's domains; the mode is the session's explicit choice, the
     /// daemon default, or allowlist; allow unions the daemon
-    /// `extra_allow`, the legacy `egress_extra`, and the session's
-    /// `egress.allow`, extended by the session's base-URL env
-    /// admissions; deny unions the daemon and session lists.
+    /// `extra_allow`, the legacy `egress_extra`, the kit's per-server
+    /// egress entries, and the session's `egress.allow`, extended by
+    /// the session's base-URL env admissions; deny unions the daemon
+    /// and session lists.
     ///
     /// # Errors
     ///

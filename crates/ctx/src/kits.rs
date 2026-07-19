@@ -109,7 +109,8 @@ pub struct McpServer {
     /// Request headers, literal values; http only.
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
-    /// Hosts the server needs the session egress policy to admit.
+    /// Allow entries unioned into the session's egress allow set at
+    /// create; the session entry grammar.
     #[serde(default)]
     pub egress: Vec<String>,
 }
@@ -301,7 +302,7 @@ pub fn resolve(state_dir: &Path, name: &str) -> Result<ResolvedKit, KitError> {
 /// Checks what the schema alone cannot: skill and MCP server names are
 /// unique, skill names resolve to directories under the kit's
 /// `skills/`, and each MCP server carries only the fields of its
-/// transport.
+/// transport, and that its egress entries fit the allow grammar.
 fn validate(dir: &Path, path: &Path, manifest: &KitManifest) -> Result<(), KitError> {
     let invalid = |detail: String| {
         Err(KitError::Manifest {
@@ -356,6 +357,11 @@ fn validate(dir: &Path, path: &Path, manifest: &KitManifest) -> Result<(), KitEr
                 if !server.env.is_empty() {
                     return invalid(format!("mcp server {name}: env is stdio-only"));
                 }
+            }
+        }
+        for entry in &server.egress {
+            if let Err(e) = crate::egress::validate_allow_entry(entry) {
+                return invalid(format!("mcp server {name}: {e}"));
             }
         }
     }
