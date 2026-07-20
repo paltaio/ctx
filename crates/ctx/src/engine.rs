@@ -36,6 +36,13 @@ pub mod codex;
 #[doc(hidden)]
 pub mod fake;
 
+/// The engine ids ctx ships adapters for. Kit manifests validate their
+/// skill `engines` lists against the union of this set and the
+/// deployment's registered engines: the union admits embedder-registered
+/// custom engines, and including the shipped set keeps a kit naming
+/// every shipped engine valid under a deployment that registers fewer.
+pub const KNOWN_ENGINE_IDS: &[&str] = &[claude::ENGINE_ID, codex::ENGINE_ID, fake::ENGINE_ID];
+
 /// Names one engine adapter.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EngineId(String);

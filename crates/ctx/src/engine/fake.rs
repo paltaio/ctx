@@ -62,6 +62,8 @@ use super::{
 };
 use crate::wire::Event;
 
+pub const ENGINE_ID: &str = "fake";
+
 /// The environment variable the fake engine CLI reads its inline script
 /// from.
 pub const SCRIPT_ENV: &str = "CTX_FAKE_SCRIPT";
@@ -121,7 +123,7 @@ impl FakeEngine {
 #[async_trait]
 impl Engine for FakeEngine {
     fn id(&self) -> EngineId {
-        EngineId::new("fake")
+        EngineId::new(ENGINE_ID)
     }
 
     fn provider_domains(&self) -> Vec<String> {

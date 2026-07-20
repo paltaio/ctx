@@ -612,10 +612,10 @@ fn raw_turn_log_appends_verbatim_lines() {
 }
 
 #[test]
-fn path_escaping_names_are_rejected() {
+fn path_escaping_and_bind_breaking_names_are_rejected() {
     let tmp = TempDir::new().unwrap();
     let store = FsStore::open(tmp.path()).unwrap();
-    for sid in ["", ".", "..", "a/b", "a\\b"] {
+    for sid in ["", ".", "..", "a/b", "a\\b", "a:b"] {
         assert!(matches!(
             store.create_session(sid, &meta()).unwrap_err(),
             StoreError::InvalidName { .. }

@@ -7,10 +7,11 @@
     reason = "tests unwrap and panic on failure"
 )]
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use ctx::kits::{self, KitError, McpTransport};
+use ctx::kits::{self, KitError, McpTransport, ResolvedKit};
 use tempfile::TempDir;
 
 /// Writes `kits/<name>/kit.toml` with the given manifest text, plus one
@@ -24,12 +25,18 @@ fn write_kit(state_dir: &Path, name: &str, manifest: &str, skills: &[&str]) {
     }
 }
 
+/// Resolves a kit under a deployment with no registered engines beyond
+/// the shipped set.
+fn resolve_kit(state_dir: &Path, name: &str) -> Result<ResolvedKit, KitError> {
+    kits::resolve(state_dir, name, &BTreeSet::new())
+}
+
 /// Resolves a kit named `tools` carrying the given manifest, expecting a
 /// manifest rejection, and returns the error's detail text.
 fn manifest_error(manifest: &str, skills: &[&str]) -> String {
     let tmp = TempDir::new().unwrap();
     write_kit(tmp.path(), "tools", manifest, skills);
-    match kits::resolve(tmp.path(), "tools") {
+    match resolve_kit(tmp.path(), "tools") {
         Err(KitError::Manifest { detail, .. }) => detail,
         other => panic!("expected a manifest error, got {other:?}"),
     }
@@ -73,7 +80,7 @@ egress = ["mcp.exa.ai"]
         &["react", "sql"],
     );
 
-    let kit = kits::resolve(tmp.path(), "tools").unwrap();
+    let kit = resolve_kit(tmp.path(), "tools").unwrap();
     assert_eq!(kit.name, "tools");
     let manifest = &kit.manifest;
     assert_eq!(
@@ -106,7 +113,7 @@ fn absent_sections_default_empty() {
     let tmp = TempDir::new().unwrap();
     write_kit(tmp.path(), "bare", "", &[]);
 
-    let kit = kits::resolve(tmp.path(), "bare").unwrap();
+    let kit = resolve_kit(tmp.path(), "bare").unwrap();
     assert_eq!(kit.manifest.kit.prologue, None);
     assert!(kit.manifest.env.is_empty());
     assert!(kit.manifest.skills.is_empty());
@@ -116,15 +123,15 @@ fn absent_sections_default_empty() {
 #[test]
 fn an_unknown_kit_is_not_found() {
     let tmp = TempDir::new().unwrap();
-    let err = kits::resolve(tmp.path(), "ghost").unwrap_err();
+    let err = resolve_kit(tmp.path(), "ghost").unwrap_err();
     assert!(matches!(err, KitError::NotFound { name } if name == "ghost"));
 }
 
 #[test]
 fn a_name_violating_the_grammar_is_invalid() {
     let tmp = TempDir::new().unwrap();
-    for name in ["", ".", "..", "a/b", "a\\b", "spaced name", "a.b"] {
-        let err = kits::resolve(tmp.path(), name).unwrap_err();
+    for name in ["", ".", "..", "a/b", "a\\b", "a:b", "spaced name", "a.b"] {
+        let err = resolve_kit(tmp.path(), name).unwrap_err();
         assert!(
             matches!(err, KitError::InvalidName { .. }),
             "{name:?} should be invalid, got {err:?}"
@@ -136,7 +143,7 @@ fn a_name_violating_the_grammar_is_invalid() {
 fn a_kit_directory_without_a_manifest_is_rejected() {
     let tmp = TempDir::new().unwrap();
     fs::create_dir_all(tmp.path().join("kits/tools")).unwrap();
-    let err = kits::resolve(tmp.path(), "tools").unwrap_err();
+    let err = resolve_kit(tmp.path(), "tools").unwrap_err();
     assert!(
         matches!(&err, KitError::Manifest { detail, .. } if detail == "kit.toml is missing"),
         "got {err:?}"
@@ -152,7 +159,7 @@ fn an_unknown_transport_is_rejected() {
         "[[mcp]]\nname = \"x\"\ntransport = \"tcp\"\ncommand = \"x\"\n",
         &[],
     );
-    let err = kits::resolve(tmp.path(), "tools").unwrap_err();
+    let err = resolve_kit(tmp.path(), "tools").unwrap_err();
     assert!(matches!(err, KitError::Toml { .. }), "got {err:?}");
 }
 
@@ -160,7 +167,7 @@ fn an_unknown_transport_is_rejected() {
 fn a_non_string_env_value_is_rejected() {
     let tmp = TempDir::new().unwrap();
     write_kit(tmp.path(), "tools", "[env]\nPORT = 8080\n", &[]);
-    let err = kits::resolve(tmp.path(), "tools").unwrap_err();
+    let err = resolve_kit(tmp.path(), "tools").unwrap_err();
     assert!(matches!(err, KitError::Toml { .. }), "got {err:?}");
 }
 
@@ -168,7 +175,7 @@ fn a_non_string_env_value_is_rejected() {
 fn an_unknown_manifest_key_is_rejected() {
     let tmp = TempDir::new().unwrap();
     write_kit(tmp.path(), "tools", "[kit]\nprolog = \"typo\"\n", &[]);
-    let err = kits::resolve(tmp.path(), "tools").unwrap_err();
+    let err = resolve_kit(tmp.path(), "tools").unwrap_err();
     assert!(matches!(err, KitError::Toml { .. }), "got {err:?}");
 }
 
@@ -279,6 +286,49 @@ fn a_skill_without_a_directory_is_rejected() {
 }
 
 #[test]
+fn a_skill_naming_an_unknown_engine_is_rejected() {
+    let detail = manifest_error(
+        "[[skills]]\nname = \"react\"\nengines = [\"claude\", \"typo\"]\n",
+        &["react"],
+    );
+    assert_eq!(detail, "skill \"react\": unknown engine \"typo\"");
+}
+
+#[test]
+fn a_skill_naming_only_known_engines_resolves() {
+    let tmp = TempDir::new().unwrap();
+    write_kit(
+        tmp.path(),
+        "tools",
+        "[[skills]]\nname = \"react\"\nengines = [\"claude\", \"codex\", \"fake\"]\n",
+        &["react"],
+    );
+    resolve_kit(tmp.path(), "tools").unwrap();
+}
+
+#[test]
+fn a_skill_with_an_empty_engines_list_is_rejected() {
+    let detail = manifest_error("[[skills]]\nname = \"react\"\nengines = []\n", &["react"]);
+    assert_eq!(
+        detail,
+        "skill \"react\": engines is empty; omit it to cover every engine"
+    );
+}
+
+#[test]
+fn a_skill_naming_a_registered_custom_engine_resolves() {
+    let tmp = TempDir::new().unwrap();
+    write_kit(
+        tmp.path(),
+        "tools",
+        "[[skills]]\nname = \"react\"\nengines = [\"gemini\"]\n",
+        &["react"],
+    );
+    let registered = BTreeSet::from(["gemini".to_owned()]);
+    kits::resolve(tmp.path(), "tools", &registered).unwrap();
+}
+
+#[test]
 fn a_resolved_kit_round_trips_through_json() {
     let tmp = TempDir::new().unwrap();
     write_kit(
@@ -287,7 +337,7 @@ fn a_resolved_kit_round_trips_through_json() {
         "[kit]\nprologue = \"p\"\n\n[env]\nA = \"1\"\n\n[[mcp]]\nname = \"exa\"\ntransport = \"http\"\nurl = \"https://x\"\n",
         &[],
     );
-    let kit = kits::resolve(tmp.path(), "tools").unwrap();
+    let kit = resolve_kit(tmp.path(), "tools").unwrap();
     let json = serde_json::to_string(&kit).unwrap();
     let parsed: kits::ResolvedKit = serde_json::from_str(&json).unwrap();
     assert_eq!(parsed, kit);
@@ -304,7 +354,7 @@ fn a_reserved_key_in_kit_env_parses() {
         "[env]\nHTTP_PROXY = \"http://x\"\n",
         &[],
     );
-    let kit = kits::resolve(tmp.path(), "tools").unwrap();
+    let kit = resolve_kit(tmp.path(), "tools").unwrap();
     assert_eq!(kit.manifest.env["HTTP_PROXY"], "http://x");
 }
 

@@ -117,9 +117,9 @@ fn an_unknown_engine_gets_no_symlinks() {
 }
 
 #[test]
-fn path_escaping_components_are_rejected() {
+fn path_escaping_and_bind_breaking_components_are_rejected() {
     let tmp = TempDir::new().unwrap();
-    for bad in ["", ".", "..", "a/b", "a\\b"] {
+    for bad in ["", ".", "..", "a/b", "a\\b", "a:b"] {
         assert!(matches!(
             profiles::ensure(tmp.path(), bad, "default").unwrap_err(),
             ProfileError::InvalidName { .. }

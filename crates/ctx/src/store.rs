@@ -651,9 +651,11 @@ fn ensure_run_dir(dir: &Path) -> Result<(), StoreError> {
 }
 
 /// Whether a name is safe as a single path component: nonempty, not a
-/// dot dir, and free of separators.
+/// dot dir, and free of separators. Colons are rejected because names
+/// splice into docker bind strings, whose `host:container:mode` fields
+/// split on `:`.
 pub(crate) fn valid_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\'])
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':'])
 }
 
 fn check_name(name: &str) -> Result<(), StoreError> {

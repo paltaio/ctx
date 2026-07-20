@@ -580,11 +580,13 @@ impl SessionManager {
         };
         let state_dir = self.config.state_dir.clone();
         let owned = name.to_owned();
-        let resolved = tokio::task::spawn_blocking(move || kits::resolve(&state_dir, &owned))
-            .await
-            .map_err(|_| SessionError::Internal {
-                detail: "kit resolution task failed".to_owned(),
-            })?;
+        let registered: BTreeSet<String> = self.engines_lock().keys().cloned().collect();
+        let resolved =
+            tokio::task::spawn_blocking(move || kits::resolve(&state_dir, &owned, &registered))
+                .await
+                .map_err(|_| SessionError::Internal {
+                    detail: "kit resolution task failed".to_owned(),
+                })?;
         match resolved {
             Ok(kit) => Ok(Some(kit)),
             Err(KitError::NotFound { name }) => Err(SessionError::KitNotFound { name }),

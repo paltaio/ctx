@@ -39,6 +39,8 @@ use crate::wire::{
     TaskPhase, TaskUpdate, TaskUsage, ToolFinished, ToolStarted, error_chain,
 };
 
+pub const ENGINE_ID: &str = "claude";
+
 /// The claude CLI's fixed path inside the sandbox: the pinned version's
 /// cache directory mounts read-only at `/ctx/engine-bin/claude`.
 const BIN: &str = "/ctx/engine-bin/claude/claude";
@@ -516,7 +518,7 @@ impl ClaudeEngine {
 #[async_trait]
 impl Engine for ClaudeEngine {
     fn id(&self) -> EngineId {
-        EngineId::new("claude")
+        EngineId::new(ENGINE_ID)
     }
 
     fn provider_domains(&self) -> Vec<String> {
@@ -1510,12 +1512,27 @@ impl ClaudeParser {
                     *slot = Some(version.to_owned());
                 }
                 let session = self.outcome.engine_session.as_deref().unwrap_or("?");
-                vec![Event::Log(Log {
+                let mut events = vec![Event::Log(Log {
                     level: "info".to_owned(),
                     message: format!(
                         "claude init: model {model}, version {version}, session {session}"
                     ),
-                })]
+                })];
+                // A plugin that fails to load is demoted and the turn
+                // runs without it; kit skills ride a ctx-authored
+                // plugin, so the symptom would otherwise be silently
+                // absent skills.
+                if let Some(errors) = record.get("plugin_errors").and_then(Value::as_array) {
+                    for entry in errors {
+                        let plugin = entry.get("plugin").and_then(Value::as_str).unwrap_or("?");
+                        let message = entry.get("message").and_then(Value::as_str).unwrap_or("?");
+                        events.push(Event::Log(Log {
+                            level: "warn".to_owned(),
+                            message: format!("claude plugin {plugin} failed to load: {message}"),
+                        }));
+                    }
+                }
+                events
             }
             Some("api_retry") => {
                 let attempt = record
@@ -2332,6 +2349,41 @@ mod tests {
         let mut parser = engine.parser();
         parser.feed_line(r#"{"type":"system","subtype":"init","model":"haiku"}"#);
         assert!(engine.cli_version.lock().expect("version lock").is_none());
+    }
+
+    #[test]
+    fn init_plugin_errors_surface_as_warn_logs() {
+        let engine = ClaudeEngine::default();
+        let mut parser = engine.parser();
+        let events = parser.feed_line(
+            r#"{"type":"system","subtype":"init","model":"haiku","plugin_errors":[{"plugin":"tools","type":"dependency","message":"unsatisfied dependency version"},{"plugin":"other","type":"load","message":"bad manifest"}]}"#,
+        );
+        let warnings: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Log(log) if log.level == "warn" => Some(log.message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            warnings,
+            [
+                "claude plugin tools failed to load: unsatisfied dependency version",
+                "claude plugin other failed to load: bad manifest",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_init_line_without_plugin_errors_warns_nothing() {
+        let engine = ClaudeEngine::default();
+        let mut parser = engine.parser();
+        let events = parser.feed_line(r#"{"type":"system","subtype":"init","model":"haiku"}"#);
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, Event::Log(log) if log.level == "warn"))
+        );
     }
 
     /// A scripted login exec for paused-time tests: plays each chunk

@@ -268,14 +268,21 @@ fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Reads and validates the named kit's manifest.
+/// Reads and validates the named kit's manifest. `registered` carries
+/// the deployment's registered engine ids; skill `engines` lists may
+/// name those and any shipped adapter, so a kit naming every shipped
+/// engine stays portable across deployments that register fewer.
 ///
 /// # Errors
 ///
 /// Returns [`KitError::NotFound`] when no kit directory exists, and an
 /// error for an invalid name, an unreadable or unparsable manifest, or
 /// a manifest violating the schema.
-pub fn resolve(state_dir: &Path, name: &str) -> Result<ResolvedKit, KitError> {
+pub fn resolve(
+    state_dir: &Path,
+    name: &str,
+    registered: &BTreeSet<String>,
+) -> Result<ResolvedKit, KitError> {
     let dir = kit_dir(state_dir, name)?;
     if !dir.is_dir() {
         return Err(KitError::NotFound {
@@ -297,7 +304,7 @@ pub fn resolve(state_dir: &Path, name: &str) -> Result<ResolvedKit, KitError> {
         path: path.clone(),
         source: Box::new(e),
     })?;
-    validate(&dir, &path, &manifest)?;
+    validate(&dir, &path, &manifest, registered)?;
     Ok(ResolvedKit {
         name: name.to_owned(),
         manifest,
@@ -306,9 +313,15 @@ pub fn resolve(state_dir: &Path, name: &str) -> Result<ResolvedKit, KitError> {
 
 /// Checks what the schema alone cannot: skill and MCP server names are
 /// unique, skill names resolve to directories under the kit's
-/// `skills/`, and each MCP server carries only the fields of its
-/// transport, and that its egress entries fit the allow grammar.
-fn validate(dir: &Path, path: &Path, manifest: &KitManifest) -> Result<(), KitError> {
+/// `skills/`, skill `engines` lists are nonempty and name only shipped
+/// or registered engines, and each MCP server carries only the fields
+/// of its transport, and that its egress entries fit the allow grammar.
+fn validate(
+    dir: &Path,
+    path: &Path,
+    manifest: &KitManifest,
+    registered: &BTreeSet<String>,
+) -> Result<(), KitError> {
     let invalid = |detail: String| {
         Err(KitError::Manifest {
             path: path.to_owned(),
@@ -326,6 +339,22 @@ fn validate(dir: &Path, path: &Path, manifest: &KitManifest) -> Result<(), KitEr
         }
         if !dir.join(SKILLS_DIR).join(name).is_dir() {
             return invalid(format!("skill {name:?} has no skills/{name} directory"));
+        }
+        // An engine list naming no materializable engine would
+        // otherwise be a silent no-op: the skill materializes nowhere.
+        if let Some(engines) = &skill.engines {
+            if engines.is_empty() {
+                return invalid(format!(
+                    "skill {name:?}: engines is empty; omit it to cover every engine"
+                ));
+            }
+            for engine in engines {
+                if !crate::engine::KNOWN_ENGINE_IDS.contains(&engine.as_str())
+                    && !registered.contains(engine)
+                {
+                    return invalid(format!("skill {name:?}: unknown engine {engine:?}"));
+                }
+            }
         }
     }
     let mut server_names = BTreeSet::new();

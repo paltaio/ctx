@@ -44,6 +44,8 @@ use crate::profiles::ProfileKind;
 use crate::sandbox::{ExecHandle, SandboxError, SandboxId, hostwrite};
 use crate::wire::{AgentReasoning, AgentText, Event, Log, ToolFinished, ToolStarted, error_chain};
 
+pub const ENGINE_ID: &str = "codex";
+
 /// The codex CLI's fixed path inside the sandbox: the pinned version's
 /// cache directory mounts read-only at `/ctx/engine-bin/codex`.
 const BIN: &str = "/ctx/engine-bin/codex/codex";
@@ -150,7 +152,7 @@ impl CodexEngine {
 #[async_trait]
 impl Engine for CodexEngine {
     fn id(&self) -> EngineId {
-        EngineId::new("codex")
+        EngineId::new(ENGINE_ID)
     }
 
     fn provider_domains(&self) -> Vec<String> {
