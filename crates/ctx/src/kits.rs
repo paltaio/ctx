@@ -39,12 +39,10 @@ pub enum KitError {
         #[source]
         source: io::Error,
     },
-    #[error("invalid toml in {}", path.display())]
-    Toml {
-        path: PathBuf,
-        #[source]
-        source: Box<toml::de::Error>,
-    },
+    /// `detail` never quotes the manifest text: a manifest carries
+    /// literal secrets, and this message rides wire responses.
+    #[error("invalid toml in {}: {detail}", path.display())]
+    Toml { path: PathBuf, detail: String },
     #[error("invalid manifest in {}: {detail}", path.display())]
     Manifest { path: PathBuf, detail: String },
 }
@@ -289,6 +287,70 @@ pub fn resolve(
             name: name.to_owned(),
         });
     }
+    resolve_dir(&dir, name, registered)
+}
+
+/// The kits under a state directory: each directory name paired with
+/// its resolution outcome.
+pub type KitListing = Vec<(String, Result<ResolvedKit, KitError>)>;
+
+/// Enumerates the kit directories under the state directory, each name
+/// paired with its resolution outcome, ordered by name. Entries whose
+/// names violate the kit grammar are skipped: no `session.create` can
+/// ever name them. An absent kits root is an empty list.
+///
+/// # Errors
+///
+/// Returns an error when the kits root cannot be read.
+pub fn list(state_dir: &Path, registered: &BTreeSet<String>) -> Result<KitListing, KitError> {
+    let root = state_dir.join(KITS_DIR);
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(KitError::Io {
+                path: root,
+                source: e,
+            });
+        }
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| KitError::Io {
+            path: root.clone(),
+            source: e,
+        })?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if valid_kit_name(&name) && entry.path().is_dir() {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names
+        .into_iter()
+        .map(|name| {
+            let resolved = resolve(state_dir, &name, registered);
+            (name, resolved)
+        })
+        .collect())
+}
+
+/// Reads and validates the manifest of the kit directory at `dir`,
+/// which need not sit under a state directory: the directory's
+/// contents are validated, never its location or name, and `name`
+/// only labels the result. `resolve` delegates here.
+///
+/// # Errors
+///
+/// Returns an error for an unreadable or unparsable manifest, or a
+/// manifest violating the schema.
+pub fn resolve_dir(
+    dir: &Path,
+    name: &str,
+    registered: &BTreeSet<String>,
+) -> Result<ResolvedKit, KitError> {
     let path = dir.join(MANIFEST_FILE);
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
@@ -302,13 +364,58 @@ pub fn resolve(
     };
     let manifest: KitManifest = toml::from_str(&text).map_err(|e| KitError::Toml {
         path: path.clone(),
-        source: Box::new(e),
+        detail: toml_detail(&text, &e),
     })?;
-    validate(&dir, &path, &manifest, registered)?;
+    validate(dir, &path, &manifest, registered)?;
     Ok(ResolvedKit {
         name: name.to_owned(),
         manifest,
     })
+}
+
+/// Renders a toml deserialization failure without quoting the source
+/// text (the error's own `Display` embeds the offending manifest
+/// line): the parser's message, positioned by line and column when it
+/// reports a span.
+fn toml_detail(text: &str, e: &toml::de::Error) -> String {
+    let message = sanitize_toml_message(e.message());
+    let Some(span) = e.span() else {
+        return message;
+    };
+    let mut start = span.start.min(text.len());
+    while !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let prefix = &text[..start];
+    let line = prefix.matches('\n').count() + 1;
+    let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    format!("{message} at line {line}, column {column}")
+}
+
+/// Drops the quoted datum from serde's invalid-type and invalid-value
+/// messages, keeping the type word and the expectation: manifest
+/// values may not appear in the detail. Quoted names in the other
+/// messages (unknown field, unknown variant) stay.
+fn sanitize_toml_message(message: &str) -> String {
+    for prefix in ["invalid type: ", "invalid value: "] {
+        if let Some(rest) = message.strip_prefix(prefix) {
+            // The datum itself may contain ", expected "; the real
+            // expectation clause is the last one.
+            let (datum, expected) = match rest.rsplit_once(", expected ") {
+                Some((datum, expected)) => (datum, Some(expected)),
+                None => (rest, None),
+            };
+            let kind = datum
+                .find(['`', '"'])
+                .map_or(datum, |at| &datum[..at])
+                .trim_end();
+            return match expected {
+                Some(expected) => format!("{prefix}{kind}, expected {expected}"),
+                None => format!("{prefix}{kind}"),
+            };
+        }
+    }
+    message.to_owned()
 }
 
 /// Checks what the schema alone cannot: skill and MCP server names are

@@ -19,7 +19,7 @@ use ctx::server::{ServeError, Server};
 use ctx::store::{AgentMeta, FsStore, SessionMeta, Store};
 use ctx::wire::{
     EngineHealth, EngineLogin, EngineLogout, EngineModels, EngineStatus, EngineUsage, ErrorCode,
-    Event, EventFrame, Frame, FrameCodec, Hello, ImageBuild, ImageFetch, Log, LoginCancel,
+    Event, EventFrame, Frame, FrameCodec, Hello, ImageBuild, ImageFetch, KitList, Log, LoginCancel,
     LoginInput, ProfileCreate, ProfileDelete, ProfileEnv, ProfileList, ProfileSetEnv,
     QuestionAnswer, ReqFrame, Request, ResFrame, SessionAttach, SessionCreate, SessionDelete,
     SessionDetach, SessionList, SessionRun, SessionSend, SessionSetProfile, SessionState, Shutdown,
@@ -50,6 +50,7 @@ mod common_helper;
 mod common_wire;
 use common_core::{SLOW_SCRIPT, harness_socket, root_token};
 use common_driver::FakeDriver;
+use common_fake::write_kit;
 use common_helper::{call, request};
 use common_wire::{Client, connect, send_req};
 
@@ -494,6 +495,181 @@ async fn session_list_never_carries_session_env_values() {
     assert_eq!(
         res.data.unwrap(),
         json!({"sessions": [{"session": "s1", "state": "running", "engine": "claude", "pins": {"claude": "2.1.201"}, "profiles": {"claude": "default"}}]})
+    );
+}
+
+#[tokio::test]
+async fn session_list_carries_the_kit_name_from_the_config() {
+    let d = daemon().await;
+    let mut kitted = meta(SessionState::Running);
+    kitted.config.kit = Some("tools".into());
+    d.store.create_session("s1", &kitted).unwrap();
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+    send_req(
+        &mut client,
+        "c1",
+        &Request::SessionList(SessionList { filter: None }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok);
+    assert_eq!(res.data.unwrap()["sessions"][0]["kit"], json!("tools"));
+}
+
+#[tokio::test]
+async fn kit_list_reports_redacted_rows_ordered_by_name() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let state = d.dir.path().join("state");
+    write_kit(
+        &state,
+        "beta",
+        "[env]\nAPP_KEY = \"env-secret\"\n\n[[skills]]\nname = \"react\"\n\n\
+         [[mcp]]\nname = \"exa\"\ntransport = \"http\"\n\
+         url = \"https://user:pass@mcp.exa.ai/mcp?token=query-secret\"\n\
+         headers = { Authorization = \"Bearer header-secret\" }\negress = [\"mcp.exa.ai\"]\n",
+    );
+    std::fs::create_dir_all(state.join("kits/beta/skills/react")).unwrap();
+    // A broken kit is listed with its resolve error, not omitted.
+    write_kit(
+        &state,
+        "alpha",
+        "[[mcp]]\nname = \"c7\"\ntransport = \"stdio\"\n",
+    );
+    // Outside the kit grammar: invisible to the wire.
+    std::fs::create_dir_all(state.join("kits/.stage-x.1")).unwrap();
+
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+    send_req(&mut client, "c1", &Request::KitList(KitList {})).await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "{res:?}");
+    let data = res.data.unwrap();
+    let kits = data["kits"].as_array().unwrap();
+    assert_eq!(kits.len(), 2, "{kits:?}");
+    assert_eq!(kits[0]["name"], json!("alpha"));
+    assert!(kits[0].get("kit").is_none(), "{:?}", kits[0]);
+    assert!(
+        kits[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("stdio requires command"),
+        "{:?}",
+        kits[0]
+    );
+    assert_eq!(
+        kits[1],
+        json!({
+            "name": "beta",
+            "kit": {
+                "skills": [{"name": "react"}],
+                "mcp": [{"name": "exa", "transport": "http",
+                         "url": "https://mcp.exa.ai/mcp",
+                         "egress": ["mcp.exa.ai"],
+                         "header_keys": ["Authorization"]}],
+                "env_keys": ["APP_KEY"],
+            },
+        })
+    );
+    let raw = data.to_string();
+    assert!(!raw.contains("secret"), "a manifest value rode the wire");
+}
+
+#[tokio::test]
+async fn kit_list_is_unsupported_without_a_core() {
+    let d = daemon().await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+    send_req(&mut client, "c1", &Request::KitList(KitList {})).await;
+    let res = next_res(&mut client).await;
+    assert_eq!(error_code(&res), ErrorCode::Unsupported);
+}
+
+#[tokio::test]
+async fn a_toml_parse_error_rides_the_wire_without_the_manifest_line() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    // An unterminated string: the parse error points at the line
+    // carrying the literal secret.
+    write_kit(
+        &d.dir.path().join("state"),
+        "tools",
+        "[env]\nAPI_KEY = \"sk-supersecret-12345\n",
+    );
+
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+    send_req(&mut client, "c1", &Request::KitList(KitList {})).await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "{res:?}");
+    let error = res.data.unwrap()["kits"][0]["error"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(error.contains("invalid toml"), "{error}");
+    assert!(!error.contains("sk-supersecret"), "{error}");
+
+    send_req(
+        &mut client,
+        "c2",
+        &Request::SessionCreate(Box::new(SessionSpec {
+            engine: "fake".into(),
+            model: Some("fake-1".into()),
+            prompt: "do the thing".into(),
+            profiles: BTreeMap::from([("fake".into(), "default".into())]),
+            kit: Some("tools".into()),
+            ..SessionSpec::default()
+        })),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert_eq!(error_code(&res), ErrorCode::Invalid);
+    let message = res.error.unwrap().message;
+    assert!(!message.contains("sk-supersecret"), "{message}");
+}
+
+#[tokio::test]
+async fn create_with_a_kit_streams_session_kit_before_the_root_start() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    write_kit(
+        &d.dir.path().join("state"),
+        "tools",
+        "[env]\nAPP_KEY = \"v\"\n",
+    );
+
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+    send_req(
+        &mut client,
+        "c1",
+        &Request::SessionCreate(Box::new(SessionSpec {
+            engine: "fake".into(),
+            model: Some("fake-1".into()),
+            prompt: "do the thing".into(),
+            profiles: BTreeMap::from([("fake".into(), "default".into())]),
+            kit: Some("tools".into()),
+            ..SessionSpec::default()
+        })),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "create failed: {res:?}");
+
+    let mut types = Vec::new();
+    loop {
+        let event = next_event(&mut client).await;
+        if event.r#type == "session.kit" {
+            assert_eq!(event.data["name"], json!("tools"));
+            assert_eq!(event.data["kit"]["env_keys"], json!(["APP_KEY"]));
+        }
+        let started = event.r#type == "agent.started";
+        types.push(event.r#type);
+        if started {
+            break;
+        }
+    }
+    assert!(
+        types.iter().any(|t| t == "session.kit"),
+        "no session.kit ahead of the root start: {types:?}"
     );
 }
 

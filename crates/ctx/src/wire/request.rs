@@ -41,6 +41,7 @@ wire_enum! {
         "profile.env" => ProfileEnv(ProfileEnv),
         "profile.list" => ProfileList(ProfileList),
         "profile.delete" => ProfileDelete(ProfileDelete),
+        "kit.list" => KitList(KitList),
         "image.build" => ImageBuild(ImageBuild),
         "image.fetch" => ImageFetch(ImageFetch),
         "image.status" => ImageStatus(ImageStatus),
@@ -414,6 +415,10 @@ pub struct ProfileDelete {
     pub engine: String,
     pub name: String,
 }
+
+/// Lists the kits under the state directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KitList {}
 
 /// Builds or refreshes the environment image.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -33,11 +33,11 @@ use crate::waits::Waits;
 use crate::wire::{
     AgentCarry, AgentDefinition, AgentEngine, AgentFinished, AgentInput, AgentModel, AgentSource,
     AgentStarted, AgentStatus, ApprovalRequested, Caps, ContextBudget, ContextBudgetPolicy,
-    ContextStep, ContextUsage, EgressSpec, EngineAttempt, Event, EventFrame, LockConflict, Log,
-    Notify, Policies, QuestionAsked, QuestionExpired, RateLimitAction, RateLimitPolicy,
-    RateLimited, RateLimitedAction, SessionBroken, SessionCreate, SessionProfile, SessionResult,
-    SessionState, SessionStateChange, TaskUpdate, ToolCallback, ToolFinished, ToolSpec,
-    ToolStarted, TurnInterrupted, TurnStarted, Usage,
+    ContextStep, ContextUsage, EgressSpec, EngineAttempt, Event, EventFrame, KitSurface,
+    LockConflict, Log, Notify, Policies, QuestionAsked, QuestionExpired, RateLimitAction,
+    RateLimitPolicy, RateLimited, RateLimitedAction, SessionBroken, SessionCreate, SessionKit,
+    SessionProfile, SessionResult, SessionState, SessionStateChange, TaskUpdate, ToolCallback,
+    ToolFinished, ToolSpec, ToolStarted, TurnInterrupted, TurnStarted, Usage,
 };
 
 /// The root agent's id; agents are numbered in spawn order.
@@ -1636,6 +1636,15 @@ impl SessionTask {
             reason: Some("session created".to_owned()),
         }))
         .await;
+        // The kit surface precedes the root agent.started, so an
+        // attach replay always sees it among the create-time events.
+        let kit = self.meta.kit.as_ref().map(|kit| SessionKit {
+            name: kit.name.clone(),
+            kit: KitSurface::from(kit),
+        });
+        if let Some(kit) = kit {
+            self.emit(Event::SessionKit(kit)).await;
+        }
         let engine_name = engine.id().as_str().to_owned();
         let prompt = self.meta.config.prompt.clone();
         let ladder = self.build_ladder(engine.as_ref(), &model);
@@ -1681,6 +1690,7 @@ impl SessionTask {
             engine: engine_name,
             source: AgentSource::Ctx,
             model: Some(model),
+            effort: self.meta.config.effort.clone(),
             name: None,
             depth: 0,
             definition: None,
@@ -2613,7 +2623,7 @@ impl SessionTask {
             engine,
             engine_name: spec.engine.clone(),
             model: model.clone(),
-            effort: spec.effort,
+            effort: spec.effort.clone(),
             definition: spec.definition.clone(),
             tools: spec.tools,
             max_turns: spec.max_turns,
@@ -2649,6 +2659,7 @@ impl SessionTask {
             engine: spec.engine,
             source: AgentSource::Ctx,
             model: Some(model),
+            effort: spec.effort,
             name: None,
             depth,
             definition: spec.definition,
@@ -2836,6 +2847,7 @@ impl SessionTask {
             engine: engine_name,
             source: AgentSource::Native,
             model,
+            effort: None,
             name: native.name,
             depth,
             definition: None,

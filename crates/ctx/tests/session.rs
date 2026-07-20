@@ -2699,3 +2699,101 @@ async fn a_created_session_records_the_resolved_kit_in_its_meta() {
     assert_eq!(kit.manifest.kit.prologue.as_deref(), Some("KIT RULES"));
     assert_eq!(kit.manifest.env["APP_KIT"], "k");
 }
+
+#[tokio::test]
+async fn a_kit_session_persists_the_redacted_surface_before_the_root_start() {
+    let rig = rig(&[lines(&[final_line("done"), EXIT_OK.to_owned()])]);
+    write_kit(
+        rig.state_dir(),
+        "tools",
+        "[env]\nAPP_KEY = \"env-secret\"\n\n[[mcp]]\nname = \"exa\"\ntransport = \"http\"\n\
+         url = \"https://mcp.exa.ai/mcp?token=sekret\"\nheaders = { Authorization = \"Bearer x\" }\n\
+         egress = [\"mcp.exa.ai\"]\n",
+    );
+    let mut spec = create_spec("kitted");
+    spec.kit = Some("tools".to_owned());
+
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let kit_at: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e, Event::SessionKit(_)))
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(kit_at.len(), 1, "one session.kit per session");
+    let root_at = events
+        .iter()
+        .position(|e| matches!(e, Event::AgentStarted(a) if a.agent_id == "a1"))
+        .unwrap();
+    assert!(kit_at[0] < root_at, "session.kit precedes the root start");
+    let Event::SessionKit(kit) = &events[kit_at[0]] else {
+        unreachable!();
+    };
+    assert_eq!(kit.name, "tools");
+    assert_eq!(kit.kit.env_keys, ["APP_KEY"]);
+    let server = &kit.kit.mcp[0];
+    assert_eq!(server.name, "exa");
+    assert_eq!(server.url.as_deref(), Some("https://mcp.exa.ai/mcp"));
+    assert_eq!(server.header_keys, ["Authorization"]);
+    assert_eq!(server.egress, ["mcp.exa.ai"]);
+    let raw = serde_json::to_string(&decode_frames(&rig, &sid)).unwrap();
+    assert!(
+        !raw.contains("env-secret") && !raw.contains("sekret") && !raw.contains("Bearer x"),
+        "no manifest value rides the log"
+    );
+}
+
+/// The session's persisted frames, raw, for value-leak scans.
+fn decode_frames(rig: &Rig, sid: &str) -> Vec<serde_json::Value> {
+    rig.store
+        .events_after(sid, 0)
+        .unwrap()
+        .into_iter()
+        .map(|frame| serde_json::to_value(frame).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_kitless_session_emits_no_session_kit() {
+    let rig = rig(&[lines(&[final_line("done"), EXIT_OK.to_owned()])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("plain"))
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert!(!events.iter().any(|e| matches!(e, Event::SessionKit(_))));
+}
+
+#[tokio::test]
+async fn agent_started_carries_the_pinned_effort_for_root_and_spawn() {
+    let rig = rig(&[
+        lines(&[sleep_line(600), final_line("root done"), EXIT_OK.to_owned()]),
+        lines(&[final_line("child done"), EXIT_OK.to_owned()]),
+    ]);
+    let mut spec = create_spec("orchestrate");
+    spec.effort = Some("high".to_owned());
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+    let mut child = spawn_spec("help out");
+    child.effort = Some("low".to_owned());
+    rig.manager.spawn_agent(&sid, "a1", child).await.unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let efforts: Vec<(String, Option<String>)> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::AgentStarted(a) => Some((a.agent_id.clone(), a.effort.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        efforts,
+        vec![
+            ("a1".to_owned(), Some("high".to_owned())),
+            ("a2".to_owned(), Some("low".to_owned())),
+        ]
+    );
+}

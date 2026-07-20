@@ -104,13 +104,12 @@ async fn native_nodes_open_and_close_with_reported_statuses() {
         final_line("done"),
         EXIT_OK.to_owned(),
     ])]);
-    let sid = rig
-        .manager
-        .create_session(create_spec("observe"))
-        .await
-        .unwrap();
+    let mut spec = create_spec("observe");
+    spec.effort = Some("high".to_owned());
+    let sid = rig.manager.create_session(spec).await.unwrap();
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
 
+    assert_eq!(started(&events, "a1").effort.as_deref(), Some("high"));
     let run = started(&events, "a2");
     assert_eq!(run.source, AgentSource::Native);
     assert_eq!(run.parent_id.as_deref(), Some("a1"));
@@ -118,11 +117,14 @@ async fn native_nodes_open_and_close_with_reported_statuses() {
     assert_eq!(run.engine, "fake");
     assert_eq!(run.name.as_deref(), Some("research-run"));
     assert_eq!(run.model.as_deref(), Some("m-x"));
+    // The session's effort pin never reaches an observe-only node.
+    assert_eq!(run.effort, None);
     let child = started(&events, "a3");
     assert_eq!(child.source, AgentSource::Native);
     assert_eq!(child.parent_id.as_deref(), Some("a2"));
     assert_eq!(child.depth, 2);
     assert_eq!(child.model, None);
+    assert_eq!(child.effort, None);
     assert_eq!(child.phase_index, Some(1));
     assert_eq!(child.phase_title.as_deref(), Some("Explore"));
 

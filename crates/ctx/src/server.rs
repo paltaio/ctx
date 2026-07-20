@@ -26,6 +26,7 @@ use crate::engine::{
 use crate::harness::AnswerError;
 use crate::image::cache::fetch_targets;
 use crate::image::{BuildRequest, ImageBuilder, ImageError, StatusReport};
+use crate::kits;
 use crate::profiles::{self, ProfileError, ProfileKind};
 use crate::session::SessionError;
 use crate::store::{Store, StoreError};
@@ -33,12 +34,12 @@ use crate::wire::{
     EngineBinaryStatus, EngineLogin, EngineLoginOk, EngineLogout, EngineModels, EngineModelsOk,
     EngineStatus, EngineStatusOk, EngineUsage, EngineUsageOk, ErrorCode, Event, EventFrame,
     FetchedBinary, Frame, FrameCodec, FrameReader, FrameWriter, FramingError, Hello, HelloOk,
-    ImageFetch, ImageFetchOk, ImageReport, ImageStatusOk, LoginCancel, LoginDone, LoginInput,
-    LoginPrompt, ModelSummary, PROTO_VERSION, ProfileAuth, ProfileAuthState, ProfileCreate,
-    ProfileEnv, ProfileEnvOk, ProfileListOk, ProfileSetEnv, ProfileSummary, ReqFrame, Request,
-    ResFrame, SessionAttach, SessionAttachOk, SessionBroken, SessionCreateOk, SessionListOk,
-    SessionRun, SessionSend, SessionSetProfile, SessionState, SessionSummary, ToolSpec,
-    error_chain,
+    ImageFetch, ImageFetchOk, ImageReport, ImageStatusOk, KitListOk, KitRow, KitSurface,
+    LoginCancel, LoginDone, LoginInput, LoginPrompt, ModelSummary, PROTO_VERSION, ProfileAuth,
+    ProfileAuthState, ProfileCreate, ProfileEnv, ProfileEnvOk, ProfileListOk, ProfileSetEnv,
+    ProfileSummary, ReqFrame, Request, ResFrame, SessionAttach, SessionAttachOk, SessionBroken,
+    SessionCreateOk, SessionListOk, SessionRun, SessionSend, SessionSetProfile, SessionState,
+    SessionSummary, ToolSpec, error_chain,
 };
 
 mod hub;
@@ -630,6 +631,7 @@ impl Server {
                                 profiles: meta.config.profiles,
                                 engine: meta.config.engine,
                                 pins: meta.pins,
+                                kit: meta.config.kit,
                             })
                             .collect();
                         ok_res(&id, &SessionListOk { sessions })
@@ -767,6 +769,7 @@ impl Server {
             Request::ProfileDelete(delete) => {
                 profile_delete_res(core, id, delete.engine, delete.name).await
             }
+            Request::KitList(_) => kit_list_res(core, id).await,
             Request::LoginInput(input) => login_input_res(id, input, conn).await,
             Request::LoginCancel(cancel) => login_cancel_res(id, &cancel, conn),
             Request::EngineStatus(status) => engine_status_res(core, id, status).await,
@@ -1266,6 +1269,37 @@ async fn profile_list_res(core: &Ctx, id: &str, engine: Option<String>) -> ResFr
         Ok(Ok(profiles)) => ok_res(id, &ProfileListOk { profiles }),
         Ok(Err(e)) => ResFrame::error(id, profile_code(&e), error_chain(&e)),
         Err(_) => ResFrame::error(id, ErrorCode::Internal, "profile task failed"),
+    }
+}
+
+/// Lists the kits under the state directory, ordered by name: each row
+/// carries the redacted capability surface, or the resolve failure for
+/// a broken kit.
+async fn kit_list_res(core: &Ctx, id: &str) -> ResFrame {
+    let state_dir = core.state_dir().to_owned();
+    let registered = core.manager().registered_engines();
+    let joined = tokio::task::spawn_blocking(move || kits::list(&state_dir, &registered)).await;
+    match joined {
+        Ok(Ok(rows)) => {
+            let kits = rows
+                .into_iter()
+                .map(|(name, resolved)| match resolved {
+                    Ok(kit) => KitRow {
+                        name,
+                        kit: Some(KitSurface::from(&kit)),
+                        error: None,
+                    },
+                    Err(e) => KitRow {
+                        name,
+                        kit: None,
+                        error: Some(error_chain(&e)),
+                    },
+                })
+                .collect();
+            ok_res(id, &KitListOk { kits })
+        }
+        Ok(Err(e)) => ResFrame::error(id, ErrorCode::Internal, error_chain(&e)),
+        Err(_) => ResFrame::error(id, ErrorCode::Internal, "kit task failed"),
     }
 }
 

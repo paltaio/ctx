@@ -443,6 +443,11 @@ impl SessionManager {
         self.engines_lock().get(engine).cloned()
     }
 
+    /// The registered engine ids.
+    pub fn registered_engines(&self) -> BTreeSet<String> {
+        self.engines_lock().keys().cloned().collect()
+    }
+
     /// Installs the ensurer session creation blocks on for each pinned
     /// engine binary; without one, creation records pins but fetches
     /// nothing.
@@ -580,7 +585,7 @@ impl SessionManager {
         };
         let state_dir = self.config.state_dir.clone();
         let owned = name.to_owned();
-        let registered: BTreeSet<String> = self.engines_lock().keys().cloned().collect();
+        let registered = self.registered_engines();
         let resolved =
             tokio::task::spawn_blocking(move || kits::resolve(&state_dir, &owned, &registered))
                 .await

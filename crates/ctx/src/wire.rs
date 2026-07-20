@@ -75,7 +75,7 @@ pub use event::{
     AgentReasoning, AgentSource, AgentStarted, AgentStatus, AgentText, ApprovalRequested,
     CarryElision, ContextUsage, EngineAttempt, Event, LockConflict, Log, LoginDone, LoginPrompt,
     Notify, QuestionAsked, QuestionExpired, QuestionOption, QuestionSpec, RateLimited,
-    RateLimitedAction, SessionBroken, SessionProfile, SessionResult, SessionState,
+    RateLimitedAction, SessionBroken, SessionKit, SessionProfile, SessionResult, SessionState,
     SessionStateChange, TaskPhase, TaskUpdate, TaskUsage, ToolCallback, ToolFinished, ToolOutput,
     ToolStarted, TurnInterrupted, TurnStarted, TurnUsage, Usage,
 };
@@ -84,17 +84,18 @@ pub use request::{
     AgentDefinition, ApprovalAnswer, ApprovalMode, ApprovalPolicy, ApprovalTimeout, Caps,
     ContextBudget, ContextBudgetPolicy, ContextStep, EgressSpec, EngineDeathPolicy, EngineHealth,
     EngineLogin, EngineLogout, EngineModels, EngineStatus, EngineUsage, Hello, ImageBuild,
-    ImageFetch, ImageStatus, LoginCancel, LoginInput, Policies, ProfileCreate, ProfileDelete,
-    ProfileEnv, ProfileList, ProfileSetEnv, QuestionAnswer, QuestionPolicy, RESERVED_TOOL_NAMES,
-    RateLimitAction, RateLimitPolicy, Request, SessionAttach, SessionCreate, SessionDelete,
-    SessionDetach, SessionInterrupt, SessionKill, SessionList, SessionRun, SessionSend,
-    SessionSetProfile, Shutdown, ToolRegister, ToolResult, ToolSpec,
+    ImageFetch, ImageStatus, KitList, LoginCancel, LoginInput, Policies, ProfileCreate,
+    ProfileDelete, ProfileEnv, ProfileList, ProfileSetEnv, QuestionAnswer, QuestionPolicy,
+    RESERVED_TOOL_NAMES, RateLimitAction, RateLimitPolicy, Request, SessionAttach, SessionCreate,
+    SessionDelete, SessionDetach, SessionInterrupt, SessionKill, SessionList, SessionRun,
+    SessionSend, SessionSetProfile, Shutdown, ToolRegister, ToolResult, ToolSpec,
 };
 pub use response::{
     EngineBinaryStatus, EngineLoginOk, EngineModelsOk, EngineStatusOk, EngineUsageOk,
-    FetchedBinary, HelloOk, ImageFetchOk, ImageReport, ImageStatusOk, ModelSummary, ProfileAuth,
-    ProfileAuthState, ProfileEnvOk, ProfileListOk, ProfileSummary, SessionAttachOk,
-    SessionCreateOk, SessionListOk, SessionSummary,
+    FetchedBinary, HelloOk, ImageFetchOk, ImageReport, ImageStatusOk, KitListOk, KitRow,
+    KitSurface, McpSurface, ModelSummary, ProfileAuth, ProfileAuthState, ProfileEnvOk,
+    ProfileListOk, ProfileSummary, SessionAttachOk, SessionCreateOk, SessionListOk, SessionSummary,
+    SkillSurface,
 };
 
 /// The protocol version carried in every frame's `v` field.

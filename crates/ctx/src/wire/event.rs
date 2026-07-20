@@ -3,11 +3,14 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::KitSurface;
+
 wire_enum! {
     /// Every event the protocol defines, keyed by its wire type.
     Event {
         "session.state" => SessionState(SessionStateChange),
         "session.profile" => SessionProfile(SessionProfile),
+        "session.kit" => SessionKit(SessionKit),
         "agent.started" => AgentStarted(AgentStarted),
         "agent.input" => AgentInput(AgentInput),
         "agent.model" => AgentModel(AgentModel),
@@ -60,6 +63,18 @@ pub struct SessionProfile {
     pub profile: String,
 }
 
+/// The kit the session was created with, rendered from the manifest
+/// snapshot resolved at `session.create`. Emitted once, among the
+/// create-time events before the root `agent.started`, and only for
+/// sessions that name a kit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionKit {
+    pub name: String,
+    /// The redacted capability surface, the same shape `kit.list` rows
+    /// carry.
+    pub kit: KitSurface,
+}
+
 /// The session lifecycle states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,6 +102,12 @@ pub struct AgentStarted {
     /// when the engine reports one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The engine-opaque effort the agent was created with - ctx's own
+    /// binding, never engine confirmation. Present under source `ctx`
+    /// when one was pinned; absent means the engine default. Never
+    /// present under source `native`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// The engine's label for a native node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,

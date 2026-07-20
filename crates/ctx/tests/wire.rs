@@ -7,17 +7,18 @@
 use std::collections::BTreeMap;
 
 use ctx::egress::EgressMode;
+use ctx::kits::{KitManifest, ResolvedKit};
 use ctx::wire::{
     AgentCarry, AgentDefinition, AgentEngine, AgentFinished, AgentModel, AgentSource, AgentStarted,
     AgentStatus, AgentText, ApprovalMode, ApprovalPolicy, ApprovalTimeout, Caps, CarryElision,
     ContextBudget, ContextBudgetPolicy, ContextStep, DecodeError, EgressSpec, EngineBinaryStatus,
     EngineDeathPolicy, ErrorCode, Event, EventFrame, Frame, FrameCodec, FrameReader, FrameWriter,
-    Hello, ImageReport, ImageStatusOk, Policies, ProfileAuth, ProfileAuthState, QuestionAsked,
-    QuestionExpired, QuestionOption, QuestionPolicy, QuestionSpec, RateLimitAction,
-    RateLimitPolicy, RateLimited, RateLimitedAction, ReqFrame, Request, ResFrame, SessionBroken,
-    SessionCreate, SessionInterrupt, SessionRun, SessionSend, SessionState, SessionStateChange,
-    TaskPhase, TaskUpdate, TaskUsage, ToolRegister, ToolSpec, ToolStarted, TurnInterrupted,
-    TurnUsage, Usage,
+    Hello, ImageReport, ImageStatusOk, KitList, KitListOk, KitRow, KitSurface, Policies,
+    ProfileAuth, ProfileAuthState, QuestionAsked, QuestionExpired, QuestionOption, QuestionPolicy,
+    QuestionSpec, RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction, ReqFrame,
+    Request, ResFrame, SessionBroken, SessionCreate, SessionInterrupt, SessionKit, SessionListOk,
+    SessionRun, SessionSend, SessionState, SessionStateChange, TaskPhase, TaskUpdate, TaskUsage,
+    ToolRegister, ToolSpec, ToolStarted, TurnInterrupted, TurnUsage, Usage,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -963,6 +964,7 @@ fn an_agent_started_event_round_trips() {
         engine: "beta".into(),
         source: AgentSource::Ctx,
         model: Some("fake-1".into()),
+        effort: None,
         name: None,
         depth: 0,
         definition: None,
@@ -992,6 +994,7 @@ fn an_agent_started_event_round_trips() {
         engine: "beta".into(),
         source: AgentSource::Native,
         model: None,
+        effort: None,
         name: Some("scout".into()),
         depth: 1,
         definition: None,
@@ -1141,6 +1144,196 @@ fn an_agent_started_frame_without_source_defaults_to_ctx() {
         panic!("expected agent.started");
     };
     assert_eq!(started.source, AgentSource::Ctx);
+}
+
+#[test]
+fn an_agent_started_event_carries_the_effort_binding() {
+    let started = Event::AgentStarted(AgentStarted {
+        agent_id: "a2".into(),
+        parent_id: Some("a1".into()),
+        engine: "beta".into(),
+        source: AgentSource::Ctx,
+        model: Some("fake-1".into()),
+        effort: Some("low".into()),
+        name: None,
+        depth: 1,
+        definition: None,
+        phase_index: None,
+        phase_title: None,
+    });
+    assert_eq!(
+        started.to_data().unwrap(),
+        json!({"agent_id":"a2","parent_id":"a1","engine":"beta","source":"ctx",
+            "model":"fake-1","effort":"low","depth":1})
+    );
+    let frame = EventFrame::new("s1", 4, &started).unwrap();
+    let text = serde_json::to_string(&Frame::Event(frame)).unwrap();
+    let Frame::Event(parsed) = serde_json::from_str::<Frame>(&text).unwrap() else {
+        panic!("expected an event frame");
+    };
+    assert_eq!(
+        Event::decode(&parsed.r#type, &parsed.data).unwrap(),
+        started
+    );
+
+    // A frame written before the effort field existed reads as absent.
+    let line = r#"{"v":2,"kind":"event","sid":"s1","seq":8,"type":"agent.started",
+        "data":{"agent_id":"a1","engine":"beta","model":"fake-1","depth":0}}"#;
+    let Frame::Event(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
+        panic!("expected an event frame");
+    };
+    let Event::AgentStarted(bare) = Event::decode(&frame.r#type, &frame.data).unwrap() else {
+        panic!("expected agent.started");
+    };
+    assert_eq!(bare.effort, None);
+}
+
+/// A resolved kit whose manifest carries a literal value in every lane
+/// the redaction must close: `[env]`, mcp headers, mcp env, and a url
+/// with userinfo, query, and fragment credentials.
+fn secret_bearing_kit() -> ResolvedKit {
+    let manifest: KitManifest = toml::from_str(
+        r#"
+[env]
+APP_KEY = "env-secret"
+
+[[skills]]
+name = "react"
+engines = ["claude"]
+
+[[skills]]
+name = "sql"
+
+[[mcp]]
+name = "context7"
+transport = "stdio"
+command = "npx"
+args = ["-y", "--token", "arg-secret"]
+env = { API_KEY = "stdio-secret" }
+egress = ["mcp.context7.com"]
+
+[[mcp]]
+name = "exa"
+transport = "http"
+url = "https://user:pass@mcp.exa.ai:8443/mcp?api_key=query-secret#frag"
+headers = { Authorization = "Bearer header-secret" }
+egress = ["mcp.exa.ai"]
+"#,
+    )
+    .unwrap();
+    ResolvedKit {
+        name: "tools".to_owned(),
+        manifest,
+    }
+}
+
+#[test]
+fn a_kit_surface_redacts_every_literal_value_to_key_names() {
+    let surface = KitSurface::from(&secret_bearing_kit());
+    assert_eq!(
+        serde_json::to_value(&surface).unwrap(),
+        json!({
+            "skills": [
+                {"name": "react", "engines": ["claude"]},
+                {"name": "sql"},
+            ],
+            "mcp": [
+                {"name": "context7", "transport": "stdio", "command": "npx",
+                 "egress": ["mcp.context7.com"], "env_keys": ["API_KEY"]},
+                {"name": "exa", "transport": "http",
+                 "url": "https://mcp.exa.ai:8443/mcp",
+                 "egress": ["mcp.exa.ai"], "header_keys": ["Authorization"]},
+            ],
+            "env_keys": ["APP_KEY"],
+        })
+    );
+}
+
+#[test]
+fn a_kit_surface_strips_a_query_string_credential_from_the_url() {
+    let mut kit = secret_bearing_kit();
+    kit.manifest.mcp[1].url = Some("https://mcp.example.com/sse?token=sekret".to_owned());
+    let surface = KitSurface::from(&kit);
+    assert_eq!(
+        surface.mcp[1].url.as_deref(),
+        Some("https://mcp.example.com/sse")
+    );
+}
+
+#[test]
+fn a_kit_surface_drops_an_unparseable_url() {
+    let mut kit = secret_bearing_kit();
+    kit.manifest.mcp[1].url = Some("not a url".to_owned());
+    let surface = KitSurface::from(&kit);
+    assert_eq!(surface.mcp[1].url, None);
+}
+
+#[test]
+fn a_session_kit_event_round_trips() {
+    let event = Event::SessionKit(SessionKit {
+        name: "tools".into(),
+        kit: KitSurface::from(&secret_bearing_kit()),
+    });
+    assert_eq!(event.wire_type(), "session.kit");
+    let frame = EventFrame::new("s1", 2, &event).unwrap();
+    let text = serde_json::to_string(&Frame::Event(frame)).unwrap();
+    let Frame::Event(parsed) = serde_json::from_str::<Frame>(&text).unwrap() else {
+        panic!("expected an event frame");
+    };
+    assert_eq!(Event::decode(&parsed.r#type, &parsed.data).unwrap(), event);
+}
+
+#[test]
+fn a_kit_list_request_round_trips() {
+    let req = Request::KitList(KitList {});
+    assert_eq!(req.wire_type(), "kit.list");
+    let frame = Frame::Req(ReqFrame::new("c1", &req).unwrap());
+    assert_eq!(
+        as_value(&frame),
+        json!({"v":2,"kind":"req","id":"c1","type":"kit.list","data":{}})
+    );
+    // A null data field decodes too, like every field-less payload.
+    assert_eq!(Request::decode("kit.list", &Value::Null).unwrap(), req);
+}
+
+#[test]
+fn a_kit_list_row_carries_exactly_one_of_kit_and_error() {
+    let ok = KitListOk {
+        kits: vec![
+            KitRow {
+                name: "broken".into(),
+                kit: None,
+                error: Some("kit.toml is missing".into()),
+            },
+            KitRow {
+                name: "tools".into(),
+                kit: Some(KitSurface {
+                    skills: vec![],
+                    mcp: vec![],
+                    env_keys: vec![],
+                }),
+                error: None,
+            },
+        ],
+    };
+    assert_eq!(
+        serde_json::to_value(&ok).unwrap(),
+        json!({"kits": [
+            {"name": "broken", "error": "kit.toml is missing"},
+            {"name": "tools", "kit": {"skills": [], "mcp": []}},
+        ]})
+    );
+}
+
+#[test]
+fn a_session_list_row_without_a_kit_reads_as_kitless() {
+    // A row from a daemon built before the kit field existed.
+    let listing: SessionListOk = serde_json::from_value(json!({"sessions": [
+        {"session": "s1", "state": "running", "engine": "fake",
+         "pins": {}, "profiles": {"fake": "default"}}
+    ]}))
+    .unwrap();
+    assert_eq!(listing.sessions[0].kit, None);
 }
 
 #[test]

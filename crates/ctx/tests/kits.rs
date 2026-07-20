@@ -172,6 +172,46 @@ fn a_non_string_env_value_is_rejected() {
 }
 
 #[test]
+fn a_toml_parse_error_never_quotes_the_manifest_text() {
+    let tmp = TempDir::new().unwrap();
+    // An unterminated string: the parse error points at the line
+    // carrying the literal secret.
+    write_kit(
+        tmp.path(),
+        "tools",
+        "[env]\nAPI_KEY = \"sk-supersecret-12345\n",
+        &[],
+    );
+    let err = resolve_kit(tmp.path(), "tools").unwrap_err();
+    let KitError::Toml { detail, .. } = &err else {
+        panic!("expected a toml error, got {err:?}");
+    };
+    assert!(!detail.contains("sk-supersecret"), "{detail}");
+    assert!(detail.contains("line 2"), "{detail}");
+    let chain = ctx::wire::error_chain(&err);
+    assert!(!chain.contains("sk-supersecret"), "{chain}");
+}
+
+#[test]
+fn a_type_error_drops_the_offending_value_from_the_detail() {
+    let tmp = TempDir::new().unwrap();
+    // An unquoted scalar where a string is expected: serde's message
+    // would otherwise embed the value verbatim.
+    write_kit(tmp.path(), "tools", "[env]\nAPI_KEY = 8267311998231\n", &[]);
+    let err = resolve_kit(tmp.path(), "tools").unwrap_err();
+    let KitError::Toml { detail, .. } = &err else {
+        panic!("expected a toml error, got {err:?}");
+    };
+    assert!(
+        detail.contains("invalid type: integer, expected a string"),
+        "{detail}"
+    );
+    assert!(!detail.contains("8267311998231"), "{detail}");
+    let chain = ctx::wire::error_chain(&err);
+    assert!(!chain.contains("8267311998231"), "{chain}");
+}
+
+#[test]
 fn an_unknown_manifest_key_is_rejected() {
     let tmp = TempDir::new().unwrap();
     write_kit(tmp.path(), "tools", "[kit]\nprolog = \"typo\"\n", &[]);
@@ -326,6 +366,90 @@ fn a_skill_naming_a_registered_custom_engine_resolves() {
     );
     let registered = BTreeSet::from(["gemini".to_owned()]);
     kits::resolve(tmp.path(), "tools", &registered).unwrap();
+}
+
+#[test]
+fn resolve_dir_validates_a_directory_anywhere() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("staging").join("candidate");
+    fs::create_dir_all(dir.join("skills/react")).unwrap();
+    fs::write(dir.join("kit.toml"), "[[skills]]\nname = \"react\"\n").unwrap();
+
+    let kit = kits::resolve_dir(&dir, "tools", &BTreeSet::new()).unwrap();
+    assert_eq!(kit.name, "tools");
+    assert_eq!(kit.manifest.skills[0].name, "react");
+}
+
+#[test]
+fn resolve_dir_rejects_an_invalid_staged_manifest() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join(".stage-tools.1");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("kit.toml"),
+        "[[mcp]]\nname = \"c7\"\ntransport = \"stdio\"\n",
+    )
+    .unwrap();
+
+    let err = kits::resolve_dir(&dir, "tools", &BTreeSet::new()).unwrap_err();
+    assert!(
+        matches!(&err, KitError::Manifest { detail, .. }
+            if detail == "mcp server c7: stdio requires command"),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn resolve_dir_reports_a_missing_manifest() {
+    let tmp = TempDir::new().unwrap();
+    let err = kits::resolve_dir(tmp.path(), "tools", &BTreeSet::new()).unwrap_err();
+    assert!(
+        matches!(&err, KitError::Manifest { detail, .. } if detail == "kit.toml is missing"),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn list_orders_rows_by_name_and_keeps_broken_kits() {
+    let tmp = TempDir::new().unwrap();
+    write_kit(tmp.path(), "zeta", "", &[]);
+    write_kit(
+        tmp.path(),
+        "alpha",
+        "[[mcp]]\nname = \"c7\"\ntransport = \"stdio\"\n",
+        &[],
+    );
+
+    let rows = kits::list(tmp.path(), &BTreeSet::new()).unwrap();
+    let names: Vec<&str> = rows.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["alpha", "zeta"]);
+    assert!(
+        matches!(&rows[0].1, Err(KitError::Manifest { detail, .. })
+            if detail == "mcp server c7: stdio requires command"),
+        "got {:?}",
+        rows[0].1
+    );
+    assert_eq!(rows[1].1.as_ref().unwrap().name, "zeta");
+}
+
+#[test]
+fn list_skips_entries_outside_the_kit_grammar_and_plain_files() {
+    let tmp = TempDir::new().unwrap();
+    write_kit(tmp.path(), "tools", "", &[]);
+    let root = tmp.path().join("kits");
+    fs::create_dir_all(root.join(".stage-tools.1")).unwrap();
+    fs::create_dir_all(root.join("bad.name")).unwrap();
+    fs::write(root.join("stray"), "").unwrap();
+
+    let rows = kits::list(tmp.path(), &BTreeSet::new()).unwrap();
+    let names: Vec<&str> = rows.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["tools"]);
+}
+
+#[test]
+fn list_answers_empty_for_an_absent_kits_root() {
+    let tmp = TempDir::new().unwrap();
+    assert!(kits::list(tmp.path(), &BTreeSet::new()).unwrap().is_empty());
 }
 
 #[test]

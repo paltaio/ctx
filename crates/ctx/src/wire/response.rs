@@ -3,8 +3,10 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use super::SessionState;
+use crate::kits::{McpTransport, ResolvedKit};
 use crate::profiles::ProfileKind;
 
 /// Successful `hello`: the selected protocol version and the server build.
@@ -40,6 +42,10 @@ pub struct SessionSummary {
     /// The profile each engine runs under, from the session config.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, String>,
+    /// The kit named at create, from the session config; absent for
+    /// kit-less sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kit: Option<String>,
 }
 
 /// Successful `session.attach`: the last persisted seq at attach time.
@@ -189,4 +195,117 @@ pub struct ImageFetchOk {
 pub struct FetchedBinary {
     pub engine: String,
     pub version: String,
+}
+
+/// Successful `kit.list`, rows ordered by name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KitListOk {
+    pub kits: Vec<KitRow>,
+}
+
+/// One kit directory. Exactly one of `kit` and `error` is present:
+/// broken kits are listed with their failure, not omitted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KitRow {
+    pub name: String,
+    /// The resolved, redacted surface; absent when the kit does not
+    /// resolve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kit: Option<KitSurface>,
+    /// Why the kit did not resolve; human-readable and unstable, like
+    /// every wire error message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// A kit's capability surface with every literal value redacted to key
+/// names: what the kit provides, never what it carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KitSurface {
+    pub skills: Vec<SkillSurface>,
+    pub mcp: Vec<McpSurface>,
+    /// Key names of the manifest `[env]` map; the values never ride
+    /// the wire.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_keys: Vec<String>,
+}
+
+/// One skill the kit ships.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillSurface {
+    pub name: String,
+    /// The engines the skill materializes for; absent means every
+    /// engine that supports skills.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engines: Option<Vec<String>>,
+}
+
+/// One MCP server the kit declares, redacted to its capability shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSurface {
+    pub name: String,
+    pub transport: McpTransport,
+    /// The endpoint stripped to scheme, host, port, and path; http
+    /// only. Userinfo, query, and fragment are removed, since any of
+    /// them can carry a credential; a url that fails to parse is
+    /// absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// The server program; stdio only. `args` never rides the wire: an
+    /// arg vector can embed literal tokens and cannot be redacted by
+    /// key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub egress: Vec<String>,
+    /// Header names only; http only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub header_keys: Vec<String>,
+    /// Env key names only; stdio only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_keys: Vec<String>,
+}
+
+/// The one redaction path from a resolved kit to its wire surface,
+/// shared by `kit.list` rows and the `session.kit` event.
+impl From<&ResolvedKit> for KitSurface {
+    fn from(kit: &ResolvedKit) -> Self {
+        Self {
+            skills: kit
+                .manifest
+                .skills
+                .iter()
+                .map(|skill| SkillSurface {
+                    name: skill.name.clone(),
+                    engines: skill.engines.clone(),
+                })
+                .collect(),
+            mcp: kit
+                .manifest
+                .mcp
+                .iter()
+                .map(|server| McpSurface {
+                    name: server.name.clone(),
+                    transport: server.transport,
+                    url: server.url.as_deref().and_then(stripped_url),
+                    command: server.command.clone(),
+                    egress: server.egress.clone(),
+                    header_keys: server.headers.keys().cloned().collect(),
+                    env_keys: server.env.keys().cloned().collect(),
+                })
+                .collect(),
+            env_keys: kit.manifest.env.keys().cloned().collect(),
+        }
+    }
+}
+
+/// Strips a url to scheme, host, port, and path. `None` when it does
+/// not parse or cannot shed its credential-capable parts.
+fn stripped_url(raw: &str) -> Option<String> {
+    let mut url = Url::parse(raw).ok()?;
+    url.set_fragment(None);
+    url.set_query(None);
+    url.set_password(None).ok()?;
+    url.set_username("").ok()?;
+    Some(url.to_string())
 }
