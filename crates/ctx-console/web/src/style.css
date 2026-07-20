@@ -228,7 +228,12 @@ code {
 
 .field-row {
   display: flex;
+  flex-wrap: wrap;
   gap: 12px;
+}
+
+.field-row .field-grow {
+  min-width: 220px;
 }
 
 .field-row .field:first-child {
@@ -994,6 +999,58 @@ code {
   flex: none;
 }
 
+.acct-add-row .acct-kind-select {
+  flex: none;
+  width: auto;
+  height: 36px;
+  padding-right: 24px;
+}
+
+/* env-kind account: authenticates through env vars, no sign-in flow */
+.kind-badge {
+  flex: none;
+  font-size: 9px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  line-height: 14px;
+  color: var(--warn);
+  border: 1px solid color-mix(in srgb, var(--warn) 50%, transparent);
+  border-radius: 3px;
+  padding: 0 4px;
+}
+
+/* env editor rows: variable name, write-only value, remove */
+.env-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.env-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 40vh;
+  overflow-y: auto;
+}
+
+.env-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.env-row .env-key {
+  width: 38%;
+  flex: none;
+}
+
+.env-row .env-val {
+  flex: 1;
+  min-width: 0;
+}
+
 .pin-chip {
   font-size: 11px;
   color: var(--text-muted);
@@ -1014,6 +1071,11 @@ code {
 
 .field-account {
   width: 180px;
+}
+
+.field-effort,
+.field-kit {
+  width: 140px;
 }
 
 select.input {
@@ -2083,6 +2145,10 @@ select.input {
 
 .composer-model-input:disabled {
   opacity: 0.6;
+}
+
+.composer-effort-input {
+  width: 7ch;
 }
 
 .composer-engine-select {

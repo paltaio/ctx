@@ -11,7 +11,8 @@ function detailText(info: AgentInfo): string {
     const idx = info.phaseIndex !== undefined ? `phase ${info.phaseIndex}` : "phase";
     return info.phaseTitle ? `${idx} ${DOT} ${info.phaseTitle}` : idx;
   }
-  return info.model ? `${info.engine}/${info.model}` : info.engine;
+  const base = info.model ? `${info.engine}/${info.model}` : info.engine;
+  return typeof info.effort === "string" ? `${base} ${DOT} ${info.effort}` : base;
 }
 
 interface TreeRow {

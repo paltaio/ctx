@@ -105,6 +105,8 @@ export function SessionsScreen({ s }: { s: AppState }) {
   const [engine, setEngine] = useState<EngineId>(ENGINE_IDS[0]);
   const [prompt, setPrompt] = useState("");
   const [model, setModel] = useState(engineMeta(ENGINE_IDS[0]).defaultModel);
+  const [effort, setEffort] = useState("");
+  const [kit, setKit] = useState("");
   const [workspace, setWorkspace] = useState("");
   const [schema, setSchema] = useState("");
   const [profile, setProfile] = useState("");
@@ -202,7 +204,17 @@ export function SessionsScreen({ s }: { s: AppState }) {
       const p = extraPick(id);
       if (p) profiles[id] = p;
     }
-    void createSession({ engine, prompt, model, workspace, profiles, resultSchema, egress });
+    void createSession({
+      engine,
+      prompt,
+      model,
+      effort,
+      kit,
+      workspace,
+      profiles,
+      resultSchema,
+      egress,
+    });
   };
 
   return (
@@ -318,6 +330,17 @@ export function SessionsScreen({ s }: { s: AppState }) {
                   </div>
                 )}
               </div>
+              <div class="field field-effort">
+                <label for="new-effort">Effort (optional)</label>
+                <input
+                  id="new-effort"
+                  class="input mono"
+                  placeholder="engine default"
+                  title="reasoning effort for the root agent; blank keeps the engine default"
+                  value={effort}
+                  onInput={(e) => setEffort((e.target as HTMLInputElement).value)}
+                />
+              </div>
               <div class="field field-account">
                 <label for="new-account">Account</label>
                 <select
@@ -341,6 +364,17 @@ export function SessionsScreen({ s }: { s: AppState }) {
                     <option value="">none signed in</option>
                   )}
                 </select>
+              </div>
+              <div class="field field-kit">
+                <label for="new-kit">Kit (optional)</label>
+                <input
+                  id="new-kit"
+                  class="input mono"
+                  placeholder="kit name"
+                  title="the kit whose manifest the session resolves at create; an unknown name fails the create"
+                  value={kit}
+                  onInput={(e) => setKit((e.target as HTMLInputElement).value)}
+                />
               </div>
               <div class="field field-grow">
                 <label for="new-workspace">Workspace (absolute path, optional)</label>

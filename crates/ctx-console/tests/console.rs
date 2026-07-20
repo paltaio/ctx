@@ -465,6 +465,49 @@ fn a_create_frame_carries_the_egress_policy_into_the_session_spec() {
     assert_eq!(spec.egress_extra, None);
 }
 
+/// The create frame the web frontend sends carries the effort and kit
+/// pins into the `SessionSpec`.
+#[test]
+fn a_create_frame_carries_effort_and_kit_into_the_session_spec() {
+    let frame: Frame = serde_json::from_str(
+        r#"{"kind":"req","v":2,"id":"c2","type":"session.create","data":{
+            "engine":"claude","model":"haiku","effort":"low","kit":"docs",
+            "prompt":"p","profiles":{"claude":"default"},"deltas":true}}"#,
+    )
+    .unwrap();
+    let Frame::Req(req) = frame else {
+        panic!("not a request frame");
+    };
+    let request = wire::Request::decode(&req.r#type, &req.data).unwrap();
+    let wire::Request::SessionCreate(create) = request else {
+        panic!("not a session.create");
+    };
+    let spec: ctx::SessionSpec = *create;
+    assert_eq!(spec.model.as_deref(), Some("haiku"));
+    assert_eq!(spec.effort.as_deref(), Some("low"));
+    assert_eq!(spec.kit.as_deref(), Some("docs"));
+}
+
+/// The send frame the web frontend sends decodes its model and effort
+/// rebinds.
+#[test]
+fn a_send_frame_carries_model_and_effort_rebinds() {
+    let frame: Frame = serde_json::from_str(
+        r#"{"kind":"req","v":2,"id":"s1","type":"session.send","data":{
+            "session":"s1","text":"t","model":"haiku","effort":"high"}}"#,
+    )
+    .unwrap();
+    let Frame::Req(req) = frame else {
+        panic!("not a request frame");
+    };
+    let request = wire::Request::decode(&req.r#type, &req.data).unwrap();
+    let wire::Request::SessionSend(send) = request else {
+        panic!("not a session.send");
+    };
+    assert_eq!(send.model.as_deref(), Some("haiku"));
+    assert_eq!(send.effort.as_deref(), Some("high"));
+}
+
 #[tokio::test]
 async fn the_bridge_requires_hello_first() {
     let missing = TempDir::new().unwrap();

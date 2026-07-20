@@ -23,6 +23,12 @@ export interface AgentInfo {
   engine: string;
   // absent on native nodes the engine reported no model for
   model?: string;
+  // The reasoning effort of the agent's binding, as the last
+  // agent.model/agent.engine event reported it: a string when bound,
+  // null when that event carried none, undefined when no rebind has
+  // been reported (agent.started carries no effort, so a create-time
+  // pin never shows up here).
+  effort?: string | null;
   depth: number;
   parentId?: string;
   source: AgentSource;
@@ -189,6 +195,7 @@ export type Item =
       from?: string;
       engine: string;
       model: string;
+      effort?: string;
     }
   | {
       kind: "model-diverged";
@@ -396,16 +403,22 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
       break;
     }
     case "agent.model": {
+      // the payload is the resulting (model, effort) binding, so an
+      // absent effort means the binding carries none
       const info = t.agents[agentId];
-      if (info) t.agents = { ...t.agents, [agentId]: { ...info, model: str(d.model) } };
+      const effort = d.effort === undefined ? null : str(d.effort);
+      if (info) {
+        t.agents = { ...t.agents, [agentId]: { ...info, model: str(d.model), effort } };
+      }
       break;
     }
     case "agent.engine": {
       // an engine rebind resolves the model too; agent.model never fires with it
       const info = t.agents[agentId];
       const engine = str(d.engine);
+      const effort = d.effort === undefined ? null : str(d.effort);
       if (info) {
-        t.agents = { ...t.agents, [agentId]: { ...info, engine, model: str(d.model) } };
+        t.agents = { ...t.agents, [agentId]: { ...info, engine, model: str(d.model), effort } };
       }
       t.items.push({
         kind: "engine-switch",
@@ -414,6 +427,7 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
         from: info && info.engine !== engine ? info.engine : undefined,
         engine,
         model: str(d.model),
+        effort: effort ?? undefined,
       });
       break;
     }
@@ -957,6 +971,13 @@ export interface AppState {
   // the egress policy each session was created with; the wire does not
   // report it back, so it is known only for sessions this page created
   sessionEgress: Record<string, EgressPolicy>;
+  // the kit each session was created with; the wire resolves the
+  // manifest server-side and never reports it back, so it is known
+  // only for sessions this page created
+  sessionKits: Record<string, string>;
+  // the effort each session was created with; agent.started carries no
+  // effort, so until a rebind event reports one this is the only source
+  sessionEfforts: Record<string, string>;
   // live model lists keyed by `engine/profile`, cached for the page's
   // lifetime; null remembers a failed fetch so the form stays free-text
   modelLists: Record<string, ModelChoice[] | null>;
@@ -976,6 +997,8 @@ let state: AppState = {
   hostLogin: perEngine(() => false),
   sessions: [],
   sessionEgress: {},
+  sessionKits: {},
+  sessionEfforts: {},
   modelLists: {},
   createBusy: false,
   timelines: {},

@@ -3,12 +3,16 @@ import {
   accountKey,
   addAccount,
   cancelLogin,
+  createEnvAccount,
+  fetchEnvKeys,
   importProfileLogin,
   loadSessions,
   logoutProfile,
+  message,
   refreshAccounts,
   removeProfile,
   retryLogin,
+  saveProfileEnv,
   startLogin,
   submitLoginCode,
 } from "../actions";
@@ -18,6 +22,12 @@ import { fmtDateUtc, ordinal, utcDayOfMonth } from "../format";
 import type { AppState, LoginFlow } from "../store";
 import type { EngineProfile, ProfileAuthStatus } from "../wire";
 import { QuotaChip, Spinner, Wordmark } from "./bits";
+
+// The account an env editor is open for.
+export interface EnvTarget {
+  engine: EngineId;
+  name: string;
+}
 
 const AUTH_LABEL: Record<ProfileAuthStatus, string> = {
   authenticated: "signed in",
@@ -94,14 +104,19 @@ function AccountRow({
   busy,
   hostImport,
   wsUp,
+  onEditEnv,
 }: {
   engine: EngineId;
   acct: EngineProfile;
   busy: boolean;
   hostImport: boolean;
   wsUp: boolean;
+  onEditEnv: (target: EnvTarget) => void;
 }) {
   const signedOut = acct.status !== "authenticated";
+  // env-kind accounts authenticate through their env var map; they have
+  // no sign-in flow, so the login affordances yield to the env editor
+  const isEnv = acct.kind === "env";
   const identity = identitySegments(acct);
   return (
     <li class="acct-row">
@@ -109,11 +124,25 @@ function AccountRow({
         <span class="mono acct-name" title={acct.name}>
           {acct.name}
         </span>
+        {isEnv && (
+          <span class="kind-badge" title="authenticates through env vars, not a sign-in flow">
+            env
+          </span>
+        )}
         <AuthChip status={acct.status} />
-        {!signedOut && <QuotaChip engine={engine} profile={acct.name} wsUp={wsUp} />}
+        {!signedOut && !isEnv && <QuotaChip engine={engine} profile={acct.name} wsUp={wsUp} />}
         {busy && <Spinner />}
         <div class="acct-actions">
-          {signedOut && (
+          {isEnv && (
+            <button
+              class={`btn btn-sm ${signedOut ? "btn-primary" : "btn-ghost"}`}
+              disabled={busy}
+              onClick={() => onEditEnv({ engine, name: acct.name })}
+            >
+              Edit env vars
+            </button>
+          )}
+          {signedOut && !isEnv && (
             <button
               class="btn btn-primary btn-sm"
               disabled={busy}
@@ -122,7 +151,7 @@ function AccountRow({
               Log in
             </button>
           )}
-          {signedOut && hostImport && (
+          {signedOut && !isEnv && hostImport && (
             <button
               class="btn btn-ghost btn-sm"
               disabled={busy}
@@ -131,7 +160,7 @@ function AccountRow({
               Import host login
             </button>
           )}
-          {!signedOut && (
+          {!signedOut && !isEnv && (
             <button
               class="btn btn-ghost btn-sm"
               disabled={busy}
@@ -157,10 +186,19 @@ function AccountRow({
   );
 }
 
-function AddAccount({ engine }: { engine: EngineId }) {
+function AddAccount({
+  engine,
+  onEditEnv,
+}: {
+  engine: EngineId;
+  onEditEnv: (target: EnvTarget) => void;
+}) {
   const [name, setName] = useState("");
+  const [kind, setKind] = useState<"oauth" | "env">("oauth");
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | undefined>(undefined);
   const inputId = `acct-name-${engine}`;
+  const kindId = `acct-kind-${engine}`;
   const submit = (e: Event) => {
     e.preventDefault();
     const trimmed = name.trim();
@@ -168,9 +206,21 @@ function AddAccount({ engine }: { engine: EngineId }) {
       setError("Give the account a name.");
       return;
     }
-    const err = addAccount(engine, trimmed);
-    setError(err);
-    if (!err) setName("");
+    if (kind === "oauth") {
+      const err = addAccount(engine, trimmed);
+      setError(err);
+      if (!err) setName("");
+      return;
+    }
+    setBusy(true);
+    void createEnvAccount(engine, trimmed).then((err) => {
+      setBusy(false);
+      setError(err);
+      if (!err) {
+        setName("");
+        onEditEnv({ engine, name: trimmed });
+      }
+    });
   };
   return (
     <form class="acct-add" onSubmit={submit}>
@@ -185,8 +235,23 @@ function AddAccount({ engine }: { engine: EngineId }) {
           value={name}
           onInput={(e) => setName((e.target as HTMLInputElement).value)}
         />
-        <button class="btn btn-ghost" type="submit">
-          Add account
+        <label class="visually-hidden" for={kindId}>
+          how the new {engine} account authenticates
+        </label>
+        <select
+          id={kindId}
+          class="input mono acct-kind-select"
+          value={kind}
+          title="oauth signs in through the provider; env authenticates through env vars (e.g. an API key)"
+          onChange={(e) =>
+            setKind((e.target as HTMLSelectElement).value === "env" ? "env" : "oauth")
+          }
+        >
+          <option value="oauth">oauth login</option>
+          <option value="env">env vars</option>
+        </select>
+        <button class="btn btn-ghost" type="submit" disabled={busy}>
+          {busy ? <Spinner /> : "Add account"}
         </button>
       </div>
       {error && <p class="form-error">{error}</p>}
@@ -194,7 +259,15 @@ function AddAccount({ engine }: { engine: EngineId }) {
   );
 }
 
-function EngineAccounts({ s, engine }: { s: AppState; engine: EngineId }) {
+function EngineAccounts({
+  s,
+  engine,
+  onEditEnv,
+}: {
+  s: AppState;
+  engine: EngineId;
+  onEditEnv: (target: EnvTarget) => void;
+}) {
   const drafts: EngineProfile[] = s.drafts[engine].map((name) => ({
     name,
     status: "unauthenticated",
@@ -215,16 +288,220 @@ function EngineAccounts({ s, engine }: { s: AppState; engine: EngineId }) {
               busy={s.accountBusy === accountKey(engine, a.name)}
               hostImport={s.hostLogin[engine]}
               wsUp={s.wsStatus === "open"}
+              onEditEnv={onEditEnv}
             />
           ))}
         </ul>
       )}
-      <AddAccount engine={engine} />
+      <AddAccount engine={engine} onEditEnv={onEditEnv} />
+    </div>
+  );
+}
+
+// One row of the env editor's key/value grid.
+interface EnvRow {
+  id: number;
+  key: string;
+  value: string;
+}
+
+// Edits an env-kind account's variable map. Values are write-only on
+// the wire, so opening the editor shows the stored key names with empty
+// values, and saving replaces the whole map with what is entered here.
+// Saving stays gated until the key list has loaded: a save composed
+// without it would replace the map while dropping server-held keys the
+// client never saw, and the dropped values are unrecoverable.
+export function EnvEditor({ target, onClose }: { target: EnvTarget; onClose: () => void }) {
+  const [rows, setRows] = useState<EnvRow[] | undefined>(undefined);
+  const [loadError, setLoadError] = useState<string | undefined>(undefined);
+  const [attempt, setAttempt] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | undefined>(undefined);
+  const nextId = useRef(1);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !busy) onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose, busy]);
+
+  useEffect(() => {
+    let live = true;
+    setRows(undefined);
+    setLoadError(undefined);
+    fetchEnvKeys(target.engine, target.name)
+      .then((keys) => {
+        if (!live) return;
+        const named = keys.map((key) => ({ id: nextId.current++, key, value: "" }));
+        setRows(named.length > 0 ? named : [{ id: nextId.current++, key: "", value: "" }]);
+      })
+      .catch((err: unknown) => {
+        if (!live) return;
+        setLoadError(message(err));
+      });
+    return () => {
+      live = false;
+    };
+  }, [target.engine, target.name, attempt]);
+
+  const setRow = (id: number, patch: Partial<EnvRow>) =>
+    setRows((rs) => rs?.map((r) => (r.id === id ? { ...r, ...patch } : r)));
+
+  const submit = (e: Event) => {
+    e.preventDefault();
+    if (!rows || busy) return;
+    const kept = rows
+      .map((r) => ({ ...r, key: r.key.trim() }))
+      .filter((r) => r.key || r.value);
+    const env: Record<string, string> = {};
+    for (const r of kept) {
+      if (!r.key) {
+        setError("Every variable needs a name.");
+        return;
+      }
+      if (!r.value) {
+        setError(`${r.key} needs a value; values are never read back, so re-enter it or remove the row.`);
+        return;
+      }
+      if (r.key in env) {
+        setError(`${r.key} is set twice.`);
+        return;
+      }
+      env[r.key] = r.value;
+    }
+    setBusy(true);
+    setError(undefined);
+    void saveProfileEnv(target.engine, target.name, env).then((err) => {
+      setBusy(false);
+      if (err) setError(err);
+      else onClose();
+    });
+  };
+
+  return (
+    <div
+      class="modal-scrim"
+      onClick={() => {
+        if (!busy) onClose();
+      }}
+    >
+      <div
+        class="modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`env vars for account ${target.name}`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div class="modal-head">
+          <h2 class="modal-title">
+            Env vars for <span class="mono modal-profile">{target.name}</span>
+          </h2>
+          <span class="modal-engine">{target.engine}</span>
+        </div>
+        <p class="modal-sub">
+          Saving replaces the account's whole variable map. Values are write-only: the server
+          never returns them, so fill in every variable you want to keep.
+        </p>
+        {loadError !== undefined ? (
+          <>
+            <p class="form-error">
+              The stored variable names could not be loaded: {loadError}. Editing is blocked so
+              a save cannot drop variables it never saw.
+            </p>
+            <div class="modal-actions">
+              <button type="button" class="btn btn-ghost" onClick={onClose}>
+                Cancel
+              </button>
+              <button type="button" class="btn btn-primary" onClick={() => setAttempt(attempt + 1)}>
+                Retry
+              </button>
+            </div>
+          </>
+        ) : rows === undefined ? (
+          <p class="modal-sub">
+            <Spinner /> Loading the stored variable names
+          </p>
+        ) : (
+          <form class="env-form" onSubmit={submit}>
+            <div class="env-rows">
+              {rows.map((r, i) => (
+                <div class="env-row" key={r.id}>
+                  <label class="visually-hidden" for={`env-key-${r.id}`}>
+                    variable {i + 1} name
+                  </label>
+                  <input
+                    id={`env-key-${r.id}`}
+                    class="input mono env-key"
+                    placeholder="NAME"
+                    autocomplete="off"
+                    spellcheck={false}
+                    value={r.key}
+                    disabled={busy}
+                    onInput={(e) => setRow(r.id, { key: (e.target as HTMLInputElement).value })}
+                  />
+                  <label class="visually-hidden" for={`env-val-${r.id}`}>
+                    variable {i + 1} value
+                  </label>
+                  <input
+                    id={`env-val-${r.id}`}
+                    class="input mono env-val"
+                    placeholder="value"
+                    autocomplete="off"
+                    spellcheck={false}
+                    value={r.value}
+                    disabled={busy}
+                    onInput={(e) => setRow(r.id, { value: (e.target as HTMLInputElement).value })}
+                  />
+                  <button
+                    type="button"
+                    class="draft-remove"
+                    aria-label={`remove variable ${r.key || i + 1}`}
+                    disabled={busy}
+                    onClick={() => setRows((rs) => rs?.filter((x) => x.id !== r.id))}
+                  >
+                    {"\u00D7"}
+                  </button>
+                </div>
+              ))}
+            </div>
+            <div>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                disabled={busy}
+                onClick={() =>
+                  setRows((rs) => [...(rs ?? []), { id: nextId.current++, key: "", value: "" }])
+                }
+              >
+                Add variable
+              </button>
+            </div>
+            {error && <p class="form-error">{error}</p>}
+            <div class="modal-actions">
+              <button type="button" class="btn btn-ghost" disabled={busy} onClick={onClose}>
+                Cancel
+              </button>
+              <button class="btn btn-primary" type="submit" disabled={busy}>
+                {busy ? (
+                  <>
+                    <Spinner /> Saving
+                  </>
+                ) : (
+                  "Save"
+                )}
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
     </div>
   );
 }
 
 export function AccountsScreen({ s }: { s: AppState }) {
+  const [envEdit, setEnvEdit] = useState<EnvTarget | undefined>(undefined);
   return (
     <div class="page">
       <header class="topbar">
@@ -248,10 +525,11 @@ export function AccountsScreen({ s }: { s: AppState }) {
           </p>
           {s.accountsError && <p class="form-error">{s.accountsError}</p>}
           {ENGINE_IDS.map((engine) => (
-            <EngineAccounts key={engine} s={s} engine={engine} />
+            <EngineAccounts key={engine} s={s} engine={engine} onEditEnv={setEnvEdit} />
           ))}
         </section>
       </main>
+      {envEdit && <EnvEditor target={envEdit} onClose={() => setEnvEdit(undefined)} />}
     </div>
   );
 }

@@ -128,9 +128,23 @@ export interface LoginStatus {
 
 export type ProfileAuthStatus = "authenticated" | "unauthenticated" | "expired";
 
+// How a profile authenticates its engine: `oauth` through credential
+// files in the profile directory, `env` through its env var map alone.
+export type ProfileKind = "oauth" | "env";
+
+// One profile row in a `profile.list` response.
+export interface ProfileSummary {
+  engine: string;
+  name: string;
+  kind: ProfileKind;
+}
+
 export interface EngineProfile {
   name: string;
   status: ProfileAuthStatus;
+  // merged from `profile.list`; `engine.status` rows carry no kind.
+  // Absent when the list could not be fetched; treat as oauth.
+  kind?: ProfileKind;
   // account identity fields, each present when the credential
   // artifacts name it; timestamps RFC 3339
   email?: string;
@@ -175,6 +189,8 @@ export interface SessionRunData {
   messages: string[];
   // rebinds the target agent's model at its next turn boundary
   model?: string;
+  // rebinds the target agent's reasoning effort at the same boundary
+  effort?: string;
   // rebinds the target agent's engine at the same boundary; the model
   // then resolves for the new engine
   engine?: string;

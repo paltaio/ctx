@@ -278,6 +278,29 @@ export function EgressChip({ policy }: { policy: EgressPolicy }) {
   );
 }
 
+// The kit named when the session was created, read-only. The manifest
+// is resolved and snapshotted server-side; the wire does not report it
+// back, so the chip shows the create request.
+export function KitChip({ name }: { name: string }) {
+  return (
+    <span class="quota-chip-wrap">
+      <span class="quota-chip" tabIndex={0} aria-label={`kit ${name}`}>
+        kit <span class="mono">{name}</span>
+      </span>
+      <div class="quota-pop" role="tooltip">
+        <div class="quota-pop-title">kit</div>
+        <div class="quota-pop-row">
+          <span class="mono egress-entry">{name}</span>
+        </div>
+        <p class="quota-pop-note">
+          As requested when the session was created. Its manifest was resolved then and
+          snapshotted into the session, so later edits to the kit directory do not apply.
+        </p>
+      </div>
+    </span>
+  );
+}
+
 export function Wordmark({ cursor = false }: { cursor?: boolean }) {
   return (
     <span class="wordmark">

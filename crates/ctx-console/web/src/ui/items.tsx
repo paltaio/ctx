@@ -413,6 +413,7 @@ export function TimelineItem({ sid, item }: { sid: string; item: Item }) {
           <span class="tl-divider-label">
             {item.agentId} {G.dot} {item.from ? `${item.from} \u2192 ` : "switched to "}
             {item.engine}/{item.model}
+            {item.effort ? ` (${item.effort})` : ""}
           </span>
         </div>
       );

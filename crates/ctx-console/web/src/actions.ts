@@ -18,6 +18,7 @@ import type {
   FileListing,
   ImageStatus,
   LoginStatus,
+  ProfileSummary,
   QuestionAnswers,
   SessionInterruptData,
   SessionRunData,
@@ -115,22 +116,38 @@ function applyProfiles(fetched: Partial<Record<EngineId, EngineProfile[]>>): voi
 }
 
 // One engine.status call per managed engine; only engines that answered
-// appear in the result, and any failure contributes the error.
+// appear in the result, and any failure contributes the error. Each
+// profile's kind is merged in from one profile.list call, since the
+// status rows carry none.
 async function fetchAllProfiles(): Promise<{
   profiles: Partial<Record<EngineId, EngineProfile[]>>;
   error?: string;
 }> {
-  const results = await Promise.allSettled(
-    ENGINE_IDS.map(async (engine) => {
-      const es = await req<EngineStatus>("engine.status", { engine });
-      return [engine, es.profiles] as const;
-    }),
-  );
+  const [results, kinds] = await Promise.all([
+    Promise.allSettled(
+      ENGINE_IDS.map(async (engine) => {
+        const es = await req<EngineStatus>("engine.status", { engine });
+        return [engine, es.profiles] as const;
+      }),
+    ),
+    req<{ profiles: ProfileSummary[] }>("profile.list", {}).then(
+      (r): ProfileSummary[] | string => r.profiles,
+      (e: unknown): ProfileSummary[] | string => message(e),
+    ),
+  ]);
   const profiles: Partial<Record<EngineId, EngineProfile[]>> = {};
-  let error: string | undefined;
+  let error = typeof kinds === "string" ? kinds : undefined;
   for (const r of results) {
-    if (r.status === "fulfilled") profiles[r.value[0]] = r.value[1];
-    else error = message(r.reason);
+    if (r.status === "fulfilled") {
+      const [engine, rows] = r.value;
+      profiles[engine] =
+        typeof kinds === "string"
+          ? rows
+          : rows.map((p) => ({
+              ...p,
+              kind: kinds.find((k) => k.engine === engine && k.name === p.name)?.kind,
+            }));
+    } else error = message(r.reason);
   }
   return { profiles, error };
 }
@@ -203,7 +220,7 @@ export function accountKey(engine: EngineId, name: string): string {
   return `${engine}/${name}`;
 }
 
-export function addAccount(engine: EngineId, name: string): string | undefined {
+function accountNameError(engine: EngineId, name: string): string | undefined {
   const s = getState();
   if (!/^[a-z0-9-]+$/.test(name)) {
     return "Use lowercase letters, digits, and dashes only.";
@@ -212,7 +229,52 @@ export function addAccount(engine: EngineId, name: string): string | undefined {
   if (s.profiles[engine].some((p) => p.name === name) || s.drafts[engine].includes(name)) {
     return `An account named "${name}" already exists.`;
   }
+  return undefined;
+}
+
+export function addAccount(engine: EngineId, name: string): string | undefined {
+  const err = accountNameError(engine, name);
+  if (err) return err;
+  const s = getState();
   patch({ drafts: { ...s.drafts, [engine]: [...s.drafts[engine], name] } });
+  return undefined;
+}
+
+// Creates an env-kind profile server-side at once (unlike oauth drafts,
+// which stay client-side until a login materializes them), so the env
+// map has a profile to land on.
+export async function createEnvAccount(
+  engine: EngineId,
+  name: string,
+): Promise<string | undefined> {
+  const err = accountNameError(engine, name);
+  if (err) return err;
+  try {
+    await req("profile.create", { engine, name, kind: "env" });
+  } catch (e) {
+    return message(e);
+  }
+  await refreshAccounts();
+  return undefined;
+}
+
+// The profile's env key names; the values never appear on the wire.
+export function fetchEnvKeys(engine: EngineId, name: string): Promise<string[]> {
+  return req<{ keys: string[] }>("profile.env", { engine, name }).then((r) => r.keys);
+}
+
+// Replaces the profile's env map in full.
+export async function saveProfileEnv(
+  engine: EngineId,
+  name: string,
+  env: Record<string, string>,
+): Promise<string | undefined> {
+  try {
+    await req("profile.set_env", { engine, name, env });
+  } catch (e) {
+    return message(e);
+  }
+  await refreshAccounts();
   return undefined;
 }
 
@@ -431,6 +493,8 @@ export async function createSession(form: {
   engine: EngineId;
   prompt: string;
   model: string;
+  effort: string;
+  kit: string;
   workspace: string;
   // account per engine the session may run on; the starting engine's
   // entry is required, the rest enable a later engine switch
@@ -445,7 +509,11 @@ export async function createSession(form: {
     profiles: form.profiles,
     deltas: true,
   };
+  const effort = form.effort.trim();
+  const kit = form.kit.trim();
   if (form.model.trim()) data.model = form.model.trim();
+  if (effort) data.effort = effort;
+  if (kit) data.kit = kit;
   if (form.workspace.trim()) data.workspace = form.workspace.trim();
   if (form.resultSchema) data.result_schema = form.resultSchema;
   const { egress } = form;
@@ -462,6 +530,8 @@ export async function createSession(form: {
       ...s,
       createBusy: false,
       sessionEgress: { ...s.sessionEgress, [r.session]: egress },
+      sessionKits: kit ? { ...s.sessionKits, [r.session]: kit } : s.sessionKits,
+      sessionEfforts: effort ? { ...s.sessionEfforts, [r.session]: effort } : s.sessionEfforts,
     }));
     // the session screen reads the new session's summary (engine, named
     // profiles) from state.sessions, so refresh the list before opening;
@@ -517,11 +587,13 @@ export async function sendText(
   sid: string,
   text: string,
   model?: string,
+  effort?: string,
   engine?: string,
 ): Promise<void> {
   patch({ sendError: undefined });
   const data: Record<string, unknown> = { session: sid, text };
   if (model?.trim()) data.model = model.trim();
+  if (effort?.trim()) data.effort = effort.trim();
   if (engine) data.engine = engine;
   try {
     await req("session.send", data);
@@ -535,11 +607,13 @@ export async function runQueued(
   sid: string,
   messages: string[],
   model?: string,
+  effort?: string,
   engine?: string,
 ): Promise<void> {
   patch({ sendError: undefined });
   const data: SessionRunData = { session: sid, messages };
   if (model?.trim()) data.model = model.trim();
+  if (effort?.trim()) data.effort = effort.trim();
   if (engine) data.engine = engine;
   try {
     await req("session.run", data);

@@ -15,13 +15,13 @@ import {
 import { attachmentNote } from "../attachments";
 import { ENGINE_IDS, asEngineId } from "../engines";
 import { fmtBytes, fmtCost, fmtTokens } from "../format";
-import type { AppState, Item, Timeline } from "../store";
+import type { AgentInfo, AppState, Item, Timeline } from "../store";
 import { agentItems, getState, patch, workflowRuns } from "../store";
 import type { EngineProfile } from "../wire";
 import { FINISHED_STATES } from "../wire";
 import { AgentRail, DrillBar, DrillTasks, TaskStrip, rebased } from "./agents";
 import { WorkflowView } from "./workflow";
-import { ContextGauge, EgressChip, QuotaChip, Spinner, StateChip, TurnMeter } from "./bits";
+import { ContextGauge, EgressChip, KitChip, QuotaChip, Spinner, StateChip, TurnMeter } from "./bits";
 import { FilesPanel } from "./files";
 import { TimelineItem } from "./items";
 
@@ -32,6 +32,14 @@ function visibleItems(t: Timeline, showSystem: boolean): Item[] {
 
 function hasOpenQuestion(t: Timeline): boolean {
   return t.items.some((it) => it.kind === "question" && !it.answered);
+}
+
+// The effort an agent's binding shows: the last rebind event's value
+// once one has been reported (null there meaning the binding carries
+// none), the create-time pin before that.
+function effortShown(info: AgentInfo | undefined, createEffort?: string): string | undefined {
+  if (!info || info.effort === undefined) return createEffort;
+  return info.effort ?? undefined;
 }
 
 function KillButton({ sid, disabled }: { sid: string; disabled: boolean }) {
@@ -222,18 +230,23 @@ function Composer({
   t,
   wsDown,
   namedProfiles,
+  createEffort,
 }: {
   sid: string;
   t: Timeline;
   wsDown: boolean;
   // engine -> account named at session creation (SessionSummary.profiles)
   namedProfiles?: Record<string, string>;
+  // the effort pinned at creation, known only to the creating page; a
+  // rebind event's binding supersedes it
+  createEffort?: string;
 }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [runBusy, setRunBusy] = useState(false);
   const [model, setModel] = useState("");
+  const [effort, setEffort] = useState("");
   const [engine, setEngine] = useState("");
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [dragOver, setDragOver] = useState(false);
@@ -250,9 +263,14 @@ function Composer({
   const rootAgent = Object.values(t.agents).find((a) => a.depth === 0);
   const rootModel = rootAgent?.model ?? "";
   const rootEngine = rootAgent?.engine ?? "";
+  const rootEffort = effortShown(rootAgent, createEffort) ?? "";
   const rebind = () => {
     const m = model.trim();
     return m && m !== rootModel ? m : undefined;
+  };
+  const rebindEffort = () => {
+    const e = effort.trim();
+    return e && e !== rootEffort ? e : undefined;
   };
   const rebindEngine = () => (engine && engine !== rootEngine ? engine : undefined);
   // only engines whose account was named at creation can be switched to;
@@ -324,7 +342,7 @@ function Composer({
     const value = text.trim();
     if ((!value && ready.length === 0) || disabled || uploading) return;
     setBusy(true);
-    sendText(sid, withAttachments(value), rebind(), rebindEngine())
+    sendText(sid, withAttachments(value), rebind(), rebindEffort(), rebindEngine())
       .then(() => {
         setText("");
         consumeAttachments();
@@ -360,7 +378,7 @@ function Composer({
       const el = ref.current;
       if (el) el.style.height = "auto";
       interruptSession(sid)
-        .then(() => sendText(sid, steer, rebind(), rebindEngine()))
+        .then(() => sendText(sid, steer, rebind(), rebindEffort(), rebindEngine()))
         .catch(() => undefined)
         .finally(() => ref.current?.focus());
     } else {
@@ -388,6 +406,7 @@ function Composer({
       sid,
       drafts.map((d) => d.text),
       rebind(),
+      rebindEffort(),
       rebindEngine(),
     )
       .then(() => setDrafts([]))
@@ -558,6 +577,20 @@ function Composer({
             onInput={(e) => setModel((e.target as HTMLInputElement).value)}
           />
         </label>
+        <label
+          class="composer-model"
+          title={`run the next message at this reasoning effort; blank keeps the current effort (${rootEffort || "engine default"})`}
+        >
+          <span class="composer-model-label mono">effort</span>
+          <input
+            class="input mono composer-model-input composer-effort-input"
+            value={effort}
+            placeholder={rootEffort || "current"}
+            aria-label="effort for the next message"
+            disabled={killed || wsDown}
+            onInput={(e) => setEffort((e.target as HTMLInputElement).value)}
+          />
+        </label>
         <input
           ref={fileRef}
           type="file"
@@ -658,6 +691,7 @@ export function SessionScreen({ s }: { s: AppState }) {
 
   const rootEntry = Object.entries(t.agents).find(([, a]) => a.depth === 0);
   const root = rootEntry?.[1];
+  const rootEffort = effortShown(root, s.sessionEfforts[sid]);
   const live = rootEntry ? t.liveTurns[rootEntry[0]] : undefined;
   const hiddenLogs = t.items.filter(
     (it) => it.kind === "system" && it.isLog && it.sev === "dim",
@@ -679,7 +713,12 @@ export function SessionScreen({ s }: { s: AppState }) {
   };
   const authed = engine ? s.profiles[engine].filter((p) => p.status === "authenticated") : [];
   const expired = engine ? s.profiles[engine].filter((p) => p.status === "expired") : [];
+  // an env-kind account has no sign-in flow to restart
+  const currentIsEnv = engine
+    ? s.profiles[engine].find((p) => p.name === current)?.kind === "env"
+    : false;
   const egress = s.sessionEgress[sid];
+  const kit = s.sessionKits[sid];
   const accountValue = pendingProfile ?? current;
   // a killed session is terminal; a lost socket cannot deliver the switch
   const accountLocked = s.wsStatus !== "open" || t.state === "killed";
@@ -705,6 +744,7 @@ export function SessionScreen({ s }: { s: AppState }) {
         {root && (
           <span class="topbar-engine">
             {root.engine}/{root.model}
+            {rootEffort ? ` \u00B7 ${rootEffort}` : ""}
           </span>
         )}
         <div class="topbar-right">
@@ -719,19 +759,22 @@ export function SessionScreen({ s }: { s: AppState }) {
                 disabled={accountLocked}
                 onPick={pickAccount}
               />
-              <button
-                class="btn btn-ghost btn-sm"
-                disabled={accountLocked || pendingProfile !== undefined || !current}
-                title={`start a fresh login for ${current || "the session account"}`}
-                onClick={() => void startLogin(engine, current)}
-              >
-                Re-auth
-              </button>
+              {!currentIsEnv && (
+                <button
+                  class="btn btn-ghost btn-sm"
+                  disabled={accountLocked || pendingProfile !== undefined || !current}
+                  title={`start a fresh login for ${current || "the session account"}`}
+                  onClick={() => void startLogin(engine, current)}
+                >
+                  Re-auth
+                </button>
+              )}
               {current && (
                 <QuotaChip engine={engine} profile={current} wsUp={s.wsStatus === "open"} />
               )}
             </>
           )}
+          {kit && <KitChip name={kit} />}
           {egress && <EgressChip policy={egress} />}
           {t.context && (
             <ContextGauge
@@ -836,6 +879,7 @@ export function SessionScreen({ s }: { s: AppState }) {
             t={t}
             wsDown={s.wsStatus !== "open"}
             namedProfiles={sess?.profiles}
+            createEffort={s.sessionEfforts[sid]}
           />
         </div>
         {filesOpen && (
