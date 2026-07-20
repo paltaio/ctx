@@ -1153,3 +1153,138 @@ async fn a_watched_turn_reclobbers_the_tampered_mcp_config_and_plugin() {
         "the removed skill is restored"
     );
 }
+
+#[tokio::test]
+async fn a_watched_turn_replaces_symlinks_planted_over_the_skills_dir_and_config() {
+    // An in-sandbox agent can replace any entry of the engine-state dir
+    // with a symlink pointing outside it; the re-author must land the
+    // real content in place, never write through the link.
+    let rig = rig(ScriptEngine::app_server(&[
+        app_turn_script(100, &[], "completed"),
+        app_turn_script(10, &[], "completed"),
+    ])
+    .with_codex_session_files());
+    let kit_dir = rig.state_dir().join("kits/tools");
+    std::fs::create_dir_all(kit_dir.join("skills/notes")).unwrap();
+    std::fs::write(kit_dir.join("skills/notes/SKILL.md"), "# notes\n").unwrap();
+    std::fs::write(kit_dir.join("kit.toml"), "[[skills]]\nname = \"notes\"\n").unwrap();
+    let mut spec = create_spec("drive with a kit");
+    spec.kit = Some("tools".to_owned());
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let engine_dir = rig
+        .state_dir()
+        .join("sessions")
+        .join(&sid)
+        .join("engine/fake");
+    let expected_config = std::fs::read_to_string(engine_dir.join("config.toml")).unwrap();
+
+    // Tamper as an in-sandbox agent could between turns: point the
+    // skills dir, the config, and the config's temp path at targets
+    // outside the engine-state dir.
+    let outside = rig.state_dir().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("canary.toml"), "canary\n").unwrap();
+    std::fs::remove_dir_all(engine_dir.join("skills")).unwrap();
+    std::os::unix::fs::symlink(&outside, engine_dir.join("skills")).unwrap();
+    std::fs::remove_file(engine_dir.join("config.toml")).unwrap();
+    let canary = outside.join("canary.toml");
+    std::os::unix::fs::symlink(&canary, engine_dir.join("config.toml")).unwrap();
+    std::os::unix::fs::symlink(&canary, engine_dir.join("config.toml.tmp")).unwrap();
+
+    rig.manager
+        .send(&sid, None, "go again", None, None, None, true)
+        .await
+        .unwrap();
+    wait_completions(&rig, &sid, 2).await;
+
+    let config = std::fs::symlink_metadata(engine_dir.join("config.toml")).unwrap();
+    assert!(
+        config.is_file(),
+        "the planted config symlink is replaced by a real file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(engine_dir.join("config.toml")).unwrap(),
+        expected_config
+    );
+    let skills = std::fs::symlink_metadata(engine_dir.join("skills")).unwrap();
+    assert!(
+        skills.is_dir() && !skills.file_type().is_symlink(),
+        "the planted skills symlink is replaced by a real directory"
+    );
+    assert_eq!(
+        std::fs::read_to_string(engine_dir.join("skills/notes/SKILL.md")).unwrap(),
+        "# notes\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&canary).unwrap(),
+        "canary\n",
+        "nothing is written through the planted links"
+    );
+    assert_eq!(
+        std::fs::read_dir(&outside).unwrap().count(),
+        1,
+        "nothing lands in the link target"
+    );
+}
+
+#[tokio::test]
+async fn a_watched_turn_repairs_directories_planted_at_the_temp_and_dest_paths() {
+    // A directory planted where the authoring pass stages or lands a
+    // file would wedge a plain create-and-rename; the re-author removes
+    // it and the real file survives into the watched turn.
+    let rig = rig(ScriptEngine::app_server(&[
+        app_turn_script(100, &[], "completed"),
+        app_turn_script(10, &[], "completed"),
+    ])
+    .with_codex_session_files());
+    let sid = rig
+        .manager
+        .create_session(create_spec("drive"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let engine_dir = rig
+        .state_dir()
+        .join("sessions")
+        .join(&sid)
+        .join("engine/fake");
+    let expected_config = std::fs::read_to_string(engine_dir.join("config.toml")).unwrap();
+    let expected_prologue = std::fs::read_to_string(engine_dir.join("AGENTS.md")).unwrap();
+
+    // Tamper as an in-sandbox agent could between turns: a non-empty
+    // directory at the config's temp path and another where the
+    // prologue lands.
+    std::fs::create_dir(engine_dir.join("config.toml.tmp")).unwrap();
+    std::fs::write(engine_dir.join("config.toml.tmp/planted"), "x").unwrap();
+    std::fs::remove_file(engine_dir.join("AGENTS.md")).unwrap();
+    std::fs::create_dir(engine_dir.join("AGENTS.md")).unwrap();
+    std::fs::write(engine_dir.join("AGENTS.md/planted"), "x").unwrap();
+
+    rig.manager
+        .send(&sid, None, "go again", None, None, None, true)
+        .await
+        .unwrap();
+    wait_completions(&rig, &sid, 2).await;
+
+    assert_eq!(
+        std::fs::read_to_string(engine_dir.join("config.toml")).unwrap(),
+        expected_config,
+        "the directory wedging the temp path is cleared"
+    );
+    assert!(
+        !engine_dir.join("config.toml.tmp").exists(),
+        "no temp entry survives the authoring pass"
+    );
+    let prologue = std::fs::symlink_metadata(engine_dir.join("AGENTS.md")).unwrap();
+    assert!(
+        prologue.is_file(),
+        "the directory planted at the destination is replaced by the real file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(engine_dir.join("AGENTS.md")).unwrap(),
+        expected_prologue
+    );
+}

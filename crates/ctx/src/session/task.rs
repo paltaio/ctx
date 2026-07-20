@@ -3,7 +3,6 @@
 //! turn-task messages.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -27,7 +26,7 @@ use crate::engine::{
 };
 use crate::kits::{self, ResolvedKit};
 use crate::profiles;
-use crate::sandbox::{ExecStream, grant_to_sandbox_user};
+use crate::sandbox::{ExecStream, hostwrite};
 use crate::server::EventHub;
 use crate::store::{AgentMeta, NativeMeta, PendingRebind, RawTurn, SessionMeta, Store, StoreError};
 use crate::waits::Waits;
@@ -897,7 +896,10 @@ type SkillsJob = (String, Vec<(String, PathBuf)>);
 /// materializes its kit skills, each replacing whatever sits under its
 /// name in the target directory. A file named with a subpath gets its
 /// parent directories created, each handed to the sandbox user so the
-/// engine can traverse them whatever uid the daemon runs as.
+/// engine can traverse them whatever uid the daemon runs as. The whole
+/// dir is sandbox-writable, so every write repairs what it finds:
+/// anything planted over a managed level, a temp path, or a destination
+/// file is removed and replaced, never written through.
 fn write_engine_files(
     store: &dyn Store,
     sid: &str,
@@ -905,11 +907,14 @@ fn write_engine_files(
     files: &[SessionFile],
     skills: Option<&SkillsJob>,
 ) -> Result<(), String> {
-    use std::io::Write as _;
-
     let dir = store
         .engine_state_dir(sid, engine)
         .map_err(|e| e.to_string())?;
+    if hostwrite::ensure_real_dir(&dir)
+        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?
+    {
+        hostwrite::grant_dir_to_sandbox_user(&dir);
+    }
     for file in files {
         if let Some(parent) = Path::new(&file.name)
             .parent()
@@ -919,17 +924,8 @@ fn write_engine_files(
                 .map_err(|e| format!("cannot create {}: {e}", dir.join(parent).display()))?;
         }
         let path = dir.join(&file.name);
-        let tmp = dir.join(format!("{}.tmp", file.name));
-        let written = (|| {
-            let mut out = std::fs::File::create(&tmp)?;
-            out.write_all(file.content.as_bytes())?;
-            // Synced before the rename so the rename can never publish a
-            // partial file under the real name.
-            out.sync_data()?;
-            drop(out);
-            std::fs::rename(&tmp, &path)
-        })();
-        written.map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        hostwrite::write_replacing(&path, file.content.as_bytes(), None)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     }
     if let Some((target, skills)) = skills {
         create_granted_dirs(&dir, Path::new(target))
@@ -943,17 +939,16 @@ fn write_engine_files(
     Ok(())
 }
 
-/// Creates `relative`'s directory chain under `root`, handing each
-/// newly created level to the sandbox user; existing levels are left
-/// untouched.
+/// Creates `relative`'s directory chain under `root`, repairing each
+/// level to a real directory - a symlink or file planted at a managed
+/// level is removed and replaced - and handing each created level to
+/// the sandbox user; intact levels are left untouched.
 fn create_granted_dirs(root: &Path, relative: &Path) -> std::io::Result<()> {
     let mut dir = root.to_owned();
     for component in relative.components() {
         dir.push(component);
-        match std::fs::create_dir(&dir) {
-            Ok(()) => grant_to_sandbox_user(&dir),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
+        if hostwrite::ensure_real_dir(&dir)? {
+            hostwrite::grant_dir_to_sandbox_user(&dir);
         }
     }
     Ok(())
@@ -4058,9 +4053,10 @@ impl SessionTask {
         let ack_name = files.ack_name;
         let settings_name = files.settings_name;
         let authored = tokio::task::spawn_blocking(move || {
+            // The run dir is sandbox-writable; land each file via the
+            // guarded replace.
             let write = |path: &std::path::Path, content: &str, mode: u32| {
-                std::fs::write(path, content)?;
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                hostwrite::write_replacing(path, content.as_bytes(), Some(mode))
             };
             let run = store.run_dir(&sid).map_err(|e| e.to_string())?;
             let state = run.join(&state_name);
@@ -4110,7 +4106,10 @@ impl SessionTask {
     /// still arrives at the next turn boundary.
     async fn write_steer_state(&mut self, id: &str, path: PathBuf, step: usize, message: &str) {
         let content = serde_json::json!({"step": step, "message": message}).to_string();
-        let written = tokio::task::spawn_blocking(move || std::fs::write(&path, content)).await;
+        let written = tokio::task::spawn_blocking(move || {
+            hostwrite::write_replacing(&path, content.as_bytes(), Some(0o644))
+        })
+        .await;
         if matches!(written, Ok(Ok(()))) {
             return;
         }
@@ -4207,7 +4206,10 @@ impl SessionTask {
         }
         let content = serde_json::json!({"step": armed_step}).to_string();
         let ack_path = paths.ack;
-        let _ = tokio::task::spawn_blocking(move || std::fs::write(&ack_path, content)).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            hostwrite::write_replacing(&ack_path, content.as_bytes(), Some(0o666))
+        })
+        .await;
         self.inject(id, message.to_owned()).await;
     }
 

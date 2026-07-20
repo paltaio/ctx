@@ -41,7 +41,7 @@ use super::{
 };
 use crate::kits::{McpServer, McpTransport, ResolvedKit};
 use crate::profiles::ProfileKind;
-use crate::sandbox::{ExecHandle, SandboxError, SandboxId, grant_to_sandbox_user};
+use crate::sandbox::{ExecHandle, SandboxError, SandboxId, hostwrite};
 use crate::wire::{AgentReasoning, AgentText, Event, Log, ToolFinished, ToolStarted, error_chain};
 
 /// The codex CLI's fixed path inside the sandbox: the pinned version's
@@ -866,24 +866,22 @@ async fn copy_back_artifact(refreshed: &Path, profile_file: &Path, seeded: Optio
     if !unchanged {
         return;
     }
-    let Some(name) = profile_file.file_name().and_then(|n| n.to_str()) else {
-        return;
+    // The profile dir is sandbox-writable; the guarded replace stages
+    // exclusively, never writes through a planted entry, and hands the
+    // artifact to the sandbox user - whose non-root engine must be able
+    // to read what it lands as - through the open fd.
+    let staged = {
+        let dest = profile_file.to_owned();
+        tokio::task::spawn_blocking(move || {
+            hostwrite::write_replacing_granted(&dest, &bytes, Some(0o600))
+        })
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::other("staging task failed")))
     };
-    let staging = profile_file.with_file_name(format!("{name}.refreshed"));
-    let staged = async {
-        tokio::fs::write(&staging, &bytes).await?;
-        tokio::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o600)).await?;
-        // The profile mounts into sandboxes, whose non-root engine must
-        // be able to read the artifact it lands as.
-        let handoff = staging.clone();
-        let _ = tokio::task::spawn_blocking(move || grant_to_sandbox_user(&handoff)).await;
-        tokio::fs::rename(&staging, profile_file).await
-    }
-    .await;
-    if staged.is_err() {
-        let _ = tokio::fs::remove_file(&staging).await;
+    if let Err(e) = staged {
         tracing::warn!(
             profile = %profile_file.display(),
+            error = %e,
             "an app-server query's refreshed artifact could not be preserved"
         );
     }

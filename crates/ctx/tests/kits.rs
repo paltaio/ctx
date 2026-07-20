@@ -334,3 +334,69 @@ fn skills_whose_names_shadow_a_naive_scratch_path_materialize_intact() {
         "# notes.tmp\n"
     );
 }
+
+#[test]
+fn a_symlink_planted_at_the_skills_target_is_replaced_not_followed() {
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("skills");
+    fs::create_dir_all(source.join("notes")).unwrap();
+    fs::write(source.join("notes/SKILL.md"), "# notes\n").unwrap();
+    let outside = tmp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let target = tmp.path().join("out");
+    std::os::unix::fs::symlink(&outside, &target).unwrap();
+
+    kits::materialize_skill(&source.join("notes"), &target, "notes").unwrap();
+
+    let meta = fs::symlink_metadata(&target).unwrap();
+    assert!(
+        meta.is_dir() && !meta.file_type().is_symlink(),
+        "the planted symlink is replaced by a real directory"
+    );
+    assert_eq!(
+        fs::read_to_string(target.join("notes/SKILL.md")).unwrap(),
+        "# notes\n"
+    );
+    assert_eq!(
+        fs::read_dir(&outside).unwrap().count(),
+        0,
+        "nothing lands in the link target"
+    );
+}
+
+#[test]
+fn a_directory_planted_at_a_skill_destination_is_repaired() {
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("skills");
+    fs::create_dir_all(source.join("notes")).unwrap();
+    fs::write(source.join("notes/SKILL.md"), "# notes\n").unwrap();
+    let target = tmp.path().join("out");
+    fs::create_dir_all(target.join("notes/planted")).unwrap();
+    fs::write(target.join("notes/planted/keep"), "x").unwrap();
+
+    kits::materialize_skill(&source.join("notes"), &target, "notes").unwrap();
+
+    assert_eq!(
+        fs::read_to_string(target.join("notes/SKILL.md")).unwrap(),
+        "# notes\n"
+    );
+    assert!(!target.join("notes/planted").exists());
+}
+
+/// The memory dir is the one sandbox-writable surface whose content
+/// agents own, so ensure must keep its create-only semantics and never
+/// acquire the remove-and-replace repair the authored surfaces get.
+#[test]
+fn ensure_memory_leaves_existing_memory_content_untouched() {
+    let tmp = TempDir::new().unwrap();
+    let memory = kits::ensure_memory(tmp.path(), "tools").unwrap();
+    fs::write(memory.join("notes.md"), "kept\n").unwrap();
+
+    let again = kits::ensure_memory(tmp.path(), "tools").unwrap();
+
+    assert_eq!(again, memory);
+    assert_eq!(
+        fs::read_to_string(memory.join("notes.md")).unwrap(),
+        "kept\n"
+    );
+}

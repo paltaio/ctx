@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use crate::engine::{self, ExecSpec};
 
 mod docker;
+pub(crate) mod hostwrite;
 mod registry;
 
 pub use docker::DockerDriver;

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::sandbox::grant_to_sandbox_user;
+use crate::sandbox::{grant_to_sandbox_user, hostwrite};
 
 /// The kits root under the state directory, sibling of `profiles/`.
 const KITS_DIR: &str = "kits";
@@ -213,42 +213,34 @@ pub fn skills_for_engine(
 /// whatever sits there: the copy lands under a sibling scratch name and
 /// renames into place, so a reader never sees a half-copied skill. The
 /// scratch name carries dots the skill-name grammar forbids, so no
-/// sibling skill, however named, can occupy the scratch path. Every
-/// created entry is handed to the sandbox user. Blocking; call off the
-/// runtime.
+/// sibling skill, however named, can occupy the scratch path. The
+/// target directory mounts sandbox-writable, so anything planted over
+/// it or over the scratch and destination paths - a symlink, a file, a
+/// directory - is removed and replaced, never written through; its
+/// parent must exist. Every created entry is handed to the sandbox
+/// user. Blocking; call off the runtime.
 ///
 /// # Errors
 ///
 /// Returns the filesystem failure that stopped the copy or the swap.
 pub fn materialize_skill(source: &Path, target: &Path, name: &str) -> io::Result<()> {
-    fs::create_dir_all(target)?;
-    grant_to_sandbox_user(target);
-    let stage = target.join(format!(".stage-{name}.env.json"));
-    remove_any(&stage)?;
-    copy_dir(source, &stage)?;
-    let dest = target.join(name);
-    remove_any(&dest)?;
-    fs::rename(&stage, &dest)
-}
-
-/// Removes whatever sits at `path`, directory or file; absence is fine.
-fn remove_any(path: &Path) -> io::Result<()> {
-    let result = match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
-        Ok(_) => fs::remove_file(path),
-        Err(e) => Err(e),
-    };
-    match result {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+    if hostwrite::ensure_real_dir(target)? {
+        hostwrite::grant_dir_to_sandbox_user(target);
     }
+    let stage = target.join(format!(".stage-{name}.env.json"));
+    hostwrite::remove_any(&stage)?;
+    copy_dir(source, &stage)?;
+    hostwrite::rename_replacing(&stage, &target.join(name))
 }
 
-/// Copies a directory tree, following symlinks into plain content, each
-/// created entry handed to the sandbox user.
+/// Copies a directory tree, following symlinks in the source into
+/// plain content; on the destination side nothing is followed, and
+/// each created entry is handed to the sandbox user through its open
+/// fd.
 fn copy_dir(source: &Path, dest: &Path) -> io::Result<()> {
-    fs::create_dir_all(dest)?;
-    grant_to_sandbox_user(dest);
+    if hostwrite::ensure_real_dir(dest)? {
+        hostwrite::grant_dir_to_sandbox_user(dest);
+    }
     for entry in fs::read_dir(source)? {
         let entry = entry?;
         let from = entry.path();
@@ -256,10 +248,23 @@ fn copy_dir(source: &Path, dest: &Path) -> io::Result<()> {
         if from.is_dir() {
             copy_dir(&from, &to)?;
         } else {
-            fs::copy(&from, &to)?;
-            grant_to_sandbox_user(&to);
+            copy_file(&from, &to)?;
         }
     }
+    Ok(())
+}
+
+/// Copies one file, created exclusively at `to`, carrying the source's
+/// permissions and handed to the sandbox user through the open fd.
+fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+    let mut src = fs::File::open(from)?;
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    io::copy(&mut src, &mut out)?;
+    out.set_permissions(src.metadata()?.permissions())?;
+    hostwrite::grant_fd_to_sandbox_user(to, &out);
     Ok(())
 }
 
