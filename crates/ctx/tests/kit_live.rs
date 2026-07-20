@@ -33,17 +33,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
-use std::time::Duration;
 
-use ctx::sandbox::{DeploymentScope, DockerDriver, SESSION_LABEL, STATE_DIR_LABEL, SandboxDriver};
-use ctx::wire::{
-    Event, Frame, FrameCodec, Hello, ReqFrame, Request, SessionCreate, SessionKill, SessionState,
-    Shutdown, ToolFinished, ToolStarted,
-};
-use futures_util::{FutureExt, SinkExt, StreamExt};
+use ctx::wire::{Event, Request, SessionCreate, ToolFinished, ToolStarted};
+use futures_util::FutureExt;
 use serde_json::Value;
-use tokio::net::UnixStream;
-use tokio_util::codec::Framed;
 
 #[path = "common/credentials.rs"]
 mod common_credentials;
@@ -57,6 +50,8 @@ mod common_image;
     reason = "this binary uses only the image builder and profile seeding"
 )]
 mod common_live;
+#[path = "common/rig.rs"]
+mod common_rig;
 #[path = "common/sandbox.rs"]
 #[expect(dead_code, reason = "this binary creates no sandboxes of its own")]
 mod common_sandbox;
@@ -66,12 +61,11 @@ mod common_shim;
 #[path = "common/wire.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_wire;
-use common_image::TEST_TAG;
 use common_live::{LiveEngine, build_test_image, seed_engine};
-use common_wire::{connect, send_req};
-
-/// How long one stage may take; each is at most one cheap-model turn.
-const STAGE_WAIT: Duration = Duration::from_mins(5);
+use common_rig::{
+    Client, collect_json_lines, hello, request, result_text, spawn_daemon, teardown, wait_completed,
+};
+use common_wire::connect;
 
 /// The reference kit and its pieces.
 const KIT: &str = "ref";
@@ -143,8 +137,6 @@ fn write_reference_kit(state_dir: &Path, url: &str, auth: &str) {
     .unwrap();
 }
 
-type Client = common_wire::Client<UnixStream>;
-
 /// One live daemon on a seeded state dir carrying the reference kit.
 struct Rig {
     state: tempfile::TempDir,
@@ -155,19 +147,6 @@ impl Rig {
     fn socket(&self) -> std::path::PathBuf {
         self.state.path().join("ctx.sock")
     }
-}
-
-async fn wait_for_socket(socket: &Path, daemon: &mut tokio::process::Child) {
-    for _ in 0..600 {
-        if socket.exists() {
-            return;
-        }
-        if let Some(status) = daemon.try_wait().unwrap() {
-            panic!("the daemon exited before serving: {status:?}");
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("the daemon socket never appeared");
 }
 
 /// Boots `ctx serve` on a fresh state dir seeded with each engine's
@@ -184,31 +163,8 @@ async fn start_rig(engines: &[LiveEngine]) -> Rig {
         seed_engine(state.path(), engine).await;
     }
     write_reference_kit(state.path(), &url, &auth);
-    fs::write(
-        state.path().join("config.toml"),
-        format!("[sandbox]\nimage = \"{TEST_TAG}\"\n"),
-    )
-    .unwrap();
-    let socket = state.path().join("ctx.sock");
-    let mut daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_ctx"))
-        .arg("serve")
-        .arg("--socket")
-        .arg(&socket)
-        .arg("--state-dir")
-        .arg(state.path())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    wait_for_socket(&socket, &mut daemon).await;
+    let daemon = spawn_daemon(state.path()).await;
     Rig { state, daemon }
-}
-
-/// One request on a quiet connection: the next frame is its response.
-async fn request(client: &mut Client, id: &str, req: &Request) -> ctx::wire::ResFrame {
-    send_req(client, id, req).await;
-    let res = common_wire::next_res(client, STAGE_WAIT).await;
-    assert_eq!(res.id, id);
-    res
 }
 
 /// Creates one kitted session on the rig's daemon and returns its id.
@@ -232,57 +188,6 @@ async fn create_kit_session(client: &mut Client, engine: &LiveEngine, prompt: &s
     res.data.unwrap()["session"].as_str().unwrap().to_owned()
 }
 
-/// Reads the session's event frames until the predicate holds over
-/// everything seen; panics past the stage deadline.
-async fn expect_events(
-    client: &mut Client,
-    sid: &str,
-    what: &str,
-    pred: impl Fn(&[Event]) -> bool,
-) -> Vec<Event> {
-    let deadline = tokio::time::Instant::now() + STAGE_WAIT;
-    let mut seen = Vec::new();
-    loop {
-        if pred(&seen) {
-            return seen;
-        }
-        let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
-            panic!("timed out waiting for {what}; seen: {seen:#?}");
-        };
-        let frame = tokio::time::timeout(remaining, common_wire::next_frame(client, STAGE_WAIT))
-            .await
-            .unwrap_or_else(|_| panic!("timed out waiting for {what}; seen: {seen:#?}"));
-        match frame {
-            Frame::Event(event) if event.sid == sid => {
-                seen.push(Event::decode(&event.r#type, &event.data).unwrap());
-            }
-            Frame::Event(_) => {}
-            other => panic!("expected an event frame, got {other:?}"),
-        }
-    }
-}
-
-/// Waits for the session to complete and returns everything seen.
-async fn wait_completed(client: &mut Client, sid: &str) -> Vec<Event> {
-    expect_events(client, sid, "the completed session", |events| {
-        events
-            .iter()
-            .any(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed))
-    })
-    .await
-}
-
-/// The first session.result text.
-fn result_text(events: &[Event]) -> String {
-    events
-        .iter()
-        .find_map(|e| match e {
-            Event::SessionResult(r) => Some(r.text.clone()),
-            _ => None,
-        })
-        .expect("the completed session leaves a session.result")
-}
-
 /// The tool.started events, in order.
 fn tool_starts(events: &[Event]) -> Vec<&ToolStarted> {
     events
@@ -302,74 +207,6 @@ fn finish_of<'a>(events: &'a [Event], call_id: &str) -> Option<&'a ToolFinished>
     })
 }
 
-/// Best-effort cleanup on a fresh connection: kill the sessions'
-/// sandboxes, then stop the daemon.
-async fn shutdown_daemon(socket: &Path, sids: &[String]) -> Result<(), String> {
-    let stream = UnixStream::connect(socket)
-        .await
-        .map_err(|e| format!("cannot connect for cleanup: {e}"))?;
-    let mut client = Framed::new(stream, FrameCodec);
-    let mut steps = vec![("h".to_owned(), Request::Hello(Hello { proto: vec![2] }))];
-    for (n, sid) in sids.iter().enumerate() {
-        steps.push((
-            format!("kill{n}"),
-            Request::SessionKill(SessionKill {
-                session: sid.clone(),
-            }),
-        ));
-    }
-    steps.push(("bye".to_owned(), Request::Shutdown(Shutdown {})));
-    for (id, req) in steps {
-        let frame =
-            Frame::Req(ReqFrame::new(&id, &req).map_err(|e| format!("encode failed: {e}"))?);
-        client
-            .send(&frame)
-            .await
-            .map_err(|e| format!("send failed: {e}"))?;
-        loop {
-            let item = tokio::time::timeout(Duration::from_mins(1), client.next())
-                .await
-                .map_err(|_| format!("timed out on cleanup {id}"))?
-                .ok_or_else(|| format!("connection closed on cleanup {id}"))?
-                .map_err(|e| format!("cleanup transport failed: {e}"))?
-                .map_err(|e| format!("cleanup frame failed: {e}"))?;
-            match item {
-                Frame::Res(res) if res.id == id => {
-                    if !res.ok {
-                        return Err(format!("cleanup {id} refused: {res:?}"));
-                    }
-                    break;
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Destroys any container of this state dir's deployment still carrying
-/// a session label, for when the daemon could not be asked to clean up.
-async fn destroy_leftover_sandboxes(state_dir: &Path, sids: &[String]) {
-    let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
-    let digest = DeploymentScope::resolve(state_dir).digest;
-    for sid in sids {
-        let leftover = driver
-            .list(&[
-                format!("{SESSION_LABEL}={sid}"),
-                format!("{STATE_DIR_LABEL}={digest}"),
-            ])
-            .await
-            .expect("the labeled containers should list");
-        for info in leftover {
-            eprintln!("destroying leaked sandbox {}", info.id.as_str());
-            driver
-                .destroy(&info.id)
-                .await
-                .expect("the sandbox should be destroyed");
-        }
-    }
-}
-
 /// Runs the body against a fresh rig and one wire client, then shuts
 /// the daemon down whatever the body did, killing every session the
 /// body registered.
@@ -380,52 +217,12 @@ async fn with_rig(
     let mut rig = start_rig(engines).await;
     let socket = rig.socket();
     let mut client = connect(&socket).await;
-    common_wire::hello(&mut client, STAGE_WAIT).await;
+    hello(&mut client).await;
     let mut sids = Vec::new();
     let outcome = AssertUnwindSafe(body(&mut client, &rig, &mut sids))
         .catch_unwind()
         .await;
-    let cleanup = shutdown_daemon(&socket, &sids).await;
-    let exited = tokio::time::timeout(Duration::from_mins(1), rig.daemon.wait()).await;
-    if exited.is_err() {
-        let _ = rig.daemon.start_kill();
-        let _ = rig.daemon.wait().await;
-    }
-    if let Err(reason) = &cleanup {
-        eprintln!("daemon cleanup failed ({reason}); destroying sandboxes directly");
-        destroy_leftover_sandboxes(rig.state.path(), &sids).await;
-    }
-    if let Err(panic) = outcome {
-        std::panic::resume_unwind(panic);
-    }
-    cleanup.expect("the daemon should kill the sessions and shut down");
-    let status = exited
-        .expect("the daemon should exit after shutdown")
-        .unwrap();
-    assert!(
-        status.success(),
-        "the daemon should exit cleanly: {status:?}"
-    );
-}
-
-/// Every line of every file under a directory tree, parsed as JSON.
-fn collect_json_lines(dir: &Path, into: &mut Vec<Value>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_json_lines(&path, into);
-        } else {
-            into.extend(
-                fs::read_to_string(&path)
-                    .unwrap_or_default()
-                    .lines()
-                    .filter_map(|line| serde_json::from_str::<Value>(line).ok()),
-            );
-        }
-    }
+    teardown(rig.state.path(), &mut rig.daemon, &sids, outcome).await;
 }
 
 /// The claude half: the kit MCP server registers from the authored
@@ -553,7 +350,7 @@ async fn a_codex_kit_turn_calls_the_kit_mcp_tool_through_the_proxy() {
         );
 
         let mut raw = Vec::new();
-        collect_json_lines(&session_dir.join("raw"), &mut raw);
+        collect_json_lines(&session_dir.join("raw"), "", &mut raw);
         let calls: Vec<&Value> = raw
             .iter()
             .filter(|v| {

@@ -32,20 +32,15 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
-use std::time::Duration;
 
 use ctx::config::{Config, SandboxConfig};
-use ctx::sandbox::{DeploymentScope, DockerDriver, SESSION_LABEL, STATE_DIR_LABEL, SandboxDriver};
 use ctx::wire::{
-    AgentSource, AgentStarted, AgentStatus, Event, Frame, FrameCodec, Hello, LockConflict,
-    QuestionAnswer, QuestionAsked, ReqFrame, Request, ResFrame, SessionAttach, SessionKill,
-    SessionResult, SessionState, Shutdown,
+    AgentSource, AgentStarted, AgentStatus, Event, Frame, LockConflict, QuestionAnswer,
+    QuestionAsked, Request, SessionAttach, SessionResult, SessionState,
 };
 use ctx::{Ctx, EventStream, Session, SessionSpec};
-use futures_util::{FutureExt, SinkExt, StreamExt};
+use futures_util::FutureExt;
 use serde_json::{Value, json};
-use tokio::net::UnixStream;
-use tokio_util::codec::Framed;
 
 #[path = "common/credentials.rs"]
 mod common_credentials;
@@ -59,6 +54,9 @@ mod common_image;
     reason = "this binary uses only the image and profile seeding helpers"
 )]
 mod common_live;
+#[path = "common/rig.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_rig;
 #[path = "common/sandbox.rs"]
 #[expect(dead_code, reason = "this binary creates no sandboxes of its own")]
 mod common_sandbox;
@@ -69,15 +67,12 @@ mod common_shim;
 mod common_wire;
 use common_image::TEST_TAG;
 use common_live::{LiveEngine, build_test_image, seed_engine, seed_state};
+use common_rig::{Client, STAGE_WAIT, hello, request, spawn_daemon, teardown};
 use common_wire::{connect, send_req};
 
 const ANSWER_ONE: &str = "ember-falcon-42";
 const ANSWER_TWO: &str = "granite-otter-7";
 const SHARED_PATH: &str = "/workspace/shared.txt";
-
-/// How long one narrative stage may take; each stage is at most a couple
-/// of cheap-model turns.
-const STAGE_WAIT: Duration = Duration::from_mins(5);
 
 /// The engine-specific strings the shared demo is assembled from: every
 /// engine runs the same numbered narrative, phrased for its native tool
@@ -580,22 +575,8 @@ async fn milestone_codex_via_crate() {
     milestone_crate(&Demo::codex()).await;
 }
 
-type Client = common_wire::Client<UnixStream>;
-
 async fn next_frame(client: &mut Client) -> Frame {
     common_wire::next_frame(client, STAGE_WAIT).await
-}
-
-/// One request on a quiet connection: the next frame is its response.
-async fn request(client: &mut Client, id: &str, req: &Request) -> ResFrame {
-    send_req(client, id, req).await;
-    let res = common_wire::next_res(client, STAGE_WAIT).await;
-    assert_eq!(res.id, id);
-    res
-}
-
-async fn hello(client: &mut Client) {
-    common_wire::hello(client, STAGE_WAIT).await;
 }
 
 struct WireFlow {
@@ -684,106 +665,13 @@ async fn assert_attach_backfill(socket: &Path, sid: &str) {
     }
 }
 
-/// Best-effort cleanup on a fresh connection: destroy the session's
-/// sandbox, then stop the daemon.
-async fn shutdown_daemon(socket: &Path, sid: &str) -> Result<(), String> {
-    let stream = UnixStream::connect(socket)
-        .await
-        .map_err(|e| format!("cannot connect for cleanup: {e}"))?;
-    let mut client = Framed::new(stream, FrameCodec);
-    let steps = [
-        ("h", Request::Hello(Hello { proto: vec![2] })),
-        (
-            "kill",
-            Request::SessionKill(SessionKill {
-                session: sid.to_owned(),
-            }),
-        ),
-        ("bye", Request::Shutdown(Shutdown {})),
-    ];
-    for (id, req) in steps {
-        let frame = Frame::Req(ReqFrame::new(id, &req).map_err(|e| format!("encode failed: {e}"))?);
-        client
-            .send(&frame)
-            .await
-            .map_err(|e| format!("send failed: {e}"))?;
-        loop {
-            let item = tokio::time::timeout(Duration::from_mins(1), client.next())
-                .await
-                .map_err(|_| format!("timed out on cleanup {id}"))?
-                .ok_or_else(|| format!("connection closed on cleanup {id}"))?
-                .map_err(|e| format!("cleanup transport failed: {e}"))?
-                .map_err(|e| format!("cleanup frame failed: {e}"))?;
-            match item {
-                Frame::Res(res) if res.id == id => {
-                    if !res.ok {
-                        return Err(format!("cleanup {id} refused: {res:?}"));
-                    }
-                    break;
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Destroys any container of this state dir's deployment still carrying
-/// the session label, for when the daemon could not be asked to clean
-/// up.
-async fn destroy_leftover_sandboxes(state_dir: &Path, sid: &str) {
-    let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
-    let digest = DeploymentScope::resolve(state_dir).digest;
-    let leftover = driver
-        .list(&[
-            format!("{SESSION_LABEL}={sid}"),
-            format!("{STATE_DIR_LABEL}={digest}"),
-        ])
-        .await
-        .expect("the labeled containers should list");
-    for info in leftover {
-        eprintln!("destroying leaked sandbox {}", info.id.as_str());
-        driver
-            .destroy(&info.id)
-            .await
-            .expect("the sandbox should be destroyed");
-    }
-}
-
-async fn wait_for_socket(socket: &Path, daemon: &mut tokio::process::Child) {
-    for _ in 0..600 {
-        if socket.exists() {
-            return;
-        }
-        if let Some(status) = daemon.try_wait().unwrap() {
-            panic!("the daemon exited before serving: {status:?}");
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("the daemon socket never appeared");
-}
-
 #[tokio::test]
 #[ignore = "requires the local docker daemon and claude credentials"]
 async fn milestone_via_wire() {
     build_test_image().await;
     let (state, _profile_dir) = seed_state(&LiveEngine::claude()).await;
-    std::fs::write(
-        state.path().join("config.toml"),
-        format!("[sandbox]\nimage = \"{TEST_TAG}\"\n"),
-    )
-    .unwrap();
+    let mut daemon = spawn_daemon(state.path()).await;
     let socket = state.path().join("ctx.sock");
-    let mut daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_ctx"))
-        .arg("serve")
-        .arg("--socket")
-        .arg(&socket)
-        .arg("--state-dir")
-        .arg(state.path())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    wait_for_socket(&socket, &mut daemon).await;
 
     let demo = Demo::claude();
     let mut client = connect(&socket).await;
@@ -812,27 +700,13 @@ async fn milestone_via_wire() {
     .catch_unwind()
     .await;
 
-    let cleanup = shutdown_daemon(&socket, &sid).await;
-    let exited = tokio::time::timeout(Duration::from_mins(1), daemon.wait()).await;
-    if exited.is_err() {
-        let _ = daemon.start_kill();
-        let _ = daemon.wait().await;
-    }
-    if let Err(reason) = &cleanup {
-        eprintln!("daemon cleanup failed ({reason}); destroying the sandbox directly");
-        destroy_leftover_sandboxes(state.path(), &sid).await;
-    }
-    if let Err(panic) = outcome {
-        std::panic::resume_unwind(panic);
-    }
-    cleanup.expect("the daemon should kill the session and shut down");
-    let status = exited
-        .expect("the daemon should exit after shutdown")
-        .unwrap();
-    assert!(
-        status.success(),
-        "the daemon should exit cleanly: {status:?}"
-    );
+    teardown(
+        state.path(),
+        &mut daemon,
+        std::slice::from_ref(&sid),
+        outcome,
+    )
+    .await;
 }
 
 const CROSS_LINE: &str = "codex-crossed-over";

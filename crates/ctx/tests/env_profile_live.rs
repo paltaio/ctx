@@ -31,18 +31,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
-use std::time::Duration;
 
 use ctx::profiles::ProfileKind;
-use ctx::sandbox::{DeploymentScope, DockerDriver, SESSION_LABEL, STATE_DIR_LABEL, SandboxDriver};
-use ctx::wire::{
-    EngineStatus, Event, Frame, FrameCodec, Hello, ProfileCreate, ProfileSetEnv, ReqFrame, Request,
-    ResFrame, SessionCreate, SessionKill, SessionState, Shutdown,
-};
-use futures_util::{FutureExt, SinkExt, StreamExt};
+use ctx::wire::{EngineStatus, ProfileCreate, ProfileSetEnv, Request, SessionCreate};
+use futures_util::FutureExt;
 use serde_json::{Value, json};
-use tokio::net::UnixStream;
-use tokio_util::codec::Framed;
 
 #[path = "common/credentials.rs"]
 mod common_credentials;
@@ -56,6 +49,8 @@ mod common_image;
     reason = "this binary uses only the image builder and engine descriptors"
 )]
 mod common_live;
+#[path = "common/rig.rs"]
+mod common_rig;
 #[path = "common/sandbox.rs"]
 #[expect(dead_code, reason = "this binary creates no sandboxes of its own")]
 mod common_sandbox;
@@ -65,12 +60,12 @@ mod common_shim;
 #[path = "common/wire.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_wire;
-use common_image::{TEST_TAG, seed_engine_cache};
+use common_image::seed_engine_cache;
 use common_live::{LiveEngine, build_test_image};
-use common_wire::{connect, send_req};
-
-/// How long one stage may take; each is at most one cheap-model turn.
-const STAGE_WAIT: Duration = Duration::from_mins(5);
+use common_rig::{
+    Client, collect_json_lines, hello, request, result_text, spawn_daemon, teardown, wait_completed,
+};
+use common_wire::connect;
 
 /// The env-kind profile every test creates over the wire.
 const PROFILE: &str = "proxy";
@@ -88,143 +83,13 @@ fn proxy_key() -> String {
     std::env::var("CTX_LIVE_PROXY_KEY").expect("CTX_LIVE_PROXY_KEY must carry the proxy API key")
 }
 
-type Client = common_wire::Client<UnixStream>;
-
-/// One request on a quiet connection: the next frame is its response.
-async fn request(client: &mut Client, id: &str, req: &Request) -> ResFrame {
-    send_req(client, id, req).await;
-    let res = common_wire::next_res(client, STAGE_WAIT).await;
-    assert_eq!(res.id, id);
-    res
-}
-
-/// Reads event frames until the predicate holds over everything seen;
-/// panics past the stage deadline.
-async fn expect_events(
-    client: &mut Client,
-    what: &str,
-    pred: impl Fn(&[Event]) -> bool,
-) -> Vec<Event> {
-    let deadline = tokio::time::Instant::now() + STAGE_WAIT;
-    let mut seen = Vec::new();
-    loop {
-        if pred(&seen) {
-            return seen;
-        }
-        let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
-            panic!("timed out waiting for {what}; seen: {seen:#?}");
-        };
-        let frame = tokio::time::timeout(remaining, common_wire::next_frame(client, STAGE_WAIT))
-            .await
-            .unwrap_or_else(|_| panic!("timed out waiting for {what}; seen: {seen:#?}"));
-        match frame {
-            Frame::Event(event) => seen.push(Event::decode(&event.r#type, &event.data).unwrap()),
-            other => panic!("expected an event frame, got {other:?}"),
-        }
-    }
-}
-
-async fn wait_for_socket(socket: &Path, daemon: &mut tokio::process::Child) {
-    for _ in 0..600 {
-        if socket.exists() {
-            return;
-        }
-        if let Some(status) = daemon.try_wait().unwrap() {
-            panic!("the daemon exited before serving: {status:?}");
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("the daemon socket never appeared");
-}
-
-/// Best-effort cleanup on a fresh connection: destroy the session's
-/// sandbox, then stop the daemon.
-async fn shutdown_daemon(socket: &Path, sid: &str) -> Result<(), String> {
-    let stream = UnixStream::connect(socket)
-        .await
-        .map_err(|e| format!("cannot connect for cleanup: {e}"))?;
-    let mut client = Framed::new(stream, FrameCodec);
-    let steps = [
-        ("h", Request::Hello(Hello { proto: vec![2] })),
-        (
-            "kill",
-            Request::SessionKill(SessionKill {
-                session: sid.to_owned(),
-            }),
-        ),
-        ("bye", Request::Shutdown(Shutdown {})),
-    ];
-    for (id, req) in steps {
-        let frame = Frame::Req(ReqFrame::new(id, &req).map_err(|e| format!("encode failed: {e}"))?);
-        client
-            .send(&frame)
-            .await
-            .map_err(|e| format!("send failed: {e}"))?;
-        loop {
-            let item = tokio::time::timeout(Duration::from_mins(1), client.next())
-                .await
-                .map_err(|_| format!("timed out on cleanup {id}"))?
-                .ok_or_else(|| format!("connection closed on cleanup {id}"))?
-                .map_err(|e| format!("cleanup transport failed: {e}"))?
-                .map_err(|e| format!("cleanup frame failed: {e}"))?;
-            match item {
-                Frame::Res(res) if res.id == id => {
-                    if !res.ok {
-                        return Err(format!("cleanup {id} refused: {res:?}"));
-                    }
-                    break;
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Destroys any container of this state dir's deployment still carrying
-/// the session label, for when the daemon could not be asked to clean
-/// up.
-async fn destroy_leftover_sandboxes(state_dir: &Path, sid: &str) {
-    let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
-    let digest = DeploymentScope::resolve(state_dir).digest;
-    let leftover = driver
-        .list(&[
-            format!("{SESSION_LABEL}={sid}"),
-            format!("{STATE_DIR_LABEL}={digest}"),
-        ])
-        .await
-        .expect("the labeled containers should list");
-    for info in leftover {
-        eprintln!("destroying leaked sandbox {}", info.id.as_str());
-        driver
-            .destroy(&info.id)
-            .await
-            .expect("the sandbox should be destroyed");
-    }
-}
-
 /// Boots `ctx serve` on a fresh state dir seeded with the engine's
 /// pinned binary and the test image tag.
 async fn start_daemon(engine: &LiveEngine) -> (tempfile::TempDir, tokio::process::Child) {
     build_test_image().await;
     let state = tempfile::tempdir().unwrap();
     seed_engine_cache(state.path(), engine.id, engine.pin).await;
-    fs::write(
-        state.path().join("config.toml"),
-        format!("[sandbox]\nimage = \"{TEST_TAG}\"\n"),
-    )
-    .unwrap();
-    let socket = state.path().join("ctx.sock");
-    let mut daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_ctx"))
-        .arg("serve")
-        .arg("--socket")
-        .arg(&socket)
-        .arg("--state-dir")
-        .arg(state.path())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    wait_for_socket(&socket, &mut daemon).await;
+    let daemon = spawn_daemon(state.path()).await;
     (state, daemon)
 }
 
@@ -288,7 +153,7 @@ async fn env_profile_turn(
     let (state, mut daemon) = start_daemon(engine).await;
     let socket = state.path().join("ctx.sock");
     let mut client = connect(&socket).await;
-    common_wire::hello(&mut client, STAGE_WAIT).await;
+    hello(&mut client).await;
     create_env_profile(&mut client, engine.id, env).await;
 
     let res = request(
@@ -309,19 +174,8 @@ async fn env_profile_turn(
     eprintln!("live env-profile session {sid} created on {}", engine.id);
 
     let outcome = AssertUnwindSafe(async {
-        let events = expect_events(&mut client, "the completed turn", |events| {
-            events
-                .iter()
-                .any(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed))
-        })
-        .await;
-        let answer = events
-            .iter()
-            .find_map(|e| match e {
-                Event::SessionResult(r) => Some(r.text.clone()),
-                _ => None,
-            })
-            .expect("the completed session leaves a session.result");
+        let events = wait_completed(&mut client, &sid).await;
+        let answer = result_text(&events);
         assert!(
             answer.to_lowercase().contains("ok"),
             "the proxied turn answers the prompt: {answer:?}"
@@ -334,52 +188,14 @@ async fn env_profile_turn(
     .catch_unwind()
     .await;
 
-    let cleanup = shutdown_daemon(&socket, &sid).await;
-    let exited = tokio::time::timeout(Duration::from_mins(1), daemon.wait()).await;
-    if exited.is_err() {
-        let _ = daemon.start_kill();
-        let _ = daemon.wait().await;
-    }
-    if let Err(reason) = &cleanup {
-        eprintln!("daemon cleanup failed ({reason}); destroying the sandbox directly");
-        destroy_leftover_sandboxes(state.path(), &sid).await;
-    }
-    if let Err(panic) = outcome {
-        std::panic::resume_unwind(panic);
-    }
-    cleanup.expect("the daemon should kill the session and shut down");
-    let status = exited
-        .expect("the daemon should exit after shutdown")
-        .unwrap();
-    assert!(
-        status.success(),
-        "the daemon should exit cleanly: {status:?}"
-    );
+    teardown(
+        state.path(),
+        &mut daemon,
+        std::slice::from_ref(&sid),
+        outcome,
+    )
+    .await;
     (state, sid)
-}
-
-/// Every line of every file under a directory tree whose name carries
-/// the needle, parsed as JSON.
-fn collect_json_lines(dir: &Path, needle: &str, into: &mut Vec<Value>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_json_lines(&path, needle, into);
-        } else if path
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().contains(needle))
-        {
-            into.extend(
-                fs::read_to_string(&path)
-                    .unwrap()
-                    .lines()
-                    .filter_map(|line| serde_json::from_str::<Value>(line).ok()),
-            );
-        }
-    }
 }
 
 /// Whether any file under the tree carries the exact name.
