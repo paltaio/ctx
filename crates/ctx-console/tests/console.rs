@@ -8,7 +8,7 @@
     reason = "tests unwrap and panic on failure"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -59,7 +59,8 @@ fn console(web_dir: &Path) -> Console {
         Arc::clone(&store) as Arc<dyn Store>,
         state.path().to_owned(),
     );
-    let app = ctx_console::router(server, login, workspaces, web_dir);
+    let kits = ctx_console::Kits::new(state.path().to_owned(), BTreeSet::new());
+    let app = ctx_console::router(server, login, workspaces, kits, web_dir);
     Console {
         state,
         home,
@@ -163,10 +164,12 @@ async fn import_prefers_claude_config_dir() {
     };
     let store = store as Arc<dyn Store>;
     let workspaces = ctx_console::Workspaces::new(Arc::clone(&store), state.path().to_owned());
+    let kits = ctx_console::Kits::new(state.path().to_owned(), BTreeSet::new());
     let app = ctx_console::router(
         Server::new(store),
         login,
         workspaces,
+        kits,
         &missing.path().join("dist"),
     );
 
@@ -771,6 +774,300 @@ async fn an_uploads_symlink_cannot_redirect_writes() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+}
+
+async fn post_kit(app: &Router, body: &Value) -> Value {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/kits")
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(body).unwrap()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// The names of the entries under the state directory's `kits/`.
+fn kits_entries(state_dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(state_dir.join("kits")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn kit_create_validates_the_name_before_touching_the_filesystem() {
+    let missing = TempDir::new().unwrap();
+    let console = console(&missing.path().join("dist"));
+    for name in ["", "../evil", "a/b", "dot.name", ".stage-x", "sp ace"] {
+        let out = post_kit(&console.app, &serde_json::json!({ "name": name })).await;
+        assert_eq!(out["ok"], false, "{name:?}");
+        assert!(
+            out["error"].as_str().unwrap().contains("invalid name"),
+            "unexpected error for {name:?}: {out}"
+        );
+    }
+    assert!(
+        !console.state_dir().join("kits").exists(),
+        "a rejected name must not create the kits root"
+    );
+}
+
+#[tokio::test]
+async fn kit_create_publishes_an_atomically_renamed_valid_kit() {
+    let missing = TempDir::new().unwrap();
+    let console = console(&missing.path().join("dist"));
+    let body = serde_json::json!({
+        "name": "research",
+        "prologue": "extra prologue",
+        "env": { "KIT_FLAG": "on" },
+        "skills": [{
+            "name": "docs",
+            "engines": ["claude"],
+            "files": [
+                { "path": "SKILL.md", "content": "# docs skill" },
+                { "path": "ref/notes.md", "content": "notes" }
+            ]
+        }],
+        "mcp": [{
+            "name": "context7",
+            "transport": "http",
+            "url": "https://mcp.example.com/mcp",
+            "headers": { "Authorization": "Bearer kit-header-secret" },
+            "egress": ["mcp.example.com"]
+        }]
+    });
+    let out = post_kit(&console.app, &body).await;
+    assert_eq!(out["ok"], true, "create failed: {out}");
+
+    let dir = console.state_dir().join("kits/research");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("skills/docs/SKILL.md")).unwrap(),
+        "# docs skill"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("skills/docs/ref/notes.md")).unwrap(),
+        "notes"
+    );
+    assert!(dir.join("memory").is_dir());
+    assert_eq!(
+        kits_entries(console.state_dir()),
+        ["research"],
+        "no stage leftovers"
+    );
+
+    // The published directory resolves through the same validator the
+    // daemon runs at session create.
+    let resolved = ctx::kits::resolve(console.state_dir(), "research", &BTreeSet::new()).unwrap();
+    assert_eq!(
+        resolved.manifest.kit.prologue.as_deref(),
+        Some("extra prologue")
+    );
+    assert_eq!(resolved.manifest.env["KIT_FLAG"], "on");
+    assert_eq!(resolved.manifest.skills.len(), 1);
+    assert_eq!(
+        resolved.manifest.mcp[0].headers["Authorization"],
+        "Bearer kit-header-secret"
+    );
+}
+
+#[tokio::test]
+async fn kit_create_refuses_an_existing_kit_even_an_empty_broken_one() {
+    let missing = TempDir::new().unwrap();
+    let console = console(&missing.path().join("dist"));
+    let body = serde_json::json!({ "name": "twice" });
+    assert_eq!(post_kit(&console.app, &body).await["ok"], true);
+    let out = post_kit(&console.app, &body).await;
+    assert_eq!(out["ok"], false);
+    assert!(
+        out["error"].as_str().unwrap().contains("already exists"),
+        "unexpected error: {out}"
+    );
+
+    // An empty kit directory (a broken kit an operator created by hand)
+    // is a rename(2) target that would be silently replaced; the
+    // existence check must refuse it instead.
+    let empty = console.state_dir().join("kits/empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let out = post_kit(&console.app, &serde_json::json!({ "name": "empty" })).await;
+    assert_eq!(out["ok"], false);
+    assert!(out["error"].as_str().unwrap().contains("already exists"));
+    assert!(
+        std::fs::read_dir(&empty).unwrap().next().is_none(),
+        "the existing directory is untouched"
+    );
+}
+
+#[tokio::test]
+async fn kit_create_rejects_an_invalid_manifest_without_echoing_values() {
+    let missing = TempDir::new().unwrap();
+    let console = console(&missing.path().join("dist"));
+    // http transport forbids env; the value must not ride the error
+    let out = post_kit(
+        &console.app,
+        &serde_json::json!({
+            "name": "leaky",
+            "mcp": [{
+                "name": "srv",
+                "transport": "http",
+                "url": "https://example.com/mcp",
+                "env": { "TOKEN": "kit-env-secret" }
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(out["ok"], false);
+    let error = out["error"].as_str().unwrap();
+    assert!(
+        error.contains("env is stdio-only"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        !error.contains("kit-env-secret"),
+        "error echoes a value: {error}"
+    );
+
+    let out = post_kit(
+        &console.app,
+        &serde_json::json!({
+            "name": "badengine",
+            "skills": [{
+                "name": "s",
+                "engines": ["gemini"],
+                "files": [{ "path": "SKILL.md", "content": "x" }]
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(out["ok"], false);
+    assert!(out["error"].as_str().unwrap().contains("unknown engine"));
+
+    // Failed creates leave no kit directory and no stage behind.
+    assert_eq!(kits_entries(console.state_dir()), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn kit_create_rejects_a_wrong_typed_body_without_echoing_values() {
+    let missing = TempDir::new().unwrap();
+    let console = console(&missing.path().join("dist"));
+    // Wrong-typed fields whose values a serde deserialization error would
+    // quote back; the response must stay value-free.
+    let raw = br#"{"name":"k","skills":"kit-body-secret","env":{"TOKEN":5551234}}"#;
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/kits")
+        .header("content-type", "application/json")
+        .body(Body::from(raw.to_vec()))
+        .unwrap();
+    let response = console.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+        .await
+        .unwrap();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(
+        !text.contains("kit-body-secret") && !text.contains("5551234"),
+        "response echoes a body value: {text}"
+    );
+    let out: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(out["ok"], false);
+    assert_eq!(out["error"], "invalid request body");
+}
+
+#[tokio::test]
+async fn kit_create_rejects_escaping_skill_names_and_file_paths() {
+    let missing = TempDir::new().unwrap();
+    let console = console(&missing.path().join("dist"));
+    let out = post_kit(
+        &console.app,
+        &serde_json::json!({
+            "name": "esc",
+            "skills": [{ "name": "../up", "files": [{ "path": "SKILL.md", "content": "x" }] }]
+        }),
+    )
+    .await;
+    assert_eq!(out["ok"], false);
+    assert!(out["error"].as_str().unwrap().contains("skill name"));
+
+    for path in ["../../evil.md", "/etc/owned", "a/../b.md", ""] {
+        let out = post_kit(
+            &console.app,
+            &serde_json::json!({
+                "name": "esc",
+                "skills": [{ "name": "ok", "files": [{ "path": path, "content": "x" }] }]
+            }),
+        )
+        .await;
+        assert_eq!(out["ok"], false, "{path:?}");
+        assert!(
+            out["error"].as_str().unwrap().contains("invalid file path"),
+            "unexpected error for {path:?}: {out}"
+        );
+    }
+    assert_eq!(kits_entries(console.state_dir()), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn kit_create_stages_under_a_fresh_nonce_and_startup_sweeps_orphans() {
+    let missing = TempDir::new().unwrap();
+    let console = console(&missing.path().join("dist"));
+    // an orphan from a crashed create of the same name does not collide
+    let orphan = console.state_dir().join("kits/.stage-mine.deadbeef");
+    std::fs::create_dir_all(&orphan).unwrap();
+    let out = post_kit(&console.app, &serde_json::json!({ "name": "mine" })).await;
+    assert_eq!(out["ok"], true, "create failed: {out}");
+    assert_eq!(
+        kits_entries(console.state_dir()),
+        [".stage-mine.deadbeef", "mine"],
+        "the orphan is left for the startup sweep"
+    );
+
+    let kits = ctx_console::Kits::new(console.state_dir().to_owned(), BTreeSet::new());
+    assert_eq!(kits.sweep_stages(), 1);
+    assert_eq!(
+        kits_entries(console.state_dir()),
+        ["mine"],
+        "published kits survive the sweep"
+    );
+}
+
+/// The picker falls back to free-text entry when the daemon does not
+/// serve `kit.list`; the store-only bridge answers it unsupported.
+#[tokio::test]
+async fn the_store_only_bridge_answers_kit_list_unsupported() {
+    let missing = TempDir::new().unwrap();
+    let console = console(&missing.path().join("dist"));
+    let addr = serve(console.app.clone()).await;
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .unwrap();
+    let hello = wire::Request::Hello(wire::Hello { proto: vec![2] });
+    ws.send(request_line("h", &hello)).await.unwrap();
+    let Frame::Res(res) = next_frame(&mut ws).await else {
+        panic!("no hello response");
+    };
+    assert!(res.ok);
+
+    let list = wire::Request::KitList(wire::KitList {});
+    ws.send(request_line("k", &list)).await.unwrap();
+    match next_frame(&mut ws).await {
+        Frame::Res(res) => {
+            assert_eq!(res.id, "k");
+            assert!(!res.ok);
+            assert_eq!(res.error.unwrap().code, wire::ErrorCode::Unsupported);
+        }
+        other => panic!("unexpected frame {other:?}"),
+    }
+    ws.close(None).await.unwrap();
 }
 
 #[tokio::test]

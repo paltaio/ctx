@@ -3,7 +3,7 @@ import { fetchAccountQuota } from "../actions";
 import type { AccountQuota } from "../actions";
 import type { EngineId, QuotaWindow } from "../engines";
 import { engineMeta } from "../engines";
-import type { EgressPolicy, WireSessionState } from "../wire";
+import type { EgressPolicy, KitSurface, McpSurface, WireSessionState } from "../wire";
 import { fmtTokens } from "../format";
 
 const STATE_LABEL: Record<WireSessionState, string> = {
@@ -278,10 +278,28 @@ export function EgressChip({ policy }: { policy: EgressPolicy }) {
   );
 }
 
-// The kit named when the session was created, read-only. The manifest
-// is resolved and snapshotted server-side; the wire does not report it
-// back, so the chip shows the create request.
-export function KitChip({ name }: { name: string }) {
+// One MCP server's popover line: endpoint, egress, and key names, with
+// header and env values redacted to keys server-side.
+function McpLine({ server }: { server: McpSurface }) {
+  const endpoint = server.url ?? server.command;
+  const keyed: string[] = [];
+  if (server.egress?.length) keyed.push(`egress ${server.egress.join(", ")}`);
+  if (server.header_keys?.length) keyed.push(`headers ${server.header_keys.join(", ")}`);
+  if (server.env_keys?.length) keyed.push(`env ${server.env_keys.join(", ")}`);
+  return (
+    <div class="mono egress-entry">
+      {server.name} ({server.transport}
+      {endpoint ? ` ${endpoint}` : ""})
+      {keyed.length > 0 && <div class="kit-pop-detail">{keyed.join(" · ")}</div>}
+    </div>
+  );
+}
+
+// The kit a session runs under. With a surface (the session.kit event's
+// create-time snapshot) the popover lists its capabilities; without one
+// (sessions whose logs predate the event) only the name shows.
+export function KitChip({ name, surface }: { name: string; surface?: KitSurface }) {
+  const envKeys = surface?.env_keys ?? [];
   return (
     <span class="quota-chip-wrap">
       <span class="quota-chip" tabIndex={0} aria-label={`kit ${name}`}>
@@ -292,10 +310,60 @@ export function KitChip({ name }: { name: string }) {
         <div class="quota-pop-row">
           <span class="mono egress-entry">{name}</span>
         </div>
-        <p class="quota-pop-note">
-          As requested when the session was created. Its manifest was resolved then and
-          snapshotted into the session, so later edits to the kit directory do not apply.
-        </p>
+        {surface ? (
+          <>
+            {surface.skills.length > 0 && (
+              <div class="quota-pop-row">
+                <div class="quota-pop-head">
+                  <span class="quota-pop-label mono">skills</span>
+                </div>
+                {surface.skills.map((s) => (
+                  <div class="mono egress-entry" key={s.name}>
+                    {s.name}
+                    {s.engines ? ` (${s.engines.join(", ")})` : ""}
+                  </div>
+                ))}
+              </div>
+            )}
+            {surface.mcp.length > 0 && (
+              <div class="quota-pop-row">
+                <div class="quota-pop-head">
+                  <span class="quota-pop-label mono">mcp servers</span>
+                </div>
+                {surface.mcp.map((m) => (
+                  <McpLine server={m} key={m.name} />
+                ))}
+              </div>
+            )}
+            {envKeys.length > 0 && (
+              <div class="quota-pop-row">
+                <div class="quota-pop-head">
+                  <span class="quota-pop-label mono">env</span>
+                </div>
+                {envKeys.map((k) => (
+                  <div class="mono egress-entry" key={k}>
+                    {k}
+                  </div>
+                ))}
+              </div>
+            )}
+            <div class="quota-pop-row">
+              <div class="quota-pop-head">
+                <span class="quota-pop-label mono">memory</span>
+              </div>
+              <div class="egress-entry">persistent, shared by the kit's sessions</div>
+            </div>
+            <p class="quota-pop-note">
+              Resolved and snapshotted when the session was created; later edits to the kit
+              directory do not change what this session runs under.
+            </p>
+          </>
+        ) : (
+          <p class="quota-pop-note">
+            Named when the session was created; no capability snapshot is recorded for this
+            session.
+          </p>
+        )}
       </div>
     </span>
   );

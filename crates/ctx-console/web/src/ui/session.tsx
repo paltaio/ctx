@@ -34,12 +34,11 @@ function hasOpenQuestion(t: Timeline): boolean {
   return t.items.some((it) => it.kind === "question" && !it.answered);
 }
 
-// The effort an agent's binding shows: the last rebind event's value
-// once one has been reported (null there meaning the binding carries
-// none), the create-time pin before that.
-function effortShown(info: AgentInfo | undefined, createEffort?: string): string | undefined {
-  if (!info || info.effort === undefined) return createEffort;
-  return info.effort ?? undefined;
+// The effort an agent's binding shows: agent.started seeds it when a
+// create or spawn pin recorded one, rebind events keep it current
+// (null there meaning the binding carries none).
+function effortShown(info: AgentInfo | undefined): string | undefined {
+  return info?.effort ?? undefined;
 }
 
 function KillButton({ sid, disabled }: { sid: string; disabled: boolean }) {
@@ -230,16 +229,12 @@ function Composer({
   t,
   wsDown,
   namedProfiles,
-  createEffort,
 }: {
   sid: string;
   t: Timeline;
   wsDown: boolean;
   // engine -> account named at session creation (SessionSummary.profiles)
   namedProfiles?: Record<string, string>;
-  // the effort pinned at creation, known only to the creating page; a
-  // rebind event's binding supersedes it
-  createEffort?: string;
 }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
@@ -263,7 +258,7 @@ function Composer({
   const rootAgent = Object.values(t.agents).find((a) => a.depth === 0);
   const rootModel = rootAgent?.model ?? "";
   const rootEngine = rootAgent?.engine ?? "";
-  const rootEffort = effortShown(rootAgent, createEffort) ?? "";
+  const rootEffort = effortShown(rootAgent) ?? "";
   const rebind = () => {
     const m = model.trim();
     return m && m !== rootModel ? m : undefined;
@@ -691,7 +686,7 @@ export function SessionScreen({ s }: { s: AppState }) {
 
   const rootEntry = Object.entries(t.agents).find(([, a]) => a.depth === 0);
   const root = rootEntry?.[1];
-  const rootEffort = effortShown(root, s.sessionEfforts[sid]);
+  const rootEffort = effortShown(root);
   const live = rootEntry ? t.liveTurns[rootEntry[0]] : undefined;
   const hiddenLogs = t.items.filter(
     (it) => it.kind === "system" && it.isLog && it.sev === "dim",
@@ -718,7 +713,9 @@ export function SessionScreen({ s }: { s: AppState }) {
     ? s.profiles[engine].find((p) => p.name === current)?.kind === "env"
     : false;
   const egress = s.sessionEgress[sid];
-  const kit = s.sessionKits[sid];
+  // the create-time snapshot from the persisted session.kit event; the
+  // session.list row's name covers sessions whose logs predate it
+  const kitName = t.kit?.name ?? sess?.kit;
   const accountValue = pendingProfile ?? current;
   // a killed session is terminal; a lost socket cannot deliver the switch
   const accountLocked = s.wsStatus !== "open" || t.state === "killed";
@@ -774,7 +771,7 @@ export function SessionScreen({ s }: { s: AppState }) {
               )}
             </>
           )}
-          {kit && <KitChip name={kit} />}
+          {kitName && <KitChip name={kitName} surface={t.kit?.surface} />}
           {egress && <EgressChip policy={egress} />}
           {t.context && (
             <ContextGauge
@@ -879,7 +876,6 @@ export function SessionScreen({ s }: { s: AppState }) {
             t={t}
             wsDown={s.wsStatus !== "open"}
             namedProfiles={sess?.profiles}
-            createEffort={s.sessionEfforts[sid]}
           />
         </div>
         {filesOpen && (

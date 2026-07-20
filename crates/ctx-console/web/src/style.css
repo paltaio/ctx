@@ -1073,14 +1073,122 @@ code {
   width: 180px;
 }
 
-.field-effort,
-.field-kit {
+.field-effort {
   width: 140px;
+}
+
+.field-kit {
+  width: 240px;
 }
 
 select.input {
   height: 32px;
   cursor: pointer;
+}
+
+.kit-pick {
+  display: flex;
+  gap: 6px;
+}
+
+.kit-pick .input {
+  flex: 1;
+  min-width: 0;
+}
+
+.kit-pick .btn {
+  flex: none;
+}
+
+.kit-broken-note {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--warn);
+}
+
+/* kit builder dialog */
+
+.modal-kit {
+  width: 680px;
+  max-height: 88vh;
+  overflow-y: auto;
+}
+
+.kit-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.kit-section-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.kit-section-title {
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--text-muted);
+}
+
+.kit-item {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-2);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.kit-item-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.kit-item-row .input {
+  flex: 1;
+  min-width: 0;
+}
+
+.kit-item-row .kit-transport {
+  flex: none;
+  width: auto;
+  padding-right: 24px;
+}
+
+.kit-engines {
+  flex: none;
+  display: flex;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.kit-engines label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.kit-kv-rows {
+  max-height: none;
+}
+
+.kit-note {
+  font-size: 11px;
+  color: var(--text-faint);
+}
+
+.kit-pop-detail {
+  font-size: 10px;
+  color: var(--text-faint);
+  padding-left: 10px;
 }
 
 /* login dialog */

@@ -8,9 +8,13 @@ import type {
   EngineProfile,
   EventFrame,
   ImageStatus,
+  KitRow,
+  KitSurface,
+  McpSurface,
   ModelChoice,
   QuestionAnswers,
   SessionSummary,
+  SkillSurface,
   TaskPhase,
   WireSessionState,
 } from "./wire";
@@ -23,11 +27,11 @@ export interface AgentInfo {
   engine: string;
   // absent on native nodes the engine reported no model for
   model?: string;
-  // The reasoning effort of the agent's binding, as the last
-  // agent.model/agent.engine event reported it: a string when bound,
-  // null when that event carried none, undefined when no rebind has
-  // been reported (agent.started carries no effort, so a create-time
-  // pin never shows up here).
+  // The reasoning effort of the agent's binding: seeded by
+  // agent.started when a create or spawn pin recorded one, then kept
+  // current by agent.model/agent.engine (null when a rebind carried
+  // none). undefined means no event has reported one - the engine
+  // default, or an agent whose start predates effort recording.
   effort?: string | null;
   depth: number;
   parentId?: string;
@@ -278,6 +282,10 @@ export interface Timeline {
   liveTurns: Record<string, LiveTurn>;
   // account per engine, updated by the latest session.profile event
   profiles?: Record<string, string>;
+  // The kit surface snapshotted at create, from the persisted
+  // session.kit event; absent for kit-less sessions and for sessions
+  // whose logs predate the event (their name still rides session.list).
+  kit?: { name: string; surface: KitSurface };
 }
 
 export function emptyTimeline(sid: string): Timeline {
@@ -347,6 +355,41 @@ function parseTaskUsage(v: unknown): TaskUsage | undefined {
   return { tokens: num(u.tokens), toolUses: num(u.tool_uses), durationMs: num(u.duration_ms) };
 }
 
+function strArray(v: unknown): string[] {
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+}
+
+function parseKitSurface(v: unknown): KitSurface | undefined {
+  if (v === null || typeof v !== "object") return undefined;
+  const k = v as Record<string, unknown>;
+  const skills: SkillSurface[] = [];
+  for (const raw of Array.isArray(k.skills) ? (k.skills as unknown[]) : []) {
+    if (raw === null || typeof raw !== "object") continue;
+    const s = raw as Record<string, unknown>;
+    if (typeof s.name !== "string") continue;
+    skills.push({
+      name: s.name,
+      engines: Array.isArray(s.engines) ? strArray(s.engines) : undefined,
+    });
+  }
+  const mcp: McpSurface[] = [];
+  for (const raw of Array.isArray(k.mcp) ? (k.mcp as unknown[]) : []) {
+    if (raw === null || typeof raw !== "object") continue;
+    const m = raw as Record<string, unknown>;
+    if (typeof m.name !== "string") continue;
+    mcp.push({
+      name: m.name,
+      transport: m.transport === "stdio" ? "stdio" : "http",
+      url: typeof m.url === "string" ? m.url : undefined,
+      command: typeof m.command === "string" ? m.command : undefined,
+      egress: strArray(m.egress),
+      header_keys: strArray(m.header_keys),
+      env_keys: strArray(m.env_keys),
+    });
+  }
+  return { skills, mcp, env_keys: strArray(k.env_keys) };
+}
+
 function parseQuestions(v: unknown): QuestionSpec[] {
   if (!Array.isArray(v)) return [];
   const out: QuestionSpec[] = [];
@@ -376,10 +419,18 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
       });
       break;
     }
+    case "session.kit": {
+      // folded state only; the header chip renders it
+      const name = str(d.name);
+      const surface = parseKitSurface(d.kit);
+      if (name && surface) t.kit = { name, surface };
+      break;
+    }
     case "agent.started": {
       const info: AgentInfo = {
         engine: str(d.engine),
         model: d.model === undefined ? undefined : str(d.model),
+        effort: d.effort === undefined ? undefined : str(d.effort),
         depth: num(d.depth),
         parentId: d.parent_id === undefined ? undefined : str(d.parent_id),
         source: asAgentSource(str(d.source)),
@@ -971,13 +1022,10 @@ export interface AppState {
   // the egress policy each session was created with; the wire does not
   // report it back, so it is known only for sessions this page created
   sessionEgress: Record<string, EgressPolicy>;
-  // the kit each session was created with; the wire resolves the
-  // manifest server-side and never reports it back, so it is known
-  // only for sessions this page created
-  sessionKits: Record<string, string>;
-  // the effort each session was created with; agent.started carries no
-  // effort, so until a rebind event reports one this is the only source
-  sessionEfforts: Record<string, string>;
+  // kit.list rows for the session form's picker; undefined until
+  // fetched, null when the daemon does not serve kit.list and the form
+  // falls back to free-text entry
+  kits?: KitRow[] | null;
   // live model lists keyed by `engine/profile`, cached for the page's
   // lifetime; null remembers a failed fetch so the form stays free-text
   modelLists: Record<string, ModelChoice[] | null>;
@@ -997,8 +1045,6 @@ let state: AppState = {
   hostLogin: perEngine(() => false),
   sessions: [],
   sessionEgress: {},
-  sessionKits: {},
-  sessionEfforts: {},
   modelLists: {},
   createBusy: false,
   timelines: {},

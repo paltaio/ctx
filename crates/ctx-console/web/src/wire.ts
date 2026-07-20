@@ -91,6 +91,48 @@ export interface SessionSummary {
   pins?: Record<string, string>;
   // engine -> profile name from the session config
   profiles?: Record<string, string>;
+  // the kit named at create; absent for kit-less sessions
+  kit?: string;
+}
+
+// How an MCP server is reached.
+export type McpTransport = "stdio" | "http";
+
+// One skill on a kit's capability surface; `engines` absent means
+// every engine that supports skills.
+export interface SkillSurface {
+  name: string;
+  engines?: string[];
+}
+
+// One MCP server on the surface, redacted to its capability shape:
+// header and env values never ride the wire, only their key names.
+export interface McpSurface {
+  name: string;
+  transport: McpTransport;
+  // scheme, host, port, and path only; http only
+  url?: string;
+  // stdio only
+  command?: string;
+  egress?: string[];
+  header_keys?: string[];
+  env_keys?: string[];
+}
+
+// A kit's redacted capability surface, the shape `kit.list` rows and
+// the `session.kit` event both carry.
+export interface KitSurface {
+  skills: SkillSurface[];
+  mcp: McpSurface[];
+  env_keys?: string[];
+}
+
+// One `kit.list` row: exactly one of `kit` and `error` is present, and
+// broken kits are listed with their failure, not omitted.
+export interface KitRow {
+  name: string;
+  kit?: KitSurface;
+  error?: string;
 }
 
 export interface ImageStatus {

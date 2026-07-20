@@ -9,67 +9,18 @@ import {
   openSession,
   showAccounts,
 } from "../actions";
+import { egressEntries, egressListError } from "../egress";
 import type { EngineId } from "../engines";
 import { ENGINE_IDS, asEngineId, engineMeta } from "../engines";
 import type { AppState } from "../store";
 import type { EgressMode, SessionSummary } from "../wire";
 import { FINISHED_STATES, asEgressMode } from "../wire";
 import { Spinner, StateChip, Wordmark } from "./bits";
+import { KitDialog } from "./kits";
 
 // The select entry that swaps the model field to free-text entry; no
 // model id collides with it.
 const CUSTOM_MODEL = "__custom__";
-
-// Splits an egress field into entries; commas and whitespace both
-// separate.
-function egressEntries(raw: string): string[] {
-  return raw.split(/[\s,]+/).filter(Boolean);
-}
-
-// Checks one egress entry against the wire grammar: a bare host,
-// `*.host`, either with `:port`, a bracketed IPv6 with an optional
-// port, or a bare `*` in the allow list only. Anything subtler is the
-// server's call and surfaces as its `invalid` error.
-function egressEntryError(entry: string, list: "allow" | "deny"): string | undefined {
-  if (entry === "*") {
-    return list === "deny" ? '"*" is not a valid deny entry.' : undefined;
-  }
-  if (entry.includes("://") || entry.includes("/")) {
-    return `"${entry}" must be a bare host, not a URL.`;
-  }
-  let host = entry;
-  if (host.startsWith("*.")) host = host.slice(2);
-  if (host.includes("*")) {
-    return `"${entry}" may use a wildcard only as a leading "*." label.`;
-  }
-  if (!host) return `"${entry}" is missing a host.`;
-  let port: string | undefined;
-  if (host.startsWith("[")) {
-    const end = host.indexOf("]");
-    if (end < 0) return `"${entry}" has an unclosed "[".`;
-    const rest = host.slice(end + 1);
-    if (rest.startsWith(":")) port = rest.slice(1);
-    else if (rest) return `"${entry}" has text after the "]".`;
-  } else if (host.split(":").length === 2) {
-    // exactly one colon is host:port; more is a bare IPv6 literal
-    const at = host.indexOf(":");
-    if (at === 0) return `"${entry}" is missing a host.`;
-    port = host.slice(at + 1);
-  }
-  if (port !== undefined && (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535)) {
-    return `"${entry}" needs a port between 1 and 65535.`;
-  }
-  return undefined;
-}
-
-// The first invalid entry's message, or undefined when all pass.
-function egressListError(raw: string, list: "allow" | "deny"): string | undefined {
-  for (const entry of egressEntries(raw)) {
-    const err = egressEntryError(entry, list);
-    if (err) return err;
-  }
-  return undefined;
-}
 
 function SessionRow({ sess }: { sess: SessionSummary }) {
   const pins = Object.entries(sess.pins ?? {});
@@ -81,6 +32,11 @@ function SessionRow({ sess }: { sess: SessionSummary }) {
         </span>
         <StateChip state={sess.state} />
         <span class="sess-meta">{sess.engine}</span>
+        {sess.kit && (
+          <span class="mono pin-chip" title="kit">
+            {sess.kit}
+          </span>
+        )}
         {pins.map(([engine, profile]) => (
           <span class="mono pin-chip" key={engine} title={`${engine} account`}>
             {profile}
@@ -119,6 +75,21 @@ export function SessionsScreen({ s }: { s: AppState }) {
   const [denyError, setDenyError] = useState<string | undefined>(undefined);
 
   const [customModel, setCustomModel] = useState(false);
+  const [kitDialog, setKitDialog] = useState(false);
+
+  // kit rows from kit.list; null means the daemon does not serve it
+  // and the field stays free-text
+  const kitRows = s.kits;
+  const brokenKits = Array.isArray(kitRows)
+    ? kitRows.filter((k): k is { name: string; error: string } => k.error !== undefined)
+    : [];
+  // When rows arrive and the field swaps from free text to the select, a
+  // typed name matching no row would display "(none)" yet still submit.
+  useEffect(() => {
+    if (Array.isArray(kitRows) && kit !== "" && !kitRows.some((k) => k.name === kit)) {
+      setKit("");
+    }
+  }, [kitRows]);
 
   const authed = s.profiles[engine].filter((p) => p.status === "authenticated");
   const expired = s.profiles[engine].filter((p) => p.status === "expired");
@@ -367,14 +338,50 @@ export function SessionsScreen({ s }: { s: AppState }) {
               </div>
               <div class="field field-kit">
                 <label for="new-kit">Kit (optional)</label>
-                <input
-                  id="new-kit"
-                  class="input mono"
-                  placeholder="kit name"
-                  title="the kit whose manifest the session resolves at create; an unknown name fails the create"
-                  value={kit}
-                  onInput={(e) => setKit((e.target as HTMLInputElement).value)}
-                />
+                <div class="kit-pick">
+                  {Array.isArray(kitRows) ? (
+                    <select
+                      id="new-kit"
+                      class="input mono"
+                      title="the kit whose manifest the session resolves and snapshots at create"
+                      value={kit}
+                      onChange={(e) => setKit((e.target as HTMLSelectElement).value)}
+                    >
+                      <option value="">(none)</option>
+                      {kitRows.map((k) => (
+                        <option
+                          value={k.name}
+                          key={k.name}
+                          disabled={k.error !== undefined}
+                          title={k.error}
+                        >
+                          {k.error !== undefined ? `${k.name} (broken)` : k.name}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      id="new-kit"
+                      class="input mono"
+                      placeholder="kit name"
+                      title="the kit whose manifest the session resolves at create; an unknown name fails the create"
+                      value={kit}
+                      onInput={(e) => setKit((e.target as HTMLInputElement).value)}
+                    />
+                  )}
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    onClick={() => setKitDialog(true)}
+                  >
+                    New kit
+                  </button>
+                </div>
+                {brokenKits.map((k) => (
+                  <p class="kit-broken-note" key={k.name}>
+                    <span class="mono">{k.name}</span>: {k.error}
+                  </p>
+                ))}
               </div>
               <div class="field field-grow">
                 <label for="new-workspace">Workspace (absolute path, optional)</label>
@@ -497,6 +504,15 @@ export function SessionsScreen({ s }: { s: AppState }) {
           </form>
         </section>
       </main>
+      {kitDialog && (
+        <KitDialog
+          onClose={() => setKitDialog(false)}
+          onCreated={(name) => {
+            setKit(name);
+            setKitDialog(false);
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -17,7 +17,9 @@ import type {
   EventFrame,
   FileListing,
   ImageStatus,
+  KitRow,
   LoginStatus,
+  McpTransport,
   ProfileSummary,
   QuestionAnswers,
   SessionInterruptData,
@@ -481,12 +483,79 @@ export async function runImageAction(kind: "build" | "fetch"): Promise<void> {
 }
 
 export async function loadSessions(): Promise<void> {
+  void loadKits();
   try {
     const r = await req<{ sessions: SessionSummary[] }>("session.list", {});
     patch({ sessions: r.sessions, sessionsError: undefined, screen: "sessions" });
   } catch (err) {
     patch({ sessionsError: message(err), screen: "sessions" });
   }
+}
+
+// Loads the kit rows for the session form's picker.
+export async function loadKits(): Promise<void> {
+  try {
+    const r = await req<{ kits: KitRow[] }>("kit.list", {});
+    patch({ kits: r.kits });
+  } catch {
+    // a daemon without kit.list answers unsupported; the form falls
+    // back to free-text entry
+    patch({ kits: null });
+  }
+}
+
+// One skill in a kit creation request: its manifest entry plus the
+// files to write under skills/<name>/.
+export interface KitSkillDraft {
+  name: string;
+  engines?: string[];
+  files: { path: string; content: string }[];
+}
+
+// One MCP server in a kit creation request; only the fields of its
+// transport are sent.
+export interface KitMcpDraft {
+  name: string;
+  transport: McpTransport;
+  url?: string;
+  headers?: Record<string, string>;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  egress?: string[];
+}
+
+export interface KitDraft {
+  name: string;
+  prologue?: string;
+  env?: Record<string, string>;
+  skills?: KitSkillDraft[];
+  mcp?: KitMcpDraft[];
+}
+
+// Creates a kit server-side; resolves to an error message, or
+// undefined on success after the picker rows have refreshed.
+export async function createKit(draft: KitDraft): Promise<string | undefined> {
+  let ok = false;
+  let error: string | undefined;
+  try {
+    const res = await fetch("/api/kits", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(draft),
+    });
+    const raw: unknown = await res.json().catch(() => undefined);
+    if (raw && typeof raw === "object") {
+      ok = (raw as { ok?: unknown }).ok === true;
+      const e = (raw as { error?: unknown }).error;
+      if (typeof e === "string") error = e;
+    }
+    if (!res.ok || !ok) return error ?? `create returned ${res.status}`;
+  } catch (err) {
+    return message(err);
+  }
+  await loadKits();
+  return undefined;
 }
 
 export async function createSession(form: {
@@ -530,8 +599,6 @@ export async function createSession(form: {
       ...s,
       createBusy: false,
       sessionEgress: { ...s.sessionEgress, [r.session]: egress },
-      sessionKits: kit ? { ...s.sessionKits, [r.session]: kit } : s.sessionKits,
-      sessionEfforts: effort ? { ...s.sessionEfforts, [r.session]: effort } : s.sessionEfforts,
     }));
     // the session screen reads the new session's summary (engine, named
     // profiles) from state.sessions, so refresh the list before opening;
