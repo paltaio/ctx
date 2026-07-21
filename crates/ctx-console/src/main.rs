@@ -5,9 +5,7 @@ use std::process::ExitCode;
 
 use ctx::Ctx;
 use ctx::config::Config;
-use ctx::server::Server;
 use ctx::wire::error_chain;
-use ctx_console::{Kits, LoginPaths, Workspaces};
 
 const USAGE: &str = "usage: ctx-console [--config PATH] [--listen ADDR] [--web-dir DIR] \
 [--no-keepalive] [--keepalive-interval SECS]";
@@ -140,24 +138,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!(interval_s = args.keepalive_interval, "keepalive enabled");
         ctx_console::keepalive::spawn(ctx.clone(), state_dir.clone(), interval);
     }
-    let server = Server::with_core(&ctx);
     let web_dir = args
         .web_dir
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("web/dist"));
-    let workspaces = Workspaces::new(ctx.store(), state_dir.clone());
-    let kits = Kits::new(state_dir.clone(), ctx.manager().registered_engines());
-    let sweeper = kits.clone();
-    let swept = tokio::task::spawn_blocking(move || sweeper.sweep_stages()).await?;
-    if swept > 0 {
-        tracing::info!(swept, "removed orphaned kit stage directories");
-    }
-    let app = ctx_console::router(
-        server,
-        LoginPaths::from_env(state_dir),
-        workspaces,
-        kits,
-        &web_dir,
-    );
+    let app = ctx_console::router(&web_dir);
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     tracing::info!(addr = %listener.local_addr()?, "ctx-console listening");
     axum::serve(listener, app).await?;

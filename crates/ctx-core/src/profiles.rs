@@ -32,7 +32,7 @@ const PROFILES_DIR: &str = "profiles";
 const ENV_FILE_SUFFIX: &str = ".env.json";
 
 /// Where the session workspace mounts in the sandbox.
-const WORKSPACE_MOUNT: &str = "/workspace";
+pub const WORKSPACE_MOUNT: &str = "/workspace";
 
 /// Where the session run directory (sockets) mounts in the sandbox.
 const SOCK_MOUNT: &str = "/ctx/sock";

@@ -42,6 +42,8 @@ wire_enum! {
         "profile.list" => ProfileList(ProfileList),
         "profile.delete" => ProfileDelete(ProfileDelete),
         "kit.list" => KitList(KitList),
+        "fs.list" => FsList(FsList),
+        "fs.read" => FsRead(FsRead),
         "account.list" => AccountList(AccountList),
         "account.assign" => AccountAssign(AccountAssign),
         "account.login" => AccountLogin(AccountLogin),
@@ -434,6 +436,31 @@ pub struct ProfileDelete {
 /// Lists the kits under the state directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KitList {}
+
+/// Lists one directory level of a session's workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsList {
+    pub session: String,
+    /// Workspace-relative directory; absent means the workspace root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// Reads one window of a workspace file's bytes; a download is repeated
+/// windows until `eof`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsRead {
+    pub session: String,
+    /// Workspace-relative file path.
+    pub path: String,
+    /// Byte offset the window starts at; absent means the start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    /// Window length in bytes, pre-encoding; absent means 262144, and
+    /// values above 1048576 are clamped to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub len: Option<u64>,
+}
 
 /// Lists accounts and profile bindings visible to the caller.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

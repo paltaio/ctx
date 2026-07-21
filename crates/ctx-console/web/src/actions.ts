@@ -15,11 +15,9 @@ import type {
   EngineStatus,
   EngineUsage,
   EventFrame,
-  FileListing,
+  FileEntry,
   ImageStatus,
   KitRow,
-  LoginStatus,
-  McpTransport,
   ProfileSummary,
   QuestionAnswers,
   SessionInterruptData,
@@ -30,25 +28,39 @@ import { WireClient } from "./ws";
 
 let client: WireClient | null = null;
 
-async function getJson<T>(url: string): Promise<T> {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`${url} returned ${res.status}`);
-  return (await res.json()) as T;
-}
-
-async function postJson<T>(url: string): Promise<T> {
-  const res = await fetch(url, { method: "POST" });
-  if (!res.ok) throw new Error(`${url} returned ${res.status}`);
-  return (await res.json()) as T;
-}
-
 export function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+// The daemon WebSocket listener the connect form prefills: the page's
+// host on the listener's default port.
+export function defaultWsUrl(): string {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  return `${proto}://${location.hostname}:7433/ws`;
+}
+
+const WS_URL_KEY = "ctx-console.ws-url";
+
+// The last server address used, for the connect form's prefill. The
+// address is stored; the key never is.
+export function storedWsUrl(): string {
+  try {
+    return localStorage.getItem(WS_URL_KEY) ?? defaultWsUrl();
+  } catch {
+    return defaultWsUrl();
+  }
+}
+
+function rememberWsUrl(url: string): void {
+  try {
+    localStorage.setItem(WS_URL_KEY, url);
+  } catch {
+    /* the address just won't prefill next time */
+  }
+}
+
 export function boot(): void {
-  patch({ screen: "boot", bootError: undefined });
-  connect();
+  patch({ screen: "connect", connectError: undefined });
 }
 
 function onWireEvent(ev: EventFrame): void {
@@ -62,10 +74,13 @@ function onWireEvent(ev: EventFrame): void {
   }
 }
 
-function connect(): void {
-  if (client) return;
-  patch({ wsStatus: "connecting" });
-  client = new WireClient({
+// Dials the daemon's WebSocket listener. The key is handed to the wire
+// client and held in memory for the tab's life; a refresh re-prompts.
+export function connect(url: string, key: string): void {
+  client?.stop();
+  rememberWsUrl(url);
+  patch({ screen: "boot", connectError: undefined, wsStatus: "connecting" });
+  client = new WireClient(url, key, {
     onEvent: onWireEvent,
     onReady: () => {
       patch({ wsStatus: "open" });
@@ -86,6 +101,10 @@ function connect(): void {
             }
           : s,
       );
+    },
+    onFail: (failure) => {
+      client = null;
+      patch({ screen: "connect", connectError: failure, wsStatus: "idle" });
     },
   });
   client.start();
@@ -154,26 +173,12 @@ async function fetchAllProfiles(): Promise<{
   return { profiles, error };
 }
 
-async function refreshHostLogin(): Promise<void> {
-  try {
-    const login = await getJson<LoginStatus>("/api/login");
-    patch({
-      hostLogin: perEngine((id) =>
-        login.engines.some((e) => e.engine === id && e.host_login_available),
-      ),
-    });
-  } catch {
-    /* host import stays hidden when the probe fails */
-  }
-}
-
 async function afterHello(): Promise<void> {
   const s = getState();
   if (s.active) {
     await attach(s.active);
     return;
   }
-  void refreshHostLogin();
   const { profiles, error } = await fetchAllProfiles();
   applyProfiles(profiles);
   // a failed engine surfaces on the accounts screen; routing continues
@@ -204,7 +209,6 @@ async function afterHello(): Promise<void> {
 }
 
 export async function refreshAccounts(): Promise<void> {
-  void refreshHostLogin();
   const { profiles, error } = await fetchAllProfiles();
   applyProfiles(profiles);
   patch({ accountsError: error });
@@ -293,23 +297,6 @@ async function accountOp(
   }
   patch({ accountBusy: undefined });
   await refreshAccounts();
-}
-
-export function importProfileLogin(engine: EngineId, name: string): Promise<void> {
-  return accountOp(engine, name, async () => {
-    const r = await postJson<{ ok: boolean; error?: string }>(
-      `/api/login/import?engine=${encodeURIComponent(engine)}&profile=${encodeURIComponent(name)}`,
-    );
-    if (!r.ok) throw new Error(r.error ?? "import failed");
-  });
-}
-
-export function logoutProfile(engine: EngineId, name: string): Promise<void> {
-  return accountOp(engine, name, async () => {
-    await postJson<{ ok: boolean }>(
-      `/api/logout?engine=${encodeURIComponent(engine)}&profile=${encodeURIComponent(name)}`,
-    );
-  });
 }
 
 export function removeProfile(engine: EngineId, name: string): Promise<void> {
@@ -504,60 +491,6 @@ export async function loadKits(): Promise<void> {
   }
 }
 
-// One skill in a kit creation request: its manifest entry plus the
-// files to write under skills/<name>/.
-export interface KitSkillDraft {
-  name: string;
-  engines?: string[];
-  files: { path: string; content: string }[];
-}
-
-// One MCP server in a kit creation request; only the fields of its
-// transport are sent.
-export interface KitMcpDraft {
-  name: string;
-  transport: McpTransport;
-  url?: string;
-  headers?: Record<string, string>;
-  command?: string;
-  args?: string[];
-  env?: Record<string, string>;
-  egress?: string[];
-}
-
-export interface KitDraft {
-  name: string;
-  prologue?: string;
-  env?: Record<string, string>;
-  skills?: KitSkillDraft[];
-  mcp?: KitMcpDraft[];
-}
-
-// Creates a kit server-side; resolves to an error message, or
-// undefined on success after the picker rows have refreshed.
-export async function createKit(draft: KitDraft): Promise<string | undefined> {
-  let ok = false;
-  let error: string | undefined;
-  try {
-    const res = await fetch("/api/kits", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(draft),
-    });
-    const raw: unknown = await res.json().catch(() => undefined);
-    if (raw && typeof raw === "object") {
-      ok = (raw as { ok?: unknown }).ok === true;
-      const e = (raw as { error?: unknown }).error;
-      if (typeof e === "string") error = e;
-    }
-    if (!res.ok || !ok) return error ?? `create returned ${res.status}`;
-  } catch (err) {
-    return message(err);
-  }
-  await loadKits();
-  return undefined;
-}
-
 export async function createSession(form: {
   engine: EngineId;
   prompt: string;
@@ -721,30 +654,78 @@ export async function deleteSession(sid: string): Promise<void> {
   }
 }
 
-// Uploads a file into the session workspace; resolves to the
-// workspace-relative path it was written under.
-export async function uploadFile(sid: string, file: File): Promise<string> {
-  const url = `/api/sessions/${encodeURIComponent(sid)}/files/upload?name=${encodeURIComponent(file.name)}`;
-  const res = await fetch(url, { method: "POST", body: file });
-  const raw: unknown = await res.json().catch(() => undefined);
-  let path: string | undefined;
-  let error: string | undefined;
-  if (raw && typeof raw === "object") {
-    if ("path" in raw && typeof raw.path === "string") path = raw.path;
-    if ("error" in raw && typeof raw.error === "string") error = raw.error;
+// One `fs.list` entry as the wire carries it.
+interface WireFsEntry {
+  name: string;
+  kind: "dir" | "file" | "symlink" | "other";
+  size: number;
+  mtime: string;
+}
+
+// Lists one level of the session workspace over `fs.list`, mtimes
+// folded to unix seconds for display.
+export async function listFiles(sid: string, path: string): Promise<FileEntry[]> {
+  const data: Record<string, unknown> = { session: sid };
+  if (path) data.path = path;
+  const r = await req<{ entries: WireFsEntry[] }>("fs.list", data);
+  return r.entries.map((e) => {
+    const parsed = Date.parse(e.mtime);
+    return { ...e, mtime: Number.isNaN(parsed) ? 0 : Math.floor(parsed / 1000) };
+  });
+}
+
+// One fs.read window request; the server clamps larger windows anyway.
+const FS_WINDOW = 262144;
+
+function decodeBase64(data: string): Uint8Array<ArrayBuffer> {
+  const bin = atob(data);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+// A workspace file's bytes, read over repeated `fs.read` windows until
+// eof or `maxBytes`, whichever comes first.
+export async function readWorkspaceFile(
+  sid: string,
+  path: string,
+  maxBytes: number,
+): Promise<{ bytes: Uint8Array<ArrayBuffer>; size: number; truncated: boolean }> {
+  const chunks: Uint8Array<ArrayBuffer>[] = [];
+  let offset = 0;
+  for (;;) {
+    const r = await req<{ data: string; eof: boolean; size: number }>("fs.read", {
+      session: sid,
+      path,
+      offset,
+      len: FS_WINDOW,
+    });
+    const chunk = decodeBase64(r.data);
+    chunks.push(chunk);
+    offset += chunk.length;
+    const truncated = !r.eof && offset >= maxBytes;
+    if (r.eof || truncated) {
+      const bytes = new Uint8Array(offset);
+      let at = 0;
+      for (const c of chunks) {
+        bytes.set(c, at);
+        at += c.length;
+      }
+      return { bytes, size: r.size, truncated };
+    }
   }
-  if (!res.ok || !path) throw new Error(error ?? `upload returned ${res.status}`);
-  return path;
 }
 
-export function listFiles(sid: string, path: string): Promise<FileListing> {
-  const q = path ? `?path=${encodeURIComponent(path)}` : "";
-  return getJson<FileListing>(`/api/sessions/${encodeURIComponent(sid)}/files${q}`);
-}
-
-export function rawFileUrl(sid: string, path: string, download = false): string {
-  const base = `/api/sessions/${encodeURIComponent(sid)}/files/raw?path=${encodeURIComponent(path)}`;
-  return download ? `${base}&download=1` : base;
+// Downloads a workspace file through the browser: the bytes are read
+// over the wire and handed to a one-shot object URL.
+export async function downloadWorkspaceFile(sid: string, path: string): Promise<void> {
+  const { bytes } = await readWorkspaceFile(sid, path, Number.MAX_SAFE_INTEGER);
+  const url = URL.createObjectURL(new Blob([bytes]));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = path.split("/").pop() ?? path;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
 export async function answerQuestion(

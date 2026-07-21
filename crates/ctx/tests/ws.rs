@@ -25,8 +25,9 @@ use ctx::sandbox::SandboxDriver;
 use ctx::server::{ServeError, Server, WsConfig};
 use ctx::wire::{
     AccountAssign, AccountList, AccountListOk, AccountLogin, AccountLoginOk, ErrorCode, EventFrame,
-    Frame, Hello, KeyCreate, KeyCreateOk, KeyList, KeyListOk, KeyRevoke, LoginInput, ProfileCreate,
-    ReqFrame, Request, ResFrame, SessionAttach, SessionList,
+    Frame, FsEntryKind, FsList, FsListOk, FsRead, FsReadOk, Hello, KeyCreate, KeyCreateOk, KeyList,
+    KeyListOk, KeyRevoke, LoginInput, ProfileCreate, ReqFrame, Request, ResFrame, SessionAttach,
+    SessionList,
 };
 use ctx::{Ctx, SessionSpec};
 use futures_util::{SinkExt, StreamExt};
@@ -1059,6 +1060,210 @@ async fn a_pool_account_login_lands_an_unbound_pool_account() {
             .any(|bindings| bindings.values().any(|bound| bound == &pool.account)),
         "{listed:?}"
     );
+}
+
+/// Decodes standard base64 independently of the server's encoder.
+fn debase64(data: &str) -> Vec<u8> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let value = |c: u8| {
+        u8::try_from(
+            ALPHABET
+                .iter()
+                .position(|&a| a == c)
+                .expect("a base64 character"),
+        )
+        .unwrap()
+    };
+    let mut out = Vec::new();
+    for chunk in data.as_bytes().chunks(4) {
+        let [first, second, third, fourth] = chunk else {
+            panic!("base64 length is a multiple of four");
+        };
+        let mut group = (u32::from(value(*first)) << 18) | (u32::from(value(*second)) << 12);
+        if *third != b'=' {
+            group |= u32::from(value(*third)) << 6;
+        }
+        if *fourth != b'=' {
+            group |= u32::from(value(*fourth));
+        }
+        out.push(u8::try_from((group >> 16) & 255).unwrap());
+        if *third != b'=' {
+            out.push(u8::try_from((group >> 8) & 255).unwrap());
+        }
+        if *fourth != b'=' {
+            out.push(u8::try_from(group & 255).unwrap());
+        }
+    }
+    out
+}
+
+fn fs_list(session: &str, path: Option<&str>) -> Request {
+    Request::FsList(FsList {
+        session: session.to_owned(),
+        path: path.map(str::to_owned),
+    })
+}
+
+fn fs_read(session: &str, path: &str, offset: Option<u64>, len: Option<u64>) -> Request {
+    Request::FsRead(FsRead {
+        session: session.to_owned(),
+        path: path.to_owned(),
+        offset,
+        len,
+    })
+}
+
+/// The handshake a browser WebSocket client can perform: no headers
+/// beyond the upgrade's own, the key riding the first text frame. A
+/// valid key completes hello and serves a request; a bad key gets the
+/// uniform denial and the close.
+#[tokio::test]
+async fn a_browser_shaped_handshake_completes_hello_and_a_request() {
+    let d = daemon().await;
+    let minted = mint_key(&d, &["sessions", "read"]).await;
+
+    let mut ws = ws_connect(d.addr).await;
+    send_text(&mut ws, hello_text("h", Some(&minted.token))).await;
+    let res = next_res(&mut ws).await;
+    assert_eq!(res.id, "h");
+    assert!(res.ok, "hello failed: {res:?}");
+
+    let res = request(
+        &mut ws,
+        "ls",
+        &Request::SessionList(SessionList { filter: None }),
+    )
+    .await;
+    assert!(res.ok, "session.list failed: {res:?}");
+
+    let denied = denied_hello(d.addr, Some(&format!("ctx_{}", "f".repeat(64)))).await;
+    let res: ResFrame = serde_json::from_str(&denied).unwrap();
+    assert!(!res.ok);
+    let error = res.error.unwrap();
+    assert_eq!(error.code, ErrorCode::Denied);
+    assert_eq!(error.message, "authentication failed");
+}
+
+/// The keyed workspace read surface end to end: a session's owner lists
+/// its workspace and downloads a file over repeated `fs.read` windows,
+/// byte-identical.
+#[tokio::test]
+async fn fs_list_and_windowed_fs_read_serve_a_session_workspace() {
+    let d = daemon().await;
+    let minted = mint_key(&d, &["sessions", "read"]).await;
+    let mut ws = keyed_ws(d.addr, &minted.token).await;
+
+    let res = request(&mut ws, "c1", &fake_create()).await;
+    assert!(res.ok, "create failed: {res:?}");
+    let sid = res.data.unwrap()["session"].as_str().unwrap().to_owned();
+    wait_completed(&mut ws, &sid).await;
+
+    let workspace = d.state_dir().join("sessions").join(&sid).join("workspace");
+    let blob: Vec<u8> = (0..1500u32)
+        .map(|n| u8::try_from(n % 251).unwrap())
+        .collect();
+    std::fs::create_dir(workspace.join("sub")).unwrap();
+    std::fs::write(workspace.join("sub/inner.md"), b"# inner").unwrap();
+    std::fs::write(workspace.join("blob.bin"), &blob).unwrap();
+
+    // The root listing: entries ordered by name, kinds and sizes as on
+    // disk, mtimes RFC 3339.
+    let res = request(&mut ws, "l1", &fs_list(&sid, None)).await;
+    assert!(res.ok, "fs.list failed: {res:?}");
+    let listed: FsListOk = serde_json::from_value(res.data.unwrap()).unwrap();
+    let names: Vec<&str> = listed.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["blob.bin", "sub"]);
+    assert_eq!(listed.entries[0].kind, FsEntryKind::File);
+    assert_eq!(listed.entries[0].size, 1500);
+    assert_eq!(listed.entries[1].kind, FsEntryKind::Dir);
+    assert_eq!(listed.entries[1].size, 0);
+    assert!(listed.entries[0].mtime.contains('T'), "{listed:?}");
+
+    // One level down.
+    let res = request(&mut ws, "l2", &fs_list(&sid, Some("sub"))).await;
+    let listed: FsListOk = serde_json::from_value(res.data.unwrap()).unwrap();
+    assert_eq!(listed.entries.len(), 1);
+    assert_eq!(listed.entries[0].name, "inner.md");
+
+    // A download is repeated windows until eof; the bytes round-trip.
+    let mut collected = Vec::new();
+    let mut offset = 0;
+    loop {
+        let res = request(
+            &mut ws,
+            &format!("r{offset}"),
+            &fs_read(&sid, "blob.bin", Some(offset), Some(512)),
+        )
+        .await;
+        assert!(res.ok, "fs.read failed: {res:?}");
+        let window: FsReadOk = serde_json::from_value(res.data.unwrap()).unwrap();
+        assert_eq!(window.size, 1500);
+        let bytes = debase64(&window.data);
+        offset += u64::try_from(bytes.len()).unwrap();
+        collected.extend(bytes);
+        if window.eof {
+            break;
+        }
+    }
+    assert_eq!(collected, blob, "windowed read round-trips the bytes");
+
+    // An offset at or past the end reads empty with eof.
+    let res = request(&mut ws, "re", &fs_read(&sid, "blob.bin", Some(9000), None)).await;
+    let window: FsReadOk = serde_json::from_value(res.data.unwrap()).unwrap();
+    assert_eq!(window.data, "");
+    assert!(window.eof);
+}
+
+/// Workspace reads hold the path and visibility lines: traversal and
+/// escaping symlinks answer invalid, and another tenant's key reads the
+/// session as missing.
+#[tokio::test]
+async fn fs_requests_refuse_traversal_and_foreign_sessions() {
+    let d = daemon().await;
+    let minted = mint_key(&d, &["sessions", "read"]).await;
+    let mut ws = keyed_ws(d.addr, &minted.token).await;
+
+    let res = request(&mut ws, "c1", &fake_create()).await;
+    assert!(res.ok, "create failed: {res:?}");
+    let sid = res.data.unwrap()["session"].as_str().unwrap().to_owned();
+    wait_completed(&mut ws, &sid).await;
+
+    let workspace = d.state_dir().join("sessions").join(&sid).join("workspace");
+    std::fs::write(workspace.join("a.txt"), b"alpha").unwrap();
+    std::fs::write(d.state_dir().join("secret.txt"), b"top secret").unwrap();
+    std::os::unix::fs::symlink(d.state_dir().join("secret.txt"), workspace.join("leak")).unwrap();
+
+    for (id, req) in [
+        ("t1", fs_list(&sid, Some("../"))),
+        ("t2", fs_list(&sid, Some("/etc"))),
+        ("t3", fs_read(&sid, "../secret.txt", None, None)),
+        ("t4", fs_read(&sid, "a/../a.txt", None, None)),
+        ("t5", fs_read(&sid, "leak", None, None)),
+    ] {
+        let res = request(&mut ws, id, &req).await;
+        let error = res.error.unwrap();
+        assert_eq!(error.code, ErrorCode::Invalid, "{id}");
+        assert!(!error.message.contains("secret"), "{id}: {error:?}");
+    }
+
+    // A missing path is not_found, not an error class that leaks shape.
+    let res = request(&mut ws, "nf", &fs_read(&sid, "ghost.txt", None, None)).await;
+    assert_eq!(res.error.unwrap().code, ErrorCode::NotFound);
+
+    // Another tenant's key gets exactly the missing-session answer; an
+    // admin key sees the session.
+    let foreign = mint_key(&d, &["sessions", "read"]).await;
+    let mut other = keyed_ws(d.addr, &foreign.token).await;
+    let res = request(&mut other, "f1", &fs_list(&sid, None)).await;
+    assert_eq!(res.error.unwrap().code, ErrorCode::NotFound);
+
+    let admin = mint_key(&d, &["admin"]).await;
+    let mut adm = keyed_ws(d.addr, &admin.token).await;
+    let res = request(&mut adm, "a1", &fs_read(&sid, "a.txt", None, None)).await;
+    assert!(res.ok, "admin fs.read failed: {res:?}");
+    let window: FsReadOk = serde_json::from_value(res.data.unwrap()).unwrap();
+    assert_eq!(debase64(&window.data), b"alpha");
+    assert!(window.eof);
 }
 
 #[tokio::test]

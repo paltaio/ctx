@@ -1,6 +1,11 @@
-import { useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
 import type { ComponentChildren } from "preact";
-import { answerApproval, answerQuestion, rawFileUrl } from "../actions";
+import {
+  answerApproval,
+  answerQuestion,
+  downloadWorkspaceFile,
+  readWorkspaceFile,
+} from "../actions";
 import { fileName, isImagePath, splitAttachments } from "../attachments";
 import { argsCommand, argsPaths, compactJson, fmtCost, fmtTokens, prettyJson } from "../format";
 import type { Item, QuestionSpec } from "../store";
@@ -348,6 +353,64 @@ function count(n: number, noun: string): string {
   return `${n} ${noun}${n === 1 ? "" : "s"}`;
 }
 
+// An attached image, read out of the workspace over the wire into a
+// local object URL for the tag's lifetime.
+function AttachmentImage({ sid, rel }: { sid: string; rel: string }) {
+  const [url, setUrl] = useState<string | undefined>(undefined);
+  useEffect(() => {
+    let objectUrl: string | undefined;
+    let live = true;
+    readWorkspaceFile(sid, rel, Number.MAX_SAFE_INTEGER)
+      .then(({ bytes }) => {
+        const made = URL.createObjectURL(new Blob([bytes]));
+        if (live) {
+          objectUrl = made;
+          setUrl(made);
+        } else {
+          URL.revokeObjectURL(made);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      live = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [sid, rel]);
+  if (!url) {
+    return (
+      <span class="tl-attach-file mono" title={rel}>
+        {fileName(rel)}
+      </span>
+    );
+  }
+  return <img class="tl-attach-img" src={url} alt={fileName(rel)} loading="lazy" />;
+}
+
+// An attached file, downloaded over the wire on click.
+function AttachmentFile({ sid, rel }: { sid: string; rel: string }) {
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  return (
+    <>
+      <button
+        class="tl-attach-file mono"
+        disabled={busy}
+        title={rel}
+        onClick={() => {
+          setBusy(true);
+          setFailed(false);
+          downloadWorkspaceFile(sid, rel)
+            .catch(() => setFailed(true))
+            .finally(() => setBusy(false));
+        }}
+      >
+        {fileName(rel)}
+      </button>
+      {failed && <span class="form-error">Download failed</span>}
+    </>
+  );
+}
+
 export function TimelineItem({ sid, item }: { sid: string; item: Item }) {
   switch (item.kind) {
     case "divider":
@@ -373,18 +436,9 @@ export function TimelineItem({ sid, item }: { sid: string; item: Item }) {
               <div class="tl-attach-list">
                 {attachments.map((rel) =>
                   isImagePath(rel) ? (
-                    <a key={rel} href={rawFileUrl(sid, rel)} target="_blank" rel="noreferrer">
-                      <img
-                        class="tl-attach-img"
-                        src={rawFileUrl(sid, rel)}
-                        alt={fileName(rel)}
-                        loading="lazy"
-                      />
-                    </a>
+                    <AttachmentImage key={rel} sid={sid} rel={rel} />
                   ) : (
-                    <a key={rel} class="tl-attach-file mono" href={rawFileUrl(sid, rel, true)}>
-                      {fileName(rel)}
-                    </a>
+                    <AttachmentFile key={rel} sid={sid} rel={rel} />
                   ),
                 )}
               </div>

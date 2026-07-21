@@ -157,17 +157,6 @@ export interface EgressPolicy {
   deny: string[];
 }
 
-export interface LoginEngineStatus {
-  engine: string;
-  logged_in: boolean;
-  host_login_available: boolean;
-}
-
-export interface LoginStatus {
-  profile: string;
-  engines: LoginEngineStatus[];
-}
-
 export type ProfileAuthStatus = "authenticated" | "unauthenticated" | "expired";
 
 // How a profile authenticates its engine: `oauth` through credential
@@ -258,14 +247,11 @@ export interface QuestionAnswer {
 // id; questions left unanswered are absent.
 export type QuestionAnswers = Record<string, QuestionAnswer>;
 
+// One `fs.list` entry, its RFC 3339 mtime already folded to unix
+// seconds.
 export interface FileEntry {
   name: string;
-  kind: "dir" | "file";
+  kind: "dir" | "file" | "symlink" | "other";
   size: number;
   mtime: number;
-}
-
-export interface FileListing {
-  path: string;
-  entries: FileEntry[];
 }

@@ -201,6 +201,44 @@ pub struct AccountIdentity {
     pub subscribed_since: Option<String>,
 }
 
+/// Successful `fs.list`: one directory level, ordered by name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsListOk {
+    pub entries: Vec<FsEntry>,
+}
+
+/// One entry in an `fs.list` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsEntry {
+    pub name: String,
+    pub kind: FsEntryKind,
+    /// Byte length for files; 0 for anything else.
+    pub size: u64,
+    /// RFC 3339 modification instant.
+    pub mtime: String,
+}
+
+/// What a workspace directory entry is, without following symlinks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FsEntryKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+/// Successful `fs.read`: one window of the file's bytes, base64. An
+/// `offset` at or past the end of the file reads empty with `eof` true.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsReadOk {
+    pub data: String,
+    /// Whether the window reached the end of the file.
+    pub eof: bool,
+    /// The file's byte length at read time.
+    pub size: u64,
+}
+
 /// Successful `account.login`: the flow id the `login.*` events carry
 /// as their `sid`, and the account the flow lands - the minted name
 /// when the request named none.

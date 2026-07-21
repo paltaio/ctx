@@ -988,7 +988,7 @@ export function workflowRuns(t: Timeline): WorkflowRun[] {
   return runs;
 }
 
-export type Screen = "boot" | "accounts" | "setup" | "sessions" | "session";
+export type Screen = "connect" | "boot" | "accounts" | "setup" | "sessions" | "session";
 
 export interface LoginFlow {
   loginId: string;
@@ -1006,10 +1006,11 @@ export interface LoginFlow {
 
 export interface AppState {
   screen: Screen;
-  bootError?: string;
+  // why the last connection attempt ended; the key itself never enters
+  // the store
+  connectError?: string;
   profiles: Record<EngineId, EngineProfile[]>;
   drafts: Record<EngineId, string[]>;
-  hostLogin: Record<EngineId, boolean>;
   accountsError?: string;
   // `engine/name` of the account an operation is running on
   accountBusy?: string;
@@ -1039,10 +1040,9 @@ export interface AppState {
 }
 
 let state: AppState = {
-  screen: "boot",
+  screen: "connect",
   profiles: perEngine(() => []),
   drafts: perEngine(() => []),
-  hostLogin: perEngine(() => false),
   sessions: [],
   sessionEgress: {},
   modelLists: {},

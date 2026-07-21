@@ -3,18 +3,15 @@ import {
   backToList,
   interruptSession,
   killSession,
-  message,
   refreshProfiles,
   runQueued,
   sendText,
   setSessionProfile,
   showAccounts,
   startLogin,
-  uploadFile,
 } from "../actions";
-import { attachmentNote } from "../attachments";
 import { ENGINE_IDS, asEngineId } from "../engines";
-import { fmtBytes, fmtCost, fmtTokens } from "../format";
+import { fmtCost, fmtTokens } from "../format";
 import type { AgentInfo, AppState, Item, Timeline } from "../store";
 import { agentItems, getState, patch, workflowRuns } from "../store";
 import type { EngineProfile } from "../wire";
@@ -112,22 +109,6 @@ function SessionAccount({
 interface Draft {
   id: number;
   text: string;
-}
-
-// A file dropped or picked into the composer: uploading until `path`
-// (its workspace-relative location) or `error` arrives. `preview` is a
-// local object URL for image thumbnails, revoked when the chip goes.
-interface Attachment {
-  id: number;
-  name: string;
-  size: number;
-  preview?: string;
-  path?: string;
-  error?: string;
-}
-
-function dropPreview(a: Attachment): void {
-  if (a.preview) URL.revokeObjectURL(a.preview);
 }
 
 function DraftRow({
@@ -243,13 +224,8 @@ function Composer({
   const [model, setModel] = useState("");
   const [effort, setEffort] = useState("");
   const [engine, setEngine] = useState("");
-  const [attachments, setAttachments] = useState<Attachment[]>([]);
-  const [dragOver, setDragOver] = useState(false);
   const nextDraft = useRef(1);
-  const nextAttach = useRef(1);
-  const dragDepth = useRef(0);
   const ref = useRef<HTMLTextAreaElement>(null);
-  const fileRef = useRef<HTMLInputElement>(null);
 
   // the engine and model the root agent runs on now; a blank override
   // keeps them, a different one rebinds on the next turn the composer
@@ -287,61 +263,12 @@ function Composer({
           ? "Send a message to resume this session"
           : undefined;
 
-  // files upload as they arrive; a send consumes the ones that finished
-  const ready = attachments.filter((a): a is Attachment & { path: string } => a.path !== undefined);
-  const uploading = attachments.some((a) => !a.path && !a.error);
-
-  // chips can be gone before their revoke sites run (session switch
-  // unmounts the composer), so the leftovers are revoked on unmount
-  const attachRef = useRef(attachments);
-  attachRef.current = attachments;
-  useEffect(() => () => attachRef.current.forEach(dropPreview), []);
-
-  const addFiles = (list: ArrayLike<File>) => {
-    if (killed) return;
-    for (const file of Array.from(list)) {
-      const id = nextAttach.current++;
-      const preview = file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined;
-      setAttachments((a) => [...a, { id, name: file.name, size: file.size, preview }]);
-      uploadFile(sid, file)
-        .then((path) => setAttachments((a) => a.map((x) => (x.id === id ? { ...x, path } : x))))
-        .catch((err: unknown) => {
-          const error = message(err);
-          setAttachments((a) => a.map((x) => (x.id === id ? { ...x, error } : x)));
-        });
-    }
-  };
-
-  // the sent message carries the uploaded files as workspace paths the
-  // agent reads with its own tools; the timeline parses the note back
-  // out and renders the files instead
-  const withAttachments = (value: string): string => {
-    if (ready.length === 0) return value;
-    const note = attachmentNote(ready.map((a) => a.path));
-    return value ? `${value}\n\n${note}` : note;
-  };
-
-  const removeAttachment = (id: number) =>
-    setAttachments((a) => {
-      a.filter((x) => x.id === id).forEach(dropPreview);
-      return a.filter((x) => x.id !== id);
-    });
-
-  const consumeAttachments = () =>
-    setAttachments((a) => {
-      a.filter((x) => x.path).forEach(dropPreview);
-      return a.filter((x) => !x.path);
-    });
-
   const submit = () => {
     const value = text.trim();
-    if ((!value && ready.length === 0) || disabled || uploading) return;
+    if (!value || disabled) return;
     setBusy(true);
-    sendText(sid, withAttachments(value), rebind(), rebindEffort(), rebindEngine())
-      .then(() => {
-        setText("");
-        consumeAttachments();
-      })
+    sendText(sid, value, rebind(), rebindEffort(), rebindEngine())
+      .then(() => setText(""))
       .catch(() => undefined)
       .finally(() => {
         setBusy(false);
@@ -361,15 +288,11 @@ function Composer({
   // once). Returns true when it acted, so the caller suppresses default Escape.
   // Guarded so it never hijacks Escape with the socket down or a login dialog
   // holding the key; when it returns false, normal textarea behavior stands.
-  // The steer shares the upload gate with submit and stage: mid-upload, Esc
-  // only stops the turn and the typed text stays put.
   const escInterrupt = (): boolean => {
     if (!running || wsDown || getState().loginFlow) return false;
-    const typed = text.trim();
-    if (typed && !uploading) {
-      const steer = withAttachments(typed);
+    const steer = text.trim();
+    if (steer) {
       setText("");
-      consumeAttachments();
       const el = ref.current;
       if (el) el.style.height = "auto";
       interruptSession(sid)
@@ -385,9 +308,8 @@ function Composer({
   // staging is client-side only, so a lost socket does not block it
   const stage = () => {
     const value = text.trim();
-    if ((!value && ready.length === 0) || killed || busy || uploading) return;
-    setDrafts((d) => [...d, { id: nextDraft.current++, text: withAttachments(value) }]);
-    consumeAttachments();
+    if (!value || killed || busy) return;
+    setDrafts((d) => [...d, { id: nextDraft.current++, text: value }]);
     setText("");
     const el = ref.current;
     if (el) el.style.height = "auto";
@@ -443,53 +365,7 @@ function Composer({
           </div>
         </div>
       )}
-      {attachments.length > 0 && (
-        <div class="attach-tray" role="group" aria-label="attached files">
-          {attachments.map((a) => (
-            <span
-              class={`attach-chip${a.error ? " attach-chip-error" : ""}`}
-              key={a.id}
-              title={a.error ?? (a.path ? `/workspace/${a.path}` : "uploading")}
-            >
-              {!a.path && !a.error && <Spinner />}
-              {a.preview && <img class="attach-thumb" src={a.preview} alt="" />}
-              <span class="attach-name">{a.name}</span>
-              <span class="attach-size num">{a.error ?? fmtBytes(a.size)}</span>
-              <button
-                class="draft-remove"
-                aria-label={`remove attachment ${a.name}`}
-                onClick={() => removeAttachment(a.id)}
-              >
-                {"\u00D7"}
-              </button>
-            </span>
-          ))}
-        </div>
-      )}
-      <div
-        class={`composer${dragOver ? " composer-dragover" : ""}`}
-        onDragEnter={(e) => {
-          if (killed || !e.dataTransfer?.types.includes("Files")) return;
-          e.preventDefault();
-          dragDepth.current += 1;
-          setDragOver(true);
-        }}
-        onDragOver={(e) => {
-          if (killed || !e.dataTransfer?.types.includes("Files")) return;
-          e.preventDefault();
-        }}
-        onDragLeave={() => {
-          if (dragDepth.current > 0) dragDepth.current -= 1;
-          if (dragDepth.current === 0) setDragOver(false);
-        }}
-        onDrop={(e) => {
-          if (killed || !e.dataTransfer?.files.length) return;
-          e.preventDefault();
-          dragDepth.current = 0;
-          setDragOver(false);
-          addFiles(e.dataTransfer.files);
-        }}
-      >
+      <div class="composer">
         <span class="composer-prompt mono" aria-hidden="true">
           {"\u203A"}
         </span>
@@ -506,13 +382,6 @@ function Composer({
             setText(el.value);
             el.style.height = "auto";
             el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
-          }}
-          onPaste={(e) => {
-            const files = e.clipboardData?.files;
-            if (files?.length) {
-              e.preventDefault();
-              addFiles(files);
-            }
           }}
           onKeyDown={(e) => {
             if (e.key === "Escape") {
@@ -586,29 +455,9 @@ function Composer({
             onInput={(e) => setEffort((e.target as HTMLInputElement).value)}
           />
         </label>
-        <input
-          ref={fileRef}
-          type="file"
-          multiple
-          hidden
-          aria-hidden="true"
-          onChange={(e) => {
-            const el = e.target as HTMLInputElement;
-            if (el.files?.length) addFiles(el.files);
-            el.value = "";
-          }}
-        />
-        <button
-          class="btn btn-ghost btn-sm composer-attach"
-          disabled={killed}
-          title="Attach files; they upload into the session workspace"
-          onClick={() => fileRef.current?.click()}
-        >
-          Attach
-        </button>
         <button
           class="btn btn-ghost btn-sm composer-queue"
-          disabled={killed || busy || uploading || (!text.trim() && ready.length === 0)}
+          disabled={killed || busy || !text.trim()}
           title="Stage this message; staged messages run together"
           onClick={stage}
         >
@@ -616,7 +465,7 @@ function Composer({
         </button>
         <button
           class="btn btn-primary btn-sm composer-send"
-          disabled={disabled || uploading || (!text.trim() && ready.length === 0)}
+          disabled={disabled || !text.trim()}
           onClick={submit}
         >
           {busy ? <Spinner /> : "Send"}

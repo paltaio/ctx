@@ -1,20 +1,7 @@
-// The attachment note appended to outgoing messages and parsed back out
-// of stored ones for display; the builder and parser must stay in sync.
+// The attachment note parsed out of stored messages for display; the
+// shape matches what clients that upload into the workspace append.
 
 const PREFIX = "/workspace/";
-
-// Builds the harness note for a message carrying uploaded files; `paths`
-// are workspace-relative.
-export function attachmentNote(paths: string[]): string {
-  const many = paths.length > 1;
-  return (
-    "<system-reminder>\n" +
-    `The user attached ${many ? "files" : "a file"} to this message, ` +
-    `uploaded into the workspace. Read ${many ? "them" : "it"} before responding:\n` +
-    `${paths.map((p) => PREFIX + p).join("\n")}\n` +
-    "</system-reminder>"
-  );
-}
 
 const NOTE_RE =
   /\n{0,2}<system-reminder>\nThe user attached (?:a file|files) to this message, uploaded into the workspace\. Read (?:it|them) before responding:\n([\s\S]*?)\n<\/system-reminder>$/;

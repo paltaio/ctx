@@ -4,6 +4,9 @@ interface Handlers {
   onEvent: (ev: EventFrame) => void;
   onReady: () => void;
   onDown: () => void;
+  // the client has stopped for good: the key was refused, or the server
+  // was never reachable
+  onFail: (message: string) => void;
 }
 
 interface Pending {
@@ -17,9 +20,16 @@ export class WireClient {
   private pending = new Map<string, Pending>();
   private attempts = 0;
   private stopped = false;
+  private everReady = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
 
-  constructor(private handlers: Handlers) {}
+  // the key lives here for the tab's life and nowhere else: it rides
+  // only the hello frame, never a URL or browser storage
+  constructor(
+    private url: string,
+    private key: string,
+    private handlers: Handlers,
+  ) {}
 
   start(): void {
     this.stopped = false;
@@ -48,18 +58,36 @@ export class WireClient {
     return promise;
   }
 
+  private fail(message: string): void {
+    this.stop();
+    this.handlers.onFail(message);
+  }
+
   private open(): void {
-    const proto = location.protocol === "https:" ? "wss" : "ws";
-    const ws = new WebSocket(`${proto}://${location.host}/ws`);
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(this.url);
+    } catch {
+      this.fail("The server address is not a valid WebSocket URL.");
+      return;
+    }
     this.ws = ws;
     ws.onopen = () => {
-      // hello must be the first request on every (re)connection
-      this.request("hello", { proto: [2] }).then(
+      // hello must be the first request on every (re)connection; the
+      // key rides its data
+      this.request("hello", { proto: [2], key: this.key }).then(
         () => {
           this.attempts = 0;
+          this.everReady = true;
           this.handlers.onReady();
         },
-        () => ws.close(),
+        (err: unknown) => {
+          if (err instanceof Error && err.message.startsWith("denied")) {
+            this.fail("The server refused the key.");
+          } else {
+            ws.close();
+          }
+        },
       );
     };
     ws.onmessage = (msg) => {
@@ -84,6 +112,12 @@ export class WireClient {
       if (this.ws === ws) this.ws = null;
       this.failPending(new Error("connection lost"));
       if (this.stopped) return;
+      // a connection that never reached a hello is a dead address or a
+      // refused key, not a blip; give up instead of retrying forever
+      if (!this.everReady) {
+        this.fail("Could not connect to the server.");
+        return;
+      }
       this.handlers.onDown();
       const delay = Math.min(500 * 2 ** this.attempts, 8000);
       this.attempts += 1;

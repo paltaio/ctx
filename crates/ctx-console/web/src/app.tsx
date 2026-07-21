@@ -1,4 +1,5 @@
-import { boot } from "./actions";
+import { useState } from "preact/hooks";
+import { connect, storedWsUrl } from "./actions";
 import { useAppState } from "./store";
 import type { AppState } from "./store";
 import { Spinner, Wordmark } from "./ui/bits";
@@ -7,25 +8,72 @@ import { SessionScreen } from "./ui/session";
 import { SessionsScreen } from "./ui/sessions";
 import { SetupScreen } from "./ui/setup";
 
-function BootScreen({ error }: { error?: string }) {
+// Prompts for the daemon address and an API key. The key is handed
+// straight to the wire client and kept in memory for the tab's life; a
+// refresh lands back here.
+function ConnectScreen({ error }: { error?: string }) {
+  const [url, setUrl] = useState(storedWsUrl());
+  const [key, setKey] = useState("");
+  const submit = (e: Event) => {
+    e.preventDefault();
+    if (!url.trim() || !key.trim()) return;
+    connect(url.trim(), key.trim());
+  };
   return (
     <div class="center-wrap">
       <div class="card auth-card">
         <h1 class="auth-title">
           <Wordmark />
         </h1>
-        {error ? (
-          <>
-            <p class="form-error">{error}</p>
-            <button class="btn btn-primary btn-wide" onClick={() => boot()}>
-              Retry
-            </button>
-          </>
-        ) : (
-          <p class="auth-sub">
-            <Spinner /> Connecting
-          </p>
-        )}
+        <form class="env-form" onSubmit={submit}>
+          <div class="field">
+            <label for="connect-url">Server</label>
+            <input
+              id="connect-url"
+              class="input mono"
+              autocomplete="off"
+              spellcheck={false}
+              value={url}
+              onInput={(e) => setUrl((e.target as HTMLInputElement).value)}
+            />
+          </div>
+          <div class="field">
+            <label for="connect-key">API key</label>
+            <input
+              id="connect-key"
+              class="input mono"
+              type="password"
+              autocomplete="off"
+              spellcheck={false}
+              placeholder="ctx_..."
+              value={key}
+              onInput={(e) => setKey((e.target as HTMLInputElement).value)}
+            />
+          </div>
+          {error && <p class="form-error">{error}</p>}
+          <button
+            class="btn btn-primary btn-wide"
+            type="submit"
+            disabled={!url.trim() || !key.trim()}
+          >
+            Connect
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+function BootScreen() {
+  return (
+    <div class="center-wrap">
+      <div class="card auth-card">
+        <h1 class="auth-title">
+          <Wordmark />
+        </h1>
+        <p class="auth-sub">
+          <Spinner /> Connecting
+        </p>
       </div>
     </div>
   );
@@ -33,8 +81,10 @@ function BootScreen({ error }: { error?: string }) {
 
 function screenFor(s: AppState) {
   switch (s.screen) {
+    case "connect":
+      return <ConnectScreen error={s.connectError} />;
     case "boot":
-      return <BootScreen error={s.bootError} />;
+      return <BootScreen />;
     case "accounts":
       return <AccountsScreen s={s} />;
     case "setup":

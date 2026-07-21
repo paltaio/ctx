@@ -16,7 +16,6 @@ import type { AppState } from "../store";
 import type { EgressMode, SessionSummary } from "../wire";
 import { FINISHED_STATES, asEgressMode } from "../wire";
 import { Spinner, StateChip, Wordmark } from "./bits";
-import { KitDialog } from "./kits";
 
 // The select entry that swaps the model field to free-text entry; no
 // model id collides with it.
@@ -75,7 +74,6 @@ export function SessionsScreen({ s }: { s: AppState }) {
   const [denyError, setDenyError] = useState<string | undefined>(undefined);
 
   const [customModel, setCustomModel] = useState(false);
-  const [kitDialog, setKitDialog] = useState(false);
 
   // kit rows from kit.list; null means the daemon does not serve it
   // and the field stays free-text
@@ -369,13 +367,6 @@ export function SessionsScreen({ s }: { s: AppState }) {
                       onInput={(e) => setKit((e.target as HTMLInputElement).value)}
                     />
                   )}
-                  <button
-                    type="button"
-                    class="btn btn-ghost btn-sm"
-                    onClick={() => setKitDialog(true)}
-                  >
-                    New kit
-                  </button>
                 </div>
                 {brokenKits.map((k) => (
                   <p class="kit-broken-note" key={k.name}>
@@ -504,15 +495,6 @@ export function SessionsScreen({ s }: { s: AppState }) {
           </form>
         </section>
       </main>
-      {kitDialog && (
-        <KitDialog
-          onClose={() => setKitDialog(false)}
-          onCreated={(name) => {
-            setKit(name);
-            setKitDialog(false);
-          }}
-        />
-      )}
     </div>
   );
 }

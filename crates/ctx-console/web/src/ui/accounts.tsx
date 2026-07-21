@@ -5,9 +5,7 @@ import {
   cancelLogin,
   createEnvAccount,
   fetchEnvKeys,
-  importProfileLogin,
   loadSessions,
-  logoutProfile,
   message,
   refreshAccounts,
   removeProfile,
@@ -102,14 +100,12 @@ function AccountRow({
   engine,
   acct,
   busy,
-  hostImport,
   wsUp,
   onEditEnv,
 }: {
   engine: EngineId;
   acct: EngineProfile;
   busy: boolean;
-  hostImport: boolean;
   wsUp: boolean;
   onEditEnv: (target: EnvTarget) => void;
 }) {
@@ -149,24 +145,6 @@ function AccountRow({
               onClick={() => void startLogin(engine, acct.name)}
             >
               Log in
-            </button>
-          )}
-          {signedOut && !isEnv && hostImport && (
-            <button
-              class="btn btn-ghost btn-sm"
-              disabled={busy}
-              onClick={() => void importProfileLogin(engine, acct.name)}
-            >
-              Import host login
-            </button>
-          )}
-          {!signedOut && !isEnv && (
-            <button
-              class="btn btn-ghost btn-sm"
-              disabled={busy}
-              onClick={() => void logoutProfile(engine, acct.name)}
-            >
-              Sign out
             </button>
           )}
           <RemoveButton engine={engine} name={acct.name} disabled={busy} />
@@ -286,7 +264,6 @@ function EngineAccounts({
               engine={engine}
               acct={a}
               busy={s.accountBusy === accountKey(engine, a.name)}
-              hostImport={s.hostLogin[engine]}
               wsUp={s.wsStatus === "open"}
               onEditEnv={onEditEnv}
             />

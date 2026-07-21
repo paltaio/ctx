@@ -3,10 +3,10 @@
 //! authenticated WS listener.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io;
+use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -37,14 +37,15 @@ use crate::wire::{
     AccountAssign, AccountEntry, AccountIdentity, AccountListOk, AccountLogin, AccountLoginOk,
     EngineBinaryStatus, EngineLogin, EngineLoginOk, EngineLogout, EngineModels, EngineModelsOk,
     EngineStatus, EngineStatusOk, EngineUsage, EngineUsageOk, ErrorCode, Event, EventFrame,
-    FetchedBinary, Frame, FrameCodec, FrameReader, FrameWriter, FramingError, Hello, HelloOk,
-    ImageFetch, ImageFetchOk, ImageReport, ImageStatusOk, KeyCreate, KeyCreateOk, KeyInfo,
-    KeyListOk, KeySummary, KitListOk, KitRow, KitSurface, LoginCancel, LoginDone, LoginInput,
-    LoginPrompt, ModelSummary, PROTO_VERSION, ProfileAuth, ProfileAuthState, ProfileCreate,
-    ProfileEnv, ProfileEnvOk, ProfileListOk, ProfileSetEnv, ProfileSummary, RateLimitAction,
-    RateLimitPolicy, ReqFrame, Request, ResFrame, SessionAttach, SessionAttachOk, SessionBroken,
-    SessionCreate, SessionCreateOk, SessionListOk, SessionRun, SessionSend, SessionSetProfile,
-    SessionState, SessionSummary, ToolSpec, error_chain,
+    FetchedBinary, Frame, FrameCodec, FrameReader, FrameWriter, FramingError, FsEntry, FsEntryKind,
+    FsList, FsListOk, FsRead, FsReadOk, Hello, HelloOk, ImageFetch, ImageFetchOk, ImageReport,
+    ImageStatusOk, KeyCreate, KeyCreateOk, KeyInfo, KeyListOk, KeySummary, KitListOk, KitRow,
+    KitSurface, LoginCancel, LoginDone, LoginInput, LoginPrompt, ModelSummary, PROTO_VERSION,
+    ProfileAuth, ProfileAuthState, ProfileCreate, ProfileEnv, ProfileEnvOk, ProfileListOk,
+    ProfileSetEnv, ProfileSummary, RateLimitAction, RateLimitPolicy, ReqFrame, Request, ResFrame,
+    SessionAttach, SessionAttachOk, SessionBroken, SessionCreate, SessionCreateOk, SessionListOk,
+    SessionRun, SessionSend, SessionSetProfile, SessionState, SessionSummary, ToolResult, ToolSpec,
+    error_chain,
 };
 
 pub use ctx_core::hub::{EventHub, Subscription};
@@ -1042,30 +1043,7 @@ impl Server {
                     Err(e) => ctx_res(id, &e),
                 }
             }
-            Request::ToolResult(result) => {
-                let Some(sid) = core.harness().callback_session(&result.call_id) else {
-                    return ResFrame::error(
-                        id,
-                        ErrorCode::NotFound,
-                        format!("no pending call {}", result.call_id),
-                    );
-                };
-                // A result is accepted from any connection attached to
-                // the call's session, not just the tool's owner.
-                if !conn.attached.contains_key(&sid) {
-                    return ResFrame::error(
-                        id,
-                        ErrorCode::Denied,
-                        "not attached to the call's session",
-                    );
-                }
-                let outcome = match (result.result, result.error) {
-                    (_, Some(error)) => Err(error),
-                    (value, None) => Ok(value.unwrap_or(Value::Null)),
-                };
-                let applied = core.harness().tool_result(&result.call_id, outcome).await;
-                answer_res(id, applied.map(|_| ()))
-            }
+            Request::ToolResult(result) => tool_result_res(core, id, result, conn).await,
             Request::ProfileCreate(create) => profile_create_res(core, id, create).await,
             Request::ProfileSetEnv(set) => profile_set_env_res(core, id, set).await,
             Request::ProfileEnv(env) => profile_env_res(core, id, env).await,
@@ -1074,6 +1052,8 @@ impl Server {
                 profile_delete_res(core, id, delete.engine, delete.name).await
             }
             Request::KitList(_) => kit_list_res(core, id).await,
+            Request::FsList(list) => fs_list_res(core, &self.store, id, list).await,
+            Request::FsRead(read) => fs_read_res(core, &self.store, id, read).await,
             Request::AccountList(_) => account_list_res(core, id, &conn.authority).await,
             Request::AccountAssign(assign) => account_assign_res(core, id, assign).await,
             Request::KeyCreate(create) => key_create_res(core, id, create).await,
@@ -2019,6 +1999,237 @@ fn rfc3339_secs(secs: u64) -> String {
     crate::engine::rfc3339_utc(i64::try_from(secs).unwrap_or(i64::MAX))
 }
 
+/// The default `fs.read` window length in bytes.
+const FS_READ_DEFAULT_LEN: u64 = 262_144;
+
+/// The ceiling on one `fs.read` window, pre-encoding; larger requests
+/// are clamped to it.
+const FS_READ_MAX_LEN: u64 = 1_048_576;
+
+/// A workspace read failure and the code it answers with.
+#[derive(Debug, thiserror::Error)]
+enum FsError {
+    #[error("no such session")]
+    UnknownSession,
+    #[error("invalid name {name:?}")]
+    InvalidSession { name: String },
+    #[error("invalid path")]
+    InvalidPath,
+    #[error("not found")]
+    NotFound,
+    #[error("{0}")]
+    Internal(String),
+}
+
+impl FsError {
+    fn into_res(self, id: &str) -> ResFrame {
+        let code = match &self {
+            Self::InvalidSession { .. } | Self::InvalidPath => ErrorCode::Invalid,
+            Self::UnknownSession | Self::NotFound => ErrorCode::NotFound,
+            Self::Internal(_) => ErrorCode::Internal,
+        };
+        ResFrame::error(id, code, self.to_string())
+    }
+}
+
+/// Runs a blocking workspace read off the runtime.
+async fn run_fs<T, F>(op: F) -> Result<T, FsError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, FsError> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(op).await {
+        Ok(result) => result,
+        Err(_) => Err(FsError::Internal("fs task failed".to_owned())),
+    }
+}
+
+/// The session's workspace host directory, resolved as the sandbox
+/// resolves it: an explicit `workspace` in the recorded config wins,
+/// otherwise the session-owned directory.
+fn workspace_root(state_dir: &Path, store: &Arc<dyn Store>, sid: &str) -> Result<PathBuf, FsError> {
+    let meta = match store.read_meta(sid) {
+        Ok(meta) => meta,
+        Err(StoreError::NotFound { .. }) => return Err(FsError::UnknownSession),
+        Err(StoreError::InvalidName { name }) => return Err(FsError::InvalidSession { name }),
+        Err(e) => return Err(FsError::Internal(error_chain(&e))),
+    };
+    let mounts = profiles::session_mounts(
+        state_dir,
+        sid,
+        meta.config.workspace.as_deref().map(Path::new),
+        &meta.config.profiles,
+        &meta.pins,
+        None,
+        None,
+    )
+    .map_err(|e| FsError::Internal(error_chain(&e)))?;
+    mounts
+        .into_iter()
+        .find(|mount| mount.container == ctx_core::profiles::WORKSPACE_MOUNT)
+        .map(|mount| mount.host)
+        .ok_or_else(|| FsError::Internal("no workspace mount".to_owned()))
+}
+
+/// Resolves a workspace-relative path to a real filesystem path.
+/// Absolute paths and non-plain components are refused before any
+/// filesystem access; the target is then canonicalized and re-checked
+/// for containment, so a symlink planted inside the workspace cannot
+/// lead outside it.
+fn resolve_workspace_path(root: &Path, rel: &str) -> Result<PathBuf, FsError> {
+    let rel = Path::new(rel);
+    if rel.is_absolute()
+        || !rel
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err(FsError::InvalidPath);
+    }
+    let root = root.canonicalize().map_err(|_| FsError::NotFound)?;
+    let target = root
+        .join(rel)
+        .canonicalize()
+        .map_err(|_| FsError::NotFound)?;
+    if !target.starts_with(&root) {
+        return Err(FsError::InvalidPath);
+    }
+    Ok(target)
+}
+
+/// Answers `fs.list`: one level of the session's workspace, entries
+/// ordered by name and classified without following symlinks. Entries
+/// that vanish or turn unreadable mid-listing are skipped.
+async fn fs_list_res(core: &Ctx, store: &Arc<dyn Store>, id: &str, list: FsList) -> ResFrame {
+    let state_dir = core.state_dir().to_owned();
+    let store = Arc::clone(store);
+    let listed = run_fs(move || {
+        let root = workspace_root(&state_dir, &store, &list.session)?;
+        let dir = resolve_workspace_path(&root, list.path.as_deref().unwrap_or(""))?;
+        if !dir.is_dir() {
+            return Err(FsError::NotFound);
+        }
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(&dir).map_err(|_| FsError::NotFound)? {
+            let Ok(entry) = entry else { continue };
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            // DirEntry::metadata does not follow symlinks, so a broken
+            // link still lists.
+            let Ok(meta) = entry.metadata() else { continue };
+            let kind = if file_type.is_symlink() {
+                FsEntryKind::Symlink
+            } else if file_type.is_dir() {
+                FsEntryKind::Dir
+            } else if file_type.is_file() {
+                FsEntryKind::File
+            } else {
+                FsEntryKind::Other
+            };
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |since| since.as_secs());
+            entries.push(FsEntry {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                kind,
+                size: if kind == FsEntryKind::File {
+                    meta.len()
+                } else {
+                    0
+                },
+                mtime: rfc3339_secs(mtime),
+            });
+        }
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(FsListOk { entries })
+    })
+    .await;
+    match listed {
+        Ok(ok) => ok_res(id, &ok),
+        Err(e) => e.into_res(id),
+    }
+}
+
+/// Answers `fs.read`: one window of a workspace file's bytes, base64.
+/// The window is `len` bytes from `offset`; an offset at or past the
+/// end reads empty with `eof` true. Reads are best-effort snapshots
+/// racing live agent writes.
+async fn fs_read_res(core: &Ctx, store: &Arc<dyn Store>, id: &str, read: FsRead) -> ResFrame {
+    let state_dir = core.state_dir().to_owned();
+    let store = Arc::clone(store);
+    let window = run_fs(move || {
+        let root = workspace_root(&state_dir, &store, &read.session)?;
+        let path = resolve_workspace_path(&root, &read.path)?;
+        if !path.is_file() {
+            return Err(FsError::NotFound);
+        }
+        let mut file = std::fs::File::open(&path).map_err(|_| FsError::NotFound)?;
+        let size = file
+            .metadata()
+            .map_err(|e| FsError::Internal(e.to_string()))?
+            .len();
+        let offset = read.offset.unwrap_or(0);
+        let len = read.len.unwrap_or(FS_READ_DEFAULT_LEN).min(FS_READ_MAX_LEN);
+        if offset >= size {
+            return Ok(FsReadOk {
+                data: String::new(),
+                eof: true,
+                size,
+            });
+        }
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| FsError::Internal(e.to_string()))?;
+        let want = usize::try_from(len.min(size - offset))
+            .map_err(|e| FsError::Internal(e.to_string()))?;
+        let mut bytes = vec![0u8; want];
+        let mut filled = 0;
+        while filled < bytes.len() {
+            match file.read(&mut bytes[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(FsError::Internal(e.to_string())),
+            }
+        }
+        bytes.truncate(filled);
+        let eof = offset + u64::try_from(filled).unwrap_or(u64::MAX) >= size;
+        Ok(FsReadOk {
+            data: base64(&bytes),
+            eof,
+            size,
+        })
+    })
+    .await;
+    match window {
+        Ok(ok) => ok_res(id, &ok),
+        Err(e) => e.into_res(id),
+    }
+}
+
+/// Standard base64 with padding, for `fs.read` windows.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b1 = chunk.get(1).copied();
+        let b2 = chunk.get(2).copied();
+        let group = (u32::from(chunk[0]) << 16)
+            | (u32::from(b1.unwrap_or(0)) << 8)
+            | u32::from(b2.unwrap_or(0));
+        let sextet = |shift: u32| {
+            let index = u8::try_from((group >> shift) & 63).unwrap_or(0);
+            char::from(ALPHABET[usize::from(index)])
+        };
+        out.push(sextet(18));
+        out.push(sextet(12));
+        out.push(if b1.is_some() { sextet(6) } else { '=' });
+        out.push(if b2.is_some() { sextet(0) } else { '=' });
+    }
+    out
+}
+
 /// Maps a core failure onto the closed error-code set.
 fn ctx_res(id: &str, e: &CtxError) -> ResFrame {
     let code = match e {
@@ -2065,6 +2276,28 @@ fn answer_res(id: &str, result: Result<(), AnswerError>) -> ResFrame {
         Ok(()) => ResFrame::ok_empty(id),
         Err(e) => ResFrame::error(id, answer_code(&e), error_chain(&e)),
     }
+}
+
+/// Resolves a callback tool call. A result is accepted from any
+/// connection attached to the call's session, not just the tool's
+/// owner.
+async fn tool_result_res(core: &Ctx, id: &str, result: ToolResult, conn: &Connection) -> ResFrame {
+    let Some(sid) = core.harness().callback_session(&result.call_id) else {
+        return ResFrame::error(
+            id,
+            ErrorCode::NotFound,
+            format!("no pending call {}", result.call_id),
+        );
+    };
+    if !conn.attached.contains_key(&sid) {
+        return ResFrame::error(id, ErrorCode::Denied, "not attached to the call's session");
+    }
+    let outcome = match (result.result, result.error) {
+        (_, Some(error)) => Err(error),
+        (value, None) => Ok(value.unwrap_or(Value::Null)),
+    };
+    let applied = core.harness().tool_result(&result.call_id, outcome).await;
+    answer_res(id, applied.map(|_| ()))
 }
 
 /// Feeds a pasted value into a live login flow this connection issued.
@@ -2858,9 +3091,11 @@ enum Grant {
 fn required_grant(request: &Request) -> Grant {
     match request {
         Request::Hello(_) | Request::LoginInput(_) | Request::LoginCancel(_) => Grant::Any,
-        Request::SessionList(_) | Request::SessionAttach(_) | Request::SessionDetach(_) => {
-            Grant::Read
-        }
+        Request::SessionList(_)
+        | Request::SessionAttach(_)
+        | Request::SessionDetach(_)
+        | Request::FsList(_)
+        | Request::FsRead(_) => Grant::Read,
         Request::SessionCreate(_)
         | Request::SessionSend(_)
         | Request::SessionRun(_)
@@ -2906,6 +3141,8 @@ fn addressed_session(request: &Request) -> Option<&str> {
         Request::SessionKill(r) => Some(&r.session),
         Request::SessionDelete(r) => Some(&r.session),
         Request::ToolRegister(r) => Some(&r.session),
+        Request::FsList(r) => Some(&r.session),
+        Request::FsRead(r) => Some(&r.session),
         _ => None,
     }
 }
@@ -3421,6 +3658,21 @@ mod tests {
 
         async fn list(&self, _: &[String]) -> Result<Vec<SandboxInfo>, SandboxError> {
             Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn base64_matches_the_rfc_4648_vectors() {
+        for (input, expected) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64(input.as_bytes()), expected, "{input:?}");
         }
     }
 

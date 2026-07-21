@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { listFiles, message, rawFileUrl } from "../actions";
+import { downloadWorkspaceFile, listFiles, message, readWorkspaceFile } from "../actions";
 import { isImagePath } from "../attachments";
 import { fmtAgo, fmtBytes } from "../format";
 import type { FileEntry } from "../wire";
@@ -13,14 +13,12 @@ interface Preview {
   name: string;
   size: number;
   state: "loading" | "image" | "text" | "binary" | "toolarge" | "error";
+  // an object URL over the fetched image bytes; revoked when the
+  // preview goes
+  imageUrl?: string;
   text?: string;
   truncated?: boolean;
   error?: string;
-}
-
-function isTextType(contentType: string): boolean {
-  if (contentType.startsWith("text/")) return true;
-  return /json|xml|javascript|yaml|toml|x-sh/.test(contentType);
 }
 
 function joinPath(dir: string, name: string): string {
@@ -68,6 +66,29 @@ function EntryRow({ entry, onOpen }: { entry: FileEntry; onOpen: (e: FileEntry) 
   );
 }
 
+function DownloadButton({ sid, path }: { sid: string; path: string }) {
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  return (
+    <>
+      <button
+        class="btn btn-ghost btn-sm"
+        disabled={busy}
+        onClick={() => {
+          setBusy(true);
+          setFailed(false);
+          downloadWorkspaceFile(sid, path)
+            .catch(() => setFailed(true))
+            .finally(() => setBusy(false));
+        }}
+      >
+        {busy ? <Spinner /> : "Download"}
+      </button>
+      {failed && <span class="form-error">Download failed</span>}
+    </>
+  );
+}
+
 function PreviewView({ sid, p, onBack }: { sid: string; p: Preview; onBack: () => void }) {
   return (
     <div class="file-preview">
@@ -79,9 +100,7 @@ function PreviewView({ sid, p, onBack }: { sid: string; p: Preview; onBack: () =
           {p.name}
         </span>
         <span class="file-size num">{fmtBytes(p.size)}</span>
-        <a class="btn btn-ghost btn-sm" href={rawFileUrl(sid, p.path, true)} download={p.name}>
-          Download
-        </a>
+        <DownloadButton sid={sid} path={p.path} />
       </div>
       {p.state === "loading" && (
         <p class="files-note">
@@ -89,8 +108,8 @@ function PreviewView({ sid, p, onBack }: { sid: string; p: Preview; onBack: () =
         </p>
       )}
       {p.state === "error" && <p class="form-error">{p.error}</p>}
-      {p.state === "image" && (
-        <img class="file-image" src={rawFileUrl(sid, p.path)} alt={p.name} />
+      {p.state === "image" && p.imageUrl && (
+        <img class="file-image" src={p.imageUrl} alt={p.name} />
       )}
       {p.state === "text" && (
         <>
@@ -101,10 +120,10 @@ function PreviewView({ sid, p, onBack }: { sid: string; p: Preview; onBack: () =
         </>
       )}
       {p.state === "toolarge" && (
-        <p class="files-note">Too large to preview inline. Use the download link above.</p>
+        <p class="files-note">Too large to preview inline. Use the download button above.</p>
       )}
       {p.state === "binary" && (
-        <p class="files-note">Binary file. Use the download link above.</p>
+        <p class="files-note">Binary file. Use the download button above.</p>
       )}
     </div>
   );
@@ -123,8 +142,22 @@ export function FilesPanel({
   const [entries, setEntries] = useState<FileEntry[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | undefined>(undefined);
-  const [preview, setPreview] = useState<Preview | null>(null);
+  const [preview, setPreviewState] = useState<Preview | null>(null);
   const genRef = useRef(0);
+  const previewGen = useRef(0);
+
+  // one seam for preview replacement, so a superseded image's object
+  // URL is always revoked
+  const setPreview = (next: Preview | null) => {
+    setPreviewState((prev) => {
+      if (prev?.imageUrl && prev.imageUrl !== next?.imageUrl) {
+        URL.revokeObjectURL(prev.imageUrl);
+      }
+      return next;
+    });
+  };
+
+  useEffect(() => () => setPreview(null), []);
 
   const load = (target: string) => {
     const gen = ++genRef.current;
@@ -134,7 +167,7 @@ export function FilesPanel({
       .then((r) => {
         if (gen !== genRef.current) return;
         setPath(target);
-        setEntries(r.entries);
+        setEntries(r);
         setLoading(false);
       })
       .catch((err) => {
@@ -163,8 +196,19 @@ export function FilesPanel({
     }
     const filePath = joinPath(path, entry.name);
     const base = { path: filePath, name: entry.name, size: entry.size };
+    const gen = ++previewGen.current;
     if (isImagePath(entry.name)) {
-      setPreview({ ...base, state: "image" });
+      setPreview({ ...base, state: "loading" });
+      readWorkspaceFile(sid, filePath, Number.MAX_SAFE_INTEGER)
+        .then(({ bytes }) => {
+          if (gen !== previewGen.current) return;
+          const imageUrl = URL.createObjectURL(new Blob([bytes]));
+          setPreview({ ...base, state: "image", imageUrl });
+        })
+        .catch((err: unknown) => {
+          if (gen !== previewGen.current) return;
+          setPreview({ ...base, state: "error", error: message(err) });
+        });
       return;
     }
     if (entry.size > TEXT_FETCH_MAX) {
@@ -172,15 +216,16 @@ export function FilesPanel({
       return;
     }
     setPreview({ ...base, state: "loading" });
-    fetch(rawFileUrl(sid, filePath))
-      .then(async (res) => {
-        if (!res.ok) throw new Error(`fetch failed (${res.status})`);
-        const type = res.headers.get("content-type") ?? "";
-        if (type && !isTextType(type)) {
+    readWorkspaceFile(sid, filePath, TEXT_FETCH_MAX)
+      .then(({ bytes }) => {
+        if (gen !== previewGen.current) return;
+        let text: string;
+        try {
+          text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+        } catch {
           setPreview({ ...base, state: "binary" });
           return;
         }
-        const text = await res.text();
         setPreview({
           ...base,
           state: "text",
@@ -188,7 +233,8 @@ export function FilesPanel({
           truncated: text.length > TEXT_RENDER_MAX,
         });
       })
-      .catch((err) => {
+      .catch((err: unknown) => {
+        if (gen !== previewGen.current) return;
         setPreview({ ...base, state: "error", error: message(err) });
       });
   };
@@ -205,7 +251,14 @@ export function FilesPanel({
         </button>
       </div>
       {preview ? (
-        <PreviewView sid={sid} p={preview} onBack={() => setPreview(null)} />
+        <PreviewView
+          sid={sid}
+          p={preview}
+          onBack={() => {
+            previewGen.current++;
+            setPreview(null);
+          }}
+        />
       ) : (
         <>
           <Crumbs path={path} onGo={load} />
