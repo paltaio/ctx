@@ -17,9 +17,10 @@ use ctx::engine::fake::FakeEngine;
 use ctx::sandbox::SandboxDriver;
 use ctx::server::{ServeError, Server};
 use ctx::wire::{
-    EngineLogin, EngineLoginOk, EngineStatus, ErrorCode, Frame, Hello, KeyCreate, KeyCreateOk,
-    KeyRevoke, LoginCancel, LoginInput, Request, ResFrame, SessionAttach, SessionKill,
-    SessionListOk, SessionSend, SessionSetProfile, SessionState, WireError,
+    AccountAssign, EngineLogin, EngineLoginOk, EngineStatus, ErrorCode, Frame, Hello, KeyCreate,
+    KeyCreateOk, KeyRevoke, LoginCancel, LoginInput, Policies, ProfileCreate, RateLimitAction,
+    RateLimitPolicy, Request, ResFrame, SessionAttach, SessionKill, SessionListOk, SessionSend,
+    SessionSetProfile, SessionState, WireError,
 };
 use ctx::{Ctx, SessionSpec};
 use futures_util::StreamExt;
@@ -66,11 +67,40 @@ async fn daemon(script: &str, max_sessions: Option<u32>) -> Daemon {
         tokio::spawn(async move { server.serve_unix(&socket).await })
     };
     wait_for_socket(&socket).await;
+    bind_default_account(&socket).await;
     Daemon {
         _dir: dir,
         socket,
         _task: task,
     }
+}
+
+/// Materializes the fake engine's `default` account and binds it as
+/// profile `default`'s account, so keyed creates resolve.
+async fn bind_default_account(socket: &Path) {
+    let mut c = host_client(socket).await;
+    let res = request(
+        &mut c,
+        "pc",
+        &Request::ProfileCreate(ProfileCreate {
+            engine: "fake".into(),
+            name: "default".into(),
+            kind: None,
+        }),
+    )
+    .await;
+    assert!(res.ok, "profile.create failed: {res:?}");
+    let res = request(
+        &mut c,
+        "aa",
+        &Request::AccountAssign(AccountAssign {
+            profile: "default".into(),
+            engine: "fake".into(),
+            account: Some("default".into()),
+        }),
+    )
+    .await;
+    assert!(res.ok, "account.assign failed: {res:?}");
 }
 
 async fn build_ctx(state_dir: PathBuf, script: &str) -> Ctx {
@@ -414,6 +444,55 @@ async fn keyed_creates_reject_profiles_workspace_and_kit() {
 }
 
 #[tokio::test]
+async fn keyed_creates_reject_failover_rate_limit_actions() {
+    let d = daemon(FAST_SCRIPT, None).await;
+    let minted = mint_key(&d.socket, &["sessions"], Some("default")).await;
+    let mut c = keyed_client(&d.socket, &minted.token).await;
+
+    let with_rate_limit = |policy| {
+        create_req(SessionSpec {
+            engine: "fake".into(),
+            model: Some("fake-1".into()),
+            prompt: "p".into(),
+            policies: Some(Policies {
+                rate_limit: Some(policy),
+                ..Policies::default()
+            }),
+            ..SessionSpec::default()
+        })
+    };
+
+    let all = RateLimitPolicy::All(RateLimitAction::Failover("backup".into()));
+    let per_engine = RateLimitPolicy::PerEngine(
+        [
+            (
+                "fake".to_owned(),
+                RateLimitAction::Failover("backup".into()),
+            ),
+            ("other".to_owned(), RateLimitAction::Wait),
+        ]
+        .into(),
+    );
+    for (id, policy) in [("fa", all), ("fp", per_engine)] {
+        let res = request(&mut c, id, &with_rate_limit(policy)).await;
+        assert_eq!(error(&res).code, ErrorCode::Invalid, "{id}: {res:?}");
+    }
+
+    // The rejections happen before any session exists.
+    let mut host = host_client(&d.socket).await;
+    assert!(list_sessions(&mut host, "lh").await.sessions.is_empty());
+
+    // A wait action stays available to keyed creates.
+    let sid = create_session(
+        &mut c,
+        "cw",
+        &with_rate_limit(RateLimitPolicy::All(RateLimitAction::Wait)),
+    )
+    .await;
+    wait_completed(&mut c, &sid).await;
+}
+
+#[tokio::test]
 async fn login_flows_answer_only_their_own_connection() {
     let d = daemon(FAST_SCRIPT, None).await;
     let mut opener = host_client(&d.socket).await;
@@ -593,6 +672,7 @@ async fn a_keyed_sessions_owner_survives_a_daemon_restart() {
             tokio::spawn(async move { server.serve_unix(&socket).await })
         };
         wait_for_socket(&socket).await;
+        bind_default_account(&socket).await;
         let minted = mint_key(&socket, &["sessions"], Some("default")).await;
         let mut keyed = keyed_client(&socket, &minted.token).await;
         let sid = create_session(&mut keyed, "c1", &keyed_create()).await;

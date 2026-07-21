@@ -19,8 +19,8 @@ use ctx::engine::fake::FakeEngine;
 use ctx::sandbox::SandboxDriver;
 use ctx::server::{ServeError, Server, WsConfig};
 use ctx::wire::{
-    ErrorCode, Frame, Hello, KeyCreate, KeyCreateOk, KeyList, KeyListOk, KeyRevoke, ReqFrame,
-    Request, ResFrame, SessionList,
+    AccountAssign, ErrorCode, Frame, Hello, KeyCreate, KeyCreateOk, KeyList, KeyListOk, KeyRevoke,
+    ProfileCreate, ReqFrame, Request, ResFrame, SessionList,
 };
 use ctx::{Ctx, SessionSpec};
 use futures_util::{SinkExt, StreamExt};
@@ -88,6 +88,28 @@ async fn daemon() -> Daemon {
         .unwrap();
     let addr = listener.local_addr().unwrap();
     let ws = tokio::spawn(listener.run());
+    // Keyed creates resolve profile "default" through its account
+    // binding; materialize the fake account and bind it host-side.
+    host_ok(
+        &socket,
+        "pc",
+        &Request::ProfileCreate(ProfileCreate {
+            engine: "fake".into(),
+            name: "default".into(),
+            kind: None,
+        }),
+    )
+    .await;
+    host_ok(
+        &socket,
+        "aa",
+        &Request::AccountAssign(AccountAssign {
+            profile: "default".into(),
+            engine: "fake".into(),
+            account: Some("default".into()),
+        }),
+    )
+    .await;
     Daemon {
         _dir: dir,
         socket,
@@ -95,6 +117,15 @@ async fn daemon() -> Daemon {
         _unix: unix,
         _ws: ws,
     }
+}
+
+/// One host-authority request over the unix socket, asserted ok.
+async fn host_ok(socket: &Path, id: &str, req: &Request) {
+    let mut c = common_wire::connect(socket).await;
+    common_wire::hello(&mut c, WAIT).await;
+    common_wire::send_req(&mut c, id, req).await;
+    let res = common_wire::next_res(&mut c, WAIT).await;
+    assert!(res.ok, "{id} failed: {res:?}");
 }
 
 async fn wait_for_socket(socket: &Path) {

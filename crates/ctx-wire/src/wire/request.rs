@@ -42,6 +42,8 @@ wire_enum! {
         "profile.list" => ProfileList(ProfileList),
         "profile.delete" => ProfileDelete(ProfileDelete),
         "kit.list" => KitList(KitList),
+        "account.list" => AccountList(AccountList),
+        "account.assign" => AccountAssign(AccountAssign),
         "key.create" => KeyCreate(KeyCreate),
         "key.list" => KeyList(KeyList),
         "key.revoke" => KeyRevoke(KeyRevoke),
@@ -431,6 +433,20 @@ pub struct ProfileDelete {
 /// Lists the kits under the state directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KitList {}
+
+/// Lists accounts and profile bindings visible to the caller.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountList {}
+
+/// Binds an account as a profile's account for one engine, last write
+/// wins; a null or absent `account` clears the binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountAssign {
+    pub profile: String,
+    pub engine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+}
 
 /// Mints a scoped API key. The response carries the token once; no
 /// later operation ever echoes it.

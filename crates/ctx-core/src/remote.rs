@@ -1,12 +1,17 @@
-//! Remote-access API keys: minting, verification, and revocation over
+//! Remote-access API keys, account ownership, and profile bindings over
 //! the registry at `<state>/remote.json`.
 //!
 //! A key's secret is `ctx_` plus 64 lowercase hex characters from the OS
 //! CSPRNG. It exists only in the [`MintedKey`] returned by
 //! [`Registry::create`]; the registry stores its SHA-256 and a short
 //! hint, so the file never contains secret material.
+//!
+//! Accounts are the credential directories under `profiles/<engine>/`;
+//! the registry stores only metadata beside them: an ownership row per
+//! account that is not pool-owned (absence means pool), and a profile
+//! map binding each profile name to one account per engine.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
@@ -15,6 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
+
+pub use ctx_wire::profiles::AccountOwner;
 
 const REMOTE_FILE: &str = "remote.json";
 const REMOTE_TMP: &str = "remote.json.tmp";
@@ -37,6 +44,16 @@ pub enum RemoteError {
     EmptyScopes,
     #[error("invalid profile name {name:?}")]
     InvalidProfile { name: String },
+    #[error("invalid engine name {name:?}")]
+    InvalidEngine { name: String },
+    #[error("invalid account name {name:?}")]
+    InvalidAccount { name: String },
+    #[error("account {engine}/{name} is private to profile {owner}")]
+    ForeignAccount {
+        engine: String,
+        name: String,
+        owner: String,
+    },
     #[error("key {id} not found")]
     NotFound { id: String },
     #[error("io error at {}", path.display())]
@@ -159,13 +176,26 @@ pub enum Verification {
     Unknown,
 }
 
-/// The registry file. Later additions (account ownership, profile
-/// bindings) land as sibling maps beside `keys`; unknown fields are
-/// ignored on load, so the shape extends without a format break.
+/// One account's ownership row. An account with no row is pool-owned,
+/// which is the migration stance in full: every pre-existing credential
+/// directory is a pool account with no rewrite of existing state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct AccountRow {
+    owner: AccountOwner,
+}
+
+/// The registry file: the key rows, the account ownership rows keyed
+/// `<engine>/<name>`, and the profile map (profile name to its
+/// engine -> account bindings). Unknown fields are ignored on load, so
+/// the shape extends without a format break.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct RegistryFile {
     #[serde(default)]
     keys: Vec<KeyRow>,
+    #[serde(default)]
+    accounts: BTreeMap<String, AccountRow>,
+    #[serde(default)]
+    profiles: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// The key registry: `<state>/remote.json` loaded once and held in
@@ -182,6 +212,8 @@ pub struct Registry {
 struct Inner {
     keys: Vec<KeyRow>,
     by_digest: HashMap<[u8; 32], usize>,
+    accounts: BTreeMap<String, AccountRow>,
+    profiles: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Registry {
@@ -209,6 +241,8 @@ impl Registry {
             inner: Mutex::new(Inner {
                 keys: file.keys,
                 by_digest,
+                accounts: file.accounts,
+                profiles: file.profiles,
             }),
         })
     }
@@ -267,8 +301,18 @@ impl Registry {
         let mut inner = self.lock();
         let slot = inner.keys.len();
         inner.keys.push(row.clone());
-        if let Err(e) = self.persist(&inner.keys) {
+        // A profile springs into existence when first referenced; the
+        // bound name lands in the profile map, empty until an
+        // assignment or login binds an account.
+        let fresh_profile = profile.filter(|name| !inner.profiles.contains_key(*name));
+        if let Some(name) = fresh_profile {
+            inner.profiles.insert(name.to_owned(), BTreeMap::new());
+        }
+        if let Err(e) = self.persist(&inner) {
             inner.keys.pop();
+            if let Some(name) = fresh_profile {
+                inner.profiles.remove(name);
+            }
             return Err(e);
         }
         inner.by_digest.insert(digest, slot);
@@ -326,11 +370,145 @@ impl Registry {
         // fails, so no reader ever observes a revocation disk does not
         // hold.
         inner.keys[slot].revoked = Some(now_rfc3339());
-        if let Err(e) = self.persist(&inner.keys) {
+        if let Err(e) = self.persist(&inner) {
             inner.keys[slot].revoked = None;
             return Err(e);
         }
         Ok(inner.keys[slot].clone())
+    }
+
+    /// Binds an account as the profile's account for the engine, last
+    /// write wins; `None` clears the binding. The profile springs into
+    /// existence when first referenced. Whether the account exists on
+    /// disk is the caller's check; ownership is checked here, and
+    /// another profile's private account is refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RemoteError::InvalidProfile`], [`RemoteError::InvalidEngine`],
+    /// or [`RemoteError::InvalidAccount`] for a name outside the
+    /// grammar, [`RemoteError::ForeignAccount`] for another profile's
+    /// private account, and an io error when the registry cannot be
+    /// persisted (the binding then does not change).
+    pub fn assign(
+        &self,
+        profile: &str,
+        engine: &str,
+        account: Option<&str>,
+    ) -> Result<(), RemoteError> {
+        if !crate::profiles::valid_profile_name(profile) {
+            return Err(RemoteError::InvalidProfile {
+                name: profile.to_owned(),
+            });
+        }
+        if !crate::profiles::valid_profile_name(engine) {
+            return Err(RemoteError::InvalidEngine {
+                name: engine.to_owned(),
+            });
+        }
+        if let Some(account) = account
+            && !crate::profiles::valid_profile_name(account)
+        {
+            return Err(RemoteError::InvalidAccount {
+                name: account.to_owned(),
+            });
+        }
+        let mut inner = self.lock();
+        if let Some(account) = account
+            && let Some(row) = inner.accounts.get(&account_key(engine, account))
+            && let AccountOwner::Profile(owner) = &row.owner
+            && owner != profile
+        {
+            return Err(RemoteError::ForeignAccount {
+                engine: engine.to_owned(),
+                name: account.to_owned(),
+                owner: owner.clone(),
+            });
+        }
+        let previous = inner.profiles.get(profile).cloned();
+        let bindings = inner.profiles.entry(profile.to_owned()).or_default();
+        match account {
+            Some(account) => {
+                bindings.insert(engine.to_owned(), account.to_owned());
+            }
+            None => {
+                bindings.remove(engine);
+            }
+        }
+        if let Err(e) = self.persist(&inner) {
+            match previous {
+                Some(bindings) => {
+                    inner.profiles.insert(profile.to_owned(), bindings);
+                }
+                None => {
+                    inner.profiles.remove(profile);
+                }
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Drops an account's ownership row and clears every profile
+    /// binding naming it, in one persisted write. Returns whether the
+    /// registry referenced the account at all, so a repeated
+    /// `profile.delete` can tell a completed cleanup from a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns an io error when the registry cannot be persisted (the
+    /// references then remain).
+    pub fn forget_account(&self, engine: &str, name: &str) -> Result<bool, RemoteError> {
+        let key = account_key(engine, name);
+        let mut inner = self.lock();
+        let removed_row = inner.accounts.remove(&key);
+        let mut cleared = Vec::new();
+        for (profile, bindings) in &mut inner.profiles {
+            if bindings.get(engine).is_some_and(|bound| bound == name) {
+                bindings.remove(engine);
+                cleared.push(profile.clone());
+            }
+        }
+        if removed_row.is_none() && cleared.is_empty() {
+            return Ok(false);
+        }
+        if let Err(e) = self.persist(&inner) {
+            if let Some(row) = removed_row {
+                inner.accounts.insert(key, row);
+            }
+            for profile in cleared {
+                if let Some(bindings) = inner.profiles.get_mut(&profile) {
+                    bindings.insert(engine.to_owned(), name.to_owned());
+                }
+            }
+            return Err(e);
+        }
+        Ok(true)
+    }
+
+    /// The account's owner; an account with no ownership row is
+    /// pool-owned.
+    pub fn account_owner(&self, engine: &str, name: &str) -> AccountOwner {
+        self.lock()
+            .accounts
+            .get(&account_key(engine, name))
+            .map_or(AccountOwner::Pool, |row| row.owner.clone())
+    }
+
+    /// Snapshots the whole profile map: every profile's engine ->
+    /// account bindings.
+    pub fn profiles(&self) -> BTreeMap<String, BTreeMap<String, String>> {
+        self.lock().profiles.clone()
+    }
+
+    /// One profile's engine -> account bindings; a profile the registry
+    /// does not hold has none.
+    pub fn profile_bindings(&self, profile: &str) -> BTreeMap<String, String> {
+        self.lock()
+            .profiles
+            .get(profile)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Snapshots every row, revoked included, in creation order.
@@ -355,12 +533,14 @@ impl Registry {
 
     /// Rewrites the whole file, mode 0600, published by atomic rename so
     /// a crash never leaves a partial registry under its name.
-    fn persist(&self, keys: &[KeyRow]) -> Result<(), RemoteError> {
+    fn persist(&self, inner: &Inner) -> Result<(), RemoteError> {
         let path = self.dir.join(REMOTE_FILE);
         let tmp = self.dir.join(REMOTE_TMP);
         fs::create_dir_all(&self.dir).map_err(|e| io_err(&self.dir, e))?;
         let file = RegistryFile {
-            keys: keys.to_vec(),
+            keys: inner.keys.clone(),
+            accounts: inner.accounts.clone(),
+            profiles: inner.profiles.clone(),
         };
         let mut data = serde_json::to_vec_pretty(&file).map_err(|e| RemoteError::Json {
             path: path.clone(),
@@ -386,6 +566,11 @@ impl Registry {
         drop(file);
         fs::rename(&tmp, &path).map_err(|e| io_err(&path, e))
     }
+}
+
+/// The ownership-map key for one account.
+fn account_key(engine: &str, name: &str) -> String {
+    format!("{engine}/{name}")
 }
 
 /// Builds the digest index, rejecting malformed and duplicate hashes:
@@ -687,8 +872,7 @@ mod tests {
         let path = dir.path().join(REMOTE_FILE);
         let mut file: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        file["accounts"] = serde_json::json!({"claude/work": {"owner": "pool"}});
-        file["profiles"] = serde_json::json!({"default": {"claude": "work"}});
+        file["quotas"] = serde_json::json!({"k_0": {"sessions": 3}});
         std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
 
         let reloaded = Registry::open(dir.path()).unwrap();
@@ -696,6 +880,168 @@ mod tests {
             reloaded.verify(&minted.token),
             Verification::Valid(_)
         ));
+    }
+
+    #[test]
+    fn assign_binds_pool_and_own_private_accounts_and_refuses_foreign() {
+        let (dir, registry) = open_registry();
+
+        // A pool account (no ownership row) binds to any profile.
+        registry.assign("alpha", "claude", Some("work")).unwrap();
+        registry.assign("beta", "claude", Some("work")).unwrap();
+        assert_eq!(
+            registry.profile_bindings("alpha"),
+            BTreeMap::from([("claude".to_owned(), "work".to_owned())])
+        );
+        assert_eq!(
+            registry.profile_bindings("beta"),
+            BTreeMap::from([("claude".to_owned(), "work".to_owned())])
+        );
+
+        // A private account binds only to its owning profile.
+        {
+            let mut inner = registry.lock();
+            inner.accounts.insert(
+                account_key("claude", "secret"),
+                AccountRow {
+                    owner: AccountOwner::Profile("alpha".to_owned()),
+                },
+            );
+        }
+        registry.assign("alpha", "claude", Some("secret")).unwrap();
+        match registry.assign("beta", "claude", Some("secret")) {
+            Err(RemoteError::ForeignAccount {
+                engine,
+                name,
+                owner,
+            }) => {
+                assert_eq!(engine, "claude");
+                assert_eq!(name, "secret");
+                assert_eq!(owner, "alpha");
+            }
+            other => panic!("expected foreign account, got {other:?}"),
+        }
+
+        // Bindings survive a reload.
+        drop(registry);
+        let reloaded = Registry::open(dir.path()).unwrap();
+        assert_eq!(
+            reloaded.profile_bindings("alpha"),
+            BTreeMap::from([("claude".to_owned(), "secret".to_owned())])
+        );
+        assert_eq!(
+            reloaded.account_owner("claude", "secret"),
+            AccountOwner::Profile("alpha".to_owned())
+        );
+        assert_eq!(reloaded.account_owner("claude", "work"), AccountOwner::Pool);
+    }
+
+    #[test]
+    fn assign_validates_names_last_write_wins_and_none_clears() {
+        let (_dir, registry) = open_registry();
+
+        assert!(matches!(
+            registry.assign("../up", "claude", Some("work")),
+            Err(RemoteError::InvalidProfile { .. })
+        ));
+        assert!(matches!(
+            registry.assign("alpha", "../up", Some("work")),
+            Err(RemoteError::InvalidEngine { .. })
+        ));
+        assert!(matches!(
+            registry.assign("alpha", "claude", Some("../up")),
+            Err(RemoteError::InvalidAccount { .. })
+        ));
+
+        registry.assign("alpha", "claude", Some("one")).unwrap();
+        registry.assign("alpha", "claude", Some("two")).unwrap();
+        assert_eq!(
+            registry.profile_bindings("alpha"),
+            BTreeMap::from([("claude".to_owned(), "two".to_owned())])
+        );
+
+        registry.assign("alpha", "claude", None).unwrap();
+        assert!(registry.profile_bindings("alpha").is_empty());
+        // The cleared profile still exists in the map.
+        assert!(registry.profiles().contains_key("alpha"));
+    }
+
+    #[test]
+    fn forget_account_drops_the_row_and_every_binding_once() {
+        let (dir, registry) = open_registry();
+        registry.assign("alpha", "claude", Some("work")).unwrap();
+        registry.assign("beta", "claude", Some("work")).unwrap();
+        registry.assign("beta", "codex", Some("other")).unwrap();
+        {
+            let mut inner = registry.lock();
+            inner.accounts.insert(
+                account_key("claude", "work"),
+                AccountRow {
+                    owner: AccountOwner::Profile("alpha".to_owned()),
+                },
+            );
+        }
+
+        assert!(registry.forget_account("claude", "work").unwrap());
+        assert!(registry.profile_bindings("alpha").is_empty());
+        assert_eq!(
+            registry.profile_bindings("beta"),
+            BTreeMap::from([("codex".to_owned(), "other".to_owned())])
+        );
+        assert_eq!(registry.account_owner("claude", "work"), AccountOwner::Pool);
+
+        // Nothing left to forget: the second call reports a no-op, and
+        // the cleanup survived on disk.
+        assert!(!registry.forget_account("claude", "work").unwrap());
+        let reloaded = Registry::open(dir.path()).unwrap();
+        assert!(reloaded.profile_bindings("alpha").is_empty());
+    }
+
+    #[test]
+    fn a_key_create_materializes_its_profile() {
+        let (dir, registry) = open_registry();
+        registry
+            .create(None, &scopes(&["sessions"]), Some("tenant"))
+            .unwrap();
+
+        assert_eq!(registry.profile_bindings("tenant"), BTreeMap::new());
+        assert!(registry.profiles().contains_key("tenant"));
+        let reloaded = Registry::open(dir.path()).unwrap();
+        assert!(reloaded.profiles().contains_key("tenant"));
+    }
+
+    #[test]
+    fn account_owner_rows_round_trip_through_the_file() {
+        let (dir, registry) = open_registry();
+        {
+            let mut inner = registry.lock();
+            inner.accounts.insert(
+                account_key("claude", "priv"),
+                AccountRow {
+                    owner: AccountOwner::Profile("alpha".to_owned()),
+                },
+            );
+            inner.accounts.insert(
+                account_key("codex", "shared"),
+                AccountRow {
+                    owner: AccountOwner::Pool,
+                },
+            );
+            registry.persist(&inner).unwrap();
+        }
+
+        let bytes = std::fs::read_to_string(dir.path().join(REMOTE_FILE)).unwrap();
+        assert!(bytes.contains("\"pool\""), "{bytes}");
+        assert!(bytes.contains("\"profile\": \"alpha\""), "{bytes}");
+        let reloaded = Registry::open(dir.path()).unwrap();
+        assert_eq!(
+            reloaded.account_owner("claude", "priv"),
+            AccountOwner::Profile("alpha".to_owned())
+        );
+        assert_eq!(
+            reloaded.account_owner("codex", "shared"),
+            AccountOwner::Pool
+        );
     }
 
     #[test]

@@ -30,18 +30,19 @@ use crate::image::cache::fetch_targets;
 use crate::image::{BuildRequest, ImageBuilder, ImageError, StatusReport};
 use crate::kits;
 use crate::profiles::{self, ProfileError, ProfileKind};
-use crate::remote::{KeyRow, RemoteError, Scope, Verification};
+use crate::remote::{AccountOwner, KeyRow, RemoteError, Scope, Verification};
 use crate::session::SessionError;
 use crate::store::{Store, StoreError};
 use crate::wire::{
-    EngineBinaryStatus, EngineLogin, EngineLoginOk, EngineLogout, EngineModels, EngineModelsOk,
-    EngineStatus, EngineStatusOk, EngineUsage, EngineUsageOk, ErrorCode, Event, EventFrame,
-    FetchedBinary, Frame, FrameCodec, FrameReader, FrameWriter, FramingError, Hello, HelloOk,
-    ImageFetch, ImageFetchOk, ImageReport, ImageStatusOk, KeyCreate, KeyCreateOk, KeyInfo,
-    KeyListOk, KeySummary, KitListOk, KitRow, KitSurface, LoginCancel, LoginDone, LoginInput,
-    LoginPrompt, ModelSummary, PROTO_VERSION, ProfileAuth, ProfileAuthState, ProfileCreate,
-    ProfileEnv, ProfileEnvOk, ProfileListOk, ProfileSetEnv, ProfileSummary, ReqFrame, Request,
-    ResFrame, SessionAttach, SessionAttachOk, SessionBroken, SessionCreateOk, SessionListOk,
+    AccountAssign, AccountEntry, AccountIdentity, AccountListOk, EngineBinaryStatus, EngineLogin,
+    EngineLoginOk, EngineLogout, EngineModels, EngineModelsOk, EngineStatus, EngineStatusOk,
+    EngineUsage, EngineUsageOk, ErrorCode, Event, EventFrame, FetchedBinary, Frame, FrameCodec,
+    FrameReader, FrameWriter, FramingError, Hello, HelloOk, ImageFetch, ImageFetchOk, ImageReport,
+    ImageStatusOk, KeyCreate, KeyCreateOk, KeyInfo, KeyListOk, KeySummary, KitListOk, KitRow,
+    KitSurface, LoginCancel, LoginDone, LoginInput, LoginPrompt, ModelSummary, PROTO_VERSION,
+    ProfileAuth, ProfileAuthState, ProfileCreate, ProfileEnv, ProfileEnvOk, ProfileListOk,
+    ProfileSetEnv, ProfileSummary, RateLimitAction, RateLimitPolicy, ReqFrame, Request, ResFrame,
+    SessionAttach, SessionAttachOk, SessionBroken, SessionCreate, SessionCreateOk, SessionListOk,
     SessionRun, SessionSend, SessionSetProfile, SessionState, SessionSummary, ToolSpec,
     error_chain,
 };
@@ -619,8 +620,12 @@ impl Server {
             (Some(core), Request::SessionCreate(spec)) => {
                 let mut spec = *spec;
                 let owner = conn.authority.key_id().map(str::to_owned);
-                // A tenant's credential selector is its key's profile
-                // binding; the gate already refused an explicit map.
+                // A tenant's credential selector is its key's profile,
+                // resolved through the registry's binding map into the
+                // per-engine profiles map local callers pass explicitly;
+                // the gate already refused an explicit map and a
+                // profile-less key. An engine the session needs with no
+                // binding fails here, before any sandbox work.
                 if let Authority::Key {
                     scopes,
                     profile: Some(profile),
@@ -628,7 +633,19 @@ impl Server {
                 } = &conn.authority
                     && !scopes.contains(&Scope::Admin)
                 {
-                    spec.profiles = BTreeMap::from([(spec.engine.clone(), profile.clone())]);
+                    let bindings = core.key_registry().profile_bindings(profile);
+                    if !bindings.contains_key(&spec.engine) {
+                        let res = ResFrame::error(
+                            &id,
+                            ErrorCode::Invalid,
+                            format!(
+                                "profile {profile} binds no account for engine {}",
+                                spec.engine
+                            ),
+                        );
+                        return Ok(sink.send(&Frame::Res(res)).await?);
+                    }
+                    spec.profiles = bindings;
                 }
                 let core = core.clone();
                 let capacity = self.capacity.clone();
@@ -720,36 +737,10 @@ impl Server {
         if scopes.contains(&Scope::Admin) {
             return None;
         }
-        if let Request::SessionCreate(spec) = request {
-            if !spec.profiles.is_empty() {
-                return Some(ResFrame::error(
-                    id,
-                    ErrorCode::Invalid,
-                    "profiles is not accepted on a keyed create; the key's profile binding \
-                     selects credentials",
-                ));
-            }
-            if spec.workspace.is_some() {
-                return Some(ResFrame::error(
-                    id,
-                    ErrorCode::Invalid,
-                    "workspace is not accepted on a keyed create",
-                ));
-            }
-            if spec.kit.is_some() {
-                return Some(ResFrame::error(
-                    id,
-                    ErrorCode::Denied,
-                    "kit is not available to a keyed create",
-                ));
-            }
-            if profile.is_none() {
-                return Some(ResFrame::error(
-                    id,
-                    ErrorCode::Invalid,
-                    "the key has no profile binding",
-                ));
-            }
+        if let Request::SessionCreate(spec) = request
+            && let Some(refusal) = keyed_create_refusal(id, spec, profile.is_some())
+        {
+            return Some(refusal);
         }
         if let Some(sid) = addressed_session(request)
             && !self.session_visible(key, sid).await
@@ -1077,6 +1068,8 @@ impl Server {
                 profile_delete_res(core, id, delete.engine, delete.name).await
             }
             Request::KitList(_) => kit_list_res(core, id).await,
+            Request::AccountList(_) => account_list_res(core, id, &conn.authority).await,
+            Request::AccountAssign(assign) => account_assign_res(core, id, assign).await,
             Request::KeyCreate(create) => key_create_res(core, id, create).await,
             Request::KeyList(_) => key_list_res(core, id),
             Request::KeyRevoke(revoke) => {
@@ -1738,7 +1731,10 @@ fn remote_code(e: &RemoteError) -> ErrorCode {
     match e {
         RemoteError::UnknownScope { .. }
         | RemoteError::EmptyScopes
-        | RemoteError::InvalidProfile { .. } => ErrorCode::Invalid,
+        | RemoteError::InvalidProfile { .. }
+        | RemoteError::InvalidEngine { .. }
+        | RemoteError::InvalidAccount { .. } => ErrorCode::Invalid,
+        RemoteError::ForeignAccount { .. } => ErrorCode::Denied,
         RemoteError::NotFound { .. } => ErrorCode::NotFound,
         RemoteError::Io { .. } | RemoteError::Json { .. } | RemoteError::Corrupt { .. } => {
             ErrorCode::Internal
@@ -1827,16 +1823,194 @@ async fn profile_env_res(core: &Ctx, id: &str, env: ProfileEnv) -> ResFrame {
     }
 }
 
-/// Deletes one profile.
+/// Deletes one profile, then drops its account ownership row and clears
+/// every profile binding naming it, persisted before the response. The
+/// credential directory goes first: an ownership row over a missing
+/// directory is inert, while a surviving private directory with no row
+/// would rejoin the pool. A repeated delete after a crash between the
+/// two steps completes the registry cleanup and answers ok.
 async fn profile_delete_res(core: &Ctx, id: &str, engine: String, name: String) -> ResFrame {
     let state_dir = core.state_dir().to_owned();
-    let joined =
-        tokio::task::spawn_blocking(move || profiles::delete(&state_dir, &engine, &name)).await;
+    let registry = Arc::clone(core.key_registry());
+    let joined = tokio::task::spawn_blocking(move || {
+        let removed = profiles::delete(&state_dir, &engine, &name);
+        let forgotten = match &removed {
+            Ok(()) | Err(ProfileError::NotFound { .. }) => registry.forget_account(&engine, &name),
+            Err(_) => Ok(false),
+        };
+        (removed, forgotten)
+    })
+    .await;
+    let Ok((removed, forgotten)) = joined else {
+        return ResFrame::error(id, ErrorCode::Internal, "profile task failed");
+    };
+    let forgotten = match forgotten {
+        Ok(forgotten) => forgotten,
+        Err(e) => return ResFrame::error(id, remote_code(&e), error_chain(&e)),
+    };
+    match removed {
+        Ok(()) => ResFrame::ok_empty(id),
+        Err(ProfileError::NotFound { .. }) if forgotten => ResFrame::ok_empty(id),
+        Err(e) => ResFrame::error(id, profile_code(&e), error_chain(&e)),
+    }
+}
+
+/// Binds or clears a profile's account for one engine. A bound account
+/// must exist as a credential directory and be pool-owned or private to
+/// the same profile; another profile's private account is refused.
+async fn account_assign_res(core: &Ctx, id: &str, assign: AccountAssign) -> ResFrame {
+    if let Some(account) = &assign.account {
+        let dir = match profiles::profile(core.state_dir(), &assign.engine, account) {
+            Ok(profile) => profile.dir,
+            Err(e) => return ResFrame::error(id, profile_code(&e), error_chain(&e)),
+        };
+        match tokio::task::spawn_blocking(move || dir.is_dir()).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return ResFrame::error(
+                    id,
+                    ErrorCode::Invalid,
+                    format!("no account {}/{account}", assign.engine),
+                );
+            }
+            Err(_) => return ResFrame::error(id, ErrorCode::Internal, "account task failed"),
+        }
+    }
+    let registry = Arc::clone(core.key_registry());
+    let joined = tokio::task::spawn_blocking(move || {
+        registry.assign(&assign.profile, &assign.engine, assign.account.as_deref())
+    })
+    .await;
     match joined {
         Ok(Ok(())) => ResFrame::ok_empty(id),
-        Ok(Err(e)) => ResFrame::error(id, profile_code(&e), error_chain(&e)),
-        Err(_) => ResFrame::error(id, ErrorCode::Internal, "profile task failed"),
+        Ok(Err(e)) => ResFrame::error(id, remote_code(&e), error_chain(&e)),
+        Err(_) => ResFrame::error(id, ErrorCode::Internal, "registry task failed"),
     }
+}
+
+/// The caller's view over the account surface.
+enum AccountView {
+    /// Host authority: every account and profile, unredacted.
+    Full,
+    /// Admin scope: every account and profile, private accounts
+    /// reduced to existence.
+    Admin,
+    /// `accounts` scope: the key's own profile; a key with no profile
+    /// binding sees nothing.
+    Tenant(Option<String>),
+}
+
+/// Answers `account.list`: the accounts on disk ordered by engine then
+/// name, filtered and redacted by the caller's view, plus the visible
+/// profile bindings. An ownership row over a missing directory is inert
+/// and never listed.
+async fn account_list_res(core: &Ctx, id: &str, authority: &Authority) -> ResFrame {
+    let view = match authority {
+        Authority::Host => AccountView::Full,
+        Authority::Key {
+            scopes, profile, ..
+        } => {
+            if scopes.contains(&Scope::Admin) {
+                AccountView::Admin
+            } else {
+                AccountView::Tenant(profile.clone())
+            }
+        }
+    };
+    let state_dir = core.state_dir().to_owned();
+    let joined = tokio::task::spawn_blocking(move || {
+        let mut rows = Vec::new();
+        for (engine, name) in profiles::list(&state_dir, None)? {
+            let Ok(profile) = profiles::profile(&state_dir, &engine, &name) else {
+                continue;
+            };
+            // A hand-corrupted env file degrades its row to the default
+            // kind; one bad account never fails the whole enumeration.
+            let kind = profiles::load_env(&state_dir, &engine, &name).map_or_else(
+                |e| {
+                    tracing::warn!(engine, name, error = %e, "account env unreadable; kind reads oauth");
+                    ProfileKind::default()
+                },
+                |env| env.kind,
+            );
+            let created = std::fs::metadata(&profile.dir)
+                .map_or_else(|_| rfc3339_secs(0), |meta| dir_created(&meta));
+            rows.push((engine, name, kind, created));
+        }
+        Ok::<_, ProfileError>(rows)
+    })
+    .await;
+    let rows = match joined {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(e)) => return ResFrame::error(id, profile_code(&e), error_chain(&e)),
+        Err(_) => return ResFrame::error(id, ErrorCode::Internal, "account task failed"),
+    };
+    let registry = core.key_registry();
+    let mut accounts = Vec::new();
+    for (engine, name, kind, created) in rows {
+        let owner = registry.account_owner(&engine, &name);
+        let (visible, redacted) = match (&view, &owner) {
+            (AccountView::Full, _) | (AccountView::Admin, AccountOwner::Pool) => (true, false),
+            (AccountView::Admin, AccountOwner::Profile(_)) => (true, true),
+            (AccountView::Tenant(Some(profile)), AccountOwner::Profile(holder)) => {
+                (holder == profile, false)
+            }
+            (AccountView::Tenant(_), _) => (false, false),
+        };
+        if !visible {
+            continue;
+        }
+        let account = if redacted || kind == ProfileKind::Env {
+            // An env account has no credential artifacts to read.
+            None
+        } else if let Some(adapter) = core.manager().engine(&engine)
+            && let Ok(profile) = profiles::profile(core.state_dir(), &engine, &name)
+        {
+            let info = adapter.account(&profile).await;
+            Some(AccountIdentity {
+                email: info.email,
+                plan: info.plan,
+                paid_until: info.paid_until,
+                subscribed_since: info.subscribed_since,
+            })
+        } else {
+            None
+        };
+        accounts.push(AccountEntry {
+            engine,
+            name,
+            owner,
+            created,
+            kind: (!redacted).then_some(kind),
+            account,
+        });
+    }
+    let profiles = match &view {
+        AccountView::Full | AccountView::Admin => registry.profiles(),
+        AccountView::Tenant(Some(profile)) => {
+            BTreeMap::from([(profile.clone(), registry.profile_bindings(profile))])
+        }
+        AccountView::Tenant(None) => BTreeMap::new(),
+    };
+    ok_res(id, &AccountListOk { accounts, profiles })
+}
+
+/// The directory's creation instant, RFC 3339; filesystems without a
+/// birth time fall back to the modification time.
+fn dir_created(meta: &std::fs::Metadata) -> String {
+    let time = meta
+        .created()
+        .or_else(|_| meta.modified())
+        .unwrap_or(std::time::UNIX_EPOCH);
+    let secs = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    rfc3339_secs(secs)
+}
+
+fn rfc3339_secs(secs: u64) -> String {
+    crate::engine::rfc3339_utc(i64::try_from(secs).unwrap_or(i64::MAX))
 }
 
 /// Maps a core failure onto the closed error-code set.
@@ -2416,6 +2590,7 @@ enum Grant {
     Any,
     Read,
     Sessions,
+    Accounts,
     Admin,
 }
 
@@ -2438,8 +2613,10 @@ fn required_grant(request: &Request) -> Grant {
         | Request::ApprovalAnswer(_)
         | Request::ToolRegister(_)
         | Request::ToolResult(_) => Grant::Sessions,
-        // session.set_profile names credential profiles by name, which a
-        // tenant must not do; the rest is server management.
+        Request::AccountList(_) => Grant::Accounts,
+        // session.set_profile and account.assign name credential
+        // profiles by name, which a tenant must not do; the rest is
+        // server management.
         _ => Grant::Admin,
     }
 }
@@ -2454,6 +2631,7 @@ fn scopes_allow(scopes: &[Scope], grant: Grant) -> bool {
         Grant::Any => true,
         Grant::Read => scopes.contains(&Scope::Read) || scopes.contains(&Scope::Sessions),
         Grant::Sessions => scopes.contains(&Scope::Sessions),
+        Grant::Accounts => scopes.contains(&Scope::Accounts),
         Grant::Admin => false,
     }
 }
@@ -2472,6 +2650,60 @@ fn addressed_session(request: &Request) -> Option<&str> {
         Request::ToolRegister(r) => Some(&r.session),
         _ => None,
     }
+}
+
+/// The keyed non-admin `session.create` restrictions: the spec may not
+/// select credentials, mount host paths, or pull kit secrets; the key's
+/// profile binding must exist to resolve credentials.
+fn keyed_create_refusal(id: &str, spec: &SessionCreate, bound: bool) -> Option<ResFrame> {
+    if !spec.profiles.is_empty() {
+        return Some(ResFrame::error(
+            id,
+            ErrorCode::Invalid,
+            "profiles is not accepted on a keyed create; the key's profile binding \
+             selects credentials",
+        ));
+    }
+    if spec.workspace.is_some() {
+        return Some(ResFrame::error(
+            id,
+            ErrorCode::Invalid,
+            "workspace is not accepted on a keyed create",
+        ));
+    }
+    if spec.kit.is_some() {
+        return Some(ResFrame::error(
+            id,
+            ErrorCode::Denied,
+            "kit is not available to a keyed create",
+        ));
+    }
+    let failover = spec
+        .policies
+        .as_ref()
+        .and_then(|policies| policies.rate_limit.as_ref())
+        .is_some_and(|rate_limit| match rate_limit {
+            RateLimitPolicy::All(action) => matches!(action, RateLimitAction::Failover(_)),
+            RateLimitPolicy::PerEngine(actions) => actions
+                .values()
+                .any(|action| matches!(action, RateLimitAction::Failover(_))),
+        });
+    if failover {
+        return Some(ResFrame::error(
+            id,
+            ErrorCode::Invalid,
+            "a failover rate-limit action is not available to a keyed create; \
+             failover names accounts",
+        ));
+    }
+    if !bound {
+        return Some(ResFrame::error(
+            id,
+            ErrorCode::Invalid,
+            "the key has no profile binding",
+        ));
+    }
+    None
 }
 
 /// The error reason a create refused by the capacity ceiling carries.

@@ -7,7 +7,7 @@ use url::Url;
 
 use super::SessionState;
 use crate::kits::{McpTransport, ResolvedKit};
-use crate::profiles::ProfileKind;
+use crate::profiles::{AccountOwner, ProfileKind};
 
 /// Successful `hello`: the selected protocol version and the server build.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +152,53 @@ pub struct ProfileSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileEnvOk {
     pub keys: Vec<String>,
+}
+
+/// Successful `account.list`: the accounts visible to the caller,
+/// ordered by engine then name, plus the visible profile bindings
+/// (profile name to its engine -> account map).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountListOk {
+    pub accounts: Vec<AccountEntry>,
+    pub profiles: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// One account row in an `account.list` response. A private account
+/// outside the caller's reach lists existence only: engine, name,
+/// owner, and created, with `kind` and `account` withheld.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountEntry {
+    pub engine: String,
+    pub name: String,
+    pub owner: AccountOwner,
+    /// RFC 3339 creation instant of the credential directory.
+    pub created: String,
+    /// How the account authenticates its engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ProfileKind>,
+    /// The account identity from the adapter's artifact read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<AccountIdentity>,
+}
+
+/// An account's identity as the adapter reads it from the credential
+/// artifacts - each field present when the artifacts name it,
+/// timestamps RFC 3339.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    /// The provider's plan name, as the artifacts spell it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// The paid-through instant: it advances on each renewal and
+    /// freezes into the end date after a cancellation, and the
+    /// artifacts cannot distinguish the two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paid_until: Option<String>,
+    /// When the subscription started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscribed_since: Option<String>,
 }
 
 /// Successful `key.create`: the minted key's public row plus the
