@@ -42,9 +42,7 @@ use crate::wire::{
     SessionSummary, ToolSpec, error_chain,
 };
 
-mod hub;
-
-pub use hub::{EventHub, Subscription};
+pub use ctx_core::hub::{EventHub, Subscription};
 
 /// Time connections get to finish in-flight writes after shutdown before
 /// they are aborted.
@@ -2138,7 +2136,7 @@ mod tests {
             level: "info".into(),
             message: "m".into(),
         });
-        for seq in 1..=(hub::HUB_QUEUE as u64 + 1) {
+        for seq in 1..=(ctx_core::hub::HUB_QUEUE as u64 + 1) {
             hub.publish(&EventFrame::new("s1", seq, &event).unwrap());
         }
 
@@ -2155,7 +2153,7 @@ mod tests {
                 other => panic!("unexpected item {other:?}"),
             }
         }
-        assert_eq!(last, hub::HUB_QUEUE as u64);
+        assert_eq!(last, ctx_core::hub::HUB_QUEUE as u64);
         task.await.unwrap().unwrap();
     }
 }

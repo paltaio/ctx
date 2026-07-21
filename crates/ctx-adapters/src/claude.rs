@@ -1,0 +1,3006 @@
+//! The claude engine adapter: builds `claude -p` turn execs and
+//! normalizes the CLI's stream-json output.
+//!
+//! Turns run headless with the tool allowlist and `--permission-mode
+//! dontAsk`, so native tools execute without prompts; the engine's own
+//! subagent and workflow tools stay on and allowlisted, while
+//! `AskUserQuestion` and `ExitPlanMode` are disallowed so questions go
+//! through the harness helpers. The prompt rides on stdin.
+//!
+//! First turns mint a fresh session id and pass it as `--session-id`, so
+//! the engine session is known from the exec's argv before the stream
+//! confirms it; the parser re-harvests the id from every streamed message
+//! that carries one, which is the authoritative source.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use tokio_util::sync::CancellationToken;
+
+use ctx_engine::{
+    AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, IoStep,
+    LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink,
+    ModelInfo, NativeEnd, NativeOp, Profile, ProfileAuth, RateLimitSignal, Sandbox, SessionFile,
+    SteerFiles, ToolSurface, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
+    degraded, failed, line_echoes_value, nonempty, now_unix_ms, oauth_status, proxy_env,
+    read_credentials_json, remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported,
+    uuid_v4,
+};
+use ctx_sandbox::{ExecHandle, SandboxError, SandboxId};
+use ctx_wire::kits::{McpServer, McpTransport, ResolvedKit};
+use ctx_wire::wire::{
+    AgentInput, AgentModelDiverged, AgentReasoning, AgentText, EngineAttempt, Event, Log,
+    TaskPhase, TaskUpdate, TaskUsage, ToolFinished, ToolStarted, error_chain,
+};
+
+pub const ENGINE_ID: &str = "claude";
+
+/// The claude CLI's fixed path inside the sandbox: the pinned version's
+/// cache directory mounts read-only at `/ctx/engine-bin/claude`.
+const BIN: &str = "/ctx/engine-bin/claude/claude";
+
+/// Containment tools removed from the model's context outright, on
+/// every exec.
+const DISALLOWED_TOOLS: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
+
+/// The standard allowlist: native tools granted permission to run
+/// without prompts. A definition `tools` list narrows within it.
+/// `Task` and `Agent` name the same subagent tool; both ride the list
+/// so a pin bump flipping the registered name cannot drop the grant,
+/// and a definition must omit both for the surface to go away.
+const ALLOWED_TOOLS: [&str; 12] = [
+    "Bash",
+    "Read",
+    "Write",
+    "Edit",
+    "Glob",
+    "Grep",
+    "WebSearch",
+    "WebFetch",
+    "TodoWrite",
+    "Task",
+    "Agent",
+    "Workflow",
+];
+
+/// Where the session's claude engine-state dir mounts in the sandbox:
+/// the in-container home of the files [`ClaudeEngine::session_files`]
+/// authors, referenced from the turn argv.
+const ENGINE_STATE_MOUNT: &str = "/ctx/engine/claude";
+
+/// The kit MCP config file authored into the engine-state dir and
+/// passed via `--mcp-config`.
+const MCP_CONFIG_FILE: &str = "mcp.json";
+
+/// The engine-state subdirectory kit plugins are authored under; the
+/// nesting keeps a kit's plugin directory clear of the shadow-home
+/// entries at the engine-state root.
+const PLUGINS_DIR: &str = "plugins";
+
+/// The shim binary baked into the sandbox image; the steer hook command
+/// executes it directly.
+const SHIM_BIN: &str = "/usr/local/bin/ctx-shim";
+
+/// Where the session run dir mounts in the sandbox: the steer files'
+/// in-container home.
+const SOCK_MOUNT: &str = "/ctx/sock";
+
+/// The credential artifact a login writes into the profile.
+const CREDENTIALS_FILE: &str = ".credentials.json";
+
+/// The CLI's config file in the profile; a login records the account
+/// identity in it.
+const CONFIG_FILE: &str = ".claude.json";
+
+/// The hosts a login flow's OAuth exchange may reach: the disposable
+/// login sandbox's whole egress allowlist.
+const AUTH_DOMAINS: [&str; 5] = [
+    "claude.com",
+    "platform.claude.com",
+    "claude.ai",
+    "console.anthropic.com",
+    "api.anthropic.com",
+];
+
+/// The output line carrying a login URL, printed on startup and again
+/// after each rejected code, so every occurrence re-prompts the
+/// operator.
+const URL_MARKER: &str = "If the browser didn't open, visit: ";
+
+/// What the operator is told alongside each login URL.
+const LOGIN_INSTRUCTIONS: &str = "Open the link, authorize, then paste the code below.";
+
+/// Bounds engine silence during a login flow, but only while the flow is
+/// not waiting for operator input: a process that produces no output and
+/// does not exit within this window is killed, and the flow fails unless
+/// a submitted code has landed a fresh credential artifact. Waiting on
+/// the human (a relayed prompt with no code yet) stays unbounded;
+/// cancellation remains the caller's out.
+const LOGIN_SILENCE_TIMEOUT: Duration = Duration::from_mins(2);
+
+/// How long a login process may keep running after a fresh credential
+/// artifact appears: one that lingers past this window is killed and the
+/// flow succeeds on the artifact alone. The CLI's first run on an empty
+/// profile performs unbounded post-auth setup after writing the
+/// credentials, so the artifact appearing, not the exit, is the flow's
+/// verdict.
+const LOGIN_EXIT_GRACE: Duration = Duration::from_secs(20);
+
+/// How often the login io loop checks for a fresh credential artifact
+/// while a submitted code awaits the process's verdict.
+const LOGIN_CREDENTIAL_POLL: Duration = Duration::from_millis(500);
+
+/// The provider's OAuth usage endpoint: the quota source behind the
+/// CLI's own `/usage` screen. Undocumented; community-mapped and may
+/// change without notice, so callers get the payload unnormalized.
+const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+
+/// The beta header the OAuth endpoints require.
+const OAUTH_BETA: &str = "oauth-2025-04-20";
+
+/// The provider's model catalog endpoint, scoped by the OAuth token to
+/// the models the account can serve.
+const MODELS_URL: &str = "https://api.anthropic.com/v1/models";
+
+/// The API version header the models endpoint requires.
+const API_VERSION: &str = "2023-06-01";
+
+/// The most model pages one listing follows before giving up; a cursor
+/// that never exhausts is a provider bug, not a reason to loop.
+const MODELS_MAX_PAGES: usize = 16;
+
+/// The usage endpoint buckets requests by `User-Agent`: a `claude-code/*`
+/// agent gets the CLI's generous limit, anything else an aggressively
+/// rate-limited bucket that returns persistent 429s. The version is read
+/// from a turn's init line ([`ClaudeEngine::cli_version`]); this bootstrap
+/// value stands in only until the first turn reports the real one.
+const FALLBACK_CLI_VERSION: &str = "2.1.205";
+
+/// Connect and total bounds on a usage request.
+const USAGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const USAGE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a fetched usage report is served from cache before a profile
+/// is refetched. A failed fetch is remembered for the same span: within
+/// it the profile is not re-fetched, and callers get the last good
+/// reading when one exists or the remembered error otherwise. The
+/// background poller refreshes each logged-in profile once per window,
+/// spreading the requests across it; `usage` reads serve the cached
+/// value within it. Also the console's refresh cadence.
+pub const USAGE_WINDOW: Duration = Duration::from_mins(5);
+
+/// Least gap between two outbound usage requests. All callers pass
+/// through one gate, so concurrent reads and the poller fetch one at a
+/// time, spaced, instead of hitting the rate-limited endpoint at once.
+const USAGE_MIN_SPACING: Duration = Duration::from_millis(750);
+
+/// The sidechain transcript root under the session's engine-state dir:
+/// the engine's `projects/<cwd-slug>` for the fixed `/workspace` cwd,
+/// reached host-side through the profile's shadow-home symlinks.
+const TRANSCRIPT_ROOT: &str = "projects/-workspace";
+
+/// The context window for `[1m]` model names.
+const WINDOW_1M: u64 = 1_000_000;
+
+/// The context window when neither the map, the `[1m]` rule, nor a
+/// configured default names one.
+const WINDOW_DEFAULT: u64 = 200_000;
+
+/// The claude engine adapter.
+#[derive(Debug, Clone, Default)]
+pub struct ClaudeEngine {
+    /// Model string to context window in tokens, matched exactly; the
+    /// `[1m]` rule covers unmatched names.
+    windows: BTreeMap<String, u64>,
+    /// Window for models the map and the `[1m]` rule both miss; absent,
+    /// [`WINDOW_DEFAULT`] stands.
+    default_window: Option<u64>,
+    /// The wiring login flows run against; without it login is
+    /// unsupported.
+    login: Option<LoginEnv>,
+    /// Overrides [`USAGE_URL`]; tests point it at a local origin.
+    usage_url: Option<String>,
+    /// Overrides [`MODELS_URL`]; tests point it at a local origin.
+    models_url: Option<String>,
+    /// Overrides [`USAGE_WINDOW`]; tests shrink it.
+    usage_window: Option<Duration>,
+    /// Serializes and caches usage requests across all clones so the
+    /// endpoint is never hit concurrently or faster than it allows.
+    usage_gate: Arc<UsageGate>,
+    /// The claude CLI version last reported on a turn's init line, shared
+    /// across clones. Drives the usage `User-Agent`; `None` until the
+    /// first turn, when [`FALLBACK_CLI_VERSION`] stands in.
+    cli_version: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+/// The shared throttle behind [`ClaudeEngine::usage`]: one request at a
+/// time, spaced by [`USAGE_MIN_SPACING`], with a per-profile cache read
+/// back within [`USAGE_WINDOW`]. Failed fetches are cached for the same
+/// window, so a profile that cannot be read is not hammered. The mutex
+/// is `tokio`'s because the guarded section awaits the network call -
+/// that is what serializes callers.
+#[derive(Debug, Default)]
+struct UsageGate {
+    inner: tokio::sync::Mutex<GateState>,
+}
+
+#[derive(Debug, Default)]
+struct GateState {
+    /// Last good report per profile key, with the instant it was fetched.
+    cache: std::collections::HashMap<String, (std::time::Instant, UsageInfo)>,
+    /// Last failed fetch per profile key. Cleared by the next successful
+    /// fetch.
+    errors: std::collections::HashMap<String, UsageFailure>,
+    /// When the last outbound request started, for spacing.
+    last_call: Option<std::time::Instant>,
+}
+
+/// One remembered usage-fetch failure.
+#[derive(Debug)]
+struct UsageFailure {
+    /// When the fetch failed.
+    at: std::time::Instant,
+    /// The credentials file's mtime when the fetch failed, `None` when
+    /// it was unreadable. A logged-in turn or a fresh login rewrites the
+    /// file, and the changed mtime expires the entry early: renewed
+    /// credentials deserve a fresh attempt.
+    credentials_mtime: Option<std::time::SystemTime>,
+    /// The failure message the error is rebuilt from.
+    message: String,
+}
+
+impl ClaudeEngine {
+    /// Builds the claude adapter.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Builds the adapter with a model-to-window map from
+    /// `[engines.claude].windows`.
+    pub fn with_windows(windows: BTreeMap<String, u64>) -> Self {
+        Self {
+            windows,
+            ..Self::default()
+        }
+    }
+
+    /// Sets the window for models the map and the `[1m]` rule both miss,
+    /// from `[engines.claude].default_window`.
+    #[must_use]
+    pub fn with_default_window(mut self, window: u64) -> Self {
+        self.default_window = Some(window);
+        self
+    }
+
+    /// Arms login flows with the core wiring they run against.
+    #[must_use]
+    pub fn with_login(mut self, env: LoginEnv) -> Self {
+        self.login = Some(env);
+        self
+    }
+
+    /// Points usage requests at `url` instead of the provider endpoint.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_usage_url(mut self, url: String) -> Self {
+        self.usage_url = Some(url);
+        self
+    }
+
+    /// Points model listings at `url` instead of the provider endpoint.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_models_url(mut self, url: String) -> Self {
+        self.models_url = Some(url);
+        self
+    }
+
+    /// Shrinks the usage cache window from [`USAGE_WINDOW`].
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_usage_window(mut self, window: Duration) -> Self {
+        self.usage_window = Some(window);
+        self
+    }
+
+    /// How long both good readings and failures are served from cache.
+    fn cache_window(&self) -> Duration {
+        self.usage_window.unwrap_or(USAGE_WINDOW)
+    }
+
+    /// The remembered failure for `key`, when its last fetch failed
+    /// within the cache window and the profile's credentials are
+    /// unchanged since. Credentials whose mtime moved (or appeared, or
+    /// vanished) expire the entry so the next read fetches fresh.
+    async fn cached_error(
+        &self,
+        state: &GateState,
+        key: &str,
+        credentials: &Path,
+    ) -> Option<String> {
+        let failure = state.errors.get(key)?;
+        if failure.at.elapsed() >= self.cache_window() {
+            return None;
+        }
+        if credentials_mtime(credentials).await != failure.credentials_mtime {
+            return None;
+        }
+        Some(failure.message.clone())
+    }
+
+    /// Refreshes one profile's usage regardless of how fresh its cached
+    /// reading is, storing the result on success and leaving the cached
+    /// value in place on error. A fetch that failed within the cache
+    /// window is not retried: the remembered error comes back without a
+    /// request. The background poller drives this; a rate-limited
+    /// profile therefore keeps its last good reading.
+    #[doc(hidden)]
+    pub async fn refresh_usage(&self, p: &Profile) -> Result<(), EngineError> {
+        let key = p.dir.to_string_lossy().into_owned();
+        let credentials = p.dir.join(CREDENTIALS_FILE);
+        let mut state = self.usage_gate.inner.lock().await;
+        if let Some(message) = self.cached_error(&state, &key, &credentials).await {
+            return Err(failed(message));
+        }
+        self.spaced_fetch(&mut state, &key, &credentials)
+            .await
+            .map(|_| ())
+    }
+
+    /// Applies the min-spacing, fetches, and stores the outcome either
+    /// way: a good reading replaces the profile's cached report and
+    /// clears its remembered failure, a failed fetch is remembered so
+    /// the profile is not retried within the window. The gate lock is
+    /// held (passed as `state`) so callers serialize.
+    async fn spaced_fetch(
+        &self,
+        state: &mut GateState,
+        key: &str,
+        credentials: &Path,
+    ) -> Result<UsageInfo, EngineError> {
+        if let Some(last) = state.last_call
+            && let Some(wait) = USAGE_MIN_SPACING.checked_sub(last.elapsed())
+        {
+            tokio::time::sleep(wait).await;
+        }
+        state.last_call = Some(std::time::Instant::now());
+        match self.fetch_usage(credentials).await {
+            Ok(info) => {
+                state.errors.remove(key);
+                state
+                    .cache
+                    .insert(key.to_owned(), (std::time::Instant::now(), info.clone()));
+                Ok(info)
+            }
+            Err(e) => {
+                let failure = UsageFailure {
+                    at: std::time::Instant::now(),
+                    credentials_mtime: credentials_mtime(credentials).await,
+                    message: error_message(&e),
+                };
+                state.errors.insert(key.to_owned(), failure);
+                Err(e)
+            }
+        }
+    }
+
+    /// One usage request against the provider, uncached and ungated: the
+    /// gate in [`usage`](Engine::usage) owns caching and serialization.
+    async fn fetch_usage(&self, credentials: &Path) -> Result<UsageInfo, EngineError> {
+        let token = read_access_token(credentials).await?;
+        ctx_image::cache::ensure_tls_provider();
+        let client = reqwest::Client::builder()
+            .connect_timeout(USAGE_CONNECT_TIMEOUT)
+            .timeout(USAGE_TIMEOUT)
+            .build()
+            .map_err(|e| failed(format!("http client failed: {e}")))?;
+        let url = self.usage_url.as_deref().unwrap_or(USAGE_URL);
+        let version = self
+            .cli_version
+            .lock()
+            .ok()
+            .and_then(|v| v.clone())
+            .unwrap_or_else(|| FALLBACK_CLI_VERSION.to_owned());
+        let response = client
+            .get(url)
+            .bearer_auth(token)
+            .header("anthropic-beta", OAUTH_BETA)
+            .header(
+                reqwest::header::USER_AGENT,
+                format!("claude-code/{version}"),
+            )
+            .send()
+            .await
+            .map_err(|e| failed(format!("usage request failed: {e}")))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(failed(format!(
+                "usage request refused ({status}); the access token is stale - run a turn or log in again"
+            )));
+        }
+        if !status.is_success() {
+            return Err(failed(format!("usage request answered {status}")));
+        }
+        let body = response
+            .bytes()
+            .await
+            .map_err(|e| failed(format!("usage response failed: {e}")))?;
+        let detail: Value =
+            serde_json::from_slice(&body).map_err(|_| failed("usage response is not json"))?;
+        Ok(UsageInfo {
+            detail,
+            fetched_at: now_unix_ms(),
+        })
+    }
+
+    /// Lists the account's models from the provider, following the
+    /// endpoint's cursor pagination until `has_more` clears. Uncached:
+    /// callers fetch on demand.
+    async fn fetch_models(&self, credentials: &Path) -> Result<Vec<ModelInfo>, EngineError> {
+        let token = read_access_token(credentials).await?;
+        ctx_image::cache::ensure_tls_provider();
+        let client = reqwest::Client::builder()
+            .connect_timeout(USAGE_CONNECT_TIMEOUT)
+            .timeout(USAGE_TIMEOUT)
+            .build()
+            .map_err(|e| failed(format!("http client failed: {e}")))?;
+        let url = self.models_url.as_deref().unwrap_or(MODELS_URL);
+        let mut models = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut after_id: Option<String> = None;
+        for page_index in 1..=MODELS_MAX_PAGES {
+            // The cursor is a provider-issued model id, URL-safe as is.
+            let page_url = match &after_id {
+                Some(cursor) => format!("{url}?after_id={cursor}"),
+                None => url.to_owned(),
+            };
+            let response = client
+                .get(page_url)
+                .bearer_auth(&token)
+                .header("anthropic-beta", OAUTH_BETA)
+                .header("anthropic-version", API_VERSION)
+                .send()
+                .await
+                .map_err(|e| failed(format!("models request failed: {e}")))?;
+            let status = response.status();
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN
+            {
+                return Err(failed(format!(
+                    "models request refused ({status}); the access token is stale - run a turn or log in again"
+                )));
+            }
+            if !status.is_success() {
+                return Err(failed(format!("models request answered {status}")));
+            }
+            let body = response
+                .bytes()
+                .await
+                .map_err(|e| failed(format!("models response failed: {e}")))?;
+            let page: ModelsPage = serde_json::from_slice(&body)
+                .map_err(|_| failed("models response is not the expected json"))?;
+            // Pages are deduplicated by id, so a provider that repeats
+            // entries across pages cannot repeat them in the catalog.
+            for entry in page.data {
+                if seen.insert(entry.id.clone()) {
+                    models.push(ModelInfo {
+                        id: entry.id,
+                        display_name: entry.display_name,
+                    });
+                }
+            }
+            // A page that reports more but names no fresh cursor cannot
+            // be followed; return what arrived.
+            match page.last_id.filter(|_| page.has_more) {
+                Some(cursor) if after_id.as_deref() != Some(cursor.as_str()) => {
+                    if page_index == MODELS_MAX_PAGES {
+                        tracing::warn!(
+                            pages = MODELS_MAX_PAGES,
+                            "model listing hit the page cap with more reported; the catalog is truncated"
+                        );
+                        break;
+                    }
+                    after_id = Some(cursor);
+                }
+                _ => break,
+            }
+        }
+        Ok(models)
+    }
+}
+
+#[async_trait]
+impl Engine for ClaudeEngine {
+    fn id(&self) -> EngineId {
+        EngineId::new(ENGINE_ID)
+    }
+
+    fn provider_domains(&self) -> Vec<String> {
+        [
+            "api.anthropic.com",
+            "claude.ai",
+            "platform.claude.com",
+            "downloads.claude.ai",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    }
+
+    fn turn_command(&self, t: &TurnSpec) -> ExecSpec {
+        let mut argv: Vec<String> = [
+            BIN,
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        // A stored id that is not a UUID cannot be resumed; the turn
+        // starts a fresh engine session and the parser harvests its id.
+        if let Some(session) = t.engine_session.as_deref().filter(|s| is_uuid(s)) {
+            argv.push("--resume".to_owned());
+            argv.push(session.to_owned());
+        } else {
+            argv.push("--session-id".to_owned());
+            argv.push(uuid_v4());
+        }
+        // `--allowedTools` grants permission without narrowing the tool
+        // surface, while `--disallowedTools` entries are removed from
+        // context outright. A definition `tools` list therefore narrows
+        // through removal: it becomes the allowlist, every standard
+        // allowlist tool outside it moves onto the disallow argv, and
+        // the containment entries stay appended - the restriction can
+        // only narrow this surface, never widen it.
+        let (mut allowed, disallowed) = match &t.tools {
+            Some(tools) => {
+                let mut disallowed: Vec<&str> = DISALLOWED_TOOLS.to_vec();
+                disallowed.extend(
+                    ALLOWED_TOOLS
+                        .iter()
+                        .filter(|tool| !tools.iter().any(|kept| kept == *tool)),
+                );
+                (tools.join(","), disallowed.join(","))
+            }
+            None => (ALLOWED_TOOLS.join(","), DISALLOWED_TOOLS.join(",")),
+        };
+        // Under dontAsk an MCP tool call is denied unless allowlisted;
+        // one per-server `mcp__<name>` entry admits every tool the
+        // server exposes. The entries ride beside the standard surface
+        // and are orthogonal to a definition `tools` list, which
+        // narrows the native tools only.
+        for server in t.kit.iter().flat_map(|kit| &kit.manifest.mcp) {
+            if !allowed.is_empty() {
+                allowed.push(',');
+            }
+            let _ = write!(allowed, "mcp__{}", server.name);
+        }
+        argv.extend(
+            [
+                "--disallowedTools",
+                &disallowed,
+                "--allowedTools",
+                &allowed,
+                "--permission-mode",
+                "dontAsk",
+                "--setting-sources",
+                "",
+                "--model",
+                &t.model,
+            ]
+            .map(str::to_owned),
+        );
+        // Kit servers ride the authored MCP config, an explicit flag
+        // source that `--setting-sources ""` leaves live; the strict
+        // flag keeps settings- and workspace-sourced servers inert as
+        // defense in depth. Kit skills ride the authored plugin, whose
+        // skills surface as `<kit>:<skill>` through the native `Skill`
+        // tool with no allowlist entry.
+        if let Some(kit) = &t.kit {
+            if !kit.manifest.mcp.is_empty() {
+                argv.push("--mcp-config".to_owned());
+                argv.push(format!("{ENGINE_STATE_MOUNT}/{MCP_CONFIG_FILE}"));
+                argv.push("--strict-mcp-config".to_owned());
+            }
+            if kit.manifest.skills.iter().any(|s| s.for_engine("claude")) {
+                argv.push("--plugin-dir".to_owned());
+                argv.push(format!("{ENGINE_STATE_MOUNT}/{PLUGINS_DIR}/{}", kit.name));
+            }
+        }
+        if let Some(effort) = &t.effort {
+            argv.push("--effort".to_owned());
+            argv.push(effort.clone());
+        }
+        // The definition's per-agent extra appends after the session's
+        // own, which the prologue already carries.
+        let append = match (&t.prologue, &t.system_prompt_extra) {
+            (Some(prologue), Some(extra)) => Some(format!("{prologue}\n\n{extra}")),
+            (Some(prologue), None) => Some(prologue.clone()),
+            (None, Some(extra)) => Some(extra.clone()),
+            (None, None) => None,
+        };
+        if let Some(append) = append {
+            argv.push("--append-system-prompt".to_owned());
+            argv.push(append);
+        }
+        // The one exception to `--setting-sources ""`: the host-authored
+        // steer settings file registering the ladder's delivery hook.
+        if let Some(settings) = &t.steer_settings {
+            argv.push("--settings".to_owned());
+            argv.push(settings.clone());
+        }
+        if let Some(max_turns) = t.max_turns {
+            argv.push("--max-turns".to_owned());
+            argv.push(max_turns.to_string());
+        }
+        if let Some(budget) = t.max_budget_usd {
+            argv.push("--max-budget-usd".to_owned());
+            argv.push(budget.to_string());
+        }
+        ExecSpec::Sandbox {
+            argv,
+            env: claude_env(),
+            cwd: Some("/workspace".to_owned()),
+            stdin: Some(t.prompt.clone()),
+            interactive: false,
+            tty: false,
+        }
+    }
+
+    fn parser(&self) -> Box<dyn TurnParser> {
+        Box::new(ClaudeParser {
+            version_sink: Some(Arc::clone(&self.cli_version)),
+            ..ClaudeParser::default()
+        })
+    }
+
+    fn tool_surface(&self) -> Option<ToolSurface> {
+        Some(ToolSurface {
+            standard: &ALLOWED_TOOLS,
+            containment: &DISALLOWED_TOOLS,
+        })
+    }
+
+    fn context_window(&self, model: &str) -> Option<u64> {
+        if let Some(window) = self.windows.get(model) {
+            return Some(*window);
+        }
+        Some(if model.ends_with("[1m]") {
+            WINDOW_1M
+        } else {
+            self.default_window.unwrap_or(WINDOW_DEFAULT)
+        })
+    }
+
+    fn runtime_window(&self) -> bool {
+        // Every turn-end `result` carries the served model's real window
+        // as `modelUsage.<served>.contextWindow`; the ladder rescales to
+        // it, correcting both a provider-forced model swap and the plain
+        // name-derived under-window for a model the `windows` map misses.
+        true
+    }
+
+    fn steer_files(&self, agent: &str) -> Option<SteerFiles> {
+        // Per-agent names, greppable in the run dir: the settings file
+        // registers a PostToolUse hook whose command carries the agent's
+        // state and ack container paths in argv, so the shim needs no
+        // environment and no agent-matching logic.
+        let settings_name = format!("ladder-{agent}.settings.json");
+        let state_name = format!("ladder-{agent}.state.json");
+        let ack_name = format!("ladder-{agent}.ack.json");
+        let command = format!("{SHIM_BIN} hook {SOCK_MOUNT}/{state_name} {SOCK_MOUNT}/{ack_name}");
+        let settings = json!({
+            "hooks": {
+                "PostToolUse": [{
+                    "matcher": "*",
+                    "hooks": [{"type": "command", "command": command}],
+                }],
+            },
+        })
+        .to_string();
+        Some(SteerFiles {
+            settings_container: format!("{SOCK_MOUNT}/{settings_name}"),
+            settings_name,
+            settings,
+            state_name,
+            ack_name,
+        })
+    }
+
+    fn session_files(
+        &self,
+        _prologue: Option<&str>,
+        kit: Option<&ResolvedKit>,
+        _auth: &ProfileAuth,
+    ) -> Vec<SessionFile> {
+        // The prologue rides `--append-system-prompt` and env auth needs
+        // no authored config (the CLI honors the auth env vars
+        // directly), so only a kit puts files here. Content is built
+        // from the kit manifest alone: no profile or session env value
+        // can reach an authored file.
+        let Some(kit) = kit else {
+            return Vec::new();
+        };
+        let mut files = Vec::new();
+        if !kit.manifest.mcp.is_empty() {
+            files.push(SessionFile {
+                name: MCP_CONFIG_FILE.to_owned(),
+                content: mcp_config_json(&kit.manifest.mcp),
+            });
+        }
+        if kit.manifest.skills.iter().any(|s| s.for_engine("claude")) {
+            files.push(SessionFile {
+                name: format!("{PLUGINS_DIR}/{}/.claude-plugin/plugin.json", kit.name),
+                content: format!("{}\n", json!({"name": kit.name})),
+            });
+        }
+        files
+    }
+
+    fn kit_skills_dir(&self, kit_name: &str) -> Option<String> {
+        Some(format!("{PLUGINS_DIR}/{kit_name}/skills"))
+    }
+
+    fn reserved_env_keys(&self) -> Vec<String> {
+        claude_env().into_iter().map(|(key, _)| key).collect()
+    }
+
+    fn required_auth_keys(&self) -> &'static [&'static str] {
+        &[
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_AUTH_TOKEN",
+        ]
+    }
+
+    fn base_url_keys(&self) -> &'static [&'static str] {
+        &["ANTHROPIC_BASE_URL"]
+    }
+
+    async fn login(&self, l: LoginCtx<'_>) -> Result<LoginFlow, EngineError> {
+        if l.method != "oauth" {
+            return Err(unsupported(&format!("login method {}", l.method)));
+        }
+        let Some(env) = self.login.clone() else {
+            return Err(unsupported("login"));
+        };
+        // The sandbox mounts the pinned binary's cache directory, so a
+        // missing version is fetched here; a failed fetch fails the
+        // login request.
+        let binary_dir = env
+            .binaries
+            .ensure("claude", &env.version, |line| {
+                tracing::debug!(line, "login binary fetch");
+            })
+            .await
+            .map_err(|e| EngineError::Failed {
+                message: error_chain(&e),
+            })?;
+        let profile_dir = l.profile.dir.clone();
+        let events = l.events;
+        let mut input = l.input;
+        let cancel = l.cancel;
+        Ok(LoginFlow {
+            task: Box::pin(async move {
+                run_login_flow(
+                    &env,
+                    &binary_dir,
+                    &profile_dir,
+                    &events,
+                    &mut input,
+                    &cancel,
+                )
+                .await
+            }),
+        })
+    }
+
+    async fn auth_status(&self, p: &Profile) -> Result<AuthStatus, EngineError> {
+        let path = p.dir.join(CREDENTIALS_FILE);
+        let Some(creds) = read_credentials_json::<CredentialsFile>(&path).await? else {
+            return Ok(AuthStatus::Unauthenticated);
+        };
+        let Some(oauth) = creds.claude_ai_oauth else {
+            return Ok(AuthStatus::Unauthenticated);
+        };
+        let lapsed = matches!(oauth.expires_at, Some(expires_at) if expires_at <= now_unix_ms());
+        Ok(oauth_status(lapsed, oauth.refresh_token.as_deref()))
+    }
+
+    async fn account(&self, p: &Profile) -> AccountInfo {
+        let account = match read_credentials_json::<ConfigFile>(&p.dir.join(CONFIG_FILE)).await {
+            Ok(Some(config)) => config.oauth_account,
+            _ => None,
+        };
+        let (email, subscribed_since) = match account {
+            Some(account) => (
+                nonempty(account.email_address),
+                nonempty(account.subscription_created_at),
+            ),
+            None => (None, None),
+        };
+        let oauth =
+            match read_credentials_json::<CredentialsFile>(&p.dir.join(CREDENTIALS_FILE)).await {
+                Ok(Some(creds)) => creds.claude_ai_oauth,
+                _ => None,
+            };
+        let plan = oauth.and_then(|oauth| {
+            nonempty(oauth.subscription_type).or_else(|| nonempty(oauth.rate_limit_tier))
+        });
+        // The provider exposes billing dates only to browser sessions,
+        // so `paid_until` stays unknown.
+        AccountInfo {
+            email,
+            plan,
+            paid_until: None,
+            subscribed_since,
+        }
+    }
+
+    async fn models(&self, p: &Profile) -> Result<Vec<ModelInfo>, EngineError> {
+        self.fetch_models(&p.dir.join(CREDENTIALS_FILE)).await
+    }
+
+    async fn usage(&self, p: &Profile) -> Result<UsageInfo, EngineError> {
+        let key = p.dir.to_string_lossy().into_owned();
+        let credentials = p.dir.join(CREDENTIALS_FILE);
+        // Holding the gate across the fetch is deliberate: callers queue
+        // here instead of hitting the endpoint together.
+        let mut state = self.usage_gate.inner.lock().await;
+        if let Some((at, info)) = state.cache.get(&key)
+            && at.elapsed() < self.cache_window()
+        {
+            return Ok(info.clone());
+        }
+        // A failure within the window is also served from cache: the
+        // last good reading when one exists, the remembered error
+        // otherwise. Either way no new request goes out.
+        if let Some(message) = self.cached_error(&state, &key, &credentials).await {
+            return match state.cache.get(&key) {
+                Some((_, info)) => Ok(info.clone()),
+                None => Err(failed(message)),
+            };
+        }
+        match self.spaced_fetch(&mut state, &key, &credentials).await {
+            Ok(info) => Ok(info),
+            // A rate-limited or stale refetch still serves the last good
+            // reading; the error surfaces only when nothing was cached.
+            Err(e) => match state.cache.get(&key) {
+                Some((_, info)) => Ok(info.clone()),
+                None => Err(e),
+            },
+        }
+    }
+
+    async fn logout(&self, p: &Profile) -> Result<(), EngineError> {
+        remove_credentials_file(&p.dir.join(CREDENTIALS_FILE)).await?;
+        // The gate's cached reading and remembered failure came from the
+        // removed credentials; drop them so a later usage read fetches
+        // fresh instead of reporting a logged-out profile's quota.
+        let key = p.dir.to_string_lossy().into_owned();
+        let mut state = self.usage_gate.inner.lock().await;
+        state.cache.remove(&key);
+        state.errors.remove(&key);
+        Ok(())
+    }
+
+    async fn health(&self, _s: &dyn Sandbox) -> Result<HealthReport, EngineError> {
+        Err(unsupported("health"))
+    }
+}
+
+/// The message a usage failure is remembered by. The usage path only
+/// produces [`EngineError::Failed`], whose message rebuilds the error
+/// verbatim through [`failed`]; any other variant is remembered by its
+/// display text and comes back wrapped as `Failed`.
+fn error_message(e: &EngineError) -> String {
+    match e {
+        EngineError::Failed { message } => message.clone(),
+        other @ EngineError::Unsupported { .. } => other.to_string(),
+    }
+}
+
+/// The credentials file's mtime, `None` when the file or its metadata is
+/// unreadable.
+async fn credentials_mtime(path: &Path) -> Option<std::time::SystemTime> {
+    tokio::fs::metadata(path)
+        .await
+        .ok()
+        .and_then(|m| m.modified().ok())
+}
+
+/// Reads the profile's OAuth access token. The value goes only into the
+/// Authorization header of a provider request; it is never logged.
+async fn read_access_token(path: &Path) -> Result<String, EngineError> {
+    let creds = read_credentials_json::<CredentialsToken>(path)
+        .await?
+        .ok_or_else(|| {
+            failed(format!(
+                "no credentials at {}; log the profile in first",
+                path.display()
+            ))
+        })?;
+    creds
+        .claude_ai_oauth
+        .and_then(|oauth| oauth.access_token)
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| {
+            failed(format!(
+                "{} carries no access token; log the profile in first",
+                path.display()
+            ))
+        })
+}
+
+/// The env every claude exec gets: the profile as home, the loopback
+/// proxy bridge, and the CLI's disable switches.
+fn claude_env() -> Vec<(String, String)> {
+    let mut env = vec![(
+        "CLAUDE_CONFIG_DIR".to_owned(),
+        "/ctx/profile/claude".to_owned(),
+    )];
+    env.extend(proxy_env());
+    env.extend(
+        [
+            ("DISABLE_AUTOUPDATER", "1"),
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned())),
+    );
+    env
+}
+
+/// The authored MCP config: the CLI's `mcpServers` JSON vocabulary, one
+/// entry per kit server - the stdio shape (`command`/`args`/`env`) or
+/// the http shape (`type: "http"`/`url`/`headers`), empty maps and args
+/// omitted. All values are kit-manifest literals.
+fn mcp_config_json(servers: &[McpServer]) -> String {
+    let mut entries = Map::new();
+    for server in servers {
+        let mut entry = Map::new();
+        match server.transport {
+            McpTransport::Stdio => {
+                entry.insert(
+                    "command".to_owned(),
+                    json!(server.command.as_deref().unwrap_or_default()),
+                );
+                if !server.args.is_empty() {
+                    entry.insert("args".to_owned(), json!(server.args));
+                }
+                if !server.env.is_empty() {
+                    entry.insert("env".to_owned(), json!(server.env));
+                }
+            }
+            McpTransport::Http => {
+                entry.insert("type".to_owned(), json!("http"));
+                entry.insert(
+                    "url".to_owned(),
+                    json!(server.url.as_deref().unwrap_or_default()),
+                );
+                if !server.headers.is_empty() {
+                    entry.insert("headers".to_owned(), json!(server.headers));
+                }
+            }
+        }
+        entries.insert(server.name.clone(), Value::Object(entry));
+    }
+    format!("{}\n", json!({ "mcpServers": entries }))
+}
+
+/// Runs one login flow end to end on the shared scaffold: the
+/// disposable sandbox is scoped to the Anthropic auth domains and runs
+/// the interactive `claude auth login`.
+#[doc(hidden)]
+pub async fn run_login_flow(
+    env: &LoginEnv,
+    binary_dir: &Path,
+    profile_dir: &Path,
+    events: &LoginSink,
+    input: &mut LoginInputs,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, EngineError> {
+    run_login_scaffold(
+        env,
+        "claude",
+        "/ctx/profile/claude",
+        &AUTH_DOMAINS,
+        binary_dir,
+        profile_dir,
+        async |id| login_exec(env, id, profile_dir, events, input, cancel).await,
+    )
+    .await
+}
+
+/// Runs the interactive login process and judges its end against a
+/// snapshot of the credential artifact taken before the exec starts: a
+/// fresh artifact - one that appeared or was rewritten since the
+/// snapshot - after a submitted code is success on every path,
+/// regardless of how the process exits. Without one, an exit is judged
+/// by its code (0 with the artifact present succeeds, anything else
+/// fails with the last code-free output line as detail). A process that
+/// lingers past [`LOGIN_EXIT_GRACE`] after a fresh artifact appears is
+/// killed and the flow succeeds on the artifact. A process silent past
+/// [`LOGIN_SILENCE_TIMEOUT`] while output is owed is killed; that too
+/// settles as success on a fresh artifact after a submitted code, and
+/// fails the flow otherwise.
+async fn login_exec(
+    env: &LoginEnv,
+    id: &SandboxId,
+    profile_dir: &Path,
+    events: &LoginSink,
+    input: &mut LoginInputs,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, EngineError> {
+    let credentials = profile_dir.join(CREDENTIALS_FILE);
+    let snapshot = credentials_mtime(&credentials).await;
+    let spec = ExecSpec::Sandbox {
+        argv: [BIN, "auth", "login"].map(str::to_owned).to_vec(),
+        env: claude_env(),
+        cwd: None,
+        stdin: None,
+        interactive: true,
+        tty: false,
+    };
+    let mut handle = env
+        .driver
+        .exec(id, &spec)
+        .await
+        .map_err(|e| failed(error_chain(&e)))?;
+    let (outcome, code_submitted) = match drive_login_io(
+        handle.as_mut(),
+        &credentials,
+        snapshot,
+        events,
+        input,
+        cancel,
+    )
+    .await
+    .map_err(|e| failed(error_chain(&e)))?
+    {
+        LoginIoEnd::Process {
+            outcome,
+            code_submitted,
+        } => (outcome, code_submitted),
+        LoginIoEnd::CredentialsSettled => {
+            handle.kill().await;
+            return Ok(None);
+        }
+        LoginIoEnd::SilenceTimeout { code_submitted } => {
+            handle.kill().await;
+            if code_submitted && credentials_fresh(&credentials, snapshot).await {
+                return Ok(None);
+            }
+            return Err(failed(format!(
+                "claude login stalled: no engine output for {}s; the process was killed",
+                LOGIN_SILENCE_TIMEOUT.as_secs()
+            )));
+        }
+    };
+    let Some(code) = outcome.exit else {
+        handle.kill().await;
+        return Err(failed("login cancelled"));
+    };
+    if code_submitted && credentials_fresh(&credentials, snapshot).await {
+        return Ok(None);
+    }
+    let authenticated = tokio::fs::try_exists(&credentials).await.unwrap_or(false);
+    if code == 0 && authenticated {
+        return Ok(None);
+    }
+    let mut message = format!("claude login failed (exit {code})");
+    if let Some(line) = outcome.last_line {
+        let _ = write!(message, ": {line}");
+    }
+    Err(failed(message))
+}
+
+/// How the login io loop ended: the process spoke for itself, the exit
+/// grace lapsed after a fresh credential artifact, or the silence
+/// deadline fired while the engine owed output. The unsettled ends
+/// carry whether a code was submitted; the caller pairs that with
+/// artifact freshness to judge them.
+enum LoginIoEnd {
+    Process {
+        outcome: LoginIoOutcome,
+        code_submitted: bool,
+    },
+    CredentialsSettled,
+    SilenceTimeout {
+        code_submitted: bool,
+    },
+}
+
+/// Drives the login byte streams: scrapes each URL marker line into an
+/// operator prompt, writes each pasted value to the process, and ends
+/// at process EOF, cancellation, the exit grace, or the silence
+/// deadline. Pasted values never appear in the reported line. The
+/// silence deadline arms whenever the engine owes output - before the
+/// first prompt and after each pasted value - and every received chunk
+/// resets it; a prompt waiting for its code disarms it. Once a code has
+/// been submitted the loop also polls for a fresh credential artifact
+/// at `credentials` - one created or rewritten since `snapshot` - on an
+/// interval whose ticks survive lost select races, so continuous output
+/// cannot starve the check. A fresh artifact arms a [`LOGIN_EXIT_GRACE`]
+/// window, and a process still running when that lapses ends the loop
+/// as [`LoginIoEnd::CredentialsSettled`].
+async fn drive_login_io(
+    handle: &mut dyn ExecHandle,
+    credentials: &Path,
+    snapshot: Option<std::time::SystemTime>,
+    events: &LoginSink,
+    input: &mut LoginInputs,
+    cancel: &CancellationToken,
+) -> Result<LoginIoEnd, SandboxError> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut last_line = None;
+    let mut submitted: Vec<String> = Vec::new();
+    let mut awaiting = false;
+    let mut grace: Option<tokio::time::Instant> = None;
+    let mut poll = tokio::time::interval(LOGIN_CREDENTIAL_POLL);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut deadline = tokio::time::Instant::now() + LOGIN_SILENCE_TIMEOUT;
+    loop {
+        let step = tokio::select! {
+            () = cancel.cancelled() => IoStep::Cancelled,
+            value = input.recv(), if awaiting => IoStep::Input(value),
+            chunk = handle.next_chunk() => IoStep::Chunk(chunk?),
+            _ = poll.tick(),
+                if !awaiting && !submitted.is_empty() && grace.is_none() =>
+            {
+                if credentials_fresh(credentials, snapshot).await {
+                    grace = Some(tokio::time::Instant::now() + LOGIN_EXIT_GRACE);
+                }
+                continue;
+            }
+            () = tokio::time::sleep_until(grace.unwrap_or_else(tokio::time::Instant::now)),
+                if grace.is_some() =>
+            {
+                return Ok(LoginIoEnd::CredentialsSettled);
+            }
+            () = tokio::time::sleep_until(deadline), if !awaiting => {
+                return Ok(LoginIoEnd::SilenceTimeout {
+                    code_submitted: !submitted.is_empty(),
+                });
+            }
+        };
+        match step {
+            // A closed input feed means the caller is gone; that is a
+            // cancellation in all but name.
+            IoStep::Cancelled | IoStep::Input(None) => {
+                return Ok(LoginIoEnd::Process {
+                    outcome: LoginIoOutcome {
+                        exit: None,
+                        last_line,
+                    },
+                    code_submitted: !submitted.is_empty(),
+                });
+            }
+            IoStep::Input(Some(code)) => {
+                handle.write_stdin(format!("{code}\n").as_bytes()).await?;
+                submitted.push(code);
+                awaiting = false;
+                deadline = tokio::time::Instant::now() + LOGIN_SILENCE_TIMEOUT;
+            }
+            IoStep::Chunk(None) => {
+                let exit = handle.wait().await?;
+                return Ok(LoginIoEnd::Process {
+                    outcome: LoginIoOutcome {
+                        exit: Some(exit),
+                        last_line,
+                    },
+                    code_submitted: !submitted.is_empty(),
+                });
+            }
+            IoStep::Chunk(Some(chunk)) => {
+                deadline = tokio::time::Instant::now() + LOGIN_SILENCE_TIMEOUT;
+                buf.extend_from_slice(&chunk.bytes);
+                while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = buf.drain(..=pos).collect();
+                    let line = String::from_utf8_lossy(&line);
+                    let line = line.trim();
+                    if let Some(url) = line
+                        .find(URL_MARKER)
+                        .map(|at| &line[at + URL_MARKER.len()..])
+                    {
+                        events
+                            .prompt(LoginPromptDetail {
+                                url: Some(url.trim().to_owned()),
+                                user_code: None,
+                                instructions: LOGIN_INSTRUCTIONS.to_owned(),
+                            })
+                            .await;
+                        awaiting = true;
+                    }
+                    if !line.is_empty()
+                        && !submitted.iter().any(|code| line_echoes_value(line, code))
+                    {
+                        last_line = Some(line.to_owned());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether the credential artifact is fresh against a pre-exec mtime
+/// snapshot (`None` = absent): present where it was absent, or present
+/// with a changed mtime. An absent or unreadable artifact is never
+/// fresh, and an overwrite that leaves the mtime equal counts as
+/// unchanged.
+async fn credentials_fresh(path: &Path, snapshot: Option<std::time::SystemTime>) -> bool {
+    let current = credentials_mtime(path).await;
+    current.is_some() && current != snapshot
+}
+
+/// One page of the models endpoint, reduced to the fields the listing
+/// walks; the payload carries much more per model.
+#[derive(Deserialize)]
+struct ModelsPage {
+    data: Vec<ModelEntry>,
+    #[serde(default)]
+    has_more: bool,
+    #[serde(default)]
+    last_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ModelEntry {
+    id: String,
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+/// The access token of `.credentials.json`, and nothing else.
+#[derive(Deserialize)]
+struct CredentialsToken {
+    #[serde(rename = "claudeAiOauth")]
+    claude_ai_oauth: Option<OauthToken>,
+}
+
+#[derive(Deserialize)]
+struct OauthToken {
+    #[serde(rename = "accessToken")]
+    access_token: Option<String>,
+}
+
+/// The account identity of `.claude.json`, and nothing else.
+#[derive(Deserialize)]
+struct ConfigFile {
+    #[serde(rename = "oauthAccount")]
+    oauth_account: Option<OauthAccount>,
+}
+
+#[derive(Deserialize)]
+struct OauthAccount {
+    #[serde(rename = "emailAddress")]
+    email_address: Option<String>,
+    /// When the subscription started, RFC 3339.
+    #[serde(rename = "subscriptionCreatedAt")]
+    subscription_created_at: Option<String>,
+}
+
+/// The expiry and plan fields of `.credentials.json`, and nothing else.
+#[derive(Deserialize)]
+struct CredentialsFile {
+    #[serde(rename = "claudeAiOauth")]
+    claude_ai_oauth: Option<OauthExpiry>,
+}
+
+#[derive(Deserialize)]
+struct OauthExpiry {
+    /// Expiry as unix milliseconds.
+    #[serde(rename = "expiresAt")]
+    expires_at: Option<i64>,
+    /// Present when the access token can be renewed in place; its value is
+    /// never read, only tested for presence.
+    #[serde(rename = "refreshToken")]
+    refresh_token: Option<String>,
+    /// The plan name (`max`, `pro`, ...).
+    #[serde(rename = "subscriptionType")]
+    subscription_type: Option<String>,
+    /// The plan's rate-limit tier, the plan fallback.
+    #[serde(rename = "rateLimitTier")]
+    rate_limit_tier: Option<String>,
+}
+
+/// The claude stream-json normalizer; one per turn.
+///
+/// Text deltas are emitted as non-final [`Event::AgentText`] frames as
+/// they stream. Each assistant snapshot then emits one final frame per
+/// text block carrying the block's complete text: the snapshot is the
+/// truth, so the final frame backfills anything the delta stream dropped,
+/// and callers that skip delta frames still see every message whole.
+/// Thinking content surfaces once per block as [`Event::AgentReasoning`]
+/// from the snapshot.
+#[derive(Debug, Default)]
+pub struct ClaudeParser {
+    outcome: TurnOutcome,
+    /// Tool calls already announced, by tool use id.
+    tools_started: Vec<String>,
+    /// The latest whole-conversation occupancy snapshot, from each
+    /// assistant snapshot's `message.usage`.
+    occupancy: Option<u64>,
+    /// Whether the turn's realtime `turn.usage` readout has been emitted;
+    /// it fires once, at the first `message_start` that carries usage.
+    turn_usage_emitted: bool,
+    /// The model this turn requested, from `system/init.model` and the
+    /// leading `fallback` block's `from`; the divergence compare's left
+    /// side.
+    requested_model: Option<String>,
+    /// The model actually serving the turn, from each assistant
+    /// `message.model` and the `fallback` block's `to`; latest wins.
+    served_model: Option<String>,
+    /// Whether this turn's `agent.model_diverged` has fired; it fires
+    /// once, on the first assistant event whose served id differs from
+    /// the requested one.
+    diverged_emitted: bool,
+    /// The served model's context window harvested from the turn-end
+    /// `result`'s `modelUsage.<served>.contextWindow`; surfaced through
+    /// [`TurnParser::context_window`] once the result is parsed.
+    runtime_window: Option<u64>,
+    /// Where a parsed `claude_code_version` is published so the usage
+    /// `User-Agent` can track the running CLI; `None` for parsers built
+    /// directly in tests.
+    version_sink: Option<Arc<std::sync::Mutex<Option<String>>>>,
+    /// The tasks backing native nodes this turn, keyed by task id.
+    native_tasks: HashMap<String, NativeTask>,
+    /// Native-node lifecycle ops harvested and not yet taken.
+    native_ops: Vec<NativeOp>,
+    /// Per-node sidechain transcript state, keyed by the node key.
+    sidechains: HashMap<String, SidechainState>,
+}
+
+/// What kind of native node a task backs.
+#[derive(Debug)]
+enum NativeTask {
+    /// A plain subagent; its node is keyed by the task id.
+    Agent,
+    /// A workflow run: its children are keyed by engine agent id,
+    /// tracked from first appearance in a `workflow_progress` snapshot
+    /// to close (`true` once closed). The run id, harvested from the
+    /// launch `tool_result`, roots the children's transcript paths.
+    Workflow {
+        run_id: Option<String>,
+        children: HashMap<String, bool>,
+    },
+}
+
+/// One native node's sidechain feed state.
+#[derive(Debug, Default)]
+struct SidechainState {
+    /// Format drift killed the feed: the node stays at its lifecycle
+    /// floor and later lines yield nothing.
+    dead: bool,
+    /// Tool calls already announced from this transcript, by id.
+    tools_started: Vec<String>,
+}
+
+impl TurnParser for ClaudeParser {
+    fn feed_line(&mut self, line: &str) -> Vec<Event> {
+        let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line) else {
+            return vec![degraded(line)];
+        };
+        // A `parent_tool_use_id` tag marks a background task's interior
+        // traffic streaming inline in the parent's stdout. It is not the
+        // parent's conversation, so it feeds neither the text events nor
+        // the occupancy gauge.
+        if record
+            .get("parent_tool_use_id")
+            .is_some_and(|id| !id.is_null())
+        {
+            return vec![degraded(line)];
+        }
+        self.harvest_session(&record);
+        match record.get("type").and_then(Value::as_str) {
+            Some("system") => self.on_system(&record, line),
+            Some("stream_event") => self.on_stream_event(&record, line),
+            Some("assistant") => self.on_assistant(&record),
+            Some("user") => {
+                self.harvest_workflow_run(&record);
+                on_user(&record)
+            }
+            Some("result") => self.on_result(&record),
+            Some("rate_limit_event") => self.on_rate_limit(&record),
+            _ => vec![degraded(line)],
+        }
+    }
+
+    fn feed_transcript_line(&mut self, key: &str, line: &str) -> Vec<Event> {
+        let state = self.sidechains.entry(key.to_owned()).or_default();
+        if state.dead {
+            return Vec::new();
+        }
+        let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line) else {
+            // Format drift: the feed dies quietly and the node stands
+            // on its lifecycle floor.
+            state.dead = true;
+            return Vec::new();
+        };
+        match record.get("type").and_then(Value::as_str) {
+            Some("assistant") => {
+                let Some(content) = record
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_array)
+                else {
+                    return Vec::new();
+                };
+                assistant_events(content, &mut state.tools_started)
+            }
+            Some("user") => sidechain_user_events(&record),
+            // Attachment lines are raw-log-only, and any other line
+            // shape puts nothing typed on the stream.
+            _ => Vec::new(),
+        }
+    }
+
+    fn engine_session(&self) -> Option<String> {
+        self.outcome.engine_session.clone()
+    }
+
+    fn occupancy(&self) -> Option<u64> {
+        self.occupancy
+    }
+
+    fn context_window(&self) -> Option<u64> {
+        self.runtime_window
+    }
+
+    fn take_native_ops(&mut self) -> Vec<NativeOp> {
+        std::mem::take(&mut self.native_ops)
+    }
+
+    fn finish(self: Box<Self>) -> TurnOutcome {
+        self.outcome
+    }
+}
+
+impl ClaudeParser {
+    /// Records a workflow launch's run id from the user line carrying
+    /// its `tool_result`: the structured `tool_use_result` names the
+    /// workflow task and the `wf_<run>` directory its children's
+    /// sidechain transcripts nest under.
+    fn harvest_workflow_run(&mut self, record: &Map<String, Value>) {
+        let Some(result) = record.get("tool_use_result").and_then(Value::as_object) else {
+            return;
+        };
+        let task = result.get("taskId").and_then(Value::as_str);
+        let run = result.get("runId").and_then(Value::as_str);
+        if let (Some(task), Some(run)) = (task, run)
+            && let Some(NativeTask::Workflow { run_id, .. }) = self.native_tasks.get_mut(task)
+        {
+            *run_id = Some(run.to_owned());
+        }
+    }
+
+    /// Records the message's session id when it carries a valid one;
+    /// every streamed message restates it, and the stream is the
+    /// authoritative source.
+    fn harvest_session(&mut self, record: &Map<String, Value>) {
+        if let Some(session) = record.get("session_id").and_then(Value::as_str)
+            && is_uuid(session)
+        {
+            self.outcome.engine_session = Some(session.to_owned());
+        }
+    }
+
+    fn on_system(&mut self, record: &Map<String, Value>, line: &str) -> Vec<Event> {
+        match record.get("subtype").and_then(Value::as_str) {
+            Some("init") => {
+                let model = record.get("model").and_then(Value::as_str).unwrap_or("?");
+                // `init.model` is the requested id, not the serving one:
+                // it does not flip on a provider swap, so it anchors the
+                // divergence compare's requested side.
+                if model != "?" {
+                    self.requested_model = Some(model.to_owned());
+                }
+                let version = record
+                    .get("claude_code_version")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?");
+                if version != "?"
+                    && let Some(sink) = &self.version_sink
+                    && let Ok(mut slot) = sink.lock()
+                {
+                    *slot = Some(version.to_owned());
+                }
+                let session = self.outcome.engine_session.as_deref().unwrap_or("?");
+                let mut events = vec![Event::Log(Log {
+                    level: "info".to_owned(),
+                    message: format!(
+                        "claude init: model {model}, version {version}, session {session}"
+                    ),
+                })];
+                // A plugin that fails to load is demoted and the turn
+                // runs without it; kit skills ride a ctx-authored
+                // plugin, so the symptom would otherwise be silently
+                // absent skills.
+                if let Some(errors) = record.get("plugin_errors").and_then(Value::as_array) {
+                    for entry in errors {
+                        let plugin = entry.get("plugin").and_then(Value::as_str).unwrap_or("?");
+                        let message = entry.get("message").and_then(Value::as_str).unwrap_or("?");
+                        events.push(Event::Log(Log {
+                            level: "warn".to_owned(),
+                            message: format!("claude plugin {plugin} failed to load: {message}"),
+                        }));
+                    }
+                }
+                events
+            }
+            Some("api_retry") => {
+                let attempt = record
+                    .get("attempt")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or(1);
+                let error = record
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("api retry")
+                    .to_owned();
+                // A retry driven by a rate limit flags the turn, so a turn
+                // that then fails goes to the rate-limit policy; retries
+                // for other transient errors stay engine-death material.
+                if is_rate_limit_text(&error) {
+                    self.outcome.rate_limit = Some(RateLimitSignal {
+                        reset_unix: self.outcome.rate_limit.as_ref().and_then(|s| s.reset_unix),
+                        detail: error.clone(),
+                    });
+                }
+                let mut detail = error;
+                if let Some(delay) = record.get("delay_ms").and_then(Value::as_u64) {
+                    let _ = write!(detail, " (retrying in {delay} ms)");
+                }
+                vec![Event::EngineRetrying(EngineAttempt {
+                    agent_id: String::new(),
+                    attempt,
+                    detail,
+                })]
+            }
+            // Request-cycle and thinking-budget telemetry, and
+            // background-task bookkeeping; the raw log keeps the
+            // payloads. `model_refusal_fallback` joins them but for a
+            // stronger reason: it is deliberately suppressed from the
+            // normalized wire so its claude-shaped refusal category,
+            // explanation, and request id never leak onto an
+            // engine-agnostic core. The served id it carries is already
+            // surfaced as `agent.model_diverged` from the assistant
+            // stream, and the raw log keeps the record verbatim.
+            Some(
+                "status"
+                | "thinking_tokens"
+                | "background_tasks_changed"
+                | "model_refusal_fallback",
+            ) => Vec::new(),
+            Some("task_started") => self.on_task_started(record, line),
+            Some("task_updated") => self.on_task_updated(record, line),
+            Some("task_notification") => self.on_task_notification(record, line),
+            Some("task_progress") => self.on_task_progress(record),
+            _ => vec![degraded(line)],
+        }
+    }
+
+    fn on_assistant(&mut self, record: &Map<String, Value>) -> Vec<Event> {
+        let message = record.get("message");
+        // Every assistant snapshot's message.usage carries the three
+        // input-side counters; their sum is the conversation's occupancy,
+        // a whole-conversation snapshot where the latest wins.
+        if let Some(usage) = message
+            .and_then(|m| m.get("usage"))
+            .and_then(Value::as_object)
+        {
+            let tokens = [
+                "input_tokens",
+                "cache_creation_input_tokens",
+                "cache_read_input_tokens",
+            ]
+            .iter()
+            .map(|field| usage.get(*field).and_then(Value::as_u64).unwrap_or(0))
+            .sum();
+            self.occupancy = Some(tokens);
+        }
+        // The serving model rides every assistant snapshot's message.model.
+        if let Some(model) = message.and_then(|m| m.get("model")).and_then(Value::as_str) {
+            self.served_model = Some(model.to_owned());
+        }
+        let content = message
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_array);
+        // The leading `fallback` block restates both ids directly; it is
+        // the earliest and most explicit signal, so it seeds the requested
+        // side when init.model was missing and confirms the served side.
+        if let Some(content) = content {
+            for block in content {
+                if block.get("type").and_then(Value::as_str) != Some("fallback") {
+                    continue;
+                }
+                if let Some(from) = block
+                    .get("from")
+                    .and_then(|f| f.get("model"))
+                    .and_then(Value::as_str)
+                {
+                    self.requested_model.get_or_insert_with(|| from.to_owned());
+                }
+                if let Some(to) = block
+                    .get("to")
+                    .and_then(|t| t.get("model"))
+                    .and_then(Value::as_str)
+                {
+                    self.served_model = Some(to.to_owned());
+                }
+            }
+        }
+        let mut events = self.divergence_event();
+        if let Some(content) = content {
+            let normalized = assistant_events(content, &mut self.tools_started);
+            for event in &normalized {
+                if let Event::AgentText(text) = event {
+                    self.outcome.final_text = Some(text.text.clone());
+                }
+            }
+            events.extend(normalized);
+        }
+        events
+    }
+
+    /// Emits `agent.model_diverged` once per turn, on the first assistant
+    /// event whose served id differs from the requested one; never when
+    /// they match, and never twice. Both ids are the stream's own
+    /// resolved ids, so a ctx alias never enters the compare.
+    fn divergence_event(&mut self) -> Vec<Event> {
+        if self.diverged_emitted {
+            return Vec::new();
+        }
+        let (Some(requested), Some(served)) = (
+            self.requested_model.as_deref(),
+            self.served_model.as_deref(),
+        ) else {
+            return Vec::new();
+        };
+        if requested == served {
+            return Vec::new();
+        }
+        let (requested, served) = (requested.to_owned(), served.to_owned());
+        self.diverged_emitted = true;
+        vec![Event::AgentModelDiverged(AgentModelDiverged {
+            agent_id: String::new(),
+            requested,
+            served,
+        })]
+    }
+
+    fn on_result(&mut self, record: &Map<String, Value>) -> Vec<Event> {
+        if let Some(text) = record.get("result").and_then(Value::as_str) {
+            self.outcome.final_text = Some(text.to_owned());
+        }
+        self.outcome.usage = result_usage(record);
+        let events = self.harvest_runtime_window(record);
+        self.outcome.end = Some(classify_result(record));
+        events
+    }
+
+    /// Harvests the served model's real context window from the turn-end
+    /// `result`: `modelUsage.<served>.contextWindow`, keyed by the model
+    /// the assistant stream reported serving, never the sole `modelUsage`
+    /// key - a turn may bill more than one model. The value surfaces
+    /// through [`TurnParser::context_window`] and rescales the ladder. A
+    /// served id present in `modelUsage` without a window, or absent from
+    /// it, leaves the name-derived window and logs the gap.
+    fn harvest_runtime_window(&mut self, record: &Map<String, Value>) -> Vec<Event> {
+        let Some(served) = self.served_model.clone() else {
+            return Vec::new();
+        };
+        let Some(per_model) = record.get("modelUsage").and_then(Value::as_object) else {
+            return Vec::new();
+        };
+        match per_model
+            .get(&served)
+            .and_then(|usage| usage.get("contextWindow"))
+            .and_then(Value::as_u64)
+        {
+            Some(window) => {
+                self.runtime_window = Some(window);
+                Vec::new()
+            }
+            None => vec![Event::Log(Log {
+                level: "info".to_owned(),
+                message: format!(
+                    "claude result: served model {served} has no contextWindow in modelUsage; \
+                     keeping the name-derived window"
+                ),
+            })],
+        }
+    }
+}
+
+impl ClaudeParser {
+    fn on_stream_event(&mut self, record: &Map<String, Value>, line: &str) -> Vec<Event> {
+        let Some(event) = record.get("event").and_then(Value::as_object) else {
+            return vec![degraded(line)];
+        };
+        match event.get("type").and_then(Value::as_str) {
+            Some("content_block_delta") => on_delta(event, line),
+            Some("message_start") => self.on_message_start(event),
+            // Block framing and message close carry no content of their own
+            // (the assistant snapshots that follow are the truth), and ping
+            // is the streaming API's empty keepalive.
+            Some(
+                "content_block_start"
+                | "content_block_stop"
+                | "message_delta"
+                | "message_stop"
+                | "ping",
+            ) => Vec::new(),
+            _ => vec![degraded(line)],
+        }
+    }
+
+    /// The first `message_start` of the turn carries the input-side token
+    /// count the instant generation begins. It is emitted once as a
+    /// realtime `turn.usage` readout, summing the three input-side counters
+    /// like the occupancy snapshot; a `message_start` without a usage
+    /// object yields nothing and leaves the readout unarmed for a later one.
+    fn on_message_start(&mut self, event: &Map<String, Value>) -> Vec<Event> {
+        if self.turn_usage_emitted {
+            return Vec::new();
+        }
+        let Some(usage) = event
+            .get("message")
+            .and_then(|m| m.get("usage"))
+            .and_then(Value::as_object)
+        else {
+            return Vec::new();
+        };
+        let input_tokens = [
+            "input_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+        ]
+        .iter()
+        .map(|field| usage.get(*field).and_then(Value::as_u64).unwrap_or(0))
+        .sum();
+        let output_tokens = usage
+            .get("output_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        self.turn_usage_emitted = true;
+        vec![Event::TurnUsage(ctx_wire::wire::TurnUsage {
+            agent_id: String::new(),
+            input_tokens,
+            output_tokens,
+        })]
+    }
+}
+
+fn on_delta(event: &Map<String, Value>, line: &str) -> Vec<Event> {
+    let Some(delta) = event.get("delta").and_then(Value::as_object) else {
+        return vec![degraded(line)];
+    };
+    match delta.get("type").and_then(Value::as_str) {
+        Some("text_delta") => {
+            let text = delta.get("text").and_then(Value::as_str).unwrap_or("");
+            if text.is_empty() {
+                return Vec::new();
+            }
+            vec![Event::AgentText(AgentText {
+                agent_id: String::new(),
+                text: text.to_owned(),
+                r#final: Some(false),
+            })]
+        }
+        // Thinking surfaces from the snapshot; tool inputs arrive
+        // complete in the snapshot; signatures carry no content.
+        Some("thinking_delta" | "input_json_delta" | "signature_delta") => Vec::new(),
+        _ => vec![degraded(line)],
+    }
+}
+
+fn on_user(record: &Map<String, Value>) -> Vec<Event> {
+    let Some(content) = record
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    content.iter().filter_map(tool_result_event).collect()
+}
+
+/// The `tool.finished` a `tool_result` block closes its pair with; `None`
+/// for any other block.
+fn tool_result_event(block: &Value) -> Option<Event> {
+    if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+        return None;
+    }
+    let call_id = block.get("tool_use_id").and_then(Value::as_str)?;
+    let is_error = block
+        .get("is_error")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let payload = block.get("content").cloned();
+    let (result, error) = if is_error {
+        (None, Some(flatten_text(payload.as_ref())))
+    } else {
+        (payload, None)
+    };
+    Some(Event::ToolFinished(ToolFinished {
+        call_id: call_id.to_owned(),
+        ok: !is_error,
+        result,
+        error,
+    }))
+}
+
+/// Normalizes one assistant message's content blocks: whole-text
+/// snapshots, thinking blocks, and first-seen tool starts, deduplicated
+/// against `tools_started`.
+fn assistant_events(content: &[Value], tools_started: &mut Vec<String>) -> Vec<Event> {
+    let mut events = Vec::new();
+    for block in content {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                let text = block.get("text").and_then(Value::as_str).unwrap_or("");
+                if text.is_empty() {
+                    continue;
+                }
+                events.push(Event::AgentText(AgentText {
+                    agent_id: String::new(),
+                    text: text.to_owned(),
+                    r#final: Some(true),
+                }));
+            }
+            Some("thinking") => {
+                let summary = block.get("thinking").and_then(Value::as_str).unwrap_or("");
+                if !summary.is_empty() {
+                    events.push(Event::AgentReasoning(AgentReasoning {
+                        agent_id: String::new(),
+                        summary: summary.to_owned(),
+                    }));
+                }
+            }
+            Some("tool_use") => {
+                let Some(id) = block.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if tools_started.iter().any(|seen| seen == id) {
+                    continue;
+                }
+                tools_started.push(id.to_owned());
+                let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                events.push(Event::ToolStarted(ToolStarted {
+                    agent_id: String::new(),
+                    call_id: id.to_owned(),
+                    tool: normalize_tool(name),
+                    args: block.get("input").cloned().unwrap_or(Value::Null),
+                }));
+            }
+            _ => {}
+        }
+    }
+    events
+}
+
+/// A sidechain user line's events under the locked mapping: text - the
+/// message body or its text blocks - is the node's `agent.input` (the
+/// first is the node's prompt), and `tool_result` blocks close their
+/// `tool.*` pairs exactly as the parent stream's do.
+fn sidechain_user_events(record: &Map<String, Value>) -> Vec<Event> {
+    let content = record.get("message").and_then(|m| m.get("content"));
+    match content {
+        Some(Value::String(text)) if !text.is_empty() => {
+            vec![Event::AgentInput(AgentInput {
+                agent_id: String::new(),
+                text: text.clone(),
+            })]
+        }
+        Some(Value::Array(blocks)) => {
+            let mut events = Vec::new();
+            let text: String = blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !text.is_empty() {
+                events.push(Event::AgentInput(AgentInput {
+                    agent_id: String::new(),
+                    text,
+                }));
+            }
+            events.extend(blocks.iter().filter_map(tool_result_event));
+            events
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The `task.update` payload one background-task lifecycle line
+/// carries, `agent_id` left empty for the caller to attribute. Fields
+/// beyond the mapped set stay in the raw log only; a line without a
+/// task id yields `None`. `status` reads the top-level field or
+/// `patch.status`, whichever the line carries, and passes through
+/// unmapped.
+fn task_payload(record: &Map<String, Value>, phase: TaskPhase) -> Option<TaskUpdate> {
+    let task_id = record.get("task_id").and_then(Value::as_str)?;
+    let field = |name: &str| record.get(name).and_then(Value::as_str).map(str::to_owned);
+    let status = field("status").or_else(|| {
+        record
+            .get("patch")
+            .and_then(|p| p.get("status"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
+    let usage = record.get("usage").and_then(Value::as_object).map(|usage| {
+        let count = |name: &str| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
+        TaskUsage {
+            tokens: count("total_tokens"),
+            tool_uses: count("tool_uses"),
+            duration_ms: count("duration_ms"),
+        }
+    });
+    Some(TaskUpdate {
+        agent_id: String::new(),
+        task_id: task_id.to_owned(),
+        phase,
+        call_id: field("tool_use_id"),
+        status,
+        description: field("description"),
+        summary: field("summary"),
+        usage,
+    })
+}
+
+impl ClaudeParser {
+    /// Maps a `task_started` line, opening the native node the task
+    /// backs when its `task_type` names one: `local_agent` opens a
+    /// subagent node named by the task description, `local_workflow` a
+    /// workflow-run node named by the engine-reported workflow name.
+    /// Any other task type backs no node, and its `task.update` stays
+    /// plain task traffic on the carrying agent's stream. A task
+    /// backing a node routes its update through the ops channel so it
+    /// attributes to the node.
+    fn on_task_started(&mut self, record: &Map<String, Value>, line: &str) -> Vec<Event> {
+        let Some(update) = task_payload(record, TaskPhase::Started) else {
+            return vec![degraded(line)];
+        };
+        let (name, transcript) = match record.get("task_type").and_then(Value::as_str) {
+            Some("local_agent") => {
+                self.native_tasks
+                    .insert(update.task_id.clone(), NativeTask::Agent);
+                // The subagent's sidechain file is keyed by the task id
+                // under the parent engine session.
+                let transcript = self.outcome.engine_session.as_deref().map(|session| {
+                    format!(
+                        "{TRANSCRIPT_ROOT}/{session}/subagents/agent-{}.jsonl",
+                        update.task_id
+                    )
+                });
+                (update.description.clone(), transcript)
+            }
+            Some("local_workflow") => {
+                self.native_tasks.insert(
+                    update.task_id.clone(),
+                    NativeTask::Workflow {
+                        run_id: None,
+                        children: HashMap::new(),
+                    },
+                );
+                // The run node has no per-node transcript file; its
+                // children do.
+                let name = record
+                    .get("workflow_name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                (name, None)
+            }
+            _ => return vec![Event::TaskUpdate(update)],
+        };
+        self.native_ops.push(NativeOp::Open {
+            key: update.task_id.clone(),
+            parent: None,
+            name,
+            model: None,
+            phase_index: None,
+            phase_title: None,
+            transcript,
+        });
+        self.native_ops.push(NativeOp::Update {
+            key: update.task_id.clone(),
+            update,
+        });
+        Vec::new()
+    }
+
+    /// Maps a `task_updated` line; a task backing a native node routes
+    /// its update through the ops channel.
+    fn on_task_updated(&mut self, record: &Map<String, Value>, line: &str) -> Vec<Event> {
+        let Some(update) = task_payload(record, TaskPhase::Updated) else {
+            return vec![degraded(line)];
+        };
+        if self.native_tasks.contains_key(&update.task_id) {
+            self.native_ops.push(NativeOp::Update {
+                key: update.task_id.clone(),
+                update,
+            });
+            return Vec::new();
+        }
+        vec![Event::TaskUpdate(update)]
+    }
+
+    /// Maps a `task_notification` line, closing the node the task backs
+    /// when one exists: status `completed` closes it completed with the
+    /// summary as the finished message, any other status closes it
+    /// failed with `"<status>: <summary>"` when the summary is
+    /// non-empty and `"<status>"` otherwise, `"unknown"` standing in
+    /// for an absent status. The summary rides both the notification's
+    /// `task.update` and the finished message.
+    fn on_task_notification(&mut self, record: &Map<String, Value>, line: &str) -> Vec<Event> {
+        let Some(update) = task_payload(record, TaskPhase::Finished) else {
+            return vec![degraded(line)];
+        };
+        if self.native_tasks.remove(&update.task_id).is_none() {
+            return vec![Event::TaskUpdate(update)];
+        }
+        let key = update.task_id.clone();
+        let end = match update.status.as_deref() {
+            Some("completed") => NativeEnd::Completed {
+                message: update.summary.clone(),
+            },
+            status => {
+                let status = status.unwrap_or("unknown");
+                let message = match update.summary.as_deref() {
+                    Some(summary) if !summary.is_empty() => format!("{status}: {summary}"),
+                    _ => status.to_owned(),
+                };
+                NativeEnd::Failed { message }
+            }
+        };
+        self.native_ops.push(NativeOp::Update {
+            key: key.clone(),
+            update,
+        });
+        self.native_ops.push(NativeOp::Close { key, end });
+        Vec::new()
+    }
+
+    /// Consumes a `task_progress` snapshot, the live per-agent workflow
+    /// observability channel: each `workflow_agent` entry opens a child
+    /// node under the run on first appearance, its evolving state,
+    /// previews, and usage ride node-attributed updates carrying the
+    /// run's task id and phase `updated`, and an entry whose state
+    /// reaches `done` closes its child completed with the result
+    /// preview as the message. Nothing typed rides the carrying agent's
+    /// stream, and a snapshot for a task backing no run is bookkeeping
+    /// only.
+    fn on_task_progress(&mut self, record: &Map<String, Value>) -> Vec<Event> {
+        let run = record.get("task_id").and_then(Value::as_str);
+        let progress = record.get("workflow_progress").and_then(Value::as_array);
+        let (Some(run), Some(progress)) = (run, progress) else {
+            return Vec::new();
+        };
+        let session = self.outcome.engine_session.clone();
+        let Some(NativeTask::Workflow { run_id, children }) = self.native_tasks.get_mut(run) else {
+            return Vec::new();
+        };
+        let mut ops = Vec::new();
+        for entry in progress {
+            if entry.get("type").and_then(Value::as_str) != Some("workflow_agent") {
+                continue;
+            }
+            let Some(agent) = entry.get("agentId").and_then(Value::as_str) else {
+                continue;
+            };
+            if children.get(agent).copied().unwrap_or(false) {
+                continue;
+            }
+            let text = |name: &str| entry.get(name).and_then(Value::as_str).map(str::to_owned);
+            if !children.contains_key(agent) {
+                children.insert(agent.to_owned(), false);
+                // The child's sidechain file nests under the run dir,
+                // named by its engine agent id; a child observed before
+                // the run id is known opens without a transcript and
+                // stays at the lifecycle floor.
+                let transcript = match (run_id.as_deref(), session.as_deref()) {
+                    (Some(run_dir), Some(session)) => Some(format!(
+                        "{TRANSCRIPT_ROOT}/{session}/subagents/workflows/{run_dir}/agent-{agent}.jsonl"
+                    )),
+                    _ => None,
+                };
+                ops.push(NativeOp::Open {
+                    key: agent.to_owned(),
+                    parent: Some(run.to_owned()),
+                    name: text("label"),
+                    model: text("model"),
+                    phase_index: entry
+                        .get("phaseIndex")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok()),
+                    phase_title: text("phaseTitle"),
+                    transcript,
+                });
+            }
+            let count = |name: &str| entry.get(name).and_then(Value::as_u64);
+            let usage = match (count("tokens"), count("toolCalls"), count("durationMs")) {
+                (None, None, None) => None,
+                (tokens, tool_calls, duration_ms) => Some(TaskUsage {
+                    tokens: tokens.unwrap_or(0),
+                    tool_uses: tool_calls.unwrap_or(0),
+                    duration_ms: duration_ms.unwrap_or(0),
+                }),
+            };
+            let update = TaskUpdate {
+                agent_id: String::new(),
+                task_id: run.to_owned(),
+                phase: TaskPhase::Updated,
+                call_id: None,
+                status: text("state"),
+                description: text("promptPreview"),
+                summary: text("resultPreview"),
+                usage,
+            };
+            let done = update.status.as_deref() == Some("done");
+            let message = update.summary.clone();
+            ops.push(NativeOp::Update {
+                key: agent.to_owned(),
+                update,
+            });
+            if done {
+                children.insert(agent.to_owned(), true);
+                ops.push(NativeOp::Close {
+                    key: agent.to_owned(),
+                    end: NativeEnd::Completed { message },
+                });
+            }
+        }
+        self.native_ops.extend(ops);
+        Vec::new()
+    }
+}
+
+impl ClaudeParser {
+    /// A non-allowed `rate_limit_event` is the authoritative rate-limit
+    /// signal: it flags the turn for the rate-limit policy and carries the
+    /// reset instant when the stream reports one.
+    fn on_rate_limit(&mut self, record: &Map<String, Value>) -> Vec<Event> {
+        let Some(info) = record.get("rate_limit_info").and_then(Value::as_object) else {
+            return Vec::new();
+        };
+        let status = info.get("status").and_then(Value::as_str).unwrap_or("");
+        if status == "allowed" {
+            return Vec::new();
+        }
+        let kind = info
+            .get("rateLimitType")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let reset_unix = info.get("resetsAt").and_then(Value::as_i64);
+        let mut message = format!("claude rate limit {status} ({kind})");
+        if let Some(reset) = reset_unix.map(rfc3339_utc) {
+            let _ = write!(message, ", resets at {reset}");
+        }
+        self.outcome.rate_limit = Some(RateLimitSignal {
+            reset_unix,
+            detail: message.clone(),
+        });
+        vec![Event::Log(Log {
+            level: "warn".to_owned(),
+            message,
+        })]
+    }
+}
+
+/// Whether an api error text describes a rate limit.
+fn is_rate_limit_text(error: &str) -> bool {
+    let error = error.to_lowercase();
+    error.contains("rate limit")
+        || error.contains("rate_limit")
+        || error.contains("429")
+        || error.contains("usage limit")
+}
+
+/// How the `result` line ends the turn. Success is its own subtype; the
+/// rest is classified by curated error-text patterns, since the stream
+/// reports interruptions and cancellations through the same error
+/// subtypes as real failures.
+fn classify_result(record: &Map<String, Value>) -> TurnEnd {
+    let subtype = record.get("subtype").and_then(Value::as_str).unwrap_or("");
+    if subtype == "success" {
+        return TurnEnd::Completed;
+    }
+    let mut errors = String::new();
+    if let Some(list) = record.get("errors").and_then(Value::as_array) {
+        for entry in list {
+            if let Some(text) = entry.as_str() {
+                errors.push_str(text);
+                errors.push(' ');
+            }
+        }
+    }
+    if let Some(text) = record.get("result").and_then(Value::as_str) {
+        errors.push_str(text);
+    }
+    let errors = errors.to_lowercase();
+    if errors.contains("interrupt") || errors.contains("cancel") {
+        return TurnEnd::Interrupted;
+    }
+    if subtype == "error_during_execution"
+        && record.get("is_error").and_then(Value::as_bool) == Some(false)
+        && errors.contains("aborted")
+    {
+        return TurnEnd::Interrupted;
+    }
+    TurnEnd::Failed
+}
+
+/// The turn's usage from the `result` line: tokens summed across the
+/// `modelUsage` entries, cost from `total_cost_usd`. `modelUsage` is
+/// cumulative across a stream's init/result pairs, so the final result
+/// carries the whole invocation; the result-level `usage` object is
+/// per-pair and never a turn-total source. The input side sums the
+/// prompt with cache reads and creation, the occupancy convention.
+fn result_usage(record: &Map<String, Value>) -> Option<TurnUsage> {
+    let cost_usd = record.get("total_cost_usd").and_then(Value::as_f64);
+    let tokens = record
+        .get("modelUsage")
+        .and_then(Value::as_object)
+        .map(|per_model| {
+            let mut input = 0;
+            let mut output = 0;
+            for usage in per_model.values() {
+                let count = |name: &str| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
+                input += count("inputTokens")
+                    + count("cacheReadInputTokens")
+                    + count("cacheCreationInputTokens");
+                output += count("outputTokens");
+            }
+            (input, output)
+        });
+    match (tokens, cost_usd) {
+        (Some((input_tokens, output_tokens)), cost_usd) => Some(TurnUsage {
+            input_tokens,
+            output_tokens,
+            cost_usd,
+        }),
+        (None, Some(cost)) => Some(TurnUsage {
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_usd: Some(cost),
+        }),
+        (None, None) => None,
+    }
+}
+
+/// A tool result's text, for error reporting: strings pass through,
+/// content arrays concatenate their text blocks, anything else
+/// serializes.
+fn flatten_text(payload: Option<&Value>) -> String {
+    match payload {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect(),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    }
+}
+
+/// Maps claude's native tool names onto the normalized vocabulary;
+/// unknown names lowercase.
+fn normalize_tool(name: &str) -> String {
+    match name {
+        "Bash" => "bash".to_owned(),
+        "Read" => "read".to_owned(),
+        "Write" => "write".to_owned(),
+        "Edit" => "edit".to_owned(),
+        "Glob" => "glob".to_owned(),
+        "Grep" => "grep".to_owned(),
+        "WebFetch" => "web_fetch".to_owned(),
+        "WebSearch" => "web_search".to_owned(),
+        "TodoWrite" => "todo_write".to_owned(),
+        other => other.to_lowercase(),
+    }
+}
+
+/// Whether a string has the 8-4-4-4-12 hex UUID shape.
+pub fn is_uuid(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => *b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use ctx_image::cache::BinaryCache;
+    use ctx_sandbox::proxy::EgressProxy;
+    use ctx_sandbox::{ExecChunk, ExecStream, SandboxDriver, SandboxInfo, SandboxSpec};
+
+    #[test]
+    fn init_line_publishes_the_cli_version() {
+        let engine = ClaudeEngine::default();
+        let mut parser = engine.parser();
+        parser.feed_line(
+            r#"{"type":"system","subtype":"init","model":"haiku","claude_code_version":"9.9.9"}"#,
+        );
+        let seen = engine.cli_version.lock().expect("version lock").clone();
+        assert_eq!(seen.as_deref(), Some("9.9.9"));
+    }
+
+    #[test]
+    fn an_init_line_without_a_version_leaves_the_cell_unset() {
+        let engine = ClaudeEngine::default();
+        let mut parser = engine.parser();
+        parser.feed_line(r#"{"type":"system","subtype":"init","model":"haiku"}"#);
+        assert!(engine.cli_version.lock().expect("version lock").is_none());
+    }
+
+    #[test]
+    fn init_plugin_errors_surface_as_warn_logs() {
+        let engine = ClaudeEngine::default();
+        let mut parser = engine.parser();
+        let events = parser.feed_line(
+            r#"{"type":"system","subtype":"init","model":"haiku","plugin_errors":[{"plugin":"tools","type":"dependency","message":"unsatisfied dependency version"},{"plugin":"other","type":"load","message":"bad manifest"}]}"#,
+        );
+        let warnings: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Log(log) if log.level == "warn" => Some(log.message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            warnings,
+            [
+                "claude plugin tools failed to load: unsatisfied dependency version",
+                "claude plugin other failed to load: bad manifest",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_init_line_without_plugin_errors_warns_nothing() {
+        let engine = ClaudeEngine::default();
+        let mut parser = engine.parser();
+        let events = parser.feed_line(r#"{"type":"system","subtype":"init","model":"haiku"}"#);
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, Event::Log(log) if log.level == "warn"))
+        );
+    }
+
+    /// A scripted login exec for paused-time tests: plays each chunk
+    /// after its gap, then either ends the stream (exiting with
+    /// `exit_code`) or stays silent forever.
+    struct ScriptedLoginExec {
+        chunks: VecDeque<(Duration, &'static str)>,
+        eof_after_script: bool,
+        exit_code: i64,
+        killed: Arc<AtomicBool>,
+        /// The pending chunk's absolute delivery instant, fixed at its
+        /// first poll so a recreated `next_chunk` future resumes the
+        /// same wait instead of restarting the gap.
+        due: Option<tokio::time::Instant>,
+    }
+
+    #[async_trait]
+    impl ExecHandle for ScriptedLoginExec {
+        async fn next_chunk(&mut self) -> Result<Option<ExecChunk>, SandboxError> {
+            // The chunk is popped only once delivered so a select race
+            // lost mid-wait neither swallows it nor restarts its gap.
+            let Some((gap, text)) = self.chunks.front().copied() else {
+                if self.eof_after_script {
+                    return Ok(None);
+                }
+                return std::future::pending().await;
+            };
+            let due = *self
+                .due
+                .get_or_insert_with(|| tokio::time::Instant::now() + gap);
+            tokio::time::sleep_until(due).await;
+            self.due = None;
+            self.chunks.pop_front();
+            Ok(Some(ExecChunk {
+                stream: ExecStream::Stdout,
+                bytes: text.as_bytes().to_vec(),
+            }))
+        }
+
+        async fn write_stdin(&mut self, _bytes: &[u8]) -> Result<(), SandboxError> {
+            Ok(())
+        }
+
+        async fn wait(&mut self) -> Result<i64, SandboxError> {
+            Ok(self.exit_code)
+        }
+
+        async fn kill(&mut self) {
+            self.killed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A driver handing out one prepared exec handle.
+    struct OneExecDriver {
+        handle: std::sync::Mutex<Option<Box<dyn ExecHandle>>>,
+    }
+
+    #[async_trait]
+    impl SandboxDriver for OneExecDriver {
+        async fn create(&self, _spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
+            Ok(SandboxId::new("sb1"))
+        }
+
+        async fn exec(
+            &self,
+            _id: &SandboxId,
+            _e: &ExecSpec,
+        ) -> Result<Box<dyn ExecHandle>, SandboxError> {
+            Ok(self
+                .handle
+                .lock()
+                .expect("driver lock")
+                .take()
+                .expect("one exec per driver"))
+        }
+
+        async fn destroy(&self, _id: &SandboxId) -> Result<(), SandboxError> {
+            Ok(())
+        }
+
+        async fn list(&self, _label_filters: &[String]) -> Result<Vec<SandboxInfo>, SandboxError> {
+            Ok(Vec::new())
+        }
+    }
+
+    const TEST_URL_LINE: &str = "If the browser didn't open, visit: https://claude.com/oauth/1\n";
+
+    fn test_login_env(driver: Arc<dyn SandboxDriver>) -> LoginEnv {
+        LoginEnv {
+            driver,
+            image: "ctx-sandbox:test".to_owned(),
+            binaries: Arc::new(BinaryCache::new("/nonexistent")),
+            version: "0".to_owned(),
+            proxy: Arc::new(EgressProxy::new()),
+            state_dir: PathBuf::from("/nonexistent"),
+            state_dir_digest: "0011aabbccdd".to_owned(),
+        }
+    }
+
+    struct LoginChannels {
+        prompts: mpsc::Receiver<LoginPromptDetail>,
+        sink: LoginSink,
+        input_tx: mpsc::Sender<String>,
+        inputs: LoginInputs,
+        cancel: CancellationToken,
+    }
+
+    fn login_channels() -> LoginChannels {
+        let (prompt_tx, prompts) = mpsc::channel(4);
+        let (input_tx, input_rx) = mpsc::channel(4);
+        LoginChannels {
+            prompts,
+            sink: LoginSink::new(prompt_tx),
+            input_tx,
+            inputs: LoginInputs::new(input_rx),
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_login_exchange_times_out_and_kills_the_process() {
+        let killed = Arc::new(AtomicBool::new(false));
+        let handle = ScriptedLoginExec {
+            chunks: VecDeque::from([(Duration::ZERO, TEST_URL_LINE)]),
+            eof_after_script: false,
+            exit_code: 0,
+            killed: Arc::clone(&killed),
+            due: None,
+        };
+        let env = test_login_env(Arc::new(OneExecDriver {
+            handle: std::sync::Mutex::new(Some(Box::new(handle))),
+        }));
+        let mut ch = login_channels();
+        let sandbox = SandboxId::new("sb1");
+        let started = tokio::time::Instant::now();
+
+        let flow = login_exec(
+            &env,
+            &sandbox,
+            Path::new("/nonexistent"),
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        );
+        let feeder = async {
+            let prompt = ch.prompts.recv().await.expect("a prompt");
+            assert_eq!(prompt.url.as_deref(), Some("https://claude.com/oauth/1"));
+            ch.input_tx
+                .send("the-code".to_owned())
+                .await
+                .expect("the code should send");
+        };
+        let (result, ()) = tokio::join!(flow, feeder);
+
+        let message = error_message(&result.expect_err("the stalled exchange should fail"));
+        assert!(message.contains("120s"), "{message}");
+        assert!(message.contains("killed"), "{message}");
+        assert!(!message.contains("cancelled"), "{message}");
+        assert!(killed.load(Ordering::SeqCst), "the process was not killed");
+        assert!(started.elapsed() >= LOGIN_SILENCE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn credentials_settle_a_lingering_login_after_the_exit_grace() {
+        let killed = Arc::new(AtomicBool::new(false));
+        let handle = ScriptedLoginExec {
+            chunks: VecDeque::from([(Duration::ZERO, TEST_URL_LINE)]),
+            eof_after_script: false,
+            exit_code: 0,
+            killed: Arc::clone(&killed),
+            due: None,
+        };
+        let env = test_login_env(Arc::new(OneExecDriver {
+            handle: std::sync::Mutex::new(Some(Box::new(handle))),
+        }));
+        let profile = tempfile::tempdir().expect("a profile dir");
+        let mut ch = login_channels();
+        let sandbox = SandboxId::new("sb1");
+        let started = tokio::time::Instant::now();
+
+        let flow = login_exec(
+            &env,
+            &sandbox,
+            profile.path(),
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        );
+        let feeder = async {
+            let prompt = ch.prompts.recv().await.expect("a prompt");
+            assert!(prompt.url.is_some());
+            ch.input_tx
+                .send("the-code".to_owned())
+                .await
+                .expect("the code should send");
+            tokio::fs::write(profile.path().join(CREDENTIALS_FILE), "{}")
+                .await
+                .expect("the credentials should write");
+        };
+        let (result, ()) = tokio::join!(flow, feeder);
+
+        assert!(result.expect("the settled login should succeed").is_none());
+        assert!(killed.load(Ordering::SeqCst), "the process was not killed");
+        assert!(started.elapsed() >= LOGIN_EXIT_GRACE);
+        assert!(started.elapsed() < LOGIN_SILENCE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_artifact_never_settles_a_silent_relogin() {
+        let killed = Arc::new(AtomicBool::new(false));
+        let handle = ScriptedLoginExec {
+            chunks: VecDeque::from([(Duration::ZERO, TEST_URL_LINE)]),
+            eof_after_script: false,
+            exit_code: 0,
+            killed: Arc::clone(&killed),
+            due: None,
+        };
+        let env = test_login_env(Arc::new(OneExecDriver {
+            handle: std::sync::Mutex::new(Some(Box::new(handle))),
+        }));
+        let profile = tempfile::tempdir().expect("a profile dir");
+        tokio::fs::write(profile.path().join(CREDENTIALS_FILE), "{}")
+            .await
+            .expect("the stale credentials should write");
+        let mut ch = login_channels();
+        let sandbox = SandboxId::new("sb1");
+        let started = tokio::time::Instant::now();
+
+        let flow = login_exec(
+            &env,
+            &sandbox,
+            profile.path(),
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        );
+        let feeder = async {
+            let prompt = ch.prompts.recv().await.expect("a prompt");
+            assert!(prompt.url.is_some());
+            ch.input_tx
+                .send("the-code".to_owned())
+                .await
+                .expect("the code should send");
+        };
+        let (result, ()) = tokio::join!(flow, feeder);
+
+        let message = error_message(&result.expect_err("the stale re-login should fail"));
+        assert!(message.contains("stalled"), "{message}");
+        assert!(killed.load(Ordering::SeqCst), "the process was not killed");
+        assert!(started.elapsed() >= LOGIN_SILENCE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_login_with_no_code_fails_despite_credentials() {
+        let killed = Arc::new(AtomicBool::new(false));
+        let handle = ScriptedLoginExec {
+            chunks: VecDeque::from([(Duration::ZERO, "warming up\n")]),
+            eof_after_script: false,
+            exit_code: 0,
+            killed: Arc::clone(&killed),
+            due: None,
+        };
+        let env = test_login_env(Arc::new(OneExecDriver {
+            handle: std::sync::Mutex::new(Some(Box::new(handle))),
+        }));
+        let profile = tempfile::tempdir().expect("a profile dir");
+        tokio::fs::write(profile.path().join(CREDENTIALS_FILE), "{}")
+            .await
+            .expect("the credentials should write");
+        let mut ch = login_channels();
+        let sandbox = SandboxId::new("sb1");
+
+        let result = login_exec(
+            &env,
+            &sandbox,
+            profile.path(),
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        )
+        .await;
+
+        let message = error_message(&result.expect_err("the codeless silence should fail"));
+        assert!(message.contains("stalled"), "{message}");
+        assert!(killed.load(Ordering::SeqCst), "the process was not killed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fresh_artifact_without_a_code_never_arms_the_settle() {
+        let profile = tempfile::tempdir().expect("a profile dir");
+        tokio::fs::write(profile.path().join(CREDENTIALS_FILE), "{}")
+            .await
+            .expect("the credentials should write");
+        let mut handle = ScriptedLoginExec {
+            chunks: VecDeque::from([(Duration::ZERO, "warming up\n")]),
+            eof_after_script: false,
+            exit_code: 0,
+            killed: Arc::new(AtomicBool::new(false)),
+            due: None,
+        };
+        let mut ch = login_channels();
+
+        // The artifact is fresh against the absent snapshot, but no code
+        // was ever submitted, so the loop must run into the silence
+        // deadline instead of settling.
+        let end = drive_login_io(
+            &mut handle,
+            &profile.path().join(CREDENTIALS_FILE),
+            None,
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        )
+        .await
+        .expect("the io loop should end cleanly");
+
+        assert!(matches!(
+            end,
+            LoginIoEnd::SilenceTimeout {
+                code_submitted: false
+            }
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fresh_artifact_wins_over_a_nonzero_exit() {
+        let killed = Arc::new(AtomicBool::new(false));
+        let handle = ScriptedLoginExec {
+            chunks: VecDeque::from([
+                (Duration::ZERO, TEST_URL_LINE),
+                (Duration::from_secs(5), "post-auth setup failed\n"),
+            ]),
+            eof_after_script: true,
+            exit_code: 1,
+            killed: Arc::clone(&killed),
+            due: None,
+        };
+        let env = test_login_env(Arc::new(OneExecDriver {
+            handle: std::sync::Mutex::new(Some(Box::new(handle))),
+        }));
+        let profile = tempfile::tempdir().expect("a profile dir");
+        let mut ch = login_channels();
+        let sandbox = SandboxId::new("sb1");
+
+        let flow = login_exec(
+            &env,
+            &sandbox,
+            profile.path(),
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        );
+        let feeder = async {
+            let prompt = ch.prompts.recv().await.expect("a prompt");
+            assert!(prompt.url.is_some());
+            tokio::fs::write(profile.path().join(CREDENTIALS_FILE), "{}")
+                .await
+                .expect("the credentials should write");
+            ch.input_tx
+                .send("the-code".to_owned())
+                .await
+                .expect("the code should send");
+        };
+        let (result, ()) = tokio::join!(flow, feeder);
+
+        assert!(
+            result
+                .expect("the credentialed exit should succeed")
+                .is_none()
+        );
+        assert!(!killed.load(Ordering::SeqCst), "the process was killed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rejected_code_exit_fails_with_its_detail() {
+        let killed = Arc::new(AtomicBool::new(false));
+        let handle = ScriptedLoginExec {
+            chunks: VecDeque::from([
+                (Duration::ZERO, TEST_URL_LINE),
+                (Duration::from_secs(1), "Invalid code\n"),
+            ]),
+            eof_after_script: true,
+            exit_code: 1,
+            killed: Arc::clone(&killed),
+            due: None,
+        };
+        let env = test_login_env(Arc::new(OneExecDriver {
+            handle: std::sync::Mutex::new(Some(Box::new(handle))),
+        }));
+        let profile = tempfile::tempdir().expect("a profile dir");
+        let mut ch = login_channels();
+        let sandbox = SandboxId::new("sb1");
+
+        let flow = login_exec(
+            &env,
+            &sandbox,
+            profile.path(),
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        );
+        let feeder = async {
+            let prompt = ch.prompts.recv().await.expect("a prompt");
+            assert!(prompt.url.is_some());
+            ch.input_tx
+                .send("the-code".to_owned())
+                .await
+                .expect("the code should send");
+        };
+        let (result, ()) = tokio::join!(flow, feeder);
+
+        let message = error_message(&result.expect_err("the rejected code should fail"));
+        assert!(message.contains("exit 1"), "{message}");
+        assert!(message.contains("Invalid code"), "{message}");
+        assert!(!killed.load(Ordering::SeqCst), "the process was killed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exit_zero_with_preexisting_credentials_succeeds() {
+        let killed = Arc::new(AtomicBool::new(false));
+        let handle = ScriptedLoginExec {
+            chunks: VecDeque::from([(Duration::ZERO, "Already logged in\n")]),
+            eof_after_script: true,
+            exit_code: 0,
+            killed: Arc::clone(&killed),
+            due: None,
+        };
+        let env = test_login_env(Arc::new(OneExecDriver {
+            handle: std::sync::Mutex::new(Some(Box::new(handle))),
+        }));
+        let profile = tempfile::tempdir().expect("a profile dir");
+        tokio::fs::write(profile.path().join(CREDENTIALS_FILE), "{}")
+            .await
+            .expect("the credentials should write");
+        let mut ch = login_channels();
+        let sandbox = SandboxId::new("sb1");
+
+        let result = login_exec(
+            &env,
+            &sandbox,
+            profile.path(),
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        )
+        .await;
+
+        assert!(result.expect("the logged-in exit should succeed").is_none());
+        assert!(!killed.load(Ordering::SeqCst), "the process was killed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn steady_output_cannot_starve_the_settle() {
+        let killed = Arc::new(AtomicBool::new(false));
+        let mut chunks = VecDeque::from([(Duration::ZERO, TEST_URL_LINE)]);
+        chunks.extend(std::iter::repeat_n(
+            (Duration::from_millis(200), "still setting up\n"),
+            300,
+        ));
+        let handle = ScriptedLoginExec {
+            chunks,
+            eof_after_script: false,
+            exit_code: 0,
+            killed: Arc::clone(&killed),
+            due: None,
+        };
+        let env = test_login_env(Arc::new(OneExecDriver {
+            handle: std::sync::Mutex::new(Some(Box::new(handle))),
+        }));
+        let profile = tempfile::tempdir().expect("a profile dir");
+        let mut ch = login_channels();
+        let sandbox = SandboxId::new("sb1");
+        let started = tokio::time::Instant::now();
+
+        let flow = login_exec(
+            &env,
+            &sandbox,
+            profile.path(),
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        );
+        let feeder = async {
+            let prompt = ch.prompts.recv().await.expect("a prompt");
+            assert!(prompt.url.is_some());
+            ch.input_tx
+                .send("the-code".to_owned())
+                .await
+                .expect("the code should send");
+            tokio::fs::write(profile.path().join(CREDENTIALS_FILE), "{}")
+                .await
+                .expect("the credentials should write");
+        };
+        let (result, ()) = tokio::join!(flow, feeder);
+
+        assert!(result.expect("the settled login should succeed").is_none());
+        assert!(killed.load(Ordering::SeqCst), "the process was not killed");
+        assert!(started.elapsed() >= LOGIN_EXIT_GRACE);
+        assert!(started.elapsed() <= LOGIN_EXIT_GRACE + Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exit_zero_within_the_grace_succeeds_without_a_kill() {
+        let killed = Arc::new(AtomicBool::new(false));
+        let handle = ScriptedLoginExec {
+            chunks: VecDeque::from([
+                (Duration::ZERO, TEST_URL_LINE),
+                (Duration::from_secs(5), "Login successful\n"),
+            ]),
+            eof_after_script: true,
+            exit_code: 0,
+            killed: Arc::clone(&killed),
+            due: None,
+        };
+        let env = test_login_env(Arc::new(OneExecDriver {
+            handle: std::sync::Mutex::new(Some(Box::new(handle))),
+        }));
+        let profile = tempfile::tempdir().expect("a profile dir");
+        let mut ch = login_channels();
+        let sandbox = SandboxId::new("sb1");
+
+        let flow = login_exec(
+            &env,
+            &sandbox,
+            profile.path(),
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        );
+        let feeder = async {
+            let prompt = ch.prompts.recv().await.expect("a prompt");
+            assert!(prompt.url.is_some());
+            tokio::fs::write(profile.path().join(CREDENTIALS_FILE), "{}")
+                .await
+                .expect("the credentials should write");
+            ch.input_tx
+                .send("the-code".to_owned())
+                .await
+                .expect("the code should send");
+        };
+        let (result, ()) = tokio::join!(flow, feeder);
+
+        assert!(result.expect("the exited login should succeed").is_none());
+        assert!(!killed.load(Ordering::SeqCst), "the process was killed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn steady_chunks_within_the_window_reset_the_silence_deadline() {
+        let mut handle = ScriptedLoginExec {
+            chunks: VecDeque::from([
+                (Duration::ZERO, "warming up\n"),
+                (Duration::from_secs(100), "still going\n"),
+                (Duration::from_secs(100), "nearly there\n"),
+                (Duration::from_secs(100), "one more\n"),
+            ]),
+            eof_after_script: true,
+            exit_code: 0,
+            killed: Arc::new(AtomicBool::new(false)),
+            due: None,
+        };
+        let mut ch = login_channels();
+
+        let end = drive_login_io(
+            &mut handle,
+            Path::new("/nonexistent"),
+            None,
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        )
+        .await
+        .expect("the io loop should end cleanly");
+
+        assert!(matches!(
+            end,
+            LoginIoEnd::Process {
+                outcome: LoginIoOutcome { exit: Some(0), .. },
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn awaiting_a_pasted_code_is_never_bounded() {
+        let mut handle = ScriptedLoginExec {
+            chunks: VecDeque::from([(Duration::ZERO, TEST_URL_LINE)]),
+            eof_after_script: false,
+            exit_code: 0,
+            killed: Arc::new(AtomicBool::new(false)),
+            due: None,
+        };
+        let mut ch = login_channels();
+
+        let flow = drive_login_io(
+            &mut handle,
+            Path::new("/nonexistent"),
+            None,
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        );
+        tokio::pin!(flow);
+        let early = tokio::select! {
+            end = flow.as_mut() => Some(end),
+            () = tokio::time::sleep(LOGIN_SILENCE_TIMEOUT * 10) => None,
+        };
+        assert!(early.is_none(), "the flow ended while awaiting the code");
+        assert!(ch.prompts.recv().await.is_some(), "no prompt was relayed");
+
+        ch.cancel.cancel();
+        let end = flow.await.expect("the io loop should end cleanly");
+        assert!(matches!(
+            end,
+            LoginIoEnd::Process {
+                outcome: LoginIoOutcome { exit: None, .. },
+                ..
+            }
+        ));
+    }
+}

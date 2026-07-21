@@ -301,14 +301,16 @@ dependencies = [
  "async-trait",
  "bollard",
  "bytes",
+ "ctx-adapters",
+ "ctx-core",
+ "ctx-engine",
+ "ctx-harness",
+ "ctx-image",
+ "ctx-sandbox",
+ "ctx-wire",
  "flate2",
  "futures-util",
  "getrandom 0.4.3",
- "http-body-util",
- "hyper",
- "hyper-util",
- "jsonschema",
- "nix",
  "reqwest",
  "ring",
  "rustls",
@@ -322,7 +324,24 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
- "url",
+]
+
+[[package]]
+name = "ctx-adapters"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "ctx-engine",
+ "ctx-image",
+ "ctx-sandbox",
+ "ctx-wire",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -348,12 +367,110 @@ dependencies = [
 ]
 
 [[package]]
+name = "ctx-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "ctx-engine",
+ "ctx-image",
+ "ctx-sandbox",
+ "ctx-wire",
+ "getrandom 0.4.3",
+ "jsonschema",
+ "nix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+]
+
+[[package]]
+name = "ctx-engine"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "ctx-image",
+ "ctx-sandbox",
+ "ctx-wire",
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "ctx-fake-engine"
 version = "0.1.0"
 dependencies = [
  "ctx",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "ctx-harness"
+version = "0.1.0"
+dependencies = [
+ "ctx-core",
+ "ctx-image",
+ "ctx-sandbox",
+ "ctx-wire",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "ctx-image"
+version = "0.1.0"
+dependencies = [
+ "bollard",
+ "ctx-sandbox",
+ "ctx-wire",
+ "flate2",
+ "futures-util",
+ "getrandom 0.4.3",
+ "reqwest",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml",
+]
+
+[[package]]
+name = "ctx-sandbox"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bollard",
+ "bytes",
+ "ctx-wire",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "nix",
+ "ring",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -364,6 +481,17 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "ctx-wire"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "url",
 ]
 
 [[package]]

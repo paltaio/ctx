@@ -1,0 +1,22 @@
+[package]
+name = "ctx-engine"
+version.workspace = true
+edition = "2024"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+ctx-image = { path = "../ctx-image" }
+ctx-sandbox = { path = "../ctx-sandbox" }
+ctx-wire = { path = "../ctx-wire" }
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "process", "sync", "time"] }
+tokio-util.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "test-util", "time"] }

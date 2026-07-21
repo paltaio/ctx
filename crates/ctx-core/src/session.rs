@@ -1,0 +1,1881 @@
+//! The session manager: sessions, their agent trees, turn execution, the
+//! session state machine, injection queues, pending waits, and caps.
+//!
+//! Each session runs as one task owning all of that session's mutable
+//! state; manager methods message it and await a reply. Turns execute as
+//! processes through the [`ProcessRunner`] seam, and every event the
+//! manager produces is appended to the store before it is published to the
+//! hub.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::task::TaskTracker;
+
+use crate::hub::EventHub;
+use crate::kits::{self, KitError, ResolvedKit};
+use crate::store::{SessionMeta, Store, StoreError};
+use ctx_engine::{CORE_RESERVED_ENV_KEYS, Engine, reserved_env_union};
+use ctx_image::cache::FetchError;
+use ctx_sandbox::{SandboxError, SandboxRegistry};
+use ctx_wire::egress::{EgressMode, EgressPolicy};
+use ctx_wire::waits::Waits;
+use ctx_wire::wire::{
+    AgentDefinition, ApprovalTimeout, ContextBudgetPolicy, ErrorCode, Event, Policies,
+    QuestionSpec, SessionCreate, SessionState, SessionStateChange, ToolSpec, error_chain,
+};
+
+mod locks;
+mod prologue;
+mod reaper;
+mod runner;
+mod task;
+mod transcript;
+
+pub use reaper::{IdleReaper, ReaperConfig};
+pub use runner::{
+    LocalProcessRunner, OutputLine, ProcessError, ProcessRunner, RunningProcess,
+    SandboxProcessRunner, SessionSandboxRunner,
+};
+
+use task::{Cmd, SessionSeed, Start};
+
+/// A session-manager failure. Spawn-cap violations are distinct variants
+/// so callers relay them precisely.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionError {
+    #[error("session {sid} not found")]
+    NotFound { sid: String },
+    #[error("session {sid} is killed")]
+    Killed { sid: String },
+    #[error("root agent {agent} is finished; a wire session.send reopens the session")]
+    RootFinished { agent: String },
+    #[error("no engine {engine}")]
+    UnknownEngine { engine: String },
+    #[error("no kit {name}")]
+    KitNotFound { name: String },
+    #[error("invalid kit {name}")]
+    InvalidKit {
+        name: String,
+        #[source]
+        source: KitError,
+    },
+    #[error("no profile mounted for engine {engine}")]
+    NoProfile { engine: String },
+    #[error("session does not use engine {engine}")]
+    EngineNotInSession { engine: String },
+    #[error("no model for engine {engine}")]
+    NoModel { engine: String },
+    #[error("invalid engine rebind: {detail}")]
+    RebindInvalid { detail: String },
+    #[error("agent {agent} not found")]
+    AgentNotFound { agent: String },
+    #[error("no agent definition {name}")]
+    UnknownDefinition { name: String },
+    #[error("spawn names no engine")]
+    EngineUnnamed,
+    #[error("definition tools cannot be honored: {detail}")]
+    ToolsUnsupported { detail: String },
+    #[error("invalid agents: {detail}")]
+    InvalidAgents { detail: String },
+    #[error("agent {agent} is finished")]
+    AgentFinished { agent: String },
+    #[error("agent {agent} is not a descendant of the caller")]
+    NotDescendant { agent: String },
+    #[error("agent {agent} is an observe-only native node")]
+    ObserveOnly { agent: String },
+    #[error("spawn would exceed max depth {max}")]
+    DepthExceeded { max: u32 },
+    #[error("spawn would exceed max live agents {max}")]
+    LiveAgentsExceeded { max: u32 },
+    #[error("spawn would exceed max total spawns {max}")]
+    TotalSpawnsExceeded { max: u32 },
+    #[error("no pending wait {id}")]
+    PendingNotFound { id: String },
+    #[error("pending wait {id} already exists")]
+    PendingExists { id: String },
+    #[error("invalid policy: {detail}")]
+    InvalidPolicy { detail: String },
+    #[error("invalid result_schema: {detail}")]
+    InvalidSchema { detail: String },
+    #[error("invalid {field}: {detail}")]
+    InvalidEgress { field: &'static str, detail: String },
+    #[error("invalid workspace: {detail}")]
+    InvalidWorkspace { detail: String },
+    #[error("invalid tools[{index}].name: \"{name}\" is a reserved harness tool name")]
+    ReservedToolName { index: usize, name: String },
+    #[error("invalid env: {key} is reserved")]
+    ReservedEnvKey { key: String },
+    #[error("root agent only")]
+    RootOnly,
+    #[error("already submitted")]
+    ResultSubmitted,
+    #[error("result rejected: {detail}")]
+    ResultInvalid { detail: String },
+    #[error("session {sid} is not orphaned")]
+    NotOrphaned { sid: String },
+    #[error("session {sid} is not finished")]
+    NotFinished { sid: String },
+    #[error("engine binary fetch failed")]
+    BinaryFetch(#[source] FetchError),
+    #[error("store failed")]
+    Store(#[from] StoreError),
+    #[error("sandbox operation failed")]
+    Sandbox(#[from] SandboxError),
+    #[error("session task failed: {detail}")]
+    Internal { detail: String },
+}
+
+impl SessionError {
+    /// The wire error code this failure maps onto; the message carries
+    /// the readable reason.
+    pub fn wire_code(&self) -> ErrorCode {
+        match self {
+            Self::NotFound { .. }
+            | Self::AgentNotFound { .. }
+            | Self::UnknownDefinition { .. }
+            | Self::PendingNotFound { .. }
+            | Self::UnknownEngine { .. }
+            | Self::KitNotFound { .. }
+            | Self::Store(StoreError::NotFound { .. }) => ErrorCode::NotFound,
+            Self::NoProfile { .. }
+            | Self::NoModel { .. }
+            | Self::DepthExceeded { .. }
+            | Self::LiveAgentsExceeded { .. }
+            | Self::TotalSpawnsExceeded { .. }
+            | Self::NotDescendant { .. }
+            | Self::RootOnly => ErrorCode::Denied,
+            Self::Killed { .. }
+            | Self::RootFinished { .. }
+            | Self::AgentFinished { .. }
+            | Self::NotOrphaned { .. }
+            | Self::NotFinished { .. }
+            | Self::PendingExists { .. } => ErrorCode::Conflict,
+            Self::Sandbox(_) => ErrorCode::Sandbox,
+            Self::InvalidPolicy { .. }
+            | Self::InvalidSchema { .. }
+            | Self::InvalidEgress { .. }
+            | Self::InvalidWorkspace { .. }
+            | Self::ReservedToolName { .. }
+            | Self::ReservedEnvKey { .. }
+            | Self::InvalidAgents { .. }
+            | Self::EngineUnnamed
+            | Self::RebindInvalid { .. }
+            | Self::ObserveOnly { .. }
+            | Self::ToolsUnsupported { .. }
+            | Self::ResultInvalid { .. }
+            | Self::EngineNotInSession { .. }
+            | Self::InvalidKit { .. }
+            | Self::Store(StoreError::InvalidName { .. }) => ErrorCode::Invalid,
+            Self::ResultSubmitted => ErrorCode::Stale,
+            Self::BinaryFetch(e) => e.wire_code(),
+            Self::Store(_) | Self::Internal { .. } => ErrorCode::Internal,
+        }
+    }
+}
+
+/// Manager-level tuning; per-session behavior comes from each session's
+/// caps and policies.
+#[derive(Debug, Clone)]
+pub struct ManagerConfig {
+    /// How long a turn may go without producing output before it is
+    /// treated as stalled.
+    pub stall_timeout: Duration,
+    /// Fallback model per engine when a create or spawn names none.
+    pub default_models: HashMap<String, String>,
+    /// The real duration of one policy second in rate-limit waits. Tests
+    /// shrink it so waits elapse without real delays.
+    pub rate_limit_unit: Duration,
+    /// The most seconds an agent may spend in rate-limit waits under the
+    /// `wait` policy before the turn fails; reset by a completed turn.
+    pub rate_limit_wait_max_s: u64,
+    /// How long a turn may keep running after the context-budget
+    /// backstop hands its interrupt to the engine's control channel.
+    /// The engine-level interrupt is cooperative; when the grace lapses
+    /// the turn process is cancelled outright, so a refused or ignored
+    /// interrupt can never leave the turn burning.
+    pub interrupt_grace: Duration,
+    /// The daemon-wide default egress mode; a session's explicit
+    /// `egress.mode` wins, and absent everywhere means allowlist.
+    pub egress_mode: Option<EgressMode>,
+    /// Allow entries added to every session's egress policy, alongside
+    /// the engines' provider domains and each session's own entries.
+    pub egress_extra: Vec<String>,
+    /// Deny entries applied to every session, unioned with each
+    /// session's own `deny` list.
+    pub egress_deny: Vec<String>,
+    /// The resolved engine-binary pin per engine. Each new session
+    /// records, for every engine its profiles name, the pin current
+    /// here; recreation mounts the recorded version, never this map.
+    pub pins: BTreeMap<String, String>,
+    /// Whether the daemon mounts a helpers directory at `/ctx/bin` in
+    /// every session sandbox; turn prologues say so when it does.
+    pub helpers_mounted: bool,
+    /// The daemon state directory, where engine credential profiles
+    /// live; the switch carry resolves the target engine's profile
+    /// against it for the usable-window query.
+    pub state_dir: PathBuf,
+}
+
+impl Default for ManagerConfig {
+    fn default() -> Self {
+        Self {
+            stall_timeout: Duration::from_mins(5),
+            default_models: HashMap::new(),
+            rate_limit_unit: Duration::from_secs(1),
+            rate_limit_wait_max_s: Duration::from_hours(6).as_secs(),
+            interrupt_grace: Duration::from_secs(10),
+            egress_mode: None,
+            egress_extra: Vec::new(),
+            egress_deny: Vec::new(),
+            pins: ctx_image::cache::resolved_pins(&BTreeMap::new()),
+            helpers_mounted: false,
+            state_dir: PathBuf::new(),
+        }
+    }
+}
+
+/// Makes an engine binary available in the host cache before a session
+/// that pins it starts: the create-time seam behind the blocking fetch.
+/// Called with the session, engine, and pinned version; fetch progress
+/// belongs on the session's event stream.
+pub type BinaryEnsurer = Box<
+    dyn Fn(&str, &str, &str) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Refreshes a session's live egress enforcement after its policy
+/// inputs change: called with the session id by the session task when a
+/// profile switch applies. The installed hook must not call back into
+/// the session synchronously; it re-reads the composed policy on its
+/// own task and swaps it into the serving proxy.
+pub type EgressRefresher = Box<dyn Fn(&str) + Send + Sync>;
+
+/// What one spawned agent starts from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnSpec {
+    /// The child's engine; required only when no named definition
+    /// supplies one.
+    pub engine: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub prompt: String,
+    /// The session agent definition applied as the spawn's defaults.
+    pub agent: Option<String>,
+}
+
+/// A spawn with its agent definition applied: inline fields have
+/// overridden the definition's field-by-field, and the fields only a
+/// definition carries ride along for the new agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedSpawn {
+    pub(crate) engine: String,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+    pub(crate) prompt: String,
+    /// The applied definition's name, carried on `agent.started` and
+    /// the meta agent table.
+    pub(crate) definition: Option<String>,
+    pub(crate) tools: Option<Vec<String>>,
+    pub(crate) max_turns: Option<u32>,
+    pub(crate) system_prompt_extra: Option<String>,
+}
+
+pub use ctx_engine::AGENT_TOKEN_ENV;
+
+/// What one ask asks, minus its id and asker: the validated form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskSpec {
+    pub questions: Vec<QuestionSpec>,
+}
+
+/// One agent's row in an agents listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentInfo {
+    pub id: String,
+    pub engine: String,
+    pub model: String,
+    /// `running` or `idle` while live, the finished status otherwise.
+    pub state: String,
+    pub parent: Option<String>,
+}
+
+/// Opaque per-agent tokens: minted when an agent starts, carried in the
+/// agent's exec env as [`AGENT_TOKEN_ENV`], and resolved by the harness to
+/// attribute helper calls.
+#[derive(Debug, Default)]
+pub(crate) struct AgentTokens {
+    map: Mutex<HashMap<String, (String, String)>>,
+}
+
+impl AgentTokens {
+    /// Mints and registers a fresh token for one agent.
+    pub(crate) fn mint(&self, sid: &str, agent: &str) -> String {
+        use std::fmt::Write as _;
+
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).expect("the OS randomness source should be available");
+        let mut token = String::with_capacity(32);
+        for b in bytes {
+            let _ = write!(token, "{b:02x}");
+        }
+        self.lock()
+            .insert(token.clone(), (sid.to_owned(), agent.to_owned()));
+        token
+    }
+
+    fn resolve(&self, token: &str) -> Option<(String, String)> {
+        self.lock().get(token).cloned()
+    }
+
+    /// Drops an agent's token, so it no longer authenticates.
+    pub(crate) fn remove(&self, sid: &str, agent: &str) {
+        self.lock()
+            .retain(|_, owner| !(owner.0 == sid && owner.1 == agent));
+    }
+
+    fn find(&self, sid: &str, agent: &str) -> Option<String> {
+        self.lock()
+            .iter()
+            .find(|(_, owner)| owner.0 == sid && owner.1 == agent)
+            .map(|(token, _)| token.clone())
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, (String, String)>> {
+        self.map.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The kinds of wait an agent can have outstanding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingKind {
+    Question,
+    Approval,
+    Callback,
+}
+
+/// How an agent join starts against the target's current state.
+#[derive(Debug)]
+pub enum AgentJoin {
+    /// The child is already terminal; the payload is its stored terminal
+    /// notice.
+    Ready(String),
+    /// The child is live; the receiver resolves with the terminal notice
+    /// when the child reaches a terminal state.
+    Pending(oneshot::Receiver<String>),
+}
+
+/// How a pending wait was resolved relative to its blocking window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingResolution {
+    /// Resolved inside the blocking window; the waiting helper delivers
+    /// the answer itself.
+    Blocking,
+    /// Resolved after detaching; the answer was injected as a message for
+    /// the agent's next turn.
+    Injected,
+}
+
+/// Owns every live session: creates them, routes work to their tasks, and
+/// exposes the seams the harness, results, and wire layers drive.
+pub struct SessionManager {
+    store: Arc<dyn Store>,
+    hub: Arc<EventHub>,
+    runner: Arc<dyn ProcessRunner>,
+    config: ManagerConfig,
+    engines: Mutex<HashMap<String, Arc<dyn Engine>>>,
+    sessions: Mutex<HashMap<String, mpsc::Sender<Cmd>>>,
+    tokens: Arc<AgentTokens>,
+    /// The question and approval watches, shared with the harness: its
+    /// clocks and the session tasks' engine switches claim outcomes on
+    /// the same state.
+    waits: Arc<Waits>,
+    tasks: TaskTracker,
+    next_sid: AtomicU64,
+    binaries: Mutex<Option<BinaryEnsurer>>,
+    /// Shared with every session task, so a hook installed after tasks
+    /// exist still reaches them.
+    egress_refresh: Arc<Mutex<Option<EgressRefresher>>>,
+}
+
+impl SessionManager {
+    /// Builds a manager over a store, a hub, and a process runner.
+    pub fn new(
+        store: Arc<dyn Store>,
+        hub: Arc<EventHub>,
+        runner: Arc<dyn ProcessRunner>,
+        config: ManagerConfig,
+    ) -> Self {
+        Self {
+            store,
+            hub,
+            runner,
+            config,
+            engines: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+            tokens: Arc::new(AgentTokens::default()),
+            waits: Arc::new(Waits::default()),
+            tasks: TaskTracker::new(),
+            next_sid: AtomicU64::new(1),
+            binaries: Mutex::new(None),
+            egress_refresh: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Registers an engine adapter under its id.
+    pub fn register_engine(&self, engine: Arc<dyn Engine>) {
+        let id = engine.id().as_str().to_owned();
+        self.engines_lock().insert(id, engine);
+    }
+
+    /// The registered engine adapter with this id.
+    pub fn engine(&self, engine: &str) -> Option<Arc<dyn Engine>> {
+        self.engines_lock().get(engine).cloned()
+    }
+
+    /// The registered engine ids.
+    pub fn registered_engines(&self) -> BTreeSet<String> {
+        self.engines_lock().keys().cloned().collect()
+    }
+
+    /// Installs the ensurer session creation blocks on for each pinned
+    /// engine binary; without one, creation records pins but fetches
+    /// nothing.
+    pub fn set_binary_ensurer(&self, ensurer: BinaryEnsurer) {
+        *self.binaries.lock().unwrap_or_else(PoisonError::into_inner) = Some(ensurer);
+    }
+
+    /// Installs the hook that carries a recomputed egress policy into
+    /// live enforcement when a session's admissions change; without one
+    /// the change still reaches every policy read through
+    /// [`SessionManager::egress_policy`].
+    pub fn set_egress_refresher(&self, refresher: EgressRefresher) {
+        *self
+            .egress_refresh
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(refresher);
+    }
+
+    /// Creates a session, starts its root agent, and returns the session
+    /// id. Events stream through the hub as the root turn runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the engine is unknown, no profile or model is
+    /// named for it, or the store rejects the session.
+    pub async fn create_session(&self, spec: SessionCreate) -> Result<String, SessionError> {
+        validate_policies(&spec)?;
+        self.validate_agents(&spec)?;
+        // A schema that cannot compile would reject every submit with an
+        // error the agent cannot fix; refuse it while the caller can.
+        if let Some(schema) = &spec.result_schema
+            && let Err(e) = jsonschema::draft202012::new(schema)
+        {
+            return Err(SessionError::InvalidSchema {
+                detail: e.to_string(),
+            });
+        }
+        validate_egress(&spec)?;
+        self.validate_env(&spec)?;
+        // An external workspace is mounted, never created: a bad path
+        // caught here would otherwise surface as a Docker mount failure
+        // on the first turn.
+        if let Some(workspace) = &spec.workspace {
+            if !Path::new(workspace).is_absolute() {
+                return Err(SessionError::InvalidWorkspace {
+                    detail: format!("{workspace} is not an absolute path"),
+                });
+            }
+            let checked = workspace.clone();
+            let is_dir = tokio::task::spawn_blocking(move || Path::new(&checked).is_dir())
+                .await
+                .map_err(|_| SessionError::Internal {
+                    detail: "workspace check task failed".to_owned(),
+                })?;
+            if !is_dir {
+                return Err(SessionError::InvalidWorkspace {
+                    detail: format!("{workspace} is not an existing directory"),
+                });
+            }
+        }
+        let kit = self.resolve_kit(spec.kit.as_deref()).await?;
+        let engine = self.resolve_engine(&spec.engine, &spec)?;
+        let model = self.resolve_model(&spec.engine, spec.model.as_deref())?;
+        let engine_name = spec.engine.clone();
+        // The pin per profiled engine, resolved once here: every sandbox
+        // the session ever creates mounts these versions.
+        let pins: BTreeMap<String, String> = spec
+            .profiles
+            .keys()
+            .filter_map(|engine| {
+                self.config
+                    .pins
+                    .get(engine)
+                    .map(|version| (engine.clone(), version.clone()))
+            })
+            .collect();
+        let sid = loop {
+            let n = self.next_sid.fetch_add(1, Ordering::Relaxed);
+            let sid = format!("s{n}");
+            let meta = SessionMeta {
+                config: spec.clone(),
+                state: SessionState::Created,
+                agents: BTreeMap::new(),
+                pins: pins.clone(),
+                kit: kit.clone(),
+            };
+            let store = Arc::clone(&self.store);
+            let candidate = sid.clone();
+            match run_store(move || store.create_session(&candidate, &meta)).await {
+                Ok(()) => break sid,
+                Err(SessionError::Store(StoreError::Exists { .. })) => {}
+                Err(e) => return Err(e),
+            }
+        };
+        // The pinned binaries must be in the host cache before the root
+        // turn can provision a sandbox; creation blocks on the fetch,
+        // with progress on the session's stream.
+        if let Err(e) = self.ensure_binaries(&sid, &pins).await {
+            self.fail_created(&sid, &spec, &pins, kit, &e).await;
+            return Err(e);
+        }
+        let profile_engines = self.profile_engines(spec.profiles.keys());
+        let (tx, rx) = mpsc::channel(64);
+        let seed = SessionSeed {
+            sid: sid.clone(),
+            start: Start::Fresh {
+                config: spec,
+                engine,
+                model,
+                pins,
+                kit,
+            },
+            profile_engines,
+            store: Arc::clone(&self.store),
+            hub: Arc::clone(&self.hub),
+            runner: Arc::clone(&self.runner),
+            manager: self.config.clone(),
+            tokens: Arc::clone(&self.tokens),
+            waits: Arc::clone(&self.waits),
+            egress_refresh: Arc::clone(&self.egress_refresh),
+            commands: rx,
+        };
+        self.sessions_lock().insert(sid.clone(), tx);
+        self.tasks.spawn(task::run(seed));
+        tracing::info!(sid, engine = engine_name, "session task started");
+        Ok(sid)
+    }
+
+    /// Resolves the named kit's manifest for a create; `None` when the
+    /// spec names none. An unknown kit fails `not_found`; a manifest
+    /// that cannot be parsed or validated fails the create.
+    async fn resolve_kit(&self, name: Option<&str>) -> Result<Option<ResolvedKit>, SessionError> {
+        let Some(name) = name else {
+            return Ok(None);
+        };
+        let state_dir = self.config.state_dir.clone();
+        let owned = name.to_owned();
+        let registered = self.registered_engines();
+        let resolved =
+            tokio::task::spawn_blocking(move || kits::resolve(&state_dir, &owned, &registered))
+                .await
+                .map_err(|_| SessionError::Internal {
+                    detail: "kit resolution task failed".to_owned(),
+                })?;
+        match resolved {
+            Ok(kit) => Ok(Some(kit)),
+            Err(KitError::NotFound { name }) => Err(SessionError::KitNotFound { name }),
+            Err(e) => Err(SessionError::InvalidKit {
+                name: name.to_owned(),
+                source: e,
+            }),
+        }
+    }
+
+    /// Blocks until every pinned binary is in the host cache, through
+    /// the installed ensurer; a no-op without one.
+    async fn ensure_binaries(
+        &self,
+        sid: &str,
+        pins: &BTreeMap<String, String>,
+    ) -> Result<(), SessionError> {
+        for (engine, version) in pins {
+            let ensure = {
+                let binaries = self.binaries.lock().unwrap_or_else(PoisonError::into_inner);
+                binaries.as_ref().map(|e| e(sid, engine, version))
+            };
+            if let Some(ensure) = ensure {
+                ensure.await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fails a just-created, task-less session whose engine binaries
+    /// could not be fetched, so the stored record reflects the failed
+    /// create; a later `session.send` reopens and retries it.
+    async fn fail_created(
+        &self,
+        sid: &str,
+        spec: &SessionCreate,
+        pins: &BTreeMap<String, String>,
+        kit: Option<ResolvedKit>,
+        error: &SessionError,
+    ) {
+        let event = Event::SessionState(SessionStateChange {
+            state: SessionState::Failed,
+            reason: Some(error_chain(error)),
+        });
+        let meta = SessionMeta {
+            config: spec.clone(),
+            state: SessionState::Failed,
+            agents: BTreeMap::new(),
+            pins: pins.clone(),
+            kit,
+        };
+        let store = Arc::clone(&self.store);
+        let owned = sid.to_owned();
+        let recorded = run_store(move || {
+            let frame = store.append_event(&owned, &event)?;
+            store.write_meta(&owned, &meta)?;
+            Ok(frame)
+        })
+        .await;
+        match recorded {
+            Ok(frame) => self.hub.publish(&frame),
+            Err(e) => tracing::warn!(sid, error = %e, "failed create could not be recorded"),
+        }
+    }
+
+    /// Picks a stored session back up after the process that ran it is
+    /// gone: rebuilds its task from `meta.json`, so sends and resumes
+    /// work again. Idempotent for sessions that already have a live task.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing or killed session, or when an
+    /// engine its agent table names is not registered.
+    pub async fn adopt_session(&self, sid: &str) -> Result<(), SessionError> {
+        self.spawn_adopted(sid).await.map(|_| ())
+    }
+
+    /// Rebuilds a stored session's task from `meta.json` and inserts it
+    /// under `sessions_lock`, returning whether this call created the
+    /// task. The insert is the single serialization point: two concurrent
+    /// adopts race on it and only the winner spawns a task, so "did I
+    /// create the task" equals "did I win the claim". A session a live
+    /// task already owns returns `Ok(false)` without spawning a second.
+    async fn spawn_adopted(&self, sid: &str) -> Result<bool, SessionError> {
+        if self.sessions_lock().contains_key(sid) {
+            return Ok(false);
+        }
+        let store = Arc::clone(&self.store);
+        let owned = sid.to_owned();
+        let (meta, raw_turns) = run_store(move || {
+            let meta = store.read_meta(&owned)?;
+            let raw_turns = store.raw_turn_count(&owned)?;
+            Ok((meta, raw_turns))
+        })
+        .await?;
+        if meta.state == SessionState::Killed {
+            return Err(SessionError::Killed {
+                sid: sid.to_owned(),
+            });
+        }
+        let engines = {
+            let registered = self.engines_lock();
+            let mut engines = HashMap::new();
+            for agent in meta.agents.values() {
+                let Some(engine) = registered.get(&agent.engine) else {
+                    return Err(SessionError::UnknownEngine {
+                        engine: agent.engine.clone(),
+                    });
+                };
+                engines.insert(agent.engine.clone(), Arc::clone(engine));
+            }
+            engines
+        };
+        let profile_engines = self.profile_engines(meta.config.profiles.keys());
+        let (tx, rx) = mpsc::channel(64);
+        let seed = SessionSeed {
+            sid: sid.to_owned(),
+            start: Start::Adopt {
+                meta,
+                engines,
+                raw_turns,
+            },
+            profile_engines,
+            store: Arc::clone(&self.store),
+            hub: Arc::clone(&self.hub),
+            runner: Arc::clone(&self.runner),
+            manager: self.config.clone(),
+            tokens: Arc::clone(&self.tokens),
+            waits: Arc::clone(&self.waits),
+            egress_refresh: Arc::clone(&self.egress_refresh),
+            commands: rx,
+        };
+        {
+            let mut sessions = self.sessions_lock();
+            if sessions.contains_key(sid) {
+                return Ok(false);
+            }
+            sessions.insert(sid.to_owned(), tx);
+        }
+        self.tasks.spawn(task::run(seed));
+        tracing::info!(sid, "session adopted");
+        Ok(true)
+    }
+
+    /// Whether a stored session is a task-less orphan awaiting adoption:
+    /// no live task owns it and its stored state is `orphaned`. The
+    /// orphan-TTL backstop reaps such a session once its window lapses.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot be read.
+    pub async fn is_orphaned(&self, sid: &str) -> Result<bool, SessionError> {
+        if self.sessions_lock().contains_key(sid) {
+            return Ok(false);
+        }
+        let store = Arc::clone(&self.store);
+        let owned = sid.to_owned();
+        let meta = run_store(move || store.read_meta(&owned)).await?;
+        Ok(meta.state == SessionState::Orphaned)
+    }
+
+    /// The orphan-TTL backstop's claim-and-kill: adopts the orphan under
+    /// the same ownership an embedder's adopt takes, then kills it exactly
+    /// as `session.kill` does - but only when this call created the task.
+    /// Returns whether it killed the orphan.
+    ///
+    /// Adoption and this kill resolve to a single winner. When an
+    /// embedder's adopt lands first it owns the task, so this call gets
+    /// `Ok(false)` from the claim and stands down: an embedder whose adopt
+    /// returned ok never has its session killed here. When this call wins
+    /// the claim it kills the task it created; a later embedder adopt then
+    /// reads the killed meta and fails as killed. The container teardown
+    /// (destroying the sandbox, dropping the killed task) is the caller's,
+    /// mirroring how `session.kill` pairs the manager kill with teardown.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session or an engine its agent table
+    /// names that is not registered.
+    pub async fn reap_orphan(&self, sid: &str, reason: &str) -> Result<bool, SessionError> {
+        match self.spawn_adopted(sid).await {
+            Ok(true) => {
+                self.command(sid, |reply| Cmd::Kill {
+                    reason: Some(reason.to_owned()),
+                    reply,
+                })
+                .await?;
+                Ok(true)
+            }
+            // An embedder adopt won the claim, or a kill already landed:
+            // the orphan is no longer this backstop's to destroy.
+            Ok(false) | Err(SessionError::Killed { .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Reconciles this deployment's `ctx.session`-labeled containers
+    /// (the registry's discovery is scoped by the `ctx.state_dir` label)
+    /// against the store: a stored session that was live when its daemon
+    /// died is marked `orphaned` (emitting `session.state`), and every
+    /// match is bound in the registry for quiesce, resume, and reaping.
+    /// Nothing is destroyed. Returns the sids marked orphaned by this
+    /// pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the driver cannot be queried or the store
+    /// cannot record a transition.
+    pub async fn reconcile_orphans(
+        &self,
+        registry: &SandboxRegistry,
+    ) -> Result<Vec<String>, SessionError> {
+        let mut orphaned = Vec::new();
+        for info in registry.discover().await? {
+            let Some(sid) = info.session else {
+                continue;
+            };
+            if self.sessions_lock().contains_key(&sid) {
+                // A live task owns this session; it is not an orphan.
+                continue;
+            }
+            let store = Arc::clone(&self.store);
+            let meta = {
+                let sid = sid.clone();
+                match run_store(move || store.read_meta(&sid)).await {
+                    Ok(meta) => meta,
+                    // A container whose session the store does not know
+                    // is not ours to touch.
+                    Err(SessionError::Store(StoreError::NotFound { .. })) => continue,
+                    Err(e) => return Err(e),
+                }
+            };
+            registry.bind(&sid, info.id);
+            if !matches!(
+                meta.state,
+                SessionState::Created | SessionState::Running | SessionState::WaitingInput
+            ) {
+                // Suspended sessions had nothing running; finished ones
+                // keep their state. Only a session that believed itself
+                // live lost anything.
+                continue;
+            }
+            self.mark_orphaned(&sid, meta).await?;
+            orphaned.push(sid);
+        }
+        Ok(orphaned)
+    }
+
+    /// Appends the `orphaned` transition for a task-less session and
+    /// updates its meta projection.
+    async fn mark_orphaned(&self, sid: &str, mut meta: SessionMeta) -> Result<(), SessionError> {
+        let event = Event::SessionState(SessionStateChange {
+            state: SessionState::Orphaned,
+            reason: Some("daemon restarted while the sandbox lived".to_owned()),
+        });
+        meta.state = SessionState::Orphaned;
+        let store = Arc::clone(&self.store);
+        let owned = sid.to_owned();
+        let frame = run_store(move || {
+            let frame = store.append_event(&owned, &event)?;
+            store.write_meta(&owned, &meta)?;
+            Ok(frame)
+        })
+        .await?;
+        self.hub.publish(&frame);
+        Ok(())
+    }
+
+    /// Resumes an orphaned session with a message: quiesces its container
+    /// (leftover engine processes get SIGTERM, then SIGKILL), adopts the
+    /// stored session, and queues the text for the root agent, whose next
+    /// turn resumes the stored engine session.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session, a session that is not
+    /// orphaned, a failed quiesce, or a send the session refuses.
+    pub async fn resume_orphaned(
+        &self,
+        registry: &SandboxRegistry,
+        sid: &str,
+        text: &str,
+    ) -> Result<(), SessionError> {
+        let store = Arc::clone(&self.store);
+        let meta = {
+            let sid = sid.to_owned();
+            run_store(move || store.read_meta(&sid)).await?
+        };
+        if meta.state != SessionState::Orphaned {
+            return Err(SessionError::NotOrphaned {
+                sid: sid.to_owned(),
+            });
+        }
+        registry.quiesce(sid).await?;
+        self.adopt_session(sid).await?;
+        self.send(sid, None, text, None, None, None, false).await
+    }
+
+    /// Drops a session's task handle: the task winds down and later
+    /// manager operations see the session as absent. Used when a
+    /// finished session is deleted from the store.
+    pub fn forget_session(&self, sid: &str) {
+        self.sessions_lock().remove(sid);
+    }
+
+    /// Whether the session has a live task in this manager.
+    pub fn has_session(&self, sid: &str) -> bool {
+        self.sessions_lock().contains_key(sid)
+    }
+
+    /// Verifies the session is finished and permanently closes its task,
+    /// both in one step inside the task, so no concurrent send can
+    /// reopen the session between the check and the deletion that
+    /// follows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a session without a live task or one that is
+    /// not finished.
+    pub async fn close_finished(&self, sid: &str) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::Close { reply }).await
+    }
+
+    /// Whether the session's sandbox is idle: no turn executes and no
+    /// pending wait is inside its blocking window. The idle reaper
+    /// destroys sandboxes that stay idle past their window.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session.
+    pub async fn session_idle(&self, sid: &str) -> Result<bool, SessionError> {
+        self.command(sid, |reply| Cmd::Idle { reply }).await
+    }
+
+    /// The session's current state as its live task sees it, ahead of the
+    /// meta projection: the task updates its state before it publishes
+    /// the transition event.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a session without a live task.
+    pub async fn session_state(&self, sid: &str) -> Result<SessionState, SessionError> {
+        self.command(sid, |reply| Cmd::State { reply }).await
+    }
+
+    /// The reason the session's log broke, or `None` while it is healthy:
+    /// once the event log can make nothing further durable, the task holds
+    /// the `session.broken` reason so an attach can re-deliver it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a session without a live task.
+    pub async fn session_broken(&self, sid: &str) -> Result<Option<String>, SessionError> {
+        self.command(sid, |reply| Cmd::Broken { reply }).await
+    }
+
+    /// Queues a user message for an agent (the root agent by default),
+    /// delivered at the agent's next turn boundary. A send to a
+    /// completed or failed child revives it: the message becomes the
+    /// input of a resume turn on its stored engine session. With
+    /// `model`, the target agent's model is rebound at that boundary;
+    /// with `effort`, its engine-opaque reasoning effort is; with
+    /// `engine`, its engine is, running the send's model, the agent's
+    /// current model when the effective engine (a pending rebind's
+    /// target, else the actual one) is unchanged, else the target
+    /// engine's default, and the send's effort when given, as the
+    /// switch resets effort otherwise. With `reopen`, a send to the
+    /// root agent reopens a completed or failed session; reopening
+    /// belongs to wire callers, so harness sends pass false and are
+    /// refused on a finished root agent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session or agent, a killed or
+    /// cap-exceeded agent, a killed session, a finished root agent
+    /// without `reopen`, or an engine rebind whose target is not
+    /// registered, has no profile named at creation, or resolves no
+    /// model.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the parameters mirror the wire request's fields"
+    )]
+    pub async fn send(
+        &self,
+        sid: &str,
+        agent: Option<&str>,
+        text: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+        engine: Option<&str>,
+        reopen: bool,
+    ) -> Result<(), SessionError> {
+        tracing::debug!(
+            sid,
+            ?agent,
+            ?model,
+            ?effort,
+            ?engine,
+            reopen,
+            "user message queued"
+        );
+        self.command(sid, |reply| Cmd::Send {
+            agent: agent.map(str::to_owned),
+            texts: vec![text.to_owned()],
+            model: model.map(str::to_owned),
+            effort: effort.map(str::to_owned),
+            engine: engine.map(str::to_owned),
+            reopen,
+            reply,
+        })
+        .await
+    }
+
+    /// Queues a batch of user messages for an agent (the root agent by
+    /// default), one queue entry per message; they batch into one turn
+    /// at the agent's next turn boundary, immediately when it is idle.
+    /// An empty batch runs input already queued and is a no-op when
+    /// there is none. Revival and `reopen` semantics match
+    /// [`Self::send`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session or agent, a killed or
+    /// cap-exceeded agent, a killed session, or a finished root agent
+    /// without `reopen`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the parameters mirror the wire request's fields"
+    )]
+    pub async fn run(
+        &self,
+        sid: &str,
+        agent: Option<&str>,
+        messages: Vec<String>,
+        model: Option<&str>,
+        effort: Option<&str>,
+        engine: Option<&str>,
+        reopen: bool,
+    ) -> Result<(), SessionError> {
+        tracing::debug!(
+            sid,
+            ?agent,
+            count = messages.len(),
+            ?model,
+            ?effort,
+            ?engine,
+            reopen,
+            "user batch queued"
+        );
+        self.command(sid, |reply| Cmd::Send {
+            agent: agent.map(str::to_owned),
+            texts: messages,
+            model: model.map(str::to_owned),
+            effort: effort.map(str::to_owned),
+            engine: engine.map(str::to_owned),
+            reopen,
+            reply,
+        })
+        .await
+    }
+
+    /// Switches the credential profile an engine of the session runs
+    /// under. The change is validated and recorded now and applied at
+    /// the next turn boundary: an idle session recreates its sandbox at
+    /// once, a running one after its turns finish. The engine session,
+    /// transcript, and per-agent counters carry over.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing or killed session or an engine the
+    /// session does not use.
+    pub async fn set_profile(
+        &self,
+        sid: &str,
+        engine: &str,
+        profile: &str,
+    ) -> Result<(), SessionError> {
+        tracing::info!(sid, engine, profile, "profile switch requested");
+        self.command(sid, |reply| Cmd::SetProfile {
+            engine: engine.to_owned(),
+            profile: profile.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    /// Spawns an agent as a child of `parent` and returns the new agent
+    /// id. A named agent definition is applied as the spawn's defaults
+    /// first; caps are checked in the session task, and the first turn
+    /// starts immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns a distinct error per violated spawn cap, and errors for a
+    /// missing or finished parent, an unknown engine or definition, a
+    /// spawn naming no engine, a definition `tools` list the effective
+    /// engine cannot honor, or a missing profile or model.
+    pub async fn spawn_agent(
+        &self,
+        sid: &str,
+        parent: &str,
+        spec: SpawnSpec,
+    ) -> Result<String, SessionError> {
+        let spec = self.resolve_spawn(sid, spec).await?;
+        let engine = {
+            let engines = self.engines_lock();
+            engines.get(&spec.engine).cloned()
+        };
+        let model = match &spec.model {
+            Some(model) => Some(model.clone()),
+            None => self.config.default_models.get(&spec.engine).cloned(),
+        };
+        self.command(sid, |reply| Cmd::Spawn {
+            parent: parent.to_owned(),
+            spec,
+            engine,
+            model,
+            reply,
+        })
+        .await
+    }
+
+    /// Applies the spawn's named agent definition, when one is given:
+    /// inline fields override the definition's field-by-field, and a
+    /// tools-bearing spawn is checked against the effective engine's
+    /// restriction surface before anything executes.
+    async fn resolve_spawn(
+        &self,
+        sid: &str,
+        spec: SpawnSpec,
+    ) -> Result<ResolvedSpawn, SessionError> {
+        let definition = match spec.agent {
+            Some(name) => {
+                let looked_up = {
+                    let name = name.clone();
+                    self.command(sid, |reply| Cmd::Definition { name, reply })
+                        .await?
+                };
+                Some((name, looked_up))
+            }
+            None => None,
+        };
+        let (name, def) = match definition {
+            Some((name, def)) => (Some(name), def),
+            None => (None, AgentDefinition::default()),
+        };
+        let engine = spec
+            .engine
+            .or(def.engine)
+            .ok_or(SessionError::EngineUnnamed)?;
+        let resolved = ResolvedSpawn {
+            model: spec.model.or(def.model),
+            effort: spec.effort.or(def.effort),
+            prompt: spec.prompt,
+            definition: name,
+            tools: def.tools,
+            max_turns: def.max_turns,
+            system_prompt_extra: def.system_prompt_extra,
+            engine,
+        };
+        if let Some(tools) = &resolved.tools {
+            let adapter = self.engine(&resolved.engine);
+            if let Err(detail) = validate_tools(&resolved.engine, adapter.as_deref(), tools) {
+                return Err(SessionError::ToolsUnsupported { detail });
+            }
+        }
+        Ok(resolved)
+    }
+
+    /// Rejects session env naming a reserved key, and a base-URL key
+    /// whose value can derive no egress admission. Session env survives
+    /// engine switches, so both checks run against every registered
+    /// engine, not just the create's engine.
+    fn validate_env(&self, spec: &SessionCreate) -> Result<(), SessionError> {
+        if spec.env.is_empty() {
+            return Ok(());
+        }
+        let engines = self.engines_lock();
+        let mut reserved: BTreeSet<String> = CORE_RESERVED_ENV_KEYS
+            .iter()
+            .map(|k| (*k).to_owned())
+            .collect();
+        reserved.extend(
+            engines
+                .values()
+                .flat_map(|engine| reserved_env_union(engine.as_ref())),
+        );
+        for key in spec.env.keys() {
+            if reserved.contains(key) {
+                return Err(SessionError::ReservedEnvKey { key: key.clone() });
+            }
+        }
+        for engine in engines.values() {
+            for key in engine.base_url_keys() {
+                if let Some(value) = spec.env.get(*key)
+                    && let Err(detail) = ctx_wire::egress::admission_from_url(value)
+                {
+                    return Err(SessionError::InvalidEgress {
+                        field: "env",
+                        detail: format!("{key}: {detail}"),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Rejects an invalid `agents` map while the caller can still fix
+    /// it. A definition may name an engine with no profile mounted -
+    /// profiles are a spawn-time check - but a `tools` list validates
+    /// here, against the pinned engine's restriction surface.
+    fn validate_agents(&self, spec: &SessionCreate) -> Result<(), SessionError> {
+        let Some(agents) = &spec.agents else {
+            return Ok(());
+        };
+        let invalid = |detail: String| Err(SessionError::InvalidAgents { detail });
+        for (name, def) in agents {
+            if !valid_definition_name(name) {
+                return invalid(format!("name {name:?} must match [a-z0-9_-]{{1,64}}"));
+            }
+            if def.max_turns == Some(0) {
+                return invalid(format!("{name}.max_turns must be positive"));
+            }
+            if let Some(tools) = &def.tools {
+                let Some(engine) = &def.engine else {
+                    return invalid(format!("{name}.tools requires engine"));
+                };
+                let adapter = self.engine(engine);
+                if let Err(detail) = validate_tools(engine, adapter.as_deref(), tools) {
+                    return invalid(format!("{name}.tools: {detail}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Interrupts running turns without ending the session: a named
+    /// agent's running turn, or every agent's running turn when none is
+    /// named. The session, its sandbox, and each agent's conversation
+    /// stay intact, so the next message resumes where the turn stopped.
+    /// A target with no running turn is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing or killed session, or a named agent
+    /// the session does not have.
+    pub async fn interrupt(&self, sid: &str, agent: Option<&str>) -> Result<(), SessionError> {
+        tracing::info!(sid, ?agent, "turn interrupt requested");
+        self.command(sid, |reply| Cmd::Interrupt {
+            agent: agent.map(str::to_owned),
+            reply,
+        })
+        .await
+    }
+
+    /// Kills a session: running turn processes are terminated, live agents
+    /// finish as killed, and the session enters its terminal state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session.
+    pub async fn kill(&self, sid: &str) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::Kill {
+            reason: None,
+            reply,
+        })
+        .await?;
+        tracing::info!(sid, "session killed");
+        Ok(())
+    }
+
+    /// Submits the root agent's typed result. With a session result
+    /// schema, the payload is validated against it: a valid submit arms
+    /// completion, an invalid one counts a retry and errors with the
+    /// validation detail, and exhausted retries fail the session. Without
+    /// a schema, the payload arms completion as the result text.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing or killed session, a non-root
+    /// caller, a duplicate submit, or a payload the schema rejects.
+    pub async fn submit_result(
+        &self,
+        sid: &str,
+        agent: &str,
+        payload: Value,
+    ) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::SubmitResult {
+            agent: agent.to_owned(),
+            payload,
+            reply,
+        })
+        .await
+    }
+
+    /// The session's egress policy. Providers are every registered
+    /// engine's domains; the mode is the session's explicit choice, the
+    /// daemon default, or allowlist; allow unions the daemon
+    /// `extra_allow`, the legacy `egress_extra`, the kit's per-server
+    /// egress entries, and the session's `egress.allow`, extended by
+    /// the session's base-URL env admissions; deny unions the daemon
+    /// and session lists.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session.
+    pub async fn egress_policy(&self, sid: &str) -> Result<EgressPolicy, SessionError> {
+        let (egress, extra, admissions) =
+            self.command(sid, |reply| Cmd::EgressSpec { reply }).await?;
+        let providers: Vec<String> = {
+            let engines = self.engines_lock();
+            engines
+                .values()
+                .flat_map(|engine| engine.provider_domains())
+                .collect()
+        };
+        let egress = egress.unwrap_or_default();
+        let mode = egress.mode.or(self.config.egress_mode).unwrap_or_default();
+        let mut allow = self.config.egress_extra.clone();
+        allow.extend(extra);
+        allow.extend(egress.allow);
+        let mut deny = self.config.egress_deny.clone();
+        deny.extend(egress.deny);
+        // Entries were validated at create and Ctx build; a failure here
+        // means one slipped past validation.
+        let mut policy =
+            EgressPolicy::compose(providers, mode, &allow, &deny).map_err(|detail| {
+                SessionError::Internal {
+                    detail: format!("egress policy composition failed: {detail}"),
+                }
+            })?;
+        policy.admit_env(&admissions);
+        Ok(policy)
+    }
+
+    /// Emits `tool.started` for a helper operation attributed to an agent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session or agent or a finished
+    /// agent.
+    pub async fn helper_tool_started(
+        &self,
+        sid: &str,
+        agent: &str,
+        call_id: &str,
+        tool: &str,
+        args: Value,
+    ) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::HelperToolStarted {
+            agent: agent.to_owned(),
+            id: call_id.to_owned(),
+            tool: tool.to_owned(),
+            args,
+            reply,
+        })
+        .await
+    }
+
+    /// Emits `tool.finished` for a helper operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing or killed session.
+    pub async fn helper_tool_finished(
+        &self,
+        sid: &str,
+        call_id: &str,
+        ok: bool,
+        result: Option<Value>,
+        error: Option<String>,
+    ) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::HelperToolFinished {
+            id: call_id.to_owned(),
+            ok,
+            result,
+            error,
+            reply,
+        })
+        .await
+    }
+
+    /// Registers an outstanding question, approval, or callback for an
+    /// agent, inside its blocking window. The session shows
+    /// `waiting_input` while any registered wait remains in its window.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session or agent or a duplicate id.
+    pub async fn register_pending(
+        &self,
+        sid: &str,
+        agent: &str,
+        kind: PendingKind,
+        id: &str,
+    ) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::RegisterPending {
+            agent: agent.to_owned(),
+            kind,
+            id: id.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    /// Marks a pending wait's blocking window as lapsed: the helper
+    /// detached, and the eventual answer will be injected as a message.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session or pending id.
+    pub async fn detach_pending(&self, sid: &str, id: &str) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::DetachPending {
+            id: id.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    /// Resolves a pending wait. Inside the blocking window the caller
+    /// delivers the answer to the waiting helper itself; after a detach
+    /// the answer is injected as a message for the agent's next turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session or pending id.
+    pub async fn resolve_pending(
+        &self,
+        sid: &str,
+        id: &str,
+        answer: &str,
+    ) -> Result<PendingResolution, SessionError> {
+        self.command(sid, |reply| Cmd::ResolvePending {
+            id: id.to_owned(),
+            answer: answer.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    /// Registers a question for an agent and emits `question.asked`, both
+    /// in one step so the event and the pending wait can never diverge.
+    /// Returns the session's question blocking window in policy seconds and
+    /// its `ttl_s` wall-clock bound, if one is set.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session or agent, a finished agent,
+    /// or a duplicate question id.
+    pub async fn ask_question(
+        &self,
+        sid: &str,
+        agent: &str,
+        id: &str,
+        spec: AskSpec,
+    ) -> Result<(u64, Option<u64>), SessionError> {
+        self.command(sid, |reply| Cmd::Ask {
+            agent: agent.to_owned(),
+            id: id.to_owned(),
+            spec,
+            reply,
+        })
+        .await
+    }
+
+    /// Expires an outstanding question whose `ttl_s` lapsed: claims and
+    /// removes the pending, emits `question.expired`, and injects the
+    /// expiry notice when the wait had already detached. A blocking pending
+    /// gets no injection; its helper receives the expiry directly.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session or a pending already gone.
+    pub async fn expire_question(
+        &self,
+        sid: &str,
+        id: &str,
+    ) -> Result<PendingResolution, SessionError> {
+        self.command(sid, |reply| Cmd::ExpireQuestion {
+            id: id.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    /// The session's question blocking window, in policy seconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session.
+    pub async fn question_block_s(&self, sid: &str) -> Result<u64, SessionError> {
+        self.command(sid, |reply| Cmd::QuestionBlock { reply })
+            .await
+    }
+
+    /// The session's policies, with defaults filled in.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session.
+    pub async fn session_policies(&self, sid: &str) -> Result<Policies, SessionError> {
+        self.command(sid, |reply| Cmd::Policies { reply }).await
+    }
+
+    /// Registers an approval's pending wait and emits `approval.requested`,
+    /// both in one step so the event and the wait can never diverge.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session or agent, a finished agent,
+    /// or a duplicate approval id.
+    pub async fn request_approval(
+        &self,
+        sid: &str,
+        agent: &str,
+        id: &str,
+        op: &str,
+        args: Value,
+    ) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::RequestApproval {
+            agent: agent.to_owned(),
+            id: id.to_owned(),
+            op: op.to_owned(),
+            args,
+            reply,
+        })
+        .await
+    }
+
+    /// Emits `tool.callback` for a callback invocation. With `register`,
+    /// the callback's pending wait is registered in the same step; without
+    /// it, an existing pending callback is re-announced, as re-registration
+    /// does for a new owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session, a missing or finished agent
+    /// or duplicate id when registering, or a missing pending id when
+    /// re-announcing.
+    pub async fn emit_tool_callback(
+        &self,
+        sid: &str,
+        agent: &str,
+        call_id: &str,
+        tool: &str,
+        args: Value,
+        register: bool,
+    ) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::ToolCallback {
+            agent: agent.to_owned(),
+            id: call_id.to_owned(),
+            tool: tool.to_owned(),
+            args,
+            register,
+            reply,
+        })
+        .await
+    }
+
+    /// Emits a `notify` event attributed to an agent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session or agent or a finished
+    /// agent.
+    pub async fn notify(
+        &self,
+        sid: &str,
+        agent: &str,
+        level: &str,
+        message: &str,
+        id: Option<&str>,
+    ) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::Notify {
+            agent: agent.to_owned(),
+            level: level.to_owned(),
+            message: message.to_owned(),
+            id: id.map(str::to_owned),
+            reply,
+        })
+        .await
+    }
+
+    /// Lists the session's agents, in spawn order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session.
+    pub async fn list_agents(&self, sid: &str) -> Result<Vec<AgentInfo>, SessionError> {
+        self.command(sid, |reply| Cmd::ListAgents { reply }).await
+    }
+
+    /// Stops one of the caller's descendant agents: its running turn is
+    /// terminated and it finishes as killed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session or target, a target that is
+    /// not a descendant of the caller, or an already finished target.
+    pub async fn stop_agent(
+        &self,
+        sid: &str,
+        caller: &str,
+        target: &str,
+    ) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::Stop {
+            caller: caller.to_owned(),
+            target: target.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    /// Joins one of the caller's descendant agents, as `ctx wait` on an
+    /// agent id. An already-terminal child answers immediately with its
+    /// stored terminal notice, never reviving, and a live child hands
+    /// back a receiver its terminal notice resolves. A join never
+    /// consumes the queued notice copy; consumption happens through
+    /// [`SessionManager::consume_notice`] at payload delivery. A join is
+    /// not a pending wait: it registers nothing and never rests the
+    /// session at waiting-input.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session or target, a killed
+    /// session, or a target that is not a descendant of the caller.
+    pub async fn join_agent(
+        &self,
+        sid: &str,
+        caller: &str,
+        target: &str,
+    ) -> Result<AgentJoin, SessionError> {
+        self.command(sid, |reply| Cmd::Join {
+            caller: caller.to_owned(),
+            target: target.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    /// Consumes the target agent's queued terminal notice from the
+    /// caller's injection queue, under the direct-parent rule; a
+    /// non-parent caller, a live target, or an already drained queue is
+    /// a no-op. A wait invokes this when it delivers the target's
+    /// payload, so the notice lands exactly once.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session.
+    pub async fn consume_notice(
+        &self,
+        sid: &str,
+        caller: &str,
+        target: &str,
+    ) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::ConsumeNotice {
+            caller: caller.to_owned(),
+            target: target.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    /// Records the session's registered callback tools, upserted by
+    /// name, so turn prologues list them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session.
+    pub async fn register_session_tools(
+        &self,
+        sid: &str,
+        specs: Vec<ToolSpec>,
+    ) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::SetTools { specs, reply })
+            .await
+    }
+
+    /// The shared question and approval watches the harness blocks
+    /// helpers on.
+    pub fn waits(&self) -> Arc<Waits> {
+        Arc::clone(&self.waits)
+    }
+
+    /// Resolves an agent token to its session and agent ids.
+    pub fn resolve_agent_token(&self, token: &str) -> Option<(String, String)> {
+        self.tokens.resolve(token)
+    }
+
+    /// The token carried in an agent's exec env, once the agent exists.
+    pub fn agent_token(&self, sid: &str, agent: &str) -> Option<String> {
+        self.tokens.find(sid, agent)
+    }
+
+    /// The registered adapter for each named engine, for the engines a
+    /// session's profiles map names; unregistered names are skipped.
+    fn profile_engines<'a>(
+        &self,
+        names: impl Iterator<Item = &'a String>,
+    ) -> HashMap<String, Arc<dyn Engine>> {
+        let engines = self.engines_lock();
+        names
+            .filter_map(|name| {
+                engines
+                    .get(name)
+                    .map(|engine| (name.clone(), Arc::clone(engine)))
+            })
+            .collect()
+    }
+
+    fn resolve_engine(
+        &self,
+        engine: &str,
+        spec: &SessionCreate,
+    ) -> Result<Arc<dyn Engine>, SessionError> {
+        let resolved = self.engines_lock().get(engine).cloned().ok_or_else(|| {
+            SessionError::UnknownEngine {
+                engine: engine.to_owned(),
+            }
+        })?;
+        if !spec.profiles.contains_key(engine) {
+            return Err(SessionError::NoProfile {
+                engine: engine.to_owned(),
+            });
+        }
+        Ok(resolved)
+    }
+
+    fn resolve_model(&self, engine: &str, model: Option<&str>) -> Result<String, SessionError> {
+        model
+            .map(str::to_owned)
+            .or_else(|| self.config.default_models.get(engine).cloned())
+            .ok_or_else(|| SessionError::NoModel {
+                engine: engine.to_owned(),
+            })
+    }
+
+    async fn command<T>(
+        &self,
+        sid: &str,
+        make: impl FnOnce(oneshot::Sender<Result<T, SessionError>>) -> Cmd,
+    ) -> Result<T, SessionError> {
+        let tx = self
+            .sessions_lock()
+            .get(sid)
+            .cloned()
+            .ok_or_else(|| SessionError::NotFound {
+                sid: sid.to_owned(),
+            })?;
+        let (reply, rx) = oneshot::channel();
+        tx.send(make(reply))
+            .await
+            .map_err(|_| SessionError::Internal {
+                detail: "session task is gone".to_owned(),
+            })?;
+        rx.await.map_err(|_| SessionError::Internal {
+            detail: "session task dropped the reply".to_owned(),
+        })?
+    }
+
+    fn engines_lock(&self) -> MutexGuard<'_, HashMap<String, Arc<dyn Engine>>> {
+        self.engines.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn sessions_lock(&self) -> MutexGuard<'_, HashMap<String, mpsc::Sender<Cmd>>> {
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Whether a definition name matches `[a-z0-9_-]{1,64}`.
+fn valid_definition_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Checks a definition `tools` list against an engine's restriction
+/// surface: the engine must have one, and every entry must be on its
+/// standard allowlist and off its containment list.
+fn validate_tools(
+    engine: &str,
+    adapter: Option<&dyn Engine>,
+    tools: &[String],
+) -> Result<(), String> {
+    let Some(surface) = adapter.and_then(Engine::tool_surface) else {
+        return Err(format!("engine {engine} has no tool-restriction mechanism"));
+    };
+    if tools.is_empty() {
+        return Err("the list must not be empty".to_owned());
+    }
+    for tool in tools {
+        if surface.containment.contains(&tool.as_str()) {
+            return Err(format!("{tool} is a containment entry and never grantable"));
+        }
+        if !surface.standard.contains(&tool.as_str()) {
+            return Err(format!(
+                "{tool} is outside the {engine} standard tool surface"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Rejects malformed egress entries while the caller can still fix them,
+/// naming the offending field: the legacy `egress_extra` and the policy's
+/// `allow` take the allow grammar, `deny` the deny grammar.
+fn validate_egress(spec: &SessionCreate) -> Result<(), SessionError> {
+    let invalid = |field, detail| SessionError::InvalidEgress { field, detail };
+    for entry in spec.egress_extra.iter().flatten() {
+        ctx_wire::egress::validate_allow_entry(entry).map_err(|e| invalid("egress_extra", e))?;
+    }
+    if let Some(egress) = &spec.egress {
+        for entry in &egress.allow {
+            ctx_wire::egress::validate_allow_entry(entry)
+                .map_err(|e| invalid("egress.allow", e))?;
+        }
+        for entry in &egress.deny {
+            ctx_wire::egress::validate_deny_entry(entry).map_err(|e| invalid("egress.deny", e))?;
+        }
+    }
+    Ok(())
+}
+
+/// Rejects invalid session policies while the caller can still fix them.
+fn validate_policies(spec: &SessionCreate) -> Result<(), SessionError> {
+    let Some(policies) = &spec.policies else {
+        return Ok(());
+    };
+    // The gateable operation set is closed; everything else runs at a
+    // fixed mode, so naming it in the map is a caller error.
+    if let Some(approval) = &policies.approval {
+        for op in approval.ops.keys() {
+            if !matches!(op.as_str(), "spawn" | "send" | "stop" | "notify" | "fetch") {
+                return Err(SessionError::InvalidPolicy {
+                    detail: format!("operation {op} cannot be approval-gated"),
+                });
+            }
+        }
+        if approval.deny_after_s == Some(0) {
+            return Err(SessionError::InvalidPolicy {
+                detail: "approval deny_after_s must be positive".to_owned(),
+            });
+        }
+        if approval.deny_after_s.is_some() && approval.on_timeout == ApprovalTimeout::Deny {
+            return Err(SessionError::InvalidPolicy {
+                detail: "approval deny_after_s requires on_timeout: wait".to_owned(),
+            });
+        }
+    }
+    if let Some(question) = &policies.question
+        && question.ttl_s == Some(0)
+    {
+        return Err(SessionError::InvalidPolicy {
+            detail: "question ttl_s must be positive".to_owned(),
+        });
+    }
+    if let Some(ContextBudgetPolicy::On(budget)) = &policies.context_budget
+        && let Err(detail) = budget.validate()
+    {
+        return Err(SessionError::InvalidPolicy { detail });
+    }
+    // NaN fails both comparisons, so it is rejected here too.
+    if !(policies.carry_budget > 0.0 && policies.carry_budget < 1.0) {
+        return Err(SessionError::InvalidPolicy {
+            detail: format!(
+                "carry_budget must be in (0, 1), got {}",
+                policies.carry_budget
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Runs a blocking store operation off the runtime.
+async fn run_store<T, F>(op: F) -> Result<T, SessionError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, StoreError> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(op).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(e)) => Err(SessionError::Store(e)),
+        Err(_) => Err(SessionError::Internal {
+            detail: "store task failed".to_owned(),
+        }),
+    }
+}

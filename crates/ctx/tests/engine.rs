@@ -11,7 +11,10 @@
 use std::collections::BTreeSet;
 
 use ctx::engine::fake::{FakeEngine, FakeParser, SCRIPT_ENV};
-use ctx::engine::{Engine, ExecSpec, TurnEnd, TurnParser, TurnSpec, TurnUsage, reserved_env_union};
+use ctx::engine::{
+    Engine, ExecSpec, KNOWN_ENGINE_IDS, TurnEnd, TurnParser, TurnSpec, TurnUsage,
+    reserved_env_union,
+};
 use ctx::sandbox::{SandboxDriver, SandboxError, SandboxSpec};
 use ctx::wire::{AgentReasoning, AgentText, Event, ToolFinished, ToolStarted};
 use serde_json::json;
@@ -172,6 +175,18 @@ fn the_reserved_union_joins_adapter_and_core_keys() {
     .into_iter()
     .collect();
     assert_eq!(union, expected);
+}
+
+#[test]
+fn known_engine_ids_list_the_adapter_ids() {
+    assert_eq!(
+        KNOWN_ENGINE_IDS,
+        &[
+            ctx::engine::claude::ENGINE_ID,
+            ctx::engine::codex::ENGINE_ID,
+            ctx::engine::fake::ENGINE_ID,
+        ]
+    );
 }
 
 /// An interactive exec spec playing the given fake-engine script.

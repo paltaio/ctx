@@ -2,28 +2,30 @@
 //! behind one normalized session and event API.
 
 mod api;
-#[doc(hidden)]
-pub mod carry;
-pub mod config;
-#[doc(hidden)]
-pub mod egress;
-pub mod engine;
-#[doc(hidden)]
-pub mod harness;
-#[doc(hidden)]
-pub mod image;
-#[doc(hidden)]
-pub mod kits;
-#[doc(hidden)]
-pub mod profiles;
-#[doc(hidden)]
-pub mod sandbox;
 pub mod server;
+
+pub use ctx_image::config;
 #[doc(hidden)]
-pub mod session;
+pub use ctx_wire::carry;
 #[doc(hidden)]
-pub mod store;
-mod waits;
-pub mod wire;
+pub mod egress {
+    pub use ctx_sandbox::proxy;
+    pub use ctx_wire::egress::*;
+}
+pub mod engine {
+    #[doc(hidden)]
+    pub use ctx_adapters::fake;
+    pub use ctx_adapters::{claude, codex};
+    pub use ctx_engine::*;
+}
+#[doc(hidden)]
+pub use ctx_core::{kits, profiles, session, store};
+#[doc(hidden)]
+pub use ctx_harness as harness;
+#[doc(hidden)]
+pub use ctx_image as image;
+#[doc(hidden)]
+pub use ctx_sandbox as sandbox;
+pub use ctx_wire::wire;
 
 pub use api::{Ctx, CtxBuilder, CtxError, EventStream, Session, SessionSpec};

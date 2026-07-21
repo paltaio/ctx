@@ -1,0 +1,434 @@
+//! A scripted engine: a script fully determines the streamed events and
+//! turn metadata, so the layers above the adapter seam run against real
+//! turns without a real engine CLI.
+//!
+//! The stream protocol is one JSON object per line:
+//!
+//! - `{"emit": {"type": "<event type>", "data": {...}}}` yields that wire
+//!   event.
+//! - `{"session": "<id>"}` records the engine session id.
+//! - `{"usage": {"input_tokens": .., "output_tokens": .., "cost_usd": ..}}`
+//!   records the turn's usage; `cost_usd` is optional.
+//! - `{"occupancy": <tokens>}` sets the engine-reported context
+//!   occupancy snapshot, latest wins.
+//! - `{"final": "<text>"}` records the final assistant text.
+//! - `{"exit": "completed" | "failed" | "interrupted"}` records the turn
+//!   end classification.
+//! - `{"rate_limit": {"reset_unix": <secs>?, "detail": "<text>"}}` flags
+//!   the turn as rate limited.
+//! - `{"lost_session": true}` flags the resumed engine session as gone
+//!   engine-side.
+//! - `{"native_open": {"key": "<k>", "parent": "<k>"?, "name": "<text>"?,
+//!   "model": "<id>"?, "phase_index": <n>?, "phase_title": "<text>"?,
+//!   "transcript": "<relpath>"?}}`
+//!   opens a native node under the turn's agent (or under the node
+//!   keyed `parent`); `transcript` names the node's tailable transcript
+//!   file relative to the session's engine-state dir. Transcript lines
+//!   normalize as `{"input": "<text>"}` -> `agent.input` and
+//!   `{"text": "<text>"}` -> final `agent.text`; anything else yields
+//!   nothing.
+//! - `{"native_update": {"key": "<k>", "update": {task.update fields}}}`
+//!   emits a `task.update` attributed to the node keyed `<k>`; the
+//!   update's `agent_id` is stamped by the session layer.
+//! - `{"native_close": {"key": "<k>", "status": "completed" | "failed" |
+//!   "orphaned", "message": "<text>"?}}` closes a native node; `failed`
+//!   requires a message.
+//!
+//! Anything else - unknown event types, unknown records, unparseable
+//! lines - degrades to a `log` event and never fails the turn.
+//!
+//! [`FakeEngine::turn_command`] invokes the `ctx-fake-engine` binary,
+//! which plays such a script to stdout: the script rides inline in the
+//! [`SCRIPT_ENV`] environment variable, `#sleep <ms>` lines pause
+//! playback, and a `#exit <code>` line sets the process exit code.
+//!
+//! The login flow is scripted too, armed by
+//! [`FakeEngine::with_login_code`]: it emits one prompt (url
+//! [`LOGIN_URL`], user code [`LOGIN_USER_CODE`]), awaits one input, and
+//! succeeds only on the armed code, writing [`CREDENTIALS_FILE`] into
+//! the profile; a cancelled flow writes [`CANCELLED_FILE`] instead.
+//! Without an armed code, login is unsupported. `auth_status` reports
+//! the profile authenticated iff [`CREDENTIALS_FILE`] exists, and
+//! `logout` removes that file. `account` reports the identity armed by
+//! [`FakeEngine::with_account`], empty by default.
+
+use async_trait::async_trait;
+use serde_json::Value;
+
+use ctx_engine::{
+    AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx,
+    LoginFlow, LoginPromptDetail, ModelInfo, NativeEnd, NativeOp, Profile, Sandbox, TurnOutcome,
+    TurnParser, TurnSpec, UsageInfo, degraded, remove_credentials_file,
+};
+use ctx_wire::wire::Event;
+
+pub const ENGINE_ID: &str = "fake";
+
+/// The environment variable the fake engine CLI reads its inline script
+/// from.
+pub const SCRIPT_ENV: &str = "CTX_FAKE_SCRIPT";
+
+/// The url the fake login prompt carries.
+pub const LOGIN_URL: &str = "https://fake.test/device";
+
+/// The user code the fake login prompt carries.
+pub const LOGIN_USER_CODE: &str = "FAKE-1234";
+
+/// The file a successful fake login writes into the profile.
+pub const CREDENTIALS_FILE: &str = "credentials";
+
+/// The file a cancelled fake login writes into the profile.
+pub const CANCELLED_FILE: &str = "cancelled";
+
+/// The fake engine CLI's binary name.
+const BIN: &str = "ctx-fake-engine";
+
+/// A scripted engine adapter; every turn plays the same script.
+#[derive(Debug, Clone)]
+pub struct FakeEngine {
+    script: String,
+    /// The value the login flow accepts; `None` leaves login
+    /// unsupported.
+    login_code: Option<String>,
+    /// What the account identity read reports; empty by default.
+    account: AccountInfo,
+}
+
+impl FakeEngine {
+    /// Builds a fake engine whose turns play the given script.
+    pub fn new(script: impl Into<String>) -> Self {
+        Self {
+            script: script.into(),
+            login_code: None,
+            account: AccountInfo::default(),
+        }
+    }
+
+    /// Arms the scripted login flow: it succeeds only on this exact
+    /// input.
+    #[must_use]
+    pub fn with_login_code(mut self, code: impl Into<String>) -> Self {
+        self.login_code = Some(code.into());
+        self
+    }
+
+    /// Arms the account identity read.
+    #[must_use]
+    pub fn with_account(mut self, account: AccountInfo) -> Self {
+        self.account = account;
+        self
+    }
+}
+
+#[async_trait]
+impl Engine for FakeEngine {
+    fn id(&self) -> EngineId {
+        EngineId::new(ENGINE_ID)
+    }
+
+    fn provider_domains(&self) -> Vec<String> {
+        vec!["fake.test".to_owned()]
+    }
+
+    fn turn_command(&self, t: &TurnSpec) -> ExecSpec {
+        let mut argv = vec![BIN.to_owned()];
+        if let Some(session) = &t.engine_session {
+            argv.push("--resume".to_owned());
+            argv.push(session.clone());
+        }
+        ExecSpec::Sandbox {
+            argv,
+            env: vec![(SCRIPT_ENV.to_owned(), self.script.clone())],
+            cwd: None,
+            stdin: None,
+            interactive: false,
+            tty: false,
+        }
+    }
+
+    fn parser(&self) -> Box<dyn TurnParser> {
+        Box::new(FakeParser::default())
+    }
+
+    fn reserved_env_keys(&self) -> Vec<String> {
+        vec![SCRIPT_ENV.to_owned()]
+    }
+
+    async fn login(&self, l: LoginCtx<'_>) -> Result<LoginFlow, EngineError> {
+        let Some(expected) = self.login_code.clone() else {
+            return Err(EngineError::Unsupported {
+                op: "login".to_owned(),
+            });
+        };
+        let dir = l.profile.dir.clone();
+        let events = l.events;
+        let mut input = l.input;
+        let cancel = l.cancel;
+        Ok(LoginFlow {
+            task: Box::pin(async move {
+                events
+                    .prompt(LoginPromptDetail {
+                        url: Some(LOGIN_URL.to_owned()),
+                        user_code: Some(LOGIN_USER_CODE.to_owned()),
+                        instructions: "enter the code".to_owned(),
+                    })
+                    .await;
+                let value = tokio::select! {
+                    () = cancel.cancelled() => None,
+                    value = input.recv() => value,
+                };
+                let Some(value) = value else {
+                    let _ = tokio::fs::write(dir.join(CANCELLED_FILE), b"cancelled").await;
+                    return Err(EngineError::Failed {
+                        message: "login cancelled".to_owned(),
+                    });
+                };
+                if value != expected {
+                    return Err(EngineError::Failed {
+                        message: "code rejected".to_owned(),
+                    });
+                }
+                tokio::fs::write(dir.join(CREDENTIALS_FILE), b"ok")
+                    .await
+                    .map_err(|e| EngineError::Failed {
+                        message: format!("cannot write credentials: {e}"),
+                    })?;
+                Ok(Some("logged in".to_owned()))
+            }),
+        })
+    }
+
+    async fn auth_status(&self, p: &Profile) -> Result<AuthStatus, EngineError> {
+        let present = tokio::fs::try_exists(p.dir.join(CREDENTIALS_FILE))
+            .await
+            .unwrap_or(false);
+        Ok(if present {
+            AuthStatus::Authenticated
+        } else {
+            AuthStatus::Unauthenticated
+        })
+    }
+
+    async fn account(&self, _p: &Profile) -> AccountInfo {
+        self.account.clone()
+    }
+
+    async fn models(&self, _p: &Profile) -> Result<Vec<ModelInfo>, EngineError> {
+        Ok(vec![ModelInfo {
+            id: "fake-1".to_owned(),
+            display_name: Some("Fake 1".to_owned()),
+        }])
+    }
+
+    async fn usage(&self, _p: &Profile) -> Result<UsageInfo, EngineError> {
+        Ok(UsageInfo::default())
+    }
+
+    async fn logout(&self, p: &Profile) -> Result<(), EngineError> {
+        remove_credentials_file(&p.dir.join(CREDENTIALS_FILE)).await
+    }
+
+    async fn health(&self, _s: &dyn Sandbox) -> Result<HealthReport, EngineError> {
+        Ok(HealthReport {
+            ok: true,
+            detail: None,
+        })
+    }
+}
+
+/// The open op a `native_open` record carries; `None` when the record
+/// is malformed.
+fn native_open(open: &Value) -> Option<NativeOp> {
+    let key = open.get("key").and_then(Value::as_str)?;
+    let text = |field: &str| open.get(field).and_then(Value::as_str).map(str::to_owned);
+    Some(NativeOp::Open {
+        key: key.to_owned(),
+        parent: text("parent"),
+        name: text("name"),
+        model: text("model"),
+        phase_index: open
+            .get("phase_index")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok()),
+        phase_title: text("phase_title"),
+        transcript: text("transcript"),
+    })
+}
+
+/// The update op a `native_update` record carries; `None` when the
+/// record is malformed. The update's `agent_id` is stamped by the
+/// session layer, so the script may omit it.
+fn native_update(update: &Value) -> Option<NativeOp> {
+    let key = update.get("key").and_then(Value::as_str)?;
+    let mut fields = update.get("update")?.clone();
+    fields
+        .as_object_mut()?
+        .entry("agent_id")
+        .or_insert(Value::String(String::new()));
+    Some(NativeOp::Update {
+        key: key.to_owned(),
+        update: serde_json::from_value(fields).ok()?,
+    })
+}
+
+/// The close op a `native_close` record carries; `None` when the record
+/// is malformed, `failed` without a message included.
+fn native_close(close: &Value) -> Option<NativeOp> {
+    let key = close.get("key").and_then(Value::as_str)?;
+    let message = close
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let end = match close.get("status").and_then(Value::as_str) {
+        Some("completed") => NativeEnd::Completed { message },
+        Some("failed") => NativeEnd::Failed { message: message? },
+        Some("orphaned") => NativeEnd::Orphaned,
+        _ => return None,
+    };
+    Some(NativeOp::Close {
+        key: key.to_owned(),
+        end,
+    })
+}
+
+/// The fake stream normalizer; one per turn.
+#[derive(Debug, Default)]
+pub struct FakeParser {
+    outcome: TurnOutcome,
+    occupancy: Option<u64>,
+    native_ops: Vec<NativeOp>,
+}
+
+impl TurnParser for FakeParser {
+    fn feed_line(&mut self, line: &str) -> Vec<Event> {
+        let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line) else {
+            return vec![degraded(line)];
+        };
+        if let Some(emit) = record.get("emit") {
+            let event = emit
+                .get("type")
+                .and_then(Value::as_str)
+                .and_then(|t| Event::decode(t, emit.get("data").unwrap_or(&Value::Null)).ok());
+            return vec![event.unwrap_or_else(|| degraded(line))];
+        }
+        if let Some(session) = record.get("session").and_then(Value::as_str) {
+            self.outcome.engine_session = Some(session.to_owned());
+            return Vec::new();
+        }
+        if let Some(usage) = record.get("usage") {
+            return match serde_json::from_value(usage.clone()) {
+                Ok(usage) => {
+                    self.outcome.usage = Some(usage);
+                    Vec::new()
+                }
+                Err(_) => vec![degraded(line)],
+            };
+        }
+        if let Some(tokens) = record.get("occupancy") {
+            return match tokens.as_u64() {
+                Some(tokens) => {
+                    self.occupancy = Some(tokens);
+                    Vec::new()
+                }
+                None => vec![degraded(line)],
+            };
+        }
+        if let Some(text) = record.get("final").and_then(Value::as_str) {
+            self.outcome.final_text = Some(text.to_owned());
+            return Vec::new();
+        }
+        if let Some(end) = record.get("exit") {
+            return match serde_json::from_value(end.clone()) {
+                Ok(end) => {
+                    self.outcome.end = Some(end);
+                    Vec::new()
+                }
+                Err(_) => vec![degraded(line)],
+            };
+        }
+        if let Some(lost) = record.get("lost_session") {
+            return match lost.as_bool() {
+                Some(lost) => {
+                    self.outcome.lost_session = lost;
+                    Vec::new()
+                }
+                None => vec![degraded(line)],
+            };
+        }
+        if let Some(open) = record.get("native_open") {
+            return match native_open(open) {
+                Some(op) => {
+                    self.native_ops.push(op);
+                    Vec::new()
+                }
+                None => vec![degraded(line)],
+            };
+        }
+        if let Some(update) = record.get("native_update") {
+            return match native_update(update) {
+                Some(op) => {
+                    self.native_ops.push(op);
+                    Vec::new()
+                }
+                None => vec![degraded(line)],
+            };
+        }
+        if let Some(close) = record.get("native_close") {
+            return match native_close(close) {
+                Some(op) => {
+                    self.native_ops.push(op);
+                    Vec::new()
+                }
+                None => vec![degraded(line)],
+            };
+        }
+        if let Some(signal) = record.get("rate_limit") {
+            self.outcome.rate_limit = Some(ctx_engine::RateLimitSignal {
+                reset_unix: signal.get("reset_unix").and_then(Value::as_i64),
+                detail: signal
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .unwrap_or("rate limited")
+                    .to_owned(),
+            });
+            return Vec::new();
+        }
+        vec![degraded(line)]
+    }
+
+    fn engine_session(&self) -> Option<String> {
+        self.outcome.engine_session.clone()
+    }
+
+    fn occupancy(&self) -> Option<u64> {
+        self.occupancy
+    }
+
+    fn take_native_ops(&mut self) -> Vec<NativeOp> {
+        std::mem::take(&mut self.native_ops)
+    }
+
+    fn feed_transcript_line(&mut self, _key: &str, line: &str) -> Vec<Event> {
+        let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line) else {
+            return Vec::new();
+        };
+        if let Some(text) = record.get("input").and_then(Value::as_str) {
+            return vec![Event::AgentInput(ctx_wire::wire::AgentInput {
+                agent_id: String::new(),
+                text: text.to_owned(),
+            })];
+        }
+        if let Some(text) = record.get("text").and_then(Value::as_str) {
+            return vec![Event::AgentText(ctx_wire::wire::AgentText {
+                agent_id: String::new(),
+                text: text.to_owned(),
+                r#final: Some(true),
+            })];
+        }
+        Vec::new()
+    }
+
+    fn finish(self: Box<Self>) -> TurnOutcome {
+        self.outcome
+    }
+}

@@ -1,38 +1,39 @@
 [package]
 name = "ctx"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 
 [lints]
 workspace = true
 
 [dependencies]
+ctx-adapters = { path = "../ctx-adapters" }
+ctx-core = { path = "../ctx-core" }
+ctx-engine = { path = "../ctx-engine" }
+ctx-harness = { path = "../ctx-harness" }
+ctx-image = { path = "../ctx-image" }
+ctx-sandbox = { path = "../ctx-sandbox" }
+ctx-wire = { path = "../ctx-wire" }
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
 async-trait.workspace = true
 bollard.workspace = true
 bytes.workspace = true
 flate2.workspace = true
-futures-util.workspace = true
+futures-util = { workspace = true, default-features = true }
 getrandom.workspace = true
-http-body-util.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
-jsonschema.workspace = true
-nix.workspace = true
 reqwest.workspace = true
 ring.workspace = true
 rustls.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 tar.workspace = true
-thiserror.workspace = true
-tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
-tokio-util.workspace = true
-toml.workspace = true
-tracing.workspace = true
-tracing-subscriber.workspace = true
-url.workspace = true
-
-[dev-dependencies]
-futures-util = { workspace = true, default-features = true }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "test-util", "time"] }
+toml.workspace = true

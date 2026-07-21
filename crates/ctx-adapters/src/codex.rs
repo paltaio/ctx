@@ -1,0 +1,2272 @@
+//! The codex engine adapter: builds `codex exec` turn execs, the
+//! `codex app-server` drive for watched turns, and the session-owned
+//! files codex reads from `CODEX_HOME`.
+//!
+//! Turns run headless with `--dangerously-bypass-approvals-and-sandbox`;
+//! the ctx sandbox is the containment. The prompt rides on stdin behind
+//! the trailing `-` argument, never argv. First turns pass `--cd
+//! /workspace`; a resume must not (`codex exec resume` rejects the
+//! flag) and runs in the recorded session's cwd. The harness prologue
+//! has no exec flag: it rides the session-owned `CODEX_HOME/AGENTS.md`,
+//! which codex merges as global instructions ahead of any workspace
+//! `AGENTS.md`. The turn caps in [`TurnSpec`] have no `codex exec`
+//! surface and stay off the argv.
+//!
+//! A turn a context-budget ladder watches runs `codex app-server`
+//! instead: newline-delimited JSON-RPC 2.0 over stdio, spawned per turn
+//! and shut down by ctx at turn end, so the runtime-reported model
+//! window feeds the gauge, ladder steps steer into the running turn,
+//! and the kill backstop interrupts it (see [`CodexAppServerParser`]).
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio_util::sync::CancellationToken;
+
+use ctx_engine::{
+    AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, IoStep,
+    LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink,
+    ModelInfo, Profile, ProfileAuth, Sandbox, SessionFile, TurnEnd, TurnOutcome, TurnParser,
+    TurnSpec, TurnUsage, UsageInfo, degraded, failed, line_echoes_value, now_unix_ms, oauth_status,
+    proxy_env, read_credentials_json, remove_credentials_file, run_login_scaffold, unsupported,
+    uuid_v4,
+};
+use ctx_sandbox::{ExecHandle, SandboxError, SandboxId, hostwrite};
+use ctx_wire::kits::{McpServer, McpTransport, ResolvedKit};
+use ctx_wire::profiles::ProfileKind;
+use ctx_wire::wire::{
+    AgentReasoning, AgentText, Event, Log, ToolFinished, ToolStarted, error_chain,
+};
+
+pub const ENGINE_ID: &str = "codex";
+
+/// The codex CLI's fixed path inside the sandbox: the pinned version's
+/// cache directory mounts read-only at `/ctx/engine-bin/codex`.
+const BIN: &str = "/ctx/engine-bin/codex/codex";
+
+/// The pinned settings every turn reads from `CODEX_HOME/config.toml`.
+const CONFIG_TOML: &str = "web_search = \"cached\"\nfeatures.multi_agent = false\n";
+
+/// The provider endpoint an env-kind profile without a base-URL key
+/// routes to.
+const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+
+/// The credential artifact a login writes into the profile.
+const AUTH_FILE: &str = "auth.json";
+
+/// The model-catalog cache the app-server's `model/list` fetch writes
+/// beside `auth.json`; the profile's copy is a real file, never a
+/// shadow-home symlink, so it is host-readable at the profile path.
+const MODELS_CACHE_FILE: &str = "models_cache.json";
+
+/// The hosts a login flow's device or key exchange may reach: the
+/// disposable login sandbox's whole egress allowlist.
+const AUTH_DOMAINS: [&str; 3] = ["auth.openai.com", "api.openai.com", "chatgpt.com"];
+
+/// What the operator is told alongside the device-auth URL and code.
+const DEVICE_INSTRUCTIONS: &str =
+    "Open the link, enter the code, and approve the login in the browser.";
+
+/// What the operator is told on an API-key login.
+const API_KEY_INSTRUCTIONS: &str = "Paste the API key below.";
+
+/// Total bound on one app-server query, spawn to response.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The grace an answered app-server gets to exit on stdin EOF before
+/// the kill.
+const QUERY_EXIT_GRACE: Duration = Duration::from_secs(2);
+
+/// Host env overrides that could reroute an app-server query's auth
+/// away from the seeded credential copy; stripped from the spawn so
+/// the disposable home's `auth.json` is the only credential source.
+const QUERY_ENV_STRIP: [&str; 3] = ["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"];
+
+/// The most model pages one listing follows before giving up; a cursor
+/// that never exhausts is an engine bug, not a reason to loop.
+const MODELS_MAX_PAGES: usize = 16;
+
+/// Codex rejects a single input over this many characters, regardless
+/// of its token count.
+const INPUT_CHAR_CAP: u64 = 1_048_576;
+
+/// The codex engine adapter.
+#[derive(Debug, Clone, Default)]
+pub struct CodexEngine {
+    /// The wiring login flows run against, and where app-server queries
+    /// resolve the pinned binary; without it both are unsupported.
+    login: Option<LoginEnv>,
+    /// Overrides the pinned binary usage and model queries spawn; tests
+    /// point it at a scripted stand-in.
+    app_server_bin: Option<PathBuf>,
+}
+
+impl CodexEngine {
+    /// Builds the codex adapter.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Arms login flows with the core wiring they run against.
+    #[must_use]
+    pub fn with_login(mut self, env: LoginEnv) -> Self {
+        self.login = Some(env);
+        self
+    }
+
+    /// Points app-server queries at `bin` instead of the pinned binary.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_app_server_binary(mut self, bin: PathBuf) -> Self {
+        self.app_server_bin = Some(bin);
+        self
+    }
+
+    /// The binary an app-server query for `op` spawns: the test
+    /// override when set, otherwise the pinned binary's host-cache
+    /// path, fetched into the cache when missing; unsupported without
+    /// the core wiring that names the pin.
+    async fn query_binary(&self, op: &str) -> Result<PathBuf, EngineError> {
+        if let Some(bin) = &self.app_server_bin {
+            return Ok(bin.clone());
+        }
+        let Some(env) = &self.login else {
+            return Err(unsupported(op));
+        };
+        env.binaries
+            .ensure("codex", &env.version, |line| {
+                tracing::debug!(line, "query binary fetch");
+            })
+            .await
+            .map_err(|e| failed(error_chain(&e)))?;
+        Ok(env.binaries.binary_path("codex", &env.version))
+    }
+}
+
+#[async_trait]
+impl Engine for CodexEngine {
+    fn id(&self) -> EngineId {
+        EngineId::new(ENGINE_ID)
+    }
+
+    fn provider_domains(&self) -> Vec<String> {
+        ["api.openai.com", "chatgpt.com", "auth.openai.com"]
+            .map(str::to_owned)
+            .to_vec()
+    }
+
+    fn turn_command(&self, t: &TurnSpec) -> ExecSpec {
+        if t.watched {
+            return app_server_command(t);
+        }
+        let mut argv = vec![BIN.to_owned(), "exec".to_owned()];
+        match t.engine_session.as_deref() {
+            // `exec resume` rejects `--cd`; the resumed session's
+            // recorded cwd applies instead.
+            Some(session) => {
+                argv.push("resume".to_owned());
+                argv.push(session.to_owned());
+                argv.extend(["--json", "--skip-git-repo-check"].map(str::to_owned));
+            }
+            None => {
+                argv.extend(
+                    ["--json", "--skip-git-repo-check", "--cd", "/workspace"].map(str::to_owned),
+                );
+            }
+        }
+        argv.push("--dangerously-bypass-approvals-and-sandbox".to_owned());
+        argv.push("--model".to_owned());
+        argv.push(t.model.clone());
+        argv.push("-c".to_owned());
+        argv.push("features.multi_agent=false".to_owned());
+        // `-c` values parse as TOML; the quotes pin a string value.
+        // Codex accepts minimal|low|medium|high|xhigh.
+        if let Some(effort) = &t.effort {
+            argv.push("-c".to_owned());
+            argv.push(format!("model_reasoning_effort=\"{effort}\""));
+        }
+        // The trailing `-` takes the prompt from stdin.
+        argv.push("-".to_owned());
+        ExecSpec::Sandbox {
+            argv,
+            env: codex_env(),
+            cwd: Some("/workspace".to_owned()),
+            stdin: Some(effective_prompt(t)),
+            interactive: false,
+            tty: false,
+        }
+    }
+
+    fn parser(&self) -> Box<dyn TurnParser> {
+        Box::new(CodexParser::default())
+    }
+
+    fn turn_parser(&self, t: &TurnSpec) -> Box<dyn TurnParser> {
+        if t.watched {
+            Box::new(CodexAppServerParser::new(t))
+        } else {
+            self.parser()
+        }
+    }
+
+    fn runtime_window(&self) -> bool {
+        true
+    }
+
+    /// Codex caps live usable input below the advertised window; the
+    /// figure lives in the profile's models cache, refreshed through one
+    /// `model/list` query when the cache is missing or lacks the model.
+    /// Never fatal: any failure leaves the window unknown.
+    async fn usable_window(&self, model: &str, p: &Profile) -> Option<u64> {
+        if let Ok(bytes) = tokio::fs::read(p.dir.join(MODELS_CACHE_FILE)).await
+            && let Some(usable) = cache_usable_window(&bytes, model)
+        {
+            return Some(usable);
+        }
+        let bin = self.query_binary("usable_window").await.ok()?;
+        let bytes = refresh_models_cache(&bin, &p.dir).await.ok()?;
+        cache_usable_window(&bytes, model)
+    }
+
+    fn input_char_cap(&self) -> Option<u64> {
+        Some(INPUT_CHAR_CAP)
+    }
+
+    fn session_files(
+        &self,
+        prologue: Option<&str>,
+        kit: Option<&ResolvedKit>,
+        auth: &ProfileAuth,
+    ) -> Vec<SessionFile> {
+        let provider = (auth.kind == ProfileKind::Env)
+            .then(|| provider_entry(self.required_auth_keys(), self.base_url_keys(), &auth.env));
+        let mut files = vec![SessionFile {
+            name: "config.toml".to_owned(),
+            content: config_toml(kit, provider.as_ref()),
+        }];
+        if let Some(prologue) = prologue {
+            files.push(SessionFile {
+                name: "AGENTS.md".to_owned(),
+                content: prologue.to_owned(),
+            });
+        }
+        files
+    }
+
+    fn kit_skills_dir(&self, _kit_name: &str) -> Option<String> {
+        Some("skills".to_owned())
+    }
+
+    fn reserved_env_keys(&self) -> Vec<String> {
+        codex_env().into_iter().map(|(key, _)| key).collect()
+    }
+
+    // Declaration order is contract: env-kind auth names the first key
+    // present non-empty in its provider entry.
+    fn required_auth_keys(&self) -> &'static [&'static str] {
+        &["OPENAI_API_KEY", "CODEX_API_KEY"]
+    }
+
+    fn base_url_keys(&self) -> &'static [&'static str] {
+        &["OPENAI_BASE_URL"]
+    }
+
+    async fn login(&self, l: LoginCtx<'_>) -> Result<LoginFlow, EngineError> {
+        let method = match l.method {
+            "device-auth" => LoginMethod::DeviceAuth,
+            "api-key" => LoginMethod::ApiKey,
+            other => return Err(unsupported(&format!("login method {other}"))),
+        };
+        let Some(env) = self.login.clone() else {
+            return Err(unsupported("login"));
+        };
+        // The sandbox mounts the pinned binary's cache directory, so a
+        // missing version is fetched here; a failed fetch fails the
+        // login request.
+        let binary_dir = env
+            .binaries
+            .ensure("codex", &env.version, |line| {
+                tracing::debug!(line, "login binary fetch");
+            })
+            .await
+            .map_err(|e| failed(error_chain(&e)))?;
+        let profile_dir = l.profile.dir.clone();
+        let events = l.events;
+        let mut input = l.input;
+        let cancel = l.cancel;
+        Ok(LoginFlow {
+            task: Box::pin(async move {
+                run_login_flow(
+                    &env,
+                    method,
+                    &binary_dir,
+                    &profile_dir,
+                    &events,
+                    &mut input,
+                    &cancel,
+                )
+                .await
+            }),
+        })
+    }
+
+    async fn auth_status(&self, p: &Profile) -> Result<AuthStatus, EngineError> {
+        let path = p.dir.join(AUTH_FILE);
+        let Some(auth) = read_credentials_json::<AuthFile>(&path).await? else {
+            return Ok(AuthStatus::Unauthenticated);
+        };
+        // An API key does not expire; it authenticates even when stale
+        // ChatGPT tokens sit alongside it.
+        if auth
+            .openai_api_key
+            .as_deref()
+            .is_some_and(|k| !k.is_empty())
+        {
+            return Ok(AuthStatus::Authenticated);
+        }
+        let Some(tokens) = auth.tokens else {
+            return Ok(AuthStatus::Unauthenticated);
+        };
+        let lapsed = tokens
+            .id_token
+            .as_deref()
+            .and_then(jwt_expiry_secs)
+            .is_some_and(|exp| exp <= now_unix_secs());
+        Ok(oauth_status(lapsed, tokens.refresh_token.as_deref()))
+    }
+
+    async fn account(&self, p: &Profile) -> AccountInfo {
+        let Ok(Some(auth)) = read_credentials_json::<AuthFile>(&p.dir.join(AUTH_FILE)).await else {
+            return AccountInfo::default();
+        };
+        auth.tokens
+            .and_then(|tokens| tokens.id_token)
+            .as_deref()
+            .map(jwt_account)
+            .unwrap_or_default()
+    }
+
+    async fn models(&self, p: &Profile) -> Result<Vec<ModelInfo>, EngineError> {
+        let bin = self.query_binary("models").await?;
+        fetch_models(&bin, &p.dir).await
+    }
+
+    async fn usage(&self, p: &Profile) -> Result<UsageInfo, EngineError> {
+        let bin = self.query_binary("usage").await?;
+        let detail = app_server_query(&bin, &p.dir, "account/rateLimits/read", json!({})).await?;
+        Ok(UsageInfo {
+            detail,
+            fetched_at: now_unix_ms(),
+        })
+    }
+
+    async fn logout(&self, p: &Profile) -> Result<(), EngineError> {
+        remove_credentials_file(&p.dir.join(AUTH_FILE)).await
+    }
+
+    async fn health(&self, _s: &dyn Sandbox) -> Result<HealthReport, EngineError> {
+        Err(unsupported("health"))
+    }
+}
+
+/// The env every codex exec gets: the profile as home and the loopback
+/// proxy bridge.
+fn codex_env() -> Vec<(String, String)> {
+    let mut env = vec![("CODEX_HOME".to_owned(), "/ctx/profile/codex".to_owned())];
+    env.extend(proxy_env());
+    env
+}
+
+/// The routing an env-kind profile's authored provider table carries.
+/// Codex's built-in provider neither attaches env auth nor honors a
+/// base-URL env var, so env auth only works through a provider entry;
+/// `env_key` indirection keeps the key's value out of the config.
+struct ProviderEntry {
+    env_key: String,
+    base_url: String,
+}
+
+/// Resolves an env-kind profile's provider routing: `env_key` names
+/// the first declared auth key present non-empty in the merged env -
+/// the presence test env-kind auth status uses - falling back to the
+/// first declared key, so a keyless profile fails codex's pre-flight
+/// missing-variable check with no network traffic; `base_url` is the
+/// merged env's base-URL value verbatim, never path-normalized, else
+/// the default endpoint.
+fn provider_entry(
+    auth_keys: &[&str],
+    base_url_keys: &[&str],
+    env: &BTreeMap<String, String>,
+) -> ProviderEntry {
+    let env_key = auth_keys
+        .iter()
+        .find(|key| env.get(**key).is_some_and(|value| !value.is_empty()))
+        .or_else(|| auth_keys.first())
+        .copied()
+        .unwrap_or_default()
+        .to_owned();
+    let base_url = base_url_keys
+        .iter()
+        .find_map(|key| env.get(*key).filter(|value| !value.is_empty()))
+        .cloned()
+        .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned());
+    ProviderEntry { env_key, base_url }
+}
+
+/// The authored `config.toml`: the pinned settings, the provider
+/// selection and its `[model_providers.ctx]` table for an env-kind
+/// profile, then one `mcp_servers` table per kit MCP server in
+/// manifest order - the stdio shape (`command`/`args`/`env`) or the
+/// streamable-http shape (`url`/`http_headers`), matching codex's
+/// `McpServerTransportConfig` vocabulary.
+fn config_toml(kit: Option<&ResolvedKit>, provider: Option<&ProviderEntry>) -> String {
+    let mut out = CONFIG_TOML.to_owned();
+    if let Some(provider) = provider {
+        // The selection is a top-level key and must precede any table.
+        out.push_str("model_provider = \"ctx\"\n");
+        out.push_str("\n[model_providers.ctx]\nname = \"ctx\"\n");
+        let _ = writeln!(out, "base_url = {}", toml_string(&provider.base_url));
+        let _ = writeln!(out, "env_key = {}", toml_string(&provider.env_key));
+        out.push_str("wire_api = \"responses\"\n");
+    }
+    let Some(kit) = kit else {
+        return out;
+    };
+    for server in &kit.manifest.mcp {
+        write_mcp_server(&mut out, server);
+    }
+    out
+}
+
+/// Appends one server's `[mcp_servers.<name>]` table, with its `env` or
+/// `http_headers` map as a subtable when non-empty.
+fn write_mcp_server(out: &mut String, server: &McpServer) {
+    let key = toml_key(&server.name);
+    let _ = writeln!(out, "\n[mcp_servers.{key}]");
+    match server.transport {
+        McpTransport::Stdio => {
+            let command = server.command.as_deref().unwrap_or_default();
+            let _ = writeln!(out, "command = {}", toml_string(command));
+            if !server.args.is_empty() {
+                let args: Vec<String> = server.args.iter().map(|a| toml_string(a)).collect();
+                let _ = writeln!(out, "args = [{}]", args.join(", "));
+            }
+            write_toml_map(out, &format!("mcp_servers.{key}.env"), &server.env);
+        }
+        McpTransport::Http => {
+            let url = server.url.as_deref().unwrap_or_default();
+            let _ = writeln!(out, "url = {}", toml_string(url));
+            write_toml_map(
+                out,
+                &format!("mcp_servers.{key}.http_headers"),
+                &server.headers,
+            );
+        }
+    }
+}
+
+/// Appends `[<table>]` with one key per map entry; nothing for an empty
+/// map.
+fn write_toml_map(out: &mut String, table: &str, map: &BTreeMap<String, String>) {
+    if map.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "\n[{table}]");
+    for (name, value) in map {
+        let _ = writeln!(out, "{} = {}", toml_key(name), toml_string(value));
+    }
+}
+
+/// A map or table key: bare when TOML allows it, quoted otherwise.
+fn toml_key(name: &str) -> String {
+    let bare = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if bare {
+        name.to_owned()
+    } else {
+        toml_string(name)
+    }
+}
+
+/// A TOML basic string literal, escaped per the TOML spec.
+fn toml_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The JSON-RPC id of the `initialize` request.
+const INIT_ID: u64 = 1;
+
+/// The JSON-RPC id of the `thread/start` or `thread/resume` request.
+const THREAD_REQ_ID: u64 = 2;
+
+/// The JSON-RPC id of the `turn/start` request.
+const TURN_REQ_ID: u64 = 3;
+
+/// The JSON-RPC id of the `turn/interrupt` request.
+const INTERRUPT_REQ_ID: u64 = 9;
+
+/// The JSON-RPC id of the single request an app-server query writes;
+/// each query rides its own app-server process, so the id space is
+/// fresh.
+const QUERY_REQ_ID: u64 = 2;
+
+/// `turn/steer` requests carry `STEER_ID_BASE + step`, so an ack maps
+/// back to the ladder step it delivered.
+const STEER_ID_BASE: u64 = 100;
+
+/// One newline-terminated JSON-RPC frame.
+/// The turn's prompt as codex receives it. A definition's
+/// `system_prompt_extra` has no per-agent system-prompt surface on
+/// codex - the shared `AGENTS.md` cannot carry per-agent text - so it
+/// is prepended to the prompt of any turn that starts a fresh thread:
+/// the agent's first turn, and the first turn of a lost-thread fresh
+/// resume, where the fresh thread discards the history that carried it.
+fn effective_prompt(t: &TurnSpec) -> String {
+    match (&t.system_prompt_extra, &t.engine_session) {
+        (Some(extra), None) => format!("{extra}\n\n{}", t.prompt),
+        _ => t.prompt.clone(),
+    }
+}
+
+fn frame(id: Option<u64>, method: &str, params: Option<Value>) -> String {
+    let mut msg = Map::new();
+    msg.insert("jsonrpc".to_owned(), json!("2.0"));
+    if let Some(id) = id {
+        msg.insert("id".to_owned(), json!(id));
+    }
+    msg.insert("method".to_owned(), json!(method));
+    if let Some(params) = params {
+        msg.insert("params".to_owned(), params);
+    }
+    Value::Object(msg).to_string()
+}
+
+/// The watched-turn exec: `codex app-server` on stdio, the handshake and
+/// thread request pipelined on stdin, stdin held open for the drive.
+/// The server never exits on its own; the turn task shuts it down by
+/// closing stdin once the parser reports the turn over.
+fn app_server_command(t: &TurnSpec) -> ExecSpec {
+    let handshake = frame(
+        Some(INIT_ID),
+        "initialize",
+        Some(json!({"clientInfo": {"name": "ctx", "version": env!("CARGO_PKG_VERSION")}})),
+    );
+    let initialized = frame(None, "initialized", None);
+    // Headless: approvals never surface and codex's own sandbox layer
+    // stays off - the ctx sandbox is the containment, exactly as on the
+    // exec path's bypass flag.
+    let thread = match t.engine_session.as_deref() {
+        Some(session) => frame(
+            Some(THREAD_REQ_ID),
+            "thread/resume",
+            Some(json!({
+                "threadId": session,
+                "approvalPolicy": "never",
+                "sandbox": "danger-full-access",
+            })),
+        ),
+        None => frame(
+            Some(THREAD_REQ_ID),
+            "thread/start",
+            Some(json!({
+                "cwd": "/workspace",
+                "model": t.model,
+                "approvalPolicy": "never",
+                "sandbox": "danger-full-access",
+            })),
+        ),
+    };
+    ExecSpec::Sandbox {
+        argv: vec![BIN.to_owned(), "app-server".to_owned()],
+        env: codex_env(),
+        cwd: Some("/workspace".to_owned()),
+        stdin: Some(format!("{handshake}\n{initialized}\n{thread}\n")),
+        interactive: true,
+        tty: false,
+    }
+}
+
+/// One request against `codex app-server`, spawned host-side: the
+/// handshake and the `method` request are pipelined on stdin, the
+/// matching response's result is the answer, passed through
+/// unnormalized. The server never exits on its own; closing stdin shuts
+/// it down, and the kill is the backstop for one that ignores the EOF.
+///
+/// The profile cannot serve as `CODEX_HOME` here: its shadow-home
+/// symlinks resolve only inside a sandbox, and app-server refuses a
+/// home whose state files dangle. The query runs in a disposable home
+/// seeded with the profile's credential artifact, and a token refresh
+/// performed there is copied back into the profile. No error on this
+/// path ever quotes credential file contents.
+async fn app_server_query(
+    bin: &Path,
+    profile_dir: &Path,
+    method: &'static str,
+    params: Value,
+) -> Result<Value, EngineError> {
+    let auth_path = profile_dir.join(AUTH_FILE);
+    let seeded = seed_credentials(&auth_path).await?;
+    // The query body runs in its own task: a caller's future dropped
+    // mid-query must not skip the reap, the token-refresh copy-back, or
+    // the home removal, so cancellation merely stops waiting for it.
+    tokio::spawn(run_app_server_query(
+        bin.to_owned(),
+        auth_path,
+        seeded,
+        method,
+        params,
+    ))
+    .await
+    .map_err(|_| failed("app-server query task panicked"))?
+}
+
+/// The profile's credential artifact, read to seed a disposable home.
+async fn seed_credentials(auth_path: &Path) -> Result<Vec<u8>, EngineError> {
+    match tokio::fs::read(auth_path).await {
+        Ok(bytes) => Ok(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(failed(format!(
+            "no credentials at {}; log the profile in first",
+            auth_path.display()
+        ))),
+        Err(_) => Err(failed(format!("cannot read {}", auth_path.display()))),
+    }
+}
+
+/// The query body behind [`app_server_query`]: disposable home, spawn,
+/// drive, reap, copy-back, removal.
+async fn run_app_server_query(
+    bin: PathBuf,
+    auth_path: PathBuf,
+    seeded: Vec<u8>,
+    method: &'static str,
+    params: Value,
+) -> Result<Value, EngineError> {
+    let home = QueryHome::create(&seeded).await?;
+    let result = spawn_and_drive(&bin, home.dir(), method, params).await;
+    copy_back_artifact(&home.dir().join(AUTH_FILE), &auth_path, Some(&seeded)).await;
+    home.remove().await;
+    result
+}
+
+/// Refreshes the profile's models cache through one `model/list` query
+/// in a disposable home; the fetch writes the cache there, and its
+/// bytes are the answer. The home's cache copies back into the profile
+/// like a token refresh. The `model/list` response itself carries no
+/// window fields.
+async fn refresh_models_cache(bin: &Path, profile_dir: &Path) -> Result<Vec<u8>, EngineError> {
+    let auth_path = profile_dir.join(AUTH_FILE);
+    let seeded = seed_credentials(&auth_path).await?;
+    let cache_path = profile_dir.join(MODELS_CACHE_FILE);
+    let cache_seed = tokio::fs::read(&cache_path).await.ok();
+    // Its own task for the same reason as `app_server_query`'s body.
+    tokio::spawn(run_models_cache_refresh(
+        bin.to_owned(),
+        auth_path,
+        seeded,
+        cache_path,
+        cache_seed,
+    ))
+    .await
+    .map_err(|_| failed("app-server query task panicked"))?
+}
+
+/// The refresh body behind [`refresh_models_cache`].
+async fn run_models_cache_refresh(
+    bin: PathBuf,
+    auth_path: PathBuf,
+    seeded: Vec<u8>,
+    cache_path: PathBuf,
+    cache_seed: Option<Vec<u8>>,
+) -> Result<Vec<u8>, EngineError> {
+    let home = QueryHome::create(&seeded).await?;
+    let result = spawn_and_drive(&bin, home.dir(), "model/list", json!({})).await;
+    copy_back_artifact(&home.dir().join(AUTH_FILE), &auth_path, Some(&seeded)).await;
+    let home_cache = home.dir().join(MODELS_CACHE_FILE);
+    copy_back_artifact(&home_cache, &cache_path, cache_seed.as_deref()).await;
+    let cache = tokio::fs::read(&home_cache).await;
+    home.remove().await;
+    result?;
+    cache.map_err(|_| failed("model/list left no models cache"))
+}
+
+/// One app-server process in `home`, driven through a single `method`
+/// request under the query bound and reaped.
+async fn spawn_and_drive(
+    bin: &Path,
+    home: &Path,
+    method: &'static str,
+    params: Value,
+) -> Result<Value, EngineError> {
+    let mut command = tokio::process::Command::new(bin);
+    for var in QUERY_ENV_STRIP {
+        command.env_remove(var);
+    }
+    let mut child = command
+        .arg("app-server")
+        .env("CODEX_HOME", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| failed(format!("cannot spawn codex app-server: {e}")))?;
+    // A timed-out drive drops its stdin handle; the EOF still reaches
+    // the server, so the reap below stays short on every path.
+    let result =
+        match tokio::time::timeout(QUERY_TIMEOUT, drive_query(&mut child, method, params)).await {
+            Ok(result) => result,
+            Err(_) => Err(failed(format!("{method} query timed out"))),
+        };
+    if tokio::time::timeout(QUERY_EXIT_GRACE, child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+    result
+}
+
+/// The usable input window for `model` from a models-cache payload:
+/// floor(`context_window` x `effective_context_window_percent` / 100).
+/// `max_context_window` diverges from the live input budget and is
+/// never read. `None` when the payload or the model's entry does not
+/// carry the figure.
+fn cache_usable_window(bytes: &[u8], model: &str) -> Option<u64> {
+    let cache: Value = serde_json::from_slice(bytes).ok()?;
+    let entry = cache
+        .get("models")?
+        .as_array()?
+        .iter()
+        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(model))?;
+    let window = entry.get("context_window").and_then(Value::as_u64)?;
+    let percent = entry
+        .get("effective_context_window_percent")
+        .and_then(Value::as_f64)?;
+    scale_window(window, percent)
+}
+
+/// floor(`window` x `percent` / 100), refusing figures that do not
+/// describe a window.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "token counts fit f64's integer range and out-of-range results are refused"
+)]
+fn scale_window(window: u64, percent: f64) -> Option<u64> {
+    let scaled = (window as f64 * percent / 100.0).floor();
+    if !scaled.is_finite() || scaled <= 0.0 || scaled >= u64::MAX as f64 {
+        return None;
+    }
+    Some(scaled as u64)
+}
+
+/// The disposable `CODEX_HOME` one app-server query runs in: an
+/// owner-only temp directory holding a mode-0600 copy of the profile's
+/// credential artifact. The graceful path removes it through
+/// [`QueryHome::remove`]; a future dropped mid-flight is caught by
+/// `Drop`.
+struct QueryHome {
+    dir: PathBuf,
+    removed: bool,
+}
+
+impl QueryHome {
+    async fn create(auth: &[u8]) -> Result<Self, EngineError> {
+        let dir = std::env::temp_dir().join(format!("ctx-query-{}", uuid_v4()));
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(|e| failed(format!("cannot create {}: {e}", dir.display())))?;
+        // The guard exists before the credential copy, so every failure
+        // below still removes the directory.
+        let home = Self {
+            dir,
+            removed: false,
+        };
+        tokio::fs::set_permissions(&home.dir, std::fs::Permissions::from_mode(0o700))
+            .await
+            .map_err(|_| failed(format!("cannot restrict {}", home.dir.display())))?;
+        let path = home.dir.join(AUTH_FILE);
+        tokio::fs::write(&path, auth)
+            .await
+            .map_err(|_| failed(format!("cannot write {}", path.display())))?;
+        tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .await
+            .map_err(|_| failed(format!("cannot restrict {}", path.display())))?;
+        Ok(home)
+    }
+
+    fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    async fn remove(mut self) {
+        self.removed = true;
+        let _ = tokio::fs::remove_dir_all(&self.dir).await;
+    }
+}
+
+impl Drop for QueryHome {
+    fn drop(&mut self) {
+        // Synchronous so it survives task abort; the dir holds only the
+        // credential copy and whatever state the server minted.
+        if !self.removed {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+/// Preserves an artifact a query rewrote in its disposable home: when
+/// the home's copy differs from the seed and the profile still holds
+/// the seeded bytes (`None` seed: no file at all), the refreshed
+/// artifact replaces it, written adjacent with mode 0600 and renamed
+/// into place. A profile rewritten meanwhile (a turn's own refresh)
+/// wins and the copy is discarded, as is a copy that is not intact
+/// JSON - a server killed mid-write must never publish a truncated
+/// file. The contents are never retained, logged, or quoted.
+async fn copy_back_artifact(refreshed: &Path, profile_file: &Path, seeded: Option<&[u8]>) {
+    let Ok(bytes) = tokio::fs::read(refreshed).await else {
+        return;
+    };
+    if seeded == Some(bytes.as_slice())
+        || serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_err()
+    {
+        return;
+    }
+    let unchanged = match (tokio::fs::read(profile_file).await, seeded) {
+        (Ok(current), Some(seed)) => current == seed,
+        (Err(e), None) => e.kind() == std::io::ErrorKind::NotFound,
+        _ => false,
+    };
+    if !unchanged {
+        return;
+    }
+    // The profile dir is sandbox-writable; the guarded replace stages
+    // exclusively, never writes through a planted entry, and hands the
+    // artifact to the sandbox user - whose non-root engine must be able
+    // to read what it lands as - through the open fd.
+    let staged = {
+        let dest = profile_file.to_owned();
+        tokio::task::spawn_blocking(move || {
+            hostwrite::write_replacing_granted(&dest, &bytes, Some(0o600))
+        })
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::other("staging task failed")))
+    };
+    if let Err(e) = staged {
+        tracing::warn!(
+            profile = %profile_file.display(),
+            error = %e,
+            "an app-server query's refreshed artifact could not be preserved"
+        );
+    }
+}
+
+/// Drives one query on a spawned app-server: writes the handshake and
+/// the `method` frame, scans stdout for the matching response, and
+/// returns its result payload. Returning drops the stdin handle, which
+/// is the server's shutdown signal.
+async fn drive_query(
+    child: &mut tokio::process::Child,
+    method: &'static str,
+    params: Value,
+) -> Result<Value, EngineError> {
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| failed("codex app-server stdin unavailable"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| failed("codex app-server stdout unavailable"))?;
+    let frames = format!(
+        "{}\n{}\n{}\n",
+        frame(
+            Some(INIT_ID),
+            "initialize",
+            Some(json!({"clientInfo": {"name": "ctx", "version": env!("CARGO_PKG_VERSION")}})),
+        ),
+        frame(None, "initialized", None),
+        frame(Some(QUERY_REQ_ID), method, Some(params)),
+    );
+    // A server that exits without reading stdin breaks the pipe before
+    // the write lands; the stdout scan below still classifies that end
+    // accurately, so only other write errors are fatal here.
+    if let Err(e) = stdin.write_all(frames.as_bytes()).await
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(failed(format!("codex app-server stdin failed: {e}")));
+    }
+    let mut lines = BufReader::new(stdout).lines();
+    while let Some(line) = lines
+        .next_line()
+        .await
+        .map_err(|e| failed(format!("codex app-server read failed: {e}")))?
+    {
+        let Ok(Value::Object(record)) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        // Notifications and server-initiated requests carry a method;
+        // only ctx's own responses matter here.
+        if record.contains_key("method") {
+            continue;
+        }
+        let message = |record: &Map<String, Value>| {
+            record
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .map_or_else(|| "unnamed error".to_owned(), decode_error_message)
+        };
+        match record.get("id").and_then(Value::as_u64) {
+            Some(INIT_ID) if record.contains_key("error") => {
+                return Err(failed(format!(
+                    "codex app-server initialize failed: {}",
+                    message(&record)
+                )));
+            }
+            Some(QUERY_REQ_ID) => {
+                if record.contains_key("error") {
+                    return Err(failed(format!("{method} failed: {}", message(&record))));
+                }
+                return record
+                    .get("result")
+                    .cloned()
+                    .ok_or_else(|| failed(format!("{method} response carried no result")));
+            }
+            _ => {}
+        }
+    }
+    Err(failed(format!(
+        "codex app-server ended before answering {method}"
+    )))
+}
+
+/// Lists the account's models over `model/list`, following the
+/// endpoint's cursor pagination until `nextCursor` clears. Each page is
+/// one app-server query. The default listing already excludes hidden
+/// entries; ones that arrive anyway are dropped. Uncached: callers
+/// fetch on demand.
+async fn fetch_models(bin: &Path, profile_dir: &Path) -> Result<Vec<ModelInfo>, EngineError> {
+    let mut models = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut cursor: Option<String> = None;
+    for page_index in 1..=MODELS_MAX_PAGES {
+        let mut params = Map::new();
+        if let Some(cursor) = &cursor {
+            params.insert("cursor".to_owned(), json!(cursor));
+        }
+        let result =
+            app_server_query(bin, profile_dir, "model/list", Value::Object(params)).await?;
+        let page: ModelsPage = serde_json::from_value(result)
+            .map_err(|_| failed("model/list response is not the expected json"))?;
+        // Pages are deduplicated by id, so a server that repeats entries
+        // across pages cannot repeat them in the catalog.
+        for entry in page.data {
+            if !entry.hidden && seen.insert(entry.id.clone()) {
+                models.push(ModelInfo {
+                    id: entry.id,
+                    display_name: entry.display_name,
+                });
+            }
+        }
+        // A repeated cursor cannot be followed; return what arrived.
+        match page.next_cursor {
+            Some(next) if cursor.as_deref() != Some(next.as_str()) => {
+                if page_index == MODELS_MAX_PAGES {
+                    tracing::warn!(
+                        pages = MODELS_MAX_PAGES,
+                        "model listing hit the page cap with more reported; the catalog is truncated"
+                    );
+                    break;
+                }
+                cursor = Some(next);
+            }
+            _ => break,
+        }
+    }
+    Ok(models)
+}
+
+/// One page of the `model/list` result, reduced to the fields the
+/// listing walks; the payload carries much more per model.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelsPage {
+    data: Vec<ModelEntry>,
+    #[serde(default)]
+    next_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelEntry {
+    id: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    hidden: bool,
+}
+
+/// Which codex login command a flow runs.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginMethod {
+    /// `codex login --device-auth`: the CLI prints a verification URL
+    /// and one-time code, then polls until the browser approval.
+    DeviceAuth,
+    /// `codex login --with-api-key`: the key is fed over stdin.
+    ApiKey,
+}
+
+/// Runs one login flow end to end on the shared scaffold: the
+/// disposable sandbox is scoped to the OpenAI auth domains and runs the
+/// chosen `codex login` variant.
+#[doc(hidden)]
+pub async fn run_login_flow(
+    env: &LoginEnv,
+    method: LoginMethod,
+    binary_dir: &Path,
+    profile_dir: &Path,
+    events: &LoginSink,
+    input: &mut LoginInputs,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, EngineError> {
+    run_login_scaffold(
+        env,
+        "codex",
+        "/ctx/profile/codex",
+        &AUTH_DOMAINS,
+        binary_dir,
+        profile_dir,
+        async |id| login_exec(env, id, method, profile_dir, events, input, cancel).await,
+    )
+    .await
+}
+
+/// Runs the login process and judges its end: exit 0 with the
+/// credential file present is success, anything else fails with the
+/// last key-free output line as detail.
+async fn login_exec(
+    env: &LoginEnv,
+    id: &SandboxId,
+    method: LoginMethod,
+    profile_dir: &Path,
+    events: &LoginSink,
+    input: &mut LoginInputs,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, EngineError> {
+    // Device-auth is one-way: nothing is ever typed back, so its stdin
+    // stays closed. Only the API-key exec keeps stdin open for the key.
+    let (flag, interactive) = match method {
+        LoginMethod::DeviceAuth => ("--device-auth", false),
+        LoginMethod::ApiKey => ("--with-api-key", true),
+    };
+    let spec = ExecSpec::Sandbox {
+        argv: [BIN, "login", flag].map(str::to_owned).to_vec(),
+        env: codex_env(),
+        cwd: None,
+        stdin: None,
+        interactive,
+        tty: false,
+    };
+    let mut handle = env
+        .driver
+        .exec(id, &spec)
+        .await
+        .map_err(|e| failed(error_chain(&e)))?;
+    let outcome = match method {
+        LoginMethod::DeviceAuth => drive_device_auth(handle.as_mut(), events, cancel).await,
+        LoginMethod::ApiKey => drive_api_key(handle.as_mut(), events, input, cancel).await,
+    }
+    .map_err(|e| failed(error_chain(&e)))?;
+    let Some(code) = outcome.exit else {
+        handle.kill().await;
+        return Err(failed("login cancelled"));
+    };
+    let authenticated = tokio::fs::try_exists(profile_dir.join(AUTH_FILE))
+        .await
+        .unwrap_or(false);
+    if code == 0 && authenticated {
+        return Ok(None);
+    }
+    let mut message = format!("codex login failed (exit {code})");
+    if let Some(line) = outcome.last_line {
+        let _ = write!(message, ": {line}");
+    }
+    Err(failed(message))
+}
+
+/// Drives the device-auth output stream: harvests the verification URL
+/// and one-time code from the ANSI-colored banner, emits one prompt
+/// once both are known, and waits for process EOF - the CLI polls
+/// silently until the browser approval, and nothing is typed back.
+async fn drive_device_auth(
+    handle: &mut dyn ExecHandle,
+    events: &LoginSink,
+    cancel: &CancellationToken,
+) -> Result<LoginIoOutcome, SandboxError> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut last_line = None;
+    let mut url: Option<String> = None;
+    let mut user_code: Option<String> = None;
+    let mut prompted = false;
+    loop {
+        let chunk = tokio::select! {
+            () = cancel.cancelled() => {
+                return Ok(LoginIoOutcome {
+                    exit: None,
+                    last_line,
+                });
+            }
+            chunk = handle.next_chunk() => chunk?,
+        };
+        let Some(chunk) = chunk else {
+            let exit = handle.wait().await?;
+            return Ok(LoginIoOutcome {
+                exit: Some(exit),
+                last_line,
+            });
+        };
+        buf.extend_from_slice(&chunk.bytes);
+        for line in drain_lines(&mut buf) {
+            if url.is_none() {
+                url = verification_url(&line);
+            }
+            if user_code.is_none() {
+                user_code = device_code(&line);
+            }
+            if !prompted && let (Some(url), Some(code)) = (url.as_deref(), user_code.as_deref()) {
+                events
+                    .prompt(LoginPromptDetail {
+                        url: Some(url.to_owned()),
+                        user_code: Some(code.to_owned()),
+                        instructions: DEVICE_INSTRUCTIONS.to_owned(),
+                    })
+                    .await;
+                prompted = true;
+            }
+            if !line.is_empty() {
+                last_line = Some(line);
+            }
+        }
+    }
+}
+
+/// Drives the API-key login: prompts for the key, writes the one pasted
+/// value to the process's stdin, and waits for process EOF. The key
+/// never appears in the reported line.
+async fn drive_api_key(
+    handle: &mut dyn ExecHandle,
+    events: &LoginSink,
+    input: &mut LoginInputs,
+    cancel: &CancellationToken,
+) -> Result<LoginIoOutcome, SandboxError> {
+    events
+        .prompt(LoginPromptDetail {
+            url: None,
+            user_code: None,
+            instructions: API_KEY_INSTRUCTIONS.to_owned(),
+        })
+        .await;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut last_line = None;
+    let mut submitted: Option<String> = None;
+    loop {
+        let step = tokio::select! {
+            () = cancel.cancelled() => IoStep::Cancelled,
+            value = input.recv(), if submitted.is_none() => IoStep::Input(value),
+            chunk = handle.next_chunk() => IoStep::Chunk(chunk?),
+        };
+        match step {
+            // A closed input feed means the caller is gone; that is a
+            // cancellation in all but name.
+            IoStep::Cancelled | IoStep::Input(None) => {
+                return Ok(LoginIoOutcome {
+                    exit: None,
+                    last_line,
+                });
+            }
+            IoStep::Input(Some(key)) => {
+                handle.write_stdin(format!("{key}\n").as_bytes()).await?;
+                submitted = Some(key);
+            }
+            IoStep::Chunk(None) => {
+                let exit = handle.wait().await?;
+                return Ok(LoginIoOutcome {
+                    exit: Some(exit),
+                    last_line,
+                });
+            }
+            IoStep::Chunk(Some(chunk)) => {
+                buf.extend_from_slice(&chunk.bytes);
+                for line in drain_lines(&mut buf) {
+                    if !line.is_empty()
+                        && submitted
+                            .as_deref()
+                            .is_none_or(|key| !line_echoes_value(&line, key))
+                    {
+                        last_line = Some(line);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Splits complete lines off an exec output buffer, ANSI-stripped and
+/// trimmed.
+fn drain_lines(buf: &mut Vec<u8>) -> Vec<String> {
+    let mut lines = Vec::new();
+    while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+        let line: Vec<u8> = buf.drain(..=pos).collect();
+        let line = String::from_utf8_lossy(&line);
+        let line = strip_ansi(line.trim());
+        lines.push(line.trim().to_owned());
+    }
+    lines
+}
+
+/// The verification URL on one banner line: the first `https://` token.
+fn verification_url(line: &str) -> Option<String> {
+    let at = line.find("https://")?;
+    let url = line[at..].split_whitespace().next()?;
+    Some(url.trim_end_matches(['.', ',', ')']).to_owned())
+}
+
+/// The one-time code on one banner line: the first `XXXX-XXXXX` token.
+fn device_code(line: &str) -> Option<String> {
+    line.split_whitespace()
+        .map(|token| token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-'))
+        .find(|token| is_device_code(token))
+        .map(str::to_owned)
+}
+
+/// Whether a token has the `XXXX-XXXXX` device-code shape: uppercase
+/// alphanumerics around one dash.
+fn is_device_code(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() == 10
+        && bytes.iter().enumerate().all(|(i, b)| match i {
+            4 => *b == b'-',
+            _ => b.is_ascii_uppercase() || b.is_ascii_digit(),
+        })
+}
+
+/// The credential fields of `auth.json`, and nothing else.
+#[derive(Deserialize)]
+struct AuthFile {
+    /// Present for API-key auth; its value is never read beyond an
+    /// emptiness test.
+    #[serde(rename = "OPENAI_API_KEY")]
+    openai_api_key: Option<String>,
+    /// Present for `ChatGPT` auth.
+    tokens: Option<AuthTokens>,
+}
+
+#[derive(Deserialize)]
+struct AuthTokens {
+    /// A JWT; only its `exp` claim is decoded, without verification.
+    id_token: Option<String>,
+    /// Present when the tokens can be renewed in place; its value is
+    /// never read, only tested for presence.
+    refresh_token: Option<String>,
+}
+
+/// The `exp` claim of a JWT payload, as unix seconds. The signature is
+/// not verified: the claim is an expiry signal for status reporting,
+/// not an authentication decision.
+fn jwt_expiry_secs(token: &str) -> Option<i64> {
+    jwt_claims(token)?.get("exp")?.as_i64()
+}
+
+/// The claim object carrying the account's `ChatGPT` plan and
+/// subscription instants, keyed by the provider's namespaced name.
+const CHATGPT_AUTH_CLAIM: &str = "https://api.openai.com/auth";
+
+/// The identity claims of a JWT payload: `email` at the root, plan and
+/// subscription instants under the [`CHATGPT_AUTH_CLAIM`] object.
+/// Display-only, decoded without verification like the expiry. Only
+/// these fields leave here; the token and the rest of the payload are
+/// dropped, never logged.
+fn jwt_account(token: &str) -> AccountInfo {
+    let Some(claims) = jwt_claims(token) else {
+        return AccountInfo::default();
+    };
+    let auth = claims.get(CHATGPT_AUTH_CLAIM);
+    let field = |object: Option<&Value>, key: &str| {
+        object?
+            .get(key)?
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    AccountInfo {
+        email: field(Some(&claims), "email"),
+        plan: field(auth, "chatgpt_plan_type"),
+        paid_until: field(auth, "chatgpt_subscription_active_until"),
+        subscribed_since: field(auth, "chatgpt_subscription_active_start"),
+    }
+}
+
+/// The decoded claims of a JWT payload; `None` on any malformed segment.
+fn jwt_claims(token: &str) -> Option<Value> {
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64url_decode(payload)?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Decodes base64url, the JWT segment encoding; padding is tolerated.
+fn base64url_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits = 0u32;
+    for c in s.bytes() {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            b'=' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            let [byte, ..] = ((buf >> bits) & 0xff).to_le_bytes();
+            out.push(byte);
+        }
+    }
+    Some(out)
+}
+
+fn now_unix_secs() -> i64 {
+    let since_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(since_epoch.as_secs()).unwrap_or(i64::MAX)
+}
+
+/// The codex `--json` stream normalizer; one per turn.
+///
+/// Items arrive as `item.started`/`item.completed` envelopes, with
+/// `item.updated` tolerated as a started refresh. Agent messages and
+/// reasoning surface once, from the completed item; command executions,
+/// file changes, and web searches map onto normalized tool events, a
+/// completed item backfilling the started event when the stream never
+/// announced one. `turn.completed` ends the turn with its usage;
+/// `turn.failed` and top-level `error` events end it failed. Codex
+/// reports an interrupt by silently truncating the stream, so once
+/// `turn.started` has been seen, a stream that ends without a terminal
+/// event classifies interrupted rather than engine death.
+#[derive(Debug, Default)]
+pub struct CodexParser {
+    outcome: TurnOutcome,
+    /// Tool calls already announced, by call id.
+    tools_started: Vec<String>,
+    /// The last fatal error message logged, so a `turn.failed` restating
+    /// the top-level `error` does not log twice.
+    fatal_logged: Option<String>,
+}
+
+/// Which item envelope a line carried; `item.updated` reads as a
+/// started refresh.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ItemPhase {
+    Started,
+    Completed,
+}
+
+impl TurnParser for CodexParser {
+    fn feed_line(&mut self, line: &str) -> Vec<Event> {
+        let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line) else {
+            return vec![degraded(line)];
+        };
+        match record.get("type").and_then(Value::as_str) {
+            Some("thread.started") => {
+                // The thread id is the engine session; a resume re-emits
+                // the same id, so every occurrence is harvested.
+                if let Some(id) = record
+                    .get("thread_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    self.outcome.engine_session = Some(id.to_owned());
+                }
+                Vec::new()
+            }
+            Some("turn.started") => {
+                if self.outcome.end.is_none() {
+                    self.outcome.end = Some(TurnEnd::Interrupted);
+                }
+                Vec::new()
+            }
+            Some("turn.completed") => {
+                self.outcome.usage =
+                    record
+                        .get("usage")
+                        .and_then(Value::as_object)
+                        .map(|usage| TurnUsage {
+                            input_tokens: usage
+                                .get("input_tokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                            output_tokens: usage
+                                .get("output_tokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                            cost_usd: None,
+                        });
+                self.outcome.end = Some(TurnEnd::Completed);
+                Vec::new()
+            }
+            Some("turn.failed") => {
+                let message = record
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .map(decode_error_message);
+                self.fail(message)
+            }
+            Some("error") => {
+                let message = record
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(decode_error_message);
+                self.fail(message)
+            }
+            Some("item.started" | "item.updated") => {
+                match record.get("item").and_then(Value::as_object) {
+                    Some(item) => self.on_item(item, line, ItemPhase::Started),
+                    None => vec![degraded(line)],
+                }
+            }
+            Some("item.completed") => match record.get("item").and_then(Value::as_object) {
+                Some(item) => self.on_item(item, line, ItemPhase::Completed),
+                None => vec![degraded(line)],
+            },
+            _ => vec![degraded(line)],
+        }
+    }
+
+    fn feed_stderr_line(&mut self, line: &str) -> Vec<Event> {
+        // The lost-thread failure of a `codex exec resume` rides stderr,
+        // not the JSON stream: `Error: thread/resume: thread/resume
+        // failed: no rollout found for thread id <id> (code -32600)`,
+        // then exit 1 with no terminal stdout event.
+        if is_lost_session(&strip_ansi(line)) {
+            self.outcome.lost_session = true;
+        }
+        stderr_event(line).into_iter().collect()
+    }
+
+    fn engine_session(&self) -> Option<String> {
+        self.outcome.engine_session.clone()
+    }
+
+    fn finish(self: Box<Self>) -> TurnOutcome {
+        self.outcome
+    }
+}
+
+impl CodexParser {
+    /// Ends the turn failed on an engine-reported error: logs the decoded
+    /// message once across the `error`/`turn.failed` pair, and flags a
+    /// failure whose text names a lost engine session.
+    fn fail(&mut self, message: Option<String>) -> Vec<Event> {
+        self.outcome.end = Some(TurnEnd::Failed);
+        let Some(message) = message else {
+            return Vec::new();
+        };
+        if is_lost_session(&message) {
+            self.outcome.lost_session = true;
+        }
+        if self.fatal_logged.as_deref() == Some(message.as_str()) {
+            return Vec::new();
+        }
+        let event = Event::Log(Log {
+            level: "error".to_owned(),
+            message: format!("codex turn failed: {message}"),
+        });
+        self.fatal_logged = Some(message);
+        vec![event]
+    }
+
+    fn on_item(&mut self, item: &Map<String, Value>, line: &str, phase: ItemPhase) -> Vec<Event> {
+        let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+        match item.get("type").and_then(Value::as_str) {
+            Some("agent_message") => {
+                if phase == ItemPhase::Started {
+                    return Vec::new();
+                }
+                let text = item.get("text").and_then(Value::as_str).unwrap_or("");
+                if text.is_empty() {
+                    return Vec::new();
+                }
+                self.outcome.final_text = Some(text.to_owned());
+                vec![Event::AgentText(AgentText {
+                    agent_id: String::new(),
+                    text: text.to_owned(),
+                    r#final: Some(true),
+                })]
+            }
+            Some("reasoning") => {
+                if phase == ItemPhase::Started {
+                    return Vec::new();
+                }
+                let summary = item
+                    .get("text")
+                    .or_else(|| item.get("summary"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if summary.is_empty() {
+                    return Vec::new();
+                }
+                vec![Event::AgentReasoning(AgentReasoning {
+                    agent_id: String::new(),
+                    summary: summary.to_owned(),
+                })]
+            }
+            Some("command_execution") => {
+                let mut events = self.start_tool(
+                    id,
+                    "bash",
+                    json!({"command": item.get("command").cloned().unwrap_or(Value::Null)}),
+                );
+                if phase == ItemPhase::Completed && !id.is_empty() {
+                    events.push(Event::ToolFinished(ToolFinished {
+                        call_id: id.to_owned(),
+                        ok: item.get("exit_code").and_then(Value::as_i64) == Some(0),
+                        result: Some(json!({
+                            "aggregated_output":
+                                item.get("aggregated_output").cloned().unwrap_or(Value::Null),
+                            "exit_code": item.get("exit_code").cloned().unwrap_or(Value::Null),
+                        })),
+                        error: None,
+                    }));
+                }
+                events
+            }
+            Some("file_change") => self.on_file_change(item, id, phase),
+            Some("web_search") => {
+                let query = item.get("query").cloned().unwrap_or(Value::Null);
+                let action = item.get("action").cloned().unwrap_or(Value::Null);
+                let mut events =
+                    self.start_tool(id, "web_search", json!({"query": query, "action": action}));
+                if phase == ItemPhase::Completed && !id.is_empty() {
+                    events.push(Event::ToolFinished(ToolFinished {
+                        call_id: id.to_owned(),
+                        ok: true,
+                        result: Some(json!({"query": query, "action": action})),
+                        error: None,
+                    }));
+                }
+                events
+            }
+            // The model viewing an image from the workspace.
+            Some("image_view") => {
+                let path = item.get("path").cloned().unwrap_or(Value::Null);
+                let mut events = self.start_tool(id, "image_view", json!({"path": path}));
+                if phase == ItemPhase::Completed && !id.is_empty() {
+                    events.push(Event::ToolFinished(ToolFinished {
+                        call_id: id.to_owned(),
+                        ok: true,
+                        result: Some(json!({"path": path})),
+                        error: None,
+                    }));
+                }
+                events
+            }
+            // A non-fatal engine complaint riding the item stream; the
+            // fatal form is the top-level `error` event.
+            Some("error") => {
+                if phase == ItemPhase::Started {
+                    return Vec::new();
+                }
+                let message = item.get("message").and_then(Value::as_str).unwrap_or("");
+                if message.is_empty() {
+                    return Vec::new();
+                }
+                vec![Event::Log(Log {
+                    level: "warn".to_owned(),
+                    message: format!("codex: {message}"),
+                })]
+            }
+            _ => vec![degraded(line)],
+        }
+    }
+
+    /// One edit event per changed path, in the claude edit shape
+    /// (`file_path` in args), so the lock observer sees every write.
+    fn on_file_change(
+        &mut self,
+        item: &Map<String, Value>,
+        id: &str,
+        phase: ItemPhase,
+    ) -> Vec<Event> {
+        // The base id keys every call id: an id-less item cannot mint
+        // matchable ones, `:idx` variants included, so it emits nothing.
+        if id.is_empty() {
+            return Vec::new();
+        }
+        let changes = item.get("changes").and_then(Value::as_array);
+        let status = item.get("status").and_then(Value::as_str);
+        let mut events = Vec::new();
+        for (idx, change) in changes.into_iter().flatten().enumerate() {
+            let call_id = if idx == 0 {
+                id.to_owned()
+            } else {
+                format!("{id}:{idx}")
+            };
+            let path = change.get("path").cloned().unwrap_or(Value::Null);
+            let kind = change.get("kind").cloned().unwrap_or(Value::Null);
+            events.extend(self.start_tool(
+                &call_id,
+                "edit",
+                json!({"file_path": path, "kind": kind}),
+            ));
+            if phase == ItemPhase::Completed {
+                events.push(Event::ToolFinished(ToolFinished {
+                    call_id,
+                    ok: status != Some("failed"),
+                    result: Some(json!({
+                        "file_path": path,
+                        "kind": kind,
+                        "status": status,
+                    })),
+                    error: None,
+                }));
+            }
+        }
+        events
+    }
+
+    /// Announces one tool call, once: a repeat of an already-started call
+    /// id yields nothing, and a completed item whose start the stream
+    /// never carried is backfilled here.
+    fn start_tool(&mut self, call_id: &str, tool: &str, args: Value) -> Vec<Event> {
+        if call_id.is_empty() || self.tools_started.iter().any(|seen| seen == call_id) {
+            return Vec::new();
+        }
+        self.tools_started.push(call_id.to_owned());
+        vec![Event::ToolStarted(ToolStarted {
+            agent_id: String::new(),
+            call_id: call_id.to_owned(),
+            tool: tool.to_owned(),
+            args,
+        })]
+    }
+}
+
+/// The `codex app-server` drive for one watched turn: a stateful
+/// JSON-RPC client and stream normalizer in one, since steering needs
+/// the thread and turn ids only the stream carries.
+///
+/// The exec pipelines `initialize`, `initialized`, and the thread
+/// request on stdin; this parser answers the thread response with
+/// `turn/start`, maps the notification stream onto the same normalized
+/// events the exec path yields (items translate to the exec shapes and
+/// ride the shared mapper), feeds occupancy and the runtime model
+/// window from `thread/tokenUsage/updated`, and delivers ladder steps
+/// as `turn/steer` and the backstop as `turn/interrupt`. `turn/completed`
+/// is the terminal signal; the server never exits on its own, so the
+/// parser then reports the turn over and the caller closes stdin.
+pub struct CodexAppServerParser {
+    /// The shared exec-path normalizer: item mapping, stderr
+    /// classification, and the turn outcome live here.
+    exec: CodexParser,
+    prompt: String,
+    model: String,
+    effort: Option<String>,
+    /// The active turn id, from the `turn/start` response.
+    turn: Option<String>,
+    /// Frames awaiting a stdin write, drained via `take_stdin`.
+    pending_stdin: Vec<String>,
+    occupancy: Option<u64>,
+    window: Option<u64>,
+    /// The latest request's token usage (input, output), reported as the
+    /// turn's usage at its end.
+    last_usage: Option<(u64, u64)>,
+    steered: u64,
+    over: bool,
+}
+
+impl CodexAppServerParser {
+    /// The drive for one watched turn.
+    pub fn new(t: &TurnSpec) -> Self {
+        Self {
+            exec: CodexParser::default(),
+            prompt: effective_prompt(t),
+            model: t.model.clone(),
+            effort: t.effort.clone(),
+            turn: None,
+            pending_stdin: Vec::new(),
+            occupancy: None,
+            window: None,
+            last_usage: None,
+            steered: 0,
+            over: false,
+        }
+    }
+
+    /// Ends the turn failed and over: the server stays up after an
+    /// error, so the caller must still shut it down.
+    fn fatal(&mut self, message: Option<String>) -> Vec<Event> {
+        self.over = true;
+        self.exec.fail(message)
+    }
+
+    /// One JSON-RPC response, matched to the request ctx wrote by its
+    /// deterministic id.
+    fn on_response(&mut self, id: u64, record: &Map<String, Value>, line: &str) -> Vec<Event> {
+        if let Some(error) = record.get("error") {
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .map(decode_error_message);
+            return match id {
+                // A failed steer leaves the step unacknowledged; the
+                // turn-end fallback injects it.
+                id if id > STEER_ID_BASE => Vec::new(),
+                // The engine refused the backstop's interrupt (a stale
+                // turn id, say), but the decision stands: the turn
+                // reports interrupted and over, so the caller shuts the
+                // server down instead of letting the turn burn on.
+                INTERRUPT_REQ_ID => {
+                    self.over = true;
+                    self.exec.outcome.end = Some(TurnEnd::Interrupted);
+                    vec![Event::Log(Log {
+                        level: "warn".to_owned(),
+                        message: format!(
+                            "codex turn/interrupt failed: {}; ending the turn",
+                            message.unwrap_or_default()
+                        ),
+                    })]
+                }
+                // Handshake, thread, and turn/start failures end the
+                // turn; a lost thread on resume rides the same text
+                // classifier as the exec path.
+                _ => self.fatal(message),
+            };
+        }
+        let result = record.get("result");
+        match id {
+            INIT_ID | INTERRUPT_REQ_ID => Vec::new(),
+            THREAD_REQ_ID => {
+                let Some(thread) = result
+                    .and_then(|r| r.get("thread"))
+                    .and_then(|t| t.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.is_empty())
+                else {
+                    return self.fatal(Some("thread response carried no id".to_owned()));
+                };
+                self.exec.outcome.engine_session = Some(thread.to_owned());
+                let mut params = Map::new();
+                params.insert("threadId".to_owned(), json!(thread));
+                params.insert(
+                    "input".to_owned(),
+                    json!([{"type": "text", "text": self.prompt}]),
+                );
+                params.insert("model".to_owned(), json!(self.model));
+                if let Some(effort) = &self.effort {
+                    params.insert("effort".to_owned(), json!(effort));
+                }
+                self.pending_stdin.push(frame(
+                    Some(TURN_REQ_ID),
+                    "turn/start",
+                    Some(Value::Object(params)),
+                ));
+                Vec::new()
+            }
+            TURN_REQ_ID => {
+                if let Some(turn) = result
+                    .and_then(|r| r.get("turn"))
+                    .and_then(|t| t.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    self.turn = Some(turn.to_owned());
+                }
+                Vec::new()
+            }
+            id if id > STEER_ID_BASE => {
+                self.steered = self.steered.max(id - STEER_ID_BASE);
+                Vec::new()
+            }
+            _ => vec![degraded(line)],
+        }
+    }
+
+    /// One server notification.
+    fn on_notification(
+        &mut self,
+        method: &str,
+        params: Option<&Map<String, Value>>,
+        line: &str,
+    ) -> Vec<Event> {
+        match method {
+            "thread/started" => {
+                if let Some(id) = params
+                    .and_then(|p| p.get("thread"))
+                    .and_then(|t| t.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    self.exec.outcome.engine_session = Some(id.to_owned());
+                }
+                Vec::new()
+            }
+            "turn/started" => {
+                if let Some(turn) = params
+                    .and_then(|p| p.get("turn"))
+                    .and_then(|t| t.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    self.turn = Some(turn.to_owned());
+                }
+                Vec::new()
+            }
+            "item/started" | "item/updated" => self.on_app_item(params, line, ItemPhase::Started),
+            "item/completed" => self.on_app_item(params, line, ItemPhase::Completed),
+            "item/agentMessage/delta" => {
+                let delta = params
+                    .and_then(|p| p.get("delta"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if delta.is_empty() {
+                    return Vec::new();
+                }
+                // Best-effort display data; the completed item's full
+                // snapshot is the truth.
+                vec![Event::AgentText(AgentText {
+                    agent_id: String::new(),
+                    text: delta.to_owned(),
+                    r#final: Some(false),
+                })]
+            }
+            "thread/tokenUsage/updated" => {
+                self.on_token_usage(params);
+                Vec::new()
+            }
+            "turn/completed" => self.on_turn_completed(params),
+            "turn/failed" => {
+                let message = params
+                    .and_then(|p| p.get("error"))
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .map(decode_error_message);
+                self.fatal(message)
+            }
+            "configWarning" => {
+                let summary = params
+                    .and_then(|p| p.get("summary"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if summary.is_empty() {
+                    return vec![degraded(line)];
+                }
+                // The missing-bubblewrap complaint rides every startup;
+                // codex's own sandbox layer never engages under
+                // danger-full-access, so it carries nothing.
+                if summary.contains("bubblewrap") {
+                    return Vec::new();
+                }
+                vec![Event::Log(Log {
+                    level: "warn".to_owned(),
+                    message: summary.to_owned(),
+                })]
+            }
+            // Known chatter carrying nothing the session needs.
+            "thread/status/changed"
+            | "thread/goal/updated"
+            | "thread/goal/cleared"
+            | "mcpServer/startupStatus/updated"
+            | "remoteControl/status/changed"
+            | "account/rateLimits/updated" => Vec::new(),
+            _ => vec![degraded(line)],
+        }
+    }
+
+    /// An occupancy snapshot: the thread total is the conversation's
+    /// context, `modelContextWindow` the runtime window, and the last
+    /// request's tokens become the turn's usage at its end.
+    fn on_token_usage(&mut self, params: Option<&Map<String, Value>>) {
+        let Some(usage) = params
+            .and_then(|p| p.get("tokenUsage"))
+            .and_then(Value::as_object)
+        else {
+            return;
+        };
+        if let Some(turn) = params.and_then(|p| p.get("turnId")).and_then(Value::as_str) {
+            self.turn = Some(turn.to_owned());
+        }
+        if let Some(total) = usage
+            .get("total")
+            .and_then(|t| t.get("totalTokens"))
+            .and_then(Value::as_u64)
+        {
+            self.occupancy = Some(total);
+        }
+        if let Some(window) = usage.get("modelContextWindow").and_then(Value::as_u64) {
+            self.window = Some(window);
+        }
+        if let Some(last) = usage.get("last").and_then(Value::as_object) {
+            self.last_usage = Some((
+                last.get("inputTokens").and_then(Value::as_u64).unwrap_or(0),
+                last.get("outputTokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            ));
+        }
+    }
+
+    /// The terminal signal: classifies the turn from `turn.status` and
+    /// reports the stream over so the caller shuts the server down.
+    fn on_turn_completed(&mut self, params: Option<&Map<String, Value>>) -> Vec<Event> {
+        let turn = params.and_then(|p| p.get("turn"));
+        let status = turn
+            .and_then(|t| t.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        self.exec.outcome.usage = self.last_usage.map(|(input, output)| TurnUsage {
+            input_tokens: input,
+            output_tokens: output,
+            cost_usd: None,
+        });
+        match status {
+            "completed" => {
+                self.over = true;
+                self.exec.outcome.end = Some(TurnEnd::Completed);
+                Vec::new()
+            }
+            "interrupted" => {
+                self.over = true;
+                self.exec.outcome.end = Some(TurnEnd::Interrupted);
+                Vec::new()
+            }
+            other => {
+                let message = turn
+                    .and_then(|t| t.get("error"))
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .map_or_else(
+                        || format!("turn ended with status {other:?}"),
+                        decode_error_message,
+                    );
+                self.fatal(Some(message))
+            }
+        }
+    }
+
+    /// One item notification, translated to the exec stream's shape and
+    /// run through the shared mapper so both paths normalize alike.
+    fn on_app_item(
+        &mut self,
+        params: Option<&Map<String, Value>>,
+        line: &str,
+        phase: ItemPhase,
+    ) -> Vec<Event> {
+        let Some(item) = params
+            .and_then(|p| p.get("item"))
+            .and_then(Value::as_object)
+        else {
+            return vec![degraded(line)];
+        };
+        // The turn's own input echoed back: the prompt and steered
+        // messages carry no new information.
+        if item.get("type").and_then(Value::as_str) == Some("userMessage") {
+            return Vec::new();
+        }
+        match exec_shaped_item(item) {
+            Some(mapped) => self.exec.on_item(&mapped, line, phase),
+            None => vec![degraded(line)],
+        }
+    }
+}
+
+impl TurnParser for CodexAppServerParser {
+    fn feed_line(&mut self, line: &str) -> Vec<Event> {
+        let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line) else {
+            return vec![degraded(line)];
+        };
+        if let Some(method) = record.get("method").and_then(Value::as_str) {
+            // A server-initiated request (approvals) cannot arrive under
+            // approvalPolicy "never"; one that does degrades visibly and
+            // the stall timer ends the turn.
+            if record.contains_key("id") {
+                return vec![degraded(line)];
+            }
+            let method = method.to_owned();
+            let params = record.get("params").and_then(Value::as_object).cloned();
+            return self.on_notification(&method, params.as_ref(), line);
+        }
+        if let Some(id) = record.get("id").and_then(Value::as_u64) {
+            return self.on_response(id, &record, line);
+        }
+        vec![degraded(line)]
+    }
+
+    fn feed_stderr_line(&mut self, line: &str) -> Vec<Event> {
+        self.exec.feed_stderr_line(line)
+    }
+
+    fn engine_session(&self) -> Option<String> {
+        self.exec.outcome.engine_session.clone()
+    }
+
+    fn occupancy(&self) -> Option<u64> {
+        self.occupancy
+    }
+
+    fn context_window(&self) -> Option<u64> {
+        self.window
+    }
+
+    fn steer(&mut self, step: u64, message: &str) -> bool {
+        if self.over {
+            return false;
+        }
+        let (Some(thread), Some(turn)) = (self.exec.outcome.engine_session.clone(), &self.turn)
+        else {
+            return false;
+        };
+        self.pending_stdin.push(frame(
+            Some(STEER_ID_BASE + step),
+            "turn/steer",
+            Some(json!({
+                "threadId": thread,
+                "expectedTurnId": turn,
+                "input": [{"type": "text", "text": message}],
+            })),
+        ));
+        true
+    }
+
+    fn steered(&self) -> u64 {
+        self.steered
+    }
+
+    fn interrupt(&mut self) -> bool {
+        if self.over {
+            return false;
+        }
+        let (Some(thread), Some(turn)) = (self.exec.outcome.engine_session.clone(), &self.turn)
+        else {
+            return false;
+        };
+        self.pending_stdin.push(frame(
+            Some(INTERRUPT_REQ_ID),
+            "turn/interrupt",
+            Some(json!({"threadId": thread, "turnId": turn})),
+        ));
+        true
+    }
+
+    fn take_stdin(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_stdin)
+    }
+
+    fn turn_over(&self) -> bool {
+        self.over
+    }
+
+    fn finish(self: Box<Self>) -> TurnOutcome {
+        self.exec.outcome
+    }
+}
+
+/// Translates an app-server item to the exec stream's shape -
+/// `snake_case` type and field names over identical payloads - so the
+/// shared mapper covers both. `None` means the item type is unknown and
+/// the caller degrades the line.
+fn exec_shaped_item(item: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let mapped_type = match item.get("type").and_then(Value::as_str)? {
+        "agentMessage" => "agent_message",
+        "reasoning" => "reasoning",
+        "commandExecution" => "command_execution",
+        "fileChange" => "file_change",
+        "webSearch" => "web_search",
+        "imageView" => "image_view",
+        "error" => "error",
+        _ => return None,
+    };
+    let mut out = Map::new();
+    out.insert("type".to_owned(), json!(mapped_type));
+    for (from, to) in [
+        ("id", "id"),
+        ("text", "text"),
+        ("command", "command"),
+        ("aggregatedOutput", "aggregated_output"),
+        ("exitCode", "exit_code"),
+        ("changes", "changes"),
+        ("status", "status"),
+        ("query", "query"),
+        ("action", "action"),
+        ("path", "path"),
+        ("message", "message"),
+    ] {
+        if let Some(value) = item.get(from) {
+            out.insert(to.to_owned(), value.clone());
+        }
+    }
+    // App-server reasoning carries summary fragments where the exec
+    // stream carries one text field.
+    if mapped_type == "reasoning"
+        && !out.contains_key("text")
+        && let Some(text) = summary_text(item)
+    {
+        out.insert("text".to_owned(), json!(text));
+    }
+    Some(out)
+}
+
+/// Joins an item's summary fragments - plain strings or `{text}`
+/// objects - into one text; `None` when there is nothing to join.
+fn summary_text(item: &Map<String, Value>) -> Option<String> {
+    let parts: Vec<&str> = item
+        .get("summary")?
+        .as_array()?
+        .iter()
+        .filter_map(|part| {
+            part.as_str()
+                .or_else(|| part.get("text").and_then(Value::as_str))
+        })
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
+/// The human-readable text of a codex error payload. Top-level error
+/// messages arrive as JSON-encoded strings carrying the provider error
+/// (`{"error":{"message":...}}` serialized whole into the field); the
+/// inner text is used when it decodes, and the raw string stands when it
+/// does not.
+fn decode_error_message(raw: &str) -> String {
+    let Ok(decoded) = serde_json::from_str::<Value>(raw) else {
+        return raw.to_owned();
+    };
+    decoded
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .or_else(|| decoded.get("message"))
+        .and_then(Value::as_str)
+        .map_or_else(|| raw.to_owned(), str::to_owned)
+}
+
+/// Whether a failed turn's error text names a lost engine session, the
+/// signal for the resume fallback onto a fresh conversation. Codex
+/// reports one as `no rollout found for thread id ...`; the generic
+/// `not found`/`does not exist` wordings count only when the message
+/// also names a thread, so provider errors such as an unknown model do
+/// not trip the fallback.
+fn is_lost_session(message: &str) -> bool {
+    let message = message.to_lowercase();
+    if [
+        "no rollout found",
+        "missing thread",
+        "no such thread",
+        "unknown thread",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+    {
+        return true;
+    }
+    message.contains("thread")
+        && ["not found", "does not exist"]
+            .iter()
+            .any(|needle| message.contains(needle))
+}
+
+/// Codex stderr lines that carry no information: prompt-plumbing notes
+/// printed on every stdin-fed exec.
+const BENIGN_STDERR: [&str; 2] = ["Reading prompt from stdin", "No prompt provided via stdin."];
+
+/// Classifies one line of codex stderr, ANSI-stripped: known-benign
+/// notes are suppressed, everything else surfaces as a log event.
+/// [`CodexParser::feed_stderr_line`] routes every stderr line here.
+pub fn stderr_event(line: &str) -> Option<Event> {
+    let stripped = strip_ansi(line);
+    let line = stripped.trim();
+    // The app-server's timestamped missing-bubblewrap complaint prints
+    // at every startup; codex's own sandbox layer never engages under
+    // danger-full-access, so it carries nothing.
+    if line.is_empty()
+        || BENIGN_STDERR.iter().any(|prefix| line.starts_with(prefix))
+        || line.contains("could not find bubblewrap")
+    {
+        return None;
+    }
+    Some(Event::Log(Log {
+        level: "warn".to_owned(),
+        message: format!("codex stderr: {line}"),
+    }))
+}
+
+/// Drops ANSI escape sequences: CSI runs through their final byte, OSC
+/// runs through BEL or ST, and lone two-byte escapes.
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('[') => {
+                for c in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                let mut last = '\0';
+                for c in chars.by_ref() {
+                    if c == '\u{7}' || (last == '\u{1b}' && c == '\\') {
+                        break;
+                    }
+                    last = c;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}

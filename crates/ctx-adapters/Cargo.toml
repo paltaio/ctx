@@ -1,0 +1,24 @@
+[package]
+name = "ctx-adapters"
+version.workspace = true
+edition = "2024"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+ctx-engine = { path = "../ctx-engine" }
+ctx-image = { path = "../ctx-image" }
+ctx-sandbox = { path = "../ctx-sandbox" }
+ctx-wire = { path = "../ctx-wire" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "process", "sync", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "test-util", "time"] }
