@@ -491,8 +491,9 @@ async fn serve(
             external: ws_external || config.remote.ws_external,
             trust_forwarded: config.remote.trust_forwarded,
         });
+    let max_sessions = config.remote.max_sessions;
     let ctx = Ctx::builder().config(config).build().await?;
-    let server = Server::with_core(&ctx);
+    let server = Server::with_core(&ctx).with_max_sessions(max_sessions);
     let manager = ctx.manager();
     let registry = ctx.registry();
     // Recovery runs before the socket accepts callers, so a

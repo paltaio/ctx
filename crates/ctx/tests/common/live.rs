@@ -135,6 +135,7 @@ fn session_meta(
     profiles: &BTreeMap<String, String>,
 ) -> SessionMeta {
     SessionMeta {
+        owner: None,
         config: SessionCreate {
             engine: engine.id.into(),
             model: Some(engine.model.into()),

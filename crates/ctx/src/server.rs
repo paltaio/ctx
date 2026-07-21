@@ -114,6 +114,9 @@ pub struct Server {
     cancel: CancellationToken,
     /// Live keyed connections, so revocation can drop them.
     connections: Arc<Connections>,
+    /// The daemon-wide non-terminal session ceiling; `None` is
+    /// unbounded.
+    capacity: Option<Arc<Capacity>>,
 }
 
 impl Server {
@@ -134,6 +137,7 @@ impl Server {
             core: None,
             cancel: CancellationToken::new(),
             connections: Arc::new(Connections::default()),
+            capacity: None,
         }
     }
 
@@ -146,7 +150,18 @@ impl Server {
             core: Some(core.clone()),
             cancel: CancellationToken::new(),
             connections: Arc::new(Connections::default()),
+            capacity: None,
         }
+    }
+
+    /// Sets the daemon-wide ceiling on non-terminal sessions, the
+    /// `[remote] max_sessions` key: a `session.create` that would exceed
+    /// it fails `denied` with error reason `at_capacity`. `None` leaves
+    /// the ceiling unbounded.
+    #[must_use]
+    pub fn with_max_sessions(mut self, max_sessions: Option<u32>) -> Self {
+        self.capacity = max_sessions.map(|max| Arc::new(Capacity::new(max)));
+        self
     }
 
     /// The hub live events fan out through. Publishers must append to the
@@ -320,7 +335,7 @@ impl Server {
             next_generation: 0,
             registered_tools: false,
         };
-        if let Authority::Key { id, scopes } = &conn.authority {
+        if let Authority::Key { id, scopes, .. } = &conn.authority {
             tracing::debug!(key = %id, ?scopes, caps = ?conn.caps, "keyed connection open");
         }
         // Slow, connection-free handler prefixes run here so the loop keeps
@@ -551,6 +566,7 @@ impl Server {
                 authority: Authority::Key {
                     id: row.id,
                     scopes: row.scopes,
+                    profile: row.profile,
                 },
                 caps,
             }),
@@ -591,14 +607,57 @@ impl Server {
                 return Ok(sink.send(&Frame::Res(res)).await?);
             }
         };
+        // Every request passes the authority gate before any handler,
+        // inline or offloaded, sees it.
+        if let Some(res) = self.gate(&id, &request, conn).await {
+            return Ok(sink.send(&Frame::Res(res)).await?);
+        }
         // The offloaded prefixes need only a cloned core; the loop returns
         // to select right after spawning. A store-only server keeps the
         // inline path, which answers these with `not implemented`.
         match (&self.core, request) {
             (Some(core), Request::SessionCreate(spec)) => {
+                let mut spec = *spec;
+                let owner = conn.authority.key_id().map(str::to_owned);
+                // A tenant's credential selector is its key's profile
+                // binding; the gate already refused an explicit map.
+                if let Authority::Key {
+                    scopes,
+                    profile: Some(profile),
+                    ..
+                } = &conn.authority
+                    && !scopes.contains(&Scope::Admin)
+                {
+                    spec.profiles = BTreeMap::from([(spec.engine.clone(), profile.clone())]);
+                }
                 let core = core.clone();
+                let capacity = self.capacity.clone();
+                let store = Arc::clone(&self.store);
                 tasks.spawn(async move {
-                    let result = core.create_session(*spec).await;
+                    let reservation = match &capacity {
+                        Some(capacity) => match capacity.reserve(&store).await {
+                            Ok(Some(reservation)) => Some(reservation),
+                            Ok(None) => {
+                                let res = ResFrame::error_with_reason(
+                                    &id,
+                                    ErrorCode::Denied,
+                                    format!("at capacity: {} non-terminal sessions", capacity.max),
+                                    AT_CAPACITY,
+                                );
+                                return HandlerOutcome::Simple { res };
+                            }
+                            Err(failure) => {
+                                return HandlerOutcome::Simple {
+                                    res: failure.into_res(&id),
+                                };
+                            }
+                        },
+                        None => None,
+                    };
+                    let result = core.create_session_owned(spec, owner).await;
+                    // The reservation covers the create until its session
+                    // is on disk, where the next admission's count sees it.
+                    drop(reservation);
                     HandlerOutcome::Create { id, result }
                 });
                 Ok(())
@@ -630,6 +689,129 @@ impl Server {
                 Ok(())
             }
             (_, request) => self.handle_request(id, request, sink, conn).await,
+        }
+    }
+
+    /// Gates one decoded request against the connection's authority, at
+    /// the one seam every request passes through. Host authority passes
+    /// everything. A keyed connection is checked scope-first (a miss is
+    /// `denied`), then a non-admin key gets the keyed `session.create`
+    /// restrictions and session visibility: a request naming a session
+    /// the key does not own is answered `not_found` here, byte-identical
+    /// to a session that does not exist. Returns the refusal to answer
+    /// with, or `None` to let the request through.
+    async fn gate(&self, id: &str, request: &Request, conn: &Connection) -> Option<ResFrame> {
+        let Authority::Key {
+            id: key,
+            scopes,
+            profile,
+        } = &conn.authority
+        else {
+            return None;
+        };
+        if !scopes_allow(scopes, required_grant(request)) {
+            return Some(ResFrame::error(
+                id,
+                ErrorCode::Denied,
+                format!("{} is outside the key's scopes", request.wire_type()),
+            ));
+        }
+        // Admin sees every session and creates as the host does.
+        if scopes.contains(&Scope::Admin) {
+            return None;
+        }
+        if let Request::SessionCreate(spec) = request {
+            if !spec.profiles.is_empty() {
+                return Some(ResFrame::error(
+                    id,
+                    ErrorCode::Invalid,
+                    "profiles is not accepted on a keyed create; the key's profile binding \
+                     selects credentials",
+                ));
+            }
+            if spec.workspace.is_some() {
+                return Some(ResFrame::error(
+                    id,
+                    ErrorCode::Invalid,
+                    "workspace is not accepted on a keyed create",
+                ));
+            }
+            if spec.kit.is_some() {
+                return Some(ResFrame::error(
+                    id,
+                    ErrorCode::Denied,
+                    "kit is not available to a keyed create",
+                ));
+            }
+            if profile.is_none() {
+                return Some(ResFrame::error(
+                    id,
+                    ErrorCode::Invalid,
+                    "the key has no profile binding",
+                ));
+            }
+        }
+        if let Some(sid) = addressed_session(request)
+            && !self.session_visible(key, sid).await
+        {
+            return Some(ResFrame::error(
+                id,
+                ErrorCode::NotFound,
+                format!("session {sid} not found"),
+            ));
+        }
+        // Answers address a session through a pending id; resolve it here
+        // so another tenant's id answers exactly as an unknown one.
+        if let Some(core) = &self.core {
+            let harness = core.harness();
+            match request {
+                Request::QuestionAnswer(answer) => {
+                    if let Some(sid) = harness.question_session(&answer.question_id)
+                        && !self.session_visible(key, &sid).await
+                    {
+                        let miss = AnswerError::NotFound {
+                            id: answer.question_id.clone(),
+                        };
+                        return Some(ResFrame::error(id, ErrorCode::NotFound, error_chain(&miss)));
+                    }
+                }
+                Request::ApprovalAnswer(answer) => {
+                    if let Some(sid) = harness.approval_session(&answer.approval_id)
+                        && !self.session_visible(key, &sid).await
+                    {
+                        let miss = AnswerError::NotFound {
+                            id: answer.approval_id.clone(),
+                        };
+                        return Some(ResFrame::error(id, ErrorCode::NotFound, error_chain(&miss)));
+                    }
+                }
+                Request::ToolResult(result) => {
+                    if let Some(sid) = harness.callback_session(&result.call_id)
+                        && !self.session_visible(key, &sid).await
+                    {
+                        return Some(ResFrame::error(
+                            id,
+                            ErrorCode::NotFound,
+                            format!("no pending call {}", result.call_id),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Whether the key may see the session: the session's meta records
+    /// the key as owner. A missing session, a foreign owner, and an
+    /// unreadable meta all read invisible, so the answer never discloses
+    /// existence.
+    async fn session_visible(&self, key: &str, sid: &str) -> bool {
+        let store = Arc::clone(&self.store);
+        let owned = sid.to_owned();
+        match run_store(move || store.read_meta(&owned)).await {
+            Ok(meta) => meta.owner.as_deref() == Some(key),
+            Err(_) => false,
         }
     }
 
@@ -738,11 +920,18 @@ impl Server {
                     return Ok(sink.send(&Frame::Res(res)).await?);
                 }
                 let store = Arc::clone(&self.store);
+                // A tenant's listing is exactly its own sessions; host
+                // and admin see every session, ownerless ones included.
+                let tenant = conn.authority.tenant_key().map(str::to_owned);
                 let res = match run_store(move || store.list_sessions()).await {
                     Ok(listing) => {
                         let sessions = listing
                             .sessions
                             .into_iter()
+                            .filter(|(_, meta)| match &tenant {
+                                Some(key) => meta.owner.as_deref() == Some(key),
+                                None => true,
+                            })
                             .map(|(sid, meta)| SessionSummary {
                                 session: sid,
                                 state: meta.state,
@@ -817,7 +1006,7 @@ impl Server {
                     Err(e) => ctx_res(id, &e),
                 }
             }
-            Request::SessionKill(kill) => match kill_routed(core, &kill.session).await {
+            Request::SessionKill(kill) => match kill_routed(core, &kill.session, None).await {
                 Ok(()) => ResFrame::ok_empty(id),
                 Err(e) => ctx_res(id, &e),
             },
@@ -888,9 +1077,6 @@ impl Server {
                 profile_delete_res(core, id, delete.engine, delete.name).await
             }
             Request::KitList(_) => kit_list_res(core, id).await,
-            // Host authority passes every scope check; a keyed
-            // connection carries its identity and scopes on
-            // `conn.authority`, the input for scope gating at this seam.
             Request::KeyCreate(create) => key_create_res(core, id, create).await,
             Request::KeyList(_) => key_list_res(core, id),
             Request::KeyRevoke(revoke) => {
@@ -1250,18 +1436,26 @@ async fn set_profile_routed(
 
 /// Routes a wire kill through the crate teardown; a stored session
 /// without a live task is adopted first so the same teardown runs, and
-/// one already killed is a no-op.
-async fn kill_routed(core: &Ctx, sid: &str) -> Result<(), CtxError> {
+/// one already killed is a no-op. A reason, when given, is recorded on
+/// the killed transition.
+async fn kill_routed(core: &Ctx, sid: &str, reason: Option<&str>) -> Result<(), CtxError> {
     let session = core.session(sid).await?;
-    match session.kill().await {
+    match kill_session(&session, reason).await {
         Err(CtxError::Session(SessionError::NotFound { .. })) => {
             match core.adopt_session(sid).await {
-                Ok(()) => session.kill().await,
+                Ok(()) => kill_session(&session, reason).await,
                 Err(CtxError::Session(SessionError::Killed { .. })) => Ok(()),
                 Err(e) => Err(e),
             }
         }
         result => result,
+    }
+}
+
+async fn kill_session(session: &Session, reason: Option<&str>) -> Result<(), CtxError> {
+    match reason {
+        Some(reason) => session.kill_with_reason(reason).await,
+        None => session.kill().await,
     }
 }
 
@@ -1464,19 +1658,45 @@ fn key_list_res(core: &Ctx, id: &str) -> ResFrame {
 }
 
 /// Revokes a key by id, in order: the revoked row is persisted, then
-/// every live connection the key authenticated is closed, then this
-/// answers - so a crash never resurrects the token and a revoked
-/// caller's connections get no further frames.
+/// every live connection the key authenticated is closed, then every
+/// non-terminal session the key owns is killed, then this answers - so
+/// a crash never resurrects the token and a revoked tenant spends
+/// nothing further.
 async fn key_revoke_res(core: &Ctx, connections: &Connections, id: &str, key: String) -> ResFrame {
     let registry = Arc::clone(core.key_registry());
     let joined = tokio::task::spawn_blocking(move || registry.revoke(&key)).await;
     match joined {
         Ok(Ok(row)) => {
             connections.close_key(&row.id);
+            kill_revoked_sessions(core, &row.id).await;
             ResFrame::ok_empty(id)
         }
         Ok(Err(e)) => ResFrame::error(id, remote_code(&e), error_chain(&e)),
         Err(_) => ResFrame::error(id, ErrorCode::Internal, "registry task failed"),
+    }
+}
+
+/// Kills every non-terminal session a revoked key owns, exactly as
+/// `session.kill` kills them, the killed transition's reason naming the
+/// revocation. A session whose kill fails is logged and left as it is;
+/// the revocation itself already holds.
+async fn kill_revoked_sessions(core: &Ctx, key_id: &str) {
+    let store = core.store();
+    let listing = match run_store(move || store.list_sessions()).await {
+        Ok(listing) => listing,
+        Err(e) => {
+            tracing::warn!(key = key_id, error = %e, "revoked key's sessions not enumerable");
+            return;
+        }
+    };
+    let reason = format!("key {key_id} revoked");
+    for (sid, meta) in listing.sessions {
+        if meta.owner.as_deref() != Some(key_id) || is_terminal(meta.state) {
+            continue;
+        }
+        if let Err(e) = kill_routed(core, &sid, Some(&reason)).await {
+            tracing::warn!(sid, key = key_id, error = %error_chain(&e), "revoked session kill failed");
+        }
     }
 }
 
@@ -2146,13 +2366,192 @@ enum Authority {
     /// visibility check.
     Host,
     /// A key-authenticated connection.
-    Key { id: String, scopes: Vec<Scope> },
+    Key {
+        id: String,
+        scopes: Vec<Scope>,
+        /// The key's bound profile name; a keyed non-admin
+        /// `session.create` resolves its credential profiles from it.
+        profile: Option<String>,
+    },
+}
+
+impl Authority {
+    /// The key id acting through this connection; `None` for host
+    /// authority.
+    fn key_id(&self) -> Option<&str> {
+        match self {
+            Self::Host => None,
+            Self::Key { id, .. } => Some(id),
+        }
+    }
+
+    /// The key id whose visibility bounds this connection: `None` for
+    /// host authority and admin-scoped keys, which see every session.
+    fn tenant_key(&self) -> Option<&str> {
+        match self {
+            Self::Host => None,
+            Self::Key { id, scopes, .. } => {
+                if scopes.contains(&Scope::Admin) {
+                    None
+                } else {
+                    Some(id)
+                }
+            }
+        }
+    }
 }
 
 /// A connection's authenticated authority and advertised capabilities.
 struct ConnIdentity {
     authority: Authority,
     caps: Vec<String>,
+}
+
+/// The least grant a request needs under a keyed connection.
+#[derive(Debug, Clone, Copy)]
+enum Grant {
+    /// Not scope-gated: hello re-negotiation, and the login drive ops,
+    /// which follow flow ownership - each connection reaches exactly
+    /// the flows it opened, and any other flow id is `not_found`.
+    Any,
+    Read,
+    Sessions,
+    Admin,
+}
+
+/// The grant table. Requests granted to no non-admin scope are
+/// admin-or-host-only; the wildcard arm keeps that the default for
+/// anything added later.
+fn required_grant(request: &Request) -> Grant {
+    match request {
+        Request::Hello(_) | Request::LoginInput(_) | Request::LoginCancel(_) => Grant::Any,
+        Request::SessionList(_) | Request::SessionAttach(_) | Request::SessionDetach(_) => {
+            Grant::Read
+        }
+        Request::SessionCreate(_)
+        | Request::SessionSend(_)
+        | Request::SessionRun(_)
+        | Request::SessionInterrupt(_)
+        | Request::SessionKill(_)
+        | Request::SessionDelete(_)
+        | Request::QuestionAnswer(_)
+        | Request::ApprovalAnswer(_)
+        | Request::ToolRegister(_)
+        | Request::ToolResult(_) => Grant::Sessions,
+        // session.set_profile names credential profiles by name, which a
+        // tenant must not do; the rest is server management.
+        _ => Grant::Admin,
+    }
+}
+
+/// Whether a key's scopes satisfy a grant: `admin` implies everything,
+/// and `sessions` implies `read`.
+fn scopes_allow(scopes: &[Scope], grant: Grant) -> bool {
+    if scopes.contains(&Scope::Admin) {
+        return true;
+    }
+    match grant {
+        Grant::Any => true,
+        Grant::Read => scopes.contains(&Scope::Read) || scopes.contains(&Scope::Sessions),
+        Grant::Sessions => scopes.contains(&Scope::Sessions),
+        Grant::Admin => false,
+    }
+}
+
+/// The session a request addresses, when it addresses one by id.
+fn addressed_session(request: &Request) -> Option<&str> {
+    match request {
+        Request::SessionSend(r) => Some(&r.session),
+        Request::SessionRun(r) => Some(&r.session),
+        Request::SessionInterrupt(r) => Some(&r.session),
+        Request::SessionAttach(r) => Some(&r.session),
+        Request::SessionDetach(r) => Some(&r.session),
+        Request::SessionSetProfile(r) => Some(&r.session),
+        Request::SessionKill(r) => Some(&r.session),
+        Request::SessionDelete(r) => Some(&r.session),
+        Request::ToolRegister(r) => Some(&r.session),
+        _ => None,
+    }
+}
+
+/// The error reason a create refused by the capacity ceiling carries.
+const AT_CAPACITY: &str = "at_capacity";
+
+/// Whether a session state stops counting against the capacity ceiling.
+fn is_terminal(state: SessionState) -> bool {
+    matches!(
+        state,
+        SessionState::Completed | SessionState::Failed | SessionState::Killed
+    )
+}
+
+/// The `[remote] max_sessions` ceiling: a daemon-wide cap on
+/// non-terminal sessions (`created`, `running`, `waiting_input`,
+/// `suspended`, `orphaned`), counted across every owner and transport.
+/// An admitted create holds a reservation until its session's meta is
+/// on disk, so concurrent creates cannot slip past the ceiling
+/// together.
+#[derive(Debug)]
+struct Capacity {
+    max: u32,
+    /// Creates admitted but not yet visible in the store.
+    reserved: Mutex<u32>,
+}
+
+impl Capacity {
+    fn new(max: u32) -> Self {
+        Self {
+            max,
+            reserved: Mutex::new(0),
+        }
+    }
+
+    /// Admits one create against the ceiling: counts the store's
+    /// non-terminal sessions and reserves a slot while the count plus
+    /// outstanding reservations stays below the ceiling. `None` means
+    /// at capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot be enumerated.
+    async fn reserve(
+        self: &Arc<Self>,
+        store: &Arc<dyn Store>,
+    ) -> Result<Option<CapacityReservation>, StoreFailure> {
+        let store = Arc::clone(store);
+        let listing = run_store(move || store.list_sessions()).await?;
+        let live = listing
+            .sessions
+            .iter()
+            .filter(|(_, meta)| !is_terminal(meta.state))
+            .count();
+        let live = u32::try_from(live).unwrap_or(u32::MAX);
+        let mut reserved = self.lock();
+        if live.saturating_add(*reserved) >= self.max {
+            return Ok(None);
+        }
+        *reserved += 1;
+        drop(reserved);
+        Ok(Some(CapacityReservation {
+            capacity: Arc::clone(self),
+        }))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, u32> {
+        self.reserved.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One admitted create's slot; released on drop.
+struct CapacityReservation {
+    capacity: Arc<Capacity>,
+}
+
+impl Drop for CapacityReservation {
+    fn drop(&mut self) {
+        let mut reserved = self.capacity.lock();
+        *reserved = reserved.saturating_sub(1);
+    }
 }
 
 /// The logged class of an authentication failure; the wire reply never
@@ -2506,6 +2905,7 @@ mod tests {
             agents: BTreeMap::new(),
             pins: BTreeMap::new(),
             kit: None,
+            owner: None,
         }
     }
 
@@ -2544,6 +2944,7 @@ mod tests {
             authority: Authority::Key {
                 id: minted.key.id.clone(),
                 scopes: minted.key.scopes.clone(),
+                profile: None,
             },
             caps: Vec::new(),
         };

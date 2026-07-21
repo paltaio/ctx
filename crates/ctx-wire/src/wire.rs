@@ -183,6 +183,28 @@ impl ResFrame {
             error: Some(WireError {
                 code,
                 message: message.into(),
+                reason: None,
+            }),
+        }
+    }
+
+    /// Builds a failed response whose error carries a machine-readable
+    /// `reason` beside the code.
+    pub fn error_with_reason(
+        id: impl Into<String>,
+        code: ErrorCode,
+        message: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            v: PROTO_VERSION,
+            id: id.into(),
+            ok: false,
+            data: None,
+            error: Some(WireError {
+                code,
+                message: message.into(),
+                reason: Some(reason.into()),
             }),
         }
     }
@@ -221,6 +243,11 @@ impl EventFrame {
 pub struct WireError {
     pub code: ErrorCode,
     pub message: String,
+    /// A machine-readable marker beside the code; `at_capacity` is its
+    /// only defined value. Callers branch on `code` plus `reason`,
+    /// never on the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// The failure and its source chain as one readable line.

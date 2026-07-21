@@ -297,6 +297,9 @@ pub(super) enum Start {
         pins: BTreeMap<String, String>,
         /// The kit resolved at creation, mirrored from the stored meta.
         kit: Option<ResolvedKit>,
+        /// The owning key id recorded at creation, mirrored from the
+        /// stored meta.
+        owner: Option<String>,
     },
     Adopt {
         meta: SessionMeta,
@@ -760,6 +763,34 @@ struct SessionTask {
     turn_tx: mpsc::Sender<TurnMsg>,
 }
 
+/// The meta projection, session state, and turn number the task starts
+/// from: freshly built for a create, the stored ones for an adoption.
+fn start_meta(start: &Start) -> (SessionMeta, SessionState, u32) {
+    match start {
+        Start::Fresh {
+            config,
+            pins,
+            kit,
+            owner,
+            ..
+        } => (
+            SessionMeta {
+                config: config.clone(),
+                state: SessionState::Created,
+                agents: BTreeMap::new(),
+                pins: pins.clone(),
+                kit: kit.clone(),
+                owner: owner.clone(),
+            },
+            SessionState::Created,
+            0,
+        ),
+        Start::Adopt {
+            meta, raw_turns, ..
+        } => (meta.clone(), meta.state, *raw_turns),
+    }
+}
+
 /// Runs one session to the end of its task's life: until the manager
 /// drops it.
 pub(super) async fn run(seed: SessionSeed) {
@@ -777,24 +808,7 @@ pub(super) async fn run(seed: SessionSeed) {
         mut commands,
     } = seed;
     let (turn_tx, mut turn_rx) = mpsc::channel(64);
-    let (meta, state, next_turn) = match &start {
-        Start::Fresh {
-            config, pins, kit, ..
-        } => (
-            SessionMeta {
-                config: config.clone(),
-                state: SessionState::Created,
-                agents: BTreeMap::new(),
-                pins: pins.clone(),
-                kit: kit.clone(),
-            },
-            SessionState::Created,
-            0,
-        ),
-        Start::Adopt {
-            meta, raw_turns, ..
-        } => (meta.clone(), meta.state, *raw_turns),
-    };
+    let (meta, state, next_turn) = start_meta(&start);
     let last_seq = initial_seq(&start, &store, &sid).await;
     let mut task = SessionTask {
         sid,

@@ -599,6 +599,16 @@ impl HarnessServer {
             .map(|callback| callback.sid.clone())
     }
 
+    /// The session a pending question belongs to.
+    pub fn question_session(&self, id: &str) -> Option<String> {
+        self.questions().get(id).map(|q| q.sid.clone())
+    }
+
+    /// The session a pending approval belongs to.
+    pub fn approval_session(&self, id: &str) -> Option<String> {
+        self.approvals().get(id).map(|a| a.sid.clone())
+    }
+
     /// Drops gone-owner entries no registered tool names anymore.
     fn prune_gone_owners(&self) {
         let tools = self.tools();
@@ -2217,7 +2227,7 @@ struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     expired: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<WireError>,
+    error: Option<Box<WireError>>,
 }
 
 impl Response {
@@ -2283,10 +2293,11 @@ impl Response {
             data: None,
             detached: None,
             expired: None,
-            error: Some(WireError {
+            error: Some(Box::new(WireError {
                 code,
                 message: message.into(),
-            }),
+                reason: None,
+            })),
         }
     }
 }

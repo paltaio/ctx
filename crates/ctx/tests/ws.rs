@@ -9,7 +9,6 @@
     reason = "tests unwrap and panic on failure"
 )]
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -195,12 +194,12 @@ async fn denied_hello(addr: SocketAddr, key: Option<&str>) -> String {
     text
 }
 
+/// A keyed create names no profiles; the key's binding selects them.
 fn fake_create() -> Request {
     Request::SessionCreate(Box::new(SessionSpec {
         engine: "fake".into(),
         model: Some("fake-1".into()),
         prompt: "do the thing".into(),
-        profiles: BTreeMap::from([("fake".into(), "default".into())]),
         ..SessionSpec::default()
     }))
 }

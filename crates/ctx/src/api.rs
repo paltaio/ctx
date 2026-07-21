@@ -812,7 +812,18 @@ impl Ctx {
     /// Returns an error when the spec is invalid, the engine is unknown,
     /// no profile or model is named for it, or the session's directories
     /// and sockets cannot be set up.
-    pub async fn create_session(&self, mut spec: SessionSpec) -> Result<Session, CtxError> {
+    pub async fn create_session(&self, spec: SessionSpec) -> Result<Session, CtxError> {
+        self.create_session_owned(spec, None).await
+    }
+
+    /// Creates a session as [`Ctx::create_session`] does, recording the
+    /// given API-key id as its owner in the meta projection; `None` is a
+    /// host-authority create with no owner.
+    pub(crate) async fn create_session_owned(
+        &self,
+        mut spec: SessionSpec,
+        owner: Option<String>,
+    ) -> Result<Session, CtxError> {
         if spec.caps.is_none() {
             spec.caps = Some(self.inner.defaults.caps.clone());
         }
@@ -832,7 +843,7 @@ impl Ctx {
             .await
             .map_err(|_| CtxError::Task)??;
         }
-        let sid = self.inner.manager.create_session(spec).await?;
+        let sid = self.inner.manager.create_session_owned(spec, owner).await?;
         if let Err(e) = self.serve_sockets(&sid).await {
             // The session task is already running; tear it down best
             // effort rather than hand back an error with no handle to a
@@ -1229,6 +1240,16 @@ impl Session {
     /// destroyed.
     pub async fn kill(&self) -> Result<(), CtxError> {
         self.inner.manager.kill(&self.sid).await?;
+        self.inner.teardown_session(&self.sid).await
+    }
+
+    /// Kills the session as [`Session::kill`] does, recording the given
+    /// reason on the killed transition.
+    pub(crate) async fn kill_with_reason(&self, reason: &str) -> Result<(), CtxError> {
+        self.inner
+            .manager
+            .kill_with_reason(&self.sid, reason)
+            .await?;
         self.inner.teardown_session(&self.sid).await
     }
 

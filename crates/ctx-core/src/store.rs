@@ -79,6 +79,11 @@ pub struct SessionMeta {
     /// which the session reads for its whole life.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kit: Option<ResolvedKit>,
+    /// The id of the API key whose connection created the session;
+    /// absent for host-authority creates. Immutable for the session's
+    /// life, and the input for per-key session visibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 /// One agent's row in the meta projection, keyed by agent id.

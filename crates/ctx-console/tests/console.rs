@@ -361,6 +361,7 @@ async fn a_missing_web_dir_serves_a_build_hint() {
 
 fn running_meta() -> SessionMeta {
     SessionMeta {
+        owner: None,
         config: SessionCreate {
             engine: "claude".into(),
             model: None,

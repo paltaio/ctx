@@ -37,6 +37,7 @@ use common_fake::{
 /// to a resumable engine session.
 fn stored_meta(state: SessionState, engine_session: Option<&str>) -> SessionMeta {
     SessionMeta {
+        owner: None,
         config: create_spec("recover me"),
         state,
         agents: BTreeMap::from([(

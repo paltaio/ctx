@@ -131,6 +131,7 @@ fn error_code(res: &ResFrame) -> ErrorCode {
 
 fn meta(state: SessionState) -> SessionMeta {
     SessionMeta {
+        owner: None,
         config: SessionCreate {
             engine: "claude".into(),
             model: Some("haiku".into()),
@@ -1800,6 +1801,7 @@ async fn send_resumes_an_orphaned_session_and_rebinds_its_sockets() {
     // A stored session that was live when its daemon died: running meta,
     // one live root agent, and a discoverable labeled container.
     let meta = SessionMeta {
+        owner: None,
         config: SessionSpec {
             engine: "fake".into(),
             model: Some("fake-1".into()),
@@ -1947,6 +1949,7 @@ async fn tool_register_adopts_a_stored_session() {
     // A stored session from a previous process: no live task, and a
     // labeled container the registry has no binding for yet.
     let meta = SessionMeta {
+        owner: None,
         config: SessionSpec {
             engine: "fake".into(),
             model: Some("fake-1".into()),
@@ -2025,6 +2028,7 @@ async fn adoption_never_binds_another_deployments_container() {
     // A stored session whose sid another deployment's container also
     // carries: adoption must not bind, quiesce, or exec in it.
     let meta = SessionMeta {
+        owner: None,
         config: SessionSpec {
             engine: "fake".into(),
             model: Some("fake-1".into()),

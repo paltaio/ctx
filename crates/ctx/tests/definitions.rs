@@ -479,6 +479,7 @@ async fn adoption_restores_the_definition_fields_for_later_execs() {
         native: None,
     };
     let meta = SessionMeta {
+        owner: None,
         config: create_spec("adopted"),
         state: SessionState::Suspended,
         agents: BTreeMap::from([

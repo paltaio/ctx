@@ -195,6 +195,11 @@ pub struct RemoteConfig {
     /// `X-Forwarded-For` hop instead of the TCP peer, for the
     /// auth-failure throttle behind a TLS-terminating proxy.
     pub trust_forwarded: bool,
+    /// The daemon-wide ceiling on non-terminal sessions, counted across
+    /// every owner and transport. A `session.create` at the ceiling
+    /// fails `denied` with error reason `at_capacity`. Absent, the
+    /// ceiling is unbounded.
+    pub max_sessions: Option<u32>,
 }
 
 /// `ctx loop` defaults (`[loop]`), mirroring the loop flags; a flag
@@ -435,6 +440,16 @@ mod tests {
 
         // Unknown keys under [remote] are rejected.
         assert!(toml::from_str::<Config>("[remote]\nws_bnd = \"x\"").is_err());
+    }
+
+    #[test]
+    fn the_remote_max_sessions_key_parses() {
+        let config: Config = toml::from_str("[remote]\nmax_sessions = 200").unwrap();
+        assert_eq!(config.remote.max_sessions, Some(200));
+
+        // Absent: the ceiling is unbounded.
+        let bare: Config = toml::from_str("").unwrap();
+        assert_eq!(bare.remote.max_sessions, None);
     }
 
     #[test]

@@ -472,6 +472,21 @@ impl SessionManager {
     /// Returns an error when the engine is unknown, no profile or model is
     /// named for it, or the store rejects the session.
     pub async fn create_session(&self, spec: SessionCreate) -> Result<String, SessionError> {
+        self.create_session_owned(spec, None).await
+    }
+
+    /// Creates a session recording the given API-key id as its owner in
+    /// the meta projection; `None` is a host-authority create with no
+    /// owner. Ownership is immutable for the session's life.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`SessionManager::create_session`].
+    pub async fn create_session_owned(
+        &self,
+        spec: SessionCreate,
+        owner: Option<String>,
+    ) -> Result<String, SessionError> {
         validate_policies(&spec)?;
         self.validate_agents(&spec)?;
         // A schema that cannot compile would reject every submit with an
@@ -531,6 +546,7 @@ impl SessionManager {
                 agents: BTreeMap::new(),
                 pins: pins.clone(),
                 kit: kit.clone(),
+                owner: owner.clone(),
             };
             let store = Arc::clone(&self.store);
             let candidate = sid.clone();
@@ -544,7 +560,7 @@ impl SessionManager {
         // turn can provision a sandbox; creation blocks on the fetch,
         // with progress on the session's stream.
         if let Err(e) = self.ensure_binaries(&sid, &pins).await {
-            self.fail_created(&sid, &spec, &pins, kit, &e).await;
+            self.fail_created(&sid, &spec, &pins, kit, owner, &e).await;
             return Err(e);
         }
         let profile_engines = self.profile_engines(spec.profiles.keys());
@@ -557,6 +573,7 @@ impl SessionManager {
                 model,
                 pins,
                 kit,
+                owner,
             },
             profile_engines,
             store: Arc::clone(&self.store),
@@ -628,6 +645,7 @@ impl SessionManager {
         spec: &SessionCreate,
         pins: &BTreeMap<String, String>,
         kit: Option<ResolvedKit>,
+        owner: Option<String>,
         error: &SessionError,
     ) {
         let event = Event::SessionState(SessionStateChange {
@@ -640,12 +658,13 @@ impl SessionManager {
             agents: BTreeMap::new(),
             pins: pins.clone(),
             kit,
+            owner,
         };
         let store = Arc::clone(&self.store);
-        let owned = sid.to_owned();
+        let sid_owned = sid.to_owned();
         let recorded = run_store(move || {
-            let frame = store.append_event(&owned, &event)?;
-            store.write_meta(&owned, &meta)?;
+            let frame = store.append_event(&sid_owned, &event)?;
+            store.write_meta(&sid_owned, &meta)?;
             Ok(frame)
         })
         .await;
@@ -1258,6 +1277,22 @@ impl SessionManager {
         })
         .await?;
         tracing::info!(sid, "session killed");
+        Ok(())
+    }
+
+    /// Kills a session as [`SessionManager::kill`] does, recording the
+    /// given reason on the killed transition.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session.
+    pub async fn kill_with_reason(&self, sid: &str, reason: &str) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::Kill {
+            reason: Some(reason.to_owned()),
+            reply,
+        })
+        .await?;
+        tracing::info!(sid, reason, "session killed");
         Ok(())
     }
 

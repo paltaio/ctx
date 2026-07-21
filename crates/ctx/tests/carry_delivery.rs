@@ -913,6 +913,7 @@ async fn adoption_restores_engine_marks_and_the_bridge_slices_from_them() {
         HarnessConfig::default(),
     );
     let mut meta = SessionMeta {
+        owner: None,
         config: two_engine_spec("adopt me", "beta"),
         state: SessionState::Running,
         agents: BTreeMap::from([(
@@ -1034,6 +1035,7 @@ async fn an_adopted_agent_starts_dirty_so_a_due_bridge_still_delivers() {
         HarnessConfig::default(),
     );
     let mut meta = SessionMeta {
+        owner: None,
         config: two_engine_spec("adopt me", "beta"),
         state: SessionState::Running,
         agents: BTreeMap::from([(
