@@ -32,6 +32,9 @@ wire_enum! {
         "notify" => Notify(Notify),
         "login.prompt" => LoginPrompt(LoginPrompt),
         "login.done" => LoginDone(LoginDone),
+        "bridge.request" => BridgeRequest(BridgeRequest),
+        "bridge.data" => BridgeChunk(BridgeChunk),
+        "bridge.cancel" => BridgeCancel(BridgeCancel),
         "agent.finished" => AgentFinished(AgentFinished),
         "session.result" => SessionResult(SessionResult),
         "usage" => Usage(Usage),
@@ -454,6 +457,68 @@ pub struct LoginDone {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
+
+/// A bridge call asks the target client to run one operation. Rides the
+/// envelope with `sid` = the bridge call id and per-call `seq` from 1,
+/// delivered only to the target connection, never persisted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeRequest {
+    /// The session the call originates from.
+    pub session: String,
+    pub agent_id: String,
+    pub op: BridgeOp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec: Option<BridgeExec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<BridgeRead>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write: Option<BridgeWrite>,
+}
+
+/// The closed bridge operation set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BridgeOp {
+    Exec,
+    Read,
+    Write,
+}
+
+/// An exec call's argv, run directly on the client with no shell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeExec {
+    pub argv: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// The call's effective blocking window, in seconds.
+    pub timeout_s: u64,
+}
+
+/// A read call's client-side file path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeRead {
+    pub path: String,
+}
+
+/// A write call's client-side file path; the payload follows as
+/// `bridge.data` events once the client allows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeWrite {
+    pub path: String,
+}
+
+/// One payload chunk of a write call, server to client: base64, capped
+/// at 256 KiB decoded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeChunk {
+    pub data: String,
+    pub eof: bool,
+}
+
+/// Tells the client to abandon the call and kill anything it started,
+/// best-effort.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeCancel {}
 
 /// An agent's conversation ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -8,6 +8,7 @@
 #![expect(clippy::print_stdout, reason = "helper results go to stdout")]
 #![expect(clippy::print_stderr, reason = "CLI diagnostics go to stderr")]
 
+mod client;
 mod helper;
 mod hook;
 mod init;
@@ -34,6 +35,9 @@ fn main() -> ExitCode {
     }
     if !as_ctx && command == "hook" {
         return hook::run(tail);
+    }
+    if command == "client" {
+        return client::run(tail);
     }
     helper::run(command, tail)
 }

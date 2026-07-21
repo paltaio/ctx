@@ -17,6 +17,10 @@
 //! The shapes are internal to ctx and versionless; unknown fields are
 //! ignored on both sides.
 
+mod bridge;
+
+pub use bridge::BridgeRefusal;
+
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io;
@@ -182,9 +186,17 @@ pub struct HarnessServer {
     gone_owners: Mutex<HashSet<String>>,
     /// One live listener per session: its cancel handle and socket path.
     listeners: Mutex<HashMap<String, Listener>>,
+    /// Per-connection bridge outboxes, keyed by connection owner id.
+    bridge_outboxes: Mutex<HashMap<String, tokio::sync::mpsc::Sender<ctx_wire::wire::EventFrame>>>,
+    /// Live bridge calls, keyed by bridge call id.
+    bridge_calls: Mutex<HashMap<String, bridge::BridgeCall>>,
+    /// Settled bridge call ids, each keyed to its session; later frames
+    /// naming them read `stale` until the session is purged.
+    bridge_settled: Mutex<HashMap<String, String>>,
     next_question: AtomicU64,
     next_approval: AtomicU64,
     next_call: AtomicU64,
+    next_bridge: AtomicU64,
     cancel: CancellationToken,
     tasks: TaskTracker,
 }
@@ -207,9 +219,13 @@ impl HarnessServer {
             callbacks: Mutex::new(HashMap::new()),
             gone_owners: Mutex::new(HashSet::new()),
             listeners: Mutex::new(HashMap::new()),
+            bridge_outboxes: Mutex::new(HashMap::new()),
+            bridge_calls: Mutex::new(HashMap::new()),
+            bridge_settled: Mutex::new(HashMap::new()),
             next_question: AtomicU64::new(1),
             next_approval: AtomicU64::new(1),
             next_call: AtomicU64::new(1),
+            next_bridge: AtomicU64::new(1),
             cancel: CancellationToken::new(),
             tasks: TaskTracker::new(),
         }
@@ -287,6 +303,7 @@ impl HarnessServer {
         self.approvals().retain(|_, a| a.sid != sid);
         self.tools().retain(|(tool_sid, _), _| tool_sid != sid);
         self.callbacks().retain(|_, c| c.sid != sid);
+        self.purge_session_bridge(sid);
         self.prune_gone_owners();
     }
 
@@ -731,8 +748,9 @@ impl HarnessServer {
     }
 
     /// Serves one helper invocation: exactly one request line is read and
-    /// answered, then the connection closes. Anything sent after the first
-    /// line is ignored.
+    /// answered, then the connection closes. The `client` op instead
+    /// takes over the connection for its streaming relay. Anything sent
+    /// after a one-line op's request is ignored.
     async fn handle_connection(self: &Arc<Self>, stream: UnixStream, sid: &str) {
         let (reader, mut writer) = stream.into_split();
         let mut lines = BufReader::new(reader).lines();
@@ -744,6 +762,25 @@ impl HarnessServer {
                 Ok(None) | Err(_) => return,
             },
         };
+        if let Ok(request) = serde_json::from_str::<HelperRequest>(&line)
+            && request.op == "client"
+        {
+            match self.manager.resolve_agent_token(&request.token) {
+                Some((token_sid, agent)) if token_sid == sid => {
+                    self.client_op(sid, &agent, request.args, &mut lines, &mut writer)
+                        .await;
+                }
+                _ => {
+                    let denied = Response::err(ErrorCode::Denied, "unknown agent token");
+                    if let Ok(mut out) = serde_json::to_vec(&denied) {
+                        out.push(b'\n');
+                        let _ = writer.write_all(&out).await;
+                    }
+                }
+            }
+            let _ = writer.shutdown().await;
+            return;
+        }
         let response = self.handle_line(sid, &line).await;
         let Ok(mut out) = serde_json::to_vec(&response) else {
             return;

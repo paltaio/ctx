@@ -73,6 +73,7 @@ mod response;
 pub use event::{
     AgentCarry, AgentEngine, AgentFinished, AgentInput, AgentModel, AgentModelDiverged,
     AgentReasoning, AgentSource, AgentStarted, AgentStatus, AgentText, ApprovalRequested,
+    BridgeCancel, BridgeChunk, BridgeExec, BridgeOp, BridgeRead, BridgeRequest, BridgeWrite,
     CarryElision, ContextUsage, EngineAttempt, Event, LockConflict, Log, LoginDone, LoginPrompt,
     Notify, QuestionAsked, QuestionExpired, QuestionOption, QuestionSpec, RateLimited,
     RateLimitedAction, SessionBroken, SessionKit, SessionProfile, SessionResult, SessionState,
@@ -82,14 +83,15 @@ pub use event::{
 pub use framing::{FrameCodec, FrameReader, FrameWriter, FramingError};
 pub use request::{
     AccountAssign, AccountList, AccountLogin, AgentDefinition, ApprovalAnswer, ApprovalMode,
-    ApprovalPolicy, ApprovalTimeout, Caps, ContextBudget, ContextBudgetPolicy, ContextStep,
-    EgressSpec, EngineDeathPolicy, EngineHealth, EngineLogin, EngineLogout, EngineModels,
-    EngineStatus, EngineUsage, FsList, FsRead, Hello, ImageBuild, ImageFetch, ImageStatus,
-    KeyCreate, KeyList, KeyRevoke, KitList, LoginCancel, LoginInput, Policies, ProfileCreate,
-    ProfileDelete, ProfileEnv, ProfileList, ProfileSetEnv, QuestionAnswer, QuestionPolicy,
-    RESERVED_TOOL_NAMES, RateLimitAction, RateLimitPolicy, Request, SessionAttach, SessionCreate,
-    SessionDelete, SessionDetach, SessionInterrupt, SessionKill, SessionList, SessionRun,
-    SessionSend, SessionSetProfile, Shutdown, ToolRegister, ToolResult, ToolSpec,
+    ApprovalPolicy, ApprovalTimeout, BRIDGE_CHUNK_MAX, BridgeAnswer, BridgeData, BridgePolicy,
+    BridgeResult, Caps, ContextBudget, ContextBudgetPolicy, ContextStep, EgressSpec,
+    EngineDeathPolicy, EngineHealth, EngineLogin, EngineLogout, EngineModels, EngineStatus,
+    EngineUsage, FsList, FsRead, Hello, ImageBuild, ImageFetch, ImageStatus, KeyCreate, KeyList,
+    KeyRevoke, KitList, LoginCancel, LoginInput, Policies, ProfileCreate, ProfileDelete,
+    ProfileEnv, ProfileList, ProfileSetEnv, QuestionAnswer, QuestionPolicy, RESERVED_TOOL_NAMES,
+    RateLimitAction, RateLimitPolicy, Request, SessionAttach, SessionCreate, SessionDelete,
+    SessionDetach, SessionInterrupt, SessionKill, SessionList, SessionRun, SessionSend,
+    SessionSetProfile, Shutdown, ToolRegister, ToolResult, ToolSpec,
 };
 pub use response::{
     AccountEntry, AccountIdentity, AccountListOk, AccountLoginOk, EngineBinaryStatus,

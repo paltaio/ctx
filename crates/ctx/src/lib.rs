@@ -6,6 +6,8 @@ pub mod server;
 
 pub use ctx_image::config;
 #[doc(hidden)]
+pub use ctx_wire::base64;
+#[doc(hidden)]
 pub use ctx_wire::carry;
 #[doc(hidden)]
 pub mod egress {

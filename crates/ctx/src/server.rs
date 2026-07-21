@@ -25,7 +25,7 @@ use crate::engine::{
     AuthStatus, Engine, EngineError, LoginCtx, LoginFlow, LoginInputs, LoginPromptDetail,
     LoginSink, Profile, reserved_env_union,
 };
-use crate::harness::AnswerError;
+use crate::harness::{self, AnswerError};
 use crate::image::cache::fetch_targets;
 use crate::image::{BuildRequest, ImageBuilder, ImageError, StatusReport};
 use crate::kits;
@@ -35,17 +35,17 @@ use crate::session::SessionError;
 use crate::store::{Store, StoreError};
 use crate::wire::{
     AccountAssign, AccountEntry, AccountIdentity, AccountListOk, AccountLogin, AccountLoginOk,
-    EngineBinaryStatus, EngineLogin, EngineLoginOk, EngineLogout, EngineModels, EngineModelsOk,
-    EngineStatus, EngineStatusOk, EngineUsage, EngineUsageOk, ErrorCode, Event, EventFrame,
-    FetchedBinary, Frame, FrameCodec, FrameReader, FrameWriter, FramingError, FsEntry, FsEntryKind,
-    FsList, FsListOk, FsRead, FsReadOk, Hello, HelloOk, ImageFetch, ImageFetchOk, ImageReport,
-    ImageStatusOk, KeyCreate, KeyCreateOk, KeyInfo, KeyListOk, KeySummary, KitListOk, KitRow,
-    KitSurface, LoginCancel, LoginDone, LoginInput, LoginPrompt, ModelSummary, PROTO_VERSION,
-    ProfileAuth, ProfileAuthState, ProfileCreate, ProfileEnv, ProfileEnvOk, ProfileListOk,
-    ProfileSetEnv, ProfileSummary, RateLimitAction, RateLimitPolicy, ReqFrame, Request, ResFrame,
-    SessionAttach, SessionAttachOk, SessionBroken, SessionCreate, SessionCreateOk, SessionListOk,
-    SessionRun, SessionSend, SessionSetProfile, SessionState, SessionSummary, ToolResult, ToolSpec,
-    error_chain,
+    BridgeAnswer, BridgeData, BridgeResult, EngineBinaryStatus, EngineLogin, EngineLoginOk,
+    EngineLogout, EngineModels, EngineModelsOk, EngineStatus, EngineStatusOk, EngineUsage,
+    EngineUsageOk, ErrorCode, Event, EventFrame, FetchedBinary, Frame, FrameCodec, FrameReader,
+    FrameWriter, FramingError, FsEntry, FsEntryKind, FsList, FsListOk, FsRead, FsReadOk, Hello,
+    HelloOk, ImageFetch, ImageFetchOk, ImageReport, ImageStatusOk, KeyCreate, KeyCreateOk, KeyInfo,
+    KeyListOk, KeySummary, KitListOk, KitRow, KitSurface, LoginCancel, LoginDone, LoginInput,
+    LoginPrompt, ModelSummary, PROTO_VERSION, ProfileAuth, ProfileAuthState, ProfileCreate,
+    ProfileEnv, ProfileEnvOk, ProfileListOk, ProfileSetEnv, ProfileSummary, RateLimitAction,
+    RateLimitPolicy, ReqFrame, Request, ResFrame, SessionAttach, SessionAttachOk, SessionBroken,
+    SessionCreate, SessionCreateOk, SessionListOk, SessionRun, SessionSend, SessionSetProfile,
+    SessionState, SessionSummary, ToolResult, ToolSpec, error_chain,
 };
 
 use ctx_core::bridge::BridgeClients;
@@ -341,6 +341,16 @@ impl Server {
         if let Authority::Key { id, scopes, .. } = &conn.authority {
             tracing::debug!(key = %id, ?scopes, caps = ?conn.caps, "keyed connection open");
         }
+        // A bridge-capable connection gets an outbox: `bridge.*` frames
+        // for calls targeting it arrive there and go out on this sink,
+        // never through the hub or the store.
+        let mut bridge_rx = match &self.core {
+            Some(core) if bridge_capable(&conn.caps, &conn.authority) => {
+                Some(core.harness().register_bridge_outbox(&conn.owner))
+            }
+            _ => None,
+        };
+        let bridged = bridge_rx.is_some();
         // Slow, connection-free handler prefixes run here so the loop keeps
         // draining `live_rx`, serving later requests, and observing cancel
         // while they run; each task returns an outcome the loop finalizes.
@@ -369,49 +379,18 @@ impl Server {
                     // answer under; skip them.
                     Some(Ok(Ok(_))) => {}
                 },
-                item = live_rx.recv() => match item {
-                    // Items queued by a forwarder that a re-attach or
-                    // detach has since replaced carry a stale generation;
-                    // only the session's current generation counts.
-                    Some(LiveItem::Event(generation, frame)) => {
-                        if conn
-                            .attached
-                            .get(&frame.sid)
-                            .is_some_and(|a| a.generation == generation)
-                            && self.frame_visible(&conn.owner, &frame)
-                            && let Err(e) = sink.send(&Frame::Event(frame)).await
-                        {
-                            break Err(ServeError::Transport(e));
-                        }
-                    }
-                    // The hub dropped this connection's subscription for
-                    // lag: its view of the session is no longer gapless,
-                    // so close the connection and let the caller
-                    // reconnect and backfill.
-                    Some(LiveItem::Lagged { generation, session })
-                        if conn
-                            .attached
-                            .get(&session)
-                            .is_some_and(|a| a.generation == generation) =>
-                    {
-                        conn.attached.remove(&session);
-                        if let Some(bridge) = self.bridge_clients() {
-                            bridge.detach(&session, &conn.owner);
-                        }
-                        break Ok(());
-                    }
-                    // Login frames are bound to this connection, not an
-                    // attach generation; they always go out.
-                    Some(LiveItem::Login(frame)) => {
+                item = live_rx.recv() => match self.forward_live(item, sink, &mut conn).await {
+                    Ok(true) => {}
+                    Ok(false) => break Ok(()),
+                    Err(e) => break Err(e),
+                },
+                frame = recv_bridge(&mut bridge_rx), if bridge_rx.is_some() => match frame {
+                    Some(frame) => {
                         if let Err(e) = sink.send(&Frame::Event(frame)).await {
                             break Err(ServeError::Transport(e));
                         }
                     }
-                    Some(LiveItem::LoginEnded { login_id }) => {
-                        conn.logins.remove(&login_id);
-                    }
-                    // A stale sentinel is dropped like any stale frame.
-                    Some(LiveItem::Lagged { .. }) | None => {}
+                    None => bridge_rx = None,
                 },
                 outcome = tasks.join_next(), if !tasks.is_empty() => match outcome {
                     Some(Ok(outcome)) => {
@@ -428,10 +407,72 @@ impl Server {
                 },
             }
         };
+        // The outbox goes first so live bridge calls targeting this
+        // connection settle with the disconnect error before the routing
+        // record is detached.
+        if bridged && let Some(core) = &self.core {
+            core.harness().drop_bridge_outbox(&conn.owner);
+        }
         // Dropping `tasks` here aborts any still-pending offloaded prefix,
         // so no spawned handler outlives the connection.
         self.close_connection(conn, live_rx).await;
         result
+    }
+
+    /// Disposes one funnel item on the connection loop; `Ok(false)`
+    /// closes the connection.
+    async fn forward_live<K>(
+        &self,
+        item: Option<LiveItem>,
+        sink: &mut K,
+        conn: &mut Connection,
+    ) -> Result<bool, ServeError>
+    where
+        K: for<'a> Sink<&'a Frame, Error = FramingError> + Unpin,
+    {
+        match item {
+            // Items queued by a forwarder that a re-attach or detach has
+            // since replaced carry a stale generation; only the session's
+            // current generation counts.
+            Some(LiveItem::Event(generation, frame)) => {
+                if conn
+                    .attached
+                    .get(&frame.sid)
+                    .is_some_and(|a| a.generation == generation)
+                    && self.frame_visible(&conn.owner, &frame)
+                {
+                    sink.send(&Frame::Event(frame)).await?;
+                }
+            }
+            // The hub dropped this connection's subscription for lag: its
+            // view of the session is no longer gapless, so close the
+            // connection and let the caller reconnect and backfill.
+            Some(LiveItem::Lagged {
+                generation,
+                session,
+            }) if conn
+                .attached
+                .get(&session)
+                .is_some_and(|a| a.generation == generation) =>
+            {
+                conn.attached.remove(&session);
+                if let Some(bridge) = self.bridge_clients() {
+                    bridge.detach(&session, &conn.owner);
+                }
+                return Ok(false);
+            }
+            // Login frames are bound to this connection, not an attach
+            // generation; they always go out.
+            Some(LiveItem::Login(frame)) => {
+                sink.send(&Frame::Event(frame)).await?;
+            }
+            Some(LiveItem::LoginEnded { login_id }) => {
+                conn.logins.remove(&login_id);
+            }
+            // A stale sentinel is dropped like any stale frame.
+            Some(LiveItem::Lagged { .. }) | None => {}
+        }
+        Ok(true)
     }
 
     /// Tears a closed connection down: releases its tool owner, aborts its
@@ -1055,6 +1096,9 @@ impl Server {
                 }
             }
             Request::ToolResult(result) => tool_result_res(core, id, result, conn).await,
+            Request::BridgeAnswer(answer) => bridge_answer_res(core, id, answer, conn).await,
+            Request::BridgeData(data) => bridge_data_res(core, id, data, conn).await,
+            Request::BridgeResult(result) => bridge_result_res(core, id, result, conn).await,
             Request::ProfileCreate(create) => profile_create_res(core, id, create).await,
             Request::ProfileSetEnv(set) => profile_set_env_res(core, id, set).await,
             Request::ProfileEnv(env) => profile_env_res(core, id, env).await,
@@ -2223,7 +2267,7 @@ async fn fs_read_res(core: &Ctx, store: &Arc<dyn Store>, id: &str, read: FsRead)
         bytes.truncate(filled);
         let eof = offset + u64::try_from(filled).unwrap_or(u64::MAX) >= size;
         Ok(FsReadOk {
-            data: base64(&bytes),
+            data: crate::base64::encode(&bytes),
             eof,
             size,
         })
@@ -2233,28 +2277,6 @@ async fn fs_read_res(core: &Ctx, store: &Arc<dyn Store>, id: &str, read: FsRead)
         Ok(ok) => ok_res(id, &ok),
         Err(e) => e.into_res(id),
     }
-}
-
-/// Standard base64 with padding, for `fs.read` windows.
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b1 = chunk.get(1).copied();
-        let b2 = chunk.get(2).copied();
-        let group = (u32::from(chunk[0]) << 16)
-            | (u32::from(b1.unwrap_or(0)) << 8)
-            | u32::from(b2.unwrap_or(0));
-        let sextet = |shift: u32| {
-            let index = u8::try_from((group >> shift) & 63).unwrap_or(0);
-            char::from(ALPHABET[usize::from(index)])
-        };
-        out.push(sextet(18));
-        out.push(sextet(12));
-        out.push(if b1.is_some() { sextet(6) } else { '=' });
-        out.push(if b2.is_some() { sextet(0) } else { '=' });
-    }
-    out
 }
 
 /// Maps a core failure onto the closed error-code set.
@@ -2302,6 +2324,65 @@ fn answer_res(id: &str, result: Result<(), AnswerError>) -> ResFrame {
     match result {
         Ok(()) => ResFrame::ok_empty(id),
         Err(e) => ResFrame::error(id, answer_code(&e), error_chain(&e)),
+    }
+}
+
+/// Routes a client's `bridge.answer` under its connection identity.
+async fn bridge_answer_res(
+    core: &Ctx,
+    id: &str,
+    answer: BridgeAnswer,
+    conn: &Connection,
+) -> ResFrame {
+    let result = core
+        .harness()
+        .bridge_answer(&conn.owner, &answer.bridge, answer.allow, answer.reason)
+        .await;
+    bridge_res(id, result)
+}
+
+/// Routes a client's `bridge.data` chunk under its connection identity.
+async fn bridge_data_res(core: &Ctx, id: &str, data: BridgeData, conn: &Connection) -> ResFrame {
+    let result = core
+        .harness()
+        .bridge_data(
+            &conn.owner,
+            &data.bridge,
+            &data.stream,
+            &data.data,
+            data.eof,
+        )
+        .await;
+    bridge_res(id, result)
+}
+
+/// Routes a client's `bridge.result` under its connection identity.
+async fn bridge_result_res(
+    core: &Ctx,
+    id: &str,
+    result: BridgeResult,
+    conn: &Connection,
+) -> ResFrame {
+    let routed = core
+        .harness()
+        .bridge_result(&conn.owner, &result.bridge, result.exit, result.error)
+        .await;
+    bridge_res(id, routed)
+}
+
+/// Answers a routed `bridge.answer`, `bridge.data`, or `bridge.result`.
+fn bridge_res(id: &str, result: Result<(), harness::BridgeRefusal>) -> ResFrame {
+    match result {
+        Ok(()) => ResFrame::ok_empty(id),
+        Err(e) => {
+            let code = match &e {
+                harness::BridgeRefusal::NotFound { .. } => ErrorCode::NotFound,
+                harness::BridgeRefusal::Denied => ErrorCode::Denied,
+                harness::BridgeRefusal::Stale { .. } => ErrorCode::Stale,
+                harness::BridgeRefusal::Invalid { .. } => ErrorCode::Invalid,
+            };
+            ResFrame::error(id, code, e.to_string())
+        }
     }
 }
 
@@ -3043,6 +3124,15 @@ async fn send_login_event(
     }
 }
 
+/// The next frame from a connection's bridge outbox; pends forever when
+/// the connection has none.
+async fn recv_bridge(rx: &mut Option<mpsc::Receiver<EventFrame>>) -> Option<EventFrame> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// One item from a frame transport: a transport failure, or a frame that
 /// may itself have failed to parse.
 type FrameItem = Result<Result<Frame, serde_json::Error>, FramingError>;
@@ -3132,7 +3222,10 @@ fn required_grant(request: &Request) -> Grant {
         | Request::QuestionAnswer(_)
         | Request::ApprovalAnswer(_)
         | Request::ToolRegister(_)
-        | Request::ToolResult(_) => Grant::Sessions,
+        | Request::ToolResult(_)
+        | Request::BridgeAnswer(_)
+        | Request::BridgeData(_)
+        | Request::BridgeResult(_) => Grant::Sessions,
         Request::AccountList(_) | Request::AccountLogin(_) => Grant::Accounts,
         // session.set_profile and account.assign name credential
         // profiles by name, which a tenant must not do; the rest is
@@ -3696,21 +3789,6 @@ mod tests {
 
         async fn list(&self, _: &[String]) -> Result<Vec<SandboxInfo>, SandboxError> {
             Ok(Vec::new())
-        }
-    }
-
-    #[test]
-    fn base64_matches_the_rfc_4648_vectors() {
-        for (input, expected) in [
-            ("", ""),
-            ("f", "Zg=="),
-            ("fo", "Zm8="),
-            ("foo", "Zm9v"),
-            ("foob", "Zm9vYg=="),
-            ("fooba", "Zm9vYmE="),
-            ("foobar", "Zm9vYmFy"),
-        ] {
-            assert_eq!(base64(input.as_bytes()), expected, "{input:?}");
         }
     }
 

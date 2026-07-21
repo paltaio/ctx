@@ -2,6 +2,7 @@
 //! policy grammar, carry framing, wait primitives, and the kit and
 //! profile types wire payloads embed.
 
+pub mod base64;
 pub mod carry;
 pub mod egress;
 pub mod kits;

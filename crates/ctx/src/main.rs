@@ -16,11 +16,12 @@ use ctx::server::{Server, WsConfig};
 use ctx::session::{IdleReaper, ReaperConfig};
 use ctx::wire::{
     EngineStatus, EngineStatusOk, EventFrame, Frame, KeyCreate, KeyCreateOk, KeyList, KeyListOk,
-    KeyRevoke, Request, ResFrame, SessionAttach, SessionCreate, SessionDelete, SessionInterrupt,
-    SessionKill, SessionList, SessionListOk, SessionSend, error_chain,
+    KeyRevoke, ReqFrame, Request, ResFrame, SessionAttach, SessionCreate, SessionDelete,
+    SessionInterrupt, SessionKill, SessionList, SessionListOk, SessionSend, error_chain,
 };
 use serde_json::Value;
 
+mod bridge;
 mod client;
 mod loop_cmd;
 mod remotes;
@@ -62,7 +63,7 @@ const USAGE: &str =
        ctx session create --engine ENGINE --prompt TEXT [--model M] [--effort E]
                    [--profile NAME] [--socket PATH]
        ctx session send ID --text TEXT [--agent A] [--model M] [--effort E] [--socket PATH]
-       ctx session attach ID [--after-seq N] [--bridge] [--socket PATH]
+       ctx session attach ID [--after-seq N] [--bridge [--bridge-auto]] [--socket PATH]
        ctx session list [--socket PATH]
        ctx session interrupt ID [--agent A] [--socket PATH]
        ctx session kill ID [--socket PATH]
@@ -152,6 +153,9 @@ enum SessionCmd {
         /// attach rides, so the session's agents can reach this client
         /// through `ctx client`.
         bridge: bool,
+        /// Auto-approve every bridge request on this connection instead
+        /// of prompting per request.
+        bridge_auto: bool,
     },
     List,
     Interrupt {
@@ -514,6 +518,12 @@ fn parse_session(args: &[String]) -> Result<Cmd, String> {
             let before = rest.len();
             rest.retain(|arg| arg != "--bridge");
             let bridge = rest.len() < before;
+            let before = rest.len();
+            rest.retain(|arg| arg != "--bridge-auto");
+            let bridge_auto = rest.len() < before;
+            if bridge_auto && !bridge {
+                return Err("--bridge-auto requires --bridge".to_owned());
+            }
             let mut after_seq = None;
             collect_flags(
                 &rest,
@@ -529,6 +539,7 @@ fn parse_session(args: &[String]) -> Result<Cmd, String> {
                 session,
                 after_seq,
                 bridge,
+                bridge_auto,
             }
         }
         "list" => {
@@ -1102,8 +1113,11 @@ async fn session_command(
             session_act(client, "session.send", "sent", &session, &request).await
         }
         SessionCmd::Attach {
-            session, after_seq, ..
-        } => session_attach(client, redial, session, after_seq).await,
+            session,
+            after_seq,
+            bridge_auto,
+            ..
+        } => session_attach(client, redial, session, after_seq, bridge_auto).await,
         SessionCmd::List => session_list(client).await,
         SessionCmd::Interrupt { session, agent } => {
             let request = Request::SessionInterrupt(SessionInterrupt {
@@ -1178,15 +1192,17 @@ const RECONNECT_ATTEMPTS: u32 = 8;
 
 /// The client mode behind `ctx session attach`: streams the session's
 /// events as JSON lines - the backfill after `after_seq`, then live -
-/// until the session reaches a terminal state. A dropped connection is
-/// redialed with backoff and the attach resumes from the last seq
-/// printed, so every event is printed exactly once across the gap;
-/// protocol and authentication failures stay fatal.
+/// until the session reaches a terminal state, serving any `bridge.*`
+/// frames addressed to this connection along the way. A dropped
+/// connection is redialed with backoff and the attach resumes from the
+/// last seq printed, so every event is printed exactly once across the
+/// gap; protocol and authentication failures stay fatal.
 async fn session_attach(
     client: &mut client::Client,
     redial: &Redial,
     session: String,
     after_seq: u64,
+    bridge_auto: bool,
 ) -> Result<u8, Box<dyn std::error::Error>> {
     let mut cursor = after_seq;
     let res = client
@@ -1195,21 +1211,52 @@ async fn session_attach(
     if !res.ok {
         return Err(res_failure("session.attach", &res).into());
     }
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(32);
+    let (ctl_tx, mut ctl_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut serve = bridge::BridgeServe::new(bridge_auto, out_tx, ctl_tx);
+    let mut next_req = 0u64;
     loop {
-        match client.next().await {
-            Ok(Frame::Event(event)) => {
-                if !advance_cursor(&mut cursor, &event, &session) {
-                    continue;
+        let request = tokio::select! {
+            frame = client.next() => match frame {
+                Ok(Frame::Event(event)) if event.r#type.starts_with("bridge.") => {
+                    serve.handle(event).await;
+                    None
                 }
-                println!("{}", serde_json::to_string(&event)?);
-                if event.sid == session && attach_done(&event) {
-                    return Ok(0);
+                Ok(Frame::Event(event)) => {
+                    if !advance_cursor(&mut cursor, &event, &session) {
+                        continue;
+                    }
+                    println!("{}", serde_json::to_string(&event)?);
+                    if event.sid == session && attach_done(&event) {
+                        return Ok(0);
+                    }
+                    None
                 }
+                Ok(Frame::Res(_)) => None,
+                Ok(Frame::Req(_)) => return Err("unexpected request frame from the daemon".into()),
+                Err(e) if e.is_disconnect() => {
+                    eprintln!("ctx: connection lost; reconnecting");
+                    serve.reset();
+                    *client = reattach(redial, &session, cursor).await?;
+                    None
+                }
+                Err(e) => return Err(e.into()),
+            },
+            request = ctl_rx.recv() => request,
+            request = out_rx.recv() => request,
+            verdict = serve.verdict() => {
+                serve.resolve(verdict).await;
+                None
             }
-            Ok(Frame::Res(_)) => {}
-            Ok(Frame::Req(_)) => return Err("unexpected request frame from the daemon".into()),
+        };
+        let Some(request) = request else { continue };
+        next_req += 1;
+        let frame = Frame::Req(ReqFrame::new(format!("br{next_req}"), &request)?);
+        match client.send(&frame).await {
+            Ok(()) => {}
             Err(e) if e.is_disconnect() => {
                 eprintln!("ctx: connection lost; reconnecting");
+                serve.reset();
                 *client = reattach(redial, &session, cursor).await?;
             }
             Err(e) => return Err(e.into()),
@@ -1609,6 +1656,7 @@ mod tests {
                     session,
                     after_seq,
                     bridge,
+                    bridge_auto,
                 },
             ..
         } = cmd
@@ -1618,6 +1666,7 @@ mod tests {
         assert_eq!(session, "s1");
         assert_eq!(after_seq, 0);
         assert!(!bridge);
+        assert!(!bridge_auto);
 
         let cmd = parse(&args(&[
             "session",

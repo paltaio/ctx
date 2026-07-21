@@ -17,11 +17,11 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 /// The env var carrying the caller's agent token.
-const AGENT_TOKEN_ENV: &str = "CTX_AGENT";
+pub(crate) const AGENT_TOKEN_ENV: &str = "CTX_AGENT";
 /// The env var overriding the harness socket path.
-const HARNESS_SOCK_ENV: &str = "CTX_HARNESS_SOCK";
+pub(crate) const HARNESS_SOCK_ENV: &str = "CTX_HARNESS_SOCK";
 /// Where the harness socket is mounted in the sandbox.
-const DEFAULT_HARNESS_SOCK: &str = "/ctx/sock/harness.sock";
+pub(crate) const DEFAULT_HARNESS_SOCK: &str = "/ctx/sock/harness.sock";
 
 pub(crate) const USAGE: &str = "\
 usage: ctx ask <prompt> [--option TEXT]... [--multi] [--allow-other] [--block S]
@@ -34,7 +34,10 @@ usage: ctx ask <prompt> [--option TEXT]... [--multi] [--allow-other] [--block S]
        ctx fetch <url> [--method M] [--header NAME:VALUE]... [--data TEXT] [--out PATH] [--proxy URL]
        ctx result [--file PATH]
        ctx tool <name> [--json JSON]
-       ctx wait <id>... [--any | --all] [--timeout S]";
+       ctx wait <id>... [--any | --all] [--timeout S]
+       ctx client exec [--timeout S] [--cwd PATH] -- <argv...>
+       ctx client read <path>
+       ctx client write <path>";
 
 pub(crate) fn run(op: &str, args: &[String]) -> ExitCode {
     let call = match build_call(op, args, &mut std::io::stdin()) {

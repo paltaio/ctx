@@ -131,6 +131,7 @@ fn full_session_create() -> Request {
             turn_max_s: 1800,
             tool_timeout_s: 90,
             callback_grace_s: 30,
+            bridge: None,
         }),
         agents: Some(BTreeMap::from([
             (

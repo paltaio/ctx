@@ -1062,39 +1062,9 @@ async fn a_pool_account_login_lands_an_unbound_pool_account() {
     );
 }
 
-/// Decodes standard base64 independently of the server's encoder.
+/// Decodes an `fs.read` window's base64.
 fn debase64(data: &str) -> Vec<u8> {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let value = |c: u8| {
-        u8::try_from(
-            ALPHABET
-                .iter()
-                .position(|&a| a == c)
-                .expect("a base64 character"),
-        )
-        .unwrap()
-    };
-    let mut out = Vec::new();
-    for chunk in data.as_bytes().chunks(4) {
-        let [first, second, third, fourth] = chunk else {
-            panic!("base64 length is a multiple of four");
-        };
-        let mut group = (u32::from(value(*first)) << 18) | (u32::from(value(*second)) << 12);
-        if *third != b'=' {
-            group |= u32::from(value(*third)) << 6;
-        }
-        if *fourth != b'=' {
-            group |= u32::from(value(*fourth));
-        }
-        out.push(u8::try_from((group >> 16) & 255).unwrap());
-        if *third != b'=' {
-            out.push(u8::try_from((group >> 8) & 255).unwrap());
-        }
-        if *fourth != b'=' {
-            out.push(u8::try_from(group & 255).unwrap());
-        }
-    }
-    out
+    ctx::base64::decode(data).unwrap()
 }
 
 fn fs_list(session: &str, path: Option<&str>) -> Request {

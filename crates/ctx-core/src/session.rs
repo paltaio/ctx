@@ -1899,6 +1899,13 @@ fn validate_policies(spec: &SessionCreate) -> Result<(), SessionError> {
             detail: "question ttl_s must be positive".to_owned(),
         });
     }
+    if let Some(bridge) = &policies.bridge
+        && bridge.block_s == 0
+    {
+        return Err(SessionError::InvalidPolicy {
+            detail: "bridge block_s must be positive".to_owned(),
+        });
+    }
     if let Some(ContextBudgetPolicy::On(budget)) = &policies.context_budget
         && let Err(detail) = budget.validate()
     {

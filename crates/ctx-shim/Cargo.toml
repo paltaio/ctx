@@ -7,9 +7,10 @@ edition = "2024"
 workspace = true
 
 [dependencies]
+ctx-wire = { path = "../ctx-wire" }
 nix = { workspace = true, features = ["process"] }
 serde_json.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "signal", "time"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt", "signal", "time"] }
 
 [dev-dependencies]
 tempfile.workspace = true

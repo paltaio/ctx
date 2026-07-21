@@ -26,6 +26,9 @@ wire_enum! {
         "session.delete" => SessionDelete(SessionDelete),
         "question.answer" => QuestionAnswer(QuestionAnswer),
         "approval.answer" => ApprovalAnswer(ApprovalAnswer),
+        "bridge.answer" => BridgeAnswer(BridgeAnswer),
+        "bridge.data" => BridgeData(BridgeData),
+        "bridge.result" => BridgeResult(BridgeResult),
         "login.input" => LoginInput(LoginInput),
         "login.cancel" => LoginCancel(LoginCancel),
         "tool.register" => ToolRegister(ToolRegister),
@@ -286,6 +289,45 @@ pub struct ApprovalAnswer {
     pub allow: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// The most decoded bytes one `bridge.data` chunk may carry, in either
+/// direction.
+pub const BRIDGE_CHUNK_MAX: usize = 262_144;
+
+/// The client's policy verdict on a bridge call it was asked to serve.
+/// Accepted only from the call's target connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeAnswer {
+    /// The bridge call id the verdict answers.
+    pub bridge: String,
+    pub allow: bool,
+    /// The client's reason for a denial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// One output chunk of a bridge call, client to server: `stdout` or
+/// `stderr` for exec, `data` for read. Base64, capped at
+/// [`BRIDGE_CHUNK_MAX`] decoded bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeData {
+    pub bridge: String,
+    pub stream: String,
+    pub data: String,
+    #[serde(default)]
+    pub eof: bool,
+}
+
+/// Settles a bridge call: `exit` for exec, neither field for a clean
+/// read or write, `error` for a client-side failure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeResult {
+    pub bridge: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Feeds a code or token into a running login flow.
@@ -615,6 +657,10 @@ pub struct Policies {
     /// connection is gone.
     #[serde(default = "default_callback_grace_s")]
     pub callback_grace_s: u64,
+    /// How long a client-bridge call may block its helper; absent means
+    /// the default window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge: Option<BridgePolicy>,
 }
 
 impl Default for Policies {
@@ -629,8 +675,29 @@ impl Default for Policies {
             turn_max_s: default_turn_max_s(),
             tool_timeout_s: default_tool_timeout_s(),
             callback_grace_s: default_callback_grace_s(),
+            bridge: None,
         }
     }
+}
+
+/// The ceiling on one bridge call's blocking window, in seconds; the
+/// helper's `--timeout` may shorten it, never exceed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgePolicy {
+    #[serde(default = "default_bridge_block_s")]
+    pub block_s: u64,
+}
+
+impl Default for BridgePolicy {
+    fn default() -> Self {
+        Self {
+            block_s: default_bridge_block_s(),
+        }
+    }
+}
+
+fn default_bridge_block_s() -> u64 {
+    600
 }
 
 fn default_carry_budget() -> f64 {
