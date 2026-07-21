@@ -11,6 +11,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ctx::wire::{
     Frame, FrameCodec, FramingError, Hello, PROTO_VERSION, ReqFrame, Request, ResFrame,
@@ -53,6 +54,42 @@ pub(crate) enum ClientError {
     Closed,
     #[error("unexpected {kind} frame from the daemon")]
     Unexpected { kind: &'static str },
+}
+
+impl ClientError {
+    /// Whether the failure is a dropped or unreachable connection - the
+    /// class a reconnecting caller redials - rather than a protocol or
+    /// authentication failure, which no retry can fix.
+    pub(crate) fn is_disconnect(&self) -> bool {
+        matches!(
+            self,
+            Self::Connect { .. }
+                | Self::ConnectWs { .. }
+                | Self::Unix(_)
+                | Self::Ws(_)
+                | Self::Closed
+        )
+    }
+}
+
+/// Exponential redial delays: each draw doubles the next one, up to the
+/// cap.
+pub(crate) struct Backoff {
+    next: Duration,
+    cap: Duration,
+}
+
+impl Backoff {
+    pub(crate) fn new(base: Duration, cap: Duration) -> Self {
+        Self { next: base, cap }
+    }
+
+    /// The delay to wait before the next attempt.
+    pub(crate) fn next_delay(&mut self) -> Duration {
+        let delay = self.next;
+        self.next = (delay * 2).min(self.cap);
+        delay
+    }
 }
 
 /// The frame transport under a client connection.
@@ -204,5 +241,31 @@ mod tests {
         assert_eq!(ws_endpoint("wss://host/"), "wss://host/ws");
         assert_eq!(ws_endpoint("wss://host/ws"), "wss://host/ws");
         assert_eq!(ws_endpoint("ws://host:1/custom"), "ws://host:1/custom");
+    }
+
+    #[test]
+    fn backoff_doubles_each_delay_up_to_the_cap() {
+        let mut backoff = Backoff::new(Duration::from_millis(250), Duration::from_secs(4));
+        let delays: Vec<u128> = (0..7).map(|_| backoff.next_delay().as_millis()).collect();
+        assert_eq!(delays, [250, 500, 1000, 2000, 4000, 4000, 4000]);
+    }
+
+    #[test]
+    fn only_dropped_connections_class_as_disconnects() {
+        assert!(ClientError::Closed.is_disconnect());
+        assert!(
+            ClientError::Connect {
+                path: PathBuf::from("/tmp/none.sock"),
+                source: io::Error::from(io::ErrorKind::ConnectionRefused),
+            }
+            .is_disconnect()
+        );
+        assert!(
+            !ClientError::Hello {
+                detail: "(denied): authentication failed".to_owned()
+            }
+            .is_disconnect()
+        );
+        assert!(!ClientError::Unexpected { kind: "binary" }.is_disconnect());
     }
 }

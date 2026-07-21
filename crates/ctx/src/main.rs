@@ -749,8 +749,9 @@ async fn run(invocation: Invocation) -> Result<u8, Box<dyn std::error::Error>> {
             return key_command(&mut client, cmd).await;
         }
         Cmd::Session { socket, cmd } => {
-            let mut client = connect_target(remote, socket.as_deref()).await?;
-            return session_command(&mut client, cmd).await;
+            let redial = resolve_redial(remote, socket.as_deref())?;
+            let mut client = redial.connect().await?;
+            return session_command(&mut client, cmd, &redial).await;
         }
         Cmd::RemoteAdd {
             name,
@@ -886,21 +887,49 @@ async fn image_status(
     Ok(())
 }
 
+/// A client command's resolved dial target, kept past the first
+/// connection so the attach stream can redial a dropped one.
+enum Redial {
+    Unix(PathBuf),
+    Ws {
+        url: String,
+        key: remotes::RemoteKey,
+    },
+}
+
+impl Redial {
+    /// Opens one wire connection to the target, hello included.
+    async fn connect(&self) -> Result<client::Client, client::ClientError> {
+        match self {
+            Self::Unix(socket) => client::Client::connect_unix(socket).await,
+            Self::Ws { url, key } => client::Client::connect_ws(url, key).await,
+        }
+    }
+}
+
 /// Resolves the command's target - the `-r` flag, the env selection,
-/// the remotes file's default - and opens the wire connection: the
-/// remote's WS endpoint, or the local unix socket.
-async fn connect_target(
+/// the remotes file's default - to the address a client connection
+/// dials: the remote's WS endpoint, or the local unix socket.
+fn resolve_redial(
     remote: Option<&str>,
     socket: Option<&Path>,
-) -> Result<client::Client, Box<dyn std::error::Error>> {
+) -> Result<Redial, Box<dyn std::error::Error>> {
     let path = remotes::config_path()?;
     match remotes::resolve(remote, &remotes::EnvSelection::from_env(), &path)? {
         remotes::Target::Local => {
             let socket = socket.ok_or("no daemon socket: pass --socket or select a remote")?;
-            Ok(client::Client::connect_unix(socket).await?)
+            Ok(Redial::Unix(socket.to_owned()))
         }
-        remotes::Target::Remote { url, key } => Ok(client::Client::connect_ws(&url, &key).await?),
+        remotes::Target::Remote { url, key } => Ok(Redial::Ws { url, key }),
     }
+}
+
+/// Resolves the command's target and opens the wire connection.
+async fn connect_target(
+    remote: Option<&str>,
+    socket: Option<&Path>,
+) -> Result<client::Client, Box<dyn std::error::Error>> {
+    Ok(resolve_redial(remote, socket)?.connect().await?)
 }
 
 /// The client mode behind `ctx engine status`: one `engine.status`
@@ -1026,6 +1055,7 @@ async fn key_revoke(
 async fn session_command(
     client: &mut client::Client,
     cmd: SessionCmd,
+    redial: &Redial,
 ) -> Result<u8, Box<dyn std::error::Error>> {
     match cmd {
         SessionCmd::Create(create) => session_create(client, create).await,
@@ -1035,7 +1065,7 @@ async fn session_command(
             session_act(client, "session.send", "sent", &session, &request).await
         }
         SessionCmd::Attach { session, after_seq } => {
-            session_attach(client, session, after_seq).await
+            session_attach(client, redial, session, after_seq).await
         }
         SessionCmd::List => session_list(client).await,
         SessionCmd::Interrupt { session, agent } => {
@@ -1100,34 +1130,106 @@ async fn session_act(
     Ok(0)
 }
 
+/// The first redial delay after a dropped attach stream.
+const RECONNECT_BASE: Duration = Duration::from_millis(250);
+
+/// The redial delay cap.
+const RECONNECT_CAP: Duration = Duration::from_secs(4);
+
+/// Consecutive failed redials before the attach gives up.
+const RECONNECT_ATTEMPTS: u32 = 8;
+
 /// The client mode behind `ctx session attach`: streams the session's
 /// events as JSON lines - the backfill after `after_seq`, then live -
-/// until the session reaches a terminal state or its stream breaks.
+/// until the session reaches a terminal state. A dropped connection is
+/// redialed with backoff and the attach resumes from the last seq
+/// printed, so every event is printed exactly once across the gap;
+/// protocol and authentication failures stay fatal.
 async fn session_attach(
     client: &mut client::Client,
+    redial: &Redial,
     session: String,
     after_seq: u64,
 ) -> Result<u8, Box<dyn std::error::Error>> {
-    let attach = Request::SessionAttach(SessionAttach {
-        session: session.clone(),
-        after_seq,
-    });
-    let res = client.round_trip("attach", &attach).await?;
+    let mut cursor = after_seq;
+    let res = client
+        .round_trip("attach", &attach_request(&session, cursor))
+        .await?;
     if !res.ok {
         return Err(res_failure("session.attach", &res).into());
     }
     loop {
-        match client.next().await? {
-            Frame::Event(event) => {
+        match client.next().await {
+            Ok(Frame::Event(event)) => {
+                if !advance_cursor(&mut cursor, &event, &session) {
+                    continue;
+                }
                 println!("{}", serde_json::to_string(&event)?);
                 if event.sid == session && attach_done(&event) {
                     return Ok(0);
                 }
             }
-            Frame::Res(_) => {}
-            Frame::Req(_) => return Err("unexpected request frame from the daemon".into()),
+            Ok(Frame::Res(_)) => {}
+            Ok(Frame::Req(_)) => return Err("unexpected request frame from the daemon".into()),
+            Err(e) if e.is_disconnect() => {
+                eprintln!("ctx: connection lost; reconnecting");
+                *client = reattach(redial, &session, cursor).await?;
+            }
+            Err(e) => return Err(e.into()),
         }
     }
+}
+
+/// The `session.attach` request resuming after a seq.
+fn attach_request(session: &str, after_seq: u64) -> Request {
+    Request::SessionAttach(SessionAttach {
+        session: session.to_owned(),
+        after_seq,
+    })
+}
+
+/// Advances the attach resume cursor over one streamed event: the
+/// session's events move it forward, and a seq at or below it is a
+/// replayed duplicate to drop. Returns whether to print the event.
+fn advance_cursor(cursor: &mut u64, event: &EventFrame, session: &str) -> bool {
+    if event.sid != session {
+        return true;
+    }
+    if event.seq <= *cursor {
+        return false;
+    }
+    *cursor = event.seq;
+    true
+}
+
+/// Redials a dropped attach stream: a fresh connection, hello, and
+/// re-attach after the cursor, with exponential backoff between
+/// attempts. Failed connections burn attempts; a refused hello or
+/// attach is fatal, since retrying cannot change the answer.
+async fn reattach(
+    redial: &Redial,
+    session: &str,
+    after_seq: u64,
+) -> Result<client::Client, Box<dyn std::error::Error>> {
+    let mut backoff = client::Backoff::new(RECONNECT_BASE, RECONNECT_CAP);
+    for _ in 0..RECONNECT_ATTEMPTS {
+        tokio::time::sleep(backoff.next_delay()).await;
+        let mut client = match redial.connect().await {
+            Ok(client) => client,
+            Err(e) if e.is_disconnect() => continue,
+            Err(e) => return Err(e.into()),
+        };
+        match client
+            .round_trip("attach", &attach_request(session, after_seq))
+            .await
+        {
+            Ok(res) if res.ok => return Ok(client),
+            Ok(res) => return Err(res_failure("session.attach", &res).into()),
+            Err(e) if e.is_disconnect() => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(format!("connection lost; gave up after {RECONNECT_ATTEMPTS} reconnect attempts").into())
 }
 
 /// Whether an event ends an attach stream: a terminal session state, or
@@ -1486,6 +1588,30 @@ mod tests {
 
         assert!(parse(&args(&["session", "attach", "s1", "--after-seq", "x"])).is_err());
         assert!(parse(&args(&["session", "attach"])).is_err());
+    }
+
+    #[test]
+    fn the_resume_cursor_advances_and_drops_replayed_seqs() {
+        let frame = |sid: &str, seq| EventFrame {
+            v: 1,
+            sid: sid.to_owned(),
+            seq,
+            r#type: "log".to_owned(),
+            data: Value::Null,
+        };
+        let mut cursor = 3;
+        // Replays at or below the cursor are duplicates.
+        assert!(!advance_cursor(&mut cursor, &frame("s1", 2), "s1"));
+        assert!(!advance_cursor(&mut cursor, &frame("s1", 3), "s1"));
+        assert_eq!(cursor, 3);
+        // New events advance it one by one.
+        assert!(advance_cursor(&mut cursor, &frame("s1", 4), "s1"));
+        assert_eq!(cursor, 4);
+        assert!(advance_cursor(&mut cursor, &frame("s1", 5), "s1"));
+        assert_eq!(cursor, 5);
+        // Another session's frame passes through without moving it.
+        assert!(advance_cursor(&mut cursor, &frame("s2", 1), "s1"));
+        assert_eq!(cursor, 5);
     }
 
     #[test]
