@@ -201,6 +201,16 @@ pub struct AccountIdentity {
     pub subscribed_since: Option<String>,
 }
 
+/// Successful `account.login`: the flow id the `login.*` events carry
+/// as their `sid`, and the account the flow lands - the minted name
+/// when the request named none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountLoginOk {
+    pub login: String,
+    pub engine: String,
+    pub account: String,
+}
+
 /// Successful `key.create`: the minted key's public row plus the
 /// token, which appears in this response and never again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

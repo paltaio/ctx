@@ -486,6 +486,83 @@ impl Registry {
         Ok(true)
     }
 
+    /// Records a landed login: the account's ownership row and, when
+    /// the owner is a profile, that profile's binding for the engine,
+    /// in one persisted write. Last write wins on both; a pool owner
+    /// binds nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RemoteError::InvalidEngine`], [`RemoteError::InvalidAccount`],
+    /// or [`RemoteError::InvalidProfile`] for a name outside the
+    /// grammar, and an io error when the registry cannot be persisted
+    /// (nothing then changes).
+    pub fn record_account(
+        &self,
+        engine: &str,
+        name: &str,
+        owner: &AccountOwner,
+    ) -> Result<(), RemoteError> {
+        if !crate::profiles::valid_profile_name(engine) {
+            return Err(RemoteError::InvalidEngine {
+                name: engine.to_owned(),
+            });
+        }
+        if !crate::profiles::valid_profile_name(name) {
+            return Err(RemoteError::InvalidAccount {
+                name: name.to_owned(),
+            });
+        }
+        if let AccountOwner::Profile(profile) = owner
+            && !crate::profiles::valid_profile_name(profile)
+        {
+            return Err(RemoteError::InvalidProfile {
+                name: profile.clone(),
+            });
+        }
+        let key = account_key(engine, name);
+        let mut inner = self.lock();
+        let previous_row = inner.accounts.insert(
+            key.clone(),
+            AccountRow {
+                owner: owner.clone(),
+            },
+        );
+        let previous_bindings = if let AccountOwner::Profile(profile) = owner {
+            let previous = inner.profiles.get(profile).cloned();
+            inner
+                .profiles
+                .entry(profile.clone())
+                .or_default()
+                .insert(engine.to_owned(), name.to_owned());
+            Some((profile.clone(), previous))
+        } else {
+            None
+        };
+        if let Err(e) = self.persist(&inner) {
+            match previous_row {
+                Some(row) => {
+                    inner.accounts.insert(key, row);
+                }
+                None => {
+                    inner.accounts.remove(&key);
+                }
+            }
+            if let Some((profile, previous)) = previous_bindings {
+                match previous {
+                    Some(bindings) => {
+                        inner.profiles.insert(profile, bindings);
+                    }
+                    None => {
+                        inner.profiles.remove(&profile);
+                    }
+                }
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// The account's owner; an account with no ownership row is
     /// pool-owned.
     pub fn account_owner(&self, engine: &str, name: &str) -> AccountOwner {
@@ -571,6 +648,13 @@ impl Registry {
 /// The ownership-map key for one account.
 fn account_key(engine: &str, name: &str) -> String {
     format!("{engine}/{name}")
+}
+
+/// A candidate name for a minted account: the engine id, a dash, and
+/// six random hex characters. Uniqueness within the engine is the
+/// caller's check.
+pub fn mint_account_name(engine: &str) -> String {
+    format!("{engine}-{}", hex(&random_bytes::<3>()))
 }
 
 /// Builds the digest index, rejecting malformed and duplicate hashes:
@@ -964,6 +1048,77 @@ mod tests {
         assert!(registry.profile_bindings("alpha").is_empty());
         // The cleared profile still exists in the map.
         assert!(registry.profiles().contains_key("alpha"));
+    }
+
+    #[test]
+    fn record_account_lands_the_row_and_binding_in_one_write() {
+        let (dir, registry) = open_registry();
+
+        // A profile owner lands the ownership row plus the binding.
+        let owner = AccountOwner::Profile("alpha".to_owned());
+        registry
+            .record_account("fake", "fake-a1b2c3", &owner)
+            .unwrap();
+        assert_eq!(registry.account_owner("fake", "fake-a1b2c3"), owner);
+        assert_eq!(
+            registry.profile_bindings("alpha"),
+            BTreeMap::from([("fake".to_owned(), "fake-a1b2c3".to_owned())])
+        );
+
+        // A later login into the same profile rebinds, last write wins.
+        registry
+            .record_account("fake", "fake-d4e5f6", &owner)
+            .unwrap();
+        assert_eq!(
+            registry.profile_bindings("alpha"),
+            BTreeMap::from([("fake".to_owned(), "fake-d4e5f6".to_owned())])
+        );
+
+        // A pool owner lands the row and binds nothing.
+        registry
+            .record_account("fake", "shared", &AccountOwner::Pool)
+            .unwrap();
+        assert_eq!(registry.account_owner("fake", "shared"), AccountOwner::Pool);
+        assert_eq!(
+            registry.profile_bindings("alpha"),
+            BTreeMap::from([("fake".to_owned(), "fake-d4e5f6".to_owned())])
+        );
+
+        // Everything survives a reload, the pool row spelled out.
+        drop(registry);
+        let bytes = std::fs::read_to_string(dir.path().join(REMOTE_FILE)).unwrap();
+        assert!(bytes.contains("fake/shared"), "{bytes}");
+        let reloaded = Registry::open(dir.path()).unwrap();
+        assert_eq!(reloaded.account_owner("fake", "fake-a1b2c3"), owner);
+        assert_eq!(
+            reloaded.profile_bindings("alpha"),
+            BTreeMap::from([("fake".to_owned(), "fake-d4e5f6".to_owned())])
+        );
+    }
+
+    #[test]
+    fn record_account_validates_every_name() {
+        let (_dir, registry) = open_registry();
+        assert!(matches!(
+            registry.record_account("../up", "a", &AccountOwner::Pool),
+            Err(RemoteError::InvalidEngine { .. })
+        ));
+        assert!(matches!(
+            registry.record_account("fake", "../up", &AccountOwner::Pool),
+            Err(RemoteError::InvalidAccount { .. })
+        ));
+        assert!(matches!(
+            registry.record_account("fake", "a", &AccountOwner::Profile("../up".to_owned())),
+            Err(RemoteError::InvalidProfile { .. })
+        ));
+    }
+
+    #[test]
+    fn minted_account_names_carry_the_engine_and_six_hex_chars() {
+        let name = mint_account_name("fake");
+        let suffix = name.strip_prefix("fake-").unwrap();
+        assert_eq!(suffix.len(), 6);
+        assert!(is_lower_hex(suffix));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::egress::EgressMode;
-use crate::profiles::ProfileKind;
+use crate::profiles::{AccountOwner, ProfileKind};
 
 wire_enum! {
     /// Every request the protocol defines, keyed by its wire type.
@@ -44,6 +44,7 @@ wire_enum! {
         "kit.list" => KitList(KitList),
         "account.list" => AccountList(AccountList),
         "account.assign" => AccountAssign(AccountAssign),
+        "account.login" => AccountLogin(AccountLogin),
         "key.create" => KeyCreate(KeyCreate),
         "key.list" => KeyList(KeyList),
         "key.revoke" => KeyRevoke(KeyRevoke),
@@ -446,6 +447,24 @@ pub struct AccountAssign {
     pub engine: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+}
+
+/// Starts a login flow that lands an account: in the caller's own
+/// profile under the `accounts` scope, or under `owner` with `admin`
+/// scope or host authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountLogin {
+    pub engine: String,
+    pub method: String,
+    /// An existing account of the target owner to re-login; absent, a
+    /// name is minted and returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Who holds the landed account: `"pool"` (the default) or
+    /// `{"profile": "<name>"}`. Admin-or-host-only; a scoped key's
+    /// account always lands in its own profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<AccountOwner>,
 }
 
 /// Mints a scoped API key. The response carries the token once; no

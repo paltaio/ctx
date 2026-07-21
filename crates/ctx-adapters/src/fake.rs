@@ -50,7 +50,8 @@
 //! Without an armed code, login is unsupported. `auth_status` reports
 //! the profile authenticated iff [`CREDENTIALS_FILE`] exists, and
 //! `logout` removes that file. `account` reports the identity armed by
-//! [`FakeEngine::with_account`], empty by default.
+//! [`FakeEngine::with_account`], empty by default. Env-kind auth rides
+//! the declared [`API_KEY_ENV`] key.
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -79,6 +80,10 @@ pub const CREDENTIALS_FILE: &str = "credentials";
 
 /// The file a cancelled fake login writes into the profile.
 pub const CANCELLED_FILE: &str = "cancelled";
+
+/// The env key that carries the fake engine's auth on an env-kind
+/// profile.
+pub const API_KEY_ENV: &str = "FAKE_API_KEY";
 
 /// The fake engine CLI's binary name.
 const BIN: &str = "ctx-fake-engine";
@@ -152,6 +157,10 @@ impl Engine for FakeEngine {
 
     fn reserved_env_keys(&self) -> Vec<String> {
         vec![SCRIPT_ENV.to_owned()]
+    }
+
+    fn required_auth_keys(&self) -> &'static [&'static str] {
+        &[API_KEY_ENV]
     }
 
     async fn login(&self, l: LoginCtx<'_>) -> Result<LoginFlow, EngineError> {

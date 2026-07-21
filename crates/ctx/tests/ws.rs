@@ -1,7 +1,8 @@
 //! The WS transport: key authentication on the hello frame, per-message
 //! JSON framing in front of the connection core, the auth-failure
 //! throttle, the external-bind opt-in, revocation dropping live
-//! connections, and the admin-scoped key lifecycle.
+//! connections, the admin-scoped key lifecycle, and remote account-add
+//! over `account.login`.
 
 #![expect(
     clippy::unwrap_used,
@@ -14,13 +15,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use std::os::unix::fs::PermissionsExt;
+
 use ctx::config::Config;
-use ctx::engine::fake::FakeEngine;
+use ctx::engine::fake::{self, FakeEngine};
+use ctx::profiles::ProfileKind;
+use ctx::remote::AccountOwner;
 use ctx::sandbox::SandboxDriver;
 use ctx::server::{ServeError, Server, WsConfig};
 use ctx::wire::{
-    AccountAssign, ErrorCode, Frame, Hello, KeyCreate, KeyCreateOk, KeyList, KeyListOk, KeyRevoke,
-    ProfileCreate, ReqFrame, Request, ResFrame, SessionList,
+    AccountAssign, AccountList, AccountListOk, AccountLogin, AccountLoginOk, ErrorCode, EventFrame,
+    Frame, Hello, KeyCreate, KeyCreateOk, KeyList, KeyListOk, KeyRevoke, LoginInput, ProfileCreate,
+    ReqFrame, Request, ResFrame, SessionAttach, SessionList,
 };
 use ctx::{Ctx, SessionSpec};
 use futures_util::{SinkExt, StreamExt};
@@ -47,14 +53,23 @@ const WAIT: Duration = Duration::from_secs(5);
 /// One fake turn that finishes immediately.
 const FAST_SCRIPT: &str = "{\"final\":\"done\"}\n{\"exit\":\"completed\"}\n";
 
+/// The code the fake engine's login flow accepts.
+const LOGIN_CODE: &str = "FAKE-OK";
+
 /// A daemon over a full core with the fake engine and driver, serving
 /// both the unix socket and a loopback WS listener.
 struct Daemon {
-    _dir: TempDir,
+    dir: TempDir,
     socket: PathBuf,
     addr: SocketAddr,
     _unix: JoinHandle<Result<(), ServeError>>,
     _ws: JoinHandle<Result<(), ServeError>>,
+}
+
+impl Daemon {
+    fn state_dir(&self) -> PathBuf {
+        self.dir.path().join("state")
+    }
 }
 
 async fn daemon() -> Daemon {
@@ -67,7 +82,9 @@ async fn daemon() -> Daemon {
     let ctx = Ctx::builder()
         .config(config)
         .driver(Arc::new(FakeDriver::new()) as Arc<dyn SandboxDriver>)
-        .engine(Arc::new(FakeEngine::new(FAST_SCRIPT)))
+        .engine(Arc::new(
+            FakeEngine::new(FAST_SCRIPT).with_login_code(LOGIN_CODE),
+        ))
         .build()
         .await
         .unwrap();
@@ -111,7 +128,7 @@ async fn daemon() -> Daemon {
     )
     .await;
     Daemon {
-        _dir: dir,
+        dir,
         socket,
         addr,
         _unix: unix,
@@ -138,14 +155,21 @@ async fn wait_for_socket(socket: &Path) {
     panic!("server socket never appeared");
 }
 
-/// Mints a key over the host-authority unix socket.
+/// Mints a key over the host-authority unix socket, bound to profile
+/// `default`.
 async fn mint_key(d: &Daemon, scopes: &[&str]) -> KeyCreateOk {
+    mint_key_for(d, scopes, Some("default")).await
+}
+
+/// Mints a key over the host-authority unix socket, bound to the given
+/// profile.
+async fn mint_key_for(d: &Daemon, scopes: &[&str], profile: Option<&str>) -> KeyCreateOk {
     let mut c = common_wire::connect(&d.socket).await;
     common_wire::hello(&mut c, WAIT).await;
     let create = Request::KeyCreate(KeyCreate {
         name: None,
         scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
-        profile: Some("default".to_owned()),
+        profile: profile.map(str::to_owned),
     });
     common_wire::send_req(&mut c, "mint", &create).await;
     let res = common_wire::next_res(&mut c, WAIT).await;
@@ -244,6 +268,99 @@ async fn request(ws: &mut WsClient, id: &str, req: &Request) -> ResFrame {
             Frame::Req(other) => panic!("unexpected req frame {other:?}"),
         }
     }
+}
+
+/// The next event frame on the connection.
+async fn next_event(ws: &mut WsClient) -> EventFrame {
+    match next_frame(ws).await {
+        Frame::Event(event) => event,
+        other => panic!("expected an event frame, got {other:?}"),
+    }
+}
+
+/// Sends one request and returns its response, recording the raw text
+/// of every frame received, interleaved events included.
+async fn request_capturing(
+    ws: &mut WsClient,
+    id: &str,
+    req: &Request,
+    transcript: &mut Vec<String>,
+) -> ResFrame {
+    send_text(
+        ws,
+        serde_json::to_string(&Frame::Req(ReqFrame::new(id, req).unwrap())).unwrap(),
+    )
+    .await;
+    loop {
+        let text = next_text(ws).await.expect("connection closed");
+        let frame: Frame = serde_json::from_str(&text).unwrap();
+        transcript.push(text);
+        match frame {
+            Frame::Res(res) => {
+                assert_eq!(res.id, id);
+                return res;
+            }
+            Frame::Event(_) => {}
+            Frame::Req(other) => panic!("unexpected req frame {other:?}"),
+        }
+    }
+}
+
+/// The next event frame, its raw text recorded.
+async fn next_event_capturing(ws: &mut WsClient, transcript: &mut Vec<String>) -> EventFrame {
+    let text = next_text(ws).await.expect("connection closed");
+    let frame: Frame = serde_json::from_str(&text).unwrap();
+    transcript.push(text);
+    match frame {
+        Frame::Event(event) => event,
+        other => panic!("expected an event frame, got {other:?}"),
+    }
+}
+
+/// Drives one `account.login` api-key flow to its done event, returning
+/// the landed account name.
+async fn run_api_key_flow(
+    ws: &mut WsClient,
+    id: &str,
+    account: Option<&str>,
+    value: &str,
+) -> String {
+    let res = request(
+        ws,
+        id,
+        &Request::AccountLogin(AccountLogin {
+            engine: "fake".into(),
+            method: "api_key".into(),
+            account: account.map(str::to_owned),
+            owner: None,
+        }),
+    )
+    .await;
+    assert!(res.ok, "account.login failed: {res:?}");
+    let ok: AccountLoginOk = serde_json::from_value(res.data.unwrap()).unwrap();
+    let prompt = next_event(ws).await;
+    assert_eq!(prompt.r#type, "login.prompt");
+    let res = request(
+        ws,
+        &format!("{id}-in"),
+        &Request::LoginInput(LoginInput {
+            login_id: ok.login.clone(),
+            value: value.into(),
+        }),
+    )
+    .await;
+    assert!(res.ok, "login.input failed: {res:?}");
+    let done = next_event(ws).await;
+    assert_eq!(done.r#type, "login.done");
+    assert_eq!(done.data["ok"], json!(true), "{done:?}");
+    ok.account
+}
+
+/// One `account.list` over the connection.
+async fn account_list(ws: &mut WsClient, id: &str) -> AccountListOk {
+    let res = request(ws, id, &Request::AccountList(AccountList {})).await;
+    assert!(res.ok, "account.list failed: {res:?}");
+    serde_json::from_value(res.data.unwrap()).unwrap()
 }
 
 /// Reads the creating connection's stream until the session completes.
@@ -576,6 +693,372 @@ async fn a_non_admin_key_is_denied_key_management_over_ws() {
     )
     .await;
     assert!(res.ok, "session.list failed: {res:?}");
+}
+
+/// Asserts an api-key value reached exactly the 0600 env sidecar:
+/// present there under the fake engine's declared key, absent from
+/// every captured frame and from the registry file.
+fn assert_secret_write_only(d: &Daemon, account: &str, secret: &str, transcript: &[String]) {
+    let env_path = d
+        .state_dir()
+        .join("profiles")
+        .join("fake")
+        .join(format!("{account}.env.json"));
+    let env_raw = std::fs::read_to_string(&env_path).unwrap();
+    assert!(env_raw.contains(secret));
+    assert!(env_raw.contains(fake::API_KEY_ENV));
+    let mode = std::fs::metadata(&env_path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    for text in transcript {
+        assert!(!text.contains(secret), "a frame leaked the key: {text}");
+    }
+    let remote = std::fs::read_to_string(d.state_dir().join("remote.json")).unwrap();
+    assert!(!remote.contains(secret), "remote.json leaked the key");
+}
+
+#[tokio::test]
+async fn an_api_key_login_lands_a_private_env_account_over_ws() {
+    const SECRET: &str = "sk-test-9f8e7d6c5b4a";
+    let d = daemon().await;
+    let minted = mint_key_for(&d, &["accounts"], Some("tenant")).await;
+    let mut ws = keyed_ws(d.addr, &minted.token).await;
+    let mut transcript = Vec::new();
+
+    // The flow opens and the minted account name comes back.
+    let res = request_capturing(
+        &mut ws,
+        "al",
+        &Request::AccountLogin(AccountLogin {
+            engine: "fake".into(),
+            method: "api_key".into(),
+            account: None,
+            owner: None,
+        }),
+        &mut transcript,
+    )
+    .await;
+    assert!(res.ok, "account.login failed: {res:?}");
+    let ok: AccountLoginOk = serde_json::from_value(res.data.unwrap()).unwrap();
+    assert_eq!(ok.engine, "fake");
+    let suffix = ok.account.strip_prefix("fake-").expect("minted prefix");
+    assert_eq!(suffix.len(), 6);
+    assert!(
+        suffix
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+        "{}",
+        ok.account
+    );
+
+    // One prompt asking for the key, on this connection, sid = the flow
+    // id, per-flow seq from 1.
+    let prompt = next_event_capturing(&mut ws, &mut transcript).await;
+    assert_eq!(prompt.sid, ok.login);
+    assert_eq!(prompt.seq, 1);
+    assert_eq!(prompt.r#type, "login.prompt");
+    assert_eq!(prompt.data["engine"], json!("fake"));
+    assert_eq!(prompt.data["profile"], json!(ok.account));
+    let instructions = prompt.data["instructions"].as_str().unwrap();
+    assert!(instructions.contains(fake::API_KEY_ENV), "{instructions}");
+
+    // Another connection's login.input answers not_found: the flow
+    // belongs to the connection that opened it.
+    let stranger_key = mint_key_for(&d, &["accounts"], Some("tenant")).await;
+    let mut stranger = keyed_ws(d.addr, &stranger_key.token).await;
+    let res = request(
+        &mut stranger,
+        "sin",
+        &Request::LoginInput(LoginInput {
+            login_id: ok.login.clone(),
+            value: SECRET.into(),
+        }),
+    )
+    .await;
+    assert_eq!(res.error.unwrap().code, ErrorCode::NotFound);
+
+    // The opener pastes the key and the flow closes ok.
+    let res = request_capturing(
+        &mut ws,
+        "in",
+        &Request::LoginInput(LoginInput {
+            login_id: ok.login.clone(),
+            value: SECRET.into(),
+        }),
+        &mut transcript,
+    )
+    .await;
+    assert!(res.ok, "login.input failed: {res:?}");
+    let done = next_event_capturing(&mut ws, &mut transcript).await;
+    assert_eq!(done.sid, ok.login);
+    assert_eq!(done.seq, 2);
+    assert_eq!(done.r#type, "login.done");
+    assert_eq!(done.data["ok"], json!(true), "{done:?}");
+
+    // The account is private to the key's profile, env kind, and bound
+    // as the profile's account for the engine.
+    let listed = account_list(&mut ws, "ls").await;
+    let entry = listed
+        .accounts
+        .iter()
+        .find(|a| a.name == ok.account)
+        .expect("landed account listed");
+    assert_eq!(entry.owner, AccountOwner::Profile("tenant".to_owned()));
+    assert_eq!(entry.kind, Some(ProfileKind::Env));
+    assert_eq!(
+        listed.profiles.get("tenant"),
+        Some(&[("fake".to_owned(), ok.account.clone())].into())
+    );
+
+    // The value reached the 0600 env sidecar and nothing else: no
+    // frame of the flow and not the registry file.
+    assert_secret_write_only(&d, &ok.account, SECRET, &transcript);
+
+    // session.attach on the flow id stays not_found: flows are never
+    // persisted as sessions.
+    let mut host = common_wire::connect(&d.socket).await;
+    common_wire::hello(&mut host, WAIT).await;
+    common_wire::send_req(
+        &mut host,
+        "at",
+        &Request::SessionAttach(SessionAttach {
+            session: ok.login.clone(),
+            after_seq: 0,
+        }),
+    )
+    .await;
+    let res = common_wire::next_res(&mut host, WAIT).await;
+    assert_eq!(res.error.unwrap().code, ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn scoped_account_logins_reject_owner_and_need_a_profile_binding() {
+    let d = daemon().await;
+    let minted = mint_key_for(&d, &["accounts"], Some("tenant")).await;
+    let mut ws = keyed_ws(d.addr, &minted.token).await;
+
+    // Any owner is refused under the accounts scope, the key's own
+    // profile included.
+    for (id, owner) in [
+        ("pool", AccountOwner::Pool),
+        ("own", AccountOwner::Profile("tenant".to_owned())),
+    ] {
+        let res = request(
+            &mut ws,
+            id,
+            &Request::AccountLogin(AccountLogin {
+                engine: "fake".into(),
+                method: "api_key".into(),
+                account: None,
+                owner: Some(owner),
+            }),
+        )
+        .await;
+        let e = res.error.unwrap();
+        assert_eq!(e.code, ErrorCode::Invalid, "{id}");
+        assert!(e.message.contains("owner"), "{id}: {e:?}");
+    }
+
+    // A key with no profile binding cannot add accounts.
+    let unbound = mint_key_for(&d, &["accounts"], None).await;
+    let mut u = keyed_ws(d.addr, &unbound.token).await;
+    let res = request(
+        &mut u,
+        "nb",
+        &Request::AccountLogin(AccountLogin {
+            engine: "fake".into(),
+            method: "api_key".into(),
+            account: None,
+            owner: None,
+        }),
+    )
+    .await;
+    let e = res.error.unwrap();
+    assert_eq!(e.code, ErrorCode::Invalid);
+    assert!(e.message.contains("profile binding"), "{e:?}");
+
+    // account.login sits outside the sessions scope.
+    let sessions = mint_key_for(&d, &["sessions"], Some("default")).await;
+    let mut s = keyed_ws(d.addr, &sessions.token).await;
+    let res = request(
+        &mut s,
+        "sc",
+        &Request::AccountLogin(AccountLogin {
+            engine: "fake".into(),
+            method: "api_key".into(),
+            account: None,
+            owner: None,
+        }),
+    )
+    .await;
+    assert_eq!(res.error.unwrap().code, ErrorCode::Denied);
+}
+
+#[tokio::test]
+async fn account_logins_mint_unique_names_and_relogin_replaces_in_place() {
+    let d = daemon().await;
+    let minted = mint_key_for(&d, &["accounts"], Some("tenant")).await;
+    let mut ws = keyed_ws(d.addr, &minted.token).await;
+
+    let first = run_api_key_flow(&mut ws, "a1", None, "secret-one").await;
+    let second = run_api_key_flow(&mut ws, "a2", None, "secret-two").await;
+    assert_ne!(first, second, "minted names are unique within the engine");
+
+    // Re-login naming the first account lands in place: no third
+    // account appears, the stored value is replaced, and the binding
+    // follows the latest login.
+    let again = run_api_key_flow(&mut ws, "a3", Some(&first), "secret-three").await;
+    assert_eq!(again, first);
+    let listed = account_list(&mut ws, "ls").await;
+    let mut names: Vec<&str> = listed.accounts.iter().map(|a| a.name.as_str()).collect();
+    names.sort_unstable();
+    let mut expected = [first.as_str(), second.as_str()];
+    expected.sort_unstable();
+    assert_eq!(names, expected);
+    assert_eq!(
+        listed.profiles.get("tenant"),
+        Some(&[("fake".to_owned(), first.clone())].into())
+    );
+    let env_raw = std::fs::read_to_string(
+        d.state_dir()
+            .join("profiles")
+            .join("fake")
+            .join(format!("{first}.env.json")),
+    )
+    .unwrap();
+    assert!(env_raw.contains("secret-three"));
+    assert!(!env_raw.contains("secret-one"));
+
+    // Naming an account outside the owner answers exactly as a missing
+    // one: the pool's `default` account and a ghost read the same.
+    for (id, name) in [("fo", "default"), ("nx", "ghost")] {
+        let res = request(
+            &mut ws,
+            id,
+            &Request::AccountLogin(AccountLogin {
+                engine: "fake".into(),
+                method: "api_key".into(),
+                account: Some(name.to_owned()),
+                owner: None,
+            }),
+        )
+        .await;
+        let e = res.error.unwrap();
+        assert_eq!(e.code, ErrorCode::Invalid, "{id}");
+        assert!(e.message.contains("no account"), "{id}: {e:?}");
+    }
+}
+
+/// Drives one `account.login` oauth flow through the fake engine's
+/// prompt and code to its done event, returning the ok payload.
+async fn run_oauth_flow(
+    ws: &mut WsClient,
+    id: &str,
+    owner: Option<AccountOwner>,
+) -> AccountLoginOk {
+    let res = request(
+        ws,
+        id,
+        &Request::AccountLogin(AccountLogin {
+            engine: "fake".into(),
+            method: "oauth".into(),
+            account: None,
+            owner,
+        }),
+    )
+    .await;
+    assert!(res.ok, "account.login failed: {res:?}");
+    let ok: AccountLoginOk = serde_json::from_value(res.data.unwrap()).unwrap();
+    let prompt = next_event(ws).await;
+    assert_eq!(prompt.r#type, "login.prompt");
+    assert_eq!(prompt.data["url"], json!(fake::LOGIN_URL));
+    let res = request(
+        ws,
+        &format!("{id}-in"),
+        &Request::LoginInput(LoginInput {
+            login_id: ok.login.clone(),
+            value: LOGIN_CODE.into(),
+        }),
+    )
+    .await;
+    assert!(res.ok, "login.input failed: {res:?}");
+    let done = next_event(ws).await;
+    assert_eq!(done.r#type, "login.done");
+    assert_eq!(done.data["ok"], json!(true), "{done:?}");
+    ok
+}
+
+/// One host-authority `account.list` over the unix socket.
+async fn host_account_list(d: &Daemon, id: &str) -> AccountListOk {
+    let mut host = common_wire::connect(&d.socket).await;
+    common_wire::hello(&mut host, WAIT).await;
+    common_wire::send_req(&mut host, id, &Request::AccountList(AccountList {})).await;
+    let res = common_wire::next_res(&mut host, WAIT).await;
+    assert!(res.ok, "account.list failed: {res:?}");
+    serde_json::from_value(res.data.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn an_oauth_account_login_lands_artifacts_ownership_and_binding() {
+    let d = daemon().await;
+    let admin = mint_key_for(&d, &["admin"], None).await;
+    let mut adm = keyed_ws(d.addr, &admin.token).await;
+
+    // An admin add into a named profile runs the engine's own login
+    // flow against the target account directory.
+    let ok = run_oauth_flow(
+        &mut adm,
+        "al",
+        Some(AccountOwner::Profile("tenant".to_owned())),
+    )
+    .await;
+
+    // The credential artifact landed under the account's directory,
+    // and the registry holds the ownership row and binding.
+    assert!(
+        d.state_dir()
+            .join("profiles")
+            .join("fake")
+            .join(&ok.account)
+            .join(fake::CREDENTIALS_FILE)
+            .exists()
+    );
+    let listed = host_account_list(&d, "ls").await;
+    let entry = listed
+        .accounts
+        .iter()
+        .find(|a| a.name == ok.account)
+        .expect("landed account listed");
+    assert_eq!(entry.owner, AccountOwner::Profile("tenant".to_owned()));
+    assert_eq!(entry.kind, Some(ProfileKind::Oauth));
+    assert_eq!(
+        listed.profiles.get("tenant"),
+        Some(&[("fake".to_owned(), ok.account.clone())].into())
+    );
+}
+
+#[tokio::test]
+async fn a_pool_account_login_lands_an_unbound_pool_account() {
+    let d = daemon().await;
+    let admin = mint_key_for(&d, &["admin"], None).await;
+    let mut adm = keyed_ws(d.addr, &admin.token).await;
+
+    // The default owner is the pool; the landed account binds no
+    // profile.
+    let pool = run_oauth_flow(&mut adm, "pl", None).await;
+    let listed = host_account_list(&d, "ls").await;
+    let entry = listed
+        .accounts
+        .iter()
+        .find(|a| a.name == pool.account)
+        .expect("pool account listed");
+    assert_eq!(entry.owner, AccountOwner::Pool);
+    assert!(
+        !listed
+            .profiles
+            .values()
+            .any(|bindings| bindings.values().any(|bound| bound == &pool.account)),
+        "{listed:?}"
+    );
 }
 
 #[tokio::test]

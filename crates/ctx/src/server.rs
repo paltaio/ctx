@@ -23,28 +23,28 @@ use tokio_util::sync::CancellationToken;
 use crate::api::{Ctx, CtxError, Session};
 use crate::engine::{
     AuthStatus, Engine, EngineError, LoginCtx, LoginFlow, LoginInputs, LoginPromptDetail,
-    LoginSink, reserved_env_union,
+    LoginSink, Profile, reserved_env_union,
 };
 use crate::harness::AnswerError;
 use crate::image::cache::fetch_targets;
 use crate::image::{BuildRequest, ImageBuilder, ImageError, StatusReport};
 use crate::kits;
 use crate::profiles::{self, ProfileError, ProfileKind};
-use crate::remote::{AccountOwner, KeyRow, RemoteError, Scope, Verification};
+use crate::remote::{AccountOwner, KeyRow, Registry, RemoteError, Scope, Verification};
 use crate::session::SessionError;
 use crate::store::{Store, StoreError};
 use crate::wire::{
-    AccountAssign, AccountEntry, AccountIdentity, AccountListOk, EngineBinaryStatus, EngineLogin,
-    EngineLoginOk, EngineLogout, EngineModels, EngineModelsOk, EngineStatus, EngineStatusOk,
-    EngineUsage, EngineUsageOk, ErrorCode, Event, EventFrame, FetchedBinary, Frame, FrameCodec,
-    FrameReader, FrameWriter, FramingError, Hello, HelloOk, ImageFetch, ImageFetchOk, ImageReport,
-    ImageStatusOk, KeyCreate, KeyCreateOk, KeyInfo, KeyListOk, KeySummary, KitListOk, KitRow,
-    KitSurface, LoginCancel, LoginDone, LoginInput, LoginPrompt, ModelSummary, PROTO_VERSION,
-    ProfileAuth, ProfileAuthState, ProfileCreate, ProfileEnv, ProfileEnvOk, ProfileListOk,
-    ProfileSetEnv, ProfileSummary, RateLimitAction, RateLimitPolicy, ReqFrame, Request, ResFrame,
-    SessionAttach, SessionAttachOk, SessionBroken, SessionCreate, SessionCreateOk, SessionListOk,
-    SessionRun, SessionSend, SessionSetProfile, SessionState, SessionSummary, ToolSpec,
-    error_chain,
+    AccountAssign, AccountEntry, AccountIdentity, AccountListOk, AccountLogin, AccountLoginOk,
+    EngineBinaryStatus, EngineLogin, EngineLoginOk, EngineLogout, EngineModels, EngineModelsOk,
+    EngineStatus, EngineStatusOk, EngineUsage, EngineUsageOk, ErrorCode, Event, EventFrame,
+    FetchedBinary, Frame, FrameCodec, FrameReader, FrameWriter, FramingError, Hello, HelloOk,
+    ImageFetch, ImageFetchOk, ImageReport, ImageStatusOk, KeyCreate, KeyCreateOk, KeyInfo,
+    KeyListOk, KeySummary, KitListOk, KitRow, KitSurface, LoginCancel, LoginDone, LoginInput,
+    LoginPrompt, ModelSummary, PROTO_VERSION, ProfileAuth, ProfileAuthState, ProfileCreate,
+    ProfileEnv, ProfileEnvOk, ProfileListOk, ProfileSetEnv, ProfileSummary, RateLimitAction,
+    RateLimitPolicy, ReqFrame, Request, ResFrame, SessionAttach, SessionAttachOk, SessionBroken,
+    SessionCreate, SessionCreateOk, SessionListOk, SessionRun, SessionSend, SessionSetProfile,
+    SessionState, SessionSummary, ToolSpec, error_chain,
 };
 
 pub use ctx_core::hub::{EventHub, Subscription};
@@ -597,16 +597,9 @@ impl Server {
         K: for<'a> Sink<&'a Frame, Error = FramingError> + Unpin,
     {
         let id = req.id;
-        let request = match Request::decode(&req.r#type, &req.data) {
+        let request = match decode_request(&id, &req.r#type, &req.data) {
             Ok(request) => request,
-            Err(crate::wire::DecodeError::UnknownType(t)) => {
-                let res = ResFrame::error(id, ErrorCode::Unsupported, format!("unknown type {t}"));
-                return Ok(sink.send(&Frame::Res(res)).await?);
-            }
-            Err(crate::wire::DecodeError::Payload(e)) => {
-                let res = ResFrame::error(id, ErrorCode::Invalid, e.to_string());
-                return Ok(sink.send(&Frame::Res(res)).await?);
-            }
+            Err(res) => return Ok(sink.send(&Frame::Res(res)).await?),
         };
         // Every request passes the authority gate before any handler,
         // inline or offloaded, sees it.
@@ -620,32 +613,8 @@ impl Server {
             (Some(core), Request::SessionCreate(spec)) => {
                 let mut spec = *spec;
                 let owner = conn.authority.key_id().map(str::to_owned);
-                // A tenant's credential selector is its key's profile,
-                // resolved through the registry's binding map into the
-                // per-engine profiles map local callers pass explicitly;
-                // the gate already refused an explicit map and a
-                // profile-less key. An engine the session needs with no
-                // binding fails here, before any sandbox work.
-                if let Authority::Key {
-                    scopes,
-                    profile: Some(profile),
-                    ..
-                } = &conn.authority
-                    && !scopes.contains(&Scope::Admin)
-                {
-                    let bindings = core.key_registry().profile_bindings(profile);
-                    if !bindings.contains_key(&spec.engine) {
-                        let res = ResFrame::error(
-                            &id,
-                            ErrorCode::Invalid,
-                            format!(
-                                "profile {profile} binds no account for engine {}",
-                                spec.engine
-                            ),
-                        );
-                        return Ok(sink.send(&Frame::Res(res)).await?);
-                    }
-                    spec.profiles = bindings;
+                if let Err(res) = resolve_keyed_profiles(core, &id, &conn.authority, &mut spec) {
+                    return Ok(sink.send(&Frame::Res(res)).await?);
                 }
                 let core = core.clone();
                 let capacity = self.capacity.clone();
@@ -701,7 +670,29 @@ impl Server {
                 let core = core.clone();
                 tasks.spawn(async move {
                     let result = login_setup(&core, &id, login).await;
-                    HandlerOutcome::Login { id, result }
+                    HandlerOutcome::Login {
+                        id,
+                        kind: LoginKind::Engine,
+                        result,
+                    }
+                });
+                Ok(())
+            }
+            (Some(core), Request::AccountLogin(mut login)) => {
+                // The target owner is authority-shaped; resolve it here
+                // where the connection is at hand, and offload the rest.
+                let owner = match account_login_owner(&id, &conn.authority, login.owner.take()) {
+                    Ok(owner) => owner,
+                    Err(res) => return Ok(sink.send(&Frame::Res(res)).await?),
+                };
+                let core = core.clone();
+                tasks.spawn(async move {
+                    let result = account_login_setup(&core, &id, login, owner).await;
+                    HandlerOutcome::Login {
+                        id,
+                        kind: LoginKind::Account,
+                        result,
+                    }
                 });
                 Ok(())
             }
@@ -845,7 +836,7 @@ impl Server {
                 }
                 Err(e) => sink.send(&Frame::Res(ctx_res(&id, &e))).await?,
             },
-            HandlerOutcome::Login { id, result } => match result {
+            HandlerOutcome::Login { id, kind, result } => match result {
                 Err(res) => sink.send(&Frame::Res(res)).await?,
                 Ok(setup) => {
                     let LoginSetup {
@@ -857,6 +848,22 @@ impl Server {
                         cancel,
                     } = setup;
                     let login_id = format!("l{}", NEXT_LOGIN.fetch_add(1, Ordering::Relaxed));
+                    let res = match kind {
+                        LoginKind::Engine => ok_res(
+                            &id,
+                            &EngineLoginOk {
+                                login_id: login_id.clone(),
+                            },
+                        ),
+                        LoginKind::Account => ok_res(
+                            &id,
+                            &AccountLoginOk {
+                                login: login_id.clone(),
+                                engine: engine.clone(),
+                                account: profile.clone(),
+                            },
+                        ),
+                    };
                     let driver = tokio::spawn(drive_login(
                         LoginIdentity {
                             login_id: login_id.clone(),
@@ -868,15 +875,14 @@ impl Server {
                         conn.live_tx.clone(),
                     ));
                     conn.logins.insert(
-                        login_id.clone(),
+                        login_id,
                         LoginEntry {
                             input,
                             cancel,
                             driver,
                         },
                     );
-                    sink.send(&Frame::Res(ok_res(&id, &EngineLoginOk { login_id })))
-                        .await?;
+                    sink.send(&Frame::Res(res)).await?;
                 }
             },
         }
@@ -2365,32 +2371,36 @@ async fn login_setup(core: &Ctx, id: &str, login: EngineLogin) -> Result<LoginSe
         || format!("env profile {} has no login flow", login.profile),
     )
     .await?;
-    let profile = {
-        let state_dir = core.state_dir().to_owned();
-        let engine_id = login.engine.clone();
-        let name = login.profile.clone();
-        let joined =
-            tokio::task::spawn_blocking(move || profiles::ensure(&state_dir, &engine_id, &name))
-                .await;
-        match joined {
-            Ok(Ok(profile)) => profile,
-            Ok(Err(e)) => return Err(ResFrame::error(id, profile_code(&e), error_chain(&e))),
-            Err(_) => {
-                return Err(ResFrame::error(
-                    id,
-                    ErrorCode::Internal,
-                    "profile task failed",
-                ));
-            }
-        }
-    };
+    adapter_login_setup(
+        core,
+        id,
+        &engine,
+        &login.engine,
+        &login.profile,
+        &login.method,
+    )
+    .await
+}
+
+/// Materializes the target credential directory and builds the
+/// adapter's login flow with its prompt, input, and cancel wiring;
+/// shared by `engine.login` and the non-api-key arm of `account.login`.
+async fn adapter_login_setup(
+    core: &Ctx,
+    id: &str,
+    engine: &Arc<dyn Engine>,
+    engine_id: &str,
+    name: &str,
+    method: &str,
+) -> Result<LoginSetup, ResFrame> {
+    let profile = ensure_profile(core, id, engine_id, name).await?;
     let (prompt_tx, prompt_rx) = mpsc::channel(LOGIN_QUEUE);
     let (input_tx, input_rx) = mpsc::channel(LOGIN_QUEUE);
     let cancel = CancellationToken::new();
     let flow = engine
         .login(LoginCtx {
             profile: &profile,
-            method: &login.method,
+            method,
             cancel: cancel.clone(),
             events: LoginSink::new(prompt_tx),
             input: LoginInputs::new(input_rx),
@@ -2401,13 +2411,254 @@ async fn login_setup(core: &Ctx, id: &str, login: EngineLogin) -> Result<LoginSe
         Err(e) => return Err(ResFrame::error(id, engine_code(&e), error_chain(&e))),
     };
     Ok(LoginSetup {
-        engine: login.engine,
+        engine: engine_id.to_owned(),
         profile: profile.name,
         flow,
         prompts: prompt_rx,
         input: input_tx,
         cancel,
     })
+}
+
+/// Materializes a credential directory off the loop; the error side is
+/// the response frame to write.
+async fn ensure_profile(
+    core: &Ctx,
+    id: &str,
+    engine: &str,
+    name: &str,
+) -> Result<Profile, ResFrame> {
+    let state_dir = core.state_dir().to_owned();
+    let engine = engine.to_owned();
+    let name = name.to_owned();
+    let joined =
+        tokio::task::spawn_blocking(move || profiles::ensure(&state_dir, &engine, &name)).await;
+    match joined {
+        Ok(Ok(profile)) => Ok(profile),
+        Ok(Err(e)) => Err(ResFrame::error(id, profile_code(&e), error_chain(&e))),
+        Err(_) => Err(ResFrame::error(
+            id,
+            ErrorCode::Internal,
+            "profile task failed",
+        )),
+    }
+}
+
+/// Resolves the owner an `account.login` lands under. Host authority
+/// and admin keys take the requested owner, defaulting to the pool; an
+/// `accounts`-scoped key adds only to its own profile, so a requested
+/// owner is refused and the key's profile binding is required.
+fn account_login_owner(
+    id: &str,
+    authority: &Authority,
+    requested: Option<AccountOwner>,
+) -> Result<AccountOwner, ResFrame> {
+    let Authority::Key {
+        scopes, profile, ..
+    } = authority
+    else {
+        return Ok(requested.unwrap_or(AccountOwner::Pool));
+    };
+    if scopes.contains(&Scope::Admin) {
+        return Ok(requested.unwrap_or(AccountOwner::Pool));
+    }
+    if requested.is_some() {
+        return Err(ResFrame::error(
+            id,
+            ErrorCode::Invalid,
+            "owner is not accepted under the accounts scope; the account lands in the \
+             key's own profile",
+        ));
+    }
+    match profile {
+        Some(profile) => Ok(AccountOwner::Profile(profile.clone())),
+        None => Err(ResFrame::error(
+            id,
+            ErrorCode::Invalid,
+            "the key has no profile binding",
+        )),
+    }
+}
+
+/// The connection-free prefix of an account login: resolves the target
+/// account name under the owner, builds the method's flow, and arms
+/// the success landing that records ownership and binding.
+async fn account_login_setup(
+    core: &Ctx,
+    id: &str,
+    login: AccountLogin,
+    owner: AccountOwner,
+) -> Result<LoginSetup, ResFrame> {
+    let Some(engine) = core.manager().engine(&login.engine) else {
+        return Err(ResFrame::error(
+            id,
+            ErrorCode::Invalid,
+            format!("unknown engine {}", login.engine),
+        ));
+    };
+    let account = match &login.account {
+        Some(name) => {
+            let profile = match profiles::profile(core.state_dir(), &login.engine, name) {
+                Ok(profile) => profile,
+                Err(e) => return Err(ResFrame::error(id, profile_code(&e), error_chain(&e))),
+            };
+            let exists = tokio::fs::metadata(&profile.dir)
+                .await
+                .is_ok_and(|meta| meta.is_dir());
+            // One answer for a missing account and a foreign one, so
+            // the refusal discloses nothing about other owners'
+            // accounts.
+            if !exists || core.key_registry().account_owner(&login.engine, name) != owner {
+                return Err(ResFrame::error(
+                    id,
+                    ErrorCode::Invalid,
+                    format!("no account {}/{name} of the target owner", login.engine),
+                ));
+            }
+            name.clone()
+        }
+        None => mint_unique_account(core, id, &login.engine).await?,
+    };
+    let setup = if login.method == "api_key" {
+        api_key_login_setup(core, id, engine.as_ref(), &login.engine, &account).await?
+    } else {
+        refuse_env_profile(
+            core,
+            id,
+            &login.engine,
+            &account,
+            ErrorCode::Invalid,
+            || format!("env account {account} has no login flow"),
+        )
+        .await?;
+        adapter_login_setup(core, id, &engine, &login.engine, &account, &login.method).await?
+    };
+    Ok(arm_landing(setup, Arc::clone(core.key_registry()), owner))
+}
+
+/// Mints an account name unique within the engine: one whose credential
+/// directory does not exist yet.
+async fn mint_unique_account(core: &Ctx, id: &str, engine: &str) -> Result<String, ResFrame> {
+    for _ in 0..32 {
+        let name = crate::remote::mint_account_name(engine);
+        let profile = match profiles::profile(core.state_dir(), engine, &name) {
+            Ok(profile) => profile,
+            Err(e) => return Err(ResFrame::error(id, profile_code(&e), error_chain(&e))),
+        };
+        if tokio::fs::metadata(&profile.dir).await.is_err() {
+            return Ok(name);
+        }
+    }
+    Err(ResFrame::error(
+        id,
+        ErrorCode::Internal,
+        format!("cannot mint a unique account name for engine {engine}"),
+    ))
+}
+
+/// Builds the sandbox-free api-key flow: one prompt asking for the
+/// key, one input carrying it, and the value landing in the account's
+/// env file under the adapter's first declared auth key. The value is
+/// write-only: it reaches the 0600 host-side env file and nothing
+/// else - no event, response, or log carries it.
+async fn api_key_login_setup(
+    core: &Ctx,
+    id: &str,
+    engine: &dyn Engine,
+    engine_id: &str,
+    account: &str,
+) -> Result<LoginSetup, ResFrame> {
+    let Some(env_key) = engine.required_auth_keys().first().copied() else {
+        return Err(ResFrame::error(
+            id,
+            ErrorCode::Unsupported,
+            format!("engine {engine_id} declares no auth env keys"),
+        ));
+    };
+    ensure_profile(core, id, engine_id, account).await?;
+    let (prompt_tx, prompt_rx) = mpsc::channel(LOGIN_QUEUE);
+    let (input_tx, input_rx) = mpsc::channel(LOGIN_QUEUE);
+    let cancel = CancellationToken::new();
+    let events = LoginSink::new(prompt_tx);
+    let mut input = LoginInputs::new(input_rx);
+    let state_dir = core.state_dir().to_owned();
+    let flow_engine = engine_id.to_owned();
+    let flow_account = account.to_owned();
+    let flow_cancel = cancel.clone();
+    let flow = LoginFlow {
+        task: Box::pin(async move {
+            events
+                .prompt(LoginPromptDetail {
+                    url: None,
+                    user_code: None,
+                    instructions: format!("paste the api key to store as {env_key}"),
+                })
+                .await;
+            let value = tokio::select! {
+                () = flow_cancel.cancelled() => None,
+                value = input.recv() => value,
+            };
+            let Some(value) = value else {
+                return Err(EngineError::Failed {
+                    message: "login cancelled".to_owned(),
+                });
+            };
+            let joined = tokio::task::spawn_blocking(move || {
+                let mut stored = profiles::load_env(&state_dir, &flow_engine, &flow_account)?;
+                stored.kind = ProfileKind::Env;
+                stored.env.insert(env_key.to_owned(), value);
+                profiles::save_env(&state_dir, &flow_engine, &flow_account, &stored)
+            })
+            .await;
+            match joined {
+                Ok(Ok(())) => Ok(Some(format!("api key stored as {env_key}"))),
+                Ok(Err(e)) => Err(EngineError::Failed {
+                    message: error_chain(&e),
+                }),
+                Err(_) => Err(EngineError::Failed {
+                    message: "env task failed".to_owned(),
+                }),
+            }
+        }),
+    };
+    Ok(LoginSetup {
+        engine: engine_id.to_owned(),
+        profile: account.to_owned(),
+        flow,
+        prompts: prompt_rx,
+        input: input_tx,
+        cancel,
+    })
+}
+
+/// Arms a flow's success landing: after the flow's own task succeeds
+/// (the credential artifacts are on disk), the ownership row and, for
+/// a profile owner, the profile's engine binding are persisted before
+/// the flow resolves - so `login.done` never reports an account the
+/// registry does not hold.
+fn arm_landing(mut setup: LoginSetup, registry: Arc<Registry>, owner: AccountOwner) -> LoginSetup {
+    let engine = setup.engine.clone();
+    let account = setup.profile.clone();
+    let task = setup.flow.task;
+    setup.flow = LoginFlow {
+        task: Box::pin(async move {
+            let detail = task.await?;
+            let joined = tokio::task::spawn_blocking(move || {
+                registry.record_account(&engine, &account, &owner)
+            })
+            .await;
+            match joined {
+                Ok(Ok(())) => Ok(detail),
+                Ok(Err(e)) => Err(EngineError::Failed {
+                    message: format!("account not recorded: {}", error_chain(&e)),
+                }),
+                Err(_) => Err(EngineError::Failed {
+                    message: "account not recorded: registry task failed".to_owned(),
+                }),
+            }
+        }),
+    };
+    setup
 }
 
 /// The built login flow and everything the loop needs to start driving
@@ -2439,8 +2690,15 @@ enum HandlerOutcome {
     /// write on a setup failure.
     Login {
         id: String,
+        kind: LoginKind,
         result: Result<LoginSetup, ResFrame>,
     },
+}
+
+/// Which request opened a login flow, deciding the ok payload shape.
+enum LoginKind {
+    Engine,
+    Account,
 }
 
 /// The identifiers stamped into one flow's `login.*` events.
@@ -2613,7 +2871,7 @@ fn required_grant(request: &Request) -> Grant {
         | Request::ApprovalAnswer(_)
         | Request::ToolRegister(_)
         | Request::ToolResult(_) => Grant::Sessions,
-        Request::AccountList(_) => Grant::Accounts,
+        Request::AccountList(_) | Request::AccountLogin(_) => Grant::Accounts,
         // session.set_profile and account.assign name credential
         // profiles by name, which a tenant must not do; the rest is
         // server management.
@@ -2650,6 +2908,60 @@ fn addressed_session(request: &Request) -> Option<&str> {
         Request::ToolRegister(r) => Some(&r.session),
         _ => None,
     }
+}
+
+/// Decodes a request frame's payload; the error side is the response
+/// frame to write.
+fn decode_request(id: &str, wire_type: &str, data: &Value) -> Result<Request, ResFrame> {
+    match Request::decode(wire_type, data) {
+        Ok(request) => Ok(request),
+        Err(crate::wire::DecodeError::UnknownType(t)) => Err(ResFrame::error(
+            id,
+            ErrorCode::Unsupported,
+            format!("unknown type {t}"),
+        )),
+        Err(crate::wire::DecodeError::Payload(e)) => {
+            Err(ResFrame::error(id, ErrorCode::Invalid, e.to_string()))
+        }
+    }
+}
+
+/// Resolves a keyed non-admin create's credential profiles: a tenant's
+/// credential selector is its key's profile, whose registry bindings
+/// become the per-engine profiles map local callers pass explicitly.
+/// The gate already refused an explicit map and a profile-less key; an
+/// engine the session needs with no binding fails here, before any
+/// sandbox work.
+fn resolve_keyed_profiles(
+    core: &Ctx,
+    id: &str,
+    authority: &Authority,
+    spec: &mut SessionCreate,
+) -> Result<(), ResFrame> {
+    let Authority::Key {
+        scopes,
+        profile: Some(profile),
+        ..
+    } = authority
+    else {
+        return Ok(());
+    };
+    if scopes.contains(&Scope::Admin) {
+        return Ok(());
+    }
+    let bindings = core.key_registry().profile_bindings(profile);
+    if !bindings.contains_key(&spec.engine) {
+        return Err(ResFrame::error(
+            id,
+            ErrorCode::Invalid,
+            format!(
+                "profile {profile} binds no account for engine {}",
+                spec.engine
+            ),
+        ));
+    }
+    spec.profiles = bindings;
+    Ok(())
 }
 
 /// The keyed non-admin `session.create` restrictions: the spec may not
