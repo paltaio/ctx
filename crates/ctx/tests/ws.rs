@@ -1,7 +1,7 @@
 //! The WS transport: key authentication on the hello frame, per-message
 //! JSON framing in front of the connection core, the auth-failure
-//! throttle, the external-bind opt-in, and revocation dropping live
-//! connections.
+//! throttle, the external-bind opt-in, revocation dropping live
+//! connections, and the admin-scoped key lifecycle.
 
 #![expect(
     clippy::unwrap_used,
@@ -19,7 +19,8 @@ use ctx::engine::fake::FakeEngine;
 use ctx::sandbox::SandboxDriver;
 use ctx::server::{ServeError, Server, WsConfig};
 use ctx::wire::{
-    ErrorCode, Frame, Hello, KeyCreate, KeyCreateOk, KeyRevoke, ReqFrame, Request, ResFrame,
+    ErrorCode, Frame, Hello, KeyCreate, KeyCreateOk, KeyList, KeyListOk, KeyRevoke, ReqFrame,
+    Request, ResFrame, SessionList,
 };
 use ctx::{Ctx, SessionSpec};
 use futures_util::{SinkExt, StreamExt};
@@ -183,6 +184,50 @@ async fn next_res(ws: &mut WsClient) -> ResFrame {
 
 async fn assert_closed(ws: &mut WsClient) {
     assert_eq!(next_text(ws).await, None, "expected the close");
+}
+
+/// A keyed WS connection past its hello.
+async fn keyed_ws(addr: SocketAddr, token: &str) -> WsClient {
+    let mut ws = ws_connect(addr).await;
+    send_text(&mut ws, hello_text("h", Some(token))).await;
+    let res = next_res(&mut ws).await;
+    assert!(res.ok, "keyed hello failed: {res:?}");
+    ws
+}
+
+/// Sends one request and returns its response, skipping interleaved
+/// event frames from streamed sessions.
+async fn request(ws: &mut WsClient, id: &str, req: &Request) -> ResFrame {
+    send_text(
+        ws,
+        serde_json::to_string(&Frame::Req(ReqFrame::new(id, req).unwrap())).unwrap(),
+    )
+    .await;
+    loop {
+        match next_frame(ws).await {
+            Frame::Res(res) => {
+                assert_eq!(res.id, id);
+                return res;
+            }
+            Frame::Event(_) => {}
+            Frame::Req(other) => panic!("unexpected req frame {other:?}"),
+        }
+    }
+}
+
+/// Reads the creating connection's stream until the session completes.
+async fn wait_completed(ws: &mut WsClient, sid: &str) {
+    loop {
+        let Frame::Event(event) = next_frame(ws).await else {
+            panic!("expected an event frame");
+        };
+        if event.sid == sid
+            && event.r#type == "session.state"
+            && event.data["state"] == json!("completed")
+        {
+            return;
+        }
+    }
 }
 
 /// One denied hello on a fresh connection, returning the raw reply text.
@@ -383,6 +428,123 @@ async fn revoking_a_key_drops_its_live_connections() {
 
     revoke_key(&d, &minted.key.id).await;
     assert_closed(&mut ws).await;
+}
+
+#[tokio::test]
+async fn an_admin_key_runs_the_key_lifecycle_over_ws() {
+    let d = daemon().await;
+    let admin = mint_key(&d, &["admin"]).await;
+    let mut adm = keyed_ws(d.addr, &admin.token).await;
+
+    // The admin connection mints a tenant key; the token rides this
+    // response.
+    let res = request(
+        &mut adm,
+        "mint",
+        &Request::KeyCreate(KeyCreate {
+            name: Some("tenant".to_owned()),
+            scopes: vec!["sessions".to_owned(), "read".to_owned()],
+            profile: Some("default".to_owned()),
+        }),
+    )
+    .await;
+    assert!(res.ok, "keyed key.create failed: {res:?}");
+    let tenant: KeyCreateOk = serde_json::from_value(res.data.unwrap()).unwrap();
+    assert!(tenant.token.starts_with("ctx_"));
+
+    // The minted token authenticates and works within its scopes...
+    let mut ten = keyed_ws(d.addr, &tenant.token).await;
+    let res = request(&mut ten, "c1", &fake_create()).await;
+    assert!(res.ok, "tenant create failed: {res:?}");
+    let sid = res.data.unwrap()["session"].as_str().unwrap().to_owned();
+    wait_completed(&mut ten, &sid).await;
+
+    // ...and key management stays outside them.
+    let res = request(&mut ten, "kl", &Request::KeyList(KeyList {})).await;
+    assert_eq!(res.error.unwrap().code, ErrorCode::Denied);
+
+    // The admin lists both keys, ordered by created then id, with no
+    // token anywhere in the response.
+    let res = request(&mut adm, "list", &Request::KeyList(KeyList {})).await;
+    assert!(res.ok, "keyed key.list failed: {res:?}");
+    let raw = res.data.unwrap();
+    assert!(
+        !serde_json::to_string(&raw).unwrap().contains(&tenant.token),
+        "list echoed the token"
+    );
+    let listed: KeyListOk = serde_json::from_value(raw).unwrap();
+    let ids: Vec<&str> = listed.keys.iter().map(|k| k.id.as_str()).collect();
+    let mut expected = [admin.key.id.as_str(), tenant.key.id.as_str()];
+    expected.sort_unstable();
+    let mut sorted = ids.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, expected, "both keys listed: {ids:?}");
+
+    // The admin revokes the tenant: its connection drains to the
+    // close and its token never authenticates again.
+    let res = request(
+        &mut adm,
+        "rv",
+        &Request::KeyRevoke(KeyRevoke {
+            key: tenant.key.id.clone(),
+        }),
+    )
+    .await;
+    assert!(res.ok, "keyed key.revoke failed: {res:?}");
+    while next_text(&mut ten).await.is_some() {}
+    let denied = denied_hello(d.addr, Some(&tenant.token)).await;
+    let res: ResFrame = serde_json::from_str(&denied).unwrap();
+    assert_eq!(res.error.unwrap().code, ErrorCode::Denied);
+
+    // The admin's own connection is untouched and sees the revocation
+    // timestamp on the listed row.
+    let res = request(&mut adm, "list2", &Request::KeyList(KeyList {})).await;
+    assert!(res.ok, "post-revoke key.list failed: {res:?}");
+    let listed: KeyListOk = serde_json::from_value(res.data.unwrap()).unwrap();
+    let row = listed
+        .keys
+        .iter()
+        .find(|k| k.id == tenant.key.id)
+        .expect("revoked rows stay listed");
+    assert!(row.revoked.is_some());
+}
+
+#[tokio::test]
+async fn a_non_admin_key_is_denied_key_management_over_ws() {
+    let d = daemon().await;
+    let minted = mint_key(&d, &["sessions", "read"]).await;
+    let mut ws = keyed_ws(d.addr, &minted.token).await;
+
+    let denied = [
+        (
+            "mint",
+            Request::KeyCreate(KeyCreate {
+                name: None,
+                scopes: vec!["read".to_owned()],
+                profile: None,
+            }),
+        ),
+        ("list", Request::KeyList(KeyList {})),
+        (
+            "rv",
+            Request::KeyRevoke(KeyRevoke {
+                key: minted.key.id.clone(),
+            }),
+        ),
+    ];
+    for (id, req) in denied {
+        let res = request(&mut ws, id, &req).await;
+        assert_eq!(res.error.unwrap().code, ErrorCode::Denied, "{id}");
+    }
+
+    // The refusals leave the connection and the key intact.
+    let res = request(
+        &mut ws,
+        "ls",
+        &Request::SessionList(SessionList { filter: None }),
+    )
+    .await;
+    assert!(res.ok, "session.list failed: {res:?}");
 }
 
 #[tokio::test]
