@@ -53,9 +53,18 @@ wire_enum! {
 }
 
 /// Protocol negotiation; must be the first request on a connection.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     pub proto: Vec<u32>,
+    /// The API key token authenticating the connection. Required on the
+    /// WS transport; on the unix-socket and stdio transports an absent
+    /// key means host authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Capability strings advertised for the connection's life; unknown
+    /// entries are ignored. `bridge` is the only defined capability.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caps: Vec<String>,
 }
 
 /// Creates a sandboxed session and starts its root agent.

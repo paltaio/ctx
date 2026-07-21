@@ -359,7 +359,15 @@ async fn drain_events<T: AsyncRead + AsyncWrite + Unpin>(
 async fn hello_negotiates_version_and_build() {
     let d = daemon().await;
     let mut client = connect(&d.socket).await;
-    send_req(&mut client, "c1", &Request::Hello(Hello { proto: vec![2] })).await;
+    send_req(
+        &mut client,
+        "c1",
+        &Request::Hello(Hello {
+            proto: vec![2],
+            ..Hello::default()
+        }),
+    )
+    .await;
     let res = next_res(&mut client).await;
     assert_eq!(res.id, "c1");
     assert!(res.ok);
@@ -377,7 +385,10 @@ async fn hello_selects_the_spoken_version_from_a_mixed_offer() {
     send_req(
         &mut client,
         "c1",
-        &Request::Hello(Hello { proto: vec![1, 2] }),
+        &Request::Hello(Hello {
+            proto: vec![1, 2],
+            ..Hello::default()
+        }),
     )
     .await;
     let res = next_res(&mut client).await;
@@ -389,7 +400,15 @@ async fn hello_selects_the_spoken_version_from_a_mixed_offer() {
 async fn unsupported_proto_version_is_rejected() {
     let d = daemon().await;
     let mut client = connect(&d.socket).await;
-    send_req(&mut client, "c1", &Request::Hello(Hello { proto: vec![1] })).await;
+    send_req(
+        &mut client,
+        "c1",
+        &Request::Hello(Hello {
+            proto: vec![1],
+            ..Hello::default()
+        }),
+    )
+    .await;
     let res = next_res(&mut client).await;
     assert_eq!(error_code(&res), ErrorCode::Unsupported);
     assert_eq!(res.error.unwrap().message, "no common protocol version");
@@ -990,7 +1009,15 @@ async fn connection_handler_runs_over_an_in_memory_stream() {
     };
 
     let mut client = Framed::new(client_io, FrameCodec);
-    send_req(&mut client, "h", &Request::Hello(Hello { proto: vec![2] })).await;
+    send_req(
+        &mut client,
+        "h",
+        &Request::Hello(Hello {
+            proto: vec![2],
+            ..Hello::default()
+        }),
+    )
+    .await;
     let res = next_res(&mut client).await;
     assert!(res.ok);
     assert_eq!(

@@ -46,6 +46,8 @@ pub struct Config {
     pub defaults: SessionDefaults,
     /// Egress settings.
     pub egress: EgressConfig,
+    /// Remote-access settings.
+    pub remote: RemoteConfig,
     /// `ctx loop` defaults.
     pub r#loop: LoopConfig,
 }
@@ -175,6 +177,24 @@ pub struct EgressConfig {
     /// Deny entries applied to every session; a session's own `deny`
     /// unions with these and cannot relax them.
     pub deny: Vec<String>,
+}
+
+/// Remote-access settings (`[remote]`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RemoteConfig {
+    /// The WS listener's bind address as `ip:port`; a bare IP takes port
+    /// 7433. Absent (and no `--ws` flag), no listener starts. The `--ws`
+    /// flag overrides this value.
+    pub ws_bind: Option<String>,
+    /// Permits a non-loopback `ws_bind`; without it a non-loopback bind
+    /// refuses to start. The `--ws-external` flag is its twin: either
+    /// turning it on permits.
+    pub ws_external: bool,
+    /// Take each WS connection's client address from the last
+    /// `X-Forwarded-For` hop instead of the TCP peer, for the
+    /// auth-failure throttle behind a TLS-terminating proxy.
+    pub trust_forwarded: bool,
 }
 
 /// `ctx loop` defaults (`[loop]`), mirroring the loop flags; a flag
@@ -390,6 +410,31 @@ mod tests {
         // Unknown keys under [daemon] are rejected.
         assert!(toml::from_str::<Config>("[daemon]\norphan_ttl = 10").is_err());
         assert!(toml::from_str::<Config>("[daemon]\nreattach_al = true").is_err());
+    }
+
+    #[test]
+    fn the_remote_table_parses() {
+        let config: Config = toml::from_str(
+            "
+            [remote]
+            ws_bind = \"127.0.0.1:7433\"
+            ws_external = true
+            trust_forwarded = true
+            ",
+        )
+        .unwrap();
+        assert_eq!(config.remote.ws_bind.as_deref(), Some("127.0.0.1:7433"));
+        assert!(config.remote.ws_external);
+        assert!(config.remote.trust_forwarded);
+
+        // Absent: no listener, loopback only, TCP peer addressing.
+        let bare: Config = toml::from_str("").unwrap();
+        assert_eq!(bare.remote.ws_bind, None);
+        assert!(!bare.remote.ws_external);
+        assert!(!bare.remote.trust_forwarded);
+
+        // Unknown keys under [remote] are rejected.
+        assert!(toml::from_str::<Config>("[remote]\nws_bnd = \"x\"").is_err());
     }
 
     #[test]

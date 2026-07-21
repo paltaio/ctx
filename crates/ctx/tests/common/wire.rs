@@ -53,7 +53,15 @@ pub(crate) async fn hello<T: AsyncRead + AsyncWrite + Unpin>(
     client: &mut Client<T>,
     wait: Duration,
 ) {
-    send_req(client, "h", &Request::Hello(Hello { proto: vec![2] })).await;
+    send_req(
+        client,
+        "h",
+        &Request::Hello(Hello {
+            proto: vec![2],
+            ..Hello::default()
+        }),
+    )
+    .await;
     let res = next_res(client, wait).await;
     assert!(res.ok, "hello failed: {res:?}");
 }

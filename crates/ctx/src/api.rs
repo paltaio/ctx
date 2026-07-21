@@ -143,6 +143,9 @@ impl CtxBuilder {
             // The daemon table configures `ctx serve` at start (wholesale
             // reattach and the orphan-TTL backstop), not the core.
             daemon: _,
+            // The remote table configures `ctx serve`'s WS listener, not
+            // the core.
+            remote: _,
         } = self.config;
         if state_dir.as_os_str().is_empty() {
             return Err(CtxError::Config {

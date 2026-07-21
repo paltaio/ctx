@@ -31,7 +31,10 @@ fn as_value(frame: &Frame) -> Value {
 
 #[test]
 fn hello_req_frame_shape() {
-    let req = Request::Hello(Hello { proto: vec![2] });
+    let req = Request::Hello(Hello {
+        proto: vec![2],
+        ..Hello::default()
+    });
     let frame = Frame::Req(ReqFrame::new("c1", &req).unwrap());
     assert_eq!(
         as_value(&frame),
@@ -1383,7 +1386,16 @@ fn request_without_data_decodes() {
 }
 
 fn hello_frame(id: &str) -> Frame {
-    Frame::Req(ReqFrame::new(id, &Request::Hello(Hello { proto: vec![2] })).unwrap())
+    Frame::Req(
+        ReqFrame::new(
+            id,
+            &Request::Hello(Hello {
+                proto: vec![2],
+                ..Hello::default()
+            }),
+        )
+        .unwrap(),
+    )
 }
 
 fn encode_lines(frames: &[Frame]) -> Vec<u8> {

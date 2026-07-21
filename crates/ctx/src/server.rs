@@ -1,15 +1,17 @@
-//! The wire server: the per-connection protocol over any byte transport,
-//! the unix-socket accept loop, and the stdio single-connection mode.
+//! The wire server: the per-connection protocol over any frame transport,
+//! the unix-socket accept loop, the stdio single-connection mode, and the
+//! authenticated WS listener.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -28,7 +30,7 @@ use crate::image::cache::fetch_targets;
 use crate::image::{BuildRequest, ImageBuilder, ImageError, StatusReport};
 use crate::kits;
 use crate::profiles::{self, ProfileError, ProfileKind};
-use crate::remote::{KeyRow, RemoteError};
+use crate::remote::{KeyRow, RemoteError, Scope, Verification};
 use crate::session::SessionError;
 use crate::store::{Store, StoreError};
 use crate::wire::{
@@ -45,6 +47,9 @@ use crate::wire::{
 };
 
 pub use ctx_core::hub::{EventHub, Subscription};
+
+mod ws;
+pub use ws::{WsConfig, WsListener};
 
 /// Time connections get to finish in-flight writes after shutdown before
 /// they are aborted.
@@ -81,6 +86,19 @@ pub enum ServeError {
     Accept(#[source] io::Error),
     #[error("connection transport failed")]
     Transport(#[from] FramingError),
+    #[error("invalid ws bind address {bind:?}: expected ip or ip:port")]
+    WsBindAddress { bind: String },
+    #[error(
+        "non-loopback ws bind {addr} requires the external opt-in \
+         (--ws-external or [remote] ws_external)"
+    )]
+    WsExternal { addr: SocketAddr },
+    #[error("cannot bind ws listener at {addr}")]
+    WsBind {
+        addr: SocketAddr,
+        #[source]
+        source: io::Error,
+    },
 }
 
 /// The wire server: routes requests against the embedded core and the
@@ -94,6 +112,8 @@ pub struct Server {
     /// `unsupported`.
     core: Option<Ctx>,
     cancel: CancellationToken,
+    /// Live keyed connections, so revocation can drop them.
+    connections: Arc<Connections>,
 }
 
 impl Server {
@@ -113,6 +133,7 @@ impl Server {
             hub,
             core: None,
             cancel: CancellationToken::new(),
+            connections: Arc::new(Connections::default()),
         }
     }
 
@@ -124,6 +145,7 @@ impl Server {
             hub: core.hub(),
             core: Some(core.clone()),
             cancel: CancellationToken::new(),
+            connections: Arc::new(Connections::default()),
         }
     }
 
@@ -249,22 +271,58 @@ impl Server {
     {
         let mut frames = FrameReader::new(reader, FrameCodec);
         let mut sink = FrameWriter::new(writer, FrameCodec);
-
-        if !self.negotiate(&mut frames, &mut sink).await? {
+        let Some(identity) = self.negotiate(&mut frames, &mut sink).await? else {
             return Ok(());
-        }
+        };
+        self.serve_frames(&mut frames, &mut sink, identity).await
+    }
 
+    /// Runs the post-hello protocol over any frame transport: request
+    /// routing and the live event stream. A keyed connection is
+    /// registered under its key id so revocation can drop it.
+    async fn serve_frames<S, K>(
+        &self,
+        frames: &mut S,
+        sink: &mut K,
+        identity: ConnIdentity,
+    ) -> Result<(), ServeError>
+    where
+        S: Stream<Item = FrameItem> + Unpin,
+        K: for<'a> Sink<&'a Frame, Error = FramingError> + Unpin,
+    {
+        let guard = match &identity.authority {
+            Authority::Key { id, .. } => Some(self.connections.register(id)),
+            Authority::Host => None,
+        };
+        let dropped = guard
+            .as_ref()
+            .map_or_else(CancellationToken::new, ConnGuard::token);
+        // A revoke landing after the hello's key check but before the
+        // registration above finds no token to fire; re-checking the row
+        // here closes that window, and the cancelled token drops the
+        // connection exactly as a revoke against a registered one does.
+        if let Authority::Key { id, .. } = &identity.authority
+            && let Some(core) = &self.core
+            && core.key_registry().is_revoked(id)
+        {
+            dropped.cancel();
+        }
         // Live frames from attach forwarders funnel through one channel so
         // all writes happen here, after the responses they must follow.
         let (live_tx, mut live_rx) = mpsc::channel::<LiveItem>(64);
         let mut conn = Connection {
             owner: format!("conn{}", NEXT_OWNER.fetch_add(1, Ordering::Relaxed)),
+            authority: identity.authority,
+            caps: identity.caps,
             live_tx,
             attached: HashMap::new(),
             logins: HashMap::new(),
             next_generation: 0,
             registered_tools: false,
         };
+        if let Authority::Key { id, scopes } = &conn.authority {
+            tracing::debug!(key = %id, ?scopes, caps = ?conn.caps, "keyed connection open");
+        }
         // Slow, connection-free handler prefixes run here so the loop keeps
         // draining `live_rx`, serving later requests, and observing cancel
         // while they run; each task returns an outcome the loop finalizes.
@@ -274,6 +332,7 @@ impl Server {
             tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => break Ok(()),
+                () = dropped.cancelled() => break Ok(()),
                 item = frames.next() => match item {
                     None => break Ok(()),
                     Some(Err(e)) => break Err(ServeError::Transport(e)),
@@ -284,7 +343,7 @@ impl Server {
                         }
                     }
                     Some(Ok(Ok(Frame::Req(req)))) => {
-                        if let Err(e) = self.dispatch(req, &mut sink, &mut conn, &mut tasks).await {
+                        if let Err(e) = self.dispatch(req, sink, &mut conn, &mut tasks).await {
                             break Err(e);
                         }
                     }
@@ -335,7 +394,7 @@ impl Server {
                 },
                 outcome = tasks.join_next(), if !tasks.is_empty() => match outcome {
                     Some(Ok(outcome)) => {
-                        if let Err(e) = self.finalize_outcome(outcome, &mut sink, &mut conn).await {
+                        if let Err(e) = self.finalize_outcome(outcome, sink, &mut conn).await {
                             break Err(e);
                         }
                     }
@@ -409,34 +468,42 @@ impl Server {
             .is_some_and(|tool_owner| tool_owner == owner)
     }
 
-    /// Handles the mandatory first frame. Returns whether the protocol
-    /// version was negotiated; on anything else the reply is already
+    /// Handles the mandatory first frame on the local transports, where
+    /// an absent hello key means host authority and a presented key is
+    /// honored exactly as on the WS transport. Returns the connection's
+    /// identity once negotiated; on anything else the reply is already
     /// written and the connection must close.
-    async fn negotiate<R, W>(
+    async fn negotiate<S, K>(
         &self,
-        frames: &mut FrameReader<R>,
-        sink: &mut FrameWriter<W>,
-    ) -> Result<bool, ServeError>
+        frames: &mut S,
+        sink: &mut K,
+    ) -> Result<Option<ConnIdentity>, ServeError>
     where
-        R: AsyncRead + Unpin,
-        W: AsyncWrite + Unpin,
+        S: Stream<Item = FrameItem> + Unpin,
+        K: for<'a> Sink<&'a Frame, Error = FramingError> + Unpin,
     {
         let item = tokio::select! {
             biased;
-            () = self.cancel.cancelled() => return Ok(false),
+            () = self.cancel.cancelled() => return Ok(None),
             item = frames.next() => item,
         };
         let res = match item {
-            None => return Ok(false),
+            None => return Ok(None),
             Some(Err(e)) => return Err(ServeError::Transport(e)),
             Some(Ok(Err(_))) => ResFrame::error("", ErrorCode::Invalid, "unparseable frame"),
             Some(Ok(Ok(Frame::Req(req)))) => match Request::decode(&req.r#type, &req.data) {
-                Ok(Request::Hello(hello)) => {
-                    let res = hello_res(&req.id, &hello);
-                    let ok = res.ok;
-                    sink.send(&Frame::Res(res)).await?;
-                    return Ok(ok);
-                }
+                Ok(Request::Hello(hello)) => match self.authenticate_hello(&hello, true) {
+                    Ok(identity) => {
+                        let res = hello_res(&req.id, &hello);
+                        let ok = res.ok;
+                        sink.send(&Frame::Res(res)).await?;
+                        return Ok(ok.then_some(identity));
+                    }
+                    Err(failure) => {
+                        log_auth_failure(None, failure.class, failure.hint.as_deref());
+                        ResFrame::error(req.id, ErrorCode::Denied, AUTH_FAILED)
+                    }
+                },
                 Ok(_) | Err(_) => {
                     ResFrame::error(req.id, ErrorCode::Invalid, "first frame must be hello")
                 }
@@ -444,22 +511,73 @@ impl Server {
             Some(Ok(Ok(_))) => ResFrame::error("", ErrorCode::Invalid, "first frame must be hello"),
         };
         sink.send(&Frame::Res(res)).await?;
-        Ok(false)
+        Ok(None)
+    }
+
+    /// Checks a hello's credentials. `keyless_ok` is the local-transport
+    /// stance: an absent key means host authority; the WS transport
+    /// requires one. Every failure class gets the same uniform wire
+    /// reply; the class and hint here feed only the failure log.
+    fn authenticate_hello(
+        &self,
+        hello: &Hello,
+        keyless_ok: bool,
+    ) -> Result<ConnIdentity, AuthFailure> {
+        let caps = known_caps(&hello.caps);
+        let Some(token) = hello.key.as_deref() else {
+            if keyless_ok {
+                return Ok(ConnIdentity {
+                    authority: Authority::Host,
+                    caps,
+                });
+            }
+            return Err(AuthFailure {
+                class: AuthClass::Malformed,
+                hint: None,
+            });
+        };
+        let Some(hint) = token_hint(token) else {
+            return Err(AuthFailure {
+                class: AuthClass::Malformed,
+                hint: None,
+            });
+        };
+        let verdict = match &self.core {
+            Some(core) => core.key_registry().verify(token),
+            None => Verification::Unknown,
+        };
+        match verdict {
+            Verification::Valid(row) => Ok(ConnIdentity {
+                authority: Authority::Key {
+                    id: row.id,
+                    scopes: row.scopes,
+                },
+                caps,
+            }),
+            Verification::Revoked(row) => Err(AuthFailure {
+                class: AuthClass::Revoked,
+                hint: Some(row.hint),
+            }),
+            Verification::Unknown => Err(AuthFailure {
+                class: AuthClass::Unknown,
+                hint: Some(hint),
+            }),
+        }
     }
 
     /// Decodes an inbound request and routes it: the slow, connection-free
     /// prefixes (`session.create`, `image.build`, `image.fetch`, and the
     /// `engine.login` setup) go to the `JoinSet` and are finalized on the
     /// loop; everything else is answered inline.
-    async fn dispatch<W>(
+    async fn dispatch<K>(
         &self,
         req: ReqFrame,
-        sink: &mut FrameWriter<W>,
+        sink: &mut K,
         conn: &mut Connection,
         tasks: &mut JoinSet<HandlerOutcome>,
     ) -> Result<(), ServeError>
     where
-        W: AsyncWrite + Unpin,
+        K: for<'a> Sink<&'a Frame, Error = FramingError> + Unpin,
     {
         let id = req.id;
         let request = match Request::decode(&req.r#type, &req.data) {
@@ -518,14 +636,14 @@ impl Server {
     /// Finalizes an offloaded handler on the loop: writes its response and
     /// mutates the connection, so the single-writer and within-request
     /// ordering invariants hold across the async boundary.
-    async fn finalize_outcome<W>(
+    async fn finalize_outcome<K>(
         &self,
         outcome: HandlerOutcome,
-        sink: &mut FrameWriter<W>,
+        sink: &mut K,
         conn: &mut Connection,
     ) -> Result<(), ServeError>
     where
-        W: AsyncWrite + Unpin,
+        K: for<'a> Sink<&'a Frame, Error = FramingError> + Unpin,
     {
         match outcome {
             HandlerOutcome::Simple { res } => {
@@ -592,15 +710,15 @@ impl Server {
         Ok(())
     }
 
-    async fn handle_request<W>(
+    async fn handle_request<K>(
         &self,
         id: String,
         request: Request,
-        sink: &mut FrameWriter<W>,
+        sink: &mut K,
         conn: &mut Connection,
     ) -> Result<(), ServeError>
     where
-        W: AsyncWrite + Unpin,
+        K: for<'a> Sink<&'a Frame, Error = FramingError> + Unpin,
     {
         match request {
             Request::Hello(hello) => {
@@ -770,13 +888,14 @@ impl Server {
                 profile_delete_res(core, id, delete.engine, delete.name).await
             }
             Request::KitList(_) => kit_list_res(core, id).await,
-            // Every connection this server accepts is host authority
-            // (same-uid unix socket or stdio), which passes every scope
-            // check; a keyed transport must gate these by the
-            // connection's scopes before routing here.
+            // Host authority passes every scope check; a keyed
+            // connection carries its identity and scopes on
+            // `conn.authority`, the input for scope gating at this seam.
             Request::KeyCreate(create) => key_create_res(core, id, create).await,
             Request::KeyList(_) => key_list_res(core, id),
-            Request::KeyRevoke(revoke) => key_revoke_res(core, id, revoke.key).await,
+            Request::KeyRevoke(revoke) => {
+                key_revoke_res(core, &self.connections, id, revoke.key).await
+            }
             Request::LoginInput(input) => login_input_res(id, input, conn).await,
             Request::LoginCancel(cancel) => login_cancel_res(id, &cancel, conn),
             Request::EngineStatus(status) => engine_status_res(core, id, status).await,
@@ -793,15 +912,15 @@ impl Server {
     /// between backfill and live: subscribe first, then read the backfill
     /// from the store, then forward live frames discarding seq at or below
     /// the last one the caller already has.
-    async fn attach<W>(
+    async fn attach<K>(
         &self,
         id: &str,
         attach: SessionAttach,
-        sink: &mut FrameWriter<W>,
+        sink: &mut K,
         conn: &mut Connection,
     ) -> Result<(), ServeError>
     where
-        W: AsyncWrite + Unpin,
+        K: for<'a> Sink<&'a Frame, Error = FramingError> + Unpin,
     {
         let SessionAttach { session, after_seq } = attach;
         let start = match self.begin_stream(conn, &session, after_seq).await {
@@ -853,16 +972,16 @@ impl Server {
 
     /// Writes an opened stream's backfill and hands its subscription to a
     /// forwarder, so live frames follow with no gap and no duplicate.
-    async fn stream_events<W>(
+    async fn stream_events<K>(
         &self,
         session: String,
         after_seq: u64,
         start: StreamStart,
-        sink: &mut FrameWriter<W>,
+        sink: &mut K,
         conn: &mut Connection,
     ) -> Result<(), ServeError>
     where
-        W: AsyncWrite + Unpin,
+        K: for<'a> Sink<&'a Frame, Error = FramingError> + Unpin,
     {
         let StreamStart {
             sub,
@@ -1344,15 +1463,18 @@ fn key_list_res(core: &Ctx, id: &str) -> ResFrame {
     ok_res(id, &KeyListOk { keys })
 }
 
-/// Revokes a key by id: the revoked row is persisted before this
-/// answers, so a crash never resurrects the token. Closing the key's
-/// live connections and killing its sessions is the keyed transport's
-/// enforcement step.
-async fn key_revoke_res(core: &Ctx, id: &str, key: String) -> ResFrame {
+/// Revokes a key by id, in order: the revoked row is persisted, then
+/// every live connection the key authenticated is closed, then this
+/// answers - so a crash never resurrects the token and a revoked
+/// caller's connections get no further frames.
+async fn key_revoke_res(core: &Ctx, connections: &Connections, id: &str, key: String) -> ResFrame {
     let registry = Arc::clone(core.key_registry());
     let joined = tokio::task::spawn_blocking(move || registry.revoke(&key)).await;
     match joined {
-        Ok(Ok(_)) => ResFrame::ok_empty(id),
+        Ok(Ok(row)) => {
+            connections.close_key(&row.id);
+            ResFrame::ok_empty(id)
+        }
         Ok(Err(e)) => ResFrame::error(id, remote_code(&e), error_chain(&e)),
         Err(_) => ResFrame::error(id, ErrorCode::Internal, "registry task failed"),
     }
@@ -2009,6 +2131,164 @@ async fn send_login_event(
     }
 }
 
+/// One item from a frame transport: a transport failure, or a frame that
+/// may itself have failed to parse.
+type FrameItem = Result<Result<Frame, serde_json::Error>, FramingError>;
+
+/// The uniform wire message for every authentication failure class, so
+/// the reply never distinguishes unknown from revoked.
+const AUTH_FAILED: &str = "authentication failed";
+
+/// The authority a connection acts with, fixed at hello.
+#[derive(Debug)]
+enum Authority {
+    /// A local same-uid connection with no key: passes every scope and
+    /// visibility check.
+    Host,
+    /// A key-authenticated connection.
+    Key { id: String, scopes: Vec<Scope> },
+}
+
+/// A connection's authenticated authority and advertised capabilities.
+struct ConnIdentity {
+    authority: Authority,
+    caps: Vec<String>,
+}
+
+/// The logged class of an authentication failure; the wire reply never
+/// distinguishes them.
+#[derive(Debug, Clone, Copy)]
+enum AuthClass {
+    Malformed,
+    Unknown,
+    Revoked,
+    Throttled,
+}
+
+impl AuthClass {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Malformed => "malformed",
+            Self::Unknown => "unknown",
+            Self::Revoked => "revoked",
+            Self::Throttled => "throttled",
+        }
+    }
+}
+
+/// A refused hello: the class and hint feed the failure log; the wire
+/// reply is the uniform `denied`.
+struct AuthFailure {
+    class: AuthClass,
+    hint: Option<String>,
+}
+
+/// One warn line per authentication failure: source address when the
+/// transport has one, failure class, and the token's hint when it
+/// parses. Never the token.
+fn log_auth_failure(ip: Option<IpAddr>, class: AuthClass, hint: Option<&str>) {
+    let class = class.as_str();
+    let hint = hint.unwrap_or("");
+    if let Some(ip) = ip {
+        tracing::warn!(%ip, class, hint, "connection authentication failed");
+    } else {
+        tracing::warn!(class, hint, "connection authentication failed");
+    }
+}
+
+/// The capability strings the protocol defines; hellos advertising
+/// anything else have those entries ignored.
+const KNOWN_CAPS: &[&str] = &["bridge"];
+
+fn known_caps(advertised: &[String]) -> Vec<String> {
+    let mut caps: Vec<String> = advertised
+        .iter()
+        .filter(|cap| KNOWN_CAPS.contains(&cap.as_str()))
+        .cloned()
+        .collect();
+    caps.dedup();
+    caps
+}
+
+/// The loggable hint of a well-formed token: `ctx_` plus its first 8 hex
+/// characters. `None` when the token does not parse, so a log line never
+/// carries arbitrary caller bytes.
+fn token_hint(token: &str) -> Option<String> {
+    let hex = token.strip_prefix("ctx_")?;
+    let well_formed = hex.len() == 64
+        && hex
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
+    well_formed.then(|| token[..12].to_owned())
+}
+
+/// Live keyed connections, by key id: each registers a cancellation
+/// token at hello and deregisters when it closes. Revocation drops a
+/// key's connections by firing every token it holds.
+#[derive(Debug, Default)]
+struct Connections {
+    next: AtomicU64,
+    by_key: Mutex<HashMap<String, HashMap<u64, CancellationToken>>>,
+}
+
+impl Connections {
+    fn register(self: &Arc<Self>, key_id: &str) -> ConnGuard {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let token = CancellationToken::new();
+        self.lock()
+            .entry(key_id.to_owned())
+            .or_default()
+            .insert(id, token.clone());
+        ConnGuard {
+            connections: Arc::clone(self),
+            key_id: key_id.to_owned(),
+            id,
+            token,
+        }
+    }
+
+    /// Cancels every live connection the key authenticated.
+    fn close_key(&self, key_id: &str) {
+        let tokens = self.lock().remove(key_id);
+        if let Some(tokens) = tokens {
+            for token in tokens.into_values() {
+                token.cancel();
+            }
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, HashMap<u64, CancellationToken>>> {
+        self.by_key.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One keyed connection's registration; deregisters on drop.
+struct ConnGuard {
+    connections: Arc<Connections>,
+    key_id: String,
+    id: u64,
+    token: CancellationToken,
+}
+
+impl ConnGuard {
+    /// The token revocation fires to drop this connection.
+    fn token(&self) -> CancellationToken {
+        self.token.clone()
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        let mut by_key = self.connections.lock();
+        if let Some(tokens) = by_key.get_mut(&self.key_id) {
+            tokens.remove(&self.id);
+            if tokens.is_empty() {
+                by_key.remove(&self.key_id);
+            }
+        }
+    }
+}
+
 /// Per-connection routing state: the funnel live frames are written
 /// through, and one forwarder per attached session.
 struct Connection {
@@ -2016,6 +2296,11 @@ struct Connection {
     /// held under: unique per connection (`conn<n>`), disjoint from the
     /// `crate` owner in-process registrations use.
     owner: String,
+    /// The authority the hello authenticated, fixed for the
+    /// connection's life.
+    authority: Authority,
+    /// The recognized capability strings the hello advertised.
+    caps: Vec<String>,
     live_tx: mpsc::Sender<LiveItem>,
     attached: HashMap<String, Attached>,
     /// Live login flows issued by this connection, by flow id.
@@ -2160,8 +2445,41 @@ mod tests {
     use tokio_util::codec::Framed;
 
     use super::*;
+    use crate::config::Config;
+    use crate::engine::ExecSpec;
+    use crate::sandbox::{
+        ExecHandle, SandboxDriver, SandboxError, SandboxId, SandboxInfo, SandboxSpec,
+    };
     use crate::store::{FsStore, SessionMeta};
     use crate::wire::{Event, Log, SessionCreate, SessionState};
+
+    /// A driver for tests that never touch a sandbox.
+    struct NullDriver;
+
+    #[async_trait::async_trait]
+    impl SandboxDriver for NullDriver {
+        async fn create(&self, _: &SandboxSpec) -> Result<SandboxId, SandboxError> {
+            Err(SandboxError::Provision {
+                detail: "no sandboxes in this test".to_owned(),
+            })
+        }
+
+        async fn exec(
+            &self,
+            _: &SandboxId,
+            _: &ExecSpec,
+        ) -> Result<Box<dyn ExecHandle>, SandboxError> {
+            Err(SandboxError::NoProcess)
+        }
+
+        async fn destroy(&self, _: &SandboxId) -> Result<(), SandboxError> {
+            Ok(())
+        }
+
+        async fn list(&self, _: &[String]) -> Result<Vec<SandboxInfo>, SandboxError> {
+            Ok(Vec::new())
+        }
+    }
 
     fn running_meta() -> SessionMeta {
         SessionMeta {
@@ -2198,6 +2516,52 @@ mod tests {
         }
     }
 
+    /// A revoke that lands after the hello's key check but before the
+    /// connection registers finds no token to fire; the re-check at
+    /// registration must still drop the connection. Registering a key
+    /// already revoked stands in for that ordering.
+    #[tokio::test]
+    async fn a_key_revoked_before_registration_drops_at_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            state_dir: dir.path().join("state"),
+            ..Config::default()
+        };
+        let ctx = Ctx::builder()
+            .config(config)
+            .driver(Arc::new(NullDriver) as Arc<dyn SandboxDriver>)
+            .build()
+            .await
+            .unwrap();
+        let minted = ctx
+            .key_registry()
+            .create(None, &["read".to_owned()], None)
+            .unwrap();
+        ctx.key_registry().revoke(&minted.key.id).unwrap();
+        let server = Server::with_core(&ctx);
+
+        let identity = ConnIdentity {
+            authority: Authority::Key {
+                id: minted.key.id.clone(),
+                scopes: minted.key.scopes.clone(),
+            },
+            caps: Vec::new(),
+        };
+        // The frame stream never yields, so only the revocation check can
+        // end the connection.
+        let mut frames = futures_util::stream::pending::<FrameItem>();
+        let mut sink = FrameWriter::new(tokio::io::sink(), FrameCodec);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            server.serve_frames(&mut frames, &mut sink, identity),
+        )
+        .await;
+        assert!(
+            matches!(outcome, Ok(Ok(()))),
+            "the revoked key's connection did not drop: {outcome:?}"
+        );
+    }
+
     /// A subscription the hub drops for lag must close the attached
     /// connection, so the caller notices and reconnects with a backfill
     /// instead of trusting a silently gapped stream.
@@ -2216,7 +2580,10 @@ mod tests {
         };
 
         let mut client = Framed::new(client_io, FrameCodec);
-        let hello = Request::Hello(Hello { proto: vec![2] });
+        let hello = Request::Hello(Hello {
+            proto: vec![2],
+            ..Hello::default()
+        });
         client
             .send(&Frame::Req(ReqFrame::new("h", &hello).unwrap()))
             .await

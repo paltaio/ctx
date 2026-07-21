@@ -417,7 +417,10 @@ async fn the_websocket_bridge_speaks_the_wire_protocol() {
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
         .await
         .unwrap();
-    let hello = wire::Request::Hello(wire::Hello { proto: vec![2] });
+    let hello = wire::Request::Hello(wire::Hello {
+        proto: vec![2],
+        ..wire::Hello::default()
+    });
     ws.send(request_line("h", &hello)).await.unwrap();
     match next_frame(&mut ws).await {
         Frame::Res(res) => {
@@ -1050,7 +1053,10 @@ async fn the_store_only_bridge_answers_kit_list_unsupported() {
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
         .await
         .unwrap();
-    let hello = wire::Request::Hello(wire::Hello { proto: vec![2] });
+    let hello = wire::Request::Hello(wire::Hello {
+        proto: vec![2],
+        ..wire::Hello::default()
+    });
     ws.send(request_line("h", &hello)).await.unwrap();
     let Frame::Res(res) = next_frame(&mut ws).await else {
         panic!("no hello response");

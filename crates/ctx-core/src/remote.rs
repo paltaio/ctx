@@ -338,6 +338,17 @@ impl Registry {
         self.lock().keys.clone()
     }
 
+    /// Whether the key with this id no longer authenticates. Rows are
+    /// never deleted, so an absent row means the registry does not
+    /// vouch for the id; the check fails closed.
+    pub fn is_revoked(&self, id: &str) -> bool {
+        self.lock()
+            .keys
+            .iter()
+            .find(|k| k.id == id)
+            .is_none_or(KeyRow::is_revoked)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -601,6 +612,17 @@ mod tests {
         let first = registry.revoke(&minted.key.id).unwrap();
         let second = registry.revoke(&minted.key.id).unwrap();
         assert_eq!(second.revoked, first.revoked, "re-revoke keeps the stamp");
+    }
+
+    #[test]
+    fn is_revoked_tracks_the_row_and_fails_closed_on_absence() {
+        let (_dir, registry) = open_registry();
+        let minted = registry.create(None, &scopes(&["read"]), None).unwrap();
+
+        assert!(!registry.is_revoked(&minted.key.id));
+        registry.revoke(&minted.key.id).unwrap();
+        assert!(registry.is_revoked(&minted.key.id));
+        assert!(registry.is_revoked("k_0000000000000000"));
     }
 
     #[test]

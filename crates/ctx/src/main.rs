@@ -11,7 +11,7 @@ use ctx::image::cache::{BinaryCache, fetch_targets, resolved_pins};
 use ctx::image::{
     BuildRequest, DEFAULT_CONTEXT, DEFAULT_SHIM, DEFAULT_TAG, EXPECTED_VERSION, ImageBuilder,
 };
-use ctx::server::Server;
+use ctx::server::{Server, WsConfig};
 use ctx::session::{IdleReaper, ReaperConfig};
 use ctx::wire::{
     EngineStatus, EngineStatusOk, Frame, FrameCodec, Hello, KeyCreate, KeyCreateOk, KeyList,
@@ -44,7 +44,8 @@ mod common_helper;
 mod common_workspace;
 
 const USAGE: &str =
-    "usage: ctx serve --socket PATH [--state-dir PATH] [--config PATH] [--reattach-all]
+    "usage: ctx serve --socket PATH [--ws ADDR[:PORT]] [--ws-external] [--state-dir PATH]
+                 [--config PATH] [--reattach-all]
        ctx stdio [--state-dir PATH] [--config PATH]
        ctx loop --workspace PATH [--ledger RUNBOOK.md] [--prompt-file F] [--engine E]
                 [--model M] [--orchestrator-model M] [--profile P] [--until TEXT]
@@ -65,6 +66,8 @@ enum Cmd {
         state_dir: Option<PathBuf>,
         config: Option<PathBuf>,
         reattach_all: bool,
+        ws: Option<String>,
+        ws_external: bool,
     },
     Stdio {
         state_dir: Option<PathBuf>,
@@ -177,16 +180,21 @@ fn parse_daemon(command: &str, rest: &[String]) -> Result<Cmd, String> {
     let mut socket = None;
     let mut state_dir = None;
     let mut config = None;
+    let mut ws = None;
     let mut rest: Vec<String> = rest.to_vec();
     let before = rest.len();
     rest.retain(|arg| arg != "--reattach-all");
     let reattach_all = rest.len() < before;
+    let before = rest.len();
+    rest.retain(|arg| arg != "--ws-external");
+    let ws_external = rest.len() < before;
     collect_flags(
         &rest,
         &mut [
             ("--socket", &mut socket),
             ("--state-dir", &mut state_dir),
             ("--config", &mut config),
+            ("--ws", &mut ws),
         ],
     )?;
     let state_dir = state_dir.map(PathBuf::from);
@@ -197,6 +205,8 @@ fn parse_daemon(command: &str, rest: &[String]) -> Result<Cmd, String> {
             state_dir,
             config,
             reattach_all,
+            ws,
+            ws_external,
         })
     } else {
         if socket.is_some() {
@@ -204,6 +214,9 @@ fn parse_daemon(command: &str, rest: &[String]) -> Result<Cmd, String> {
         }
         if reattach_all {
             return Err("stdio takes no --reattach-all".to_owned());
+        }
+        if ws.is_some() || ws_external {
+            return Err("stdio takes no ws listener flags".to_owned());
         }
         Ok(Cmd::Stdio { state_dir, config })
     }
@@ -395,44 +408,9 @@ async fn run(cmd: Cmd) -> Result<u8, Box<dyn std::error::Error>> {
             state_dir,
             config,
             reattach_all,
-        } => {
-            let config = load_config(state_dir, config)?;
-            // The flag and the config key are twins: either turning it on
-            // adopts every orphan at start.
-            let reattach_all = reattach_all || config.daemon.reattach_all;
-            let orphan_ttl = config.daemon.orphan_ttl_s.map(Duration::from_secs);
-            let ctx = Ctx::builder().config(config).build().await?;
-            let server = Server::with_core(&ctx);
-            let manager = ctx.manager();
-            let registry = ctx.registry();
-            // Recovery runs before the socket accepts callers, so a
-            // caller's first session.list already reports orphans. A
-            // Docker daemon that cannot be reached fails serve here.
-            let orphans = manager.reconcile_orphans(&registry).await?;
-            for sid in &orphans {
-                eprintln!("ctx: session {sid} orphaned");
-            }
-            if reattach_all {
-                for sid in &orphans {
-                    match ctx.adopt_session(sid).await {
-                        Ok(()) => eprintln!("ctx: session {sid} adopted"),
-                        // The failed orphan stays orphaned and remains
-                        // resolvable later; the daemon still starts.
-                        Err(e) => tracing::warn!(sid, error = %e, "reattach failed"),
-                    }
-                }
-            }
-            let reaper = IdleReaper::spawn(
-                manager,
-                registry,
-                ReaperConfig {
-                    orphan_ttl,
-                    ..ReaperConfig::default()
-                },
-            );
-            server.serve_unix(&socket).await?;
-            reaper.stop().await;
-        }
+            ws,
+            ws_external,
+        } => serve(socket, state_dir, config, reattach_all, ws, ws_external).await?,
         Cmd::Stdio { state_dir, config } => {
             let config = load_config(state_dir, config)?;
             let ctx = Ctx::builder().config(config).build().await?;
@@ -487,6 +465,72 @@ async fn run(cmd: Cmd) -> Result<u8, Box<dyn std::error::Error>> {
         } => image_status(&tag, state_dir, config).await?,
     }
     Ok(0)
+}
+
+/// The daemon behind `ctx serve`: recovery, the idle reaper, the unix
+/// socket, and the WS listener when one is configured.
+async fn serve(
+    socket: PathBuf,
+    state_dir: Option<PathBuf>,
+    config: Option<PathBuf>,
+    reattach_all: bool,
+    ws: Option<String>,
+    ws_external: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let config = load_config(state_dir, config)?;
+    // The flag and the config key are twins: either turning it on
+    // adopts every orphan at start.
+    let reattach_all = reattach_all || config.daemon.reattach_all;
+    let orphan_ttl = config.daemon.orphan_ttl_s.map(Duration::from_secs);
+    // The --ws flag overrides the configured bind; either external
+    // switch permits a non-loopback bind.
+    let ws_config = ws
+        .or_else(|| config.remote.ws_bind.clone())
+        .map(|bind| WsConfig {
+            bind,
+            external: ws_external || config.remote.ws_external,
+            trust_forwarded: config.remote.trust_forwarded,
+        });
+    let ctx = Ctx::builder().config(config).build().await?;
+    let server = Server::with_core(&ctx);
+    let manager = ctx.manager();
+    let registry = ctx.registry();
+    // Recovery runs before the socket accepts callers, so a
+    // caller's first session.list already reports orphans. A
+    // Docker daemon that cannot be reached fails serve here.
+    let orphans = manager.reconcile_orphans(&registry).await?;
+    for sid in &orphans {
+        eprintln!("ctx: session {sid} orphaned");
+    }
+    if reattach_all {
+        for sid in &orphans {
+            match ctx.adopt_session(sid).await {
+                Ok(()) => eprintln!("ctx: session {sid} adopted"),
+                // The failed orphan stays orphaned and remains
+                // resolvable later; the daemon still starts.
+                Err(e) => tracing::warn!(sid, error = %e, "reattach failed"),
+            }
+        }
+    }
+    let reaper = IdleReaper::spawn(
+        manager,
+        registry,
+        ReaperConfig {
+            orphan_ttl,
+            ..ReaperConfig::default()
+        },
+    );
+    // The WS listener binds before serving starts, so a refused bind is
+    // a startup error rather than a background failure.
+    match ws_config {
+        Some(ws_config) => {
+            let listener = server.bind_ws(ws_config).await?;
+            tokio::try_join!(server.serve_unix(&socket), listener.run())?;
+        }
+        None => server.serve_unix(&socket).await?,
+    }
+    reaper.stop().await;
+    Ok(())
 }
 
 /// Prints the environment image's state and each engine pin's cache
@@ -617,6 +661,7 @@ async fn connect_client(
     let mut client = Framed::new(stream, FrameCodec);
     let hello = Request::Hello(Hello {
         proto: vec![PROTO_VERSION],
+        ..Hello::default()
     });
     let res = round_trip(&mut client, "hello", &hello).await?;
     if !res.ok {
@@ -667,6 +712,40 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn serve_parses_the_ws_listener_flags() {
+        let cmd = parse(&args(&[
+            "serve",
+            "--socket",
+            "/tmp/ctx.sock",
+            "--ws",
+            "0.0.0.0:7433",
+            "--ws-external",
+        ]))
+        .unwrap();
+        let Cmd::Serve {
+            ws, ws_external, ..
+        } = cmd
+        else {
+            panic!("expected a serve command");
+        };
+        assert_eq!(ws.as_deref(), Some("0.0.0.0:7433"));
+        assert!(ws_external);
+
+        let cmd = parse(&args(&["serve", "--socket", "/tmp/ctx.sock"])).unwrap();
+        let Cmd::Serve {
+            ws, ws_external, ..
+        } = cmd
+        else {
+            panic!("expected a serve command");
+        };
+        assert_eq!(ws, None);
+        assert!(!ws_external);
+
+        assert!(parse(&args(&["stdio", "--ws", "127.0.0.1:7433"])).is_err());
+        assert!(parse(&args(&["stdio", "--ws-external"])).is_err());
     }
 
     #[test]

@@ -139,7 +139,13 @@ pub(crate) async fn shutdown_daemon(socket: &Path, sids: &[String]) -> Result<()
         .await
         .map_err(|e| format!("cannot connect for cleanup: {e}"))?;
     let mut client = Framed::new(stream, FrameCodec);
-    let mut steps = vec![("h".to_owned(), Request::Hello(Hello { proto: vec![2] }))];
+    let mut steps = vec![(
+        "h".to_owned(),
+        Request::Hello(Hello {
+            proto: vec![2],
+            ..Hello::default()
+        }),
+    )];
     for (n, sid) in sids.iter().enumerate() {
         steps.push((
             format!("kill{n}"),
