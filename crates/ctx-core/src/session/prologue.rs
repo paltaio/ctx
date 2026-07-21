@@ -35,6 +35,9 @@ pub(super) struct PrologueInput<'a> {
     /// Whether the session's kit mounts its memory directory at
     /// `/ctx/memory`.
     pub kit_memory: bool,
+    /// Whether a bridge-capable client is attached as this prologue is
+    /// authored.
+    pub bridge: bool,
 }
 
 /// The helper command reference: one usage entry per operation.
@@ -85,6 +88,9 @@ pub(super) struct StaticPrologueInput<'a> {
     /// Whether the session's kit mounts its memory directory at
     /// `/ctx/memory`.
     pub kit_memory: bool,
+    /// Whether a bridge-capable client is attached as this prologue is
+    /// authored.
+    pub bridge: bool,
 }
 
 /// Assembles the prologue text for one agent's turn.
@@ -101,6 +107,7 @@ pub(super) fn build(input: &PrologueInput<'_>) -> String {
     );
     push_definitions(&mut text, input.definitions);
     push_tools(&mut text, input.tools);
+    push_bridge(&mut text, input.bridge);
     if let Some(schema) = input.result_schema {
         push_result_contract(&mut text, schema);
     }
@@ -126,6 +133,7 @@ pub(super) fn build_static(input: &StaticPrologueInput<'_>) -> String {
     );
     push_definitions(&mut text, input.definitions);
     push_tools(&mut text, input.tools);
+    push_bridge(&mut text, input.bridge);
     if let Some(schema) = input.result_schema {
         push_result_contract(&mut text, schema);
         text.push_str(" Only the root agent's `ctx result` is accepted.");
@@ -178,6 +186,26 @@ fn push_definitions(text: &mut String, definitions: Option<&BTreeMap<String, Age
                 let _ = write!(text, "\n- {name}: {engine}");
             }
         }
+    }
+}
+
+/// The client-bridge section, present only when a bridge-capable
+/// client was attached as the prologue was authored.
+const BRIDGE: &str = "\n\nClient bridge: a client machine is attached and `ctx client` reaches it. \
+     Run it with your shell tool:\n\
+- `ctx client exec [--timeout s] [--cwd PATH] -- <argv...>`: run a command on the client machine; \
+     its stdout, stderr, and exit code pass through.\n\
+- `ctx client read <path>`: print a client file to stdout.\n\
+- `ctx client write <path>`: write stdin to a client file.\n\
+Every call is approved on the client side; a denied call fails with the client's reason. \
+     Bridge failures are fail-fast: the helper exits 125 with a one-line `bridge ...` message \
+     on stderr, and a call with no capable client attached fails immediately; nothing hangs \
+     or retries. The client can attach and detach at any time, so this section may appear or \
+     disappear between turns; the helper's fail-fast error is the live truth either way.";
+
+fn push_bridge(text: &mut String, bridge: bool) {
+    if bridge {
+        text.push_str(BRIDGE);
     }
 }
 

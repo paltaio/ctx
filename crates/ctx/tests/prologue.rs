@@ -320,3 +320,81 @@ async fn remaining_caps_track_usage_and_depth() {
         "the child sees the spent allowance: {child}"
     );
 }
+
+#[tokio::test]
+async fn a_bridge_client_attached_before_the_first_turn_adds_the_section() {
+    let rig = rig(&[lines(&[final_line("done"), EXIT_OK.to_owned()])]);
+    let bridge = rig.manager.bridge_clients();
+    // The record precedes the create, so the root turn's author point
+    // already sees the client; the id assertion below pins the guess.
+    bridge.attach("s1", "conn1");
+    let sid = rig
+        .manager
+        .create_session(create_spec("reach my machine"))
+        .await
+        .unwrap();
+    assert_eq!(sid, "s1");
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let specs = rig.engine.specs();
+    let prologue = specs[0].prologue.as_deref().unwrap();
+    assert!(
+        prologue.contains("Client bridge:"),
+        "the bridge section is present: {prologue}"
+    );
+    assert!(prologue.contains("`ctx client exec [--timeout s] [--cwd PATH] -- <argv...>`"));
+    assert!(prologue.contains("`ctx client read <path>`"));
+    assert!(prologue.contains("`ctx client write <path>`"));
+    assert!(prologue.contains("approved on the client side"));
+    assert!(
+        prologue.contains("exits 125 with a one-line `bridge ...` message"),
+        "the fail-fast contract is stated: {prologue}"
+    );
+}
+
+#[tokio::test]
+async fn the_bridge_section_comes_and_goes_with_the_attached_client() {
+    let rig = rig(&[
+        lines(&[final_line("first"), EXIT_OK.to_owned()]),
+        lines(&[final_line("second"), EXIT_OK.to_owned()]),
+        lines(&[final_line("third"), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("plain start"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let bridge = rig.manager.bridge_clients();
+    bridge.attach(&sid, "conn1");
+    rig.manager
+        .send(&sid, None, "now use my machine", None, None, None, true)
+        .await
+        .unwrap();
+    wait_specs(&rig, 2).await;
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    bridge.detach(&sid, "conn1");
+    rig.manager
+        .send(&sid, None, "back to the sandbox", None, None, None, true)
+        .await
+        .unwrap();
+
+    let specs = wait_specs(&rig, 3).await;
+    let first = specs[0].prologue.as_deref().unwrap();
+    assert!(
+        !first.contains("Client bridge:"),
+        "no section without an attached client: {first}"
+    );
+    let second = specs[1].prologue.as_deref().unwrap();
+    assert!(
+        second.contains("Client bridge:"),
+        "the section appears once a client is attached: {second}"
+    );
+    let third = specs[2].prologue.as_deref().unwrap();
+    assert!(
+        !third.contains("Client bridge:"),
+        "the section is gone after the client detaches: {third}"
+    );
+}

@@ -3592,3 +3592,111 @@ async fn session_create_resolves_its_kit_and_rejects_an_unknown_one() {
     assert_eq!(kit.name, "tools");
     assert_eq!(kit.manifest.kit.prologue.as_deref(), Some("KIT RULES"));
 }
+
+/// A hello advertising the given capability strings.
+async fn hello_with<T: AsyncRead + AsyncWrite + Unpin>(client: &mut Client<T>, caps: &[&str]) {
+    send_req(
+        client,
+        "h",
+        &Request::Hello(Hello {
+            proto: vec![2],
+            caps: caps.iter().map(|cap| (*cap).to_owned()).collect(),
+            ..Hello::default()
+        }),
+    )
+    .await;
+    let res = next_res(client).await;
+    assert!(res.ok, "hello failed: {res:?}");
+}
+
+/// One request round-trip; its response proves every earlier request on
+/// the connection, attach streaming included, has been fully handled.
+async fn settle<T: AsyncRead + AsyncWrite + Unpin>(client: &mut Client<T>, id: &str) {
+    send_req(
+        client,
+        id,
+        &Request::SessionList(SessionList { filter: None }),
+    )
+    .await;
+    let mut events = Vec::new();
+    let res = next_res_collecting(client, &mut events).await;
+    assert!(res.ok, "list failed: {res:?}");
+}
+
+#[tokio::test]
+async fn bridge_capable_attaches_route_to_the_most_recent_connection() {
+    let d = core_daemon(SLOW_SCRIPT).await;
+    let bridge = d.ctx.manager().bridge_clients();
+
+    // The creating connection advertises bridge alongside an unknown
+    // capability, which the hello ignores; its create-time watch stream
+    // makes it the session's target.
+    let mut first = connect(&d.socket).await;
+    hello_with(&mut first, &["bridge", "carrier-pigeon"]).await;
+    let sid = create_session(&mut first).await;
+    settle(&mut first, "s1").await;
+    let first_target = bridge
+        .target(&sid)
+        .expect("the creating connection is the target");
+
+    // A later bridge-capable attach takes over as the target.
+    let mut second = connect(&d.socket).await;
+    hello_with(&mut second, &["bridge"]).await;
+    send_req(
+        &mut second,
+        "a1",
+        &Request::SessionAttach(SessionAttach {
+            session: sid.clone(),
+            after_seq: 0,
+        }),
+    )
+    .await;
+    let mut events = Vec::new();
+    let res = next_res_collecting(&mut second, &mut events).await;
+    assert!(res.ok, "attach failed: {res:?}");
+    settle(&mut second, "s2").await;
+    let second_target = bridge.target(&sid).unwrap();
+    assert_ne!(second_target, first_target);
+
+    // A connection without the capability attaches without becoming the
+    // target.
+    let mut plain = connect(&d.socket).await;
+    hello(&mut plain).await;
+    send_req(
+        &mut plain,
+        "a2",
+        &Request::SessionAttach(SessionAttach {
+            session: sid.clone(),
+            after_seq: 0,
+        }),
+    )
+    .await;
+    let res = next_res_collecting(&mut plain, &mut events).await;
+    assert!(res.ok, "attach failed: {res:?}");
+    settle(&mut plain, "s3").await;
+    assert_eq!(bridge.target(&sid).unwrap(), second_target);
+
+    // Detaching the current target falls back to the previous one.
+    send_req(
+        &mut second,
+        "d1",
+        &Request::SessionDetach(SessionDetach {
+            session: sid.clone(),
+        }),
+    )
+    .await;
+    let res = next_res_collecting(&mut second, &mut events).await;
+    assert!(res.ok, "detach failed: {res:?}");
+    assert_eq!(bridge.target(&sid).unwrap(), first_target);
+
+    // Closing the remaining capable connection clears the target.
+    drop(first);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while bridge.target(&sid).is_some() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the dropped connection's bridge record never cleared"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}

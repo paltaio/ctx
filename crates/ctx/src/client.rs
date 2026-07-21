@@ -104,10 +104,11 @@ pub(crate) struct Client {
 }
 
 impl Client {
-    /// Connects to the daemon's unix socket under host authority. The
-    /// daemon owns the state dir; a socket nobody serves is an error,
-    /// not a fallback.
-    pub(crate) async fn connect_unix(socket: &Path) -> Result<Self, ClientError> {
+    /// Connects to the daemon's unix socket under host authority,
+    /// advertising the given capabilities for the connection's life.
+    /// The daemon owns the state dir; a socket nobody serves is an
+    /// error, not a fallback.
+    pub(crate) async fn connect_unix(socket: &Path, caps: &[String]) -> Result<Self, ClientError> {
         let stream = UnixStream::connect(socket)
             .await
             .map_err(|source| ClientError::Connect {
@@ -117,13 +118,18 @@ impl Client {
         let mut client = Self {
             transport: Transport::Unix(Framed::new(stream, FrameCodec)),
         };
-        client.hello(None).await?;
+        client.hello(None, caps).await?;
         Ok(client)
     }
 
     /// Connects to a remote daemon's WS endpoint and authenticates with
-    /// its key.
-    pub(crate) async fn connect_ws(url: &str, key: &RemoteKey) -> Result<Self, ClientError> {
+    /// its key, advertising the given capabilities for the connection's
+    /// life.
+    pub(crate) async fn connect_ws(
+        url: &str,
+        key: &RemoteKey,
+        caps: &[String],
+    ) -> Result<Self, ClientError> {
         let endpoint = ws_endpoint(url);
         let (ws, _) = tokio_tungstenite::connect_async(&endpoint)
             .await
@@ -134,17 +140,17 @@ impl Client {
         let mut client = Self {
             transport: Transport::Ws(Box::new(ws)),
         };
-        client.hello(Some(key.secret())).await?;
+        client.hello(Some(key.secret()), caps).await?;
         Ok(client)
     }
 
     /// The hello negotiation; a key rides the frame's data when the
     /// target requires one.
-    async fn hello(&mut self, key: Option<&str>) -> Result<(), ClientError> {
+    async fn hello(&mut self, key: Option<&str>, caps: &[String]) -> Result<(), ClientError> {
         let hello = Request::Hello(Hello {
             proto: vec![PROTO_VERSION],
             key: key.map(str::to_owned),
-            caps: Vec::new(),
+            caps: caps.to_vec(),
         });
         let res = self.round_trip("hello", &hello).await?;
         if !res.ok {

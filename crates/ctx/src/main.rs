@@ -62,7 +62,7 @@ const USAGE: &str =
        ctx session create --engine ENGINE --prompt TEXT [--model M] [--effort E]
                    [--profile NAME] [--socket PATH]
        ctx session send ID --text TEXT [--agent A] [--model M] [--effort E] [--socket PATH]
-       ctx session attach ID [--after-seq N] [--socket PATH]
+       ctx session attach ID [--after-seq N] [--bridge] [--socket PATH]
        ctx session list [--socket PATH]
        ctx session interrupt ID [--agent A] [--socket PATH]
        ctx session kill ID [--socket PATH]
@@ -148,6 +148,10 @@ enum SessionCmd {
     Attach {
         session: String,
         after_seq: u64,
+        /// Advertise the `bridge` capability on the connection the
+        /// attach rides, so the session's agents can reach this client
+        /// through `ctx client`.
+        bridge: bool,
     },
     List,
     Interrupt {
@@ -506,7 +510,10 @@ fn parse_session(args: &[String]) -> Result<Cmd, String> {
             parse_session_send(session, &rest, &mut socket)?
         }
         "attach" => {
-            let (session, rest) = session_id(rest)?;
+            let (session, mut rest) = session_id(rest)?;
+            let before = rest.len();
+            rest.retain(|arg| arg != "--bridge");
+            let bridge = rest.len() < before;
             let mut after_seq = None;
             collect_flags(
                 &rest,
@@ -518,7 +525,11 @@ fn parse_session(args: &[String]) -> Result<Cmd, String> {
                     .map_err(|_| format!("bad --after-seq {raw:?}"))?,
                 None => 0,
             };
-            SessionCmd::Attach { session, after_seq }
+            SessionCmd::Attach {
+                session,
+                after_seq,
+                bridge,
+            }
         }
         "list" => {
             collect_flags(rest, &mut [("--socket", &mut socket)])?;
@@ -748,11 +759,7 @@ async fn run(invocation: Invocation) -> Result<u8, Box<dyn std::error::Error>> {
             let mut client = connect_target(remote, socket.as_deref()).await?;
             return key_command(&mut client, cmd).await;
         }
-        Cmd::Session { socket, cmd } => {
-            let redial = resolve_redial(remote, socket.as_deref())?;
-            let mut client = redial.connect().await?;
-            return session_command(&mut client, cmd, &redial).await;
-        }
+        Cmd::Session { socket, cmd } => return session_mode(remote, socket.as_deref(), cmd).await,
         Cmd::RemoteAdd {
             name,
             url,
@@ -889,7 +896,15 @@ async fn image_status(
 
 /// A client command's resolved dial target, kept past the first
 /// connection so the attach stream can redial a dropped one.
-enum Redial {
+struct Redial {
+    target: DialTarget,
+    /// Capability strings each connection's hello advertises. A
+    /// capability holds per connection, so a redial re-advertises them.
+    caps: Vec<String>,
+}
+
+/// The address a client connection dials.
+enum DialTarget {
     Unix(PathBuf),
     Ws {
         url: String,
@@ -900,9 +915,9 @@ enum Redial {
 impl Redial {
     /// Opens one wire connection to the target, hello included.
     async fn connect(&self) -> Result<client::Client, client::ClientError> {
-        match self {
-            Self::Unix(socket) => client::Client::connect_unix(socket).await,
-            Self::Ws { url, key } => client::Client::connect_ws(url, key).await,
+        match &self.target {
+            DialTarget::Unix(socket) => client::Client::connect_unix(socket, &self.caps).await,
+            DialTarget::Ws { url, key } => client::Client::connect_ws(url, key, &self.caps).await,
         }
     }
 }
@@ -918,9 +933,15 @@ fn resolve_redial(
     match remotes::resolve(remote, &remotes::EnvSelection::from_env(), &path)? {
         remotes::Target::Local => {
             let socket = socket.ok_or("no daemon socket: pass --socket or select a remote")?;
-            Ok(Redial::Unix(socket.to_owned()))
+            Ok(Redial {
+                target: DialTarget::Unix(socket.to_owned()),
+                caps: Vec::new(),
+            })
         }
-        remotes::Target::Remote { url, key } => Ok(Redial::Ws { url, key }),
+        remotes::Target::Remote { url, key } => Ok(Redial {
+            target: DialTarget::Ws { url, key },
+            caps: Vec::new(),
+        }),
     }
 }
 
@@ -1051,6 +1072,22 @@ async fn key_revoke(
     Ok(0)
 }
 
+/// Client mode behind `ctx session`: resolves the dial target,
+/// advertises the bridge capability when the attach asks for it, and
+/// dispatches the subcommand over a fresh connection.
+async fn session_mode(
+    remote: Option<&str>,
+    socket: Option<&Path>,
+    cmd: SessionCmd,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let mut redial = resolve_redial(remote, socket)?;
+    if let SessionCmd::Attach { bridge: true, .. } = &cmd {
+        redial.caps.push("bridge".to_owned());
+    }
+    let mut client = redial.connect().await?;
+    session_command(&mut client, cmd, &redial).await
+}
+
 /// Dispatches one `ctx session` subcommand over the connected client.
 async fn session_command(
     client: &mut client::Client,
@@ -1064,9 +1101,9 @@ async fn session_command(
             let request = Request::SessionSend(send);
             session_act(client, "session.send", "sent", &session, &request).await
         }
-        SessionCmd::Attach { session, after_seq } => {
-            session_attach(client, redial, session, after_seq).await
-        }
+        SessionCmd::Attach {
+            session, after_seq, ..
+        } => session_attach(client, redial, session, after_seq).await,
         SessionCmd::List => session_list(client).await,
         SessionCmd::Interrupt { session, agent } => {
             let request = Request::SessionInterrupt(SessionInterrupt {
@@ -1567,7 +1604,12 @@ mod tests {
     fn session_attach_defaults_after_seq_to_zero() {
         let cmd = parse(&args(&["session", "attach", "s1"])).unwrap();
         let Cmd::Session {
-            cmd: SessionCmd::Attach { session, after_seq },
+            cmd:
+                SessionCmd::Attach {
+                    session,
+                    after_seq,
+                    bridge,
+                },
             ..
         } = cmd
         else {
@@ -1575,16 +1617,28 @@ mod tests {
         };
         assert_eq!(session, "s1");
         assert_eq!(after_seq, 0);
+        assert!(!bridge);
 
-        let cmd = parse(&args(&["session", "attach", "s1", "--after-seq", "17"])).unwrap();
+        let cmd = parse(&args(&[
+            "session",
+            "attach",
+            "s1",
+            "--after-seq",
+            "17",
+            "--bridge",
+        ]))
+        .unwrap();
         let Cmd::Session {
-            cmd: SessionCmd::Attach { after_seq, .. },
+            cmd: SessionCmd::Attach {
+                after_seq, bridge, ..
+            },
             ..
         } = cmd
         else {
             panic!("expected a session attach command");
         };
         assert_eq!(after_seq, 17);
+        assert!(bridge);
 
         assert!(parse(&args(&["session", "attach", "s1", "--after-seq", "x"])).is_err());
         assert!(parse(&args(&["session", "attach"])).is_err());

@@ -48,6 +48,7 @@ use crate::wire::{
     error_chain,
 };
 
+use ctx_core::bridge::BridgeClients;
 pub use ctx_core::hub::{EventHub, Subscription};
 
 mod ws;
@@ -394,6 +395,9 @@ impl Server {
                             .is_some_and(|a| a.generation == generation) =>
                     {
                         conn.attached.remove(&session);
+                        if let Some(bridge) = self.bridge_clients() {
+                            bridge.detach(&session, &conn.owner);
+                        }
                         break Ok(());
                     }
                     // Login frames are bound to this connection, not an
@@ -441,8 +445,12 @@ impl Server {
         {
             core.harness().mark_owner_gone(&conn.owner);
         }
-        for (_, attached) in conn.attached.drain() {
+        let bridge = self.bridge_clients();
+        for (session, attached) in conn.attached.drain() {
             attached.forwarder.abort();
+            if let Some(bridge) = &bridge {
+                bridge.detach(&session, &conn.owner);
+            }
         }
         // The funnel receiver goes first so pending event sends fail fast
         // instead of filling the queue.
@@ -951,6 +959,9 @@ impl Server {
             Request::SessionDetach(detach) => {
                 let res = if let Some(attached) = conn.attached.remove(&detach.session) {
                     attached.forwarder.abort();
+                    if let Some(bridge) = self.bridge_clients() {
+                        bridge.detach(&detach.session, &conn.owner);
+                    }
                     ResFrame::ok_empty(&id)
                 } else {
                     // Not streaming this session; detach is a no-op when it
@@ -1115,6 +1126,9 @@ impl Server {
     ) -> Result<StreamStart, StoreFailure> {
         if let Some(previous) = conn.attached.remove(session) {
             previous.forwarder.abort();
+            if let Some(bridge) = self.bridge_clients() {
+                bridge.detach(session, &conn.owner);
+            }
         }
         let sub = self.hub.subscribe(session);
         let store = Arc::clone(&self.store);
@@ -1217,6 +1231,11 @@ impl Server {
             broken_delivered,
             live_tx,
         ));
+        if bridge_capable(&conn.caps, &conn.authority)
+            && let Some(bridge) = self.bridge_clients()
+        {
+            bridge.attach(&session, &conn.owner);
+        }
         conn.attached.insert(
             session,
             Attached {
@@ -1225,6 +1244,14 @@ impl Server {
             },
         );
         Ok(())
+    }
+
+    /// The core's bridge-client record; `None` on a store-only server,
+    /// which runs no sessions to author prologues for.
+    fn bridge_clients(&self) -> Option<Arc<BridgeClients>> {
+        self.core
+            .as_ref()
+            .map(|core| core.manager().bridge_clients())
     }
 }
 
@@ -3129,6 +3156,17 @@ fn scopes_allow(scopes: &[Scope], grant: Grant) -> bool {
     }
 }
 
+/// Whether a connection can serve client-bridge calls for the sessions
+/// it attaches: it advertised the `bridge` capability at hello and its
+/// authority covers the bridge answer surface.
+fn bridge_capable(caps: &[String], authority: &Authority) -> bool {
+    caps.iter().any(|cap| cap == "bridge")
+        && match authority {
+            Authority::Host => true,
+            Authority::Key { scopes, .. } => scopes_allow(scopes, Grant::Sessions),
+        }
+}
+
 /// The session a request addresses, when it addresses one by id.
 fn addressed_session(request: &Request) -> Option<&str> {
     match request {
@@ -3674,6 +3712,29 @@ mod tests {
         ] {
             assert_eq!(base64(input.as_bytes()), expected, "{input:?}");
         }
+    }
+
+    #[test]
+    fn unknown_hello_caps_are_ignored() {
+        let advertised = ["bridge", "carrier-pigeon", "bridge"].map(str::to_owned);
+        assert_eq!(known_caps(&advertised), vec!["bridge".to_owned()]);
+        assert!(known_caps(&["carrier-pigeon".to_owned()]).is_empty());
+        assert!(known_caps(&[]).is_empty());
+    }
+
+    #[test]
+    fn bridge_capability_requires_the_sessions_grant() {
+        let caps = vec!["bridge".to_owned()];
+        let key = |scopes: &[Scope]| Authority::Key {
+            id: "k1".to_owned(),
+            scopes: scopes.to_vec(),
+            profile: None,
+        };
+        assert!(bridge_capable(&caps, &Authority::Host));
+        assert!(bridge_capable(&caps, &key(&[Scope::Sessions])));
+        assert!(bridge_capable(&caps, &key(&[Scope::Admin])));
+        assert!(!bridge_capable(&caps, &key(&[Scope::Read])));
+        assert!(!bridge_capable(&[], &Authority::Host));
     }
 
     fn running_meta() -> SessionMeta {

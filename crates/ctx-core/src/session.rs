@@ -19,6 +19,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::task::TaskTracker;
 
+use crate::bridge::BridgeClients;
 use crate::hub::EventHub;
 use crate::kits::{self, KitError, ResolvedKit};
 use crate::store::{SessionMeta, Store, StoreError};
@@ -404,6 +405,10 @@ pub struct SessionManager {
     /// Shared with every session task, so a hook installed after tasks
     /// exist still reaches them.
     egress_refresh: Arc<Mutex<Option<EgressRefresher>>>,
+    /// The attached bridge-capable client connections per session: the
+    /// wire layer records attaches and detaches, and each session task
+    /// reads the current target when it authors a prologue.
+    bridge: Arc<BridgeClients>,
 }
 
 impl SessionManager {
@@ -427,7 +432,15 @@ impl SessionManager {
             next_sid: AtomicU64::new(1),
             binaries: Mutex::new(None),
             egress_refresh: Arc::new(Mutex::new(None)),
+            bridge: Arc::new(BridgeClients::default()),
         }
+    }
+
+    /// The per-session record of attached bridge-capable clients. The
+    /// wire layer records attaches and detaches here; bridge calls
+    /// route to [`BridgeClients::target`].
+    pub fn bridge_clients(&self) -> Arc<BridgeClients> {
+        Arc::clone(&self.bridge)
     }
 
     /// Registers an engine adapter under its id.
@@ -583,6 +596,7 @@ impl SessionManager {
             tokens: Arc::clone(&self.tokens),
             waits: Arc::clone(&self.waits),
             egress_refresh: Arc::clone(&self.egress_refresh),
+            bridge: Arc::clone(&self.bridge),
             commands: rx,
         };
         self.sessions_lock().insert(sid.clone(), tx);
@@ -739,6 +753,7 @@ impl SessionManager {
             tokens: Arc::clone(&self.tokens),
             waits: Arc::clone(&self.waits),
             egress_refresh: Arc::clone(&self.egress_refresh),
+            bridge: Arc::clone(&self.bridge),
             commands: rx,
         };
         {
@@ -912,6 +927,7 @@ impl SessionManager {
     /// finished session is deleted from the store.
     pub fn forget_session(&self, sid: &str) {
         self.sessions_lock().remove(sid);
+        self.bridge.forget(sid);
     }
 
     /// Whether the session has a live task in this manager.

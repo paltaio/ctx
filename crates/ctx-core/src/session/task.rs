@@ -18,6 +18,7 @@ use super::{
     AGENT_TOKEN_ENV, AgentInfo, AgentJoin, AgentTokens, AskSpec, EgressRefresher, ManagerConfig,
     PendingKind, PendingResolution, ResolvedSpawn, SessionError, locks, prologue,
 };
+use crate::bridge::BridgeClients;
 use crate::hub::EventHub;
 use crate::kits::{self, ResolvedKit};
 use crate::profiles;
@@ -281,6 +282,9 @@ pub(super) struct SessionSeed {
     /// The manager's egress-refresh hook cell, consulted when a profile
     /// switch changes the session's base-URL env admissions.
     pub egress_refresh: Arc<Mutex<Option<EgressRefresher>>>,
+    /// The manager's record of attached bridge-capable clients, read
+    /// whenever a prologue is authored.
+    pub bridge: Arc<BridgeClients>,
     pub commands: mpsc::Receiver<Cmd>,
 }
 
@@ -749,6 +753,9 @@ struct SessionTask {
     /// The manager's egress-refresh hook cell; notified after a switch
     /// rebuilds `env_admissions`.
     egress_refresh: Arc<Mutex<Option<EgressRefresher>>>,
+    /// The manager's record of attached bridge-capable clients; each
+    /// prologue authoring reads the session's current target.
+    bridge: Arc<BridgeClients>,
     /// Set when the event log can make nothing further durable (a failed
     /// append or a raw-log open failure at turn start): the log is no
     /// longer trustworthy, so no further events are emitted.
@@ -805,6 +812,7 @@ pub(super) async fn run(seed: SessionSeed) {
         tokens,
         waits,
         egress_refresh,
+        bridge,
         mut commands,
     } = seed;
     let (turn_tx, mut turn_rx) = mpsc::channel(64);
@@ -837,6 +845,7 @@ pub(super) async fn run(seed: SessionSeed) {
         pending_profile: None,
         env_admissions: Vec::new(),
         egress_refresh,
+        bridge,
         broken: false,
         broken_reason: None,
         closed: false,
@@ -1584,6 +1593,7 @@ impl SessionTask {
             kit_prologue: self.kit_prologue(),
             helpers_mounted: self.manager.helpers_mounted,
             kit_memory: self.meta.kit.is_some(),
+            bridge: self.bridge.target(&self.sid).is_some(),
         })
     }
 
@@ -5259,6 +5269,7 @@ impl SessionTask {
             kit_prologue: self.kit_prologue(),
             helpers_mounted: self.manager.helpers_mounted,
             kit_memory: self.meta.kit.is_some(),
+            bridge: self.bridge.target(&self.sid).is_some(),
         }))
     }
 
