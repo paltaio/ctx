@@ -14,8 +14,8 @@ use ctx::image::{
 use ctx::server::Server;
 use ctx::session::{IdleReaper, ReaperConfig};
 use ctx::wire::{
-    EngineStatus, EngineStatusOk, Frame, FrameCodec, Hello, PROTO_VERSION, ReqFrame, Request,
-    ResFrame, error_chain,
+    EngineStatus, EngineStatusOk, Frame, FrameCodec, Hello, KeyCreate, KeyCreateOk, KeyList,
+    KeyListOk, KeyRevoke, PROTO_VERSION, ReqFrame, Request, ResFrame, error_chain,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::UnixStream;
@@ -52,7 +52,10 @@ const USAGE: &str =
        ctx image build [--tag TAG] [--shim PATH] [--context DIR]
        ctx image fetch [--engine ENGINE] [--version VERSION] [--state-dir PATH] [--config PATH]
        ctx image status [--tag TAG] [--state-dir PATH] [--config PATH]
-       ctx engine status --socket PATH --engine ENGINE [--profile NAME]";
+       ctx engine status --socket PATH --engine ENGINE [--profile NAME]
+       ctx key create --socket PATH (--scopes S1,S2|--admin) [--name NAME] [--profile NAME]
+       ctx key list --socket PATH
+       ctx key revoke ID --socket PATH";
 
 const CONFIG_FILE: &str = "config.toml";
 
@@ -83,6 +86,19 @@ enum Cmd {
         socket: PathBuf,
         engine: String,
         profile: Option<String>,
+    },
+    KeyCreate {
+        socket: PathBuf,
+        name: Option<String>,
+        scopes: Vec<String>,
+        profile: Option<String>,
+    },
+    KeyList {
+        socket: PathBuf,
+    },
+    KeyRevoke {
+        socket: PathBuf,
+        key: String,
     },
     Loop(loop_cmd::LoopArgs),
 }
@@ -126,6 +142,7 @@ fn parse(args: &[String]) -> Result<Cmd, String> {
         "loop" => Ok(Cmd::Loop(loop_cmd::parse(rest)?)),
         "image" => parse_image(rest),
         "engine" => parse_engine(rest),
+        "key" => parse_key(rest),
         other => Err(format!("unknown command {other:?}")),
     }
 }
@@ -281,6 +298,65 @@ fn parse_engine(args: &[String]) -> Result<Cmd, String> {
     }
 }
 
+fn parse_key(args: &[String]) -> Result<Cmd, String> {
+    let (sub, rest) = args.split_first().ok_or("key needs a subcommand")?;
+    match sub.as_str() {
+        "create" => {
+            let mut rest: Vec<String> = rest.to_vec();
+            let before = rest.len();
+            rest.retain(|arg| arg != "--admin");
+            let admin = rest.len() < before;
+            let mut socket = None;
+            let mut name = None;
+            let mut scopes = None;
+            let mut profile = None;
+            collect_flags(
+                &rest,
+                &mut [
+                    ("--socket", &mut socket),
+                    ("--name", &mut name),
+                    ("--scopes", &mut scopes),
+                    ("--profile", &mut profile),
+                ],
+            )?;
+            let scopes = match (admin, scopes) {
+                (true, Some(_)) => {
+                    return Err("--admin and --scopes are mutually exclusive".to_owned());
+                }
+                (true, None) => vec!["admin".to_owned()],
+                (false, Some(list)) => list.split(',').map(str::to_owned).collect(),
+                (false, None) => return Err("key create needs --scopes or --admin".to_owned()),
+            };
+            Ok(Cmd::KeyCreate {
+                socket: PathBuf::from(socket.ok_or("key create needs --socket")?),
+                name,
+                scopes,
+                profile,
+            })
+        }
+        "list" => {
+            let mut socket = None;
+            collect_flags(rest, &mut [("--socket", &mut socket)])?;
+            Ok(Cmd::KeyList {
+                socket: PathBuf::from(socket.ok_or("key list needs --socket")?),
+            })
+        }
+        "revoke" => {
+            let (key, rest) = rest.split_first().ok_or("key revoke needs a key id")?;
+            if key.starts_with('-') {
+                return Err("key revoke needs a key id".to_owned());
+            }
+            let mut socket = None;
+            collect_flags(rest, &mut [("--socket", &mut socket)])?;
+            Ok(Cmd::KeyRevoke {
+                socket: PathBuf::from(socket.ok_or("key revoke needs --socket")?),
+                key: key.clone(),
+            })
+        }
+        other => Err(format!("unknown key subcommand {other:?}")),
+    }
+}
+
 fn default_state_dir() -> Result<PathBuf, String> {
     std::env::var_os("HOME")
         .map(|home| PathBuf::from(home).join(".local/state/ctx"))
@@ -396,6 +472,14 @@ async fn run(cmd: Cmd) -> Result<u8, Box<dyn std::error::Error>> {
             engine,
             profile,
         } => return engine_status(&socket, engine, profile).await,
+        Cmd::KeyCreate {
+            socket,
+            name,
+            scopes,
+            profile,
+        } => return key_create(&socket, name, scopes, profile).await,
+        Cmd::KeyList { socket } => return key_list(&socket).await,
+        Cmd::KeyRevoke { socket, key } => return key_revoke(&socket, key).await,
         Cmd::ImageStatus {
             tag,
             state_dir,
@@ -442,13 +526,88 @@ async fn image_status(
 
 /// The client mode behind `ctx engine status`: one wire connection to a
 /// running daemon, the hello handshake, one `engine.status` request, and
-/// the per-profile rows as JSON lines on stdout. The daemon owns the
-/// state dir; a socket nobody serves is an error, not a fallback.
+/// the per-profile rows as JSON lines on stdout.
 async fn engine_status(
     socket: &Path,
     engine: String,
     profile: Option<String>,
 ) -> Result<u8, Box<dyn std::error::Error>> {
+    let mut client = connect_client(socket).await?;
+    let status = Request::EngineStatus(EngineStatus { engine, profile });
+    let res = round_trip(&mut client, "status", &status).await?;
+    if !res.ok {
+        return Err(res_failure("engine.status", &res).into());
+    }
+    let data = res.data.ok_or("engine.status answered without data")?;
+    let ok: EngineStatusOk = serde_json::from_value(data)
+        .map_err(|_| "engine.status answered with an unexpected shape")?;
+    for row in ok.profiles {
+        println!("{}", serde_json::to_string(&row)?);
+    }
+    Ok(0)
+}
+
+/// The client mode behind `ctx key create`: mints a key over the
+/// daemon's unix socket and prints the response as one JSON line. The
+/// token appears in that line and nowhere else, ever; store it now.
+async fn key_create(
+    socket: &Path,
+    name: Option<String>,
+    scopes: Vec<String>,
+    profile: Option<String>,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let mut client = connect_client(socket).await?;
+    let create = Request::KeyCreate(KeyCreate {
+        name,
+        scopes,
+        profile,
+    });
+    let res = round_trip(&mut client, "create", &create).await?;
+    if !res.ok {
+        return Err(res_failure("key.create", &res).into());
+    }
+    let data = res.data.ok_or("key.create answered without data")?;
+    let ok: KeyCreateOk =
+        serde_json::from_value(data).map_err(|_| "key.create answered with an unexpected shape")?;
+    println!("{}", serde_json::to_string(&ok)?);
+    Ok(0)
+}
+
+/// The client mode behind `ctx key list`: one row per key as JSON
+/// lines, revoked rows included; rows carry the hint, never the token.
+async fn key_list(socket: &Path) -> Result<u8, Box<dyn std::error::Error>> {
+    let mut client = connect_client(socket).await?;
+    let res = round_trip(&mut client, "list", &Request::KeyList(KeyList {})).await?;
+    if !res.ok {
+        return Err(res_failure("key.list", &res).into());
+    }
+    let data = res.data.ok_or("key.list answered without data")?;
+    let ok: KeyListOk =
+        serde_json::from_value(data).map_err(|_| "key.list answered with an unexpected shape")?;
+    for row in ok.keys {
+        println!("{}", serde_json::to_string(&row)?);
+    }
+    Ok(0)
+}
+
+/// The client mode behind `ctx key revoke`: revokes the key by id.
+async fn key_revoke(socket: &Path, key: String) -> Result<u8, Box<dyn std::error::Error>> {
+    let mut client = connect_client(socket).await?;
+    let revoke = Request::KeyRevoke(KeyRevoke { key: key.clone() });
+    let res = round_trip(&mut client, "revoke", &revoke).await?;
+    if !res.ok {
+        return Err(res_failure("key.revoke", &res).into());
+    }
+    println!("revoked {key}");
+    Ok(0)
+}
+
+/// Opens a wire connection to a running daemon and completes the hello
+/// handshake. The daemon owns the state dir; a socket nobody serves is
+/// an error, not a fallback.
+async fn connect_client(
+    socket: &Path,
+) -> Result<Framed<UnixStream, FrameCodec>, Box<dyn std::error::Error>> {
     let stream = UnixStream::connect(socket).await.map_err(|e| {
         format!(
             "cannot connect to {}: {e}; is a daemon serving that socket?",
@@ -463,18 +622,7 @@ async fn engine_status(
     if !res.ok {
         return Err(res_failure("hello", &res).into());
     }
-    let status = Request::EngineStatus(EngineStatus { engine, profile });
-    let res = round_trip(&mut client, "status", &status).await?;
-    if !res.ok {
-        return Err(res_failure("engine.status", &res).into());
-    }
-    let data = res.data.ok_or("engine.status answered without data")?;
-    let ok: EngineStatusOk = serde_json::from_value(data)
-        .map_err(|_| "engine.status answered with an unexpected shape")?;
-    for row in ok.profiles {
-        println!("{}", serde_json::to_string(&row)?);
-    }
-    Ok(0)
+    Ok(client)
 }
 
 /// Sends one request over the wire connection and returns its response,
@@ -505,5 +653,111 @@ fn res_failure(op: &str, res: &ResFrame) -> String {
     match &res.error {
         Some(error) => format!("{op} failed ({}): {}", error.code, error.message),
         None => format!("{op} failed"),
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "tests unwrap and panic on failure"
+)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn key_create_admin_mints_the_admin_scope() {
+        let cmd = parse(&args(&[
+            "key",
+            "create",
+            "--admin",
+            "--socket",
+            "/tmp/ctx.sock",
+            "--name",
+            "bootstrap",
+        ]))
+        .unwrap();
+        let Cmd::KeyCreate {
+            socket,
+            name,
+            scopes,
+            profile,
+        } = cmd
+        else {
+            panic!("expected a key create command");
+        };
+        assert_eq!(socket, PathBuf::from("/tmp/ctx.sock"));
+        assert_eq!(name.as_deref(), Some("bootstrap"));
+        assert_eq!(scopes, ["admin"]);
+        assert_eq!(profile, None);
+    }
+
+    #[test]
+    fn key_create_splits_the_scopes_list() {
+        let cmd = parse(&args(&[
+            "key",
+            "create",
+            "--scopes",
+            "sessions,read",
+            "--profile",
+            "default",
+            "--socket",
+            "/tmp/ctx.sock",
+        ]))
+        .unwrap();
+        let Cmd::KeyCreate {
+            scopes, profile, ..
+        } = cmd
+        else {
+            panic!("expected a key create command");
+        };
+        assert_eq!(scopes, ["sessions", "read"]);
+        assert_eq!(profile.as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn key_create_needs_exactly_one_scope_source() {
+        let Err(both) = parse(&args(&[
+            "key",
+            "create",
+            "--admin",
+            "--scopes",
+            "read",
+            "--socket",
+            "/tmp/ctx.sock",
+        ])) else {
+            panic!("expected an error");
+        };
+        assert!(both.contains("mutually exclusive"));
+        let Err(neither) = parse(&args(&["key", "create", "--socket", "/tmp/ctx.sock"])) else {
+            panic!("expected an error");
+        };
+        assert!(neither.contains("--scopes or --admin"));
+    }
+
+    #[test]
+    fn key_revoke_takes_a_positional_id() {
+        let cmd = parse(&args(&[
+            "key",
+            "revoke",
+            "k_0123456789abcdef",
+            "--socket",
+            "/tmp/ctx.sock",
+        ]))
+        .unwrap();
+        let Cmd::KeyRevoke { socket, key } = cmd else {
+            panic!("expected a key revoke command");
+        };
+        assert_eq!(socket, PathBuf::from("/tmp/ctx.sock"));
+        assert_eq!(key, "k_0123456789abcdef");
+
+        let Err(missing) = parse(&args(&["key", "revoke", "--socket", "/tmp/ctx.sock"])) else {
+            panic!("expected an error");
+        };
+        assert!(missing.contains("needs a key id"));
     }
 }

@@ -84,6 +84,16 @@ impl Scope {
             _ => None,
         }
     }
+
+    /// The scope's wire spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Sessions => "sessions",
+            Self::Accounts => "accounts",
+            Self::Admin => "admin",
+        }
+    }
 }
 
 /// One key's registry row. The row never carries the secret: `hash` is

@@ -22,6 +22,7 @@ use crate::harness::{AnswerError, HarnessConfig, HarnessError, HarnessServer};
 use crate::image::cache::{BinaryCache, FetchError, resolved_pins};
 use crate::kits;
 use crate::profiles::{self, ProfileError};
+use crate::remote::{self, RemoteError};
 use crate::sandbox::{
     BindMount, DeploymentScope, DockerDriver, SandboxDriver, SandboxError, SandboxId,
     SandboxRegistry, SandboxSpec, digest12,
@@ -52,6 +53,8 @@ pub enum CtxError {
     Proxy(#[from] ProxyError),
     #[error("profile setup failed")]
     Profile(#[from] ProfileError),
+    #[error("key registry failed")]
+    Remote(#[from] RemoteError),
     #[error(transparent)]
     Engine(#[from] EngineError),
     #[error(transparent)]
@@ -152,6 +155,7 @@ impl CtxBuilder {
         } else {
             open_fs_store(state_dir.clone()).await?
         };
+        let remote = open_registry(state_dir.clone()).await?;
         let hub = Arc::new(EventHub::default());
         let driver = match self.driver {
             Some(driver) => driver,
@@ -215,6 +219,7 @@ impl CtxBuilder {
                 pins,
                 binaries,
                 store,
+                remote,
                 hub,
                 manager,
                 registry,
@@ -353,6 +358,15 @@ async fn open_fs_store(dir: PathBuf) -> Result<Arc<dyn Store>, CtxError> {
         .await
         .map_err(|_| CtxError::Task)??;
     Ok(Arc::new(store))
+}
+
+/// Opens the remote-access key registry under a state directory off the
+/// runtime.
+async fn open_registry(dir: PathBuf) -> Result<Arc<remote::Registry>, CtxError> {
+    let registry = tokio::task::spawn_blocking(move || remote::Registry::open(&dir))
+        .await
+        .map_err(|_| CtxError::Task)??;
+    Ok(Arc::new(registry))
 }
 
 /// Installs the create-time binary ensurer: session creation blocks here
@@ -585,6 +599,8 @@ struct Inner {
     /// The host-side engine-binary cache.
     binaries: Arc<BinaryCache>,
     store: Arc<dyn Store>,
+    /// The remote-access key registry over `<state>/remote.json`.
+    remote: Arc<remote::Registry>,
     hub: Arc<EventHub>,
     manager: Arc<SessionManager>,
     registry: Arc<SandboxRegistry>,
@@ -777,6 +793,11 @@ impl Ctx {
     /// The host-side engine-binary cache.
     pub(crate) fn binary_cache(&self) -> &Arc<BinaryCache> {
         &self.inner.binaries
+    }
+
+    /// The remote-access key registry.
+    pub(crate) fn key_registry(&self) -> &Arc<remote::Registry> {
+        &self.inner.remote
     }
 
     /// Creates a session and starts its root agent: profiles are

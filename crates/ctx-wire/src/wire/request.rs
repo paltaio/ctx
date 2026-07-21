@@ -42,6 +42,9 @@ wire_enum! {
         "profile.list" => ProfileList(ProfileList),
         "profile.delete" => ProfileDelete(ProfileDelete),
         "kit.list" => KitList(KitList),
+        "key.create" => KeyCreate(KeyCreate),
+        "key.list" => KeyList(KeyList),
+        "key.revoke" => KeyRevoke(KeyRevoke),
         "image.build" => ImageBuild(ImageBuild),
         "image.fetch" => ImageFetch(ImageFetch),
         "image.status" => ImageStatus(ImageStatus),
@@ -419,6 +422,27 @@ pub struct ProfileDelete {
 /// Lists the kits under the state directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KitList {}
+
+/// Mints a scoped API key. The response carries the token once; no
+/// later operation ever echoes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyCreate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+/// Lists key registry rows, revoked ones included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyList {}
+
+/// Revokes a key by id. Revoking an already-revoked key is an ok no-op.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyRevoke {
+    pub key: String,
+}
 
 /// Builds or refreshes the environment image.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

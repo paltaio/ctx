@@ -28,18 +28,20 @@ use crate::image::cache::fetch_targets;
 use crate::image::{BuildRequest, ImageBuilder, ImageError, StatusReport};
 use crate::kits;
 use crate::profiles::{self, ProfileError, ProfileKind};
+use crate::remote::{KeyRow, RemoteError};
 use crate::session::SessionError;
 use crate::store::{Store, StoreError};
 use crate::wire::{
     EngineBinaryStatus, EngineLogin, EngineLoginOk, EngineLogout, EngineModels, EngineModelsOk,
     EngineStatus, EngineStatusOk, EngineUsage, EngineUsageOk, ErrorCode, Event, EventFrame,
     FetchedBinary, Frame, FrameCodec, FrameReader, FrameWriter, FramingError, Hello, HelloOk,
-    ImageFetch, ImageFetchOk, ImageReport, ImageStatusOk, KitListOk, KitRow, KitSurface,
-    LoginCancel, LoginDone, LoginInput, LoginPrompt, ModelSummary, PROTO_VERSION, ProfileAuth,
-    ProfileAuthState, ProfileCreate, ProfileEnv, ProfileEnvOk, ProfileListOk, ProfileSetEnv,
-    ProfileSummary, ReqFrame, Request, ResFrame, SessionAttach, SessionAttachOk, SessionBroken,
-    SessionCreateOk, SessionListOk, SessionRun, SessionSend, SessionSetProfile, SessionState,
-    SessionSummary, ToolSpec, error_chain,
+    ImageFetch, ImageFetchOk, ImageReport, ImageStatusOk, KeyCreate, KeyCreateOk, KeyInfo,
+    KeyListOk, KeySummary, KitListOk, KitRow, KitSurface, LoginCancel, LoginDone, LoginInput,
+    LoginPrompt, ModelSummary, PROTO_VERSION, ProfileAuth, ProfileAuthState, ProfileCreate,
+    ProfileEnv, ProfileEnvOk, ProfileListOk, ProfileSetEnv, ProfileSummary, ReqFrame, Request,
+    ResFrame, SessionAttach, SessionAttachOk, SessionBroken, SessionCreateOk, SessionListOk,
+    SessionRun, SessionSend, SessionSetProfile, SessionState, SessionSummary, ToolSpec,
+    error_chain,
 };
 
 pub use ctx_core::hub::{EventHub, Subscription};
@@ -768,6 +770,13 @@ impl Server {
                 profile_delete_res(core, id, delete.engine, delete.name).await
             }
             Request::KitList(_) => kit_list_res(core, id).await,
+            // Every connection this server accepts is host authority
+            // (same-uid unix socket or stdio), which passes every scope
+            // check; a keyed transport must gate these by the
+            // connection's scopes before routing here.
+            Request::KeyCreate(create) => key_create_res(core, id, create).await,
+            Request::KeyList(_) => key_list_res(core, id),
+            Request::KeyRevoke(revoke) => key_revoke_res(core, id, revoke.key).await,
             Request::LoginInput(input) => login_input_res(id, input, conn).await,
             Request::LoginCancel(cancel) => login_cancel_res(id, &cancel, conn),
             Request::EngineStatus(status) => engine_status_res(core, id, status).await,
@@ -1301,6 +1310,100 @@ async fn kit_list_res(core: &Ctx, id: &str) -> ResFrame {
     }
 }
 
+/// Mints an API key in the registry. The token rides this response and
+/// never appears again: not in the registry file, not in `key.list`,
+/// not in any log.
+async fn key_create_res(core: &Ctx, id: &str, create: KeyCreate) -> ResFrame {
+    let registry = Arc::clone(core.key_registry());
+    let joined = tokio::task::spawn_blocking(move || {
+        registry.create(
+            create.name.as_deref(),
+            &create.scopes,
+            create.profile.as_deref(),
+        )
+    })
+    .await;
+    match joined {
+        Ok(Ok(minted)) => ok_res(
+            id,
+            &KeyCreateOk {
+                key: key_info(minted.key),
+                token: minted.token,
+            },
+        ),
+        Ok(Err(e)) => ResFrame::error(id, remote_code(&e), error_chain(&e)),
+        Err(_) => ResFrame::error(id, ErrorCode::Internal, "registry task failed"),
+    }
+}
+
+/// Lists every key row, revoked included, ordered by created then id.
+fn key_list_res(core: &Ctx, id: &str) -> ResFrame {
+    let mut rows = core.key_registry().keys();
+    rows.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.id.cmp(&b.id)));
+    let keys = rows.into_iter().map(key_summary).collect();
+    ok_res(id, &KeyListOk { keys })
+}
+
+/// Revokes a key by id: the revoked row is persisted before this
+/// answers, so a crash never resurrects the token. Closing the key's
+/// live connections and killing its sessions is the keyed transport's
+/// enforcement step.
+async fn key_revoke_res(core: &Ctx, id: &str, key: String) -> ResFrame {
+    let registry = Arc::clone(core.key_registry());
+    let joined = tokio::task::spawn_blocking(move || registry.revoke(&key)).await;
+    match joined {
+        Ok(Ok(_)) => ResFrame::ok_empty(id),
+        Ok(Err(e)) => ResFrame::error(id, remote_code(&e), error_chain(&e)),
+        Err(_) => ResFrame::error(id, ErrorCode::Internal, "registry task failed"),
+    }
+}
+
+/// A minted key's public wire fields.
+fn key_info(row: KeyRow) -> KeyInfo {
+    let scopes = scope_strings(&row);
+    KeyInfo {
+        id: row.id,
+        name: row.name,
+        hint: row.hint,
+        scopes,
+        profile: row.profile,
+        created: row.created,
+    }
+}
+
+/// A registry row's wire projection: everything but the hash.
+fn key_summary(row: KeyRow) -> KeySummary {
+    let scopes = scope_strings(&row);
+    KeySummary {
+        id: row.id,
+        name: row.name,
+        hint: row.hint,
+        scopes,
+        profile: row.profile,
+        created: row.created,
+        revoked: row.revoked,
+    }
+}
+
+fn scope_strings(row: &KeyRow) -> Vec<String> {
+    row.scopes
+        .iter()
+        .map(|scope| scope.as_str().to_owned())
+        .collect()
+}
+
+fn remote_code(e: &RemoteError) -> ErrorCode {
+    match e {
+        RemoteError::UnknownScope { .. }
+        | RemoteError::EmptyScopes
+        | RemoteError::InvalidProfile { .. } => ErrorCode::Invalid,
+        RemoteError::NotFound { .. } => ErrorCode::NotFound,
+        RemoteError::Io { .. } | RemoteError::Json { .. } | RemoteError::Corrupt { .. } => {
+            ErrorCode::Internal
+        }
+    }
+}
+
 /// Creates an empty profile of the requested kind.
 async fn profile_create_res(core: &Ctx, id: &str, create: ProfileCreate) -> ResFrame {
     if core.manager().engine(&create.engine).is_none() {
@@ -1404,6 +1507,7 @@ fn ctx_res(id: &str, e: &CtxError) -> ResFrame {
         CtxError::Session(e) => e.wire_code(),
         CtxError::Sandbox(_) => ErrorCode::Sandbox,
         CtxError::Profile(e) => profile_code(e),
+        CtxError::Remote(e) => remote_code(e),
         CtxError::Engine(e) => engine_code(e),
         CtxError::Answer(e) => answer_code(e),
         CtxError::Store(_) | CtxError::Harness(_) | CtxError::Proxy(_) | CtxError::Task => {

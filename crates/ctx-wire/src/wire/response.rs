@@ -154,6 +154,55 @@ pub struct ProfileEnvOk {
     pub keys: Vec<String>,
 }
 
+/// Successful `key.create`: the minted key's public row plus the
+/// token, which appears in this response and never again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyCreateOk {
+    pub key: KeyInfo,
+    pub token: String,
+}
+
+/// A minted key's public fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyInfo {
+    /// The stable public identifier every management operation uses.
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The token's leading characters, useless as secret material.
+    pub hint: String,
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// RFC 3339 mint instant.
+    pub created: String,
+}
+
+/// Successful `key.list`, rows ordered by created then id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyListOk {
+    pub keys: Vec<KeySummary>,
+}
+
+/// One key row in a `key.list` response: the registry row without its
+/// hash. Neither the token nor its hash ever rides the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeySummary {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    pub hint: String,
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// RFC 3339 mint instant.
+    pub created: String,
+    /// RFC 3339 revocation instant once revoked, else null; revoked
+    /// rows stay listed as history.
+    #[serde(default)]
+    pub revoked: Option<String>,
+}
+
 /// Successful `image.status`: the environment image's presence and build
 /// label, plus one entry per configured engine at its resolved pin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
