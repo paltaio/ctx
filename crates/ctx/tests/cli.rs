@@ -16,6 +16,13 @@ fn engine_status_without_a_daemon_fails_with_a_clear_error() {
             "--engine",
             "claude",
         ])
+        // Pin remote-target selection to nothing so the command
+        // resolves the local socket whatever the host is configured
+        // with.
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env_remove("CTX_REMOTE_URL")
+        .env_remove("CTX_REMOTE_KEY")
+        .env_remove("CTX_REMOTE")
         .output()
         .expect("the binary should run");
     assert!(!output.status.success(), "expected a nonzero exit");

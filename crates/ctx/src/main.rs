@@ -1,6 +1,7 @@
 #![expect(clippy::print_stderr, reason = "CLI diagnostics go to stderr")]
 #![expect(clippy::print_stdout, reason = "CLI results go to stdout")]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -14,13 +15,13 @@ use ctx::image::{
 use ctx::server::{Server, WsConfig};
 use ctx::session::{IdleReaper, ReaperConfig};
 use ctx::wire::{
-    EngineStatus, EngineStatusOk, Frame, FrameCodec, Hello, KeyCreate, KeyCreateOk, KeyList,
-    KeyListOk, KeyRevoke, PROTO_VERSION, ReqFrame, Request, ResFrame, error_chain,
+    EngineStatus, EngineStatusOk, EventFrame, Frame, KeyCreate, KeyCreateOk, KeyList, KeyListOk,
+    KeyRevoke, Request, ResFrame, SessionAttach, SessionCreate, SessionDelete, SessionInterrupt,
+    SessionKill, SessionList, SessionListOk, SessionSend, error_chain,
 };
-use futures_util::{SinkExt, StreamExt};
-use tokio::net::UnixStream;
-use tokio_util::codec::Framed;
+use serde_json::Value;
 
+mod client;
 mod loop_cmd;
 mod remotes;
 
@@ -54,10 +55,18 @@ const USAGE: &str =
        ctx image build [--tag TAG] [--shim PATH] [--context DIR]
        ctx image fetch [--engine ENGINE] [--version VERSION] [--state-dir PATH] [--config PATH]
        ctx image status [--tag TAG] [--state-dir PATH] [--config PATH]
-       ctx engine status --socket PATH --engine ENGINE [--profile NAME]
-       ctx key create --socket PATH (--scopes S1,S2|--admin) [--name NAME] [--profile NAME]
-       ctx key list --socket PATH
-       ctx key revoke ID --socket PATH
+       ctx engine status --engine ENGINE [--profile NAME] [--socket PATH]
+       ctx key create (--scopes S1,S2|--admin) [--name NAME] [--profile NAME] [--socket PATH]
+       ctx key list [--socket PATH]
+       ctx key revoke ID [--socket PATH]
+       ctx session create --engine ENGINE --prompt TEXT [--model M] [--effort E]
+                   [--profile NAME] [--socket PATH]
+       ctx session send ID --text TEXT [--agent A] [--model M] [--effort E] [--socket PATH]
+       ctx session attach ID [--after-seq N] [--socket PATH]
+       ctx session list [--socket PATH]
+       ctx session interrupt ID [--agent A] [--socket PATH]
+       ctx session kill ID [--socket PATH]
+       ctx session delete ID [--socket PATH]
        ctx remote add NAME URL [--key-file PATH]
        ctx remote list
        ctx remote remove NAME
@@ -92,22 +101,17 @@ enum Cmd {
         config: Option<PathBuf>,
     },
     EngineStatus {
-        socket: PathBuf,
+        socket: Option<PathBuf>,
         engine: String,
         profile: Option<String>,
     },
-    KeyCreate {
-        socket: PathBuf,
-        name: Option<String>,
-        scopes: Vec<String>,
-        profile: Option<String>,
+    Key {
+        socket: Option<PathBuf>,
+        cmd: KeyCmd,
     },
-    KeyList {
-        socket: PathBuf,
-    },
-    KeyRevoke {
-        socket: PathBuf,
-        key: String,
+    Session {
+        socket: Option<PathBuf>,
+        cmd: SessionCmd,
     },
     RemoteAdd {
         name: String,
@@ -124,6 +128,40 @@ enum Cmd {
     Loop(loop_cmd::LoopArgs),
 }
 
+/// A `ctx key` client subcommand.
+enum KeyCmd {
+    Create {
+        name: Option<String>,
+        scopes: Vec<String>,
+        profile: Option<String>,
+    },
+    List,
+    Revoke {
+        key: String,
+    },
+}
+
+/// A `ctx session` client subcommand.
+enum SessionCmd {
+    Create(Box<SessionCreate>),
+    Send(SessionSend),
+    Attach {
+        session: String,
+        after_seq: u64,
+    },
+    List,
+    Interrupt {
+        session: String,
+        agent: Option<String>,
+    },
+    Kill {
+        session: String,
+    },
+    Delete {
+        session: String,
+    },
+}
+
 impl Cmd {
     /// Whether this command manages the remotes file itself, which puts
     /// it outside remote-target selection.
@@ -134,6 +172,15 @@ impl Cmd {
                 | Cmd::RemoteList
                 | Cmd::RemoteRemove { .. }
                 | Cmd::RemoteDefault { .. }
+        )
+    }
+
+    /// Whether this command talks to a running daemon in client mode,
+    /// making it subject to remote-target selection.
+    fn is_client(&self) -> bool {
+        matches!(
+            self,
+            Cmd::EngineStatus { .. } | Cmd::Key { .. } | Cmd::Session { .. }
         )
     }
 }
@@ -214,6 +261,7 @@ fn parse(args: &[String]) -> Result<Cmd, String> {
         "image" => parse_image(rest),
         "engine" => parse_engine(rest),
         "key" => parse_key(rest),
+        "session" => parse_session(rest),
         "remote" => parse_remote(rest),
         other => Err(format!("unknown command {other:?}")),
     }
@@ -371,7 +419,7 @@ fn parse_engine(args: &[String]) -> Result<Cmd, String> {
                 ],
             )?;
             Ok(Cmd::EngineStatus {
-                socket: PathBuf::from(socket.ok_or("engine status needs --socket")?),
+                socket: socket.map(PathBuf::from),
                 engine: engine.ok_or("engine status needs --engine")?,
                 profile,
             })
@@ -409,18 +457,21 @@ fn parse_key(args: &[String]) -> Result<Cmd, String> {
                 (false, Some(list)) => list.split(',').map(str::to_owned).collect(),
                 (false, None) => return Err("key create needs --scopes or --admin".to_owned()),
             };
-            Ok(Cmd::KeyCreate {
-                socket: PathBuf::from(socket.ok_or("key create needs --socket")?),
-                name,
-                scopes,
-                profile,
+            Ok(Cmd::Key {
+                socket: socket.map(PathBuf::from),
+                cmd: KeyCmd::Create {
+                    name,
+                    scopes,
+                    profile,
+                },
             })
         }
         "list" => {
             let mut socket = None;
             collect_flags(rest, &mut [("--socket", &mut socket)])?;
-            Ok(Cmd::KeyList {
-                socket: PathBuf::from(socket.ok_or("key list needs --socket")?),
+            Ok(Cmd::Key {
+                socket: socket.map(PathBuf::from),
+                cmd: KeyCmd::List,
             })
         }
         "revoke" => {
@@ -430,13 +481,137 @@ fn parse_key(args: &[String]) -> Result<Cmd, String> {
             }
             let mut socket = None;
             collect_flags(rest, &mut [("--socket", &mut socket)])?;
-            Ok(Cmd::KeyRevoke {
-                socket: PathBuf::from(socket.ok_or("key revoke needs --socket")?),
-                key: key.clone(),
+            Ok(Cmd::Key {
+                socket: socket.map(PathBuf::from),
+                cmd: KeyCmd::Revoke { key: key.clone() },
             })
         }
         other => Err(format!("unknown key subcommand {other:?}")),
     }
+}
+
+fn parse_session(args: &[String]) -> Result<Cmd, String> {
+    let (sub, rest) = args.split_first().ok_or("session needs a subcommand")?;
+    let session_id = |rest: &[String]| -> Result<(String, Vec<String>), String> {
+        match rest.split_first() {
+            Some((id, rest)) if !id.starts_with('-') => Ok((id.clone(), rest.to_vec())),
+            _ => Err(format!("session {sub} needs a session id")),
+        }
+    };
+    let mut socket = None;
+    let cmd = match sub.as_str() {
+        "create" => parse_session_create(rest, &mut socket)?,
+        "send" => {
+            let (session, rest) = session_id(rest)?;
+            parse_session_send(session, &rest, &mut socket)?
+        }
+        "attach" => {
+            let (session, rest) = session_id(rest)?;
+            let mut after_seq = None;
+            collect_flags(
+                &rest,
+                &mut [("--socket", &mut socket), ("--after-seq", &mut after_seq)],
+            )?;
+            let after_seq = match after_seq {
+                Some(raw) => raw
+                    .parse()
+                    .map_err(|_| format!("bad --after-seq {raw:?}"))?,
+                None => 0,
+            };
+            SessionCmd::Attach { session, after_seq }
+        }
+        "list" => {
+            collect_flags(rest, &mut [("--socket", &mut socket)])?;
+            SessionCmd::List
+        }
+        "interrupt" => {
+            let (session, rest) = session_id(rest)?;
+            let mut agent = None;
+            collect_flags(
+                &rest,
+                &mut [("--socket", &mut socket), ("--agent", &mut agent)],
+            )?;
+            SessionCmd::Interrupt { session, agent }
+        }
+        "kill" => {
+            let (session, rest) = session_id(rest)?;
+            collect_flags(&rest, &mut [("--socket", &mut socket)])?;
+            SessionCmd::Kill { session }
+        }
+        "delete" => {
+            let (session, rest) = session_id(rest)?;
+            collect_flags(&rest, &mut [("--socket", &mut socket)])?;
+            SessionCmd::Delete { session }
+        }
+        other => return Err(format!("unknown session subcommand {other:?}")),
+    };
+    Ok(Cmd::Session {
+        socket: socket.map(PathBuf::from),
+        cmd,
+    })
+}
+
+fn parse_session_create(
+    rest: &[String],
+    socket: &mut Option<String>,
+) -> Result<SessionCmd, String> {
+    let mut engine = None;
+    let mut model = None;
+    let mut effort = None;
+    let mut profile = None;
+    let mut prompt = None;
+    collect_flags(
+        rest,
+        &mut [
+            ("--socket", socket),
+            ("--engine", &mut engine),
+            ("--model", &mut model),
+            ("--effort", &mut effort),
+            ("--profile", &mut profile),
+            ("--prompt", &mut prompt),
+        ],
+    )?;
+    let engine = engine.ok_or("session create needs --engine")?;
+    let profiles = profile
+        .map(|name| BTreeMap::from([(engine.clone(), name)]))
+        .unwrap_or_default();
+    Ok(SessionCmd::Create(Box::new(SessionCreate {
+        engine,
+        model,
+        effort,
+        prompt: prompt.ok_or("session create needs --prompt")?,
+        profiles,
+        ..SessionCreate::default()
+    })))
+}
+
+fn parse_session_send(
+    session: String,
+    rest: &[String],
+    socket: &mut Option<String>,
+) -> Result<SessionCmd, String> {
+    let mut text = None;
+    let mut agent = None;
+    let mut model = None;
+    let mut effort = None;
+    collect_flags(
+        rest,
+        &mut [
+            ("--socket", socket),
+            ("--text", &mut text),
+            ("--agent", &mut agent),
+            ("--model", &mut model),
+            ("--effort", &mut effort),
+        ],
+    )?;
+    Ok(SessionCmd::Send(SessionSend {
+        session,
+        text: text.ok_or("session send needs --text")?,
+        agent,
+        model,
+        effort,
+        engine: None,
+    }))
 }
 
 fn parse_remote(args: &[String]) -> Result<Cmd, String> {
@@ -508,20 +683,15 @@ fn load_config(
 #[tokio::main]
 async fn run(invocation: Invocation) -> Result<u8, Box<dyn std::error::Error>> {
     let Invocation { remote, cmd } = invocation;
-    // The selection resolves now so a bad name or an unreadable file
-    // fails by name, but no command dials a remote yet.
-    if let Some(name) = remote {
-        if cmd.manages_remotes() {
-            return Err(
-                "ctx remote manages the remotes file and takes no --remote selection".into(),
-            );
+    if remote.is_some() && !cmd.is_client() {
+        return Err(if cmd.manages_remotes() {
+            "ctx remote manages the remotes file and takes no --remote selection"
+        } else {
+            "--remote selects a target for client commands only"
         }
-        let path = remotes::config_path()?;
-        remotes::resolve(Some(&name), &remotes::EnvSelection::from_env(), &path)?;
-        return Err(
-            format!("remote {name:?} selected, but remote transport is not yet supported").into(),
-        );
+        .into());
     }
+    let remote = remote.as_deref();
     match cmd {
         Cmd::Loop(args) => return loop_cmd::run(args).await,
         Cmd::Serve {
@@ -570,15 +740,18 @@ async fn run(invocation: Invocation) -> Result<u8, Box<dyn std::error::Error>> {
             socket,
             engine,
             profile,
-        } => return engine_status(&socket, engine, profile).await,
-        Cmd::KeyCreate {
-            socket,
-            name,
-            scopes,
-            profile,
-        } => return key_create(&socket, name, scopes, profile).await,
-        Cmd::KeyList { socket } => return key_list(&socket).await,
-        Cmd::KeyRevoke { socket, key } => return key_revoke(&socket, key).await,
+        } => {
+            let mut client = connect_target(remote, socket.as_deref()).await?;
+            return engine_status(&mut client, engine, profile).await;
+        }
+        Cmd::Key { socket, cmd } => {
+            let mut client = connect_target(remote, socket.as_deref()).await?;
+            return key_command(&mut client, cmd).await;
+        }
+        Cmd::Session { socket, cmd } => {
+            let mut client = connect_target(remote, socket.as_deref()).await?;
+            return session_command(&mut client, cmd).await;
+        }
         Cmd::RemoteAdd {
             name,
             url,
@@ -713,17 +886,32 @@ async fn image_status(
     Ok(())
 }
 
-/// The client mode behind `ctx engine status`: one wire connection to a
-/// running daemon, the hello handshake, one `engine.status` request, and
-/// the per-profile rows as JSON lines on stdout.
+/// Resolves the command's target - the `-r` flag, the env selection,
+/// the remotes file's default - and opens the wire connection: the
+/// remote's WS endpoint, or the local unix socket.
+async fn connect_target(
+    remote: Option<&str>,
+    socket: Option<&Path>,
+) -> Result<client::Client, Box<dyn std::error::Error>> {
+    let path = remotes::config_path()?;
+    match remotes::resolve(remote, &remotes::EnvSelection::from_env(), &path)? {
+        remotes::Target::Local => {
+            let socket = socket.ok_or("no daemon socket: pass --socket or select a remote")?;
+            Ok(client::Client::connect_unix(socket).await?)
+        }
+        remotes::Target::Remote { url, key } => Ok(client::Client::connect_ws(&url, &key).await?),
+    }
+}
+
+/// The client mode behind `ctx engine status`: one `engine.status`
+/// request and the per-profile rows as JSON lines on stdout.
 async fn engine_status(
-    socket: &Path,
+    client: &mut client::Client,
     engine: String,
     profile: Option<String>,
 ) -> Result<u8, Box<dyn std::error::Error>> {
-    let mut client = connect_client(socket).await?;
     let status = Request::EngineStatus(EngineStatus { engine, profile });
-    let res = round_trip(&mut client, "status", &status).await?;
+    let res = client.round_trip("status", &status).await?;
     if !res.ok {
         return Err(res_failure("engine.status", &res).into());
     }
@@ -736,22 +924,37 @@ async fn engine_status(
     Ok(0)
 }
 
-/// The client mode behind `ctx key create`: mints a key over the
-/// daemon's unix socket and prints the response as one JSON line. The
-/// token appears in that line and nowhere else, ever; store it now.
+/// Dispatches one `ctx key` subcommand over the connected client.
+async fn key_command(
+    client: &mut client::Client,
+    cmd: KeyCmd,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    match cmd {
+        KeyCmd::Create {
+            name,
+            scopes,
+            profile,
+        } => key_create(client, name, scopes, profile).await,
+        KeyCmd::List => key_list(client).await,
+        KeyCmd::Revoke { key } => key_revoke(client, key).await,
+    }
+}
+
+/// The client mode behind `ctx key create`: mints a key and prints the
+/// response as one JSON line. The token appears in that line and
+/// nowhere else, ever; store it now.
 async fn key_create(
-    socket: &Path,
+    client: &mut client::Client,
     name: Option<String>,
     scopes: Vec<String>,
     profile: Option<String>,
 ) -> Result<u8, Box<dyn std::error::Error>> {
-    let mut client = connect_client(socket).await?;
     let create = Request::KeyCreate(KeyCreate {
         name,
         scopes,
         profile,
     });
-    let res = round_trip(&mut client, "create", &create).await?;
+    let res = client.round_trip("create", &create).await?;
     if !res.ok {
         return Err(res_failure("key.create", &res).into());
     }
@@ -764,9 +967,10 @@ async fn key_create(
 
 /// The client mode behind `ctx key list`: one row per key as JSON
 /// lines, revoked rows included; rows carry the hint, never the token.
-async fn key_list(socket: &Path) -> Result<u8, Box<dyn std::error::Error>> {
-    let mut client = connect_client(socket).await?;
-    let res = round_trip(&mut client, "list", &Request::KeyList(KeyList {})).await?;
+async fn key_list(client: &mut client::Client) -> Result<u8, Box<dyn std::error::Error>> {
+    let res = client
+        .round_trip("list", &Request::KeyList(KeyList {}))
+        .await?;
     if !res.ok {
         return Err(res_failure("key.list", &res).into());
     }
@@ -805,10 +1009,12 @@ fn read_remote_key(
 }
 
 /// The client mode behind `ctx key revoke`: revokes the key by id.
-async fn key_revoke(socket: &Path, key: String) -> Result<u8, Box<dyn std::error::Error>> {
-    let mut client = connect_client(socket).await?;
+async fn key_revoke(
+    client: &mut client::Client,
+    key: String,
+) -> Result<u8, Box<dyn std::error::Error>> {
     let revoke = Request::KeyRevoke(KeyRevoke { key: key.clone() });
-    let res = round_trip(&mut client, "revoke", &revoke).await?;
+    let res = client.round_trip("revoke", &revoke).await?;
     if !res.ok {
         return Err(res_failure("key.revoke", &res).into());
     }
@@ -816,51 +1022,143 @@ async fn key_revoke(socket: &Path, key: String) -> Result<u8, Box<dyn std::error
     Ok(0)
 }
 
-/// Opens a wire connection to a running daemon and completes the hello
-/// handshake. The daemon owns the state dir; a socket nobody serves is
-/// an error, not a fallback.
-async fn connect_client(
-    socket: &Path,
-) -> Result<Framed<UnixStream, FrameCodec>, Box<dyn std::error::Error>> {
-    let stream = UnixStream::connect(socket).await.map_err(|e| {
-        format!(
-            "cannot connect to {}: {e}; is a daemon serving that socket?",
-            socket.display()
-        )
-    })?;
-    let mut client = Framed::new(stream, FrameCodec);
-    let hello = Request::Hello(Hello {
-        proto: vec![PROTO_VERSION],
-        ..Hello::default()
-    });
-    let res = round_trip(&mut client, "hello", &hello).await?;
-    if !res.ok {
-        return Err(res_failure("hello", &res).into());
+/// Dispatches one `ctx session` subcommand over the connected client.
+async fn session_command(
+    client: &mut client::Client,
+    cmd: SessionCmd,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    match cmd {
+        SessionCmd::Create(create) => session_create(client, create).await,
+        SessionCmd::Send(send) => {
+            let session = send.session.clone();
+            let request = Request::SessionSend(send);
+            session_act(client, "session.send", "sent", &session, &request).await
+        }
+        SessionCmd::Attach { session, after_seq } => {
+            session_attach(client, session, after_seq).await
+        }
+        SessionCmd::List => session_list(client).await,
+        SessionCmd::Interrupt { session, agent } => {
+            let request = Request::SessionInterrupt(SessionInterrupt {
+                session: session.clone(),
+                agent,
+            });
+            session_act(
+                client,
+                "session.interrupt",
+                "interrupted",
+                &session,
+                &request,
+            )
+            .await
+        }
+        SessionCmd::Kill { session } => {
+            let request = Request::SessionKill(SessionKill {
+                session: session.clone(),
+            });
+            session_act(client, "session.kill", "killed", &session, &request).await
+        }
+        SessionCmd::Delete { session } => {
+            let request = Request::SessionDelete(SessionDelete {
+                session: session.clone(),
+            });
+            session_act(client, "session.delete", "deleted", &session, &request).await
+        }
     }
-    Ok(client)
 }
 
-/// Sends one request over the wire connection and returns its response,
-/// skipping interleaved event frames.
-async fn round_trip(
-    client: &mut Framed<UnixStream, FrameCodec>,
-    id: &str,
-    request: &Request,
-) -> Result<ResFrame, Box<dyn std::error::Error>> {
-    client
-        .send(&Frame::Req(ReqFrame::new(id, request)?))
+/// The client mode behind `ctx session create`: creates the session and
+/// prints the response - the session id - as one JSON line.
+async fn session_create(
+    client: &mut client::Client,
+    create: Box<SessionCreate>,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let res = client
+        .round_trip("create", &Request::SessionCreate(create))
         .await?;
+    if !res.ok {
+        return Err(res_failure("session.create", &res).into());
+    }
+    let data = res.data.ok_or("session.create answered without data")?;
+    println!("{}", serde_json::to_string(&data)?);
+    Ok(0)
+}
+
+/// One session-addressed request whose success prints the acted-on id.
+async fn session_act(
+    client: &mut client::Client,
+    op: &str,
+    done: &str,
+    session: &str,
+    request: &Request,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let res = client.round_trip("act", request).await?;
+    if !res.ok {
+        return Err(res_failure(op, &res).into());
+    }
+    println!("{done} {session}");
+    Ok(0)
+}
+
+/// The client mode behind `ctx session attach`: streams the session's
+/// events as JSON lines - the backfill after `after_seq`, then live -
+/// until the session reaches a terminal state or its stream breaks.
+async fn session_attach(
+    client: &mut client::Client,
+    session: String,
+    after_seq: u64,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let attach = Request::SessionAttach(SessionAttach {
+        session: session.clone(),
+        after_seq,
+    });
+    let res = client.round_trip("attach", &attach).await?;
+    if !res.ok {
+        return Err(res_failure("session.attach", &res).into());
+    }
     loop {
-        let item = client
-            .next()
-            .await
-            .ok_or("the daemon closed the connection")?;
-        match item?? {
-            Frame::Res(res) => return Ok(res),
-            Frame::Event(_) => {}
+        match client.next().await? {
+            Frame::Event(event) => {
+                println!("{}", serde_json::to_string(&event)?);
+                if event.sid == session && attach_done(&event) {
+                    return Ok(0);
+                }
+            }
+            Frame::Res(_) => {}
             Frame::Req(_) => return Err("unexpected request frame from the daemon".into()),
         }
     }
+}
+
+/// Whether an event ends an attach stream: a terminal session state, or
+/// the broken marker on a session whose live stream is gone.
+fn attach_done(event: &EventFrame) -> bool {
+    match event.r#type.as_str() {
+        "session.state" => matches!(
+            event.data.get("state").and_then(Value::as_str),
+            Some("completed" | "failed" | "killed")
+        ),
+        "session.broken" => true,
+        _ => false,
+    }
+}
+
+/// The client mode behind `ctx session list`: one row per visible
+/// session as JSON lines.
+async fn session_list(client: &mut client::Client) -> Result<u8, Box<dyn std::error::Error>> {
+    let res = client
+        .round_trip("list", &Request::SessionList(SessionList { filter: None }))
+        .await?;
+    if !res.ok {
+        return Err(res_failure("session.list", &res).into());
+    }
+    let data = res.data.ok_or("session.list answered without data")?;
+    let ok: SessionListOk = serde_json::from_value(data)
+        .map_err(|_| "session.list answered with an unexpected shape")?;
+    for row in ok.sessions {
+        println!("{}", serde_json::to_string(&row)?);
+    }
+    Ok(0)
 }
 
 /// One line naming a refused wire request.
@@ -930,16 +1228,19 @@ mod tests {
             "bootstrap",
         ]))
         .unwrap();
-        let Cmd::KeyCreate {
+        let Cmd::Key {
             socket,
-            name,
-            scopes,
-            profile,
+            cmd:
+                KeyCmd::Create {
+                    name,
+                    scopes,
+                    profile,
+                },
         } = cmd
         else {
             panic!("expected a key create command");
         };
-        assert_eq!(socket, PathBuf::from("/tmp/ctx.sock"));
+        assert_eq!(socket, Some(PathBuf::from("/tmp/ctx.sock")));
         assert_eq!(name.as_deref(), Some("bootstrap"));
         assert_eq!(scopes, ["admin"]);
         assert_eq!(profile, None);
@@ -958,8 +1259,11 @@ mod tests {
             "/tmp/ctx.sock",
         ]))
         .unwrap();
-        let Cmd::KeyCreate {
-            scopes, profile, ..
+        let Cmd::Key {
+            cmd: KeyCmd::Create {
+                scopes, profile, ..
+            },
+            ..
         } = cmd
         else {
             panic!("expected a key create command");
@@ -1067,7 +1371,13 @@ mod tests {
         ] {
             let invocation = parse_invocation(&flagged).unwrap();
             assert_eq!(invocation.remote.as_deref(), Some("home"));
-            assert!(matches!(invocation.cmd, Cmd::KeyList { .. }));
+            assert!(matches!(
+                invocation.cmd,
+                Cmd::Key {
+                    cmd: KeyCmd::List,
+                    ..
+                }
+            ));
         }
 
         let invocation =
@@ -1087,15 +1397,131 @@ mod tests {
             "/tmp/ctx.sock",
         ]))
         .unwrap();
-        let Cmd::KeyRevoke { socket, key } = cmd else {
+        let Cmd::Key {
+            socket,
+            cmd: KeyCmd::Revoke { key },
+        } = cmd
+        else {
             panic!("expected a key revoke command");
         };
-        assert_eq!(socket, PathBuf::from("/tmp/ctx.sock"));
+        assert_eq!(socket, Some(PathBuf::from("/tmp/ctx.sock")));
         assert_eq!(key, "k_0123456789abcdef");
 
         let Err(missing) = parse(&args(&["key", "revoke", "--socket", "/tmp/ctx.sock"])) else {
             panic!("expected an error");
         };
         assert!(missing.contains("needs a key id"));
+    }
+
+    #[test]
+    fn session_create_builds_the_spec_and_maps_the_profile() {
+        let cmd = parse(&args(&[
+            "session",
+            "create",
+            "--engine",
+            "fake",
+            "--model",
+            "fake-1",
+            "--profile",
+            "work",
+            "--prompt",
+            "do it",
+        ]))
+        .unwrap();
+        let Cmd::Session {
+            socket,
+            cmd: SessionCmd::Create(create),
+        } = cmd
+        else {
+            panic!("expected a session create command");
+        };
+        assert_eq!(socket, None);
+        assert_eq!(create.engine, "fake");
+        assert_eq!(create.model.as_deref(), Some("fake-1"));
+        assert_eq!(create.prompt, "do it");
+        assert_eq!(
+            create.profiles,
+            BTreeMap::from([("fake".to_owned(), "work".to_owned())])
+        );
+
+        let bare = parse(&args(&[
+            "session", "create", "--engine", "fake", "--prompt", "go",
+        ]))
+        .unwrap();
+        let Cmd::Session {
+            cmd: SessionCmd::Create(create),
+            ..
+        } = bare
+        else {
+            panic!("expected a session create command");
+        };
+        assert!(create.profiles.is_empty());
+
+        assert!(parse(&args(&["session", "create", "--prompt", "go"])).is_err());
+        assert!(parse(&args(&["session", "create", "--engine", "fake"])).is_err());
+    }
+
+    #[test]
+    fn session_attach_defaults_after_seq_to_zero() {
+        let cmd = parse(&args(&["session", "attach", "s1"])).unwrap();
+        let Cmd::Session {
+            cmd: SessionCmd::Attach { session, after_seq },
+            ..
+        } = cmd
+        else {
+            panic!("expected a session attach command");
+        };
+        assert_eq!(session, "s1");
+        assert_eq!(after_seq, 0);
+
+        let cmd = parse(&args(&["session", "attach", "s1", "--after-seq", "17"])).unwrap();
+        let Cmd::Session {
+            cmd: SessionCmd::Attach { after_seq, .. },
+            ..
+        } = cmd
+        else {
+            panic!("expected a session attach command");
+        };
+        assert_eq!(after_seq, 17);
+
+        assert!(parse(&args(&["session", "attach", "s1", "--after-seq", "x"])).is_err());
+        assert!(parse(&args(&["session", "attach"])).is_err());
+    }
+
+    #[test]
+    fn session_subcommands_take_positional_ids_and_a_shared_socket() {
+        let cmd = parse(&args(&[
+            "session",
+            "kill",
+            "s1",
+            "--socket",
+            "/tmp/ctx.sock",
+        ]))
+        .unwrap();
+        let Cmd::Session {
+            socket,
+            cmd: SessionCmd::Kill { session },
+        } = cmd
+        else {
+            panic!("expected a session kill command");
+        };
+        assert_eq!(socket, Some(PathBuf::from("/tmp/ctx.sock")));
+        assert_eq!(session, "s1");
+
+        let cmd = parse(&args(&["session", "send", "s1", "--text", "more"])).unwrap();
+        let Cmd::Session {
+            cmd: SessionCmd::Send(send),
+            ..
+        } = cmd
+        else {
+            panic!("expected a session send command");
+        };
+        assert_eq!(send.session, "s1");
+        assert_eq!(send.text, "more");
+
+        assert!(parse(&args(&["session", "send", "s1"])).is_err());
+        assert!(parse(&args(&["session", "kill"])).is_err());
+        assert!(parse(&args(&["session", "delete", "--socket", "/x"])).is_err());
+        assert!(parse(&args(&["session", "wipe"])).is_err());
     }
 }

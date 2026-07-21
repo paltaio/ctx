@@ -98,6 +98,12 @@ impl RemoteKey {
     pub(crate) fn hint(&self) -> String {
         self.0.chars().take(TOKEN_PREFIX.len() + HINT_HEX).collect()
     }
+
+    /// The raw token. It rides the wire hello and must reach nothing
+    /// else.
+    pub(crate) fn secret(&self) -> &str {
+        &self.0
+    }
 }
 
 impl fmt::Debug for RemoteKey {

@@ -160,10 +160,12 @@ fn a_group_readable_file_fails_by_name_and_mode() {
 }
 
 #[test]
-fn the_selection_flag_resolves_but_no_transport_exists_yet() {
+fn the_selection_flag_dials_the_named_remote() {
     let dir = TempDir::new().unwrap();
     let secret = token('f');
-    let output = add_via_stdin(dir.path(), "home", "wss://ctx.example.net/ws", &secret);
+    // Nothing listens on the discard port; the failed dial naming the
+    // url is the proof the flag selected the remote over the socket.
+    let output = add_via_stdin(dir.path(), "home", "ws://127.0.0.1:9/ws", &secret);
     assert!(output.status.success());
 
     let output = ctx(
@@ -174,7 +176,7 @@ fn the_selection_flag_resolves_but_no_transport_exists_yet() {
     .unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("not yet supported"), "{stderr}");
+    assert!(stderr.contains("ws://127.0.0.1:9/ws"), "{stderr}");
     assert!(!stderr.contains(&secret), "{stderr}");
 
     let output = ctx(
