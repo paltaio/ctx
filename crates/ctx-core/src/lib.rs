@@ -4,5 +4,6 @@
 pub mod hub;
 pub mod kits;
 pub mod profiles;
+pub mod remote;
 pub mod session;
 pub mod store;
