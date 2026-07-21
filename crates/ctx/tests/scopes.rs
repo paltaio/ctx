@@ -22,6 +22,7 @@ use ctx::wire::{
     SessionListOk, SessionSend, SessionSetProfile, SessionState, WireError,
 };
 use ctx::{Ctx, SessionSpec};
+use futures_util::StreamExt;
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::net::UnixStream;
@@ -516,6 +517,59 @@ async fn revoking_a_key_kills_its_live_sessions() {
     assert!(res.ok, "key.revoke failed: {res:?}");
 
     // The revoke response returns after the owned session is dead.
+    let listed = list_sessions(&mut host, "ls").await;
+    let row = listed
+        .sessions
+        .iter()
+        .find(|s| s.session == sid)
+        .expect("revoked tenant's session stays stored");
+    assert_eq!(row.state, SessionState::Killed);
+}
+
+#[tokio::test]
+async fn revoking_a_key_drops_its_connection_and_kills_its_session() {
+    let d = daemon(SLOW_SCRIPT, None).await;
+    let minted = mint_key(&d.socket, &["sessions"], Some("default")).await;
+
+    // The tenant creates and attaches on one live keyed connection.
+    let mut keyed = keyed_client(&d.socket, &minted.token).await;
+    let sid = create_session(&mut keyed, "c1", &keyed_create()).await;
+    let res = request(
+        &mut keyed,
+        "at",
+        &Request::SessionAttach(SessionAttach {
+            session: sid.clone(),
+            after_seq: 0,
+        }),
+    )
+    .await;
+    assert!(res.ok, "attach failed: {res:?}");
+    // The connection streams the live session.
+    let Frame::Event(event) = common_wire::next_frame(&mut keyed, WAIT).await else {
+        panic!("expected an event frame");
+    };
+    assert_eq!(event.sid, sid);
+
+    // A host connection revokes the key and the revoke answers ok.
+    let mut host = host_client(&d.socket).await;
+    let res = request(
+        &mut host,
+        "rv",
+        &Request::KeyRevoke(KeyRevoke {
+            key: minted.key.id.clone(),
+        }),
+    )
+    .await;
+    assert!(res.ok, "key.revoke failed: {res:?}");
+
+    // The tenant's connection is dropped: its stream drains to EOF.
+    while tokio::time::timeout(WAIT, keyed.next())
+        .await
+        .expect("timed out waiting for the tenant close")
+        .is_some()
+    {}
+
+    // The session ends killed, seen from the host.
     let listed = list_sessions(&mut host, "ls").await;
     let row = listed
         .sessions
