@@ -22,6 +22,7 @@ use tokio::net::UnixStream;
 use tokio_util::codec::Framed;
 
 mod loop_cmd;
+mod remotes;
 
 #[cfg(test)]
 #[path = "../tests/common/driver.rs"]
@@ -56,7 +57,12 @@ const USAGE: &str =
        ctx engine status --socket PATH --engine ENGINE [--profile NAME]
        ctx key create --socket PATH (--scopes S1,S2|--admin) [--name NAME] [--profile NAME]
        ctx key list --socket PATH
-       ctx key revoke ID --socket PATH";
+       ctx key revoke ID --socket PATH
+       ctx remote add NAME URL [--key-file PATH]
+       ctx remote list
+       ctx remote remove NAME
+       ctx remote default NAME
+       ctx [-r NAME | --remote NAME] COMMAND ...";
 
 const CONFIG_FILE: &str = "config.toml";
 
@@ -103,7 +109,40 @@ enum Cmd {
         socket: PathBuf,
         key: String,
     },
+    RemoteAdd {
+        name: String,
+        url: String,
+        key_file: Option<PathBuf>,
+    },
+    RemoteList,
+    RemoteRemove {
+        name: String,
+    },
+    RemoteDefault {
+        name: String,
+    },
     Loop(loop_cmd::LoopArgs),
+}
+
+impl Cmd {
+    /// Whether this command manages the remotes file itself, which puts
+    /// it outside remote-target selection.
+    fn manages_remotes(&self) -> bool {
+        matches!(
+            self,
+            Cmd::RemoteAdd { .. }
+                | Cmd::RemoteList
+                | Cmd::RemoteRemove { .. }
+                | Cmd::RemoteDefault { .. }
+        )
+    }
+}
+
+/// One parsed command line: the global remote selection and the
+/// command it applies to.
+struct Invocation {
+    remote: Option<String>,
+    cmd: Cmd,
 }
 
 fn main() -> ExitCode {
@@ -115,8 +154,8 @@ fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let cmd = match parse(&args) {
-        Ok(cmd) => cmd,
+    let invocation = match parse_invocation(&args) {
+        Ok(invocation) => invocation,
         Err(message) => {
             eprintln!("ctx: {message}");
             eprintln!("{USAGE}");
@@ -129,12 +168,41 @@ fn main() -> ExitCode {
             return ExitCode::from(code);
         }
     };
-    match run(cmd) {
+    match run(invocation) {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
             eprintln!("ctx: {}", error_chain(e.as_ref()));
             ExitCode::FAILURE
         }
+    }
+}
+
+fn parse_invocation(args: &[String]) -> Result<Invocation, String> {
+    let (remote, rest) = take_remote_flag(args)?;
+    Ok(Invocation {
+        remote,
+        cmd: parse(rest)?,
+    })
+}
+
+/// Splits off the global `-r`/`--remote` selection, which precedes the
+/// command.
+fn take_remote_flag(args: &[String]) -> Result<(Option<String>, &[String]), String> {
+    let Some((first, rest)) = args.split_first() else {
+        return Ok((None, args));
+    };
+    let (flag, inline) = match first.split_once('=') {
+        Some((flag, value)) => (flag, Some(value)),
+        None => (first.as_str(), None),
+    };
+    if flag != "-r" && flag != "--remote" {
+        return Ok((None, args));
+    }
+    if let Some(value) = inline {
+        Ok((Some(value.to_owned()), rest))
+    } else {
+        let (name, rest) = rest.split_first().ok_or(format!("{flag} needs a name"))?;
+        Ok((Some(name.clone()), rest))
     }
 }
 
@@ -146,6 +214,7 @@ fn parse(args: &[String]) -> Result<Cmd, String> {
         "image" => parse_image(rest),
         "engine" => parse_engine(rest),
         "key" => parse_key(rest),
+        "remote" => parse_remote(rest),
         other => Err(format!("unknown command {other:?}")),
     }
 }
@@ -370,6 +439,43 @@ fn parse_key(args: &[String]) -> Result<Cmd, String> {
     }
 }
 
+fn parse_remote(args: &[String]) -> Result<Cmd, String> {
+    let (sub, rest) = args.split_first().ok_or("remote needs a subcommand")?;
+    let positional = |rest: &[String], what: &str| -> Result<String, String> {
+        match rest.split_first() {
+            Some((name, rest)) if !name.starts_with('-') && rest.is_empty() => Ok(name.clone()),
+            _ => Err(format!("remote {sub} needs exactly one {what}")),
+        }
+    };
+    match sub.as_str() {
+        "add" => {
+            let (name, rest) = rest.split_first().ok_or("remote add needs a name")?;
+            let (url, rest) = rest.split_first().ok_or("remote add needs a url")?;
+            if name.starts_with('-') || url.starts_with('-') {
+                return Err("remote add needs a name and a url".to_owned());
+            }
+            let mut key_file = None;
+            collect_flags(rest, &mut [("--key-file", &mut key_file)])?;
+            Ok(Cmd::RemoteAdd {
+                name: name.clone(),
+                url: url.clone(),
+                key_file: key_file.map(PathBuf::from),
+            })
+        }
+        "list" => {
+            collect_flags(rest, &mut [])?;
+            Ok(Cmd::RemoteList)
+        }
+        "remove" => Ok(Cmd::RemoteRemove {
+            name: positional(rest, "name")?,
+        }),
+        "default" => Ok(Cmd::RemoteDefault {
+            name: positional(rest, "name")?,
+        }),
+        other => Err(format!("unknown remote subcommand {other:?}")),
+    }
+}
+
 fn default_state_dir() -> Result<PathBuf, String> {
     std::env::var_os("HOME")
         .map(|home| PathBuf::from(home).join(".local/state/ctx"))
@@ -400,7 +506,22 @@ fn load_config(
 }
 
 #[tokio::main]
-async fn run(cmd: Cmd) -> Result<u8, Box<dyn std::error::Error>> {
+async fn run(invocation: Invocation) -> Result<u8, Box<dyn std::error::Error>> {
+    let Invocation { remote, cmd } = invocation;
+    // The selection resolves now so a bad name or an unreadable file
+    // fails by name, but no command dials a remote yet.
+    if let Some(name) = remote {
+        if cmd.manages_remotes() {
+            return Err(
+                "ctx remote manages the remotes file and takes no --remote selection".into(),
+            );
+        }
+        let path = remotes::config_path()?;
+        remotes::resolve(Some(&name), &remotes::EnvSelection::from_env(), &path)?;
+        return Err(
+            format!("remote {name:?} selected, but remote transport is not yet supported").into(),
+        );
+    }
     match cmd {
         Cmd::Loop(args) => return loop_cmd::run(args).await,
         Cmd::Serve {
@@ -458,6 +579,29 @@ async fn run(cmd: Cmd) -> Result<u8, Box<dyn std::error::Error>> {
         } => return key_create(&socket, name, scopes, profile).await,
         Cmd::KeyList { socket } => return key_list(&socket).await,
         Cmd::KeyRevoke { socket, key } => return key_revoke(&socket, key).await,
+        Cmd::RemoteAdd {
+            name,
+            url,
+            key_file,
+        } => {
+            let key = read_remote_key(key_file.as_deref(), &name)?;
+            remotes::add(&remotes::config_path()?, &name, &url, &key)?;
+            println!("added {name}");
+        }
+        Cmd::RemoteList => {
+            for row in remotes::list(&remotes::config_path()?)? {
+                let marker = if row.is_default { "*" } else { " " };
+                println!("{marker} {} {} {}", row.name, row.url, row.hint);
+            }
+        }
+        Cmd::RemoteRemove { name } => {
+            remotes::remove(&remotes::config_path()?, &name)?;
+            println!("removed {name}");
+        }
+        Cmd::RemoteDefault { name } => {
+            remotes::set_default(&remotes::config_path()?, &name)?;
+            println!("default {name}");
+        }
         Cmd::ImageStatus {
             tag,
             state_dir,
@@ -633,6 +777,31 @@ async fn key_list(socket: &Path) -> Result<u8, Box<dyn std::error::Error>> {
         println!("{}", serde_json::to_string(&row)?);
     }
     Ok(0)
+}
+
+/// Reads the key for `ctx remote add` from `--key-file` or stdin -
+/// never from argv - prompting on stderr when stdin is a terminal. The
+/// value stays out of every error this can return.
+fn read_remote_key(
+    key_file: Option<&Path>,
+    name: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    use std::io::{BufRead, IsTerminal, Read};
+
+    let raw = if let Some(path) = key_file {
+        std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?
+    } else {
+        let stdin = std::io::stdin();
+        let mut text = String::new();
+        if stdin.is_terminal() {
+            eprint!("key for {name}: ");
+            stdin.lock().read_line(&mut text)?;
+        } else {
+            stdin.lock().read_to_string(&mut text)?;
+        }
+        text
+    };
+    Ok(raw.trim().to_owned())
 }
 
 /// The client mode behind `ctx key revoke`: revokes the key by id.
@@ -817,6 +986,95 @@ mod tests {
             panic!("expected an error");
         };
         assert!(neither.contains("--scopes or --admin"));
+    }
+
+    #[test]
+    fn remote_add_takes_positionals_and_an_optional_key_file() {
+        let cmd = parse(&args(&[
+            "remote",
+            "add",
+            "home",
+            "wss://ctx.example.net/ws",
+        ]))
+        .unwrap();
+        let Cmd::RemoteAdd {
+            name,
+            url,
+            key_file,
+        } = cmd
+        else {
+            panic!("expected a remote add command");
+        };
+        assert_eq!(name, "home");
+        assert_eq!(url, "wss://ctx.example.net/ws");
+        assert_eq!(key_file, None);
+
+        let cmd = parse(&args(&[
+            "remote",
+            "add",
+            "home",
+            "wss://ctx.example.net/ws",
+            "--key-file",
+            "/tmp/key",
+        ]))
+        .unwrap();
+        let Cmd::RemoteAdd { key_file, .. } = cmd else {
+            panic!("expected a remote add command");
+        };
+        assert_eq!(key_file, Some(PathBuf::from("/tmp/key")));
+
+        assert!(parse(&args(&["remote", "add", "home"])).is_err());
+        assert!(parse(&args(&["remote", "add", "--key-file", "x", "y"])).is_err());
+    }
+
+    #[test]
+    fn remote_subcommands_take_exactly_their_arguments() {
+        assert!(matches!(
+            parse(&args(&["remote", "list"])).unwrap(),
+            Cmd::RemoteList
+        ));
+        assert!(parse(&args(&["remote", "list", "extra"])).is_err());
+
+        let Cmd::RemoteRemove { name } = parse(&args(&["remote", "remove", "home"])).unwrap()
+        else {
+            panic!("expected a remote remove command");
+        };
+        assert_eq!(name, "home");
+        assert!(parse(&args(&["remote", "remove"])).is_err());
+        assert!(parse(&args(&["remote", "remove", "a", "b"])).is_err());
+
+        let Cmd::RemoteDefault { name } = parse(&args(&["remote", "default", "home"])).unwrap()
+        else {
+            panic!("expected a remote default command");
+        };
+        assert_eq!(name, "home");
+        assert!(parse(&args(&["remote", "wipe"])).is_err());
+    }
+
+    #[test]
+    fn the_global_remote_flag_precedes_the_command() {
+        for flagged in [
+            args(&["-r", "home", "key", "list", "--socket", "/tmp/ctx.sock"]),
+            args(&[
+                "--remote",
+                "home",
+                "key",
+                "list",
+                "--socket",
+                "/tmp/ctx.sock",
+            ]),
+            args(&["--remote=home", "key", "list", "--socket", "/tmp/ctx.sock"]),
+        ] {
+            let invocation = parse_invocation(&flagged).unwrap();
+            assert_eq!(invocation.remote.as_deref(), Some("home"));
+            assert!(matches!(invocation.cmd, Cmd::KeyList { .. }));
+        }
+
+        let invocation =
+            parse_invocation(&args(&["key", "list", "--socket", "/tmp/ctx.sock"])).unwrap();
+        assert_eq!(invocation.remote, None);
+
+        assert!(parse_invocation(&args(&["-r"])).is_err());
     }
 
     #[test]
