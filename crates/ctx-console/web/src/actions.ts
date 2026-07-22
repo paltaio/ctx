@@ -39,27 +39,80 @@ export function defaultWsUrl(): string {
   return `${proto}://${location.hostname}:7433/ws`;
 }
 
-const WS_URL_KEY = "ctx-console.ws-url";
+// The saved connection. The key field is written only after the
+// server accepted the key in hello; an entry without one only
+// prefills the address.
+interface StoredCreds {
+  v: 1;
+  url: string;
+  key?: string;
+}
 
-// The last server address used, for the connect form's prefill. The
-// address is stored; the key never is.
-export function storedWsUrl(): string {
+function isStoredCreds(c: unknown): c is StoredCreds {
+  return (
+    typeof c === "object" &&
+    c !== null &&
+    "v" in c &&
+    c.v === 1 &&
+    "url" in c &&
+    typeof c.url === "string" &&
+    (!("key" in c) || c.key === undefined || typeof c.key === "string")
+  );
+}
+
+const CREDS_KEY = "ctx-console.creds";
+// earlier builds stored the bare address under this key
+const LEGACY_URL_KEY = "ctx-console.ws-url";
+
+function loadCreds(): StoredCreds | undefined {
   try {
-    return localStorage.getItem(WS_URL_KEY) ?? defaultWsUrl();
+    const raw = localStorage.getItem(CREDS_KEY);
+    if (raw !== null) {
+      const c: unknown = JSON.parse(raw);
+      return isStoredCreds(c) ? { v: 1, url: c.url, key: c.key } : undefined;
+    }
+    const legacy = localStorage.getItem(LEGACY_URL_KEY);
+    return legacy === null ? undefined : { v: 1, url: legacy };
   } catch {
-    return defaultWsUrl();
+    return undefined;
   }
 }
 
-function rememberWsUrl(url: string): void {
+function saveCreds(creds: StoredCreds): void {
   try {
-    localStorage.setItem(WS_URL_KEY, url);
+    localStorage.setItem(CREDS_KEY, JSON.stringify(creds));
+    localStorage.removeItem(LEGACY_URL_KEY);
   } catch {
-    /* the address just won't prefill next time */
+    /* the connection just won't survive a reload */
+  }
+}
+
+// The last server address used, for the connect form's prefill.
+export function storedWsUrl(): string {
+  return loadCreds()?.url ?? defaultWsUrl();
+}
+
+// Whether a saved key would reconnect on the next load.
+export function hasSavedKey(): boolean {
+  return loadCreds()?.key !== undefined;
+}
+
+// Drops the saved address and key; the next load prompts again.
+export function forgetServer(): void {
+  try {
+    localStorage.removeItem(CREDS_KEY);
+    localStorage.removeItem(LEGACY_URL_KEY);
+  } catch {
+    /* nothing readable to drop */
   }
 }
 
 export function boot(): void {
+  const creds = loadCreds();
+  if (creds?.key !== undefined) {
+    connect(creds.url, creds.key);
+    return;
+  }
   patch({ screen: "connect", connectError: undefined });
 }
 
@@ -74,15 +127,15 @@ function onWireEvent(ev: EventFrame): void {
   }
 }
 
-// Dials the daemon's WebSocket listener. The key is handed to the wire
-// client and held in memory for the tab's life; a refresh re-prompts.
+// Dials the daemon's WebSocket listener. The address and key are saved
+// once the server accepts them, so the next load reconnects on its own.
 export function connect(url: string, key: string): void {
   client?.stop();
-  rememberWsUrl(url);
   patch({ screen: "boot", connectError: undefined, wsStatus: "connecting" });
   client = new WireClient(url, key, {
     onEvent: onWireEvent,
     onReady: () => {
+      saveCreds({ v: 1, url, key });
       patch({ wsStatus: "open" });
       void afterHello();
     },
@@ -102,8 +155,15 @@ export function connect(url: string, key: string): void {
           : s,
       );
     },
-    onFail: (failure) => {
+    onFail: (failure, keyRefused) => {
       client = null;
+      // A refused key is dead (revoked or rotated): rewrite the entry
+      // url-only so the next load prompts instead of retrying it. A
+      // transient failure never touches a saved pair that has a key;
+      // with no saved key, the attempted address is saved for the
+      // prefill.
+      const saved = loadCreds();
+      if (keyRefused || saved?.key === undefined) saveCreds({ v: 1, url });
       patch({ screen: "connect", connectError: failure, wsStatus: "idle" });
     },
   });

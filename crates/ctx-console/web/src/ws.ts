@@ -6,7 +6,7 @@ interface Handlers {
   onDown: () => void;
   // the client has stopped for good: the key was refused, or the server
   // was never reachable
-  onFail: (message: string) => void;
+  onFail: (message: string, keyRefused: boolean) => void;
 }
 
 interface Pending {
@@ -23,8 +23,7 @@ export class WireClient {
   private everReady = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
 
-  // the key lives here for the tab's life and nowhere else: it rides
-  // only the hello frame, never a URL or browser storage
+  // the key rides only the hello frame, never a URL
   constructor(
     private url: string,
     private key: string,
@@ -58,9 +57,9 @@ export class WireClient {
     return promise;
   }
 
-  private fail(message: string): void {
+  private fail(message: string, keyRefused = false): void {
     this.stop();
-    this.handlers.onFail(message);
+    this.handlers.onFail(message, keyRefused);
   }
 
   private open(): void {
@@ -83,7 +82,7 @@ export class WireClient {
         },
         (err: unknown) => {
           if (err instanceof Error && err.message.startsWith("denied")) {
-            this.fail("The server refused the key.");
+            this.fail("The server refused the key.", true);
           } else {
             ws.close();
           }

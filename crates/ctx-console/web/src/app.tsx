@@ -1,5 +1,5 @@
 import { useState } from "preact/hooks";
-import { connect, storedWsUrl } from "./actions";
+import { connect, defaultWsUrl, forgetServer, hasSavedKey, storedWsUrl } from "./actions";
 import { useAppState } from "./store";
 import type { AppState } from "./store";
 import { Spinner, Wordmark } from "./ui/bits";
@@ -8,16 +8,22 @@ import { SessionScreen } from "./ui/session";
 import { SessionsScreen } from "./ui/sessions";
 import { SetupScreen } from "./ui/setup";
 
-// Prompts for the daemon address and an API key. The key is handed
-// straight to the wire client and kept in memory for the tab's life; a
-// refresh lands back here.
+// Prompts for the daemon address and an API key. Once the server
+// accepts the key, the pair is saved and the next load reconnects
+// without landing here.
 function ConnectScreen({ error }: { error?: string }) {
   const [url, setUrl] = useState(storedWsUrl());
   const [key, setKey] = useState("");
+  const [saved, setSaved] = useState(hasSavedKey());
   const submit = (e: Event) => {
     e.preventDefault();
     if (!url.trim() || !key.trim()) return;
     connect(url.trim(), key.trim());
+  };
+  const forget = () => {
+    forgetServer();
+    setSaved(false);
+    setUrl(defaultWsUrl());
   };
   return (
     <div class="center-wrap">
@@ -59,6 +65,11 @@ function ConnectScreen({ error }: { error?: string }) {
             Connect
           </button>
         </form>
+        {saved && (
+          <button class="btn btn-ghost btn-wide" type="button" onClick={forget}>
+            Forget this server
+          </button>
+        )}
       </div>
     </div>
   );
