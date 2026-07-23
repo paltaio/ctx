@@ -31,7 +31,7 @@ use ctx_wire::wire::ErrorCode;
 
 /// The built-in claude binary pin, bumped with ctx releases;
 /// `[engines.claude] version` overrides it.
-pub const CLAUDE_PIN: &str = "2.1.207";
+pub const CLAUDE_PIN: &str = "2.1.218";
 
 /// The built-in codex binary pin, bumped with ctx releases;
 /// `[engines.codex] version` overrides it.
