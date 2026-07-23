@@ -1028,3 +1028,63 @@ async fn driving_a_codex_opened_child_node_fails_observe_only() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_re_driven_codex_child_reopens_a_fresh_node() {
+    let rig = app_rig(&[codex_fixture("native-child-multiturn.jsonl")]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("re-drive"))
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let first = started(&events, "a2");
+    assert_eq!(first.source, AgentSource::Native);
+    assert_eq!(first.parent_id.as_deref(), Some("a1"));
+    assert_eq!(
+        first.name.as_deref(),
+        Some("reply with the single word red")
+    );
+    assert_eq!(first.model.as_deref(), Some("gpt-5.4-mini"));
+    let first_done = finished(&events, "a2");
+    assert_eq!(first_done.status, AgentStatus::Completed);
+    assert_eq!(first_done.message.as_deref(), Some("red"));
+
+    // The re-driven turn opens a fresh node under a fresh agent id;
+    // the first node's id never comes back.
+    let second = started(&events, "a3");
+    assert_eq!(second.source, AgentSource::Native);
+    assert_eq!(second.parent_id.as_deref(), Some("a1"));
+    assert_eq!(second.name, None);
+    assert_eq!(second.model, None);
+    let second_done = finished(&events, "a3");
+    assert_eq!(second_done.status, AgentStatus::Completed);
+    assert_eq!(second_done.message.as_deref(), Some("blue"));
+
+    let closed = events
+        .iter()
+        .position(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == "a2"))
+        .unwrap();
+    let reopened = events
+        .iter()
+        .position(|e| matches!(e, Event::AgentStarted(s) if s.agent_id == "a3"))
+        .unwrap();
+    assert!(closed < reopened, "the fresh node opens after the close");
+    assert!(
+        !events[closed + 1..]
+            .iter()
+            .any(|e| e.to_data().unwrap().to_string().contains("\"a2\"")),
+        "no event references the closed node's id after its finish"
+    );
+
+    // The second turn's spend attributes to the fresh node.
+    assert!(
+        events.iter().any(|e| matches!(e, Event::TaskUpdate(u)
+            if u.agent_id == "a3"
+                && u.usage == Some(TaskUsage { tokens: 21411, tool_uses: 0, duration_ms: 0 }))),
+        "no node-attributed spend update for the re-driven turn: {events:#?}"
+    );
+
+    assert_eq!(finished(&events, "a1").status, AgentStatus::Completed);
+}

@@ -2644,3 +2644,236 @@ fn a_cold_child_turn_started_opens_the_node_defensively() {
         "a child's turn/completed never ends the watched turn"
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one captured stream drives the whole re-drive sequence"
+)]
+fn a_send_input_re_drive_reopens_a_fresh_child_node() {
+    const CHILD: &str = "019f90eb-c3f2-7510-aad1-e8c422ed22cc";
+    const TURN_1: &str = "019f90eb-c410-7f11-908d-134941c75019";
+    const TURN_2: &str = "019f90eb-d59f-7371-97f8-64414ae0450a";
+    let run = drive_fixture("native-child-multiturn.jsonl");
+
+    assert_eq!(
+        run.fed, run.total,
+        "neither child turn/completed may end the watched turn"
+    );
+    assert!(
+        !run.events.iter().any(
+            |e| matches!(e, Event::Log(l) if l.message.contains("unrecognized engine output"))
+        ),
+        "no fixture line degrades"
+    );
+
+    // One full open/close cycle per child turn, all under the child
+    // thread's key: the close hands the key back, so the second open
+    // yields a fresh node.
+    let [
+        NativeOp::Open {
+            key: open1,
+            name: name1,
+            model: model1,
+            ..
+        },
+        NativeOp::Update {
+            update: started1, ..
+        },
+        NativeOp::Update { update: reply1, .. },
+        NativeOp::Update { update: spend1, .. },
+        NativeOp::Update {
+            update: finished1, ..
+        },
+        NativeOp::Close {
+            key: close1,
+            end: end1,
+        },
+        NativeOp::Open {
+            key: open2,
+            parent: parent2,
+            name: name2,
+            model: model2,
+            phase_index: phase2,
+            phase_title: title2,
+            transcript: transcript2,
+        },
+        NativeOp::Update {
+            update: started2, ..
+        },
+        NativeOp::Update { update: reply2, .. },
+        NativeOp::Update { update: spend2, .. },
+        NativeOp::Update {
+            update: finished2, ..
+        },
+        NativeOp::Close {
+            key: close2,
+            end: end2,
+        },
+    ] = run.ops.as_slice()
+    else {
+        panic!("unexpected ops: {:#?}", run.ops);
+    };
+    for key in [open1, close1, open2, close2] {
+        assert_eq!(key, CHILD, "both cycles key by the child thread id");
+    }
+    assert_eq!(name1.as_deref(), Some("reply with the single word red"));
+    assert_eq!(model1.as_deref(), Some("gpt-5.4-mini"));
+    assert_eq!(started1.phase, TaskPhase::Started);
+    assert_eq!(started1.status.as_deref(), Some("pendingInit"));
+    assert_eq!(reply1.summary.as_deref(), Some("red"));
+    assert_eq!(spend1.usage.as_ref().map(|u| u.tokens), Some(10698));
+    assert_eq!(finished1.phase, TaskPhase::Finished);
+    assert_eq!(
+        end1,
+        &NativeEnd::Completed {
+            message: Some("red".to_owned())
+        }
+    );
+
+    // The reopened node is a defensive open: the re-drive carries no
+    // spawn prompt or model on the child stream.
+    assert_eq!(
+        (name2, model2, parent2, transcript2),
+        (&None, &None, &None, &None)
+    );
+    assert_eq!((*phase2, title2.as_deref()), (None, None));
+    assert_eq!(started2.phase, TaskPhase::Started);
+    assert_eq!(started2.call_id, None);
+    assert_eq!(started2.status, None);
+    assert_eq!(started2.description, None);
+    assert_eq!(reply2.summary.as_deref(), Some("blue"));
+    assert_eq!(spend2.usage.as_ref().map(|u| u.tokens), Some(21411));
+    assert_eq!(finished2.status.as_deref(), Some("completed"));
+    assert_eq!(
+        end2,
+        &NativeEnd::Completed {
+            message: Some("blue".to_owned())
+        }
+    );
+
+    // The collaboration items map to tool events on the watched
+    // thread; sendInput rides the same path as spawn and wait.
+    let tools: Vec<(&str, &str)> = run
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolStarted(t) => Some((t.tool.as_str(), t.call_id.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tools,
+        vec![
+            ("spawn_agent", "call_pDjntkbLn7qOEXYv5nGyTvYb"),
+            ("wait", "call_oEgtF8sI0KpehuG1S30Aqbkc"),
+            ("send_input", "call_dIeqYBduo4IaGLpgp05ruwaM"),
+            ("wait", "call_2IwHc4QxwjhsXkg7m4ZrmR91"),
+        ]
+    );
+    // The sendInput completion echoes the child's pre-send state: the
+    // stale "red" reaches the tool result, and the op list above shows
+    // it closed and reopened nothing.
+    let send_input = run
+        .events
+        .iter()
+        .find_map(|e| match e {
+            Event::ToolFinished(t) if t.call_id == "call_dIeqYBduo4IaGLpgp05ruwaM" => {
+                t.result.as_ref()
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(send_input["agents_states"][CHILD]["message"], "red");
+
+    // The gauge keys the main thread alone across both child turns.
+    assert_eq!(run.gauge, vec![10717, 25697, 40771, 56011, 71339, 86722]);
+
+    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(run.outcome.final_text.as_deref(), Some("done"));
+    assert_eq!(
+        run.outcome.engine_session.as_deref(),
+        Some("019f90eb-99f2-7ea2-b708-8c38dcc14828")
+    );
+    let usage = run.outcome.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (15378, 5));
+
+    // The current-turn-id tracking, replayed line by line: each child
+    // turn/started sets it, each matching turn/completed clears it.
+    let watched = TurnSpec {
+        watched: true,
+        ..spec(None)
+    };
+    let mut parser = CodexAppServerParser::new(&watched);
+    let text = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/codex/native-child-multiturn.jsonl"),
+    )
+    .unwrap();
+    let mut turns: Vec<Option<String>> = Vec::new();
+    for line in text.lines() {
+        parser.feed_line(line);
+        let now = parser.child_turn(CHILD).map(str::to_owned);
+        if turns.last() != Some(&now) {
+            turns.push(now);
+        }
+        if parser.turn_over() {
+            break;
+        }
+    }
+    assert_eq!(
+        turns,
+        vec![
+            None,
+            Some(TURN_1.to_owned()),
+            None,
+            Some(TURN_2.to_owned()),
+            None,
+        ]
+    );
+}
+
+#[test]
+fn a_send_input_echo_never_closes_the_running_node_but_a_wait_echo_does() {
+    let mut parser = started_drive();
+    parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"collabAgentToolCall","id":"call_s1","tool":"spawnAgent","status":"completed","senderThreadId":"th-1","receiverThreadIds":["ch-9"],"prompt":"count to three","model":"gpt-5.4-mini","reasoningEffort":"low","agentsStates":{"ch-9":{"status":"pendingInit","message":null}}},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"turn/started","params":{"threadId":"ch-9","turn":{"id":"ct-2","status":"inProgress"}}}"#,
+    );
+    parser.take_native_ops();
+    assert_eq!(parser.child_turn("ch-9"), Some("ct-2"));
+
+    // The sendInput echo carries the child's pre-send snapshot; the
+    // node stays open and its in-flight turn id stands.
+    let events = parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"collabAgentToolCall","id":"call_s2","tool":"sendInput","status":"completed","senderThreadId":"th-1","receiverThreadIds":["ch-9"],"prompt":"now count to four","model":null,"reasoningEffort":null,"agentsStates":{"ch-9":{"status":"completed","message":"three"}}},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    assert!(
+        matches!(&events[..], [Event::ToolStarted(t), Event::ToolFinished(_)]
+            if t.tool == "send_input"),
+        "the sendInput item still maps to tool events, got {events:?}"
+    );
+    assert!(
+        parser.take_native_ops().is_empty(),
+        "a sendInput echo must not touch the node"
+    );
+    assert_eq!(parser.child_turn("ch-9"), Some("ct-2"));
+
+    // A wait echo remains the missed-terminal close.
+    parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"collabAgentToolCall","id":"call_s3","tool":"wait","status":"completed","senderThreadId":"th-1","receiverThreadIds":["ch-9"],"prompt":null,"model":null,"reasoningEffort":null,"agentsStates":{"ch-9":{"status":"completed","message":"four"}}},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    let ops = parser.take_native_ops();
+    assert!(
+        matches!(
+            ops.last(),
+            Some(NativeOp::Close {
+                end: NativeEnd::Completed { message: Some(m) },
+                ..
+            }) if m == "four"
+        ),
+        "unexpected ops: {ops:#?}"
+    );
+}

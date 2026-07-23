@@ -1739,10 +1739,14 @@ pub struct CodexAppServerParser {
 /// One observed collaboration child thread.
 #[derive(Debug, Default)]
 struct ChildThread {
-    /// The node closed; later frames for the thread are bookkeeping.
+    /// The node closed; later frames for the thread are bookkeeping,
+    /// except a fresh `turn/started`, which resets the entry.
     closed: bool,
     /// The child's latest completed agent message, carried on its close.
     final_text: Option<String>,
+    /// The child's in-flight turn id: set by its `turn/started`
+    /// (`params.turn.id`), cleared by the matching `turn/completed`.
+    turn: Option<String>,
 }
 
 impl CodexAppServerParser {
@@ -2077,9 +2081,22 @@ impl CodexAppServerParser {
         match method {
             // A spawned child emits no thread/started; its turn/started
             // arriving cold covers an announcement item the stream never
-            // carried.
+            // carried. On a closed entry it is a send_input re-drive:
+            // the entry resets and a fresh node opens, so the old node
+            // is never reattached. No spawn prompt exists for the
+            // re-driven turn; the fresh node opens bare.
             "turn/started" => {
+                if self.children.get(thread).is_some_and(|c| c.closed) {
+                    self.children.remove(thread);
+                }
                 self.open_child(thread, None, None, None, None);
+                if let Some(child) = self.children.get_mut(thread) {
+                    child.turn = params
+                        .and_then(|p| p.get("turn"))
+                        .and_then(|t| t.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                }
             }
             "item/completed" => {
                 let text = params
@@ -2145,6 +2162,14 @@ impl CodexAppServerParser {
     /// completed carrying the child's final message; any other status
     /// closes it failed with the engine's status string.
     fn on_child_turn_completed(&mut self, thread: &str, params: Option<&Map<String, Value>>) {
+        let turn = params.and_then(|p| p.get("turn"));
+        let turn_id = turn.and_then(|t| t.get("id")).and_then(Value::as_str);
+        if let Some(child) = self.children.get_mut(thread)
+            && turn_id.is_some()
+            && child.turn.as_deref() == turn_id
+        {
+            child.turn = None;
+        }
         if self.children.get(thread).is_none_or(|c| c.closed) {
             return;
         }
@@ -2152,7 +2177,6 @@ impl CodexAppServerParser {
             .children
             .get_mut(thread)
             .and_then(|c| c.final_text.take());
-        let turn = params.and_then(|p| p.get("turn"));
         let status = turn
             .and_then(|t| t.get("status"))
             .and_then(Value::as_str)
@@ -2211,8 +2235,13 @@ impl CodexAppServerParser {
         // States echoed for already-tracked children: a terminal state
         // closes a node whose own turn end was missed - the wait item
         // echoes the child's final reply - and any other rides a
-        // node-attributed status update.
-        if let Some(states) = states {
+        // node-attributed status update. A sendInput item is exempt:
+        // it completes before the re-driven turn starts, so its echo
+        // is the child's pre-send snapshot, never a receipt, and must
+        // not close a running node.
+        if let Some(states) = states
+            && tool != "sendInput"
+        {
             for (thread, entry) in states {
                 if opened.contains(&thread.as_str())
                     || self.children.get(thread).is_none_or(|c| c.closed)
@@ -2306,6 +2335,13 @@ impl CodexAppServerParser {
             key: thread.to_owned(),
             update,
         });
+    }
+
+    /// The named child thread's in-flight turn id: set by its
+    /// `turn/started`, cleared by the matching `turn/completed`. A
+    /// `turn/steer` at the child requires it as `expectedTurnId`.
+    pub fn child_turn(&self, thread: &str) -> Option<&str> {
+        self.children.get(thread).and_then(|c| c.turn.as_deref())
     }
 
     /// Marks a child closed and pushes its finished update and close.
