@@ -204,7 +204,7 @@ fn authored_config(rig: &Rig, sid: &str) -> String {
 /// `base_url` under `env_key`.
 fn provider_config(env_key: &str, base_url: &str) -> String {
     format!(
-        "web_search = \"cached\"\nfeatures.multi_agent = false\n\
+        "web_search = \"cached\"\n\
          model_provider = \"ctx\"\n\
          \n\
          [model_providers.ctx]\n\

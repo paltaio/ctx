@@ -7,12 +7,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use ctx::harness::HarnessConfig;
 use ctx::server::EventHub;
 use ctx::session::{LocalProcessRunner, ManagerConfig, SessionError, SessionManager};
 use ctx::store::{AgentMeta, FsStore, NativeMeta, SessionMeta, Store};
 use ctx::wire::{
     AgentFinished, AgentSource, AgentStarted, AgentStatus, Caps, EngineDeathPolicy, Event,
-    Policies, SessionState,
+    Policies, SessionState, TaskUsage,
 };
 use serde_json::{Value, json};
 
@@ -24,8 +25,8 @@ mod common_fake;
 mod common_helper;
 
 use common_fake::{
-    EXIT_OK, Rig, create_spec, final_line, lines, long_turn, rig, sleep_line, spawn_spec,
-    wait_state, wait_until,
+    EXIT_OK, Rig, ScriptEngine, create_spec, final_line, lines, long_turn, rig, rig_with,
+    sleep_line, spawn_spec, wait_state, wait_until,
 };
 use common_helper::{call, request};
 
@@ -868,4 +869,162 @@ async fn helper_ops_against_a_native_node_fail_observe_only() {
     )
     .await;
     expect_observe_only(&response);
+}
+
+// Codex-opened child nodes: the real app-server drive replayed through
+// the fake CLI, proving the engine-agnostic native machinery covers
+// codex's collaboration children end to end.
+
+/// A rig whose watched turns run the real codex app-server drive over
+/// the given scripts.
+fn app_rig(scripts: &[String]) -> Rig {
+    rig_with(
+        ScriptEngine::app_server(scripts),
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    )
+}
+
+/// The contents of a captured codex app-server stream, replayed as a
+/// fake engine script.
+fn codex_fixture(name: &str) -> String {
+    std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/codex")
+            .join(name),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_codex_child_thread_maps_to_a_native_node_end_to_end() {
+    let rig = app_rig(&[codex_fixture("native-child.jsonl")]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("collab"))
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let node = started(&events, "a2");
+    assert_eq!(node.source, AgentSource::Native);
+    assert_eq!(node.parent_id.as_deref(), Some("a1"));
+    assert_eq!(node.depth, 1);
+    assert_eq!(
+        node.name.as_deref(),
+        Some("Reply with the single word: pong")
+    );
+    assert_eq!(node.model.as_deref(), Some("gpt-5.4-mini"));
+
+    let done = finished(&events, "a2");
+    assert_eq!(done.status, AgentStatus::Completed);
+    assert_eq!(done.message.as_deref(), Some("pong"));
+    assert_eq!(finished(&events, "a1").status, AgentStatus::Completed);
+
+    // The child's spend rides node-attributed task updates, visible but
+    // outside the session's usage accounting.
+    assert!(
+        events.iter().any(|e| matches!(e, Event::TaskUpdate(u)
+            if u.agent_id == "a2"
+                && u.usage == Some(TaskUsage { tokens: 10719, tool_uses: 0, duration_ms: 0 }))),
+        "no node-attributed spend update: {events:#?}"
+    );
+
+    // The occupancy gauge keys the main thread's tokenUsage alone.
+    let tokens: Vec<u64> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ContextUsage(u) if u.agent_id == "a1" => Some(u.tokens),
+            _ => None,
+        })
+        .collect();
+    assert!(!tokens.is_empty(), "the runtime window feeds the gauge");
+    assert!(
+        !tokens.contains(&10719),
+        "a child snapshot reached the gauge: {tokens:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_codex_child_open_at_parent_turn_end_orphans() {
+    let rig = app_rig(&[codex_fixture("native-child-orphan.jsonl")]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("spawn and bail"))
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let node = started(&events, "a2");
+    assert_eq!(node.source, AgentSource::Native);
+    assert_eq!(
+        node.name.as_deref(),
+        Some("Reply with the single word: done.")
+    );
+    assert_eq!(
+        finished(&events, "a2").status,
+        AgentStatus::Orphaned,
+        "a child still open when the parent turn ends closes orphaned"
+    );
+    assert_eq!(finished(&events, "a1").status, AgentStatus::Completed);
+}
+
+#[tokio::test]
+async fn driving_a_codex_opened_child_node_fails_observe_only() {
+    let rig = app_rig(&[lines(&[
+        r#"{"id":1,"result":{"userAgent":"codex"}}"#.to_owned(),
+        r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#.to_owned(),
+        r#"{"id":3,"result":{"turn":{"id":"tu-1","status":"inProgress"}}}"#.to_owned(),
+        r#"{"method":"item/completed","params":{"item":{"type":"collabAgentToolCall","id":"call_1","tool":"spawnAgent","status":"completed","senderThreadId":"th-1","receiverThreadIds":["ch-1"],"prompt":"Reply with the single word: pong","model":"gpt-5.4-mini","reasoningEffort":"low","agentsStates":{"ch-1":{"status":"pendingInit","message":null}}},"threadId":"th-1","turnId":"tu-1"}}"#.to_owned(),
+        sleep_line(5000),
+        EXIT_OK.to_owned(),
+    ])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("hands off"))
+        .await
+        .unwrap();
+    wait_started(&rig, &sid, "a2").await;
+
+    let err = rig
+        .manager
+        .send(&sid, Some("a2"), "hello", None, None, None, true)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SessionError::ObserveOnly { .. }),
+        "got {err:?}"
+    );
+    let err = rig
+        .manager
+        .run(
+            &sid,
+            Some("a2"),
+            vec!["hello".to_owned()],
+            None,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SessionError::ObserveOnly { .. }),
+        "got {err:?}"
+    );
+    let err = rig.manager.interrupt(&sid, Some("a2")).await.unwrap_err();
+    assert!(
+        matches!(err, SessionError::ObserveOnly { .. }),
+        "got {err:?}"
+    );
+
+    // Cutting the reporting turn orphans the open node.
+    rig.manager.interrupt(&sid, None).await.unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events.iter().any(|e| {
+            matches!(e, Event::AgentFinished(f)
+                if f.agent_id == "a2" && f.status == AgentStatus::Orphaned)
+        })
+    })
+    .await;
 }

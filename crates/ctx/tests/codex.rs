@@ -16,12 +16,12 @@ use ctx::engine::codex::{
 };
 use ctx::engine::{
     AccountInfo, AuthStatus, Engine, EngineError, ExecSpec, LoginCtx, LoginInputs, LoginSink,
-    ProfileAuth, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
+    NativeEnd, NativeOp, ProfileAuth, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
 };
 use ctx::kits::{KitManifest, McpServer, McpTransport, ResolvedKit};
 use ctx::profiles::ProfileKind;
 use ctx::sandbox::SandboxDriver;
-use ctx::wire::Event;
+use ctx::wire::{Event, TaskPhase, TaskUsage};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -74,8 +74,6 @@ fn a_first_turn_builds_the_headless_exec() {
         "--dangerously-bypass-approvals-and-sandbox",
         "--model",
         "gpt-5.1-codex",
-        "-c",
-        "features.multi_agent=false",
         "-",
     ];
     assert_eq!(argv, expected.map(str::to_owned).to_vec());
@@ -136,8 +134,6 @@ fn a_resume_turn_resumes_the_stored_thread_without_cd() {
         "--model",
         "gpt-5.1-codex",
         "-c",
-        "features.multi_agent=false",
-        "-c",
         "model_reasoning_effort=\"high\"",
         "-",
     ];
@@ -154,12 +150,8 @@ fn the_effort_override_appears_only_when_set() {
     let argv = sandbox_exec(engine.turn_command(&spec(None))).argv;
     assert_eq!(
         flag_value(&argv, "-c"),
-        Some("features.multi_agent=false"),
-        "the multi-agent pin is the only -c override when effort is unset"
-    );
-    assert!(
-        !argv.iter().any(|a| a.starts_with("model_reasoning_effort")),
-        "the effort override is absent when unset"
+        None,
+        "no -c override rides the argv when effort is unset"
     );
 
     let turn = TurnSpec {
@@ -248,10 +240,7 @@ fn session_files_pin_settings_and_carry_the_prologue() {
         panic!("expected config.toml and AGENTS.md, got {files:?}");
     };
     assert_eq!(config.name, "config.toml");
-    assert_eq!(
-        config.content,
-        "web_search = \"cached\"\nfeatures.multi_agent = false\n"
-    );
+    assert_eq!(config.content, "web_search = \"cached\"\n");
     assert_eq!(agents.name, "AGENTS.md");
     assert_eq!(agents.content, "harness instructions\nwith lines");
 }
@@ -309,7 +298,7 @@ fn kit_mcp_servers_author_native_stdio_and_http_tables() {
     };
     assert_eq!(
         config.content,
-        "web_search = \"cached\"\nfeatures.multi_agent = false\n\
+        "web_search = \"cached\"\n\
          \n\
          [mcp_servers.context7]\n\
          command = \"npx\"\n\
@@ -337,10 +326,7 @@ fn a_kit_without_mcp_servers_authors_the_pinned_config_alone() {
     let [config] = files.as_slice() else {
         panic!("expected only config.toml, got {files:?}");
     };
-    assert_eq!(
-        config.content,
-        "web_search = \"cached\"\nfeatures.multi_agent = false\n"
-    );
+    assert_eq!(config.content, "web_search = \"cached\"\n");
 }
 
 #[test]
@@ -376,7 +362,7 @@ fn config_for(auth: &ProfileAuth) -> String {
 /// `base_url` under `env_key`.
 fn provider_config(env_key: &str, base_url: &str) -> String {
     format!(
-        "web_search = \"cached\"\nfeatures.multi_agent = false\n\
+        "web_search = \"cached\"\n\
          model_provider = \"ctx\"\n\
          \n\
          [model_providers.ctx]\n\
@@ -459,10 +445,7 @@ fn an_oauth_profile_authors_no_provider_entry_even_with_a_base_url() {
             ),
         ]),
     };
-    assert_eq!(
-        config_for(&auth),
-        "web_search = \"cached\"\nfeatures.multi_agent = false\n"
-    );
+    assert_eq!(config_for(&auth), "web_search = \"cached\"\n");
 }
 
 #[test]
@@ -2361,4 +2344,303 @@ fn a_refused_interrupt_still_ends_the_turn_interrupted() {
     );
     assert!(parser.turn_over(), "the backstop's decision stands");
     assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Interrupted));
+}
+
+// Collaboration child threads observed as native nodes.
+
+/// What one watched-drive fixture replay yields.
+struct DrivenFixture {
+    events: Vec<Event>,
+    ops: Vec<NativeOp>,
+    /// Every distinct occupancy value, sampled after each fed line.
+    gauge: Vec<u64>,
+    /// Lines fed before the parser reported the turn over.
+    fed: usize,
+    /// Lines in the fixture.
+    total: usize,
+    outcome: TurnOutcome,
+}
+
+/// Replays an app-server fixture through the watched drive as the turn
+/// driver does: ops drained after every line, the feed stopping once
+/// the parser reports the turn over.
+fn drive_fixture(name: &str) -> DrivenFixture {
+    let watched = TurnSpec {
+        watched: true,
+        ..spec(None)
+    };
+    let mut parser = CodexAppServerParser::new(&watched);
+    let text = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/codex")
+            .join(name),
+    )
+    .unwrap();
+    let mut events = Vec::new();
+    let mut ops = Vec::new();
+    let mut gauge = Vec::new();
+    let mut fed = 0;
+    for line in text.lines() {
+        events.extend(parser.feed_line(line));
+        ops.extend(parser.take_native_ops());
+        if let Some(tokens) = parser.occupancy()
+            && gauge.last() != Some(&tokens)
+        {
+            gauge.push(tokens);
+        }
+        fed += 1;
+        if parser.turn_over() {
+            break;
+        }
+    }
+    DrivenFixture {
+        events,
+        ops,
+        gauge,
+        fed,
+        total: text.lines().count(),
+        outcome: Box::new(parser).finish(),
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one captured stream drives the whole derivation sequence"
+)]
+fn a_spawned_child_thread_derives_a_native_node() {
+    const CHILD: &str = "019f9021-9004-70f1-a625-4783964f0123";
+    let run = drive_fixture("native-child.jsonl");
+
+    assert_eq!(
+        run.fed, run.total,
+        "the child's turn/completed must not end the watched turn"
+    );
+    assert!(
+        !run.events.iter().any(
+            |e| matches!(e, Event::Log(l) if l.message.contains("unrecognized engine output"))
+        ),
+        "no fixture line degrades"
+    );
+
+    let [
+        NativeOp::Open {
+            key,
+            parent,
+            name,
+            model,
+            phase_index,
+            phase_title,
+            transcript,
+        },
+        NativeOp::Update {
+            key: k1,
+            update: started,
+        },
+        NativeOp::Update {
+            key: k2,
+            update: reply,
+        },
+        NativeOp::Update {
+            key: k3,
+            update: spend,
+        },
+        NativeOp::Update {
+            key: k4,
+            update: finished,
+        },
+        NativeOp::Close { key: k5, end },
+    ] = run.ops.as_slice()
+    else {
+        panic!("unexpected ops: {:#?}", run.ops);
+    };
+    assert_eq!(key, CHILD, "the node is keyed by the child thread id");
+    assert_eq!(parent, &None);
+    assert_eq!(name.as_deref(), Some("Reply with the single word: pong"));
+    assert_eq!(model.as_deref(), Some("gpt-5.4-mini"));
+    assert_eq!((*phase_index, phase_title.as_deref()), (None, None));
+    assert_eq!(
+        transcript, &None,
+        "no per-child transcript source exists; the node stays at the lifecycle floor"
+    );
+    for k in [k1, k2, k3, k4, k5] {
+        assert_eq!(k, CHILD);
+    }
+    assert_eq!(started.phase, TaskPhase::Started);
+    assert_eq!(started.task_id, CHILD);
+    assert_eq!(
+        started.call_id.as_deref(),
+        Some("call_GQXiroBH0xSmRcJSEJCWe0pr"),
+        "the started update links to the spawning collab item"
+    );
+    assert_eq!(started.status.as_deref(), Some("pendingInit"));
+    assert_eq!(
+        started.description.as_deref(),
+        Some("Reply with the single word: pong")
+    );
+    assert!(
+        started.agent_id.is_empty(),
+        "the session layer stamps the node's id"
+    );
+    assert_eq!(reply.phase, TaskPhase::Updated);
+    assert_eq!(reply.summary.as_deref(), Some("pong"));
+    assert_eq!(spend.phase, TaskPhase::Updated);
+    assert_eq!(
+        spend.usage,
+        Some(TaskUsage {
+            tokens: 10719,
+            tool_uses: 0,
+            duration_ms: 0,
+        }),
+        "child spend rides the node-attributed update, visible but uncounted"
+    );
+    assert_eq!(finished.phase, TaskPhase::Finished);
+    assert_eq!(finished.status.as_deref(), Some("completed"));
+    assert_eq!(
+        end,
+        &NativeEnd::Completed {
+            message: Some("pong".to_owned())
+        }
+    );
+
+    // The gauge keys the main thread alone: the child's 10719-token
+    // snapshot never lands on it.
+    assert_eq!(run.gauge, vec![10673, 25406, 40230, 55154]);
+
+    // The spawn and wait calls map to tool events on the watched
+    // thread; the child's conversation stays off its typed stream.
+    let tools: Vec<(&str, &str)> = run
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolStarted(t) => Some((t.tool.as_str(), t.call_id.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tools,
+        vec![
+            ("spawn_agent", "call_GQXiroBH0xSmRcJSEJCWe0pr"),
+            ("wait", "call_HxFFhQ19WHgViVVsZU229Qac"),
+        ]
+    );
+    let finished_tools: Vec<&serde_json::Value> = run
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolFinished(t) => t.result.as_ref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finished_tools.len(), 2);
+    assert_eq!(finished_tools[0]["receiver_thread_ids"][0], CHILD);
+    assert_eq!(
+        finished_tools[1]["agents_states"][CHILD]["message"], "pong",
+        "the wait item echoes the child's final reply"
+    );
+    assert!(
+        !run.events
+            .iter()
+            .any(|e| matches!(e, Event::AgentText(t) if t.text == "pong")),
+        "child text must not leak into the watched turn's stream"
+    );
+
+    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(run.outcome.final_text.as_deref(), Some("done"));
+    assert_eq!(
+        run.outcome.engine_session.as_deref(),
+        Some("019f9021-6fa0-7f03-8c5c-b6aa94ef0752")
+    );
+    let usage = run.outcome.usage.unwrap();
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens),
+        (14919, 5),
+        "the turn's usage is the main thread's last request, never the child's"
+    );
+}
+
+#[test]
+fn a_child_still_open_at_the_parent_turn_end_gets_no_engine_close() {
+    const CHILD: &str = "019f9023-520a-76b1-a988-33d8330b535b";
+    let run = drive_fixture("native-child-orphan.jsonl");
+
+    // The parent's turn/completed ends the feed while the child still
+    // runs, as the turn driver does; the session layer orphans the open
+    // node at turn end.
+    assert!(
+        run.fed < run.total,
+        "the parent's terminal signal ends the feed"
+    );
+    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(run.outcome.final_text.as_deref(), Some("spawned"));
+
+    let [
+        NativeOp::Open { key, name, .. },
+        NativeOp::Update {
+            update: started, ..
+        },
+    ] = run.ops.as_slice()
+    else {
+        panic!("unexpected ops: {:#?}", run.ops);
+    };
+    assert_eq!(key, CHILD);
+    assert_eq!(name.as_deref(), Some("Reply with the single word: done."));
+    assert_eq!(started.status.as_deref(), Some("pendingInit"));
+
+    assert_eq!(run.gauge, vec![10679, 23202, 35775]);
+}
+
+#[test]
+fn a_cold_child_turn_started_opens_the_node_defensively() {
+    let mut parser = started_drive();
+    assert!(
+        parser
+            .feed_line(
+                r#"{"method":"turn/started","params":{"threadId":"ch-9","turn":{"id":"ct-1","status":"inProgress"}}}"#,
+            )
+            .is_empty()
+    );
+    let ops = parser.take_native_ops();
+    let [
+        NativeOp::Open {
+            key,
+            name,
+            model,
+            transcript,
+            ..
+        },
+        NativeOp::Update { update, .. },
+    ] = ops.as_slice()
+    else {
+        panic!("unexpected ops: {ops:#?}");
+    };
+    assert_eq!(key, "ch-9");
+    assert_eq!((name, model, transcript), (&None, &None, &None));
+    assert_eq!(update.phase, TaskPhase::Started);
+
+    // The child's turn id never becomes the steer target.
+    assert!(parser.steer(1, "wrap up"));
+    let frames = parser.take_stdin();
+    let steer: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(steer["params"]["expectedTurnId"], "tu-1");
+
+    // The child's terminal closes its node, not the watched turn.
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"ch-9","turn":{"id":"ct-1","status":"failed","error":{"message":"boom"}}}}"#,
+    );
+    let ops = parser.take_native_ops();
+    assert!(
+        matches!(
+            ops.last(),
+            Some(NativeOp::Close {
+                end: NativeEnd::Failed { message },
+                ..
+            }) if message == "failed: boom"
+        ),
+        "unexpected ops: {ops:#?}"
+    );
+    assert!(
+        !parser.turn_over(),
+        "a child's turn/completed never ends the watched turn"
+    );
 }

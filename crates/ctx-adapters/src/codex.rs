@@ -18,7 +18,7 @@
 //! window feeds the gauge, ladder steps steer into the running turn,
 //! and the kill backstop interrupts it (see [`CodexAppServerParser`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -34,16 +34,17 @@ use tokio_util::sync::CancellationToken;
 use ctx_engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, IoStep,
     LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink,
-    ModelInfo, Profile, ProfileAuth, Sandbox, SessionFile, TurnEnd, TurnOutcome, TurnParser,
-    TurnSpec, TurnUsage, UsageInfo, degraded, failed, line_echoes_value, now_unix_ms, oauth_status,
-    proxy_env, read_credentials_json, remove_credentials_file, run_login_scaffold, unsupported,
-    uuid_v4,
+    ModelInfo, NativeEnd, NativeOp, Profile, ProfileAuth, Sandbox, SessionFile, TurnEnd,
+    TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo, degraded, failed, line_echoes_value,
+    now_unix_ms, oauth_status, proxy_env, read_credentials_json, remove_credentials_file,
+    run_login_scaffold, unsupported, uuid_v4,
 };
 use ctx_sandbox::{ExecHandle, SandboxError, SandboxId, hostwrite};
 use ctx_wire::kits::{McpServer, McpTransport, ResolvedKit};
 use ctx_wire::profiles::ProfileKind;
 use ctx_wire::wire::{
-    AgentReasoning, AgentText, Event, Log, ToolFinished, ToolStarted, error_chain,
+    AgentReasoning, AgentText, Event, Log, TaskPhase, TaskUpdate, TaskUsage, ToolFinished,
+    ToolStarted, error_chain,
 };
 
 pub const ENGINE_ID: &str = "codex";
@@ -53,7 +54,7 @@ pub const ENGINE_ID: &str = "codex";
 const BIN: &str = "/ctx/engine-bin/codex/codex";
 
 /// The pinned settings every turn reads from `CODEX_HOME/config.toml`.
-const CONFIG_TOML: &str = "web_search = \"cached\"\nfeatures.multi_agent = false\n";
+const CONFIG_TOML: &str = "web_search = \"cached\"\n";
 
 /// The provider endpoint an env-kind profile without a base-URL key
 /// routes to.
@@ -185,8 +186,6 @@ impl Engine for CodexEngine {
         argv.push("--dangerously-bypass-approvals-and-sandbox".to_owned());
         argv.push("--model".to_owned());
         argv.push(t.model.clone());
-        argv.push("-c".to_owned());
-        argv.push("features.multi_agent=false".to_owned());
         // `-c` values parse as TOML; the quotes pin a string value.
         // Codex accepts minimal|low|medium|high|xhigh.
         if let Some(effort) = &t.effort {
@@ -1699,9 +1698,19 @@ impl CodexParser {
 /// events the exec path yields (items translate to the exec shapes and
 /// ride the shared mapper), feeds occupancy and the runtime model
 /// window from `thread/tokenUsage/updated`, and delivers ladder steps
-/// as `turn/steer` and the backstop as `turn/interrupt`. `turn/completed`
-/// is the terminal signal; the server never exits on its own, so the
-/// parser then reports the turn over and the caller closes stdin.
+/// as `turn/steer` and the backstop as `turn/interrupt`. The watched
+/// thread's `turn/completed` is the terminal signal; the server never
+/// exits on its own, so the parser then reports the turn over and the
+/// caller closes stdin.
+///
+/// Frames carrying a `params.threadId` other than the watched thread's
+/// belong to a collaboration child: a spawned child emits no
+/// `thread/started`, its id first appearing in the parent's
+/// `collabAgentToolCall` item, and its whole per-thread stream is
+/// distinguished only by that top-level id. Child threads surface as
+/// observe-only native nodes at the lifecycle floor ([`NativeOp`]);
+/// nothing of theirs touches the watched turn's text, usage gauge,
+/// steer target, or terminal signal.
 pub struct CodexAppServerParser {
     /// The shared exec-path normalizer: item mapping, stderr
     /// classification, and the turn outcome live here.
@@ -1720,6 +1729,20 @@ pub struct CodexAppServerParser {
     last_usage: Option<(u64, u64)>,
     steered: u64,
     over: bool,
+    /// Collaboration child threads observed this turn, keyed by thread
+    /// id.
+    children: HashMap<String, ChildThread>,
+    /// Native-node lifecycle ops harvested and not yet taken.
+    native_ops: Vec<NativeOp>,
+}
+
+/// One observed collaboration child thread.
+#[derive(Debug, Default)]
+struct ChildThread {
+    /// The node closed; later frames for the thread are bookkeeping.
+    closed: bool,
+    /// The child's latest completed agent message, carried on its close.
+    final_text: Option<String>,
 }
 
 impl CodexAppServerParser {
@@ -1737,6 +1760,8 @@ impl CodexAppServerParser {
             last_usage: None,
             steered: 0,
             over: false,
+            children: HashMap::new(),
+            native_ops: Vec::new(),
         }
     }
 
@@ -1828,20 +1853,28 @@ impl CodexAppServerParser {
         }
     }
 
-    /// One server notification.
+    /// One server notification. Frames attributed to a child thread
+    /// route to the child mapping; everything else is the watched
+    /// thread's own stream.
     fn on_notification(
         &mut self,
         method: &str,
         params: Option<&Map<String, Value>>,
         line: &str,
     ) -> Vec<Event> {
+        if let Some(child) = self.child_thread(params) {
+            return self.on_child_notification(&child, method, params);
+        }
         match method {
             "thread/started" => {
-                if let Some(id) = params
-                    .and_then(|p| p.get("thread"))
-                    .and_then(|t| t.get("id"))
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
+                // The thread response already names the watched thread;
+                // a later thread/started must not rebind it.
+                if self.exec.outcome.engine_session.is_none()
+                    && let Some(id) = params
+                        .and_then(|p| p.get("thread"))
+                        .and_then(|t| t.get("id"))
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
                 {
                     self.exec.outcome.engine_session = Some(id.to_owned());
                 }
@@ -2003,16 +2036,340 @@ impl CodexAppServerParser {
         else {
             return vec![degraded(line)];
         };
-        // The turn's own input echoed back: the prompt and steered
-        // messages carry no new information.
-        if item.get("type").and_then(Value::as_str) == Some("userMessage") {
-            return Vec::new();
+        match item.get("type").and_then(Value::as_str) {
+            // The turn's own input echoed back: the prompt and steered
+            // messages carry no new information.
+            Some("userMessage") => return Vec::new(),
+            // The collaboration surface's tool item is app-server-only;
+            // it never reaches the exec mapper.
+            Some("collabAgentToolCall") => return self.on_collab_item(item, phase),
+            _ => {}
         }
         match exec_shaped_item(item) {
             Some(mapped) => self.exec.on_item(&mapped, line, phase),
             None => vec![degraded(line)],
         }
     }
+
+    /// The thread a frame belongs to, when it is not the watched one.
+    /// Frames without a top-level `threadId` (the drive's own responses,
+    /// and pre-attribution notification shapes) read as the watched
+    /// thread's, as does everything before the thread response names it.
+    fn child_thread(&self, params: Option<&Map<String, Value>>) -> Option<String> {
+        let thread = params
+            .and_then(|p| p.get("threadId"))
+            .and_then(Value::as_str)?;
+        let main = self.exec.outcome.engine_session.as_deref()?;
+        (thread != main).then(|| thread.to_owned())
+    }
+
+    /// One notification on a child thread. The child is observe-only at
+    /// the lifecycle floor: its spend and terminal state ride native
+    /// ops, its conversation stays off the watched turn's typed stream,
+    /// and anything unrecognized is bookkeeping the raw log already
+    /// holds.
+    fn on_child_notification(
+        &mut self,
+        thread: &str,
+        method: &str,
+        params: Option<&Map<String, Value>>,
+    ) -> Vec<Event> {
+        match method {
+            // A spawned child emits no thread/started; its turn/started
+            // arriving cold covers an announcement item the stream never
+            // carried.
+            "turn/started" => {
+                self.open_child(thread, None, None, None, None);
+            }
+            "item/completed" => {
+                let text = params
+                    .and_then(|p| p.get("item"))
+                    .and_then(Value::as_object)
+                    .filter(|item| item.get("type").and_then(Value::as_str) == Some("agentMessage"))
+                    .and_then(|item| item.get("text"))
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty());
+                if let Some(text) = text
+                    && let Some(child) = self.children.get_mut(thread)
+                    && !child.closed
+                {
+                    child.final_text = Some(text.to_owned());
+                    let mut update = child_update(thread, TaskPhase::Updated);
+                    update.summary = Some(text.to_owned());
+                    self.native_ops.push(NativeOp::Update {
+                        key: thread.to_owned(),
+                        update,
+                    });
+                }
+            }
+            "thread/tokenUsage/updated" => {
+                let total = params
+                    .and_then(|p| p.get("tokenUsage"))
+                    .and_then(|u| u.get("total"))
+                    .and_then(|t| t.get("totalTokens"))
+                    .and_then(Value::as_u64);
+                if let Some(tokens) = total
+                    && self.children.get(thread).is_some_and(|c| !c.closed)
+                {
+                    let mut update = child_update(thread, TaskPhase::Updated);
+                    update.usage = Some(TaskUsage {
+                        tokens,
+                        tool_uses: 0,
+                        duration_ms: 0,
+                    });
+                    self.native_ops.push(NativeOp::Update {
+                        key: thread.to_owned(),
+                        update,
+                    });
+                }
+            }
+            "turn/completed" => self.on_child_turn_completed(thread, params),
+            "turn/failed" if self.children.get(thread).is_some_and(|c| !c.closed) => {
+                let detail = params
+                    .and_then(|p| p.get("error"))
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .map(decode_error_message);
+                let message = match &detail {
+                    Some(detail) => format!("failed: {detail}"),
+                    None => "failed".to_owned(),
+                };
+                self.push_child_close(thread, "failed", detail, NativeEnd::Failed { message });
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// A child thread's terminal signal: `completed` closes its node
+    /// completed carrying the child's final message; any other status
+    /// closes it failed with the engine's status string.
+    fn on_child_turn_completed(&mut self, thread: &str, params: Option<&Map<String, Value>>) {
+        if self.children.get(thread).is_none_or(|c| c.closed) {
+            return;
+        }
+        let message = self
+            .children
+            .get_mut(thread)
+            .and_then(|c| c.final_text.take());
+        let turn = params.and_then(|p| p.get("turn"));
+        let status = turn
+            .and_then(|t| t.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
+        let end = if status == "completed" {
+            NativeEnd::Completed {
+                message: message.clone(),
+            }
+        } else {
+            let detail = turn
+                .and_then(|t| t.get("error"))
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .map(decode_error_message);
+            NativeEnd::Failed {
+                message: match detail {
+                    Some(detail) => format!("{status}: {detail}"),
+                    None => status.clone(),
+                },
+            }
+        };
+        self.push_child_close(thread, &status, message, end);
+    }
+
+    /// A `collabAgentToolCall` on the watched thread: the collaboration
+    /// surface's tool item (`spawnAgent`, `wait`, and peers). It maps to
+    /// normalized tool events like the other tool-shaped items, and its
+    /// `receiverThreadIds`/`agentsStates` payload is the authoritative
+    /// child announcement - the child thread id first appears here.
+    fn on_collab_item(&mut self, item: &Map<String, Value>, phase: ItemPhase) -> Vec<Event> {
+        let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+        let tool = item.get("tool").and_then(Value::as_str).unwrap_or("collab");
+        let call_id = (!id.is_empty()).then_some(id);
+        let prompt = item.get("prompt").and_then(Value::as_str);
+        let model = item.get("model").and_then(Value::as_str);
+        let states = item.get("agentsStates").and_then(Value::as_object);
+        let receivers: Vec<&str> = item
+            .get("receiverThreadIds")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let mut opened: Vec<&str> = Vec::new();
+        for thread in &receivers {
+            if !self.children.contains_key(*thread) {
+                let initial = states
+                    .and_then(|s| s.get(*thread))
+                    .and_then(|entry| entry.get("status"))
+                    .and_then(Value::as_str);
+                self.open_child(thread, call_id, prompt, model, initial);
+                opened.push(thread);
+            }
+        }
+        // States echoed for already-tracked children: a terminal state
+        // closes a node whose own turn end was missed - the wait item
+        // echoes the child's final reply - and any other rides a
+        // node-attributed status update.
+        if let Some(states) = states {
+            for (thread, entry) in states {
+                if opened.contains(&thread.as_str())
+                    || self.children.get(thread).is_none_or(|c| c.closed)
+                {
+                    continue;
+                }
+                let reported = entry.get("status").and_then(Value::as_str).unwrap_or("");
+                let message = entry
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if reported == "completed" {
+                    let message = message.or_else(|| {
+                        self.children
+                            .get_mut(thread)
+                            .and_then(|c| c.final_text.take())
+                    });
+                    self.push_child_close(
+                        thread,
+                        reported,
+                        message.clone(),
+                        NativeEnd::Completed { message },
+                    );
+                } else if !reported.is_empty() {
+                    let mut update = child_update(thread, TaskPhase::Updated);
+                    update.status = Some(reported.to_owned());
+                    self.native_ops.push(NativeOp::Update {
+                        key: thread.clone(),
+                        update,
+                    });
+                }
+            }
+        }
+        let mut events = self.exec.start_tool(
+            id,
+            &collab_tool(tool),
+            json!({
+                "tool": tool,
+                "prompt": item.get("prompt").cloned().unwrap_or(Value::Null),
+                "model": item.get("model").cloned().unwrap_or(Value::Null),
+            }),
+        );
+        if phase == ItemPhase::Completed && !id.is_empty() {
+            events.push(Event::ToolFinished(ToolFinished {
+                call_id: id.to_owned(),
+                ok: item.get("status").and_then(Value::as_str) != Some("failed"),
+                result: Some(json!({
+                    "receiver_thread_ids":
+                        item.get("receiverThreadIds").cloned().unwrap_or(Value::Null),
+                    "agents_states": item.get("agentsStates").cloned().unwrap_or(Value::Null),
+                })),
+                error: None,
+            }));
+        }
+        events
+    }
+
+    /// Tracks a child thread on first sighting, opening its native node
+    /// under the reporting agent; a thread already tracked is a no-op.
+    /// The announcing collab item carries the spawn prompt, model, and
+    /// initial state; a child first seen by its own frames opens bare.
+    /// `transcript` stays `None` - no per-child transcript source
+    /// exists, so the node stands on the lifecycle floor.
+    fn open_child(
+        &mut self,
+        thread: &str,
+        call_id: Option<&str>,
+        prompt: Option<&str>,
+        model: Option<&str>,
+        status: Option<&str>,
+    ) {
+        if self.children.contains_key(thread) {
+            return;
+        }
+        self.children
+            .insert(thread.to_owned(), ChildThread::default());
+        self.native_ops.push(NativeOp::Open {
+            key: thread.to_owned(),
+            parent: None,
+            name: prompt.and_then(child_name),
+            model: model.filter(|m| !m.is_empty()).map(str::to_owned),
+            phase_index: None,
+            phase_title: None,
+            transcript: None,
+        });
+        let mut update = child_update(thread, TaskPhase::Started);
+        update.call_id = call_id.map(str::to_owned);
+        update.status = status.map(str::to_owned);
+        update.description = prompt.map(str::to_owned);
+        self.native_ops.push(NativeOp::Update {
+            key: thread.to_owned(),
+            update,
+        });
+    }
+
+    /// Marks a child closed and pushes its finished update and close.
+    fn push_child_close(
+        &mut self,
+        thread: &str,
+        status: &str,
+        summary: Option<String>,
+        end: NativeEnd,
+    ) {
+        if let Some(child) = self.children.get_mut(thread) {
+            child.closed = true;
+        }
+        let mut update = child_update(thread, TaskPhase::Finished);
+        update.status = Some(status.to_owned());
+        update.summary = summary;
+        self.native_ops.push(NativeOp::Update {
+            key: thread.to_owned(),
+            update,
+        });
+        self.native_ops.push(NativeOp::Close {
+            key: thread.to_owned(),
+            end,
+        });
+    }
+}
+
+/// A node-attributed task update for a child thread; the session layer
+/// stamps the node's agent id.
+fn child_update(thread: &str, phase: TaskPhase) -> TaskUpdate {
+    TaskUpdate {
+        agent_id: String::new(),
+        task_id: thread.to_owned(),
+        phase,
+        call_id: None,
+        status: None,
+        description: None,
+        summary: None,
+        usage: None,
+    }
+}
+
+/// A node label from the spawn prompt: its first non-empty line, capped
+/// at 80 characters. Codex reports no nickname for a spawned child, so
+/// the prompt is the only human-readable descriptor the stream carries.
+fn child_name(prompt: &str) -> Option<String> {
+    let line = prompt.lines().find(|line| !line.trim().is_empty())?.trim();
+    Some(line.chars().take(80).collect())
+}
+
+/// The normalized tool name for a collaboration operation: the item's
+/// camelCase `tool` field in snake case, the model-facing tools'
+/// spelling (`spawnAgent` maps to `spawn_agent`).
+fn collab_tool(tool: &str) -> String {
+    let mut out = String::with_capacity(tool.len() + 2);
+    for c in tool.chars() {
+        if c.is_ascii_uppercase() {
+            out.push('_');
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 impl TurnParser for CodexAppServerParser {
@@ -2091,6 +2448,10 @@ impl TurnParser for CodexAppServerParser {
             Some(json!({"threadId": thread, "turnId": turn})),
         ));
         true
+    }
+
+    fn take_native_ops(&mut self) -> Vec<NativeOp> {
+        std::mem::take(&mut self.native_ops)
     }
 
     fn take_stdin(&mut self) -> Vec<String> {

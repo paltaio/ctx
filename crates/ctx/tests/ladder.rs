@@ -999,7 +999,7 @@ async fn a_watched_turn_reclobbers_tampered_session_files_and_skills() {
     let sid = rig.manager.create_session(spec).await.unwrap();
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
-    let expected_config = "web_search = \"cached\"\nfeatures.multi_agent = false\n\
+    let expected_config = "web_search = \"cached\"\n\
          \n\
          [mcp_servers.search]\n\
          url = \"https://mcp.example.com/mcp\"\n\
