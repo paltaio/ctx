@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::SessionState;
+use super::{Delivery, SessionState};
 use crate::kits::{McpTransport, ResolvedKit};
 use crate::profiles::{AccountOwner, ProfileKind};
 
@@ -21,6 +21,32 @@ pub struct HelloOk {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCreateOk {
     pub session: String,
+    /// The steer capability per engine the session can run, verified
+    /// against the session's pins. Absent on frames from servers built
+    /// before the field existed.
+    #[serde(default)]
+    pub steer: BTreeMap<String, SteerCapability>,
+}
+
+/// One engine's steer capability: the best delivery class the adapter
+/// can achieve per target class, not a per-call guarantee - per-call
+/// truth is the steer response's `delivery`. Null means `session.steer`
+/// answers `unsupported` for that target class. Both keys always ride
+/// the wire.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SteerCapability {
+    /// The engine's main agent: `injected` or `queued`.
+    #[serde(default)]
+    pub main: Option<Delivery>,
+    /// The engine's native nodes: `injected` or `relayed`.
+    #[serde(default)]
+    pub native: Option<Delivery>,
+}
+
+/// Successful `session.steer`: the delivery class achieved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSteerOk {
+    pub delivery: Delivery,
 }
 
 /// Successful `session.list`.

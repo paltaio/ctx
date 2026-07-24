@@ -10,15 +10,16 @@ use ctx::egress::EgressMode;
 use ctx::kits::{KitManifest, ResolvedKit};
 use ctx::wire::{
     AgentCarry, AgentDefinition, AgentEngine, AgentFinished, AgentModel, AgentSource, AgentStarted,
-    AgentStatus, AgentText, ApprovalMode, ApprovalPolicy, ApprovalTimeout, Caps, CarryElision,
-    ContextBudget, ContextBudgetPolicy, ContextStep, DecodeError, EgressSpec, EngineBinaryStatus,
-    EngineDeathPolicy, ErrorCode, Event, EventFrame, Frame, FrameCodec, FrameReader, FrameWriter,
-    Hello, ImageReport, ImageStatusOk, KitList, KitListOk, KitRow, KitSurface, Policies,
-    ProfileAuth, ProfileAuthState, QuestionAsked, QuestionExpired, QuestionOption, QuestionPolicy,
-    QuestionSpec, RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction, ReqFrame,
-    Request, ResFrame, SessionBroken, SessionCreate, SessionInterrupt, SessionKit, SessionListOk,
-    SessionRun, SessionSend, SessionState, SessionStateChange, TaskPhase, TaskUpdate, TaskUsage,
-    ToolRegister, ToolSpec, ToolStarted, TurnInterrupted, TurnUsage, Usage,
+    AgentStatus, AgentSteered, AgentText, ApprovalMode, ApprovalPolicy, ApprovalTimeout, Caps,
+    CarryElision, ContextBudget, ContextBudgetPolicy, ContextStep, DecodeError, Delivery,
+    EgressSpec, EngineBinaryStatus, EngineDeathPolicy, ErrorCode, Event, EventFrame, Frame,
+    FrameCodec, FrameReader, FrameWriter, Hello, ImageReport, ImageStatusOk, KitList, KitListOk,
+    KitRow, KitSurface, Policies, ProfileAuth, ProfileAuthState, QuestionAsked, QuestionExpired,
+    QuestionOption, QuestionPolicy, QuestionSpec, RateLimitAction, RateLimitPolicy, RateLimited,
+    RateLimitedAction, ReqFrame, Request, ResFrame, SessionBroken, SessionCreate, SessionCreateOk,
+    SessionInterrupt, SessionKit, SessionListOk, SessionRun, SessionSend, SessionState,
+    SessionStateChange, SessionSteer, SessionSteerOk, SteerCapability, TaskPhase, TaskUpdate,
+    TaskUsage, ToolRegister, ToolSpec, ToolStarted, TurnInterrupted, TurnUsage, Usage,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -555,6 +556,18 @@ fn enum_wire_names() {
         json!("started")
     );
     assert_eq!(
+        serde_json::to_value(Delivery::Injected).unwrap(),
+        json!("injected")
+    );
+    assert_eq!(
+        serde_json::to_value(Delivery::Queued).unwrap(),
+        json!("queued")
+    );
+    assert_eq!(
+        serde_json::to_value(Delivery::Relayed).unwrap(),
+        json!("relayed")
+    );
+    assert_eq!(
         serde_json::to_value(ErrorCode::NotFound).unwrap(),
         json!("not_found")
     );
@@ -649,6 +662,11 @@ fn event_payload_round_trips() {
         Event::TurnInterrupted(TurnInterrupted {
             agent_id: "a1".into(),
         }),
+        Event::AgentSteered(AgentSteered {
+            agent_id: "a2".into(),
+            delivery: Delivery::Injected,
+            text: "focus on the parser".into(),
+        }),
     ];
     for (seq, event) in events.iter().enumerate() {
         let frame = EventFrame::new("s1", seq as u64, event).unwrap();
@@ -734,6 +752,16 @@ fn request_payload_round_trips() {
             model: None,
             effort: None,
             engine: None,
+        }),
+        Request::SessionSteer(SessionSteer {
+            session: "s1".into(),
+            agent: Some("a2".into()),
+            text: "focus on the parser".into(),
+        }),
+        Request::SessionSteer(SessionSteer {
+            session: "s1".into(),
+            agent: None,
+            text: "wrap up".into(),
         }),
         Request::Shutdown(ctx::wire::Shutdown {}),
     ];
@@ -887,6 +915,139 @@ fn a_send_and_a_run_carry_an_optional_effort() {
     assert_eq!(run.effort.as_deref(), Some("low"));
     assert_eq!(run.model.as_deref(), Some("fake-2"));
     assert_eq!(run.engine.as_deref(), Some("beta"));
+}
+
+#[test]
+fn a_session_steer_carries_no_rider_fields() {
+    // An absent agent (the root target) never serializes.
+    let bare = Request::SessionSteer(SessionSteer {
+        session: "s1".into(),
+        agent: None,
+        text: "hi".into(),
+    });
+    assert_eq!(bare.wire_type(), "session.steer");
+    assert_eq!(bare.to_data().unwrap(), json!({"session":"s1","text":"hi"}));
+
+    let line = r#"{"v":2,"kind":"req","id":"c9","type":"session.steer",
+        "data":{"session":"s1","agent":"a2","text":"hi"}}"#;
+    let Frame::Req(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
+        panic!("expected a req frame");
+    };
+    let Request::SessionSteer(steer) = Request::decode(&frame.r#type, &frame.data).unwrap() else {
+        panic!("expected session.steer");
+    };
+    assert_eq!(steer.session, "s1");
+    assert_eq!(steer.agent.as_deref(), Some("a2"));
+    assert_eq!(steer.text, "hi");
+}
+
+#[test]
+fn a_session_steer_ok_carries_the_delivery_class() {
+    let ok = SessionSteerOk {
+        delivery: Delivery::Queued,
+    };
+    let value = serde_json::to_value(ok).unwrap();
+    assert_eq!(value, json!({"delivery":"queued"}));
+    assert_eq!(serde_json::from_value::<SessionSteerOk>(value).unwrap(), ok);
+}
+
+#[test]
+fn an_agent_steered_event_round_trips() {
+    let event = Event::AgentSteered(AgentSteered {
+        agent_id: "a2".into(),
+        delivery: Delivery::Injected,
+        text: "check the tests".into(),
+    });
+    assert_eq!(event.wire_type(), "agent.steered");
+    assert_eq!(
+        event.to_data().unwrap(),
+        json!({"agent_id":"a2","delivery":"injected","text":"check the tests"})
+    );
+    let frame = EventFrame::new("s1", 7, &event).unwrap();
+    let text = serde_json::to_string(&Frame::Event(frame)).unwrap();
+    let Frame::Event(parsed) = serde_json::from_str::<Frame>(&text).unwrap() else {
+        panic!("expected an event frame");
+    };
+    assert_eq!(Event::decode(&parsed.r#type, &parsed.data).unwrap(), event);
+}
+
+#[test]
+fn the_delivery_enum_rejects_unknown_members() {
+    assert!(serde_json::from_value::<Delivery>(json!("beamed")).is_err());
+
+    let line = r#"{"v":2,"kind":"event","sid":"s1","seq":4,"type":"agent.steered",
+        "data":{"agent_id":"a2","delivery":"beamed","text":"hi"}}"#;
+    let Frame::Event(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
+        panic!("expected an event frame");
+    };
+    assert!(matches!(
+        Event::decode(&frame.r#type, &frame.data),
+        Err(DecodeError::Payload(_))
+    ));
+}
+
+#[test]
+fn a_session_create_ok_carries_the_steer_block() {
+    let ok = SessionCreateOk {
+        session: "s1".into(),
+        steer: BTreeMap::from([
+            (
+                "claude".to_owned(),
+                SteerCapability {
+                    main: Some(Delivery::Queued),
+                    native: None,
+                },
+            ),
+            (
+                "codex".to_owned(),
+                SteerCapability {
+                    main: Some(Delivery::Injected),
+                    native: Some(Delivery::Injected),
+                },
+            ),
+        ]),
+    };
+    let value = serde_json::to_value(&ok).unwrap();
+    // A null slot still rides the wire: both keys always present.
+    assert_eq!(
+        value,
+        json!({
+            "session": "s1",
+            "steer": {
+                "claude": {"main": "queued", "native": null},
+                "codex": {"main": "injected", "native": "injected"}
+            }
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<SessionCreateOk>(value).unwrap(),
+        ok
+    );
+}
+
+#[test]
+fn a_session_create_ok_without_steer_reads_empty() {
+    // A frame from a server built before the steer block existed.
+    let ok: SessionCreateOk = serde_json::from_value(json!({"session":"s1"})).unwrap();
+    assert_eq!(ok.session, "s1");
+    assert!(ok.steer.is_empty());
+}
+
+#[test]
+fn a_steer_bearing_create_ok_decodes_for_a_consumer_lacking_the_field() {
+    // The payload shape of a consumer built before the steer block
+    // existed.
+    #[derive(Debug, serde::Deserialize)]
+    struct BareCreateOk {
+        session: String,
+    }
+
+    let value = json!({
+        "session": "s1",
+        "steer": {"codex": {"main": "injected", "native": null}}
+    });
+    let bare: BareCreateOk = serde_json::from_value(value).unwrap();
+    assert_eq!(bare.session, "s1");
 }
 
 #[test]

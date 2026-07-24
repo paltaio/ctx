@@ -72,13 +72,13 @@ mod response;
 
 pub use event::{
     AgentCarry, AgentEngine, AgentFinished, AgentInput, AgentModel, AgentModelDiverged,
-    AgentReasoning, AgentSource, AgentStarted, AgentStatus, AgentText, ApprovalRequested,
-    BridgeCancel, BridgeChunk, BridgeExec, BridgeOp, BridgeRead, BridgeRequest, BridgeWrite,
-    CarryElision, ContextUsage, EngineAttempt, Event, LockConflict, Log, LoginDone, LoginPrompt,
-    Notify, QuestionAsked, QuestionExpired, QuestionOption, QuestionSpec, RateLimited,
-    RateLimitedAction, SessionBroken, SessionKit, SessionProfile, SessionResult, SessionState,
-    SessionStateChange, TaskPhase, TaskUpdate, TaskUsage, ToolCallback, ToolFinished, ToolOutput,
-    ToolStarted, TurnInterrupted, TurnStarted, TurnUsage, Usage,
+    AgentReasoning, AgentSource, AgentStarted, AgentStatus, AgentSteered, AgentText,
+    ApprovalRequested, BridgeCancel, BridgeChunk, BridgeExec, BridgeOp, BridgeRead, BridgeRequest,
+    BridgeWrite, CarryElision, ContextUsage, Delivery, EngineAttempt, Event, LockConflict, Log,
+    LoginDone, LoginPrompt, Notify, QuestionAsked, QuestionExpired, QuestionOption, QuestionSpec,
+    RateLimited, RateLimitedAction, SessionBroken, SessionKit, SessionProfile, SessionResult,
+    SessionState, SessionStateChange, TaskPhase, TaskUpdate, TaskUsage, ToolCallback, ToolFinished,
+    ToolOutput, ToolStarted, TurnInterrupted, TurnStarted, TurnUsage, Usage,
 };
 pub use framing::{FrameCodec, FrameReader, FrameWriter, FramingError};
 pub use request::{
@@ -91,7 +91,7 @@ pub use request::{
     ProfileEnv, ProfileList, ProfileSetEnv, QuestionAnswer, QuestionPolicy, RESERVED_TOOL_NAMES,
     RateLimitAction, RateLimitPolicy, Request, SessionAttach, SessionCreate, SessionDelete,
     SessionDetach, SessionInterrupt, SessionKill, SessionList, SessionRun, SessionSend,
-    SessionSetProfile, Shutdown, ToolRegister, ToolResult, ToolSpec,
+    SessionSetProfile, SessionSteer, Shutdown, ToolRegister, ToolResult, ToolSpec,
 };
 pub use response::{
     AccountEntry, AccountIdentity, AccountListOk, AccountLoginOk, EngineBinaryStatus,
@@ -99,7 +99,8 @@ pub use response::{
     FsEntryKind, FsListOk, FsReadOk, HelloOk, ImageFetchOk, ImageReport, ImageStatusOk,
     KeyCreateOk, KeyInfo, KeyListOk, KeySummary, KitListOk, KitRow, KitSurface, McpSurface,
     ModelSummary, ProfileAuth, ProfileAuthState, ProfileEnvOk, ProfileListOk, ProfileSummary,
-    SessionAttachOk, SessionCreateOk, SessionListOk, SessionSummary, SkillSurface,
+    SessionAttachOk, SessionCreateOk, SessionListOk, SessionSteerOk, SessionSummary, SkillSurface,
+    SteerCapability,
 };
 
 /// The protocol version carried in every frame's `v` field.

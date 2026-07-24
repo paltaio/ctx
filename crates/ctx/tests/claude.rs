@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use ctx::engine::claude::{ClaudeEngine, ClaudeParser, is_uuid, run_login_flow};
 use ctx::engine::{
-    AccountInfo, Engine, EngineError, NativeEnd, NativeOp, ProfileAuth, TurnEnd, TurnOutcome,
-    TurnParser, TurnSpec,
+    AccountInfo, Engine, EngineError, NativeEnd, NativeOp, ProfileAuth, SteerClass, TurnEnd,
+    TurnOutcome, TurnParser, TurnSpec,
 };
 use ctx::kits::{KitManifest, KitSkill, McpServer, McpTransport, ResolvedKit};
 use ctx::profiles::ProfileKind;
@@ -585,6 +585,13 @@ fn steer_files_register_the_hook_with_container_paths_in_argv() {
 }
 
 #[test]
+fn the_advert_is_queued_main_and_no_native_channel() {
+    let advert = ClaudeEngine::new().steer_advert();
+    assert_eq!(advert.main, Some(SteerClass::Queued));
+    assert_eq!(advert.native, None);
+}
+
+#[test]
 fn occupancy_sums_the_usage_fields_and_latest_wins() {
     let mut parser = ClaudeParser::default();
     assert_eq!(parser.occupancy(), None);
@@ -978,6 +985,7 @@ fn a_foreground_subagent_derives_a_native_node() {
             phase_index,
             phase_title,
             transcript,
+            turn_live,
         },
         NativeOp::Update {
             key: k1,
@@ -998,6 +1006,10 @@ fn a_foreground_subagent_derives_a_native_node() {
     };
     assert_eq!(key, "a8f5c421f926daf89");
     assert_eq!(parent, &None);
+    assert!(
+        !turn_live,
+        "a task-start open announces the node; the stream carries no engine turn for it"
+    );
     assert_eq!(name.as_deref(), Some("Simple test agent"));
     assert_eq!(model, &None);
     assert_eq!((*phase_index, phase_title.as_deref()), (None, None));
@@ -1138,6 +1150,7 @@ fn a_workflow_derives_a_run_node_and_phase_tagged_children() {
             phase_index: pi1,
             phase_title: pt1,
             transcript: t1,
+            turn_live: live1,
         },
         NativeOp::Update {
             key: u1,
@@ -1200,6 +1213,10 @@ fn a_workflow_derives_a_run_node_and_phase_tagged_children() {
     // phase-tagged and modeled from the entry, parented under the run.
     assert_eq!(child1, "a70face798cea205f");
     assert_eq!(p1.as_deref(), Some("wfgujqdrm"));
+    assert!(
+        !live1,
+        "a progress-entry open announces the node; the stream carries no engine turn for it"
+    );
     assert_eq!(label1.as_deref(), Some("Reply with only the word ok"));
     assert_eq!(m1.as_deref(), Some("claude-haiku-4-5-20251001"));
     assert_eq!((*pi1, pt1.as_deref()), (Some(1), Some("Agent 1")));

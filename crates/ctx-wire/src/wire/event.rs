@@ -13,6 +13,7 @@ wire_enum! {
         "session.kit" => SessionKit(SessionKit),
         "agent.started" => AgentStarted(AgentStarted),
         "agent.input" => AgentInput(AgentInput),
+        "agent.steered" => AgentSteered(AgentSteered),
         "agent.model" => AgentModel(AgentModel),
         "agent.engine" => AgentEngine(AgentEngine),
         "agent.model_diverged" => AgentModelDiverged(AgentModelDiverged),
@@ -143,6 +144,31 @@ pub enum AgentSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentInput {
     pub agent_id: String,
+    pub text: String,
+}
+
+/// How a `session.steer` delivered its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Delivery {
+    /// Joined the target's current turn.
+    Injected,
+    /// Accepted into the target's send queue; runs at its next turn
+    /// boundary with none of send's riders.
+    Queued,
+    /// Handed to the target's parent as an instruction to forward;
+    /// arrival at the target is not guaranteed.
+    Relayed,
+}
+
+/// A `session.steer` was accepted, classified at accept time. The text
+/// that then starts or joins a turn records as [`AgentInput`] exactly
+/// as any other input, once; this event is not a second input record,
+/// and replayers reconstruct conversations from [`AgentInput`] alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSteered {
+    pub agent_id: String,
+    pub delivery: Delivery,
     pub text: String,
 }
 

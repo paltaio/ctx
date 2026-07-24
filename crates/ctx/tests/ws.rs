@@ -420,7 +420,10 @@ async fn an_authorized_key_runs_a_session_end_to_end_over_ws() {
     let res = next_res(&mut ws).await;
     assert_eq!(res.id, "c1");
     assert!(res.ok, "create failed: {res:?}");
-    assert_eq!(res.data.unwrap(), json!({"session": "s1"}));
+    assert_eq!(
+        res.data.unwrap(),
+        json!({"session": "s1", "steer": {"fake": {"main": null, "native": null}}})
+    );
 
     // The whole stream follows from seq 1, with no separate attach.
     let mut types = Vec::new();

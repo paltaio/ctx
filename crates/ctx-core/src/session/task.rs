@@ -24,8 +24,8 @@ use crate::kits::{self, ResolvedKit};
 use crate::profiles;
 use crate::store::{AgentMeta, NativeMeta, PendingRebind, RawTurn, SessionMeta, Store, StoreError};
 use ctx_engine::{
-    Engine, ExecSpec, NativeEnd, NativeOp, ProfileAuth, RateLimitSignal, SessionFile, TurnEnd,
-    TurnOutcome, TurnParser, TurnSpec, rfc3339_utc,
+    Engine, ExecSpec, NativeEnd, NativeOp, ProfileAuth, RateLimitSignal, SessionFile, SteerAdvert,
+    SteerClass, TurnEnd, TurnOutcome, TurnParser, TurnSpec, rfc3339_utc,
 };
 use ctx_sandbox::{ExecStream, hostwrite};
 use ctx_wire::carry::{self, CarryFraming};
@@ -33,12 +33,12 @@ use ctx_wire::egress::{EnvAdmission, admission_from_url};
 use ctx_wire::waits::Waits;
 use ctx_wire::wire::{
     AgentCarry, AgentDefinition, AgentEngine, AgentFinished, AgentInput, AgentModel, AgentSource,
-    AgentStarted, AgentStatus, ApprovalRequested, Caps, ContextBudget, ContextBudgetPolicy,
-    ContextStep, ContextUsage, EgressSpec, EngineAttempt, Event, EventFrame, KitSurface,
-    LockConflict, Log, Notify, Policies, QuestionAsked, QuestionExpired, RateLimitAction,
-    RateLimitPolicy, RateLimited, RateLimitedAction, SessionBroken, SessionCreate, SessionKit,
-    SessionProfile, SessionResult, SessionState, SessionStateChange, TaskUpdate, ToolCallback,
-    ToolFinished, ToolSpec, ToolStarted, TurnInterrupted, TurnStarted, Usage,
+    AgentStarted, AgentStatus, AgentSteered, ApprovalRequested, Caps, ContextBudget,
+    ContextBudgetPolicy, ContextStep, ContextUsage, Delivery, EgressSpec, EngineAttempt, Event,
+    EventFrame, KitSurface, LockConflict, Log, Notify, Policies, QuestionAsked, QuestionExpired,
+    RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction, SessionBroken, SessionCreate,
+    SessionKit, SessionProfile, SessionResult, SessionState, SessionStateChange, TaskUpdate,
+    ToolCallback, ToolFinished, ToolSpec, ToolStarted, TurnInterrupted, TurnStarted, Usage,
 };
 
 /// The root agent's id; agents are numbered in spawn order.
@@ -115,6 +115,13 @@ pub(super) enum Cmd {
         /// only the wire path passes true.
         reopen: bool,
         reply: Reply<()>,
+    },
+    /// Deliver text into an agent mid-turn, best-effort; the reply
+    /// carries the delivery class achieved.
+    Steer {
+        agent: Option<String>,
+        text: String,
+        reply: Reply<Delivery>,
     },
     Spawn {
         parent: String,
@@ -343,6 +350,13 @@ enum TurnMsg {
     },
     /// The engine acknowledged delivering a ladder step mid-turn.
     Steered { agent: String, turn: u32, step: u64 },
+    /// An accepted `session.steer` inject found no parser channel; the
+    /// text requeues at the agent's next turn boundary.
+    InjectRefused {
+        agent: String,
+        turn: u32,
+        text: String,
+    },
     /// Native-node lifecycle operations harvested from the stream.
     Native {
         agent: String,
@@ -367,7 +381,20 @@ enum TurnMsg {
 /// them falls back to turn-boundary injection (steer) or process
 /// termination (interrupt).
 enum TurnCtl {
-    Steer { step: u64, message: String },
+    Steer {
+        step: u64,
+        message: String,
+    },
+    /// A `session.steer` text to inject into the running turn.
+    Inject {
+        text: String,
+    },
+    /// A `session.steer` text to inject into a native node's in-flight
+    /// turn, keyed by the node's engine-side key.
+    InjectNative {
+        key: String,
+        text: String,
+    },
     Interrupt,
 }
 
@@ -388,6 +415,10 @@ enum TurnEnded {
 }
 
 /// One agent's slot in the session tree.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent runtime flags on one state row, not a config surface"
+)]
 struct Agent {
     parent: Option<String>,
     depth: u32,
@@ -451,6 +482,11 @@ struct Agent {
     /// `running`: mid-turn ladder steps and the backstop interrupt ride
     /// it into the turn task.
     ctl: Option<mpsc::Sender<TurnCtl>>,
+    /// The engine's per-turn steer advertisement for the running turn,
+    /// recorded as the turn starts and alive exactly as long as `ctl`:
+    /// what this turn can actually deliver, where the static advert is
+    /// only the engine's best class.
+    turn_steer: Option<SteerAdvert>,
     /// Engine invocations used, counted against `max_turns_per_agent`.
     turns_used: u32,
     /// Cost accumulated across turns, counted against `max_budget_usd`.
@@ -496,6 +532,11 @@ struct Agent {
     /// keyed by the engine-side node key. Drained into `orphaned`
     /// closes when the turn's process exits.
     native_open: HashMap<String, String>,
+    /// Whether a native entry's engine turn is in flight: set from the
+    /// open's turn-live flag, raised by the node's turn-started op, and
+    /// meaningless once the node closes. Always false for ctx-driven
+    /// agents.
+    native_turn_live: bool,
 }
 
 impl Agent {
@@ -516,6 +557,7 @@ impl Agent {
         if let Some(token) = self.running.take() {
             token.cancel();
             self.ctl = None;
+            self.turn_steer = None;
             self.turn = None;
             self.carry_dirty = true;
         }
@@ -651,7 +693,7 @@ struct SteerPaths {
 }
 
 /// A pending escalation delivery collected while the ladder is borrowed.
-enum Delivery {
+enum StepDelivery {
     /// Rewrite the steer state file; the hook delivers mid-turn.
     State {
         path: PathBuf,
@@ -1373,6 +1415,9 @@ async fn write_frames(process: &mut dyn RunningProcess, parser: &mut dyn TurnPar
 enum CtlApplied {
     /// Keep streaming.
     Streaming,
+    /// The parser had no channel for an accepted inject; the session
+    /// requeues the text at the target's next turn boundary.
+    InjectRefused { text: String },
     /// The control channel closed; stop polling it.
     Closed,
     /// The interrupt had no engine-level channel; terminate the process.
@@ -1391,6 +1436,20 @@ async fn apply_ctl(
     match msg {
         Some(TurnCtl::Steer { step, message }) => {
             if parser.steer(step, &message) {
+                write_frames(process, parser).await;
+            }
+            CtlApplied::Streaming
+        }
+        Some(TurnCtl::Inject { text }) => {
+            if parser.steer_text(&text) {
+                write_frames(process, parser).await;
+                CtlApplied::Streaming
+            } else {
+                CtlApplied::InjectRefused { text }
+            }
+        }
+        Some(TurnCtl::InjectNative { key, text }) => {
+            if parser.steer_native_text(&key, &text) {
                 write_frames(process, parser).await;
             }
             CtlApplied::Streaming
@@ -1496,6 +1555,16 @@ async fn run_turn(job: TurnJob) {
             msg = ctl.recv(), if ctl_open => {
                 match apply_ctl(msg, process.as_mut(), parser.as_mut()).await {
                     CtlApplied::Streaming => {}
+                    // Sent before any end report on the same channel, so
+                    // the session requeues the text while the turn is
+                    // still its current one.
+                    CtlApplied::InjectRefused { text } => {
+                        let _ = tx.send(TurnMsg::InjectRefused {
+                            agent: agent.clone(),
+                            turn,
+                            text,
+                        }).await;
+                    }
                     CtlApplied::Closed => ctl_open = false,
                     // The session classifies the end through its
                     // backstop bookkeeping, terminated or steered alike.
@@ -1691,6 +1760,7 @@ impl SessionTask {
             turn: None,
             running: None,
             ctl: None,
+            turn_steer: None,
             turns_used: 0,
             spent_usd: 0.0,
             deaths: 0,
@@ -1706,6 +1776,7 @@ impl SessionTask {
             notice: None,
             native: None,
             native_open: HashMap::new(),
+            native_turn_live: false,
         };
         self.agents.insert(ROOT_AGENT.to_owned(), agent);
         self.emit(Event::AgentStarted(AgentStarted {
@@ -1808,6 +1879,7 @@ impl SessionTask {
                     turn: None,
                     running: None,
                     ctl: None,
+                    turn_steer: None,
                     turns_used: stored.turns_used,
                     spent_usd: stored.spent_usd,
                     deaths: 0,
@@ -1823,6 +1895,7 @@ impl SessionTask {
                     notice: None,
                     native: stored.native.clone(),
                     native_open: HashMap::new(),
+                    native_turn_live: false,
                 },
             );
         }
@@ -1888,6 +1961,10 @@ impl SessionTask {
                 let result = self
                     .handle_send(agent.as_deref(), texts, model, effort, engine, reopen)
                     .await;
+                let _ = reply.send(result);
+            }
+            Cmd::Steer { agent, text, reply } => {
+                let result = self.handle_steer(agent.as_deref(), text).await;
                 let _ = reply.send(result);
             }
             Cmd::Spawn {
@@ -2141,6 +2218,7 @@ impl SessionTask {
             | Cmd::DetachPending { reply, .. }
             | Cmd::ConsumeNotice { reply, .. }
             | Cmd::SetTools { reply, .. } => deny(reply),
+            Cmd::Steer { reply, .. } => deny(reply),
             Cmd::Spawn { reply, .. } => deny(reply),
             Cmd::Join { reply, .. } => deny(reply),
             Cmd::Ask { reply, .. } => deny(reply),
@@ -2271,6 +2349,125 @@ impl SessionTask {
         self.pump().await;
         self.recompute("message queued").await;
         Ok(())
+    }
+
+    /// Handles a `session.steer`: classifies the delivery at accept
+    /// time from the engine's advertisement, the running turn's own
+    /// steer advert, and turn state, then emits `agent.steered` plus
+    /// the single `agent.input` record on every accept. Deliberately
+    /// separate from [`Self::handle_send`]:
+    /// steer carries none of send's riders - no rebinds, no reopen, no
+    /// revival - and a finished target answers invalid instead of
+    /// reviving.
+    async fn handle_steer(
+        &mut self,
+        agent: Option<&str>,
+        text: String,
+    ) -> Result<Delivery, SessionError> {
+        self.guard_killed()?;
+        let target = agent.unwrap_or(ROOT_AGENT);
+        let not_steerable = |detail: &str| SessionError::NotSteerable {
+            agent: target.to_owned(),
+            detail: detail.to_owned(),
+        };
+        let Some(entry) = self.agents.get(target) else {
+            return Err(not_steerable("unknown agent"));
+        };
+        if entry.finished.is_some() {
+            return Err(not_steerable("target is finished"));
+        }
+        let advert = entry.engine.steer_advert();
+        if entry.is_native() {
+            // The inject route is the only native delivery; an advert
+            // short of it - none, or a class with no machinery yet -
+            // answers unsupported rather than misrouting.
+            if advert.native != Some(SteerClass::Injected) {
+                return Err(SessionError::SteerUnsupported {
+                    engine: entry.engine_name.clone(),
+                    agent: target.to_owned(),
+                });
+            }
+            // A node is open from its spawn announcement, but only an
+            // in-flight engine turn can take an injection; steering an
+            // announced-but-idle node is invalid.
+            if !entry.native_turn_live {
+                return Err(not_steerable("native target has no in-flight turn"));
+            }
+            // An open native node exists only while its reporting turn
+            // runs; the text routes to that turn's parser, keyed by the
+            // node's engine-side key, and only a reporting turn whose
+            // per-turn advert carries the inject channel routes. No
+            // live route means the node has no in-flight turn to join.
+            let route = self.agents.values().find_map(|a| {
+                let key = a
+                    .native_open
+                    .iter()
+                    .find_map(|(key, id)| (id == target).then(|| key.clone()))?;
+                if a.turn_steer?.native != Some(SteerClass::Injected) {
+                    return None;
+                }
+                Some((key, a.ctl.clone()?))
+            });
+            let Some((key, ctl)) = route else {
+                return Err(not_steerable("native target has no in-flight turn"));
+            };
+            if let Err(refused) = ctl.try_send(TurnCtl::InjectNative {
+                key,
+                text: text.clone(),
+            }) {
+                return Err(match refused {
+                    mpsc::error::TrySendError::Full(_) => {
+                        not_steerable("the turn's control channel is full")
+                    }
+                    mpsc::error::TrySendError::Closed(_) => {
+                        not_steerable("native target has no in-flight turn")
+                    }
+                });
+            }
+            return self.accept_steer(target, Delivery::Injected, text).await;
+        }
+        if entry
+            .turn_steer
+            .is_some_and(|t| t.main == Some(SteerClass::Injected))
+            && entry.running.is_some()
+            && let Some(ctl) = entry.ctl.clone()
+            && ctl.try_send(TurnCtl::Inject { text: text.clone() }).is_ok()
+        {
+            return self.accept_steer(target, Delivery::Injected, text).await;
+        }
+        // The degrade: the target's ordinary send queue, drained at its
+        // next turn boundary exactly as a send's entry would be.
+        if let Some(entry) = self.agents.get_mut(target) {
+            entry.queue.push_back(text.clone());
+            self.kick.push(target.to_owned());
+        }
+        let accepted = self.accept_steer(target, Delivery::Queued, text).await;
+        self.pump().await;
+        self.recompute("steer queued").await;
+        accepted
+    }
+
+    /// Records an accepted steer: `agent.steered` at accept time, then
+    /// the text's single `agent.input` record - at injection on the
+    /// injected path, at queue time on the queued path.
+    async fn accept_steer(
+        &mut self,
+        target: &str,
+        delivery: Delivery,
+        text: String,
+    ) -> Result<Delivery, SessionError> {
+        self.emit(Event::AgentSteered(AgentSteered {
+            agent_id: target.to_owned(),
+            delivery,
+            text: text.clone(),
+        }))
+        .await;
+        self.emit(Event::AgentInput(AgentInput {
+            agent_id: target.to_owned(),
+            text,
+        }))
+        .await;
+        Ok(delivery)
     }
 
     /// Records a send's accepted rebinds against the target: an engine
@@ -2660,6 +2857,7 @@ impl SessionTask {
             turn: None,
             running: None,
             ctl: None,
+            turn_steer: None,
             turns_used: 0,
             spent_usd: 0.0,
             deaths: 0,
@@ -2675,6 +2873,7 @@ impl SessionTask {
             notice: None,
             native: None,
             native_open: HashMap::new(),
+            native_turn_live: false,
         };
         self.agents.insert(id.clone(), agent);
         self.emit(Event::AgentStarted(AgentStarted {
@@ -2722,6 +2921,7 @@ impl SessionTask {
                     // The transcript source is the turn driver's to
                     // tail; the node itself records none of it.
                     transcript: _,
+                    turn_live,
                 } => {
                     self.open_native_node(
                         reporter,
@@ -2733,8 +2933,12 @@ impl SessionTask {
                             phase_title,
                         },
                         model,
+                        turn_live,
                     )
                     .await;
+                }
+                NativeOp::TurnStarted { key } => {
+                    self.native_turn_started(reporter, &key);
                 }
                 NativeOp::Update { key, update } => {
                     self.native_task_update(reporter, &key, update).await;
@@ -2746,6 +2950,22 @@ impl SessionTask {
                     self.close_native_node(reporter, &key, end).await;
                 }
             }
+        }
+    }
+
+    /// Marks the node open under `key` as carrying an in-flight engine
+    /// turn: from here it is a valid steer target until it closes. A
+    /// key with no open node dropped its node already.
+    fn native_turn_started(&mut self, reporter: &str, key: &str) {
+        let id = self
+            .agents
+            .get(reporter)
+            .and_then(|a| a.native_open.get(key))
+            .cloned();
+        if let Some(id) = id
+            && let Some(node) = self.agents.get_mut(&id)
+        {
+            node.native_turn_live = true;
         }
     }
 
@@ -2799,6 +3019,7 @@ impl SessionTask {
         parent_key: Option<&str>,
         native: NativeMeta,
         model: Option<String>,
+        turn_live: bool,
     ) {
         let (engine, engine_name, parent) = {
             let Some(rep) = self.agents.get(reporter) else {
@@ -2845,6 +3066,7 @@ impl SessionTask {
                 turn: None,
                 running: None,
                 ctl: None,
+                turn_steer: None,
                 turns_used: 0,
                 spent_usd: 0.0,
                 deaths: 0,
@@ -2860,6 +3082,7 @@ impl SessionTask {
                 notice: None,
                 native: Some(native.clone()),
                 native_open: HashMap::new(),
+                native_turn_live: turn_live,
             },
         );
         if let Some(rep) = self.agents.get_mut(reporter) {
@@ -3753,6 +3976,7 @@ impl SessionTask {
             | TurnMsg::Session { agent, turn, .. }
             | TurnMsg::Occupancy { agent, turn, .. }
             | TurnMsg::Steered { agent, turn, .. }
+            | TurnMsg::InjectRefused { agent, turn, .. }
             | TurnMsg::Native { agent, turn, .. }
             | TurnMsg::Ended { agent, turn, .. } => {
                 if self.agents.get(agent).is_none_or(|a| a.turn != Some(*turn)) {
@@ -3811,6 +4035,17 @@ impl SessionTask {
                 {
                     ladder.pending_turn_step = None;
                 }
+            }
+            TurnMsg::InjectRefused { agent, text, .. } => {
+                // The steer was answered injected and its agent.input
+                // recorded at accept; the text lands at the next turn
+                // boundary instead, and the queue drain records no
+                // second input.
+                if let Some(entry) = self.agents.get_mut(&agent) {
+                    entry.queue.push_back(text);
+                    self.kick.push(agent);
+                }
+                self.pump().await;
             }
             TurnMsg::Native { agent, ops, .. } => {
                 self.handle_native_ops(&agent, ops).await;
@@ -3953,12 +4188,12 @@ impl SessionTask {
                     ladder.armed += 1;
                     crossed = true;
                     deliveries.push(match &ladder.steer {
-                        Some(paths) => Delivery::State {
+                        Some(paths) => StepDelivery::State {
                             path: paths.state.clone(),
                             step: ladder.armed,
                             message,
                         },
-                        None => Delivery::Turn {
+                        None => StepDelivery::Turn {
                             step: ladder.armed,
                             message,
                         },
@@ -3985,12 +4220,12 @@ impl SessionTask {
         }
         for delivery in deliveries {
             match delivery {
-                Delivery::State {
+                StepDelivery::State {
                     path,
                     step,
                     message,
                 } => self.write_steer_state(id, path, step, &message).await,
-                Delivery::Turn { step, message } => self.deliver_turn_step(id, step, message),
+                StepDelivery::Turn { step, message } => self.deliver_turn_step(id, step, message),
             }
         }
         if let Some((window, ceiling)) = emit {
@@ -4328,6 +4563,7 @@ impl SessionTask {
                 .is_some_and(CancellationToken::is_cancelled);
             agent.running = None;
             agent.ctl = None;
+            agent.turn_steer = None;
             (requested, agent.turn_resumed)
         };
         // The turn's streamed events all preceded this end report, so the
@@ -5058,7 +5294,8 @@ impl SessionTask {
         let Some(prologue) = self.turn_prologue(id, &caps) else {
             return;
         };
-        let Some((exec, parser)) = self.prepare_turn(id, prompt, &caps, prologue) else {
+        let Some((exec, parser, turn_steer)) = self.prepare_turn(id, prompt, &caps, prologue)
+        else {
             return;
         };
         self.next_turn += 1;
@@ -5080,6 +5317,7 @@ impl SessionTask {
             agent.turn = Some(turn);
             agent.running = Some(token.clone());
             agent.ctl = Some(ctl_tx);
+            agent.turn_steer = Some(turn_steer);
             agent.last_raw = Some(turn_name.clone());
         }
         tracing::debug!(sid = %self.sid, agent = id, turn = turn_name, "engine turn started");
@@ -5275,15 +5513,16 @@ impl SessionTask {
 
     /// Builds an agent's next turn: the spec with its remaining
     /// allowances and ladder surfaces, the adapter's exec (the agent's
-    /// harness token added), and the turn's parser. Counts the
-    /// invocation against the agent's turn allowance.
+    /// harness token added), the turn's parser, and the turn's steer
+    /// advertisement. Counts the invocation against the agent's turn
+    /// allowance.
     fn prepare_turn(
         &mut self,
         id: &str,
         prompt: String,
         caps: &Caps,
         prologue: String,
-    ) -> Option<(ExecSpec, Box<dyn TurnParser>)> {
+    ) -> Option<(ExecSpec, Box<dyn TurnParser>, SteerAdvert)> {
         let agent = self.agents.get_mut(id)?;
         let armed = agent
             .ladder
@@ -5314,6 +5553,7 @@ impl SessionTask {
         agent.turns_used += 1;
         let mut exec = agent.engine.turn_command(&spec);
         let parser = agent.engine.turn_parser(&spec);
+        let turn_steer = agent.engine.turn_steer(&spec);
         let token = agent.token.clone();
         let engine_name = agent.engine_name.clone();
         if let ExecSpec::Sandbox { env, .. } = &mut exec {
@@ -5327,7 +5567,7 @@ impl SessionTask {
                 ],
             );
         }
-        Some((exec, parser))
+        Some((exec, parser, turn_steer))
     }
 
     /// The kit env layer for a turn: the manifest snapshot resolved at

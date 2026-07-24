@@ -16,6 +16,7 @@ wire_enum! {
         "hello" => Hello(Hello),
         "session.create" => SessionCreate(Box<SessionCreate>),
         "session.send" => SessionSend(SessionSend),
+        "session.steer" => SessionSteer(SessionSteer),
         "session.run" => SessionRun(SessionRun),
         "session.interrupt" => SessionInterrupt(SessionInterrupt),
         "session.attach" => SessionAttach(SessionAttach),
@@ -191,6 +192,18 @@ pub struct SessionSend {
     /// the agent's current engine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
+}
+
+/// Delivers text into an agent mid-turn, best-effort; the root agent
+/// unless `agent` names another. The response's `delivery` reports the
+/// class achieved. Steer carries none of send's rebind riders: no
+/// model, effort, or engine fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSteer {
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    pub text: String,
 }
 
 /// Queues a batch of user turns for one agent, one queue entry per

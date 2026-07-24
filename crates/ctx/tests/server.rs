@@ -1053,7 +1053,10 @@ async fn create_streams_the_sessions_events_to_the_creator() {
     let res = next_res(&mut client).await;
     assert_eq!(res.id, "c1");
     assert!(res.ok, "create failed: {res:?}");
-    assert_eq!(res.data.unwrap(), json!({"session": "s1"}));
+    assert_eq!(
+        res.data.unwrap(),
+        json!({"session": "s1", "steer": {"fake": {"main": null, "native": null}}})
+    );
 
     // The whole stream follows from seq 1, with no separate attach.
     let first = next_event(&mut client).await;

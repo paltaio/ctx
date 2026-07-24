@@ -34,10 +34,10 @@ use tokio_util::sync::CancellationToken;
 use ctx_engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, IoStep,
     LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink,
-    ModelInfo, NativeEnd, NativeOp, Profile, ProfileAuth, Sandbox, SessionFile, TurnEnd,
-    TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo, degraded, failed, line_echoes_value,
-    now_unix_ms, oauth_status, proxy_env, read_credentials_json, remove_credentials_file,
-    run_login_scaffold, unsupported, uuid_v4,
+    ModelInfo, NativeEnd, NativeOp, Profile, ProfileAuth, Sandbox, SessionFile, SteerAdvert,
+    SteerClass, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo, degraded, failed,
+    line_echoes_value, now_unix_ms, oauth_status, proxy_env, read_credentials_json,
+    remove_credentials_file, run_login_scaffold, unsupported, uuid_v4,
 };
 use ctx_sandbox::{ExecHandle, SandboxError, SandboxId, hostwrite};
 use ctx_wire::kits::{McpServer, McpTransport, ResolvedKit};
@@ -156,6 +156,27 @@ impl CodexEngine {
 impl Engine for CodexEngine {
     fn id(&self) -> EngineId {
         EngineId::new(ENGINE_ID)
+    }
+
+    fn steer_advert(&self) -> SteerAdvert {
+        // Both target kinds ride `turn/steer` on the app-server drive:
+        // the watched thread for the main agent, the child's own thread
+        // for a native node with an in-flight turn.
+        SteerAdvert {
+            main: Some(SteerClass::Injected),
+            native: Some(SteerClass::Injected),
+        }
+    }
+
+    fn turn_steer(&self, t: &TurnSpec) -> SteerAdvert {
+        // `turn/steer` exists only on the app-server drive; an
+        // unwatched `exec` turn has no mid-turn channel, so its steers
+        // degrade to the queue.
+        if t.watched {
+            self.steer_advert()
+        } else {
+            SteerAdvert::default()
+        }
     }
 
     fn provider_domains(&self) -> Vec<String> {
@@ -540,6 +561,12 @@ const QUERY_REQ_ID: u64 = 2;
 /// `turn/steer` requests carry `STEER_ID_BASE + step`, so an ack maps
 /// back to the ladder step it delivered.
 const STEER_ID_BASE: u64 = 100;
+
+/// `turn/steer` requests injecting `session.steer` text carry
+/// `INJECT_ID_BASE + n`. Delivery was already claimed at accept time,
+/// so their acks and rejects both drop without touching the ladder's
+/// `steered` bookkeeping.
+const INJECT_ID_BASE: u64 = 1_000_000;
 
 /// One newline-terminated JSON-RPC frame.
 /// The turn's prompt as codex receives it. A definition's
@@ -1728,6 +1755,9 @@ pub struct CodexAppServerParser {
     /// turn's usage at its end.
     last_usage: Option<(u64, u64)>,
     steered: u64,
+    /// `session.steer` injections written so far; numbers their
+    /// request ids above [`INJECT_ID_BASE`].
+    injects: u64,
     over: bool,
     /// Collaboration child threads observed this turn, keyed by thread
     /// id.
@@ -1763,6 +1793,7 @@ impl CodexAppServerParser {
             window: None,
             last_usage: None,
             steered: 0,
+            injects: 0,
             over: false,
             children: HashMap::new(),
             native_ops: Vec::new(),
@@ -1785,6 +1816,10 @@ impl CodexAppServerParser {
                 .and_then(Value::as_str)
                 .map(decode_error_message);
             return match id {
+                // A rejected inject is the accept-time race resolving:
+                // the target's turn ended first. Steer is best-effort,
+                // so the reject drops.
+                id if id >= INJECT_ID_BASE => Vec::new(),
                 // A failed steer leaves the step unacknowledged; the
                 // turn-end fallback injects it.
                 id if id > STEER_ID_BASE => Vec::new(),
@@ -1849,6 +1884,9 @@ impl CodexAppServerParser {
                 }
                 Vec::new()
             }
+            // An inject ack carries no bookkeeping; delivery was
+            // claimed at accept time.
+            id if id >= INJECT_ID_BASE => Vec::new(),
             id if id > STEER_ID_BASE => {
                 self.steered = self.steered.max(id - STEER_ID_BASE);
                 Vec::new()
@@ -2089,7 +2127,15 @@ impl CodexAppServerParser {
                 if self.children.get(thread).is_some_and(|c| c.closed) {
                     self.children.remove(thread);
                 }
-                self.open_child(thread, None, None, None, None);
+                if self.children.contains_key(thread) {
+                    // The announced child's first turn began: its node,
+                    // opened idle at the announcement, goes live.
+                    self.native_ops.push(NativeOp::TurnStarted {
+                        key: thread.to_owned(),
+                    });
+                } else {
+                    self.open_child(thread, None, None, None, None, true);
+                }
                 if let Some(child) = self.children.get_mut(thread) {
                     child.turn = params
                         .and_then(|p| p.get("turn"))
@@ -2228,7 +2274,7 @@ impl CodexAppServerParser {
                     .and_then(|s| s.get(*thread))
                     .and_then(|entry| entry.get("status"))
                     .and_then(Value::as_str);
-                self.open_child(thread, call_id, prompt, model, initial);
+                self.open_child(thread, call_id, prompt, model, initial, false);
                 opened.push(thread);
             }
         }
@@ -2302,9 +2348,11 @@ impl CodexAppServerParser {
     /// Tracks a child thread on first sighting, opening its native node
     /// under the reporting agent; a thread already tracked is a no-op.
     /// The announcing collab item carries the spawn prompt, model, and
-    /// initial state; a child first seen by its own frames opens bare.
-    /// `transcript` stays `None` - no per-child transcript source
-    /// exists, so the node stands on the lifecycle floor.
+    /// initial state, and announces ahead of the child's first turn
+    /// (`turn_live` false); a child first seen by its own `turn/started`
+    /// opens bare and live. `transcript` stays `None` - no per-child
+    /// transcript source exists, so the node stands on the lifecycle
+    /// floor.
     fn open_child(
         &mut self,
         thread: &str,
@@ -2312,6 +2360,7 @@ impl CodexAppServerParser {
         prompt: Option<&str>,
         model: Option<&str>,
         status: Option<&str>,
+        turn_live: bool,
     ) {
         if self.children.contains_key(thread) {
             return;
@@ -2326,6 +2375,7 @@ impl CodexAppServerParser {
             phase_index: None,
             phase_title: None,
             transcript: None,
+            turn_live,
         });
         let mut update = child_update(thread, TaskPhase::Started);
         update.call_id = call_id.map(str::to_owned);
@@ -2342,6 +2392,19 @@ impl CodexAppServerParser {
     /// `turn/steer` at the child requires it as `expectedTurnId`.
     pub fn child_turn(&self, thread: &str) -> Option<&str> {
         self.children.get(thread).and_then(|c| c.turn.as_deref())
+    }
+
+    /// Queues one `turn/steer` frame carrying the text as plain input.
+    fn push_steer(&mut self, id: u64, thread: &str, turn: &str, text: &str) {
+        self.pending_stdin.push(frame(
+            Some(id),
+            "turn/steer",
+            Some(json!({
+                "threadId": thread,
+                "expectedTurnId": turn,
+                "input": [{"type": "text", "text": text}],
+            })),
+        ));
     }
 
     /// Marks a child closed and pushes its finished update and close.
@@ -2450,24 +2513,51 @@ impl TurnParser for CodexAppServerParser {
         if self.over {
             return false;
         }
-        let (Some(thread), Some(turn)) = (self.exec.outcome.engine_session.clone(), &self.turn)
+        let (Some(thread), Some(turn)) =
+            (self.exec.outcome.engine_session.clone(), self.turn.clone())
         else {
             return false;
         };
-        self.pending_stdin.push(frame(
-            Some(STEER_ID_BASE + step),
-            "turn/steer",
-            Some(json!({
-                "threadId": thread,
-                "expectedTurnId": turn,
-                "input": [{"type": "text", "text": message}],
-            })),
-        ));
+        self.push_steer(STEER_ID_BASE + step, &thread, &turn, message);
         true
     }
 
     fn steered(&self) -> u64 {
         self.steered
+    }
+
+    fn steer_text(&mut self, text: &str) -> bool {
+        if self.over {
+            return false;
+        }
+        let (Some(thread), Some(turn)) =
+            (self.exec.outcome.engine_session.clone(), self.turn.clone())
+        else {
+            return false;
+        };
+        self.injects += 1;
+        self.push_steer(INJECT_ID_BASE + self.injects, &thread, &turn, text);
+        true
+    }
+
+    fn steer_native_text(&mut self, key: &str, text: &str) -> bool {
+        if self.over {
+            return false;
+        }
+        // The engine rejects turn/steer at a child with no in-flight
+        // turn, so an idle target refuses here without a round-trip.
+        let Some(child) = self.children.get(key) else {
+            return false;
+        };
+        if child.closed {
+            return false;
+        }
+        let Some(turn) = child.turn.clone() else {
+            return false;
+        };
+        self.injects += 1;
+        self.push_steer(INJECT_ID_BASE + self.injects, key, &turn, text);
+        true
     }
 
     fn interrupt(&mut self) -> bool {

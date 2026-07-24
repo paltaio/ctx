@@ -1,0 +1,334 @@
+//! `session.steer` against the fake engine: accept-time delivery
+//! classification, the `agent.steered` record, the queued degrade with
+//! none of send's riders, and the error matrix for unknown, finished,
+//! and native targets.
+
+#![expect(clippy::unwrap_used, reason = "tests fail loudly")]
+
+use std::time::Duration;
+
+use ctx::engine::{SteerAdvert, SteerClass};
+use ctx::harness::HarnessConfig;
+use ctx::session::{ManagerConfig, SessionError};
+use ctx::store::Store;
+use ctx::wire::{AgentStatus, Delivery, ErrorCode, Event, SessionState};
+use serde_json::json;
+
+#[path = "common/fake.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_fake;
+
+use common_fake::{
+    EXIT_OK, ScriptEngine, create_spec, decode, final_line, lines, rig, rig_with, session_line,
+    sleep_line, wait_state, wait_until,
+};
+
+fn steer_texts(events: &[Event]) -> Vec<(&str, Delivery, &str)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::AgentSteered(s) => Some((s.agent_id.as_str(), s.delivery, s.text.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn inputs<'a>(events: &'a [Event], text: &str) -> Vec<&'a str> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::AgentInput(i) if i.text == text => Some(i.agent_id.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn rebind_events(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, Event::AgentModel(_) | Event::AgentEngine(_)))
+        .count()
+}
+
+#[tokio::test]
+async fn a_steer_on_an_idle_agent_queues_and_drains_at_the_next_boundary() {
+    let rig = rig(&[
+        lines(&[session_line("es1"), sleep_line(30_000), EXIT_OK.to_owned()]),
+        lines(&[final_line("resumed"), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("long haul"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+    rig.manager.interrupt(&sid, None).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
+
+    // No injected advertisement: the steer degrades to the send queue,
+    // and the idle agent picks it up at once.
+    let delivery = rig
+        .manager
+        .steer(&sid, None, "pick it back up")
+        .await
+        .unwrap();
+    assert_eq!(delivery, Delivery::Queued);
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    // The queued text drains as the next turn's prompt, with none of
+    // send's riders: no rebind events, and the same binding on the
+    // resumed turn.
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[1].prompt, "pick it back up");
+    assert_eq!(specs[1].model, specs[0].model);
+    assert_eq!(
+        steer_texts(&events),
+        vec![("a1", Delivery::Queued, "pick it back up")]
+    );
+    assert_eq!(inputs(&events, "pick it back up"), vec!["a1"]);
+    assert_eq!(rebind_events(&events), 0);
+
+    // The event rides the wire stream in its contracted shape.
+    let frames = rig.store.events_after(&sid, 0).unwrap();
+    let steered = frames
+        .iter()
+        .find(|f| f.r#type == "agent.steered")
+        .expect("no agent.steered frame");
+    assert_eq!(
+        steered.data,
+        json!({"agent_id": "a1", "delivery": "queued", "text": "pick it back up"})
+    );
+
+    // A finished root stays invalid: steer never reopens a session.
+    let err = rig
+        .manager
+        .steer(&sid, None, "one more thing")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SessionError::NotSteerable { .. }),
+        "got {err:?}"
+    );
+    assert_eq!(err.wire_code(), ErrorCode::Invalid);
+    let after = decode(&rig.store.events_after(&sid, 0).unwrap());
+    assert_eq!(
+        steer_texts(&after).len(),
+        1,
+        "a refused steer records nothing"
+    );
+    assert_eq!(rig.engine.specs().len(), 2, "no turn started");
+    assert_eq!(
+        rig.store.read_meta(&sid).unwrap().state,
+        SessionState::Completed
+    );
+}
+
+#[tokio::test]
+async fn an_injected_steer_joins_the_running_turn() {
+    let engine = ScriptEngine::new(&[lines(&[
+        sleep_line(3000),
+        final_line("done"),
+        EXIT_OK.to_owned(),
+    ])])
+    .with_steer_advert(SteerAdvert {
+        main: Some(SteerClass::Injected),
+        native: None,
+    });
+    let rig = rig_with(engine, ManagerConfig::default(), HarnessConfig::default());
+    let sid = rig
+        .manager
+        .create_session(create_spec("stay on it"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+
+    let delivery = rig
+        .manager
+        .steer(&sid, None, "focus on the tests")
+        .await
+        .unwrap();
+    assert_eq!(delivery, Delivery::Injected);
+
+    // The text reaches the engine seam through the parser channel, and
+    // both records land at injection, while the turn still runs.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while rig.engine.steered_texts().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the steer never reached the parser channel"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(rig.engine.steered_texts(), vec!["focus on the tests"]);
+    let events = wait_until(&rig.store, &sid, |events| {
+        !inputs(events, "focus on the tests").is_empty()
+    })
+    .await;
+    assert_eq!(
+        steer_texts(&events),
+        vec![("a1", Delivery::Injected, "focus on the tests")]
+    );
+
+    // The injected text never queues: one turn total, one input record.
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(rig.engine.specs().len(), 1);
+    assert_eq!(inputs(&events, "focus on the tests"), vec!["a1"]);
+}
+
+#[tokio::test]
+async fn a_steer_of_an_unknown_agent_is_invalid() {
+    let rig = rig(&[lines(&[sleep_line(30_000), EXIT_OK.to_owned()])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("busy"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+
+    let err = rig.manager.steer(&sid, Some("a9"), "hi").await.unwrap_err();
+    assert!(
+        matches!(err, SessionError::NotSteerable { .. }),
+        "got {err:?}"
+    );
+    assert_eq!(err.wire_code(), ErrorCode::Invalid);
+}
+
+#[tokio::test]
+async fn a_native_advert_short_of_injected_is_unsupported() {
+    // A reserved class with no delivery machinery must answer loudly
+    // instead of riding the inject route.
+    let engine = ScriptEngine::new(&[lines(&[
+        json!({"native_open": {"key": "n1", "turn_live": true}}).to_string(),
+        sleep_line(5000),
+        EXIT_OK.to_owned(),
+    ])])
+    .with_steer_advert(SteerAdvert {
+        main: None,
+        native: Some(SteerClass::Relayed),
+    });
+    let rig = rig_with(engine, ManagerConfig::default(), HarnessConfig::default());
+    let sid = rig
+        .manager
+        .create_session(create_spec("hands off"))
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentStarted(s) if s.agent_id == "a2"))
+    })
+    .await;
+
+    let err = rig.manager.steer(&sid, Some("a2"), "hi").await.unwrap_err();
+    assert!(
+        matches!(err, SessionError::SteerUnsupported { .. }),
+        "got {err:?}"
+    );
+    assert_eq!(err.wire_code(), ErrorCode::Unsupported);
+}
+
+#[tokio::test]
+async fn a_native_node_steers_only_while_its_turn_is_in_flight() {
+    // n1 opens announcement-shaped (no in-flight turn yet), n2 opens
+    // live; only the live node takes an injection.
+    let engine = ScriptEngine::new(&[lines(&[
+        json!({"native_open": {"key": "n1"}}).to_string(),
+        json!({"native_open": {"key": "n2", "turn_live": true}}).to_string(),
+        sleep_line(5000),
+        EXIT_OK.to_owned(),
+    ])])
+    .with_steer_advert(SteerAdvert {
+        main: None,
+        native: Some(SteerClass::Injected),
+    });
+    let rig = rig_with(engine, ManagerConfig::default(), HarnessConfig::default());
+    let sid = rig
+        .manager
+        .create_session(create_spec("two nodes"))
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentStarted(s) if s.agent_id == "a3"))
+    })
+    .await;
+
+    let err = rig
+        .manager
+        .steer(&sid, Some("a2"), "not yet")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SessionError::NotSteerable { .. }),
+        "got {err:?}"
+    );
+    assert_eq!(err.wire_code(), ErrorCode::Invalid);
+
+    let delivery = rig.manager.steer(&sid, Some("a3"), "go now").await.unwrap();
+    assert_eq!(delivery, Delivery::Injected);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while rig.engine.steered_texts().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the steer never reached the parser channel"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(rig.engine.steered_texts(), vec!["n2:go now"]);
+
+    // The refused steer recorded nothing; the accepted one recorded its
+    // pair on the node.
+    let events = decode(&rig.store.events_after(&sid, 0).unwrap());
+    assert_eq!(
+        steer_texts(&events),
+        vec![("a3", Delivery::Injected, "go now")]
+    );
+    assert!(inputs(&events, "not yet").is_empty());
+    assert_eq!(inputs(&events, "go now"), vec!["a3"]);
+}
+
+#[tokio::test]
+async fn a_native_target_without_an_advertisement_is_unsupported() {
+    let rig = rig(&[lines(&[
+        json!({"native_open": {"key": "n1"}}).to_string(),
+        sleep_line(5000),
+        EXIT_OK.to_owned(),
+    ])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("hands off"))
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentStarted(s) if s.agent_id == "a2"))
+    })
+    .await;
+
+    let err = rig.manager.steer(&sid, Some("a2"), "hi").await.unwrap_err();
+    assert!(
+        matches!(err, SessionError::SteerUnsupported { .. }),
+        "got {err:?}"
+    );
+    assert_eq!(err.wire_code(), ErrorCode::Unsupported);
+
+    // Once the reporting turn is cut the node is orphaned: a finished
+    // target answers invalid, ahead of the capability question.
+    rig.manager.interrupt(&sid, None).await.unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events.iter().any(|e| {
+            matches!(e, Event::AgentFinished(f)
+                if f.agent_id == "a2" && f.status == AgentStatus::Orphaned)
+        })
+    })
+    .await;
+    let err = rig.manager.steer(&sid, Some("a2"), "hi").await.unwrap_err();
+    assert!(
+        matches!(err, SessionError::NotSteerable { .. }),
+        "got {err:?}"
+    );
+    assert_eq!(err.wire_code(), ErrorCode::Invalid);
+}

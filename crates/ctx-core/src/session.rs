@@ -23,14 +23,15 @@ use crate::bridge::BridgeClients;
 use crate::hub::EventHub;
 use crate::kits::{self, KitError, ResolvedKit};
 use crate::store::{SessionMeta, Store, StoreError};
-use ctx_engine::{CORE_RESERVED_ENV_KEYS, Engine, reserved_env_union};
+use ctx_engine::{CORE_RESERVED_ENV_KEYS, Engine, SteerClass, reserved_env_union};
 use ctx_image::cache::FetchError;
 use ctx_sandbox::{SandboxError, SandboxRegistry};
 use ctx_wire::egress::{EgressMode, EgressPolicy};
 use ctx_wire::waits::Waits;
 use ctx_wire::wire::{
-    AgentDefinition, ApprovalTimeout, ContextBudgetPolicy, ErrorCode, Event, Policies,
-    QuestionSpec, SessionCreate, SessionState, SessionStateChange, ToolSpec, error_chain,
+    AgentDefinition, ApprovalTimeout, ContextBudgetPolicy, Delivery, ErrorCode, Event, Policies,
+    QuestionSpec, SessionCreate, SessionState, SessionStateChange, SteerCapability, ToolSpec,
+    error_chain,
 };
 
 mod locks;
@@ -92,6 +93,10 @@ pub enum SessionError {
     NotDescendant { agent: String },
     #[error("agent {agent} is an observe-only native node")]
     ObserveOnly { agent: String },
+    #[error("agent {agent} cannot take a steer: {detail}")]
+    NotSteerable { agent: String, detail: String },
+    #[error("engine {engine} has no steer path for agent {agent}")]
+    SteerUnsupported { engine: String, agent: String },
     #[error("spawn would exceed max depth {max}")]
     DepthExceeded { max: u32 },
     #[error("spawn would exceed max live agents {max}")]
@@ -170,11 +175,13 @@ impl SessionError {
             | Self::EngineUnnamed
             | Self::RebindInvalid { .. }
             | Self::ObserveOnly { .. }
+            | Self::NotSteerable { .. }
             | Self::ToolsUnsupported { .. }
             | Self::ResultInvalid { .. }
             | Self::EngineNotInSession { .. }
             | Self::InvalidKit { .. }
             | Self::Store(StoreError::InvalidName { .. }) => ErrorCode::Invalid,
+            Self::SteerUnsupported { .. } => ErrorCode::Unsupported,
             Self::ResultSubmitted => ErrorCode::Stale,
             Self::BinaryFetch(e) => e.wire_code(),
             Self::Store(_) | Self::Internal { .. } => ErrorCode::Internal,
@@ -457,6 +464,29 @@ impl SessionManager {
     /// The registered engine ids.
     pub fn registered_engines(&self) -> BTreeSet<String> {
         self.engines_lock().keys().cloned().collect()
+    }
+
+    /// The steer capability block for a session able to run the given
+    /// engines: one entry per registered engine, mapped from its
+    /// adapter's advertisement.
+    pub fn steer_capabilities<'a>(
+        &self,
+        engines: impl IntoIterator<Item = &'a String>,
+    ) -> BTreeMap<String, SteerCapability> {
+        let adapters = self.engines_lock();
+        engines
+            .into_iter()
+            .filter_map(|name| {
+                adapters.get(name).map(|adapter| {
+                    let advert = adapter.steer_advert();
+                    let capability = SteerCapability {
+                        main: advert.main.map(steer_delivery),
+                        native: advert.native.map(steer_delivery),
+                    };
+                    (name.clone(), capability)
+                })
+            })
+            .collect()
     }
 
     /// Installs the ensurer session creation blocks on for each pinned
@@ -1081,6 +1111,34 @@ impl SessionManager {
             effort: effort.map(str::to_owned),
             engine: engine.map(str::to_owned),
             reopen,
+            reply,
+        })
+        .await
+    }
+
+    /// Delivers text into an agent (the root agent by default),
+    /// best-effort, and returns the delivery class achieved: `injected`
+    /// into a running turn the target's engine can steer mid-flight,
+    /// else `queued` on the target's ordinary send queue for its next
+    /// turn boundary. Steer carries none of send's riders: no rebinds,
+    /// no reopen, no revival.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing or killed session, an unknown
+    /// agent, a finished target, a native target whose engine
+    /// advertises no native steer path, or a native target with no
+    /// in-flight turn.
+    pub async fn steer(
+        &self,
+        sid: &str,
+        agent: Option<&str>,
+        text: &str,
+    ) -> Result<Delivery, SessionError> {
+        tracing::debug!(sid, ?agent, "steer requested");
+        self.command(sid, |reply| Cmd::Steer {
+            agent: agent.map(str::to_owned),
+            text: text.to_owned(),
             reply,
         })
         .await
@@ -1807,6 +1865,15 @@ impl SessionManager {
 
     fn sessions_lock(&self) -> MutexGuard<'_, HashMap<String, mpsc::Sender<Cmd>>> {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The wire delivery class an engine-layer steer class maps onto.
+fn steer_delivery(class: SteerClass) -> Delivery {
+    match class {
+        SteerClass::Injected => Delivery::Injected,
+        SteerClass::Queued => Delivery::Queued,
+        SteerClass::Relayed => Delivery::Relayed,
     }
 }
 

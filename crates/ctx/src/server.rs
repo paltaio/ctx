@@ -35,17 +35,18 @@ use crate::session::SessionError;
 use crate::store::{Store, StoreError};
 use crate::wire::{
     AccountAssign, AccountEntry, AccountIdentity, AccountListOk, AccountLogin, AccountLoginOk,
-    BridgeAnswer, BridgeData, BridgeResult, EngineBinaryStatus, EngineLogin, EngineLoginOk,
-    EngineLogout, EngineModels, EngineModelsOk, EngineStatus, EngineStatusOk, EngineUsage,
-    EngineUsageOk, ErrorCode, Event, EventFrame, FetchedBinary, Frame, FrameCodec, FrameReader,
-    FrameWriter, FramingError, FsEntry, FsEntryKind, FsList, FsListOk, FsRead, FsReadOk, Hello,
-    HelloOk, ImageFetch, ImageFetchOk, ImageReport, ImageStatusOk, KeyCreate, KeyCreateOk, KeyInfo,
-    KeyListOk, KeySummary, KitListOk, KitRow, KitSurface, LoginCancel, LoginDone, LoginInput,
-    LoginPrompt, ModelSummary, PROTO_VERSION, ProfileAuth, ProfileAuthState, ProfileCreate,
-    ProfileEnv, ProfileEnvOk, ProfileListOk, ProfileSetEnv, ProfileSummary, RateLimitAction,
-    RateLimitPolicy, ReqFrame, Request, ResFrame, SessionAttach, SessionAttachOk, SessionBroken,
-    SessionCreate, SessionCreateOk, SessionListOk, SessionRun, SessionSend, SessionSetProfile,
-    SessionState, SessionSummary, ToolResult, ToolSpec, error_chain,
+    BridgeAnswer, BridgeData, BridgeResult, Delivery, EngineBinaryStatus, EngineLogin,
+    EngineLoginOk, EngineLogout, EngineModels, EngineModelsOk, EngineStatus, EngineStatusOk,
+    EngineUsage, EngineUsageOk, ErrorCode, Event, EventFrame, FetchedBinary, Frame, FrameCodec,
+    FrameReader, FrameWriter, FramingError, FsEntry, FsEntryKind, FsList, FsListOk, FsRead,
+    FsReadOk, Hello, HelloOk, ImageFetch, ImageFetchOk, ImageReport, ImageStatusOk, KeyCreate,
+    KeyCreateOk, KeyInfo, KeyListOk, KeySummary, KitListOk, KitRow, KitSurface, LoginCancel,
+    LoginDone, LoginInput, LoginPrompt, ModelSummary, PROTO_VERSION, ProfileAuth, ProfileAuthState,
+    ProfileCreate, ProfileEnv, ProfileEnvOk, ProfileListOk, ProfileSetEnv, ProfileSummary,
+    RateLimitAction, RateLimitPolicy, ReqFrame, Request, ResFrame, SessionAttach, SessionAttachOk,
+    SessionBroken, SessionCreate, SessionCreateOk, SessionListOk, SessionRun, SessionSend,
+    SessionSetProfile, SessionState, SessionSteer, SessionSteerOk, SessionSummary, SteerCapability,
+    ToolResult, ToolSpec, error_chain,
 };
 
 use ctx_core::bridge::BridgeClients;
@@ -690,11 +691,12 @@ impl Server {
                         },
                         None => None,
                     };
+                    let steer = core.manager().steer_capabilities(spec.profiles.keys());
                     let result = core.create_session_owned(spec, owner).await;
                     // The reservation covers the create until its session
                     // is on disk, where the next admission's count sees it.
                     drop(reservation);
-                    HandlerOutcome::Create { id, result }
+                    HandlerOutcome::Create { id, steer, result }
                 });
                 Ok(())
             }
@@ -863,13 +865,14 @@ impl Server {
             HandlerOutcome::Simple { res } => {
                 sink.send(&Frame::Res(res)).await?;
             }
-            HandlerOutcome::Create { id, result } => match result {
+            HandlerOutcome::Create { id, steer, result } => match result {
                 Ok(session) => {
                     let sid = session.id().to_owned();
                     let res = ok_res(
                         &id,
                         &SessionCreateOk {
                             session: sid.clone(),
+                            steer,
                         },
                     );
                     sink.send(&Frame::Res(res)).await?;
@@ -1048,6 +1051,10 @@ impl Server {
             },
             Request::SessionRun(run) => match run_routed(core, run).await {
                 Ok(()) => ResFrame::ok_empty(id),
+                Err(e) => ctx_res(id, &e),
+            },
+            Request::SessionSteer(steer) => match steer_routed(core, &steer).await {
+                Ok(delivery) => ok_res(id, &SessionSteerOk { delivery }),
                 Err(e) => ctx_res(id, &e),
             },
             Request::SessionInterrupt(interrupt) => {
@@ -1328,6 +1335,22 @@ async fn send_routed(core: &Ctx, send: &SessionSend) -> Result<(), CtxError> {
             Ok(manager
                 .send(sid, agent, text, model, effort, engine, true)
                 .await?)
+        }
+        result => Ok(result?),
+    }
+}
+
+/// Routes a wire steer the same way as a send: adoption first when the
+/// session has no live task, then the manager classifies and performs
+/// the delivery.
+async fn steer_routed(core: &Ctx, steer: &SessionSteer) -> Result<Delivery, CtxError> {
+    let manager = core.manager();
+    let sid = &steer.session;
+    let agent = steer.agent.as_deref();
+    match manager.steer(sid, agent, &steer.text).await {
+        Err(SessionError::NotFound { .. }) => {
+            core.adopt_session(sid).await?;
+            Ok(manager.steer(sid, agent, &steer.text).await?)
         }
         result => Ok(result?),
     }
@@ -3025,6 +3048,8 @@ enum HandlerOutcome {
     /// core failure to answer with.
     Create {
         id: String,
+        /// The steer capability block for the create's profiled engines.
+        steer: BTreeMap<String, SteerCapability>,
         result: Result<Session, CtxError>,
     },
     /// A built login flow to answer then drive, or the response frame to
@@ -3215,6 +3240,7 @@ fn required_grant(request: &Request) -> Grant {
         | Request::FsRead(_) => Grant::Read,
         Request::SessionCreate(_)
         | Request::SessionSend(_)
+        | Request::SessionSteer(_)
         | Request::SessionRun(_)
         | Request::SessionInterrupt(_)
         | Request::SessionKill(_)
@@ -3264,6 +3290,7 @@ fn bridge_capable(caps: &[String], authority: &Authority) -> bool {
 fn addressed_session(request: &Request) -> Option<&str> {
     match request {
         Request::SessionSend(r) => Some(&r.session),
+        Request::SessionSteer(r) => Some(&r.session),
         Request::SessionRun(r) => Some(&r.session),
         Request::SessionInterrupt(r) => Some(&r.session),
         Request::SessionAttach(r) => Some(&r.session),

@@ -27,10 +27,10 @@ use ctx_engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, IoStep,
     LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink,
     ModelInfo, NativeEnd, NativeOp, Profile, ProfileAuth, RateLimitSignal, Sandbox, SessionFile,
-    SteerFiles, ToolSurface, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
-    degraded, failed, line_echoes_value, nonempty, now_unix_ms, oauth_status, proxy_env,
-    read_credentials_json, remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported,
-    uuid_v4,
+    SteerAdvert, SteerClass, SteerFiles, ToolSurface, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
+    TurnUsage, UsageInfo, degraded, failed, line_echoes_value, nonempty, now_unix_ms, oauth_status,
+    proxy_env, read_credentials_json, remove_credentials_file, rfc3339_utc, run_login_scaffold,
+    unsupported, uuid_v4,
 };
 use ctx_sandbox::{ExecHandle, SandboxError, SandboxId};
 use ctx_wire::kits::{McpServer, McpTransport, ResolvedKit};
@@ -519,6 +519,16 @@ impl ClaudeEngine {
 impl Engine for ClaudeEngine {
     fn id(&self) -> EngineId {
         EngineId::new(ENGINE_ID)
+    }
+
+    fn steer_advert(&self) -> SteerAdvert {
+        // One process per turn: a steered text joins the send queue and
+        // runs as the next turn's stdin prompt. No channel addresses a
+        // native child, so native targets have no steer path.
+        SteerAdvert {
+            main: Some(SteerClass::Queued),
+            native: None,
+        }
     }
 
     fn provider_domains(&self) -> Vec<String> {
@@ -2010,6 +2020,9 @@ impl ClaudeParser {
             phase_index: None,
             phase_title: None,
             transcript,
+            // Task starts announce the node; the stream carries no
+            // engine turn for it, so it never reads as steerable.
+            turn_live: false,
         });
         self.native_ops.push(NativeOp::Update {
             key: update.task_id.clone(),
@@ -2124,6 +2137,10 @@ impl ClaudeParser {
                         .and_then(|v| u32::try_from(v).ok()),
                     phase_title: text("phaseTitle"),
                     transcript,
+                    // Progress entries announce the node; the stream
+                    // carries no engine turn for it, so it never reads
+                    // as steerable.
+                    turn_live: false,
                 });
             }
             let count = |name: &str| entry.get(name).and_then(Value::as_u64);

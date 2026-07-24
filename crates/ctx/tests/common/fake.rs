@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use ctx::engine::fake::{FakeParser, SCRIPT_ENV};
 use ctx::engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx,
-    LoginFlow, ModelInfo, Profile, ProfileAuth, Sandbox, SteerFiles, ToolSurface, TurnParser,
-    TurnSpec, UsageInfo,
+    LoginFlow, ModelInfo, NativeOp, Profile, ProfileAuth, Sandbox, SteerAdvert, SteerFiles,
+    ToolSurface, TurnOutcome, TurnParser, TurnSpec, UsageInfo,
 };
 use ctx::harness::{HarnessConfig, HarnessServer};
 use ctx::kits::ResolvedKit;
@@ -45,6 +45,11 @@ pub(crate) struct ScriptEngine {
     /// Whether the engine claims a steer-file channel for mid-turn
     /// escalation delivery.
     steer: bool,
+    /// The steer capability the engine advertises; none/none by default.
+    steer_advert: SteerAdvert,
+    /// Texts the parsers' steer channels received; native texts record
+    /// as `<key>:<text>`.
+    steered_texts: Arc<Mutex<Vec<String>>>,
     /// Builds each turn's parser; `None` uses the fake parser.
     parser: Option<fn() -> Box<dyn TurnParser>>,
     /// Whether watched turns run the codex app-server drive: the engine
@@ -95,6 +100,8 @@ impl ScriptEngine {
             model_windows: None,
             default_window: None,
             steer: false,
+            steer_advert: SteerAdvert::default(),
+            steered_texts: Arc::new(Mutex::new(Vec::new())),
             parser: None,
             app_server: false,
             runtime_window: false,
@@ -161,6 +168,19 @@ impl ScriptEngine {
         Arc::get_mut(&mut self).unwrap().files_adapter =
             Some(Arc::new(ctx::engine::claude::ClaudeEngine::new()));
         self
+    }
+
+    /// Advertises a steer capability; call on a freshly built engine,
+    /// before it is shared. Texts injected through the parsers'
+    /// `steer_text` channel land in [`ScriptEngine::steered_texts`].
+    pub(crate) fn with_steer_advert(mut self: Arc<Self>, advert: SteerAdvert) -> Arc<Self> {
+        Arc::get_mut(&mut self).unwrap().steer_advert = advert;
+        self
+    }
+
+    /// The texts the parsers' `steer_text` channel received so far.
+    pub(crate) fn steered_texts(&self) -> Vec<String> {
+        self.steered_texts.lock().unwrap().clone()
     }
 
     /// Adds an adapter-declared reserved env key beyond [`SCRIPT_ENV`];
@@ -301,8 +321,24 @@ impl Engine for ScriptEngine {
     fn parser(&self) -> Box<dyn TurnParser> {
         match self.parser {
             Some(build) => build(),
-            None => Box::new(FakeParser::default()),
+            None => Box::new(SteerRecordingParser {
+                inner: FakeParser::default(),
+                steered: Arc::clone(&self.steered_texts),
+            }),
         }
+    }
+
+    fn steer_advert(&self) -> SteerAdvert {
+        self.steer_advert
+    }
+
+    fn turn_steer(&self, t: &TurnSpec) -> SteerAdvert {
+        // Mirrors the codex shape: the drive's steer channel exists
+        // only on watched turns, so unwatched turns advertise nothing.
+        if self.app_server && !t.watched {
+            return SteerAdvert::default();
+        }
+        self.steer_advert
     }
 
     fn turn_parser(&self, t: &TurnSpec) -> Box<dyn TurnParser> {
@@ -405,6 +441,50 @@ impl Engine for ScriptEngine {
             ok: true,
             detail: None,
         })
+    }
+}
+
+/// The fake parser plus recording `steer_text`/`steer_native_text`
+/// channels, so a test can prove an injected steer reached the engine
+/// seam; native texts record as `<key>:<text>`.
+struct SteerRecordingParser {
+    inner: FakeParser,
+    steered: Arc<Mutex<Vec<String>>>,
+}
+
+impl TurnParser for SteerRecordingParser {
+    fn feed_line(&mut self, line: &str) -> Vec<ctx::wire::Event> {
+        self.inner.feed_line(line)
+    }
+
+    fn engine_session(&self) -> Option<String> {
+        self.inner.engine_session()
+    }
+
+    fn occupancy(&self) -> Option<u64> {
+        self.inner.occupancy()
+    }
+
+    fn steer_text(&mut self, text: &str) -> bool {
+        self.steered.lock().unwrap().push(text.to_owned());
+        true
+    }
+
+    fn steer_native_text(&mut self, key: &str, text: &str) -> bool {
+        self.steered.lock().unwrap().push(format!("{key}:{text}"));
+        true
+    }
+
+    fn take_native_ops(&mut self) -> Vec<NativeOp> {
+        self.inner.take_native_ops()
+    }
+
+    fn feed_transcript_line(&mut self, key: &str, line: &str) -> Vec<ctx::wire::Event> {
+        self.inner.feed_transcript_line(key, line)
+    }
+
+    fn finish(self: Box<Self>) -> TurnOutcome {
+        Box::new(self.inner).finish()
     }
 }
 

@@ -20,9 +20,11 @@
 //!   engine-side.
 //! - `{"native_open": {"key": "<k>", "parent": "<k>"?, "name": "<text>"?,
 //!   "model": "<id>"?, "phase_index": <n>?, "phase_title": "<text>"?,
-//!   "transcript": "<relpath>"?}}`
+//!   "transcript": "<relpath>"?, "turn_live": <bool>?}}`
 //!   opens a native node under the turn's agent (or under the node
-//!   keyed `parent`); `transcript` names the node's tailable transcript
+//!   keyed `parent`); `turn_live` marks the node as opening with an
+//!   in-flight turn (default false, the announcement shape), and
+//!   `transcript` names the node's tailable transcript
 //!   file relative to the session's engine-state dir. Transcript lines
 //!   normalize as `{"input": "<text>"}` -> `agent.input` and
 //!   `{"text": "<text>"}` -> final `agent.text`; anything else yields
@@ -261,6 +263,10 @@ fn native_open(open: &Value) -> Option<NativeOp> {
             .and_then(|v| u32::try_from(v).ok()),
         phase_title: text("phase_title"),
         transcript: text("transcript"),
+        turn_live: open
+            .get("turn_live")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
 }
 

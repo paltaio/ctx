@@ -76,6 +76,24 @@ pub trait Engine: Send + Sync {
     /// The engine this adapter drives.
     fn id(&self) -> EngineId;
 
+    /// The best steer delivery class the adapter can achieve per target
+    /// kind, not a per-call guarantee. The default advertises neither
+    /// kind: steers of the engine's ctx-driven agents degrade to the
+    /// send queue, and steers of its native nodes are unsupported.
+    fn steer_advert(&self) -> SteerAdvert {
+        SteerAdvert::default()
+    }
+
+    /// The steer delivery classes reachable on one specific turn,
+    /// recorded as the turn starts and consulted for every mid-turn
+    /// steer of it. Engines whose steer channel exists only on some
+    /// turns override this so steers of the others degrade honestly;
+    /// the default is the static advertisement.
+    fn turn_steer(&self, t: &TurnSpec) -> SteerAdvert {
+        let _ = t;
+        self.steer_advert()
+    }
+
     /// The provider endpoints this engine's CLI must reach; the union
     /// across registered engines seeds every session's egress allowlist.
     fn provider_domains(&self) -> Vec<String>;
@@ -260,6 +278,28 @@ pub trait Engine: Send + Sync {
     async fn health(&self, s: &dyn Sandbox) -> Result<HealthReport, EngineError>;
 }
 
+/// One engine's steer advertisement: the best delivery class the
+/// adapter can achieve per target kind. `None` means the adapter has
+/// no steer channel for that kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SteerAdvert {
+    /// The engine's ctx-driven agents.
+    pub main: Option<SteerClass>,
+    /// The engine's native nodes.
+    pub native: Option<SteerClass>,
+}
+
+/// A steer delivery class, in engine-layer vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteerClass {
+    /// The text joins the target's current turn.
+    Injected,
+    /// The text runs at the target's next turn boundary.
+    Queued,
+    /// The text is handed to the target's parent to forward.
+    Relayed,
+}
+
 /// What one turn needs from an adapter.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TurnSpec {
@@ -378,7 +418,14 @@ pub enum NativeOp {
         /// node with no per-node transcript source, which stays at the
         /// lifecycle floor.
         transcript: Option<String>,
+        /// Whether the node has an in-flight engine turn at open:
+        /// false for a spawn announcement ahead of the node's first
+        /// turn, true for a node first seen by its running turn.
+        turn_live: bool,
     },
+    /// The node open under `key` began an engine turn; it carries an
+    /// in-flight turn from here until it closes.
+    TurnStarted { key: String },
     /// A `task.update` for the engine-side task backing a node: the
     /// session layer stamps the node's agent id and emits it, so task
     /// progress attributes to the node instead of the reporting agent.
@@ -470,6 +517,22 @@ pub trait TurnParser: Send {
     /// acknowledged re-delivers as a turn-boundary injection.
     fn steered(&self) -> u64 {
         0
+    }
+
+    /// Queues text for injection into the running turn. `false` when
+    /// the parser has no mid-turn channel; the caller then queues the
+    /// text at the agent's next turn boundary instead.
+    fn steer_text(&mut self, text: &str) -> bool {
+        let _ = text;
+        false
+    }
+
+    /// Queues text for injection into the in-flight turn of the native
+    /// node open under `key`. `false` when the parser has no channel
+    /// to the node.
+    fn steer_native_text(&mut self, key: &str, text: &str) -> bool {
+        let _ = (key, text);
+        false
     }
 
     /// Queues an engine-level interrupt of the running turn. `false`

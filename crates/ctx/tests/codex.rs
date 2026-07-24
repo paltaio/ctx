@@ -2432,11 +2432,13 @@ fn a_spawned_child_thread_derives_a_native_node() {
             phase_index,
             phase_title,
             transcript,
+            turn_live,
         },
         NativeOp::Update {
             key: k1,
             update: started,
         },
+        NativeOp::TurnStarted { key: k_live },
         NativeOp::Update {
             key: k2,
             update: reply,
@@ -2456,6 +2458,14 @@ fn a_spawned_child_thread_derives_a_native_node() {
     };
     assert_eq!(key, CHILD, "the node is keyed by the child thread id");
     assert_eq!(parent, &None);
+    assert!(
+        !turn_live,
+        "the announcement opens the node ahead of its first turn"
+    );
+    assert_eq!(
+        k_live, CHILD,
+        "the child's turn/started marks the announced node live"
+    );
     assert_eq!(name.as_deref(), Some("Reply with the single word: pong"));
     assert_eq!(model.as_deref(), Some("gpt-5.4-mini"));
     assert_eq!((*phase_index, phase_title.as_deref()), (None, None));
@@ -2579,11 +2589,13 @@ fn a_child_still_open_at_the_parent_turn_end_gets_no_engine_close() {
         NativeOp::Update {
             update: started, ..
         },
+        NativeOp::TurnStarted { key: k_live },
     ] = run.ops.as_slice()
     else {
         panic!("unexpected ops: {:#?}", run.ops);
     };
     assert_eq!(key, CHILD);
+    assert_eq!(k_live, CHILD);
     assert_eq!(name.as_deref(), Some("Reply with the single word: done."));
     assert_eq!(started.status.as_deref(), Some("pendingInit"));
 
@@ -2607,6 +2619,7 @@ fn a_cold_child_turn_started_opens_the_node_defensively() {
             name,
             model,
             transcript,
+            turn_live,
             ..
         },
         NativeOp::Update { update, .. },
@@ -2616,6 +2629,7 @@ fn a_cold_child_turn_started_opens_the_node_defensively() {
     };
     assert_eq!(key, "ch-9");
     assert_eq!((name, model, transcript), (&None, &None, &None));
+    assert!(turn_live, "a cold turn/started opens the node live");
     assert_eq!(update.phase, TaskPhase::Started);
 
     // The child's turn id never becomes the steer target.
@@ -2675,11 +2689,13 @@ fn a_send_input_re_drive_reopens_a_fresh_child_node() {
             key: open1,
             name: name1,
             model: model1,
+            turn_live: live1,
             ..
         },
         NativeOp::Update {
             update: started1, ..
         },
+        NativeOp::TurnStarted { key: k_live },
         NativeOp::Update { update: reply1, .. },
         NativeOp::Update { update: spend1, .. },
         NativeOp::Update {
@@ -2697,6 +2713,7 @@ fn a_send_input_re_drive_reopens_a_fresh_child_node() {
             phase_index: phase2,
             phase_title: title2,
             transcript: transcript2,
+            turn_live: live2,
         },
         NativeOp::Update {
             update: started2, ..
@@ -2714,9 +2731,10 @@ fn a_send_input_re_drive_reopens_a_fresh_child_node() {
     else {
         panic!("unexpected ops: {:#?}", run.ops);
     };
-    for key in [open1, close1, open2, close2] {
+    for key in [open1, close1, open2, close2, k_live] {
         assert_eq!(key, CHILD, "both cycles key by the child thread id");
     }
+    assert!(!live1, "the announced open precedes the child's first turn");
     assert_eq!(name1.as_deref(), Some("reply with the single word red"));
     assert_eq!(model1.as_deref(), Some("gpt-5.4-mini"));
     assert_eq!(started1.phase, TaskPhase::Started);
@@ -2732,11 +2750,13 @@ fn a_send_input_re_drive_reopens_a_fresh_child_node() {
     );
 
     // The reopened node is a defensive open: the re-drive carries no
-    // spawn prompt or model on the child stream.
+    // spawn prompt or model on the child stream, and its turn/started
+    // opens it live.
     assert_eq!(
         (name2, model2, parent2, transcript2),
         (&None, &None, &None, &None)
     );
+    assert!(live2, "the re-driven open fires on turn/started");
     assert_eq!((*phase2, title2.as_deref()), (None, None));
     assert_eq!(started2.phase, TaskPhase::Started);
     assert_eq!(started2.call_id, None);
@@ -2876,4 +2896,142 @@ fn a_send_input_echo_never_closes_the_running_node_but_a_wait_echo_does() {
         ),
         "unexpected ops: {ops:#?}"
     );
+}
+
+// session.steer injection: the embedder text as a raw turn/steer.
+
+#[test]
+fn a_main_inject_emits_the_raw_turn_steer_and_stays_off_the_ladder() {
+    let watched = TurnSpec {
+        watched: true,
+        ..spec(None)
+    };
+    let mut early = CodexAppServerParser::new(&watched);
+    assert!(
+        !early.steer_text("too soon"),
+        "no channel before the turn is known"
+    );
+
+    let mut parser = started_drive();
+    assert!(parser.steer_text("look at ci first"));
+    let frames = parser.take_stdin();
+    assert_eq!(frames.len(), 1);
+    let steer: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(steer["method"], "turn/steer");
+    assert_eq!(steer["params"]["threadId"], "th-1");
+    assert_eq!(steer["params"]["expectedTurnId"], "tu-1");
+    assert_eq!(steer["params"]["input"][0]["type"], "text");
+    assert_eq!(steer["params"]["input"][0]["text"], "look at ci first");
+
+    // The inject id space never feeds the ladder's delivery marker.
+    let id = steer["id"].as_u64().unwrap();
+    assert!(
+        parser
+            .feed_line(&format!(r#"{{"id":{id},"result":{{"turnId":"tu-1"}}}}"#))
+            .is_empty()
+    );
+    assert_eq!(parser.steered(), 0);
+
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"completed"}}}"#,
+    );
+    assert!(
+        !parser.steer_text("gone"),
+        "no channel once the turn is over"
+    );
+}
+
+#[test]
+fn an_async_inject_reject_degrades_without_touching_the_turn() {
+    let mut parser = started_drive();
+    assert!(parser.steer_text("late text"));
+    let frames = parser.take_stdin();
+    let steer: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    let id = steer["id"].as_u64().unwrap();
+    let events = parser.feed_line(&format!(
+        r#"{{"id":{id},"error":{{"code":-32600,"message":"no active turn to steer"}}}}"#
+    ));
+    assert!(events.is_empty(), "the reject is not an engine failure");
+    assert!(!parser.turn_over());
+    assert_eq!(parser.steered(), 0);
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"completed"}}}"#,
+    );
+    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Completed));
+}
+
+#[test]
+fn a_child_inject_targets_its_in_flight_turn_and_idle_windows_refuse() {
+    const CHILD: &str = "019f90eb-c3f2-7510-aad1-e8c422ed22cc";
+    const TURN_1: &str = "019f90eb-c410-7f11-908d-134941c75019";
+    const TURN_2: &str = "019f90eb-d59f-7371-97f8-64414ae0450a";
+    let watched = TurnSpec {
+        watched: true,
+        ..spec(None)
+    };
+    let mut parser = CodexAppServerParser::new(&watched);
+    let text = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/codex/native-child-multiturn.jsonl"),
+    )
+    .unwrap();
+    let mut lines = text.lines();
+
+    // At the spawn announcement the child is known but has no in-flight
+    // turn: the steer refuses without an engine round-trip.
+    for line in lines.by_ref() {
+        parser.feed_line(line);
+        let opened = parser
+            .take_native_ops()
+            .iter()
+            .any(|op| matches!(op, NativeOp::Open { key, .. } if key == CHILD));
+        if opened {
+            break;
+        }
+    }
+    assert_eq!(parser.child_turn(CHILD), None);
+    assert!(!parser.steer_native_text(CHILD, "not yet"));
+
+    // Mid first child turn: the frame rides the child's own thread and
+    // its current turn id, the text verbatim.
+    for line in lines.by_ref() {
+        parser.feed_line(line);
+        if parser.child_turn(CHILD) == Some(TURN_1) {
+            break;
+        }
+    }
+    parser.take_stdin();
+    assert!(!parser.steer_native_text("th-unknown", "hi"));
+    assert!(parser.steer_native_text(CHILD, "make it red"));
+    let frames = parser.take_stdin();
+    assert_eq!(frames.len(), 1);
+    let steer: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(steer["method"], "turn/steer");
+    assert_eq!(steer["params"]["threadId"], CHILD);
+    assert_eq!(steer["params"]["expectedTurnId"], TURN_1);
+    assert_eq!(steer["params"]["input"][0]["text"], "make it red");
+
+    // Idle after its turn/completed: the closed entry refuses.
+    for line in lines.by_ref() {
+        parser.feed_line(line);
+        if parser.child_turn(CHILD).is_none() {
+            break;
+        }
+    }
+    assert!(!parser.steer_native_text(CHILD, "too late"));
+
+    // The re-driven second turn steers under its own turn id.
+    for line in lines.by_ref() {
+        parser.feed_line(line);
+        if parser.child_turn(CHILD) == Some(TURN_2) {
+            break;
+        }
+    }
+    parser.take_stdin();
+    assert!(parser.steer_native_text(CHILD, "make it blue"));
+    let frames = parser.take_stdin();
+    let steer: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(steer["params"]["threadId"], CHILD);
+    assert_eq!(steer["params"]["expectedTurnId"], TURN_2);
+    assert_eq!(steer["params"]["input"][0]["text"], "make it blue");
 }
