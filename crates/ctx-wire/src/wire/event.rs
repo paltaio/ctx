@@ -11,6 +11,8 @@ wire_enum! {
         "session.state" => SessionState(SessionStateChange),
         "session.profile" => SessionProfile(SessionProfile),
         "session.kit" => SessionKit(SessionKit),
+        "session.lineage" => SessionLineage(SessionLineage),
+        "session.forked" => SessionForked(SessionForked),
         "agent.started" => AgentStarted(AgentStarted),
         "agent.input" => AgentInput(AgentInput),
         "agent.steered" => AgentSteered(AgentSteered),
@@ -78,6 +80,61 @@ pub struct SessionKit {
     /// The redacted capability surface, the same shape `kit.list` rows
     /// carry.
     pub kit: KitSurface,
+}
+
+/// A fork's ancestry record, persisted in the fork's own log among the
+/// create-time events before the root `agent.started`. Immutable for
+/// the session's life; the fork's authoritative lineage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionLineage {
+    /// The parent session's id.
+    pub parent: String,
+    /// The resolved conversation-boundary seq in the parent's log.
+    pub seq: u64,
+    /// The fork request's `seq`, present only when one was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_seq: Option<u64>,
+    pub initiator: ForkInitiator,
+    /// The path this fork took, decided at fork time.
+    pub mechanism: ForkMechanism,
+    /// The engine the fork starts on.
+    pub engine: String,
+    /// The model the fork starts on.
+    pub model: String,
+}
+
+/// A fork was taken from this session, appended to the parent's log at
+/// fork time. Informational: it drives no state transition, and it may
+/// dangle after the fork is deleted - the fork's [`SessionLineage`] is
+/// the authoritative ancestry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionForked {
+    /// The fork's session id.
+    pub session: String,
+    /// The resolved conversation-boundary seq in this session's log -
+    /// the fork point, not this event's own seq.
+    pub seq: u64,
+    pub initiator: ForkInitiator,
+}
+
+/// Who took a fork.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ForkInitiator {
+    /// Every wire fork; embedders act for operators.
+    Operator,
+}
+
+/// Which path a fork took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ForkMechanism {
+    /// A truncate-copy of the parent's native conversation; the fork's
+    /// first turn resumes it.
+    Native,
+    /// A carry-rendered replay delivered to a fresh native session on
+    /// the fork's first turn.
+    Carry,
 }
 
 /// The session lifecycle states.

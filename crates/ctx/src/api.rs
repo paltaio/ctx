@@ -30,7 +30,9 @@ use crate::sandbox::{
 use crate::server::{EventHub, Subscription};
 use crate::session::{ManagerConfig, SessionError, SessionManager, SessionSandboxRunner};
 use crate::store::{FsStore, Store, StoreError};
-use crate::wire::{Event, EventFrame, Log, SessionCreate, SessionState, ToolSpec, error_chain};
+use crate::wire::{
+    Event, EventFrame, Log, SessionCreate, SessionFork, SessionState, ToolSpec, error_chain,
+};
 
 /// The owner name crate-registered callback tools are held under in the
 /// harness tool registry.
@@ -59,6 +61,10 @@ pub enum CtxError {
     Engine(#[from] EngineError),
     #[error(transparent)]
     Answer(#[from] AnswerError),
+    /// The operation's wire shape exists but this core does not
+    /// implement it.
+    #[error("{op} is not implemented")]
+    Unimplemented { op: &'static str },
     #[error("blocking task failed")]
     Task,
 }
@@ -69,6 +75,10 @@ pub enum CtxError {
 /// a `Some` struct is taken whole, with no per-field merge into the
 /// defaults.
 pub type SessionSpec = SessionCreate;
+
+/// What a fork is created from: the wire `session.fork` data under its
+/// embedding-surface name.
+pub type ForkSpec = SessionFork;
 
 /// One callback handler's boxed future.
 type ToolFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
@@ -860,6 +870,19 @@ impl Ctx {
             inner: Arc::clone(&self.inner),
             sid,
         })
+    }
+
+    /// Forks a session over the wire `session.fork` vocabulary: a new
+    /// session continuing from a conversation boundary of the parent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown parent. Fork provisioning is not
+    /// implemented; every call with an existing parent fails
+    /// [`CtxError::Unimplemented`].
+    pub async fn fork_session(&self, spec: ForkSpec) -> Result<Session, CtxError> {
+        self.session(&spec.session).await?;
+        Err(CtxError::Unimplemented { op: "session.fork" })
     }
 
     /// Binds a session's harness and egress-proxy sockets; sockets this

@@ -15,6 +15,7 @@ wire_enum! {
     Request {
         "hello" => Hello(Hello),
         "session.create" => SessionCreate(Box<SessionCreate>),
+        "session.fork" => SessionFork(SessionFork),
         "session.send" => SessionSend(SessionSend),
         "session.steer" => SessionSteer(SessionSteer),
         "session.run" => SessionRun(SessionRun),
@@ -167,6 +168,48 @@ pub struct EgressSpec {
     pub allow: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny: Vec<String>,
+}
+
+/// Creates a new session that continues from a conversation boundary of
+/// an existing one. The parent is never interrupted or mutated; the
+/// fork starts resting, its first turn driven by the first send.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionFork {
+    /// The parent session.
+    pub session: String,
+    /// The fork point in the parent's log; the fork resolves to the
+    /// nearest conversation boundary at or before it. Absent means the
+    /// newest boundary at fork time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    pub workspace: ForkWorkspace,
+    /// Overrides the engine the fork starts on; absent inherits the
+    /// resolved boundary's binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    /// Overrides the model the fork starts on; absent inherits the
+    /// resolved boundary's binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The fork root's engine-opaque reasoning effort; absent means the
+    /// engine default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Profile entries merged over the parent's profile map.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, String>,
+}
+
+/// What a fork's workspace starts as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ForkWorkspace {
+    /// A new empty session-owned directory, plus whatever the inherited
+    /// kit snapshot materializes.
+    Fresh,
+    /// A recursive clone of the parent's workspace as it exists at fork
+    /// time.
+    Copy,
 }
 
 /// Queues a user turn; the root agent unless `agent` names another.

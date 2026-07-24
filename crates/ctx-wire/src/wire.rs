@@ -75,11 +75,11 @@ pub use event::{
     AgentModelDiverged, AgentReasoning, AgentSource, AgentStarted, AgentStatus, AgentSteered,
     AgentText, ApprovalRequested, BridgeCancel, BridgeChunk, BridgeExec, BridgeOp, BridgeRead,
     BridgeRequest, BridgeWrite, CarryElision, ContextUsage, Delivery, EngineAttempt, Event,
-    LockConflict, Log, LoginDone, LoginPrompt, Notify, QuestionAsked, QuestionExpired,
-    QuestionOption, QuestionSpec, RateLimited, RateLimitedAction, SessionBroken, SessionKit,
-    SessionProfile, SessionResult, SessionState, SessionStateChange, TaskPhase, TaskUpdate,
-    TaskUsage, ToolCallback, ToolFinished, ToolOutput, ToolStarted, TurnInterrupted, TurnStarted,
-    TurnUsage, Usage,
+    ForkInitiator, ForkMechanism, LockConflict, Log, LoginDone, LoginPrompt, Notify, QuestionAsked,
+    QuestionExpired, QuestionOption, QuestionSpec, RateLimited, RateLimitedAction, SessionBroken,
+    SessionForked, SessionKit, SessionLineage, SessionProfile, SessionResult, SessionState,
+    SessionStateChange, TaskPhase, TaskUpdate, TaskUsage, ToolCallback, ToolFinished, ToolOutput,
+    ToolStarted, TurnInterrupted, TurnStarted, TurnUsage, Usage,
 };
 pub use framing::{FrameCodec, FrameReader, FrameWriter, FramingError};
 pub use request::{
@@ -87,21 +87,22 @@ pub use request::{
     ApprovalPolicy, ApprovalTimeout, BRIDGE_CHUNK_MAX, BridgeAnswer, BridgeData, BridgePolicy,
     BridgeResult, Caps, ContextBudget, ContextBudgetPolicy, ContextStep, EgressSpec,
     EngineDeathPolicy, EngineHealth, EngineLogin, EngineLogout, EngineModels, EngineStatus,
-    EngineUsage, FsList, FsRead, Hello, ImageBuild, ImageFetch, ImageStatus, KeyCreate, KeyList,
-    KeyRevoke, KitList, LoginCancel, LoginInput, Policies, ProfileCreate, ProfileDelete,
-    ProfileEnv, ProfileList, ProfileSetEnv, QuestionAnswer, QuestionPolicy, RESERVED_TOOL_NAMES,
-    RateLimitAction, RateLimitPolicy, Request, SessionAttach, SessionCreate, SessionDelete,
-    SessionDetach, SessionInterrupt, SessionKill, SessionList, SessionRun, SessionSend,
-    SessionSetProfile, SessionSteer, Shutdown, ToolRegister, ToolResult, ToolSpec,
+    EngineUsage, ForkWorkspace, FsList, FsRead, Hello, ImageBuild, ImageFetch, ImageStatus,
+    KeyCreate, KeyList, KeyRevoke, KitList, LoginCancel, LoginInput, Policies, ProfileCreate,
+    ProfileDelete, ProfileEnv, ProfileList, ProfileSetEnv, QuestionAnswer, QuestionPolicy,
+    RESERVED_TOOL_NAMES, RateLimitAction, RateLimitPolicy, Request, SessionAttach, SessionCreate,
+    SessionDelete, SessionDetach, SessionFork, SessionInterrupt, SessionKill, SessionList,
+    SessionRun, SessionSend, SessionSetProfile, SessionSteer, Shutdown, ToolRegister, ToolResult,
+    ToolSpec,
 };
 pub use response::{
     AccountEntry, AccountIdentity, AccountListOk, AccountLoginOk, EngineBinaryStatus,
     EngineLoginOk, EngineModelsOk, EngineStatusOk, EngineUsageOk, FetchedBinary, FsEntry,
     FsEntryKind, FsListOk, FsReadOk, HelloOk, ImageFetchOk, ImageReport, ImageStatusOk,
-    KeyCreateOk, KeyInfo, KeyListOk, KeySummary, KitListOk, KitRow, KitSurface, McpSurface,
-    ModelSummary, ProfileAuth, ProfileAuthState, ProfileEnvOk, ProfileListOk, ProfileSummary,
-    SessionAttachOk, SessionCreateOk, SessionListOk, SessionSteerOk, SessionSummary, SkillSurface,
-    SteerCapability,
+    KeyCreateOk, KeyInfo, KeyListOk, KeySummary, KitListOk, KitRow, KitSurface, Lineage,
+    McpSurface, ModelSummary, ProfileAuth, ProfileAuthState, ProfileEnvOk, ProfileListOk,
+    ProfileSummary, SessionAttachOk, SessionCreateOk, SessionForkOk, SessionListOk, SessionSteerOk,
+    SessionSummary, SkillSurface, SteerCapability,
 };
 
 /// The protocol version carried in every frame's `v` field.

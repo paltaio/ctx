@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::{Delivery, SessionState};
+use super::{Delivery, ForkInitiator, ForkMechanism, SessionState};
 use crate::kits::{McpTransport, ResolvedKit};
 use crate::profiles::{AccountOwner, ProfileKind};
 
@@ -43,6 +43,33 @@ pub struct SteerCapability {
     pub native: Option<Delivery>,
 }
 
+/// Successful `session.fork`: the new session's id, the boundary the
+/// fork resolved to, and the binding it starts under.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionForkOk {
+    /// The fork's session id.
+    pub session: String,
+    /// The resolved conversation-boundary seq in the parent's log.
+    pub seq: u64,
+    /// The path this fork took, decided at fork time.
+    pub mechanism: ForkMechanism,
+    /// The engine the fork starts on.
+    pub engine: String,
+    /// The model the fork starts on.
+    pub model: String,
+}
+
+/// A fork's ancestry: its parent, the boundary it continued from, and
+/// who took the fork.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lineage {
+    /// The parent session's id.
+    pub parent: String,
+    /// The resolved conversation-boundary seq in the parent's log.
+    pub seq: u64,
+    pub initiator: ForkInitiator,
+}
+
 /// Successful `session.steer`: the delivery class achieved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSteerOk {
@@ -72,6 +99,9 @@ pub struct SessionSummary {
     /// kit-less sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kit: Option<String>,
+    /// The session's ancestry; present exactly for forks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<Lineage>,
 }
 
 /// Successful `session.attach`: the last persisted seq at attach time.
@@ -79,6 +109,11 @@ pub struct SessionSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionAttachOk {
     pub last_seq: u64,
+    /// The session's ancestry; present exactly for forks, from meta, so
+    /// it is available even when `after_seq` skips the backfilled
+    /// `session.lineage` event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<Lineage>,
 }
 
 /// Successful `engine.login`: the flow id the `login.prompt` and

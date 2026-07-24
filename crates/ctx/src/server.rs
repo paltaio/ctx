@@ -989,6 +989,7 @@ impl Server {
                                 engine: meta.config.engine,
                                 pins: meta.pins,
                                 kit: meta.config.kit,
+                                lineage: None,
                             })
                             .collect();
                         ok_res(&id, &SessionListOk { sessions })
@@ -1158,6 +1159,7 @@ impl Server {
             id,
             &SessionAttachOk {
                 last_seq: start.last_seq,
+                lineage: None,
             },
         );
         sink.send(&Frame::Res(res)).await?;
@@ -2315,6 +2317,7 @@ fn ctx_res(id: &str, e: &CtxError) -> ResFrame {
         CtxError::Remote(e) => remote_code(e),
         CtxError::Engine(e) => engine_code(e),
         CtxError::Answer(e) => answer_code(e),
+        CtxError::Unimplemented { .. } => ErrorCode::Unsupported,
         CtxError::Store(_) | CtxError::Harness(_) | CtxError::Proxy(_) | CtxError::Task => {
             ErrorCode::Internal
         }

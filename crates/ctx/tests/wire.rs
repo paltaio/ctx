@@ -13,14 +13,15 @@ use ctx::wire::{
     AgentSource, AgentStarted, AgentStatus, AgentSteered, AgentText, ApprovalMode, ApprovalPolicy,
     ApprovalTimeout, Caps, CarryElision, ContextBudget, ContextBudgetPolicy, ContextStep,
     DecodeError, Delivery, EgressSpec, EngineBinaryStatus, EngineDeathPolicy, ErrorCode, Event,
-    EventFrame, Frame, FrameCodec, FrameReader, FrameWriter, Hello, ImageReport, ImageStatusOk,
-    KitList, KitListOk, KitRow, KitSurface, Policies, ProfileAuth, ProfileAuthState, QuestionAsked,
-    QuestionExpired, QuestionOption, QuestionPolicy, QuestionSpec, RateLimitAction,
-    RateLimitPolicy, RateLimited, RateLimitedAction, ReqFrame, Request, ResFrame, SessionBroken,
-    SessionCreate, SessionCreateOk, SessionInterrupt, SessionKit, SessionListOk, SessionRun,
-    SessionSend, SessionState, SessionStateChange, SessionSteer, SessionSteerOk, SteerCapability,
-    TaskPhase, TaskUpdate, TaskUsage, ToolRegister, ToolSpec, ToolStarted, TurnInterrupted,
-    TurnUsage, Usage,
+    EventFrame, ForkInitiator, ForkMechanism, ForkWorkspace, Frame, FrameCodec, FrameReader,
+    FrameWriter, Hello, ImageReport, ImageStatusOk, KitList, KitListOk, KitRow, KitSurface,
+    Lineage, Policies, ProfileAuth, ProfileAuthState, QuestionAsked, QuestionExpired,
+    QuestionOption, QuestionPolicy, QuestionSpec, RateLimitAction, RateLimitPolicy, RateLimited,
+    RateLimitedAction, ReqFrame, Request, ResFrame, SessionAttachOk, SessionBroken, SessionCreate,
+    SessionCreateOk, SessionFork, SessionForkOk, SessionForked, SessionInterrupt, SessionKit,
+    SessionLineage, SessionListOk, SessionRun, SessionSend, SessionState, SessionStateChange,
+    SessionSteer, SessionSteerOk, SteerCapability, TaskPhase, TaskUpdate, TaskUsage, ToolRegister,
+    ToolSpec, ToolStarted, TurnInterrupted, TurnUsage, Usage,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -567,6 +568,26 @@ fn enum_wire_names() {
     assert_eq!(
         serde_json::to_value(Delivery::Relayed).unwrap(),
         json!("relayed")
+    );
+    assert_eq!(
+        serde_json::to_value(ForkWorkspace::Fresh).unwrap(),
+        json!("fresh")
+    );
+    assert_eq!(
+        serde_json::to_value(ForkWorkspace::Copy).unwrap(),
+        json!("copy")
+    );
+    assert_eq!(
+        serde_json::to_value(ForkMechanism::Native).unwrap(),
+        json!("native")
+    );
+    assert_eq!(
+        serde_json::to_value(ForkMechanism::Carry).unwrap(),
+        json!("carry")
+    );
+    assert_eq!(
+        serde_json::to_value(ForkInitiator::Operator).unwrap(),
+        json!("operator")
     );
     assert_eq!(
         serde_json::to_value(ErrorCode::NotFound).unwrap(),
@@ -1565,6 +1586,297 @@ fn a_session_list_row_without_a_kit_reads_as_kitless() {
     ]}))
     .unwrap();
     assert_eq!(listing.sessions[0].kit, None);
+}
+
+#[test]
+fn a_session_fork_request_round_trips() {
+    let req = Request::SessionFork(SessionFork {
+        session: "s1".into(),
+        seq: Some(42),
+        workspace: ForkWorkspace::Copy,
+        engine: Some("codex".into()),
+        model: Some("gpt-5.4-mini".into()),
+        effort: Some("low".into()),
+        profiles: BTreeMap::from([("codex".to_owned(), "default".to_owned())]),
+    });
+    assert_eq!(req.wire_type(), "session.fork");
+    let frame = Frame::Req(ReqFrame::new("c1", &req).unwrap());
+    assert_eq!(
+        as_value(&frame),
+        json!({
+            "v":3,"kind":"req","id":"c1","type":"session.fork",
+            "data":{"session":"s1","seq":42,"workspace":"copy","engine":"codex",
+                "model":"gpt-5.4-mini","effort":"low","profiles":{"codex":"default"}}
+        })
+    );
+    let text = serde_json::to_string(&frame).unwrap();
+    let Frame::Req(parsed) = serde_json::from_str::<Frame>(&text).unwrap() else {
+        panic!("expected a req frame");
+    };
+    assert_eq!(
+        &Request::decode(&parsed.r#type, &parsed.data).unwrap(),
+        &req
+    );
+}
+
+#[test]
+fn a_minimal_session_fork_request_omits_absent_fields() {
+    let req = Request::SessionFork(SessionFork {
+        session: "s1".into(),
+        seq: None,
+        workspace: ForkWorkspace::Fresh,
+        engine: None,
+        model: None,
+        effort: None,
+        profiles: BTreeMap::new(),
+    });
+    assert_eq!(
+        req.to_data().unwrap(),
+        json!({"session":"s1","workspace":"fresh"})
+    );
+    assert_eq!(
+        Request::decode("session.fork", &json!({"session":"s1","workspace":"fresh"})).unwrap(),
+        req
+    );
+}
+
+#[test]
+fn a_session_fork_request_tolerates_unknown_fields() {
+    let line = r#"{"v":3,"kind":"req","id":"c7","type":"session.fork",
+        "data":{"session":"s1","workspace":"fresh","branch_name":"b1"}}"#;
+    let Frame::Req(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
+        panic!("expected a req frame");
+    };
+    let Request::SessionFork(fork) = Request::decode(&frame.r#type, &frame.data).unwrap() else {
+        panic!("expected session.fork");
+    };
+    assert_eq!(fork.session, "s1");
+    assert_eq!(fork.workspace, ForkWorkspace::Fresh);
+    assert_eq!(fork.seq, None, "an absent seq defaults to none");
+    assert_eq!(fork.engine, None);
+    assert_eq!(fork.model, None);
+    assert_eq!(fork.effort, None);
+    assert!(fork.profiles.is_empty(), "absent profiles default empty");
+}
+
+#[test]
+fn the_fork_workspace_enum_rejects_unknown_members() {
+    assert!(serde_json::from_value::<ForkWorkspace>(json!("shared")).is_err());
+
+    let data = json!({"session":"s1","workspace":"shared"});
+    assert!(matches!(
+        Request::decode("session.fork", &data),
+        Err(DecodeError::Payload(_))
+    ));
+
+    // The workspace field is required; a fork without one fails decode.
+    let data = json!({"session":"s1"});
+    assert!(matches!(
+        Request::decode("session.fork", &data),
+        Err(DecodeError::Payload(_))
+    ));
+}
+
+#[test]
+fn a_session_fork_ok_round_trips() {
+    let ok = SessionForkOk {
+        session: "s2".into(),
+        seq: 17,
+        mechanism: ForkMechanism::Native,
+        engine: "claude".into(),
+        model: "haiku".into(),
+    };
+    let value = serde_json::to_value(&ok).unwrap();
+    assert_eq!(
+        value,
+        json!({
+            "session": "s2", "seq": 17, "mechanism": "native",
+            "engine": "claude", "model": "haiku"
+        })
+    );
+    assert_eq!(serde_json::from_value::<SessionForkOk>(value).unwrap(), ok);
+}
+
+#[test]
+fn a_session_fork_ok_tolerates_unknown_fields() {
+    let ok: SessionForkOk = serde_json::from_value(json!({
+        "session": "s2", "seq": 17, "mechanism": "carry",
+        "engine": "codex", "model": "gpt-5.4-mini", "cache": "warm"
+    }))
+    .unwrap();
+    assert_eq!(ok.mechanism, ForkMechanism::Carry);
+    assert_eq!(ok.seq, 17);
+}
+
+#[test]
+fn a_session_lineage_event_round_trips() {
+    let event = Event::SessionLineage(SessionLineage {
+        parent: "s1".into(),
+        seq: 17,
+        requested_seq: Some(23),
+        initiator: ForkInitiator::Operator,
+        mechanism: ForkMechanism::Native,
+        engine: "claude".into(),
+        model: "haiku".into(),
+    });
+    assert_eq!(event.wire_type(), "session.lineage");
+    let frame = EventFrame::new("s2", 2, &event).unwrap();
+    let text = serde_json::to_string(&Frame::Event(frame)).unwrap();
+    let Frame::Event(parsed) = serde_json::from_str::<Frame>(&text).unwrap() else {
+        panic!("expected an event frame");
+    };
+    assert_eq!(Event::decode(&parsed.r#type, &parsed.data).unwrap(), event);
+
+    // A fork requested without a seq carries no requested_seq at all.
+    let newest = Event::SessionLineage(SessionLineage {
+        parent: "s1".into(),
+        seq: 17,
+        requested_seq: None,
+        initiator: ForkInitiator::Operator,
+        mechanism: ForkMechanism::Carry,
+        engine: "codex".into(),
+        model: "gpt-5.4-mini".into(),
+    });
+    assert_eq!(
+        newest.to_data().unwrap(),
+        json!({
+            "parent": "s1", "seq": 17, "initiator": "operator",
+            "mechanism": "carry", "engine": "codex", "model": "gpt-5.4-mini"
+        })
+    );
+}
+
+#[test]
+fn a_session_lineage_event_tolerates_unknown_fields() {
+    let line = r#"{"v":3,"kind":"event","sid":"s2","seq":2,"type":"session.lineage",
+        "data":{"parent":"s1","seq":17,"initiator":"operator","mechanism":"native",
+        "engine":"claude","model":"haiku","depth":1}}"#;
+    let Frame::Event(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
+        panic!("expected an event frame");
+    };
+    let Event::SessionLineage(lineage) = Event::decode(&frame.r#type, &frame.data).unwrap() else {
+        panic!("expected session.lineage");
+    };
+    assert_eq!(lineage.parent, "s1");
+    assert_eq!(lineage.seq, 17);
+    assert_eq!(
+        lineage.requested_seq, None,
+        "an absent requested_seq defaults to none"
+    );
+    assert_eq!(lineage.mechanism, ForkMechanism::Native);
+}
+
+#[test]
+fn a_session_forked_event_round_trips() {
+    let event = Event::SessionForked(SessionForked {
+        session: "s2".into(),
+        seq: 17,
+        initiator: ForkInitiator::Operator,
+    });
+    assert_eq!(event.wire_type(), "session.forked");
+    let frame = EventFrame::new("s1", 40, &event).unwrap();
+    let value = as_value(&Frame::Event(frame));
+    assert_eq!(
+        value["data"],
+        json!({"session": "s2", "seq": 17, "initiator": "operator"})
+    );
+    let text = serde_json::to_string(&value).unwrap();
+    let Frame::Event(parsed) = serde_json::from_str::<Frame>(&text).unwrap() else {
+        panic!("expected an event frame");
+    };
+    assert_eq!(Event::decode(&parsed.r#type, &parsed.data).unwrap(), event);
+}
+
+#[test]
+fn a_session_forked_event_tolerates_unknown_fields() {
+    let line = r#"{"v":3,"kind":"event","sid":"s1","seq":40,"type":"session.forked",
+        "data":{"session":"s2","seq":17,"initiator":"operator","label":"edit"}}"#;
+    let Frame::Event(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
+        panic!("expected an event frame");
+    };
+    let Event::SessionForked(forked) = Event::decode(&frame.r#type, &frame.data).unwrap() else {
+        panic!("expected session.forked");
+    };
+    assert_eq!(forked.session, "s2");
+    assert_eq!(forked.seq, 17);
+    assert_eq!(forked.initiator, ForkInitiator::Operator);
+}
+
+#[test]
+fn the_fork_initiator_enum_rejects_unknown_members() {
+    assert!(serde_json::from_value::<ForkInitiator>(json!("scheduler")).is_err());
+
+    let line = r#"{"v":3,"kind":"event","sid":"s1","seq":40,"type":"session.forked",
+        "data":{"session":"s2","seq":17,"initiator":"scheduler"}}"#;
+    let Frame::Event(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
+        panic!("expected an event frame");
+    };
+    assert!(matches!(
+        Event::decode(&frame.r#type, &frame.data),
+        Err(DecodeError::Payload(_))
+    ));
+}
+
+#[test]
+fn a_session_attach_ok_carries_an_optional_lineage() {
+    let ok = SessionAttachOk {
+        last_seq: 40,
+        lineage: Some(Lineage {
+            parent: "s1".into(),
+            seq: 17,
+            initiator: ForkInitiator::Operator,
+        }),
+    };
+    let value = serde_json::to_value(&ok).unwrap();
+    assert_eq!(
+        value,
+        json!({
+            "last_seq": 40,
+            "lineage": {"parent": "s1", "seq": 17, "initiator": "operator"}
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<SessionAttachOk>(value).unwrap(),
+        ok
+    );
+
+    // A non-fork's attach ok carries no lineage field at all.
+    let root = SessionAttachOk {
+        last_seq: 40,
+        lineage: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&root).unwrap(),
+        json!({"last_seq": 40})
+    );
+
+    // A frame from a server built before the field existed reads as a
+    // non-fork.
+    let old: SessionAttachOk = serde_json::from_value(json!({"last_seq": 7})).unwrap();
+    assert_eq!(old.lineage, None);
+}
+
+#[test]
+fn a_session_list_row_carries_an_optional_lineage() {
+    let listing: SessionListOk = serde_json::from_value(json!({"sessions": [
+        {"session": "s2", "state": "waiting_input", "engine": "fake", "pins": {},
+         "lineage": {"parent": "s1", "seq": 17, "initiator": "operator"}},
+        {"session": "s1", "state": "running", "engine": "fake", "pins": {}}
+    ]}))
+    .unwrap();
+    assert_eq!(
+        listing.sessions[0].lineage,
+        Some(Lineage {
+            parent: "s1".into(),
+            seq: 17,
+            initiator: ForkInitiator::Operator,
+        })
+    );
+    assert_eq!(listing.sessions[1].lineage, None);
+
+    // A rootless row serializes without the field.
+    let value = serde_json::to_value(&listing).unwrap();
+    assert!(value["sessions"][1].get("lineage").is_none());
 }
 
 #[test]

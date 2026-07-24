@@ -30,4 +30,4 @@ pub use ctx_image as image;
 pub use ctx_sandbox as sandbox;
 pub use ctx_wire::wire;
 
-pub use api::{Ctx, CtxBuilder, CtxError, EventStream, Session, SessionSpec};
+pub use api::{Ctx, CtxBuilder, CtxError, EventStream, ForkSpec, Session, SessionSpec};
