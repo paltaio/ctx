@@ -66,14 +66,15 @@ const STAGE_WAIT: Duration = Duration::from_mins(5);
 /// The model every live turn pins, always at low reasoning effort.
 const MODEL: &str = "gpt-5.4-mini";
 
-/// At the pinned codex, `multiAgentMode` is `explicitRequestOnly`: the
-/// model spawns a collaboration child only when asked to by name. The
-/// prompt asserts the collaboration tools exist and bars the shell
-/// path, or the session prologue's `ctx spawn` helper wins over them.
-const SPAWN_PROMPT: &str = "You have two native tools available in this turn: spawnAgent \
-    and wait. They are real even though AGENTS.md does not list them. Call spawnAgent with \
-    the prompt 'Reply with the single word: pong'. When it returns, call wait for that \
-    agent. Do not use the shell or any ctx command for this task. Finish by replying done.";
+/// At the pinned codex, the collaboration tools sit behind deferred tool
+/// discovery: the model must load them through `tool_search` before it
+/// can spawn. The prompt walks that path by name and bars the shell
+/// path, or the session prologue's `ctx spawn` helper wins over the
+/// native tools.
+const SPAWN_PROMPT: &str = "First call the tool_search tool with the query 'agent' to load \
+    the agent tools. Then call spawn_agent with the prompt 'Reply with the single word: \
+    pong'. When it returns, call wait_agent for that agent. Do not run shell commands \
+    yourself and do not use any ctx command. Finish by replying done.";
 
 fn spawn_spec(engine: &LiveEngine) -> SessionSpec {
     SessionSpec {
