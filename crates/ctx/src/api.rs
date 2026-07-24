@@ -18,6 +18,7 @@ use crate::egress::proxy::{EgressProxy, ProxyError};
 use crate::engine::claude::{ClaudeEngine, USAGE_WINDOW};
 use crate::engine::codex::CodexEngine;
 use crate::engine::{Engine, EngineError, LoginEnv, ModelInfo, UsageInfo};
+use crate::fork::{self, ForkError};
 use crate::harness::{AnswerError, HarnessConfig, HarnessError, HarnessServer};
 use crate::image::cache::{BinaryCache, FetchError, resolved_pins};
 use crate::kits;
@@ -31,7 +32,8 @@ use crate::server::{EventHub, Subscription};
 use crate::session::{ManagerConfig, SessionError, SessionManager, SessionSandboxRunner};
 use crate::store::{FsStore, Store, StoreError};
 use crate::wire::{
-    Event, EventFrame, Log, SessionCreate, SessionFork, SessionState, ToolSpec, error_chain,
+    Event, EventFrame, ForkMechanism, Log, SessionCreate, SessionFork, SessionState, ToolSpec,
+    error_chain,
 };
 
 /// The owner name crate-registered callback tools are held under in the
@@ -61,6 +63,8 @@ pub enum CtxError {
     Engine(#[from] EngineError),
     #[error(transparent)]
     Answer(#[from] AnswerError),
+    #[error(transparent)]
+    Fork(#[from] ForkError),
     /// The operation's wire shape exists but this core does not
     /// implement it.
     #[error("{op} is not implemented")]
@@ -79,6 +83,20 @@ pub type SessionSpec = SessionCreate;
 /// What a fork is created from: the wire `session.fork` data under its
 /// embedding-surface name.
 pub type ForkSpec = SessionFork;
+
+/// A created fork: the new session's handle plus the resolution the
+/// `session.fork` response reports.
+pub struct Fork {
+    pub session: Session,
+    /// The resolved conversation-boundary seq in the parent's log.
+    pub seq: u64,
+    /// The path the fork took, decided at fork time.
+    pub mechanism: ForkMechanism,
+    /// The engine the fork starts on.
+    pub engine: String,
+    /// The model the fork starts on.
+    pub model: String,
+}
 
 /// One callback handler's boxed future.
 type ToolFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
@@ -874,14 +892,50 @@ impl Ctx {
 
     /// Forks a session over the wire `session.fork` vocabulary: a new
     /// session continuing from a conversation boundary of the parent.
+    /// The parent is never touched. The request resolves to the
+    /// boundary with the greatest seq at or before the requested one,
+    /// the newest when none is requested; a seq naming a root
+    /// `agent.input` resolves to the boundary preceding the turn that
+    /// consumed the input.
     ///
     /// # Errors
     ///
-    /// Returns an error for an unknown parent. Fork provisioning is not
-    /// implemented; every call with an existing parent fails
+    /// Returns an error for an unknown parent, an unreadable parent
+    /// log, a seq that resolves no boundary, an engine override naming
+    /// no registered adapter, or an effective engine with neither an
+    /// inherited nor a supplied profile. Fork provisioning is not
+    /// implemented; a request passing every check fails
     /// [`CtxError::Unimplemented`].
-    pub async fn fork_session(&self, spec: ForkSpec) -> Result<Session, CtxError> {
-        self.session(&spec.session).await?;
+    pub async fn fork_session(&self, spec: ForkSpec) -> Result<Fork, CtxError> {
+        let (meta, frames) = {
+            let store = Arc::clone(&self.inner.store);
+            let sid = spec.session.clone();
+            tokio::task::spawn_blocking(move || {
+                let meta = store.read_meta(&sid)?;
+                let frames = store.events_after(&sid, 0)?;
+                Ok::<_, StoreError>((meta, frames))
+            })
+            .await
+            .map_err(|_| CtxError::Task)??
+        };
+        let anchor = fork::resolve(&meta, &frames, spec.seq)?;
+        if let Some(engine) = &spec.engine
+            && self.inner.manager.engine(engine).is_none()
+        {
+            return Err(ForkError::UnknownEngine {
+                engine: engine.clone(),
+            }
+            .into());
+        }
+        let overrides =
+            fork::reduce_overrides(&anchor, spec.engine.as_deref(), spec.model.as_deref());
+        let engine = overrides.engine.as_deref().unwrap_or(&anchor.engine);
+        if !spec.profiles.contains_key(engine) && !meta.config.profiles.contains_key(engine) {
+            return Err(ForkError::NoProfile {
+                engine: engine.to_owned(),
+            }
+            .into());
+        }
         Err(CtxError::Unimplemented { op: "session.fork" })
     }
 

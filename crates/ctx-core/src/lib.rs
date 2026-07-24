@@ -2,6 +2,7 @@
 //! event hub, the on-disk store, and kit and profile management.
 
 pub mod bridge;
+pub mod fork;
 pub mod hub;
 pub mod kits;
 pub mod profiles;

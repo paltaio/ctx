@@ -21,7 +21,7 @@ pub mod engine {
     pub use ctx_engine::*;
 }
 #[doc(hidden)]
-pub use ctx_core::{bridge, kits, profiles, remote, session, store};
+pub use ctx_core::{bridge, fork, kits, profiles, remote, session, store};
 #[doc(hidden)]
 pub use ctx_harness as harness;
 #[doc(hidden)]
@@ -30,4 +30,4 @@ pub use ctx_image as image;
 pub use ctx_sandbox as sandbox;
 pub use ctx_wire::wire;
 
-pub use api::{Ctx, CtxBuilder, CtxError, EventStream, ForkSpec, Session, SessionSpec};
+pub use api::{Ctx, CtxBuilder, CtxError, EventStream, Fork, ForkSpec, Session, SessionSpec};

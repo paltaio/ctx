@@ -44,9 +44,9 @@ use crate::wire::{
     LoginDone, LoginInput, LoginPrompt, ModelSummary, PROTO_VERSION, ProfileAuth, ProfileAuthState,
     ProfileCreate, ProfileEnv, ProfileEnvOk, ProfileListOk, ProfileSetEnv, ProfileSummary,
     RateLimitAction, RateLimitPolicy, ReqFrame, Request, ResFrame, SessionAttach, SessionAttachOk,
-    SessionBroken, SessionCreate, SessionCreateOk, SessionListOk, SessionRun, SessionSend,
-    SessionSetProfile, SessionState, SessionSteer, SessionSteerOk, SessionSummary, SteerCapability,
-    ToolResult, ToolSpec, error_chain,
+    SessionBroken, SessionCreate, SessionCreateOk, SessionFork, SessionForkOk, SessionListOk,
+    SessionRun, SessionSend, SessionSetProfile, SessionState, SessionSteer, SessionSteerOk,
+    SessionSummary, SteerCapability, ToolResult, ToolSpec, error_chain,
 };
 
 use ctx_core::bridge::BridgeClients;
@@ -671,25 +671,9 @@ impl Server {
                 let capacity = self.capacity.clone();
                 let store = Arc::clone(&self.store);
                 tasks.spawn(async move {
-                    let reservation = match &capacity {
-                        Some(capacity) => match capacity.reserve(&store).await {
-                            Ok(Some(reservation)) => Some(reservation),
-                            Ok(None) => {
-                                let res = ResFrame::error_with_reason(
-                                    &id,
-                                    ErrorCode::Denied,
-                                    format!("at capacity: {} non-terminal sessions", capacity.max),
-                                    AT_CAPACITY,
-                                );
-                                return HandlerOutcome::Simple { res };
-                            }
-                            Err(failure) => {
-                                return HandlerOutcome::Simple {
-                                    res: failure.into_res(&id),
-                                };
-                            }
-                        },
-                        None => None,
+                    let reservation = match admit(capacity.as_ref(), &store, &id).await {
+                        Ok(reservation) => reservation,
+                        Err(res) => return HandlerOutcome::Simple { res },
                     };
                     let steer = core.manager().steer_capabilities(spec.profiles.keys());
                     let result = core.create_session_owned(spec, owner).await;
@@ -698,6 +682,13 @@ impl Server {
                     drop(reservation);
                     HandlerOutcome::Create { id, steer, result }
                 });
+                Ok(())
+            }
+            (Some(core), Request::SessionFork(spec)) => {
+                let core = core.clone();
+                let capacity = self.capacity.clone();
+                let store = Arc::clone(&self.store);
+                tasks.spawn(fork_outcome(core, capacity, store, id, spec));
                 Ok(())
             }
             (Some(core), Request::ImageBuild(_)) => {
@@ -784,6 +775,19 @@ impl Server {
             && let Some(refusal) = keyed_create_refusal(id, spec, profile.is_some())
         {
             return Some(refusal);
+        }
+        // A keyed fork inherits the parent's resolved profiles; the
+        // key's profile binding stays the only credential selector.
+        // `workspace` is a mode, not a host path, so it stays open.
+        if let Request::SessionFork(spec) = request
+            && !spec.profiles.is_empty()
+        {
+            return Some(ResFrame::error(
+                id,
+                ErrorCode::Invalid,
+                "profiles is not accepted on a keyed fork; the key's profile binding \
+                 selects credentials",
+            ));
         }
         if let Some(sid) = addressed_session(request)
             && !self.session_visible(key, sid).await
@@ -2317,6 +2321,7 @@ fn ctx_res(id: &str, e: &CtxError) -> ResFrame {
         CtxError::Remote(e) => remote_code(e),
         CtxError::Engine(e) => engine_code(e),
         CtxError::Answer(e) => answer_code(e),
+        CtxError::Fork(_) => ErrorCode::Invalid,
         CtxError::Unimplemented { .. } => ErrorCode::Unsupported,
         CtxError::Store(_) | CtxError::Harness(_) | CtxError::Proxy(_) | CtxError::Task => {
             ErrorCode::Internal
@@ -3242,6 +3247,7 @@ fn required_grant(request: &Request) -> Grant {
         | Request::FsList(_)
         | Request::FsRead(_) => Grant::Read,
         Request::SessionCreate(_)
+        | Request::SessionFork(_)
         | Request::SessionSend(_)
         | Request::SessionSteer(_)
         | Request::SessionRun(_)
@@ -3292,6 +3298,7 @@ fn bridge_capable(caps: &[String], authority: &Authority) -> bool {
 /// The session a request addresses, when it addresses one by id.
 fn addressed_session(request: &Request) -> Option<&str> {
     match request {
+        Request::SessionFork(r) => Some(&r.session),
         Request::SessionSend(r) => Some(&r.session),
         Request::SessionSteer(r) => Some(&r.session),
         Request::SessionRun(r) => Some(&r.session),
@@ -3418,6 +3425,64 @@ fn keyed_create_refusal(id: &str, spec: &SessionCreate, bound: bool) -> Option<R
 
 /// The error reason a create refused by the capacity ceiling carries.
 const AT_CAPACITY: &str = "at_capacity";
+
+/// Runs an offloaded `session.fork`: capacity admission first, exactly
+/// as a create, then the core's resolution and validation. The
+/// reservation covers the fork until its session is on disk, where the
+/// next admission's count sees it; a failed fork releases the slot
+/// here.
+async fn fork_outcome(
+    core: Ctx,
+    capacity: Option<Arc<Capacity>>,
+    store: Arc<dyn Store>,
+    id: String,
+    spec: SessionFork,
+) -> HandlerOutcome {
+    let reservation = match admit(capacity.as_ref(), &store, &id).await {
+        Ok(reservation) => reservation,
+        Err(res) => return HandlerOutcome::Simple { res },
+    };
+    let result = core.fork_session(spec).await;
+    drop(reservation);
+    let res = match result {
+        Ok(fork) => ok_res(
+            &id,
+            &SessionForkOk {
+                session: fork.session.id().to_owned(),
+                seq: fork.seq,
+                mechanism: fork.mechanism,
+                engine: fork.engine,
+                model: fork.model,
+            },
+        ),
+        Err(e) => ctx_res(&id, &e),
+    };
+    HandlerOutcome::Simple { res }
+}
+
+/// Admits one session-creating request (`session.create`,
+/// `session.fork`) against the capacity ceiling: the reservation to
+/// hold until the new session is on disk, or the refusal to answer
+/// with. No ceiling admits without a reservation.
+async fn admit(
+    capacity: Option<&Arc<Capacity>>,
+    store: &Arc<dyn Store>,
+    id: &str,
+) -> Result<Option<CapacityReservation>, ResFrame> {
+    let Some(capacity) = capacity else {
+        return Ok(None);
+    };
+    match capacity.reserve(store).await {
+        Ok(Some(reservation)) => Ok(Some(reservation)),
+        Ok(None) => Err(ResFrame::error_with_reason(
+            id,
+            ErrorCode::Denied,
+            format!("at capacity: {} non-terminal sessions", capacity.max),
+            AT_CAPACITY,
+        )),
+        Err(failure) => Err(failure.into_res(id)),
+    }
+}
 
 /// Whether a session state stops counting against the capacity ceiling.
 fn is_terminal(state: SessionState) -> bool {
