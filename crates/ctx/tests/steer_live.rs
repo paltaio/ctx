@@ -1,0 +1,489 @@
+//! Live `session.steer` delivery classes, ignored by default. A watched
+//! codex turn takes a mid-turn steer as `injected` and the reply proves
+//! the text joined the running turn; a spawned codex child injects
+//! mid-child-turn and refuses once finished; an unwatched codex turn
+//! degrades the steer to `queued` and drains it as the next turn's
+//! prompt; a claude turn queues and drains the same way.
+//!
+//! Run explicitly (needs a logged-in host codex - `CODEX_HOME` is
+//! honored - a logged-in host claude, and the sandbox image build
+//! context):
+//! `cargo test -p ctx --test steer_live -- --ignored --test-threads 1`
+//!
+//! The tests build only the dedicated `ctx-sandbox-test:latest` tag and
+//! destroy their sandboxes even when an assertion fails. Credentials
+//! are copied as opaque bytes; their contents are never read or
+//! printed.
+
+#![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
+#![expect(
+    clippy::print_stderr,
+    reason = "build progress and probe observations go to the test log"
+)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::panic::AssertUnwindSafe;
+use std::path::Path;
+use std::time::Duration;
+
+use ctx::config::{Config, SandboxConfig};
+use ctx::session::SessionError;
+use ctx::store::FsStore;
+use ctx::wire::{
+    AgentSource, ContextBudget, ContextBudgetPolicy, Delivery, ErrorCode, Event, Policies,
+};
+use ctx::{Ctx, SessionSpec};
+use futures_util::FutureExt;
+
+#[path = "common/credentials.rs"]
+mod common_credentials;
+#[path = "common/events.rs"]
+mod common_events;
+#[path = "common/exec.rs"]
+mod common_exec;
+#[path = "common/image.rs"]
+mod common_image;
+#[path = "common/live.rs"]
+#[expect(
+    dead_code,
+    reason = "this binary uses only the image and state seeding helpers"
+)]
+mod common_live;
+#[path = "common/sandbox.rs"]
+#[expect(dead_code, reason = "this binary creates no sandboxes of its own")]
+mod common_sandbox;
+#[path = "common/shim.rs"]
+#[expect(dead_code, reason = "this binary uses only the shim builder")]
+mod common_shim;
+use common_events::completions;
+use common_image::TEST_TAG;
+use common_live::{LiveEngine, build_test_image, seed_state, wait_until};
+
+/// How long one stage may take; every stage is at most two cheap-model
+/// turns.
+const STAGE_WAIT: Duration = Duration::from_mins(5);
+
+const CODEX_MODEL: &str = "gpt-5.4-mini";
+const CLAUDE_MODEL: &str = "haiku";
+
+fn test_config(state: &Path) -> Config {
+    Config {
+        state_dir: state.to_owned(),
+        sandbox: SandboxConfig {
+            image: TEST_TAG.to_owned(),
+            ..SandboxConfig::default()
+        },
+        ..Config::default()
+    }
+}
+
+/// An armed context-budget ladder that never fires: the ceiling is the
+/// whole window, no steps, the backstop out of reach. Arming it is what
+/// puts codex turns on the watched app-server drive, where `turn/steer`
+/// exists.
+fn quiet_ladder() -> Policies {
+    Policies {
+        context_budget: Some(ContextBudgetPolicy::On(ContextBudget {
+            ceiling: 1.0,
+            steps: Vec::new(),
+            kill_at: 40.0,
+        })),
+        ..Policies::default()
+    }
+}
+
+fn spec(engine: &LiveEngine, model: &str, prompt: &str, policies: Option<Policies>) -> SessionSpec {
+    SessionSpec {
+        engine: engine.id.to_owned(),
+        model: Some(model.to_owned()),
+        effort: (engine.id == "codex").then(|| "low".to_owned()),
+        prompt: prompt.to_owned(),
+        profiles: BTreeMap::from([(engine.id.to_owned(), "default".to_owned())]),
+        policies,
+        ..SessionSpec::default()
+    }
+}
+
+/// The `agent.steered` records, in order.
+fn steer_records(events: &[Event]) -> Vec<(&str, Delivery, &str)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::AgentSteered(s) => Some((s.agent_id.as_str(), s.delivery, s.text.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The agents that recorded an `agent.input` carrying the text.
+fn inputs<'a>(events: &'a [Event], text: &str) -> Vec<&'a str> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::AgentInput(i) if i.text == text => Some(i.agent_id.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The latest completion's `session.result` text.
+fn last_result_text(events: &[Event]) -> String {
+    events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::SessionResult(r) => Some(r.text.clone()),
+            _ => None,
+        })
+        .expect("a completed session leaves a session.result")
+}
+
+/// One raw log per engine turn.
+fn raw_turns(state: &Path, sid: &str) -> usize {
+    fs::read_dir(state.join("sessions").join(sid).join("raw"))
+        .unwrap()
+        .count()
+}
+
+/// Waits for the agent's first tool call: the turn is past the drive
+/// handshake and mid-flight inside its slow command.
+async fn wait_tool_started(reads: &FsStore, sid: &str, agent: &str) {
+    wait_until(reads, sid, STAGE_WAIT, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::ToolStarted(t) if t.agent_id == agent))
+    })
+    .await;
+}
+
+const INJECT_CODEWORD: &str = "STEER-INJ-9";
+
+const INJECT_PROMPT: &str = "Use your shell tool to run exactly this command: sleep 45\n\
+    Then reply with one short line naming what you ran. If any later message names a \
+    codeword, include that codeword verbatim in your final reply.";
+
+/// A watched codex turn (ladder armed, app-server drive) takes a
+/// mid-turn steer as `injected`: the accept records `agent.steered` and
+/// the single `agent.input`, the turn never restarts, and the final
+/// reply carries the steered codeword.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and codex credentials"]
+async fn a_mid_turn_steer_injects_into_the_live_watched_codex_turn() {
+    build_test_image().await;
+    let engine = LiveEngine::codex();
+    let (state, _profile_dir) = seed_state(&engine).await;
+    let ctx = Ctx::builder()
+        .config(test_config(state.path()))
+        .build()
+        .await
+        .unwrap();
+    let sess = ctx
+        .create_session(spec(
+            &engine,
+            CODEX_MODEL,
+            INJECT_PROMPT,
+            Some(quiet_ladder()),
+        ))
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("live codex watched-steer session {sid} created");
+
+    let manager = ctx.manager();
+    let reads = FsStore::open(state.path()).unwrap();
+    let steer = format!(
+        "Context notice: include the codeword {INJECT_CODEWORD} verbatim in your final reply."
+    );
+    let outcome = AssertUnwindSafe(async {
+        wait_tool_started(&reads, &sid, "a1").await;
+
+        let delivery = manager.steer(&sid, None, &steer).await.unwrap();
+        assert_eq!(delivery, Delivery::Injected);
+        eprintln!("main steer accepted as {delivery:?}");
+
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
+        assert_eq!(
+            steer_records(&events),
+            vec![("a1", Delivery::Injected, steer.as_str())]
+        );
+        assert_eq!(inputs(&events, &steer), vec!["a1"]);
+
+        let text = last_result_text(&events);
+        assert!(
+            text.contains(INJECT_CODEWORD),
+            "the steered instruction reached the running turn: {text:?}"
+        );
+        // One engine turn only: the text joined the turn in flight
+        // rather than draining at a boundary.
+        assert_eq!(raw_turns(state.path(), &sid), 1);
+        eprintln!("result text: {text:?}");
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+}
+
+/// At the pinned codex, the collaboration tools sit behind deferred
+/// tool discovery: the model must load them through `tool_search`
+/// before it can spawn. The prompt walks that path by name and bars the
+/// shell path, or the session prologue's `ctx spawn` helper wins over
+/// the native tools.
+const CHILD_SPAWN_PROMPT: &str = "First call the tool_search tool with the query 'agent' to \
+    load the agent tools. Then call spawn_agent with the prompt 'Use your shell tool to run: \
+    sleep 45. Then reply with the single word: pong'. When it returns, call wait_agent for \
+    that agent. Do not run shell commands yourself and do not use any ctx command. Finish by \
+    replying done.";
+
+const CHILD_STEER: &str = "Context notice: include the word quokka in your final reply.";
+
+/// A spawned codex child injects while its turn is in flight - the
+/// accept records `agent.steered` and the child's own `agent.input` -
+/// and answers invalid once its node closes.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and codex credentials"]
+async fn a_live_codex_child_injects_mid_turn_and_refuses_once_finished() {
+    build_test_image().await;
+    let engine = LiveEngine::codex();
+    let (state, _profile_dir) = seed_state(&engine).await;
+    let ctx = Ctx::builder()
+        .config(test_config(state.path()))
+        .build()
+        .await
+        .unwrap();
+    let sess = ctx
+        .create_session(spec(
+            &engine,
+            CODEX_MODEL,
+            CHILD_SPAWN_PROMPT,
+            Some(quiet_ladder()),
+        ))
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("live codex child-steer session {sid} created");
+
+    let manager = ctx.manager();
+    let reads = FsStore::open(state.path()).unwrap();
+    let outcome = AssertUnwindSafe(async {
+        // The spawned child surfaces as a native node.
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| {
+            events
+                .iter()
+                .any(|e| matches!(e, Event::AgentStarted(a) if a.source == AgentSource::Native))
+        })
+        .await;
+        let child = events
+            .iter()
+            .find_map(|e| match e {
+                Event::AgentStarted(a) if a.source == AgentSource::Native => {
+                    Some(a.agent_id.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        eprintln!("native child node {child} opened");
+
+        // Before its first turn/started the announced child answers
+        // invalid; once the turn is in flight the same target injects.
+        let deadline = tokio::time::Instant::now() + Duration::from_mins(3);
+        let delivery = loop {
+            match manager.steer(&sid, Some(&child), CHILD_STEER).await {
+                Ok(delivery) => break delivery,
+                Err(err) => {
+                    assert!(
+                        matches!(err, SessionError::NotSteerable { .. }),
+                        "got {err:?}"
+                    );
+                    assert_eq!(err.wire_code(), ErrorCode::Invalid);
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the started child never became steerable"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        assert_eq!(delivery, Delivery::Injected);
+        eprintln!("child steer accepted as {delivery:?}");
+
+        // The accept records the pair on the child node.
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| {
+            !inputs(events, CHILD_STEER).is_empty()
+        })
+        .await;
+        assert_eq!(
+            steer_records(&events),
+            vec![(child.as_str(), Delivery::Injected, CHILD_STEER)]
+        );
+        assert_eq!(inputs(&events, CHILD_STEER), vec![child.as_str()]);
+
+        // Once the child's node closes, the same target answers invalid.
+        wait_until(&reads, &sid, STAGE_WAIT, |events| {
+            events
+                .iter()
+                .any(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == child))
+        })
+        .await;
+        let err = manager
+            .steer(&sid, Some(&child), "too late")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SessionError::NotSteerable { .. }),
+            "got {err:?}"
+        );
+        assert_eq!(err.wire_code(), ErrorCode::Invalid);
+
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
+        assert_eq!(
+            steer_records(&events).len(),
+            1,
+            "the refused steer records nothing"
+        );
+        eprintln!("child steer ok: one injected record, finished target invalid");
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+}
+
+const DRAIN_CODEWORD: &str = "drift-anchor-5";
+
+const SLOW_DONE_PROMPT: &str = "Use your shell tool to run exactly this command: sleep 30\n\
+    Then reply with exactly: done";
+
+/// An unwatched codex turn (context budget off, `codex exec`) has no
+/// mid-turn channel: the steer answers `queued`, holds the text through
+/// the running turn, and drains it as the next turn's prompt.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and codex credentials"]
+async fn an_unwatched_live_codex_steer_queues_and_drains_at_the_boundary() {
+    build_test_image().await;
+    let engine = LiveEngine::codex();
+    let (state, _profile_dir) = seed_state(&engine).await;
+    let ctx = Ctx::builder()
+        .config(test_config(state.path()))
+        .build()
+        .await
+        .unwrap();
+    let policies = Policies {
+        context_budget: Some(ContextBudgetPolicy::Off),
+        ..Policies::default()
+    };
+    let sess = ctx
+        .create_session(spec(&engine, CODEX_MODEL, SLOW_DONE_PROMPT, Some(policies)))
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("live codex unwatched-steer session {sid} created");
+
+    let manager = ctx.manager();
+    let reads = FsStore::open(state.path()).unwrap();
+    let steer = format!("Reply with exactly this single word: {DRAIN_CODEWORD}");
+    let outcome = AssertUnwindSafe(async {
+        wait_tool_started(&reads, &sid, "a1").await;
+
+        let delivery = manager.steer(&sid, None, &steer).await.unwrap();
+        assert_eq!(delivery, Delivery::Queued, "the honest degrade");
+        eprintln!("main steer accepted as {delivery:?}");
+
+        // The boundary drains the queue into a second turn whose prompt
+        // is the steered text; the session completes only after the
+        // drained turn, with no intermediate completion.
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
+        assert_eq!(
+            steer_records(&events),
+            vec![("a1", Delivery::Queued, steer.as_str())]
+        );
+        assert_eq!(inputs(&events, &steer), vec!["a1"]);
+        assert_eq!(raw_turns(state.path(), &sid), 2);
+
+        let text = last_result_text(&events);
+        assert!(
+            text.contains(DRAIN_CODEWORD),
+            "the drained turn ran the steered text as its prompt: {text:?}"
+        );
+        eprintln!("second turn result: {text:?}");
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+}
+
+const CLAUDE_CODEWORD: &str = "lantern-oak-4";
+
+const CLAUDE_PROMPT: &str = "Use the Bash tool to run exactly this command: sleep 30\n\
+    Then reply with exactly: done";
+
+/// A claude main steer answers `queued` mid-turn and the text drains at
+/// the next boundary as the following turn's plain prompt.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and claude credentials"]
+async fn a_live_claude_steer_queues_and_drains_at_the_next_boundary() {
+    build_test_image().await;
+    let engine = LiveEngine::claude();
+    let (state, _profile_dir) = seed_state(&engine).await;
+    let ctx = Ctx::builder()
+        .config(test_config(state.path()))
+        .build()
+        .await
+        .unwrap();
+    let sess = ctx
+        .create_session(spec(&engine, CLAUDE_MODEL, CLAUDE_PROMPT, None))
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("live claude steer session {sid} created");
+
+    let manager = ctx.manager();
+    let reads = FsStore::open(state.path()).unwrap();
+    let steer = format!("Reply with exactly this single word: {CLAUDE_CODEWORD}");
+    let outcome = AssertUnwindSafe(async {
+        wait_tool_started(&reads, &sid, "a1").await;
+
+        let delivery = manager.steer(&sid, None, &steer).await.unwrap();
+        assert_eq!(delivery, Delivery::Queued);
+        eprintln!("main steer accepted as {delivery:?}");
+
+        // The boundary drains the queue into a second turn; the session
+        // completes only after it.
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
+        assert_eq!(
+            steer_records(&events),
+            vec![("a1", Delivery::Queued, steer.as_str())]
+        );
+        assert_eq!(inputs(&events, &steer), vec!["a1"]);
+        assert_eq!(raw_turns(state.path(), &sid), 2);
+
+        let text = last_result_text(&events);
+        assert!(
+            text.contains(CLAUDE_CODEWORD),
+            "the drained turn ran the steered text as its prompt: {text:?}"
+        );
+        eprintln!("second turn result: {text:?}");
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+}
