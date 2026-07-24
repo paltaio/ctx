@@ -118,8 +118,8 @@ async fn a_ws_upgrade_against_the_console_is_refused() {
 #[test]
 fn a_hello_frame_carries_the_key_into_the_typed_payload() {
     let frame: Frame = serde_json::from_str(
-        r#"{"kind":"req","v":2,"id":"1","type":"hello","data":{
-            "proto":[2],"key":"ctx_0123"}}"#,
+        r#"{"kind":"req","v":3,"id":"1","type":"hello","data":{
+            "proto":[3],"key":"ctx_0123"}}"#,
     )
     .unwrap();
     let Frame::Req(req) = frame else {
@@ -129,7 +129,7 @@ fn a_hello_frame_carries_the_key_into_the_typed_payload() {
     let wire::Request::Hello(hello) = request else {
         panic!("not a hello");
     };
-    assert_eq!(hello.proto, [2]);
+    assert_eq!(hello.proto, [3]);
     assert_eq!(hello.key.as_deref(), Some("ctx_0123"));
     assert!(hello.caps.is_empty());
 }
@@ -139,7 +139,7 @@ fn a_hello_frame_carries_the_key_into_the_typed_payload() {
 #[test]
 fn a_create_frame_carries_the_egress_policy_into_the_session_spec() {
     let frame: Frame = serde_json::from_str(
-        r#"{"kind":"req","v":2,"id":"c1","type":"session.create","data":{
+        r#"{"kind":"req","v":3,"id":"c1","type":"session.create","data":{
             "engine":"claude","prompt":"p","profiles":{"claude":"default"},"deltas":true,
             "egress":{"mode":"open","allow":["example.com","*.internal.example:8443"],
             "deny":["tracker.example"]}}}"#,
@@ -165,7 +165,7 @@ fn a_create_frame_carries_the_egress_policy_into_the_session_spec() {
 #[test]
 fn a_create_frame_carries_effort_and_kit_into_the_session_spec() {
     let frame: Frame = serde_json::from_str(
-        r#"{"kind":"req","v":2,"id":"c2","type":"session.create","data":{
+        r#"{"kind":"req","v":3,"id":"c2","type":"session.create","data":{
             "engine":"claude","model":"haiku","effort":"low","kit":"docs",
             "prompt":"p","profiles":{"claude":"default"},"deltas":true}}"#,
     )
@@ -188,7 +188,7 @@ fn a_create_frame_carries_effort_and_kit_into_the_session_spec() {
 #[test]
 fn a_send_frame_carries_model_and_effort_rebinds() {
     let frame: Frame = serde_json::from_str(
-        r#"{"kind":"req","v":2,"id":"s1","type":"session.send","data":{
+        r#"{"kind":"req","v":3,"id":"s1","type":"session.send","data":{
             "session":"s1","text":"t","model":"haiku","effort":"high"}}"#,
     )
     .unwrap();

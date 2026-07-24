@@ -57,7 +57,7 @@ pub(crate) async fn hello<T: AsyncRead + AsyncWrite + Unpin>(
         client,
         "h",
         &Request::Hello(Hello {
-            proto: vec![2],
+            proto: vec![3],
             ..Hello::default()
         }),
     )

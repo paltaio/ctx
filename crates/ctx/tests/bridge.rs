@@ -109,7 +109,7 @@ impl Conn {
             next_id: 0,
         };
         let hello = Request::Hello(Hello {
-            proto: vec![2],
+            proto: vec![3],
             key: None,
             caps: caps.iter().map(ToString::to_string).collect(),
         });

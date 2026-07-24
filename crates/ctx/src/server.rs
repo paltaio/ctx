@@ -3944,7 +3944,7 @@ mod tests {
 
         let mut client = Framed::new(client_io, FrameCodec);
         let hello = Request::Hello(Hello {
-            proto: vec![2],
+            proto: vec![3],
             ..Hello::default()
         });
         client

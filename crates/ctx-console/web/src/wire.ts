@@ -1,6 +1,6 @@
 export interface RequestFrame {
   kind: "req";
-  v: 2;
+  v: 3;
   id: string;
   type: string;
   data: unknown;

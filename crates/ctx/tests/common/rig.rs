@@ -142,7 +142,7 @@ pub(crate) async fn shutdown_daemon(socket: &Path, sids: &[String]) -> Result<()
     let mut steps = vec![(
         "h".to_owned(),
         Request::Hello(Hello {
-            proto: vec![2],
+            proto: vec![3],
             ..Hello::default()
         }),
     )];

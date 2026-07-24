@@ -105,7 +105,7 @@ pub use response::{
 };
 
 /// The protocol version carried in every frame's `v` field.
-pub const PROTO_VERSION: u32 = 2;
+pub const PROTO_VERSION: u32 = 3;
 
 /// One wire frame, discriminated by its `kind` field.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

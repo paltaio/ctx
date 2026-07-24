@@ -187,7 +187,7 @@ impl WsConn {
             next_id: 0,
         };
         let hello = Request::Hello(Hello {
-            proto: vec![2],
+            proto: vec![3],
             key: Some(token.to_owned()),
             caps: caps.iter().map(ToString::to_string).collect(),
         });

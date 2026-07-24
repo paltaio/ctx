@@ -364,7 +364,7 @@ async fn hello_negotiates_version_and_build() {
         &mut client,
         "c1",
         &Request::Hello(Hello {
-            proto: vec![2],
+            proto: vec![3],
             ..Hello::default()
         }),
     )
@@ -372,10 +372,10 @@ async fn hello_negotiates_version_and_build() {
     let res = next_res(&mut client).await;
     assert_eq!(res.id, "c1");
     assert!(res.ok);
-    assert_eq!(res.v, 2);
+    assert_eq!(res.v, 3);
     assert_eq!(
         res.data.unwrap(),
-        json!({"proto": 2, "build": env!("CARGO_PKG_VERSION")})
+        json!({"proto": 3, "build": env!("CARGO_PKG_VERSION")})
     );
 }
 
@@ -387,14 +387,14 @@ async fn hello_selects_the_spoken_version_from_a_mixed_offer() {
         &mut client,
         "c1",
         &Request::Hello(Hello {
-            proto: vec![1, 2],
+            proto: vec![2, 3],
             ..Hello::default()
         }),
     )
     .await;
     let res = next_res(&mut client).await;
     assert!(res.ok);
-    assert_eq!(res.data.unwrap()["proto"], 2);
+    assert_eq!(res.data.unwrap()["proto"], 3);
 }
 
 #[tokio::test]
@@ -405,7 +405,7 @@ async fn unsupported_proto_version_is_rejected() {
         &mut client,
         "c1",
         &Request::Hello(Hello {
-            proto: vec![1],
+            proto: vec![2],
             ..Hello::default()
         }),
     )
@@ -439,7 +439,7 @@ async fn unknown_and_unimplemented_ops_are_unsupported() {
     hello(&mut client).await;
 
     let unknown = Frame::Req(ReqFrame {
-        v: 2,
+        v: 3,
         id: "c1".into(),
         r#type: "bogus.op".into(),
         data: json!({}),
@@ -716,13 +716,13 @@ async fn attach_backfills_then_streams_live_without_gaps_or_duplicates() {
         let event = next_event(&mut client).await;
         assert_eq!(event.sid, "s1");
         assert_eq!(event.seq, expected);
-        assert_eq!(event.v, 2);
+        assert_eq!(event.v, 3);
     }
 
     let published = publish_next(&d, "s1", "live one");
     let event = next_event(&mut client).await;
     assert_eq!(event.seq, 6);
-    assert_eq!(event.v, 2);
+    assert_eq!(event.v, 3);
     assert_eq!(event, published);
     assert_quiet(&mut client).await;
 }
@@ -843,7 +843,7 @@ async fn attach_replays_a_stored_flat_question_asked_frame_verbatim() {
 
     let current = next_event(&mut client).await;
     assert_eq!(current.seq, 2);
-    assert_eq!(current.v, 2);
+    assert_eq!(current.v, 3);
     assert_quiet(&mut client).await;
 }
 
@@ -1014,7 +1014,7 @@ async fn connection_handler_runs_over_an_in_memory_stream() {
         &mut client,
         "h",
         &Request::Hello(Hello {
-            proto: vec![2],
+            proto: vec![3],
             ..Hello::default()
         }),
     )
@@ -1023,7 +1023,7 @@ async fn connection_handler_runs_over_an_in_memory_stream() {
     assert!(res.ok);
     assert_eq!(
         res.data.unwrap(),
-        json!({"proto": 2, "build": env!("CARGO_PKG_VERSION")})
+        json!({"proto": 3, "build": env!("CARGO_PKG_VERSION")})
     );
 
     send_req(
@@ -1271,7 +1271,7 @@ async fn question_answer_surfaces_the_error_codes_and_takes_the_shorthand() {
 
     // The removed `answer` field is an ordinary missing-answers failure.
     let old_shape = Frame::Req(ReqFrame {
-        v: 2,
+        v: 3,
         id: "c4".into(),
         r#type: "question.answer".into(),
         data: json!({"question_id": question_id, "answer": "OPS-441"}),
@@ -3602,7 +3602,7 @@ async fn hello_with<T: AsyncRead + AsyncWrite + Unpin>(client: &mut Client<T>, c
         client,
         "h",
         &Request::Hello(Hello {
-            proto: vec![2],
+            proto: vec![3],
             caps: caps.iter().map(|cap| (*cap).to_owned()).collect(),
             ..Hello::default()
         }),

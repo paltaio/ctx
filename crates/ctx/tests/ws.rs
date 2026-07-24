@@ -200,7 +200,7 @@ async fn ws_connect(addr: SocketAddr) -> WsClient {
 
 fn hello_text(id: &str, key: Option<&str>) -> String {
     let hello = Request::Hello(Hello {
-        proto: vec![2],
+        proto: vec![3],
         key: key.map(str::to_owned),
         caps: Vec::new(),
     });
@@ -411,7 +411,7 @@ async fn an_authorized_key_runs_a_session_end_to_end_over_ws() {
     assert!(res.ok, "hello failed: {res:?}");
     assert_eq!(
         res.data.unwrap(),
-        json!({"proto": 2, "build": env!("CARGO_PKG_VERSION")})
+        json!({"proto": 3, "build": env!("CARGO_PKG_VERSION")})
     );
 
     let create =
@@ -474,7 +474,7 @@ async fn every_auth_failure_class_gets_one_uniform_denial_and_the_close() {
     // ...and denies a bad key with the same uniform reply, then closes.
     let mut c = common_wire::connect(&d.socket).await;
     let hello = Request::Hello(Hello {
-        proto: vec![2],
+        proto: vec![3],
         key: Some(minted.token.clone()),
         caps: Vec::new(),
     });

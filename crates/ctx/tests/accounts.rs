@@ -113,7 +113,7 @@ async fn keyed_client(socket: &Path, token: &str) -> Client<UnixStream> {
         &mut client,
         "h",
         &Request::Hello(Hello {
-            proto: vec![2],
+            proto: vec![3],
             key: Some(token.to_owned()),
             caps: Vec::new(),
         }),

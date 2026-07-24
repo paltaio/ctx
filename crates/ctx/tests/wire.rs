@@ -34,13 +34,13 @@ fn as_value(frame: &Frame) -> Value {
 #[test]
 fn hello_req_frame_shape() {
     let req = Request::Hello(Hello {
-        proto: vec![2],
+        proto: vec![3],
         ..Hello::default()
     });
     let frame = Frame::Req(ReqFrame::new("c1", &req).unwrap());
     assert_eq!(
         as_value(&frame),
-        json!({"v":2,"kind":"req","id":"c1","type":"hello","data":{"proto":[2]}})
+        json!({"v":3,"kind":"req","id":"c1","type":"hello","data":{"proto":[3]}})
     );
 }
 
@@ -49,13 +49,13 @@ fn res_ok_frame_shape() {
     let frame = Frame::Res(ResFrame::ok("c1", json!({"session":"s1"})));
     assert_eq!(
         as_value(&frame),
-        json!({"v":2,"kind":"res","id":"c1","ok":true,"data":{"session":"s1"}})
+        json!({"v":3,"kind":"res","id":"c1","ok":true,"data":{"session":"s1"}})
     );
 }
 
 #[test]
 fn res_error_frame_matches_wire_line() {
-    let line = r#"{"v":2,"kind":"res","id":"c2","ok":false,"error":{"code":"not_found","message":"no such session"}}"#;
+    let line = r#"{"v":3,"kind":"res","id":"c2","ok":false,"error":{"code":"not_found","message":"no such session"}}"#;
     let built = Frame::Res(ResFrame::error(
         "c2",
         ErrorCode::NotFound,
@@ -80,7 +80,7 @@ fn event_frame_shape() {
     assert_eq!(
         as_value(&frame),
         json!({
-            "v":2,"kind":"event","sid":"s1","seq":42,"type":"tool.started",
+            "v":3,"kind":"event","sid":"s1","seq":42,"type":"tool.started",
             "data":{"agent_id":"a1","call_id":"t1","tool":"bash","args":{"command":"ls"}}
         })
     );
@@ -175,7 +175,7 @@ fn session_create_frame_shape() {
     assert_eq!(
         as_value(&frame),
         json!({
-            "v":2,"kind":"req","id":"c1","type":"session.create",
+            "v":3,"kind":"req","id":"c1","type":"session.create",
             "data":{
                 "engine":"claude",
                 "model":"haiku",
@@ -815,7 +815,7 @@ fn image_status_reports_a_stale_image_on_the_wire() {
 
 #[test]
 fn unknown_fields_are_ignored() {
-    let line = r#"{"v":2,"kind":"req","id":"c3","type":"session.send","trace":"t-9",
+    let line = r#"{"v":3,"kind":"req","id":"c3","type":"session.send","trace":"t-9",
         "data":{"session":"s1","text":"hi","priority":7}}"#;
     let Frame::Req(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
         panic!("expected a req frame");
@@ -830,7 +830,7 @@ fn unknown_fields_are_ignored() {
     assert_eq!(send.effort, None, "an absent effort defaults to none");
     assert_eq!(send.engine, None, "an absent engine defaults to none");
 
-    let line = r#"{"v":2,"kind":"event","sid":"s1","seq":3,"type":"log","shard":2,
+    let line = r#"{"v":3,"kind":"event","sid":"s1","seq":3,"type":"log","shard":2,
         "data":{"level":"info","message":"ok","origin":"proxy"}}"#;
     let Frame::Event(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
         panic!("expected an event frame");
@@ -843,7 +843,7 @@ fn unknown_fields_are_ignored() {
 
 #[test]
 fn a_session_send_carries_an_optional_model() {
-    let line = r#"{"v":2,"kind":"req","id":"c4","type":"session.send",
+    let line = r#"{"v":3,"kind":"req","id":"c4","type":"session.send",
         "data":{"session":"s1","text":"hi","model":"opus"}}"#;
     let Frame::Req(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
         panic!("expected a req frame");
@@ -856,7 +856,7 @@ fn a_session_send_carries_an_optional_model() {
 
 #[test]
 fn a_send_and_a_run_carry_an_optional_engine() {
-    let line = r#"{"v":2,"kind":"req","id":"c5","type":"session.send",
+    let line = r#"{"v":3,"kind":"req","id":"c5","type":"session.send",
         "data":{"session":"s1","text":"hi","model":"fake-2","engine":"beta"}}"#;
     let Frame::Req(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
         panic!("expected a req frame");
@@ -867,7 +867,7 @@ fn a_send_and_a_run_carry_an_optional_engine() {
     assert_eq!(send.engine.as_deref(), Some("beta"));
     assert_eq!(send.model.as_deref(), Some("fake-2"));
 
-    let line = r#"{"v":2,"kind":"req","id":"c6","type":"session.run",
+    let line = r#"{"v":3,"kind":"req","id":"c6","type":"session.run",
         "data":{"session":"s1","messages":[],"engine":"beta"}}"#;
     let Frame::Req(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
         panic!("expected a req frame");
@@ -893,7 +893,7 @@ fn a_send_and_a_run_carry_an_optional_engine() {
 #[test]
 fn a_send_and_a_run_carry_an_optional_effort() {
     // Effort rides a send alone, without a model or an engine.
-    let line = r#"{"v":2,"kind":"req","id":"c7","type":"session.send",
+    let line = r#"{"v":3,"kind":"req","id":"c7","type":"session.send",
         "data":{"session":"s1","text":"hi","effort":"high"}}"#;
     let Frame::Req(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
         panic!("expected a req frame");
@@ -905,7 +905,7 @@ fn a_send_and_a_run_carry_an_optional_effort() {
     assert_eq!(send.model, None);
     assert_eq!(send.engine, None);
 
-    let line = r#"{"v":2,"kind":"req","id":"c8","type":"session.run",
+    let line = r#"{"v":3,"kind":"req","id":"c8","type":"session.run",
         "data":{"session":"s1","messages":["go"],"model":"fake-2","effort":"low","engine":"beta"}}"#;
     let Frame::Req(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
         panic!("expected a req frame");
@@ -929,7 +929,7 @@ fn a_session_steer_carries_no_rider_fields() {
     assert_eq!(bare.wire_type(), "session.steer");
     assert_eq!(bare.to_data().unwrap(), json!({"session":"s1","text":"hi"}));
 
-    let line = r#"{"v":2,"kind":"req","id":"c9","type":"session.steer",
+    let line = r#"{"v":3,"kind":"req","id":"c9","type":"session.steer",
         "data":{"session":"s1","agent":"a2","text":"hi"}}"#;
     let Frame::Req(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
         panic!("expected a req frame");
@@ -976,7 +976,7 @@ fn an_agent_steered_event_round_trips() {
 fn the_delivery_enum_rejects_unknown_members() {
     assert!(serde_json::from_value::<Delivery>(json!("beamed")).is_err());
 
-    let line = r#"{"v":2,"kind":"event","sid":"s1","seq":4,"type":"agent.steered",
+    let line = r#"{"v":3,"kind":"event","sid":"s1","seq":4,"type":"agent.steered",
         "data":{"agent_id":"a2","delivery":"beamed","text":"hi"}}"#;
     let Frame::Event(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
         panic!("expected an event frame");
@@ -1248,7 +1248,7 @@ fn an_agent_carry_event_round_trips() {
 
 #[test]
 fn an_agent_carry_event_tolerates_unknown_fields() {
-    let line = r#"{"v":2,"kind":"event","sid":"s1","seq":9,"type":"agent.carry",
+    let line = r#"{"v":3,"kind":"event","sid":"s1","seq":9,"type":"agent.carry",
         "data":{"agent_id":"a1","engine":"codex","tokens":1,"budget":2,"window":3,
         "fallback":true,"elision":{"floor_overrun":true,"future_field":1},"extra":"x"}}"#;
     let Frame::Event(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
@@ -1311,7 +1311,7 @@ fn an_agent_compacted_event_round_trips() {
 
 #[test]
 fn an_agent_compacted_event_tolerates_unknown_fields() {
-    let line = r#"{"v":2,"kind":"event","sid":"s1","seq":9,"type":"agent.compacted",
+    let line = r#"{"v":3,"kind":"event","sid":"s1","seq":9,"type":"agent.compacted",
         "data":{"agent_id":"a1","tokens_before":5,"tokens_after":2,"window":3,
         "elision":{"floor_overrun":true,"future_field":1},"extra":"x"}}"#;
     let Frame::Event(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
@@ -1347,7 +1347,7 @@ fn an_agent_started_frame_tolerates_fields_a_consumer_lacks() {
         definition: Option<String>,
     }
 
-    let line = r#"{"v":2,"kind":"event","sid":"s1","seq":8,"type":"agent.started",
+    let line = r#"{"v":3,"kind":"event","sid":"s1","seq":8,"type":"agent.started",
         "data":{"agent_id":"a2","parent_id":"a1","engine":"beta","source":"ctx",
         "model":"fake-1","name":"scout","depth":1,"phase_index":2,"phase_title":"survey"}}"#;
     let Frame::Event(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
@@ -1366,7 +1366,7 @@ fn an_agent_started_frame_tolerates_fields_a_consumer_lacks() {
 fn an_agent_started_frame_without_source_defaults_to_ctx() {
     // A frame written before the source field existed was always a
     // ctx-driven agent.
-    let line = r#"{"v":2,"kind":"event","sid":"s1","seq":8,"type":"agent.started",
+    let line = r#"{"v":3,"kind":"event","sid":"s1","seq":8,"type":"agent.started",
         "data":{"agent_id":"a1","engine":"beta","model":"fake-1","depth":0}}"#;
     let Frame::Event(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
         panic!("expected an event frame");
@@ -1408,7 +1408,7 @@ fn an_agent_started_event_carries_the_effort_binding() {
     );
 
     // A frame written before the effort field existed reads as absent.
-    let line = r#"{"v":2,"kind":"event","sid":"s1","seq":8,"type":"agent.started",
+    let line = r#"{"v":3,"kind":"event","sid":"s1","seq":8,"type":"agent.started",
         "data":{"agent_id":"a1","engine":"beta","model":"fake-1","depth":0}}"#;
     let Frame::Event(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
         panic!("expected an event frame");
@@ -1521,7 +1521,7 @@ fn a_kit_list_request_round_trips() {
     let frame = Frame::Req(ReqFrame::new("c1", &req).unwrap());
     assert_eq!(
         as_value(&frame),
-        json!({"v":2,"kind":"req","id":"c1","type":"kit.list","data":{}})
+        json!({"v":3,"kind":"req","id":"c1","type":"kit.list","data":{}})
     );
     // A null data field decodes too, like every field-less payload.
     assert_eq!(Request::decode("kit.list", &Value::Null).unwrap(), req);
@@ -1570,7 +1570,7 @@ fn a_session_list_row_without_a_kit_reads_as_kitless() {
 #[test]
 fn unknown_event_type_is_skippable() {
     let line =
-        r#"{"v":2,"kind":"event","sid":"s1","seq":7,"type":"session.hologram","data":{"x":1}}"#;
+        r#"{"v":3,"kind":"event","sid":"s1","seq":7,"type":"session.hologram","data":{"x":1}}"#;
     let Frame::Event(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
         panic!("expected an event frame");
     };
@@ -1583,7 +1583,7 @@ fn unknown_event_type_is_skippable() {
 
 #[test]
 fn unknown_request_type_routes_to_unsupported() {
-    let line = r#"{"v":2,"kind":"req","id":"c9","type":"session.freeze","data":{"session":"s1"}}"#;
+    let line = r#"{"v":3,"kind":"req","id":"c9","type":"session.freeze","data":{"session":"s1"}}"#;
     let Frame::Req(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
         panic!("expected a req frame");
     };
@@ -1603,7 +1603,7 @@ fn unknown_request_type_routes_to_unsupported() {
 
 #[test]
 fn request_without_data_decodes() {
-    let line = r#"{"v":2,"kind":"req","id":"c4","type":"shutdown"}"#;
+    let line = r#"{"v":3,"kind":"req","id":"c4","type":"shutdown"}"#;
     let Frame::Req(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
         panic!("expected a req frame");
     };
@@ -1618,7 +1618,7 @@ fn hello_frame(id: &str) -> Frame {
         ReqFrame::new(
             id,
             &Request::Hello(Hello {
-                proto: vec![2],
+                proto: vec![3],
                 ..Hello::default()
             }),
         )
@@ -1675,7 +1675,7 @@ async fn malformed_line_recovers() {
 #[tokio::test]
 async fn torn_final_line_is_not_yielded() {
     let mut bytes = encode_lines(&[hello_frame("c1")]);
-    bytes.extend_from_slice(br#"{"v":2,"kind":"req","id":"c2"#);
+    bytes.extend_from_slice(br#"{"v":3,"kind":"req","id":"c2"#);
     let mut reader: FrameReader<&[u8]> = FrameReader::new(bytes.as_slice(), FrameCodec);
     let first = reader.next().await.unwrap().unwrap();
     assert_eq!(first.unwrap(), hello_frame("c1"));
