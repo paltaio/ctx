@@ -217,6 +217,30 @@ pub trait Engine: Send + Sync {
         None
     }
 
+    /// Resolves, at turn settle, the native transcript currently
+    /// backing `native_id`, as a path relative to `state_dir` (the
+    /// session's engine-state dir). The caller treats the path as an
+    /// opaque value; only the adapter knows the engine's file naming.
+    /// `None` means no native fork support.
+    fn fork_transcript(&self, state_dir: &Path, native_id: &str) -> Option<PathBuf> {
+        let _ = (state_dir, native_id);
+        None
+    }
+
+    /// Plants a verified transcript prefix into a fork's engine-state
+    /// dir; returns the native id the fork resumes (the preserved id,
+    /// or a remapped one where the engine demands it).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::Unsupported`] for an engine without
+    /// native fork support, and an error when the prefix cannot be
+    /// planted.
+    fn plant_fork(&self, prefix: &ForkPrefix, dst_state_dir: &Path) -> Result<String, EngineError> {
+        let _ = (prefix, dst_state_dir);
+        Err(unsupported("fork planting"))
+    }
+
     /// Starts a login flow for a profile.
     ///
     /// This call only validates and prepares; the returned flow's task
@@ -337,6 +361,21 @@ pub struct TurnSpec {
     /// driven control surface run watched turns under it, so escalation
     /// steps and the kill backstop reach the turn mid-flight.
     pub watched: bool,
+}
+
+/// A verified native-transcript prefix, staged for
+/// [`Engine::plant_fork`]: the exact bytes a fork's conversation
+/// continues from, with the identifiers the engine needs to lay them
+/// out in its own file naming.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkPrefix {
+    /// The engine-native id of the conversation the prefix belongs to.
+    pub native_id: String,
+    /// The transcript's path relative to the engine-state dir it was
+    /// read from, as [`Engine::fork_transcript`] resolved it.
+    pub path: PathBuf,
+    /// The verified prefix bytes.
+    pub bytes: Vec<u8>,
 }
 
 /// The per-agent context-steering files an engine is driven through,

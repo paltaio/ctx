@@ -10,11 +10,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use ctx::engine::fake::{FakeParser, SCRIPT_ENV};
+use ctx::engine::fake::{FakeParser, SCRIPT_ENV, plant_fork_prefix, resolve_fork_transcript};
 use ctx::engine::{
-    AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx,
-    LoginFlow, ModelInfo, NativeOp, Profile, ProfileAuth, Sandbox, SteerAdvert, SteerFiles,
-    ToolSurface, TurnOutcome, TurnParser, TurnSpec, UsageInfo,
+    AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, ForkPrefix, HealthReport,
+    LoginCtx, LoginFlow, ModelInfo, NativeOp, Profile, ProfileAuth, Sandbox, SteerAdvert,
+    SteerFiles, ToolSurface, TurnOutcome, TurnParser, TurnSpec, UsageInfo,
 };
 use ctx::harness::{HarnessConfig, HarnessServer};
 use ctx::kits::ResolvedKit;
@@ -376,6 +376,14 @@ impl Engine for ScriptEngine {
 
     fn base_url_keys(&self) -> &'static [&'static str] {
         self.base_urls
+    }
+
+    fn fork_transcript(&self, state_dir: &Path, native_id: &str) -> Option<PathBuf> {
+        resolve_fork_transcript(state_dir, native_id)
+    }
+
+    fn plant_fork(&self, prefix: &ForkPrefix, dst_state_dir: &Path) -> Result<String, EngineError> {
+        plant_fork_prefix(prefix, dst_state_dir)
     }
 
     fn session_files(

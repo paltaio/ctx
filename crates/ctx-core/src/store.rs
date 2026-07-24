@@ -143,6 +143,42 @@ pub struct AgentMeta {
     /// the previous daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<NativeMeta>,
+    /// Conversation-boundary fork anchors, appended per settled root
+    /// turn and kept for the session's life; restored on adoption so
+    /// forks resolve boundaries across daemon restarts. Only the root
+    /// agent's row carries any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchors: Vec<ForkAnchor>,
+}
+
+/// One conversation boundary of the session's main conversation: a
+/// settled root-agent turn, stamped as the settle's last act so a fork
+/// can resolve to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkAnchor {
+    /// The last event-log seq the log held at the settle, at or past
+    /// the turn's `usage` events.
+    pub seq: u64,
+    /// The engine that ran the turn.
+    pub engine: String,
+    /// The model that ran the turn.
+    pub model: String,
+    /// The engine-native session id current at the settle. Present,
+    /// with the rest of the native extension, only when the turn
+    /// settled clean and the adapter resolved a native transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_session: Option<String>,
+    /// The native transcript's path relative to the session's
+    /// engine-state dir, opaque to everything but the adapter that
+    /// resolved it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    /// The transcript's byte length at the settle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// The SHA-256 hex digest of exactly those bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 /// What an observe-only native node carries beyond an ordinary agent
@@ -220,6 +256,8 @@ struct AgentMetaCompat {
     spent_usd: f64,
     #[serde(default)]
     native: Option<NativeMeta>,
+    #[serde(default)]
+    anchors: Vec<ForkAnchor>,
 }
 
 impl From<AgentMetaCompat> for AgentMeta {
@@ -246,6 +284,7 @@ impl From<AgentMetaCompat> for AgentMeta {
             turns_used: raw.turns_used,
             spent_usd: raw.spent_usd,
             native: raw.native,
+            anchors: raw.anchors,
         }
     }
 }

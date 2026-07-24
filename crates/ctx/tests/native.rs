@@ -693,6 +693,7 @@ async fn adoption_orphans_surviving_open_native_nodes() {
         turns_used: 0,
         spent_usd: 0.0,
         native,
+        anchors: Vec::new(),
     };
     let meta = SessionMeta {
         owner: None,

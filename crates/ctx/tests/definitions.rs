@@ -477,6 +477,7 @@ async fn adoption_restores_the_definition_fields_for_later_execs() {
         turns_used: u32::from(definition.is_some()),
         spent_usd: 0.0,
         native: None,
+        anchors: Vec::new(),
     };
     let meta = SessionMeta {
         owner: None,

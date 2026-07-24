@@ -22,7 +22,9 @@ use crate::bridge::BridgeClients;
 use crate::hub::EventHub;
 use crate::kits::{self, ResolvedKit};
 use crate::profiles;
-use crate::store::{AgentMeta, NativeMeta, PendingRebind, RawTurn, SessionMeta, Store, StoreError};
+use crate::store::{
+    AgentMeta, ForkAnchor, NativeMeta, PendingRebind, RawTurn, SessionMeta, Store, StoreError,
+};
 use ctx_engine::{
     Engine, ExecSpec, NativeEnd, NativeOp, ProfileAuth, RateLimitSignal, SessionFile, SteerAdvert,
     SteerClass, TurnEnd, TurnOutcome, TurnParser, TurnSpec, rfc3339_utc,
@@ -448,6 +450,10 @@ struct Agent {
     /// name no engine but its current one has never switched, and the
     /// carry machinery stays inert for it.
     engine_marks: BTreeMap<String, u64>,
+    /// Conversation-boundary fork anchors, appended at each settle of a
+    /// root-agent turn and kept for the session's life; empty on every
+    /// other agent.
+    anchors: Vec<ForkAnchor>,
     /// Whether the current engine's next resume may owe a bridge:
     /// carry-renderable content may sit past that engine's mark. True
     /// may be spurious (it costs one redundant log read); false must
@@ -1755,6 +1761,7 @@ impl SessionTask {
             token: self.tokens.mint(&self.sid, ROOT_AGENT),
             engine_sessions: BTreeMap::new(),
             engine_marks: BTreeMap::new(),
+            anchors: Vec::new(),
             carry_dirty: false,
             queue: VecDeque::from([prompt.clone()]),
             turn: None,
@@ -1872,6 +1879,7 @@ impl SessionTask {
                     token,
                     engine_sessions: stored.engine_sessions.clone(),
                     engine_marks: stored.engine_marks.clone(),
+                    anchors: stored.anchors.clone(),
                     // Whatever the previous process knew about the dirty
                     // bit is gone; unknown starts set.
                     carry_dirty: true,
@@ -2852,6 +2860,7 @@ impl SessionTask {
             token: self.tokens.mint(&self.sid, &id),
             engine_sessions: BTreeMap::new(),
             engine_marks: BTreeMap::new(),
+            anchors: Vec::new(),
             carry_dirty: false,
             queue: VecDeque::from([spec.prompt.clone()]),
             turn: None,
@@ -3061,6 +3070,7 @@ impl SessionTask {
                 token: String::new(),
                 engine_sessions: BTreeMap::new(),
                 engine_marks: BTreeMap::new(),
+                anchors: Vec::new(),
                 carry_dirty: false,
                 queue: VecDeque::new(),
                 turn: None,
@@ -4593,6 +4603,16 @@ impl SessionTask {
         // end is classified, so completion and quietness never see a
         // live node.
         self.orphan_native_nodes(id).await;
+        // Harvest before the anchor stamp: the turn's usage event and
+        // engine-session id must be on the log and the agent row when
+        // the boundary is anchored over them.
+        match &ended {
+            TurnEnded::Finished { outcome, .. }
+            | TurnEnded::Stalled { outcome }
+            | TurnEnded::Overran { outcome } => self.harvest(id, outcome).await,
+            TurnEnded::Cancelled | TurnEnded::NotRun { .. } => {}
+        }
+        self.stamp_fork_anchor(id, &ended).await;
         match ended {
             TurnEnded::Cancelled => {
                 if backstop {
@@ -4619,16 +4639,27 @@ impl SessionTask {
                     "no output for {}s",
                     self.manager.stall_timeout.as_secs_f64()
                 );
-                self.outcome_death(id, outcome, detail, interrupt_requested && !backstop)
-                    .await;
+                self.on_turn_death(
+                    id,
+                    detail,
+                    outcome.rate_limit,
+                    false,
+                    interrupt_requested && !backstop,
+                )
+                .await;
             }
             TurnEnded::Overran { outcome } => {
                 let detail = format!("turn ran past {}s", self.turn_max_s());
-                self.outcome_death(id, outcome, detail, interrupt_requested && !backstop)
-                    .await;
+                self.on_turn_death(
+                    id,
+                    detail,
+                    outcome.rate_limit,
+                    false,
+                    interrupt_requested && !backstop,
+                )
+                .await;
             }
             TurnEnded::Finished { outcome, exit_ok } => {
-                self.harvest(id, &outcome).await;
                 let rate = outcome.rate_limit;
                 // A lost-session signal counts only on a resume: the
                 // engine says the resumed conversation is gone, so the
@@ -4828,6 +4859,87 @@ impl SessionTask {
         }
     }
 
+    /// Stamps a conversation-boundary fork anchor onto the root agent's
+    /// row as the settle's last act, after the turn's usage events are
+    /// on the log, so the anchor's seq is the last seq the settle held.
+    /// Every settle is a boundary except a turn that never ran: its
+    /// input was never delivered, and a boundary there would put a
+    /// consumed-but-undelivered input inside an inherited prefix. Only
+    /// a clean settle - the process exited ok and the engine reported
+    /// the turn completed - may carry the native extension, and only
+    /// when the adapter resolves a native transcript; any failure on
+    /// that path degrades to a boundary-only anchor and never fails the
+    /// settle.
+    async fn stamp_fork_anchor(&mut self, id: &str, ended: &TurnEnded) {
+        if id != ROOT_AGENT || matches!(ended, TurnEnded::NotRun { .. }) {
+            return;
+        }
+        let clean = matches!(
+            ended,
+            TurnEnded::Finished { outcome, exit_ok: true }
+                if outcome.end == Some(TurnEnd::Completed)
+        );
+        let Some(agent) = self.agents.get(id) else {
+            return;
+        };
+        let mut anchor = ForkAnchor {
+            seq: self.last_seq,
+            engine: agent.engine_name.clone(),
+            model: agent.model.clone(),
+            native_session: None,
+            path: None,
+            bytes: None,
+            sha256: None,
+        };
+        if clean && let Some(native) = agent.engine_sessions.get(&agent.engine_name).cloned() {
+            let engine = Arc::clone(&agent.engine);
+            let engine_name = agent.engine_name.clone();
+            if let Some((path, bytes, sha256)) = self
+                .native_extension(engine, engine_name, native.clone())
+                .await
+            {
+                anchor.native_session = Some(native);
+                anchor.path = Some(path);
+                anchor.bytes = Some(bytes);
+                anchor.sha256 = Some(sha256);
+            }
+        }
+        if let Some(agent) = self.agents.get_mut(id) {
+            agent.anchors.push(anchor);
+        }
+    }
+
+    /// Resolves and digests the native transcript backing the turn just
+    /// settled: the adapter names the path, and the transcript is read
+    /// as opaque bytes - length and SHA-256 hex digest of exactly what
+    /// the file held. `None` - no adapter support, or an unresolvable
+    /// or unreadable file - leaves the anchor boundary-only.
+    async fn native_extension(
+        &self,
+        engine: Arc<dyn Engine>,
+        engine_name: String,
+        native_id: String,
+    ) -> Option<(PathBuf, u64, String)> {
+        let store = Arc::clone(&self.store);
+        let sid = self.sid.clone();
+        tokio::task::spawn_blocking(move || {
+            use std::fmt::Write as _;
+
+            let state_dir = store.engine_state_dir(&sid, &engine_name).ok()?;
+            let rel = engine.fork_transcript(&state_dir, &native_id)?;
+            let data = std::fs::read(state_dir.join(&rel)).ok()?;
+            let digest = ring::digest::digest(&ring::digest::SHA256, &data);
+            let mut sha256 = String::with_capacity(64);
+            for b in digest.as_ref() {
+                let _ = write!(sha256, "{b:02x}");
+            }
+            Some((rel, u64::try_from(data.len()).unwrap_or(u64::MAX), sha256))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     /// A resumed turn failed because its engine session no longer exists
     /// engine-side: drops the stored id so the engine-death resume path
     /// starts a fresh conversation, and logs the discontinuity. The
@@ -4921,21 +5033,6 @@ impl SessionTask {
             self.pump().await;
             self.recompute("agent finished").await;
         }
-    }
-
-    /// Routes a turn cut with a parsed outcome (a stall or a `turn_max_s`
-    /// overrun) through engine-death handling: harvest the stream, then
-    /// resume or fail with the rate-limit signal honored.
-    async fn outcome_death(
-        &mut self,
-        id: &str,
-        outcome: TurnOutcome,
-        detail: String,
-        interrupted: bool,
-    ) {
-        self.harvest(id, &outcome).await;
-        self.on_turn_death(id, detail, outcome.rate_limit, false, interrupted)
-            .await;
     }
 
     /// A turn died: nonzero exit, EOF mid-turn, a stall, a process that
@@ -5970,6 +6067,7 @@ impl SessionTask {
                         turns_used: a.turns_used,
                         spent_usd: a.spent_usd,
                         native: a.native.clone(),
+                        anchors: a.anchors.clone(),
                     },
                 )
             })

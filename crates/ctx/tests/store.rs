@@ -144,6 +144,7 @@ fn meta_rewrite_on_state_change_is_atomic() {
             turns_used: 2,
             spent_usd: 0.25,
             native: None,
+            anchors: Vec::new(),
         },
     );
     store.write_meta("s1", &updated).unwrap();
@@ -213,6 +214,7 @@ fn agent_meta_without_effort_deserializes_with_none() {
             turns_used: 0,
             spent_usd: 0.0,
             native: None,
+            anchors: Vec::new(),
         },
     );
     store.create_session("s1", &meta).unwrap();
@@ -297,6 +299,7 @@ fn agent_meta(engine_sessions: BTreeMap<String, String>) -> AgentMeta {
         turns_used: 0,
         spent_usd: 0.0,
         native: None,
+        anchors: Vec::new(),
     }
 }
 

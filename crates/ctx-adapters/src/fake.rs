@@ -55,13 +55,15 @@
 //! [`FakeEngine::with_account`], empty by default. Env-kind auth rides
 //! the declared [`API_KEY_ENV`] key.
 
+use std::path::{Path, PathBuf};
+
 use async_trait::async_trait;
 use serde_json::Value;
 
 use ctx_engine::{
-    AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx,
-    LoginFlow, LoginPromptDetail, ModelInfo, NativeEnd, NativeOp, Profile, Sandbox, TurnOutcome,
-    TurnParser, TurnSpec, UsageInfo, degraded, remove_credentials_file,
+    AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, ForkPrefix, HealthReport,
+    LoginCtx, LoginFlow, LoginPromptDetail, ModelInfo, NativeEnd, NativeOp, Profile, Sandbox,
+    TurnOutcome, TurnParser, TurnSpec, UsageInfo, degraded, failed, remove_credentials_file,
 };
 use ctx_wire::wire::Event;
 
@@ -89,6 +91,37 @@ pub const API_KEY_ENV: &str = "FAKE_API_KEY";
 
 /// The fake engine CLI's binary name.
 const BIN: &str = "ctx-fake-engine";
+
+/// The directory fake transcripts live in under the engine-state dir.
+pub const TRANSCRIPTS_DIR: &str = "transcripts";
+
+/// The fake transcript path for a native session id, relative to the
+/// engine-state dir.
+pub fn transcript_rel(native_id: &str) -> PathBuf {
+    Path::new(TRANSCRIPTS_DIR).join(format!("{native_id}.jsonl"))
+}
+
+/// The fake fork-transcript resolution: the fake engine has a native
+/// transcript exactly when the file is present, so a test arms native
+/// forking by writing it.
+pub fn resolve_fork_transcript(state_dir: &Path, native_id: &str) -> Option<PathBuf> {
+    let rel = transcript_rel(native_id);
+    state_dir.join(&rel).is_file().then_some(rel)
+}
+
+/// The fake fork planting: writes the prefix at its anchored relative
+/// path under the destination engine-state dir and preserves the
+/// native id.
+pub fn plant_fork_prefix(prefix: &ForkPrefix, dst_state_dir: &Path) -> Result<String, EngineError> {
+    let path = dst_state_dir.join(&prefix.path);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| failed(format!("cannot create {}: {e}", parent.display())))?;
+    }
+    std::fs::write(&path, &prefix.bytes)
+        .map_err(|e| failed(format!("cannot write {}: {e}", path.display())))?;
+    Ok(prefix.native_id.clone())
+}
 
 /// A scripted engine adapter; every turn plays the same script.
 #[derive(Debug, Clone)]
@@ -163,6 +196,14 @@ impl Engine for FakeEngine {
 
     fn required_auth_keys(&self) -> &'static [&'static str] {
         &[API_KEY_ENV]
+    }
+
+    fn fork_transcript(&self, state_dir: &Path, native_id: &str) -> Option<PathBuf> {
+        resolve_fork_transcript(state_dir, native_id)
+    }
+
+    fn plant_fork(&self, prefix: &ForkPrefix, dst_state_dir: &Path) -> Result<String, EngineError> {
+        plant_fork_prefix(prefix, dst_state_dir)
     }
 
     async fn login(&self, l: LoginCtx<'_>) -> Result<LoginFlow, EngineError> {
