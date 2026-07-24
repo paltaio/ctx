@@ -764,6 +764,7 @@ fn relay(plan: &Plan, out: &mpsc::UnboundedSender<String>, event: &Event) {
             &json!({
                 "event": "question.asked",
                 "question_id": q.question_id,
+                "agent_id": q.agent_id,
                 "questions": q.questions,
             }),
         ),
@@ -1064,6 +1065,7 @@ mod tests {
         let value: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
         assert_eq!(value["event"], "question.asked");
         assert_eq!(value["question_id"], "q7");
+        assert_eq!(value["agent_id"], "a1");
         assert_eq!(value["questions"][0]["id"], "scope");
         assert_eq!(value["questions"][0]["options"][1]["label"], "no");
         assert!(value.get("prompt").is_none(), "no flat prompt: {value}");
