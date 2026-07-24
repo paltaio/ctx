@@ -29,7 +29,7 @@ use crate::sandbox::{
     SandboxRegistry, SandboxSpec, digest12,
 };
 use crate::server::{EventHub, Subscription};
-use crate::session::{ManagerConfig, SessionError, SessionManager, SessionSandboxRunner};
+use crate::session::{ForkSeed, ManagerConfig, SessionError, SessionManager, SessionSandboxRunner};
 use crate::store::{FsStore, Store, StoreError};
 use crate::wire::{
     Event, EventFrame, ForkMechanism, Log, SessionCreate, SessionFork, SessionState, ToolSpec,
@@ -65,10 +65,6 @@ pub enum CtxError {
     Answer(#[from] AnswerError),
     #[error(transparent)]
     Fork(#[from] ForkError),
-    /// The operation's wire shape exists but this core does not
-    /// implement it.
-    #[error("{op} is not implemented")]
-    Unimplemented { op: &'static str },
     #[error("blocking task failed")]
     Task,
 }
@@ -896,17 +892,28 @@ impl Ctx {
     /// boundary with the greatest seq at or before the requested one,
     /// the newest when none is requested; a seq naming a root
     /// `agent.input` resolves to the boundary preceding the turn that
-    /// consumed the input.
+    /// consumed the input. The fork starts resting at `waiting_input`
+    /// with no sandbox; its first send runs its first turn.
     ///
     /// # Errors
     ///
     /// Returns an error for an unknown parent, an unreadable parent
     /// log, a seq that resolves no boundary, an engine override naming
-    /// no registered adapter, or an effective engine with neither an
-    /// inherited nor a supplied profile. Fork provisioning is not
-    /// implemented; a request passing every check fails
-    /// [`CtxError::Unimplemented`].
+    /// no registered adapter, an effective engine with neither an
+    /// inherited nor a supplied profile, or a host-side provisioning
+    /// failure, which leaves no partial session behind.
     pub async fn fork_session(&self, spec: ForkSpec) -> Result<Fork, CtxError> {
+        self.fork_session_owned(spec, None).await
+    }
+
+    /// Forks a session as [`Ctx::fork_session`] does, recording the
+    /// given API-key id as the fork's owner in the meta projection;
+    /// `None` is a host-authority fork with no owner.
+    pub(crate) async fn fork_session_owned(
+        &self,
+        spec: ForkSpec,
+        owner: Option<String>,
+    ) -> Result<Fork, CtxError> {
         let (meta, frames) = {
             let store = Arc::clone(&self.inner.store);
             let sid = spec.session.clone();
@@ -929,14 +936,81 @@ impl Ctx {
         }
         let overrides =
             fork::reduce_overrides(&anchor, spec.engine.as_deref(), spec.model.as_deref());
-        let engine = overrides.engine.as_deref().unwrap_or(&anchor.engine);
-        if !spec.profiles.contains_key(engine) && !meta.config.profiles.contains_key(engine) {
-            return Err(ForkError::NoProfile {
-                engine: engine.to_owned(),
-            }
-            .into());
+        let engine = overrides
+            .engine
+            .clone()
+            .unwrap_or_else(|| anchor.engine.clone());
+        if !spec.profiles.contains_key(&engine) && !meta.config.profiles.contains_key(&engine) {
+            return Err(ForkError::NoProfile { engine }.into());
         }
-        Err(CtxError::Unimplemented { op: "session.fork" })
+        let model = overrides
+            .model
+            .clone()
+            .unwrap_or_else(|| anchor.model.clone());
+        // Native truncate-copy staging is engine-gated; forks ride the
+        // carry renderer.
+        let mechanism = ForkMechanism::Carry;
+        let mut profiles = meta.config.profiles.clone();
+        profiles.extend(
+            spec.profiles
+                .iter()
+                .map(|(engine, name)| (engine.clone(), name.clone())),
+        );
+        {
+            let state_dir = self.inner.state_dir.clone();
+            let profiles = profiles.clone();
+            tokio::task::spawn_blocking(move || {
+                for (engine, name) in &profiles {
+                    profiles::ensure(&state_dir, engine, name)?;
+                }
+                Ok::<(), ProfileError>(())
+            })
+            .await
+            .map_err(|_| CtxError::Task)??;
+        }
+        let seq = anchor.seq;
+        let seed = ForkSeed {
+            parent: spec.session.clone(),
+            parent_meta: meta,
+            parent_frames: frames,
+            boundary: seq,
+            requested_seq: spec.seq,
+            engine: engine.clone(),
+            model: model.clone(),
+            effort: spec.effort.clone(),
+            mechanism,
+            workspace: spec.workspace,
+            profiles,
+            owner,
+        };
+        let sid = self.inner.manager.fork_session(seed).await?;
+        if let Err(e) = self.serve_sockets(&sid).await {
+            // A fork must never leave a partial session behind: tear
+            // the task down and remove the staged directory.
+            if let Err(kill) = self.inner.manager.kill(&sid).await {
+                tracing::warn!(sid, error = %kill, "cleanup kill failed");
+            }
+            self.inner.harness.stop_session(&sid).await;
+            self.inner.proxy.stop_session(&sid).await;
+            self.inner.manager.forget_session(&sid);
+            let store = Arc::clone(&self.inner.store);
+            let staged = sid.clone();
+            let removed = tokio::task::spawn_blocking(move || store.delete_session(&staged)).await;
+            if !matches!(removed, Ok(Ok(()))) {
+                tracing::warn!(sid, "half-wired fork not removed");
+            }
+            return Err(e);
+        }
+        Ok(Fork {
+            session: Session {
+                inner: Arc::clone(&self.inner),
+                sid,
+            },
+            seq,
+            mechanism,
+            engine,
+            model,
+        })
     }
 
     /// Binds a session's harness and egress-proxy sockets; sockets this

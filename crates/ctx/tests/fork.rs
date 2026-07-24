@@ -1,8 +1,9 @@
-//! `session.fork` resolution, validation, and auth: boundary
-//! resolution over anchors and the usage-scan fallback, create-style
-//! field-naming validation, per-key visibility and keyed restrictions,
-//! and the capacity gate - with provisioning still answering
-//! unsupported after every check passes.
+//! `session.fork` over the wire: boundary resolution and create-style
+//! validation, per-key visibility and keyed restrictions, the capacity
+//! gate, and carry-path provisioning - the fork's opening events and
+//! lineage exposure, the parent-side `session.forked` record, the
+//! fork-prefix snapshot with fork-of-fork flattening, both workspace
+//! modes, parent-side degradation logs, and staged-failure cleanup.
 
 #![expect(
     clippy::unwrap_used,
@@ -11,6 +12,7 @@
 )]
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,11 +22,11 @@ use ctx::engine::fake::FakeEngine;
 use ctx::fork;
 use ctx::sandbox::SandboxDriver;
 use ctx::server::{ServeError, Server};
-use ctx::store::{ForkAnchor, FsStore, Store};
+use ctx::store::{ForkAnchor, FsStore, RawTurn, SessionListing, SessionMeta, Store, StoreError};
 use ctx::wire::{
-    AccountAssign, EngineDeathPolicy, ErrorCode, EventFrame, ForkWorkspace, Frame, Hello,
-    KeyCreate, KeyCreateOk, Policies, ProfileCreate, ReqFrame, Request, ResFrame, SessionFork,
-    SessionKill, SessionState, WireError,
+    AccountAssign, EngineDeathPolicy, ErrorCode, Event, EventFrame, ForkWorkspace, Frame, Hello,
+    KeyCreate, KeyCreateOk, Policies, ProfileCreate, ReqFrame, Request, ResFrame, SessionAttach,
+    SessionFork, SessionKill, SessionList, SessionSend, SessionState, WireError,
 };
 use ctx::{Ctx, SessionSpec};
 use futures_util::SinkExt;
@@ -47,8 +49,8 @@ mod common_wire;
 use common_driver::FakeDriver;
 use common_events::completions;
 use common_fake::{
-    EXIT_OK, ScriptEngine, create_spec, final_line, lines, rig, sleep_line, usage_line, wait_state,
-    wait_until,
+    EXIT_OK, ScriptEngine, create_spec, final_line, lines, rig, sleep_line, text_line, usage_line,
+    wait_state, wait_until, write_kit,
 };
 use common_wire::{Client, connect};
 
@@ -56,9 +58,6 @@ const WAIT: Duration = Duration::from_secs(10);
 
 /// One fake turn that finishes immediately.
 const FAST_SCRIPT: &str = "{\"final\":\"done\"}\n{\"exit\":\"completed\"}\n";
-
-/// One fake turn that holds its session running well past the test.
-const SLOW_SCRIPT: &str = "#sleep 30000\n{\"exit\":\"completed\"}\n";
 
 const EXIT_FAILED: &str = r#"{"exit":"failed"}"#;
 
@@ -72,22 +71,18 @@ struct Daemon {
     _task: JoinHandle<Result<(), ServeError>>,
 }
 
-async fn daemon(script: &str, max_sessions: Option<u32>) -> Daemon {
+fn state() -> (TempDir, PathBuf, Config) {
     let dir = TempDir::new().unwrap();
-    let socket = dir.path().join("ctx.sock");
     let state_dir = dir.path().join("state");
     let config = Config {
         state_dir: state_dir.clone(),
         ..Config::default()
     };
-    let ctx = Ctx::builder()
-        .config(config)
-        .driver(Arc::new(FakeDriver::new()) as Arc<dyn SandboxDriver>)
-        .engine(Arc::new(FakeEngine::new(script)))
-        .engine(ScriptEngine::configured("other", &[], &[]))
-        .build()
-        .await
-        .unwrap();
+    (dir, state_dir, config)
+}
+
+async fn serve(ctx: Ctx, dir: TempDir, state_dir: PathBuf, max_sessions: Option<u32>) -> Daemon {
+    let socket = dir.path().join("ctx.sock");
     let server = Server::with_core(&ctx).with_max_sessions(max_sessions);
     let task = {
         let socket = socket.clone();
@@ -106,6 +101,113 @@ async fn daemon(script: &str, max_sessions: Option<u32>) -> Daemon {
         state_dir,
         socket,
         _task: task,
+    }
+}
+
+async fn daemon(script: &str, max_sessions: Option<u32>) -> Daemon {
+    let (dir, state_dir, config) = state();
+    let ctx = Ctx::builder()
+        .config(config)
+        .driver(Arc::new(FakeDriver::new()) as Arc<dyn SandboxDriver>)
+        .engine(Arc::new(FakeEngine::new(script)))
+        .engine(ScriptEngine::configured("other", &[], &[]))
+        .build()
+        .await
+        .unwrap();
+    serve(ctx, dir, state_dir, max_sessions).await
+}
+
+/// A daemon whose `fake` engine plays one queued script per turn, so
+/// multi-turn flows can vary per turn.
+async fn daemon_scripted(scripts: &[String]) -> Daemon {
+    let (dir, state_dir, config) = state();
+    let ctx = Ctx::builder()
+        .config(config)
+        .driver(Arc::new(FakeDriver::new()) as Arc<dyn SandboxDriver>)
+        .engine(ScriptEngine::new(scripts))
+        .build()
+        .await
+        .unwrap();
+    serve(ctx, dir, state_dir, None).await
+}
+
+/// A daemon over a store that fails every event append outside session
+/// `s1`, so the first fork's staging fails host-side.
+async fn daemon_failing_fork_appends(script: &str) -> Daemon {
+    let (dir, state_dir, config) = state();
+    let store = Arc::new(ForkFailStore {
+        inner: FsStore::open(&state_dir).unwrap(),
+    });
+    let ctx = Ctx::builder()
+        .config(config)
+        .store(store)
+        .driver(Arc::new(FakeDriver::new()) as Arc<dyn SandboxDriver>)
+        .engine(Arc::new(FakeEngine::new(script)))
+        .build()
+        .await
+        .unwrap();
+    serve(ctx, dir, state_dir, None).await
+}
+
+/// Fails `append_event` for every session but `s1`; everything else
+/// delegates to the real filesystem store.
+struct ForkFailStore {
+    inner: FsStore,
+}
+
+impl Store for ForkFailStore {
+    fn create_session(&self, sid: &str, meta: &SessionMeta) -> Result<(), StoreError> {
+        self.inner.create_session(sid, meta)
+    }
+
+    fn read_meta(&self, sid: &str) -> Result<SessionMeta, StoreError> {
+        self.inner.read_meta(sid)
+    }
+
+    fn write_meta(&self, sid: &str, meta: &SessionMeta) -> Result<(), StoreError> {
+        self.inner.write_meta(sid, meta)
+    }
+
+    fn append_event(&self, sid: &str, event: &Event) -> Result<EventFrame, StoreError> {
+        if sid != "s1" {
+            return Err(StoreError::Io {
+                path: PathBuf::new(),
+                source: std::io::Error::other("injected append fault"),
+            });
+        }
+        self.inner.append_event(sid, event)
+    }
+
+    fn events_after(&self, sid: &str, after_seq: u64) -> Result<Vec<EventFrame>, StoreError> {
+        self.inner.events_after(sid, after_seq)
+    }
+
+    fn last_seq(&self, sid: &str) -> Result<u64, StoreError> {
+        self.inner.last_seq(sid)
+    }
+
+    fn list_sessions(&self) -> Result<SessionListing, StoreError> {
+        self.inner.list_sessions()
+    }
+
+    fn delete_session(&self, sid: &str) -> Result<(), StoreError> {
+        self.inner.delete_session(sid)
+    }
+
+    fn create_raw_turn(&self, sid: &str, turn: &str) -> Result<RawTurn, StoreError> {
+        self.inner.create_raw_turn(sid, turn)
+    }
+
+    fn raw_turn_count(&self, sid: &str) -> Result<u32, StoreError> {
+        self.inner.raw_turn_count(sid)
+    }
+
+    fn run_dir(&self, sid: &str) -> Result<PathBuf, StoreError> {
+        self.inner.run_dir(sid)
+    }
+
+    fn engine_state_dir(&self, sid: &str, engine: &str) -> Result<PathBuf, StoreError> {
+        self.inner.engine_state_dir(sid, engine)
     }
 }
 
@@ -228,6 +330,17 @@ fn error(res: &ResFrame) -> &WireError {
     res.error.as_ref().unwrap()
 }
 
+/// Issues a fork and returns the ok response data.
+async fn fork_ok(
+    client: &mut Client<UnixStream>,
+    id: &str,
+    spec: SessionFork,
+) -> serde_json::Value {
+    let res = request(client, id, &fork_req(spec)).await;
+    assert!(res.ok, "session.fork failed: {res:?}");
+    res.data.unwrap()
+}
+
 async fn create_session(client: &mut Client<UnixStream>, id: &str, req: &Request) -> String {
     let res = request(client, id, req).await;
     assert!(res.ok, "session.create failed: {res:?}");
@@ -255,6 +368,63 @@ async fn completed_parent(d: &Daemon, client: &mut Client<UnixStream>) -> String
     let store = FsStore::open(&d.state_dir).unwrap();
     wait_anchors(&store, &sid, 1).await;
     sid
+}
+
+/// Attaches to a session and returns the ok data with the session's
+/// backfilled frames through the reported `last_seq`.
+async fn attach_backfill(
+    client: &mut Client<UnixStream>,
+    id: &str,
+    sid: &str,
+) -> (serde_json::Value, Vec<EventFrame>) {
+    common_wire::send_req(
+        client,
+        id,
+        &Request::SessionAttach(SessionAttach {
+            session: sid.to_owned(),
+            after_seq: 0,
+        }),
+    )
+    .await;
+    let mut events = Vec::new();
+    let res = common_wire::next_res_collecting(client, &mut events, WAIT).await;
+    assert!(res.ok, "session.attach failed: {res:?}");
+    let data = res.data.unwrap();
+    let last = data["last_seq"].as_u64().unwrap();
+    let done = |events: &[EventFrame]| {
+        events
+            .iter()
+            .filter(|e| e.sid == sid)
+            .map(|e| e.seq)
+            .max()
+            .unwrap_or(0)
+            >= last
+    };
+    while !done(&events) {
+        match common_wire::next_frame(client, WAIT).await {
+            Frame::Event(event) => events.push(event),
+            other => panic!("expected an event frame, got {other:?}"),
+        }
+    }
+    events.retain(|e| e.sid == sid);
+    (data, events)
+}
+
+/// The fork's persisted render-prefix snapshot, parsed.
+fn snapshot_frames(d: &Daemon, sid: &str) -> Vec<EventFrame> {
+    let path = d
+        .state_dir
+        .join("sessions")
+        .join(sid)
+        .join("fork-prefix.jsonl");
+    let data = std::fs::read_to_string(&path).unwrap();
+    data.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn sessions_dir(d: &Daemon, sid: &str) -> PathBuf {
+    d.state_dir.join("sessions").join(sid)
 }
 
 // Validation and auth over the wire.
@@ -327,7 +497,7 @@ async fn a_fork_engine_override_naming_no_adapter_answers_invalid() {
 }
 
 #[tokio::test]
-async fn a_fork_resolving_no_profile_answers_invalid_and_a_supplied_one_passes() {
+async fn a_fork_resolving_no_profile_answers_invalid_and_a_supplied_one_provisions() {
     let d = daemon(FAST_SCRIPT, None).await;
     let mut c = host_client(&d.socket).await;
     let sid = completed_parent(&d, &mut c).await;
@@ -342,23 +512,15 @@ async fn a_fork_resolving_no_profile_answers_invalid_and_a_supplied_one_passes()
     assert!(e.message.contains("invalid profiles"), "{res:?}");
     assert!(e.message.contains("other"), "{res:?}");
 
-    // A supplied profile entry for the override passes validation; the
-    // request then reaches the unimplemented provisioning step.
+    // A supplied profile entry for the override provisions the fork on
+    // the override engine; the absent model inherits the boundary's.
     let mut spec = fork_spec(&sid);
     spec.engine = Some("other".into());
     spec.profiles = [("other".to_owned(), "default".to_owned())].into();
-    let res = request(&mut c, "wp", &fork_req(spec)).await;
-    assert_eq!(error(&res).code, ErrorCode::Unsupported, "{res:?}");
-}
-
-#[tokio::test]
-async fn a_fully_valid_fork_reaches_the_unimplemented_provisioning_step() {
-    let d = daemon(FAST_SCRIPT, None).await;
-    let mut c = host_client(&d.socket).await;
-    let sid = completed_parent(&d, &mut c).await;
-
-    let res = request(&mut c, "f", &fork_req(fork_spec(&sid))).await;
-    assert_eq!(error(&res).code, ErrorCode::Unsupported, "{res:?}");
+    let data = fork_ok(&mut c, "wp", spec).await;
+    assert_eq!(data["mechanism"], json!("carry"));
+    assert_eq!(data["engine"], json!("other"));
+    assert_eq!(data["model"], json!("fake-1"));
 }
 
 #[tokio::test]
@@ -383,10 +545,12 @@ async fn unknown_and_invisible_parents_answer_not_found() {
     assert_eq!(e.code, ErrorCode::NotFound);
     assert_eq!(e.message, format!("session {sid} not found"));
 
-    // The owner's fork passes visibility and every validation, landing
-    // on the unimplemented provisioning step.
-    let res = request(&mut a, "own", &fork_req(fork_spec(&sid))).await;
-    assert_eq!(error(&res).code, ErrorCode::Unsupported, "{res:?}");
+    // The owner's fork provisions, recording the creating key as the
+    // fork's owner.
+    let data = fork_ok(&mut a, "own", fork_spec(&sid)).await;
+    let fork_sid = data["session"].as_str().unwrap();
+    let meta = store.read_meta(fork_sid).unwrap();
+    assert_eq!(meta.owner.as_deref(), Some(key_a.key.id.as_str()));
 }
 
 #[tokio::test]
@@ -407,11 +571,11 @@ async fn a_keyed_fork_rejects_a_profiles_map_but_keeps_workspace() {
     assert!(e.message.contains("profiles"), "{res:?}");
 
     // `workspace` is a mode, not a host path: it stays available to
-    // keyed callers, so the request passes the gate and validation.
+    // keyed callers.
     let mut spec = fork_spec(&sid);
     spec.workspace = ForkWorkspace::Copy;
-    let res = request(&mut keyed, "kw", &fork_req(spec)).await;
-    assert_eq!(error(&res).code, ErrorCode::Unsupported, "{res:?}");
+    let data = fork_ok(&mut keyed, "kw", spec).await;
+    assert_eq!(data["mechanism"], json!("carry"), "{data:?}");
 }
 
 #[tokio::test]
@@ -430,40 +594,515 @@ async fn a_broken_parent_log_answers_internal() {
 }
 
 #[tokio::test]
-async fn the_capacity_ceiling_gates_forks_like_creates_and_a_failed_fork_frees_its_slot() {
-    let d = daemon(SLOW_SCRIPT, Some(2)).await;
+async fn the_capacity_ceiling_counts_successful_forks_and_a_failed_fork_frees_its_slot() {
+    let d = daemon(FAST_SCRIPT, Some(2)).await;
     let mut host = host_client(&d.socket).await;
-    let s1 = create_session(&mut host, "c1", &host_create()).await;
+    // The completed parent is terminal and does not count.
+    let parent = completed_parent(&d, &mut host).await;
 
-    // Below the ceiling the fork is admitted, fails validation (the
-    // running parent has no boundary yet), and releases its slot: the
-    // next create still fits.
-    let res = request(&mut host, "f1", &fork_req(fork_spec(&s1))).await;
+    // An admitted fork that fails validation releases its slot: two
+    // successful forks still fit under the ceiling afterwards.
+    let mut early = fork_spec(&parent);
+    early.seq = Some(1);
+    let res = request(&mut host, "f0", &fork_req(early)).await;
     assert_eq!(error(&res).code, ErrorCode::Invalid, "{res:?}");
-    let s2 = create_session(&mut host, "c2", &host_create()).await;
+    let f1 = fork_ok(&mut host, "f1", fork_spec(&parent)).await;
+    fork_ok(&mut host, "f2", fork_spec(&parent)).await;
 
-    // At capacity the fork answers exactly as a create does.
-    for (id, req) in [("f2", fork_req(fork_spec(&s1))), ("c3", host_create())] {
+    // Both forks rest non-terminal, so the ceiling is reached: forks
+    // and creates answer exactly alike.
+    for (id, req) in [("f3", fork_req(fork_spec(&parent))), ("c3", host_create())] {
         let res = request(&mut host, id, &req).await;
         let e = error(&res);
         assert_eq!(e.code, ErrorCode::Denied, "{id}: {res:?}");
         assert_eq!(e.reason.as_deref(), Some("at_capacity"), "{id}: {res:?}");
     }
 
-    // A terminal session frees the slot for a fork.
+    // Killing one fork frees its slot for the next.
     let res = request(
         &mut host,
         "kl",
-        &Request::SessionKill(SessionKill { session: s2 }),
+        &Request::SessionKill(SessionKill {
+            session: f1["session"].as_str().unwrap().to_owned(),
+        }),
     )
     .await;
     assert!(res.ok, "kill failed: {res:?}");
-    let res = request(&mut host, "f3", &fork_req(fork_spec(&s1))).await;
+    fork_ok(&mut host, "f4", fork_spec(&parent)).await;
+}
+
+// Carry-path provisioning.
+
+#[tokio::test]
+async fn a_fork_opens_with_the_exact_event_sequence_and_exposes_lineage() {
+    let d = daemon(FAST_SCRIPT, None).await;
+    let mut c = host_client(&d.socket).await;
+    let parent = completed_parent(&d, &mut c).await;
+    let store = FsStore::open(&d.state_dir).unwrap();
+    let boundary = wait_anchors(&store, &parent, 1).await[0].seq;
+
+    let mut spec = fork_spec(&parent);
+    spec.effort = Some("high".into());
+    let data = fork_ok(&mut c, "f", spec).await;
+    let fork_sid = data["session"].as_str().unwrap().to_owned();
+    assert_eq!(data["seq"].as_u64().unwrap(), boundary);
+    assert_eq!(data["mechanism"], json!("carry"));
+    assert_eq!(data["engine"], json!("fake"));
+    assert_eq!(data["model"], json!("fake-1"));
+
+    // The fork's whole log is the opening sequence; it rests until its
+    // first send and no kit was inherited.
+    let (attach, events) = attach_backfill(&mut c, "at", &fork_sid).await;
     assert_eq!(
-        error(&res).code,
-        ErrorCode::Invalid,
-        "past the ceiling the fork reaches validation again: {res:?}"
+        attach["lineage"],
+        json!({"parent": parent, "seq": boundary, "initiator": "operator"})
     );
+    let kinds: Vec<&str> = events.iter().map(|e| e.r#type.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "session.state",
+            "session.lineage",
+            "agent.started",
+            "session.state"
+        ]
+    );
+    assert_eq!(events[0].data["state"], json!("created"));
+    let lineage = &events[1].data;
+    assert_eq!(lineage["parent"], json!(parent));
+    assert_eq!(lineage["seq"].as_u64().unwrap(), boundary);
+    assert!(
+        lineage.get("requested_seq").is_none(),
+        "no request seq was given: {lineage:?}"
+    );
+    assert_eq!(lineage["initiator"], json!("operator"));
+    assert_eq!(lineage["mechanism"], json!("carry"));
+    assert_eq!(lineage["engine"], json!("fake"));
+    assert_eq!(lineage["model"], json!("fake-1"));
+    let started = &events[2].data;
+    assert_eq!(started["agent_id"], json!("a1"));
+    assert_eq!(started["source"], json!("ctx"));
+    assert_eq!(started["engine"], json!("fake"));
+    assert_eq!(started["model"], json!("fake-1"));
+    assert_eq!(started["effort"], json!("high"));
+    assert_eq!(events[3].data["state"], json!("waiting_input"));
+
+    // The fork's meta rests at waiting_input with fresh counters and
+    // its first anchor at the lineage seq.
+    let meta = store.read_meta(&fork_sid).unwrap();
+    assert_eq!(meta.state, SessionState::WaitingInput);
+    let root = &meta.agents["a1"];
+    assert_eq!(root.turns_used, 0);
+    assert_eq!(
+        root.anchors,
+        vec![ForkAnchor {
+            seq: events[1].seq,
+            engine: "fake".to_owned(),
+            model: "fake-1".to_owned(),
+            native_session: None,
+            path: None,
+            bytes: None,
+            sha256: None,
+        }]
+    );
+
+    // The list exposes lineage on the fork's row and not the parent's.
+    let res = request(
+        &mut c,
+        "ls",
+        &Request::SessionList(SessionList { filter: None }),
+    )
+    .await;
+    assert!(res.ok, "session.list failed: {res:?}");
+    let rows = res.data.unwrap()["sessions"].as_array().unwrap().clone();
+    let row = |sid: &str| {
+        rows.iter()
+            .find(|r| r["session"] == json!(sid))
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        row(&fork_sid)["lineage"],
+        json!({"parent": parent, "seq": boundary, "initiator": "operator"})
+    );
+    assert!(row(&parent).get("lineage").is_none());
+}
+
+#[tokio::test]
+async fn a_kitted_parent_hands_its_kit_snapshot_to_the_fork() {
+    let d = daemon(FAST_SCRIPT, None).await;
+    write_kit(&d.state_dir, "bare", "");
+    let mut c = host_client(&d.socket).await;
+    let create = Request::SessionCreate(Box::new(SessionSpec {
+        engine: "fake".into(),
+        model: Some("fake-1".into()),
+        prompt: "do the thing".into(),
+        profiles: [("fake".to_owned(), "default".to_owned())].into(),
+        kit: Some("bare".into()),
+        ..SessionSpec::default()
+    }));
+    let parent = create_session(&mut c, "c1", &create).await;
+    wait_completed(&mut c, &parent).await;
+    let store = FsStore::open(&d.state_dir).unwrap();
+    wait_anchors(&store, &parent, 1).await;
+
+    let data = fork_ok(&mut c, "f", fork_spec(&parent)).await;
+    let fork_sid = data["session"].as_str().unwrap();
+    let events = store.events_after(fork_sid, 0).unwrap();
+    let kinds: Vec<&str> = events.iter().map(|e| e.r#type.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "session.state",
+            "session.lineage",
+            "session.kit",
+            "agent.started",
+            "session.state"
+        ]
+    );
+    assert_eq!(events[2].data["name"], json!("bare"));
+    let meta = store.read_meta(fork_sid).unwrap();
+    assert_eq!(meta.kit.unwrap().name, "bare");
+}
+
+#[tokio::test]
+async fn the_parent_records_the_fork_and_a_live_turn_completes_unaffected() {
+    let d = daemon_scripted(&[
+        lines(&[usage_line(0.01), final_line("one"), EXIT_OK.to_owned()]),
+        lines(&[sleep_line(2000), final_line("two"), EXIT_OK.to_owned()]),
+    ])
+    .await;
+    let mut c = host_client(&d.socket).await;
+    let parent = completed_parent(&d, &mut c).await;
+    let store = FsStore::open(&d.state_dir).unwrap();
+    let boundary = wait_anchors(&store, &parent, 1).await[0].seq;
+
+    // Forking the finished parent appends its record.
+    let f1 = fork_ok(&mut c, "f1", fork_spec(&parent)).await;
+    let forked = |events: &[Event]| {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::SessionForked(f) => Some(f.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let events = wait_until(&store, &parent, |events| forked(events).len() == 1).await;
+    let record = &forked(&events)[0];
+    assert_eq!(record.session, f1["session"].as_str().unwrap());
+    assert_eq!(record.seq, boundary);
+
+    // Reopen the parent into a slow second turn and fork mid-turn.
+    let res = request(
+        &mut c,
+        "sd",
+        &Request::SessionSend(SessionSend {
+            session: parent.clone(),
+            text: "again".into(),
+            agent: None,
+            model: None,
+            effort: None,
+            engine: None,
+        }),
+    )
+    .await;
+    assert!(res.ok, "send failed: {res:?}");
+    wait_until(&store, &parent, |events| {
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::TurnStarted(_)))
+            .count()
+            == 2
+    })
+    .await;
+    let f2 = fork_ok(&mut c, "f2", fork_spec(&parent)).await;
+    assert_eq!(
+        f2["seq"].as_u64().unwrap(),
+        boundary,
+        "the running turn has not settled, so the first boundary is still the newest"
+    );
+
+    // The parent's running turn completes undisturbed, and both fork
+    // records sit on its log.
+    let events = wait_until(&store, &parent, |events| completions(events) == 2).await;
+    assert_eq!(forked(&events).len(), 2);
+}
+
+#[tokio::test]
+async fn the_fork_prefix_snapshot_filters_the_prefix_and_a_fork_of_fork_flattens() {
+    let d = daemon_scripted(&[
+        lines(&[text_line("one"), final_line("one"), EXIT_OK.to_owned()]),
+        lines(&[text_line("two"), final_line("two"), EXIT_OK.to_owned()]),
+    ])
+    .await;
+    let mut c = host_client(&d.socket).await;
+    let parent = completed_parent(&d, &mut c).await;
+    let store = FsStore::open(&d.state_dir).unwrap();
+
+    let f1 = fork_ok(&mut c, "f1", fork_spec(&parent)).await;
+    let f1_sid = f1["session"].as_str().unwrap().to_owned();
+    let boundary = f1["seq"].as_u64().unwrap();
+    let snap1 = snapshot_frames(&d, &f1_sid);
+    let kinds: Vec<&str> = snap1.iter().map(|f| f.r#type.as_str()).collect();
+    assert_eq!(kinds, vec!["agent.input", "turn.started", "agent.text"]);
+    assert_eq!(snap1[0].data["text"], json!("do the thing"));
+    assert_eq!(snap1[2].data["text"], json!("one"));
+    assert!(snap1.iter().all(|f| f.sid == parent));
+    assert!(snap1.iter().all(|f| f.seq <= boundary));
+
+    // Run one turn on the fork, then fork the fork: the new snapshot is
+    // the parent fork's snapshot plus its own filtered slice, nothing
+    // duplicated.
+    let res = request(
+        &mut c,
+        "sd",
+        &Request::SessionSend(SessionSend {
+            session: f1_sid.clone(),
+            text: "more".into(),
+            agent: None,
+            model: None,
+            effort: None,
+            engine: None,
+        }),
+    )
+    .await;
+    assert!(res.ok, "send failed: {res:?}");
+    wait_until(&store, &f1_sid, |events| completions(events) == 1).await;
+    let anchors = wait_anchors(&store, &f1_sid, 2).await;
+
+    let mut spec = fork_spec(&f1_sid);
+    spec.seq = Some(anchors[1].seq);
+    let f2 = fork_ok(&mut c, "f2", spec).await;
+    let f2_sid = f2["session"].as_str().unwrap().to_owned();
+    assert_eq!(f2["seq"].as_u64().unwrap(), anchors[1].seq);
+    let snap2 = snapshot_frames(&d, &f2_sid);
+    assert_eq!(snap2[..snap1.len()], snap1[..]);
+    let own: Vec<&EventFrame> = snap2[snap1.len()..].iter().collect();
+    let own_kinds: Vec<&str> = own.iter().map(|f| f.r#type.as_str()).collect();
+    assert_eq!(own_kinds, vec!["agent.input", "turn.started", "agent.text"]);
+    assert_eq!(own[0].data["text"], json!("more"));
+    assert_eq!(own[2].data["text"], json!("two"));
+    assert!(own.iter().all(|f| f.sid == f1_sid));
+
+    // The explicit request seq rides the fork's lineage event.
+    let events = store.events_after(&f2_sid, 0).unwrap();
+    assert_eq!(
+        events[1].data["requested_seq"].as_u64().unwrap(),
+        anchors[1].seq
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_parent_snapshot_surfaces_a_log_event_on_the_forks_opening() {
+    let d = daemon(FAST_SCRIPT, None).await;
+    let mut c = host_client(&d.socket).await;
+    let parent = completed_parent(&d, &mut c).await;
+
+    let f1 = fork_ok(&mut c, "f1", fork_spec(&parent)).await;
+    let f1_sid = f1["session"].as_str().unwrap().to_owned();
+    std::fs::remove_file(sessions_dir(&d, &f1_sid).join("fork-prefix.jsonl")).unwrap();
+
+    // Forking the fork finds no parent snapshot to flatten in; the
+    // fork still provisions and its opening carries the warning.
+    let f2 = fork_ok(&mut c, "f2", fork_spec(&f1_sid)).await;
+    let f2_sid = f2["session"].as_str().unwrap().to_owned();
+    let (_, events) = attach_backfill(&mut c, "at", &f2_sid).await;
+    let kinds: Vec<&str> = events.iter().map(|e| e.r#type.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "session.state",
+            "session.lineage",
+            "log",
+            "agent.started",
+            "session.state"
+        ]
+    );
+    let log = &events[2].data;
+    assert_eq!(log["level"], json!("warn"));
+    assert!(
+        log["message"].as_str().unwrap().contains("own slice"),
+        "the message names the truncation: {log:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_fork_before_its_first_turn_forks_again_from_its_inherited_state() {
+    let d = daemon(FAST_SCRIPT, None).await;
+    let mut c = host_client(&d.socket).await;
+    let parent = completed_parent(&d, &mut c).await;
+    let store = FsStore::open(&d.state_dir).unwrap();
+
+    let f1 = fork_ok(&mut c, "f1", fork_spec(&parent)).await;
+    let f1_sid = f1["session"].as_str().unwrap().to_owned();
+    let lineage_seq = store.events_after(&f1_sid, 0).unwrap()[1].seq;
+    let anchors = store.read_meta(&f1_sid).unwrap().agents["a1"]
+        .anchors
+        .clone();
+    assert_eq!(anchors.len(), 1);
+    assert_eq!(anchors[0].seq, lineage_seq);
+
+    let f2 = fork_ok(&mut c, "f2", fork_spec(&f1_sid)).await;
+    assert_eq!(f2["seq"].as_u64().unwrap(), lineage_seq);
+    assert_eq!(f2["engine"], json!("fake"));
+    assert_eq!(f2["model"], json!("fake-1"));
+    let f2_sid = f2["session"].as_str().unwrap();
+    let meta = store.read_meta(f2_sid).unwrap();
+    assert_eq!(meta.lineage.as_ref().unwrap().parent, f1_sid);
+}
+
+#[tokio::test]
+async fn workspace_fresh_starts_empty_and_copy_clones_modes_and_symlinks() {
+    let d = daemon(FAST_SCRIPT, None).await;
+    let mut c = host_client(&d.socket).await;
+    let parent = completed_parent(&d, &mut c).await;
+
+    let src = sessions_dir(&d, &parent).join("workspace");
+    std::fs::write(src.join("a.txt"), "alpha").unwrap();
+    std::fs::set_permissions(src.join("a.txt"), std::fs::Permissions::from_mode(0o754)).unwrap();
+    std::fs::create_dir(src.join("sub")).unwrap();
+    std::fs::write(src.join("sub").join("inner.txt"), "beta").unwrap();
+    std::os::unix::fs::symlink("a.txt", src.join("ln")).unwrap();
+    std::fs::create_dir(src.join("locked")).unwrap();
+    std::fs::write(src.join("locked").join("gated.txt"), "gamma").unwrap();
+    std::fs::set_permissions(src.join("locked"), std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let fresh = fork_ok(&mut c, "ff", fork_spec(&parent)).await;
+    let fresh_ws = sessions_dir(&d, fresh["session"].as_str().unwrap()).join("workspace");
+    assert!(fresh_ws.is_dir());
+    assert_eq!(std::fs::read_dir(&fresh_ws).unwrap().count(), 0);
+
+    let mut spec = fork_spec(&parent);
+    spec.workspace = ForkWorkspace::Copy;
+    let copied = fork_ok(&mut c, "fc", spec).await;
+    let ws = sessions_dir(&d, copied["session"].as_str().unwrap()).join("workspace");
+    assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "alpha");
+    let mode = std::fs::metadata(ws.join("a.txt"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o754);
+    assert_eq!(
+        std::fs::read_to_string(ws.join("sub").join("inner.txt")).unwrap(),
+        "beta"
+    );
+    let ln = ws.join("ln");
+    assert!(
+        std::fs::symlink_metadata(&ln)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(std::fs::read_link(&ln).unwrap(), PathBuf::from("a.txt"));
+
+    // The read-only directory clones with its children and its mode.
+    assert_eq!(
+        std::fs::read_to_string(ws.join("locked").join("gated.txt")).unwrap(),
+        "gamma"
+    );
+    let locked_mode = std::fs::metadata(ws.join("locked"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(locked_mode, 0o555);
+
+    // Reopen both read-only directories so the temp dirs clean up.
+    for dir in [src.join("locked"), ws.join("locked")] {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_copy_fork_skips_fifos_and_sockets() {
+    let d = daemon(FAST_SCRIPT, None).await;
+    let mut c = host_client(&d.socket).await;
+    let parent = completed_parent(&d, &mut c).await;
+
+    let src = sessions_dir(&d, &parent).join("workspace");
+    std::fs::write(src.join("kept.txt"), "kept").unwrap();
+    nix::unistd::mkfifo(
+        &src.join("pipe"),
+        nix::sys::stat::Mode::from_bits_truncate(0o644),
+    )
+    .unwrap();
+    let _sock = std::os::unix::net::UnixListener::bind(src.join("sock")).unwrap();
+
+    // A blocking fifo open would wedge the fork past the harness
+    // timeout; the clone must land promptly with only the file.
+    let mut spec = fork_spec(&parent);
+    spec.workspace = ForkWorkspace::Copy;
+    let data = fork_ok(&mut c, "fs", spec).await;
+    let ws = sessions_dir(&d, data["session"].as_str().unwrap()).join("workspace");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("kept.txt")).unwrap(),
+        "kept"
+    );
+    assert!(!ws.join("pipe").exists(), "the fifo is not cloned");
+    assert!(!ws.join("sock").exists(), "the socket is not cloned");
+}
+
+#[tokio::test]
+async fn an_external_workspace_parent_clones_into_the_forks_own_dir() {
+    let d = daemon(FAST_SCRIPT, None).await;
+    let external = TempDir::new().unwrap();
+    std::fs::write(external.path().join("kept.txt"), "external").unwrap();
+    let mut c = host_client(&d.socket).await;
+    let create = Request::SessionCreate(Box::new(SessionSpec {
+        engine: "fake".into(),
+        model: Some("fake-1".into()),
+        prompt: "do the thing".into(),
+        profiles: [("fake".to_owned(), "default".to_owned())].into(),
+        workspace: Some(external.path().to_string_lossy().into_owned()),
+        ..SessionSpec::default()
+    }));
+    let parent = create_session(&mut c, "c1", &create).await;
+    wait_completed(&mut c, &parent).await;
+    let store = FsStore::open(&d.state_dir).unwrap();
+    wait_anchors(&store, &parent, 1).await;
+
+    let mut spec = fork_spec(&parent);
+    spec.workspace = ForkWorkspace::Copy;
+    let data = fork_ok(&mut c, "fx", spec).await;
+    let fork_sid = data["session"].as_str().unwrap();
+
+    // The clone lands in the fork's session-owned directory, and the
+    // fork's config mounts no external path.
+    let ws = sessions_dir(&d, fork_sid).join("workspace");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("kept.txt")).unwrap(),
+        "external"
+    );
+    assert_eq!(store.read_meta(fork_sid).unwrap().config.workspace, None);
+}
+
+#[tokio::test]
+async fn a_staging_failure_answers_internal_and_leaves_no_session_behind() {
+    let d = daemon_failing_fork_appends(FAST_SCRIPT).await;
+    let mut c = host_client(&d.socket).await;
+    let parent = completed_parent(&d, &mut c).await;
+    assert_eq!(parent, "s1");
+
+    let res = request(&mut c, "f", &fork_req(fork_spec(&parent))).await;
+    assert_eq!(error(&res).code, ErrorCode::Internal, "{res:?}");
+
+    // No directory, no meta row, no list entry survives the failure.
+    let store = FsStore::open(&d.state_dir).unwrap();
+    let listing = store.list_sessions().unwrap();
+    let names: Vec<&str> = listing
+        .sessions
+        .iter()
+        .map(|(sid, _)| sid.as_str())
+        .collect();
+    assert_eq!(names, vec!["s1"]);
+    assert!(listing.errors.is_empty(), "{:?}", listing.errors);
+    assert!(!sessions_dir(&d, "s2").exists());
+    assert!(matches!(
+        store.read_meta("s2"),
+        Err(StoreError::NotFound { .. })
+    ));
 }
 
 // Resolution over real sessions, driven through the manager rig.
@@ -479,8 +1118,7 @@ fn death_policy(resume_attempts: u32) -> Option<Policies> {
     })
 }
 
-/// Polls the rig's meta projection until the root agent holds `n`
-/// anchors.
+/// Polls the meta projection until the root agent holds `n` anchors.
 async fn wait_anchors(store: &FsStore, sid: &str, n: usize) -> Vec<ForkAnchor> {
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {

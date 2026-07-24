@@ -1,12 +1,26 @@
 //! Conversation-boundary resolution for session forks: the anchor rule
 //! over the root agent's stamped fork anchors, a best-effort usage scan
 //! for logs predating anchors and for settled root turns visible past
-//! the newest anchor, and the override reduction that decides a fork's
-//! starting binding and mechanism.
+//! the newest anchor, the override reduction that decides a fork's
+//! starting binding and mechanism, and the host-side staging helpers
+//! fork provisioning runs (the render-prefix snapshot and the workspace
+//! clone).
 
+use std::collections::BTreeSet;
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use ctx_sandbox::grant_to_sandbox_user;
 use ctx_wire::wire::{AgentSource, Delivery, Event, EventFrame, ForkMechanism};
 
 use crate::store::{ForkAnchor, SessionMeta};
+
+/// The render-prefix snapshot's file name under a fork's session
+/// directory: the inherited history the carry renderer replays for the
+/// fork root, staged at fork time so the parent's later deletion cannot
+/// break the fork. Internal state, never on the wire.
+pub const FORK_PREFIX_FILE: &str = "fork-prefix.jsonl";
 
 /// A fork-resolution failure; every variant is a create-style `invalid`
 /// naming the offending request field.
@@ -126,6 +140,165 @@ pub fn mechanism(anchor: &ForkAnchor, overrides: &ForkOverrides) -> ForkMechanis
     }
 }
 
+/// Filters a parent log through the resolved boundary to the frames
+/// the carry renderer consumes for the root agent: its inputs, its
+/// final texts, its tool starts with their finishes, and its turn
+/// starts.
+pub fn prefix_frames(frames: &[EventFrame], boundary: u64) -> Vec<EventFrame> {
+    let events: Vec<(u64, Event)> = frames
+        .iter()
+        .filter_map(|frame| {
+            Event::decode(&frame.r#type, &frame.data)
+                .ok()
+                .map(|event| (frame.seq, event))
+        })
+        .collect();
+    let Some(root) = root_agent(&events) else {
+        return Vec::new();
+    };
+    let mut calls: BTreeSet<&str> = BTreeSet::new();
+    let mut keep: BTreeSet<u64> = BTreeSet::new();
+    for (seq, event) in &events {
+        if *seq > boundary {
+            break;
+        }
+        let kept = match event {
+            Event::AgentInput(e) => e.agent_id == root,
+            Event::TurnStarted(e) => e.agent_id == root,
+            Event::AgentText(e) => e.agent_id == root && e.r#final != Some(false),
+            Event::ToolStarted(e) => {
+                if e.agent_id == root {
+                    calls.insert(&e.call_id);
+                }
+                e.agent_id == root
+            }
+            Event::ToolFinished(e) => calls.contains(e.call_id.as_str()),
+            _ => false,
+        };
+        if kept {
+            keep.insert(*seq);
+        }
+    }
+    frames
+        .iter()
+        .filter(|frame| keep.contains(&frame.seq))
+        .cloned()
+        .collect()
+}
+
+/// Writes a fork's render-prefix snapshot: the parent's own log
+/// filtered through the boundary, preceded by the parent's snapshot
+/// when the parent is itself a fork, so a fork-of-fork chain flattens
+/// into one file at creation. A parent snapshot that cannot be read is
+/// skipped - a parent-side loss never fails the fork - and reported
+/// through the returned flag: `true` means the inherited history was
+/// truncated to the fork's own slice. A failure writing the fork's own
+/// file errors.
+///
+/// # Errors
+///
+/// Returns an error when the snapshot cannot be written at `dst`.
+pub fn write_prefix_snapshot(
+    parent_snapshot: Option<&Path>,
+    parent_frames: &[EventFrame],
+    boundary: u64,
+    dst: &Path,
+) -> io::Result<bool> {
+    let mut truncated = false;
+    let mut data = Vec::new();
+    if let Some(path) = parent_snapshot {
+        match fs::read(path) {
+            Ok(bytes) => data.extend_from_slice(&bytes),
+            Err(e) => {
+                truncated = true;
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "parent fork-prefix snapshot unreadable; the fork inherits its own slice only"
+                );
+            }
+        }
+    }
+    for frame in prefix_frames(parent_frames, boundary) {
+        let line = serde_json::to_vec(&frame).map_err(io::Error::other)?;
+        data.extend_from_slice(&line);
+        data.push(b'\n');
+    }
+    fs::write(dst, data)?;
+    Ok(truncated)
+}
+
+/// Clones a workspace tree host-side for a `copy` fork: regular files
+/// and directories with their modes, symlinks as symlinks, every
+/// created entry handed to the sandbox user best-effort. Fifos,
+/// sockets, and device nodes carry no workspace content and are
+/// skipped. One non-atomic walk: a live parent may write during it, so
+/// source entries that vanish or refuse to read are skipped with a
+/// warning, while a failure writing the clone itself errors. A source
+/// root that cannot be read leaves the clone empty and is reported
+/// through the returned flag: `true` means the copy degraded to a
+/// fresh workspace.
+///
+/// # Errors
+///
+/// Returns an error when an entry cannot be written under `dst`.
+pub fn clone_workspace(src: &Path, dst: &Path) -> io::Result<bool> {
+    match fs::read_dir(src) {
+        Ok(entries) => {
+            clone_entries(entries, dst)?;
+            Ok(false)
+        }
+        Err(e) => {
+            tracing::warn!(path = %src.display(), error = %e, "workspace source unreadable; skipped");
+            Ok(true)
+        }
+    }
+}
+
+/// One directory level of the workspace clone.
+fn clone_entries(entries: fs::ReadDir, dst: &Path) -> io::Result<()> {
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let Ok(meta) = fs::symlink_metadata(&from) else {
+            continue;
+        };
+        let file_type = meta.file_type();
+        if file_type.is_dir() {
+            // Created default-writable so a read-only source mode
+            // cannot fail the children; the source mode lands after
+            // the recursion.
+            fs::create_dir(&to)?;
+            match fs::read_dir(&from) {
+                Ok(children) => clone_entries(children, &to)?,
+                Err(e) => {
+                    tracing::warn!(path = %from.display(), error = %e, "workspace entry vanished mid-clone; skipped");
+                }
+            }
+            fs::set_permissions(&to, meta.permissions())?;
+            grant_to_sandbox_user(&to);
+        } else if file_type.is_symlink() {
+            let Ok(target) = fs::read_link(&from) else {
+                continue;
+            };
+            std::os::unix::fs::symlink(target, &to)?;
+        } else if file_type.is_file() {
+            // fs::copy preserves the source permission bits.
+            match fs::copy(&from, &to) {
+                Ok(_) => grant_to_sandbox_user(&to),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    tracing::warn!(path = %from.display(), "workspace entry vanished mid-clone; skipped");
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            tracing::warn!(path = %from.display(), "workspace entry is not a regular file; skipped");
+        }
+    }
+    Ok(())
+}
+
 /// The root agent: the first ctx-sourced parentless `agent.started`.
 fn root_agent(events: &[(u64, Event)]) -> Option<&str> {
     events.iter().find_map(|(_, event)| match event {
@@ -233,9 +406,11 @@ mod tests {
 
     use std::collections::BTreeMap;
 
+    use serde_json::json;
+
     use ctx_wire::wire::{
-        AgentInput, AgentModel, AgentStarted, AgentSteered, SessionCreate, SessionState,
-        TurnStarted, Usage,
+        AgentInput, AgentModel, AgentStarted, AgentSteered, AgentText, SessionCreate, SessionState,
+        ToolFinished, ToolStarted, TurnStarted, Usage,
     };
 
     use super::*;
@@ -300,6 +475,7 @@ mod tests {
             pins: BTreeMap::new(),
             kit: None,
             owner: None,
+            lineage: None,
         }
     }
 
@@ -508,6 +684,51 @@ mod tests {
         let log = frames(&[started(), input("one"), turn(), usage(), input("pending")]);
         let meta = meta_with(vec![anchor(4)]);
         assert_eq!(resolve(&meta, &log, Some(5)).unwrap().seq, 4);
+    }
+
+    #[test]
+    fn the_prefix_filter_keeps_the_roots_renderer_kinds_through_the_boundary() {
+        let text = |agent: &str, body: &str, fin: Option<bool>| {
+            Event::AgentText(AgentText {
+                agent_id: agent.to_owned(),
+                text: body.to_owned(),
+                r#final: fin,
+            })
+        };
+        let tool_started = |agent: &str, call: &str| {
+            Event::ToolStarted(ToolStarted {
+                agent_id: agent.to_owned(),
+                call_id: call.to_owned(),
+                tool: "Shell".to_owned(),
+                args: json!({}),
+            })
+        };
+        let tool_finished = |call: &str| {
+            Event::ToolFinished(ToolFinished {
+                call_id: call.to_owned(),
+                ok: true,
+                result: None,
+                error: None,
+            })
+        };
+        // 1 started, 2 input, 3 turn, 4 partial text, 5 root tool start,
+        // 6 child tool start, 7 child tool finish, 8 root tool finish,
+        // 9 final text, 10 usage, 11 input past the boundary.
+        let log = frames(&[
+            started(),
+            input("go"),
+            turn(),
+            text("a1", "thinking", Some(false)),
+            tool_started("a1", "c1"),
+            tool_started("a2", "c2"),
+            tool_finished("c2"),
+            tool_finished("c1"),
+            text("a1", "done", Some(true)),
+            usage(),
+            input("after"),
+        ]);
+        let kept: Vec<u64> = prefix_frames(&log, 10).iter().map(|f| f.seq).collect();
+        assert_eq!(kept, vec![2, 3, 5, 8, 9]);
     }
 
     #[test]

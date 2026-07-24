@@ -235,6 +235,7 @@ async fn the_state_label_is_a_digest_of_the_sandbox_config() {
     let helpers = tempfile::tempdir().unwrap();
     let meta = SessionMeta {
         owner: None,
+        lineage: None,
         config: create_spec("digest me"),
         state: SessionState::Created,
         agents: BTreeMap::new(),
@@ -297,6 +298,7 @@ async fn a_bad_helpers_dir_fails_provisioning_naming_the_path() {
                 "s1",
                 &SessionMeta {
                     owner: None,
+                    lineage: None,
                     config: create_spec("unprovisionable"),
                     state: SessionState::Created,
                     agents: BTreeMap::new(),

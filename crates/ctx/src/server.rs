@@ -40,13 +40,13 @@ use crate::wire::{
     EngineUsage, EngineUsageOk, ErrorCode, Event, EventFrame, FetchedBinary, Frame, FrameCodec,
     FrameReader, FrameWriter, FramingError, FsEntry, FsEntryKind, FsList, FsListOk, FsRead,
     FsReadOk, Hello, HelloOk, ImageFetch, ImageFetchOk, ImageReport, ImageStatusOk, KeyCreate,
-    KeyCreateOk, KeyInfo, KeyListOk, KeySummary, KitListOk, KitRow, KitSurface, LoginCancel,
-    LoginDone, LoginInput, LoginPrompt, ModelSummary, PROTO_VERSION, ProfileAuth, ProfileAuthState,
-    ProfileCreate, ProfileEnv, ProfileEnvOk, ProfileListOk, ProfileSetEnv, ProfileSummary,
-    RateLimitAction, RateLimitPolicy, ReqFrame, Request, ResFrame, SessionAttach, SessionAttachOk,
-    SessionBroken, SessionCreate, SessionCreateOk, SessionFork, SessionForkOk, SessionListOk,
-    SessionRun, SessionSend, SessionSetProfile, SessionState, SessionSteer, SessionSteerOk,
-    SessionSummary, SteerCapability, ToolResult, ToolSpec, error_chain,
+    KeyCreateOk, KeyInfo, KeyListOk, KeySummary, KitListOk, KitRow, KitSurface, Lineage,
+    LoginCancel, LoginDone, LoginInput, LoginPrompt, ModelSummary, PROTO_VERSION, ProfileAuth,
+    ProfileAuthState, ProfileCreate, ProfileEnv, ProfileEnvOk, ProfileListOk, ProfileSetEnv,
+    ProfileSummary, RateLimitAction, RateLimitPolicy, ReqFrame, Request, ResFrame, SessionAttach,
+    SessionAttachOk, SessionBroken, SessionCreate, SessionCreateOk, SessionFork, SessionForkOk,
+    SessionListOk, SessionRun, SessionSend, SessionSetProfile, SessionState, SessionSteer,
+    SessionSteerOk, SessionSummary, SteerCapability, ToolResult, ToolSpec, error_chain,
 };
 
 use ctx_core::bridge::BridgeClients;
@@ -685,10 +685,11 @@ impl Server {
                 Ok(())
             }
             (Some(core), Request::SessionFork(spec)) => {
+                let owner = conn.authority.key_id().map(str::to_owned);
                 let core = core.clone();
                 let capacity = self.capacity.clone();
                 let store = Arc::clone(&self.store);
-                tasks.spawn(fork_outcome(core, capacity, store, id, spec));
+                tasks.spawn(fork_outcome(core, capacity, store, id, spec, owner));
                 Ok(())
             }
             (Some(core), Request::ImageBuild(_)) => {
@@ -993,7 +994,7 @@ impl Server {
                                 engine: meta.config.engine,
                                 pins: meta.pins,
                                 kit: meta.config.kit,
-                                lineage: None,
+                                lineage: meta.lineage,
                             })
                             .collect();
                         ok_res(&id, &SessionListOk { sessions })
@@ -1163,7 +1164,7 @@ impl Server {
             id,
             &SessionAttachOk {
                 last_seq: start.last_seq,
-                lineage: None,
+                lineage: start.lineage.clone(),
             },
         );
         sink.send(&Frame::Res(res)).await?;
@@ -1190,10 +1191,11 @@ impl Server {
         let sub = self.hub.subscribe(session);
         let store = Arc::clone(&self.store);
         let sid = session.to_owned();
-        let (last, backfill) = run_store(move || {
+        let (last, backfill, lineage) = run_store(move || {
+            let lineage = store.read_meta(&sid)?.lineage;
             let last = store.last_seq(&sid)?;
             let backfill = store.events_after(&sid, after_seq)?;
-            Ok((last, backfill))
+            Ok((last, backfill, lineage))
         })
         .await?;
         // Events may land between the two reads above; the backfill then
@@ -1203,6 +1205,7 @@ impl Server {
             sub,
             backfill,
             last_seq,
+            lineage,
         })
     }
 
@@ -1223,6 +1226,7 @@ impl Server {
             sub,
             backfill,
             last_seq,
+            lineage: _,
         } = start;
         let mut threshold = after_seq.max(last_seq);
         for frame in backfill {
@@ -1313,11 +1317,13 @@ impl Server {
 }
 
 /// An opened attach-like stream: the live subscription, the persisted
-/// backfill, and the seq the caller is complete through after it.
+/// backfill, the seq the caller is complete through after it, and the
+/// session's ancestry from meta.
 struct StreamStart {
     sub: Subscription,
     backfill: Vec<EventFrame>,
     last_seq: u64,
+    lineage: Option<Lineage>,
 }
 
 /// Routes a wire send: a session with a live task takes it directly; a
@@ -2322,7 +2328,6 @@ fn ctx_res(id: &str, e: &CtxError) -> ResFrame {
         CtxError::Engine(e) => engine_code(e),
         CtxError::Answer(e) => answer_code(e),
         CtxError::Fork(_) => ErrorCode::Invalid,
-        CtxError::Unimplemented { .. } => ErrorCode::Unsupported,
         CtxError::Store(_) | CtxError::Harness(_) | CtxError::Proxy(_) | CtxError::Task => {
             ErrorCode::Internal
         }
@@ -3437,12 +3442,13 @@ async fn fork_outcome(
     store: Arc<dyn Store>,
     id: String,
     spec: SessionFork,
+    owner: Option<String>,
 ) -> HandlerOutcome {
     let reservation = match admit(capacity.as_ref(), &store, &id).await {
         Ok(reservation) => reservation,
         Err(res) => return HandlerOutcome::Simple { res },
     };
-    let result = core.fork_session(spec).await;
+    let result = core.fork_session_owned(spec, owner).await;
     drop(reservation);
     let res = match result {
         Ok(fork) => ok_res(
@@ -3936,6 +3942,7 @@ mod tests {
             pins: BTreeMap::new(),
             kit: None,
             owner: None,
+            lineage: None,
         }
     }
 

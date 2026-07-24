@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,18 +21,22 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::task::TaskTracker;
 
 use crate::bridge::BridgeClients;
+use crate::fork::{self, FORK_PREFIX_FILE};
 use crate::hub::EventHub;
 use crate::kits::{self, KitError, ResolvedKit};
-use crate::store::{SessionMeta, Store, StoreError};
+use crate::store::{
+    AgentMeta, ForkAnchor, SESSIONS_DIR, SessionMeta, Store, StoreError, WORKSPACE_DIR,
+};
 use ctx_engine::{CORE_RESERVED_ENV_KEYS, Engine, SteerClass, reserved_env_union};
 use ctx_image::cache::FetchError;
 use ctx_sandbox::{SandboxError, SandboxRegistry};
 use ctx_wire::egress::{EgressMode, EgressPolicy};
 use ctx_wire::waits::Waits;
 use ctx_wire::wire::{
-    AgentDefinition, ApprovalTimeout, ContextBudgetPolicy, Delivery, ErrorCode, Event, Policies,
-    QuestionSpec, SessionCreate, SessionState, SessionStateChange, SteerCapability, ToolSpec,
-    error_chain,
+    AgentDefinition, AgentSource, AgentStarted, ApprovalTimeout, ContextBudgetPolicy, Delivery,
+    ErrorCode, Event, EventFrame, ForkInitiator, ForkMechanism, ForkWorkspace, KitSurface, Lineage,
+    Log, Policies, QuestionSpec, SessionCreate, SessionForked, SessionKit, SessionLineage,
+    SessionState, SessionStateChange, SteerCapability, ToolSpec, error_chain,
 };
 
 mod locks;
@@ -295,6 +300,230 @@ pub(crate) struct ResolvedSpawn {
     pub(crate) tools: Option<Vec<String>>,
     pub(crate) max_turns: Option<u32>,
     pub(crate) system_prompt_extra: Option<String>,
+}
+
+/// What a fork is provisioned from, after resolution and validation:
+/// the parent's meta snapshot and full event log, the resolved
+/// conversation boundary, and the fork's effective binding.
+pub struct ForkSeed {
+    /// The parent session's id.
+    pub parent: String,
+    /// The parent's meta snapshot, the source of everything the fork
+    /// inherits verbatim.
+    pub parent_meta: SessionMeta,
+    /// The parent's full event log, the render-prefix snapshot's input.
+    pub parent_frames: Vec<EventFrame>,
+    /// The resolved conversation-boundary seq in the parent's log.
+    pub boundary: u64,
+    /// The fork request's `seq`, when one was given.
+    pub requested_seq: Option<u64>,
+    /// The engine the fork starts on.
+    pub engine: String,
+    /// The model the fork starts on.
+    pub model: String,
+    /// The fork root's engine-opaque reasoning effort.
+    pub effort: Option<String>,
+    /// The path the fork takes, decided at fork time.
+    pub mechanism: ForkMechanism,
+    /// How the fork's workspace starts: fresh or a copy of the parent's.
+    pub workspace: ForkWorkspace,
+    /// The fork's full profile map: the parent's entries with the
+    /// request's merged over.
+    pub profiles: BTreeMap<String, String>,
+    /// The id of the API key taking the fork, recorded as the fork's
+    /// owner; absent for host-authority forks.
+    pub owner: Option<String>,
+}
+
+/// The blocking half of fork provisioning, run store-side off the
+/// runtime: the fork's opening events, its meta projection with the
+/// first anchor at the `session.lineage` seq, its render-prefix
+/// snapshot, and the workspace clone on `copy`. Everything it writes
+/// lands under the fork's session directory, so a failure is cleaned by
+/// removing that directory.
+struct ForkStaging {
+    state_dir: PathBuf,
+    sid: String,
+    meta: SessionMeta,
+    parent: String,
+    parent_is_fork: bool,
+    parent_workspace: PathBuf,
+    parent_frames: Vec<EventFrame>,
+    boundary: u64,
+    requested_seq: Option<u64>,
+    effort: Option<String>,
+    mechanism: ForkMechanism,
+    workspace: ForkWorkspace,
+}
+
+impl ForkStaging {
+    fn run(mut self, store: &dyn Store) -> Result<(Vec<EventFrame>, SessionMeta), StoreError> {
+        let degradations = self.stage_files()?;
+        let (frames, anchor_seq) = self.append_opening(store, &degradations)?;
+        self.meta.state = SessionState::WaitingInput;
+        self.meta
+            .agents
+            .insert(task::ROOT_AGENT.to_owned(), self.root_row(anchor_seq));
+        store.write_meta(&self.sid, &self.meta)?;
+        Ok((frames, self.meta))
+    }
+
+    /// Appends the fork's opening event sequence - with one warn-level
+    /// `log` event per staging degradation, so the caller and every
+    /// later attach see a parent-side loss - and returns the frames
+    /// with the `session.lineage` seq, where the fork's first anchor is
+    /// planted.
+    fn append_opening(
+        &self,
+        store: &dyn Store,
+        degradations: &[String],
+    ) -> Result<(Vec<EventFrame>, u64), StoreError> {
+        let sid = &self.sid;
+        let engine = &self.meta.config.engine;
+        let model = self.meta.config.model.clone().unwrap_or_default();
+        let mut frames = Vec::new();
+        frames.push(store.append_event(
+            sid,
+            &Event::SessionState(SessionStateChange {
+                state: SessionState::Created,
+                reason: Some("session forked".to_owned()),
+            }),
+        )?);
+        let lineage_frame = store.append_event(
+            sid,
+            &Event::SessionLineage(SessionLineage {
+                parent: self.parent.clone(),
+                seq: self.boundary,
+                requested_seq: self.requested_seq,
+                initiator: ForkInitiator::Operator,
+                mechanism: self.mechanism,
+                engine: engine.clone(),
+                model: model.clone(),
+            }),
+        )?;
+        let anchor_seq = lineage_frame.seq;
+        frames.push(lineage_frame);
+        if let Some(kit) = &self.meta.kit {
+            frames.push(store.append_event(
+                sid,
+                &Event::SessionKit(SessionKit {
+                    name: kit.name.clone(),
+                    kit: KitSurface::from(kit),
+                }),
+            )?);
+        }
+        for message in degradations {
+            frames.push(store.append_event(
+                sid,
+                &Event::Log(Log {
+                    level: "warn".to_owned(),
+                    message: message.clone(),
+                }),
+            )?);
+        }
+        frames.push(store.append_event(
+            sid,
+            &Event::AgentStarted(AgentStarted {
+                agent_id: task::ROOT_AGENT.to_owned(),
+                parent_id: None,
+                engine: engine.clone(),
+                source: AgentSource::Ctx,
+                model: Some(model),
+                effort: self.effort.clone(),
+                name: None,
+                depth: 0,
+                definition: None,
+                phase_index: None,
+                phase_title: None,
+            }),
+        )?);
+        frames.push(store.append_event(
+            sid,
+            &Event::SessionState(SessionStateChange {
+                state: SessionState::WaitingInput,
+                reason: Some("fork awaits its first message".to_owned()),
+            }),
+        )?);
+        Ok((frames, anchor_seq))
+    }
+
+    /// The fork root's agent row: the effective binding, fresh
+    /// counters, and the fork's first anchor - a boundary-only record,
+    /// so forking the fork before its first own turn resolves to its
+    /// inherited state.
+    fn root_row(&self, anchor_seq: u64) -> AgentMeta {
+        let engine = self.meta.config.engine.clone();
+        let model = self.meta.config.model.clone().unwrap_or_default();
+        AgentMeta {
+            parent_id: None,
+            engine: engine.clone(),
+            model: model.clone(),
+            effort: self.effort.clone(),
+            definition: None,
+            tools: None,
+            max_turns: None,
+            system_prompt_extra: None,
+            depth: 0,
+            status: None,
+            engine_sessions: BTreeMap::new(),
+            engine_marks: BTreeMap::new(),
+            pending_rebind: None,
+            turns_used: 0,
+            spent_usd: 0.0,
+            native: None,
+            anchors: vec![ForkAnchor {
+                seq: anchor_seq,
+                engine,
+                model,
+                native_session: None,
+                path: None,
+                bytes: None,
+                sha256: None,
+            }],
+        }
+    }
+
+    /// Writes the render-prefix snapshot and, on `copy`, clones the
+    /// parent's workspace, returning one message per parent-side
+    /// degradation for the opening event sequence.
+    fn stage_files(&self) -> Result<Vec<String>, StoreError> {
+        let io_err = |path: &Path, source: io::Error| StoreError::Io {
+            path: path.to_owned(),
+            source,
+        };
+        let session_dir = self.state_dir.join(SESSIONS_DIR).join(&self.sid);
+        let parent_snapshot = self.parent_is_fork.then(|| {
+            self.state_dir
+                .join(SESSIONS_DIR)
+                .join(&self.parent)
+                .join(FORK_PREFIX_FILE)
+        });
+        let snapshot = session_dir.join(FORK_PREFIX_FILE);
+        let mut degradations = Vec::new();
+        if fork::write_prefix_snapshot(
+            parent_snapshot.as_deref(),
+            &self.parent_frames,
+            self.boundary,
+            &snapshot,
+        )
+        .map_err(|e| io_err(&snapshot, e))?
+        {
+            degradations.push(
+                "parent fork-prefix snapshot unreadable; the inherited history is truncated \
+                 to the fork's own slice"
+                    .to_owned(),
+            );
+        }
+        if self.workspace == ForkWorkspace::Copy {
+            let dst = session_dir.join(WORKSPACE_DIR);
+            if fork::clone_workspace(&self.parent_workspace, &dst).map_err(|e| io_err(&dst, e))? {
+                degradations.push(
+                    "parent workspace unreadable; the workspace copy degraded to fresh".to_owned(),
+                );
+            }
+        }
+        Ok(degradations)
+    }
 }
 
 pub use ctx_engine::AGENT_TOKEN_ENV;
@@ -580,25 +809,17 @@ impl SessionManager {
                     .map(|version| (engine.clone(), version.clone()))
             })
             .collect();
-        let sid = loop {
-            let n = self.next_sid.fetch_add(1, Ordering::Relaxed);
-            let sid = format!("s{n}");
-            let meta = SessionMeta {
+        let sid = self
+            .mint_session(&SessionMeta {
                 config: spec.clone(),
                 state: SessionState::Created,
                 agents: BTreeMap::new(),
                 pins: pins.clone(),
                 kit: kit.clone(),
                 owner: owner.clone(),
-            };
-            let store = Arc::clone(&self.store);
-            let candidate = sid.clone();
-            match run_store(move || store.create_session(&candidate, &meta)).await {
-                Ok(()) => break sid,
-                Err(SessionError::Store(StoreError::Exists { .. })) => {}
-                Err(e) => return Err(e),
-            }
-        };
+                lineage: None,
+            })
+            .await?;
         // The pinned binaries must be in the host cache before the root
         // turn can provision a sandbox; creation blocks on the fetch,
         // with progress on the session's stream.
@@ -633,6 +854,198 @@ impl SessionManager {
         self.tasks.spawn(task::run(seed));
         tracing::info!(sid, engine = engine_name, "session task started");
         Ok(sid)
+    }
+
+    /// Provisions a fork: a new session inheriting the parent's meta
+    /// snapshot verbatim, its opening events on a fresh log, its first
+    /// fork anchor at the `session.lineage` seq, its render-prefix
+    /// snapshot, and its workspace per the requested mode - then spawns
+    /// its task resting at `waiting_input` with no sandbox. The parent's
+    /// log records one `session.forked` event, appended store-side so it
+    /// lands against idle, suspended, live mid-turn, orphaned, and
+    /// finished parents alike without touching the parent's task or
+    /// sandbox. Cap and budget counters start fresh.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the effective engine is not registered or
+    /// host-side staging fails; a staging failure removes the fork's
+    /// directory, leaving no partial session behind.
+    pub async fn fork_session(&self, seed: ForkSeed) -> Result<String, SessionError> {
+        let ForkSeed {
+            parent,
+            parent_meta,
+            parent_frames,
+            boundary,
+            requested_seq,
+            engine,
+            model,
+            effort,
+            mechanism,
+            workspace,
+            profiles,
+            owner,
+        } = seed;
+        let adapter = self
+            .engine(&engine)
+            .ok_or_else(|| SessionError::UnknownEngine {
+                engine: engine.clone(),
+            })?;
+        let mut config = parent_meta.config.clone();
+        config.engine.clone_from(&engine);
+        config.model = Some(model.clone());
+        config.effort.clone_from(&effort);
+        config.profiles = profiles;
+        // The fork always owns its workspace directory; a parent's
+        // external workspace is cloned, never mounted.
+        config.workspace = None;
+        // The parent's resolved pins carry over; an engine the parent
+        // never profiled pins the version current here, as a create
+        // would.
+        let mut pins = parent_meta.pins.clone();
+        for name in config.profiles.keys() {
+            if !pins.contains_key(name)
+                && let Some(version) = self.config.pins.get(name)
+            {
+                pins.insert(name.clone(), version.clone());
+            }
+        }
+        let meta = SessionMeta {
+            config,
+            state: SessionState::Created,
+            agents: BTreeMap::new(),
+            pins,
+            kit: parent_meta.kit.clone(),
+            owner,
+            lineage: Some(Lineage {
+                parent: parent.clone(),
+                seq: boundary,
+                initiator: ForkInitiator::Operator,
+            }),
+        };
+        let sid = self.mint_session(&meta).await?;
+        let staged = {
+            let store = Arc::clone(&self.store);
+            let state_dir = self.config.state_dir.clone();
+            let parent_workspace = parent_meta.config.workspace.clone().map_or_else(
+                || {
+                    state_dir
+                        .join(SESSIONS_DIR)
+                        .join(&parent)
+                        .join(WORKSPACE_DIR)
+                },
+                PathBuf::from,
+            );
+            let staging = ForkStaging {
+                state_dir,
+                sid: sid.clone(),
+                meta,
+                parent: parent.clone(),
+                parent_is_fork: parent_meta.lineage.is_some(),
+                parent_workspace,
+                parent_frames,
+                boundary,
+                requested_seq,
+                effort,
+                mechanism,
+                workspace,
+            };
+            run_store(move || staging.run(store.as_ref())).await
+        };
+        let (frames, meta) = match staged {
+            Ok(staged) => staged,
+            Err(e) => {
+                self.remove_staged_fork(&sid).await;
+                return Err(e);
+            }
+        };
+        for frame in &frames {
+            self.hub.publish(frame);
+        }
+        self.spawn_fork_task(&sid, meta, adapter);
+        self.record_forked(&parent, &sid, boundary).await;
+        tracing::info!(sid, parent, "session forked");
+        Ok(sid)
+    }
+
+    /// Spawns a staged fork's session task from its projected meta, the
+    /// idle-reap recreation shape: the task rests at `waiting_input`
+    /// and its sandbox is created lazily at its first turn.
+    fn spawn_fork_task(&self, sid: &str, meta: SessionMeta, adapter: Arc<dyn Engine>) {
+        let profile_engines = self.profile_engines(meta.config.profiles.keys());
+        let engines = HashMap::from([(meta.config.engine.clone(), adapter)]);
+        let (tx, rx) = mpsc::channel(64);
+        let task_seed = SessionSeed {
+            sid: sid.to_owned(),
+            start: Start::Adopt {
+                meta,
+                engines,
+                raw_turns: 0,
+            },
+            profile_engines,
+            store: Arc::clone(&self.store),
+            hub: Arc::clone(&self.hub),
+            runner: Arc::clone(&self.runner),
+            manager: self.config.clone(),
+            tokens: Arc::clone(&self.tokens),
+            waits: Arc::clone(&self.waits),
+            egress_refresh: Arc::clone(&self.egress_refresh),
+            bridge: Arc::clone(&self.bridge),
+            commands: rx,
+        };
+        self.sessions_lock().insert(sid.to_owned(), tx);
+        self.tasks.spawn(task::run(task_seed));
+    }
+
+    /// Appends the parent's `session.forked` record. Informational and
+    /// best-effort: it drives no state transition, and a fully
+    /// provisioned fork is not failed over it.
+    async fn record_forked(&self, parent: &str, sid: &str, boundary: u64) {
+        let forked = Event::SessionForked(SessionForked {
+            session: sid.to_owned(),
+            seq: boundary,
+            initiator: ForkInitiator::Operator,
+        });
+        let appended = {
+            let store = Arc::clone(&self.store);
+            let parent = parent.to_owned();
+            run_store(move || store.append_event(&parent, &forked)).await
+        };
+        match appended {
+            Ok(frame) => self.hub.publish(&frame),
+            Err(e) => {
+                tracing::warn!(sid, parent, error = %e, "session.forked not recorded on the parent");
+            }
+        }
+    }
+
+    /// Mints the next free session id and materializes its directory
+    /// layout with the given meta, retrying past ids the store already
+    /// holds.
+    async fn mint_session(&self, meta: &SessionMeta) -> Result<String, SessionError> {
+        loop {
+            let n = self.next_sid.fetch_add(1, Ordering::Relaxed);
+            let sid = format!("s{n}");
+            let store = Arc::clone(&self.store);
+            let candidate = sid.clone();
+            let meta = meta.clone();
+            match run_store(move || store.create_session(&candidate, &meta)).await {
+                Ok(()) => break Ok(sid),
+                Err(SessionError::Store(StoreError::Exists { .. })) => {}
+                Err(e) => break Err(e),
+            }
+        }
+    }
+
+    /// Removes a fork whose staging failed, so no partial session
+    /// remains; best-effort, the staging failure stays the reported
+    /// error.
+    async fn remove_staged_fork(&self, sid: &str) {
+        let store = Arc::clone(&self.store);
+        let owned = sid.to_owned();
+        if let Err(e) = run_store(move || store.delete_session(&owned)).await {
+            tracing::warn!(sid, error = %e, "failed fork staging not removed");
+        }
     }
 
     /// Resolves the named kit's manifest for a create; `None` when the
@@ -703,6 +1116,7 @@ impl SessionManager {
             pins: pins.clone(),
             kit,
             owner,
+            lineage: None,
         };
         let store = Arc::clone(&self.store);
         let sid_owned = sid.to_owned();

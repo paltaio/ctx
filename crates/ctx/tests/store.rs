@@ -13,6 +13,7 @@ use tempfile::TempDir;
 fn meta() -> SessionMeta {
     SessionMeta {
         owner: None,
+        lineage: None,
         config: SessionCreate {
             engine: "claude".into(),
             model: Some("haiku".into()),

@@ -697,6 +697,7 @@ async fn adoption_orphans_surviving_open_native_nodes() {
     };
     let meta = SessionMeta {
         owner: None,
+        lineage: None,
         config: create_spec("recover"),
         state: SessionState::Running,
         agents: BTreeMap::from([

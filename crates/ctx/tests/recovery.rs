@@ -38,6 +38,7 @@ use common_fake::{
 fn stored_meta(state: SessionState, engine_session: Option<&str>) -> SessionMeta {
     SessionMeta {
         owner: None,
+        lineage: None,
         config: create_spec("recover me"),
         state,
         agents: BTreeMap::from([(

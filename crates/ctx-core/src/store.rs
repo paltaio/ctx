@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::kits::ResolvedKit;
 use ctx_sandbox::grant_to_sandbox_user;
-use ctx_wire::wire::{AgentStatus, Event, EventFrame, SessionCreate, SessionState};
+use ctx_wire::wire::{AgentStatus, Event, EventFrame, Lineage, SessionCreate, SessionState};
 
 const META_FILE: &str = "meta.json";
 const META_TMP: &str = "meta.json.tmp";
@@ -84,6 +84,12 @@ pub struct SessionMeta {
     /// life, and the input for per-key session visibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// The session's ancestry, present exactly for forks and immutable
+    /// for the session's life: the parent sid, the resolved boundary
+    /// seq in the parent's log, and who took the fork. Exposed on
+    /// `session.attach` ok data and `session.list` rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<Lineage>,
 }
 
 /// One agent's row in the meta projection, keyed by agent id.

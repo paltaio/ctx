@@ -48,6 +48,7 @@ use common_helper::{call, request, single_freeform};
 fn stored_meta(pending: Option<(&str, &str)>) -> SessionMeta {
     SessionMeta {
         owner: None,
+        lineage: None,
         config: two_engine_spec("adopt me", "beta"),
         state: SessionState::Running,
         agents: BTreeMap::from([(

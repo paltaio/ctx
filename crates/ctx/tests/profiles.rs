@@ -577,6 +577,7 @@ fn session_creation_pre_creates_the_shadow_target_dirs() {
     let store = FsStore::open(tmp.path()).unwrap();
     let meta = SessionMeta {
         owner: None,
+        lineage: None,
         config: SessionCreate {
             engine: "claude".into(),
             model: Some("haiku".into()),

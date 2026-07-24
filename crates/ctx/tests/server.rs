@@ -132,6 +132,7 @@ fn error_code(res: &ResFrame) -> ErrorCode {
 fn meta(state: SessionState) -> SessionMeta {
     SessionMeta {
         owner: None,
+        lineage: None,
         config: SessionCreate {
             engine: "claude".into(),
             model: Some("haiku".into()),
@@ -1805,6 +1806,7 @@ async fn send_resumes_an_orphaned_session_and_rebinds_its_sockets() {
     // one live root agent, and a discoverable labeled container.
     let meta = SessionMeta {
         owner: None,
+        lineage: None,
         config: SessionSpec {
             engine: "fake".into(),
             model: Some("fake-1".into()),
@@ -1954,6 +1956,7 @@ async fn tool_register_adopts_a_stored_session() {
     // labeled container the registry has no binding for yet.
     let meta = SessionMeta {
         owner: None,
+        lineage: None,
         config: SessionSpec {
             engine: "fake".into(),
             model: Some("fake-1".into()),
@@ -2034,6 +2037,7 @@ async fn adoption_never_binds_another_deployments_container() {
     // carries: adoption must not bind, quiesce, or exec in it.
     let meta = SessionMeta {
         owner: None,
+        lineage: None,
         config: SessionSpec {
             engine: "fake".into(),
             model: Some("fake-1".into()),

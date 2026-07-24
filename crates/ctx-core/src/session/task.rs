@@ -44,7 +44,7 @@ use ctx_wire::wire::{
 };
 
 /// The root agent's id; agents are numbered in spawn order.
-const ROOT_AGENT: &str = "a1";
+pub(super) const ROOT_AGENT: &str = "a1";
 
 /// The follow-up a dead engine session is resumed with.
 const CONTINUATION_NUDGE: &str =
@@ -836,6 +836,7 @@ fn start_meta(start: &Start) -> (SessionMeta, SessionState, u32) {
                 pins: pins.clone(),
                 kit: kit.clone(),
                 owner: owner.clone(),
+                lineage: None,
             },
             SessionState::Created,
             0,

@@ -366,6 +366,7 @@ async fn a_reopened_root_adopted_after_restart_rearms_the_ladder() {
     let sid = "s-adopted";
     let meta = SessionMeta {
         owner: None,
+        lineage: None,
         config: create_spec("the original task"),
         state: SessionState::Completed,
         agents: BTreeMap::from([(

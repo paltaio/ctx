@@ -480,6 +480,7 @@ async fn the_event_stream_skips_a_stored_flat_question_asked_without_ending() {
             "s-old",
             &SessionMeta {
                 owner: None,
+                lineage: None,
                 config: spec("old log"),
                 state: SessionState::Completed,
                 agents: BTreeMap::new(),
