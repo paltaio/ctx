@@ -4,6 +4,7 @@ import {
   answerApproval,
   answerQuestion,
   downloadWorkspaceFile,
+  openSession,
   readWorkspaceFile,
 } from "../actions";
 import { fileName, isImagePath, splitAttachments } from "../attachments";
@@ -411,7 +412,17 @@ function AttachmentFile({ sid, rel }: { sid: string; rel: string }) {
   );
 }
 
-export function TimelineItem({ sid, item }: { sid: string; item: Item }) {
+export function TimelineItem({
+  sid,
+  item,
+  onFork,
+}: {
+  sid: string;
+  item: Item;
+  // offered on input items: fork the session from just before this
+  // message, carrying its text for editing
+  onFork?: (seq: number, text: string) => void;
+}) {
   switch (item.kind) {
     case "divider":
       return (
@@ -429,6 +440,16 @@ export function TimelineItem({ sid, item }: { sid: string; item: Item }) {
           class={`tl-input-row${item.depth > 0 ? " tl-nested" : ""}`}
           style={item.depth > 0 ? { paddingLeft: `${item.depth * 20}px` } : undefined}
         >
+          {onFork && (
+            <button
+              class="input-fork mono"
+              title="Fork the session from just before this message"
+              aria-label={`fork before the message at seq ${item.seq}`}
+              onClick={() => onFork(item.seq, item.text)}
+            >
+              {"\u21B3"} fork
+            </button>
+          )}
           <div class={`tl-input-bubble${item.pending ? " tl-input-queued" : ""}`}>
             {item.pending && <span class="tl-input-state">queued</span>}
             {text && <div class="tl-text">{text}</div>}
@@ -646,6 +667,21 @@ export function TimelineItem({ sid, item }: { sid: string; item: Item }) {
             <span class="sys-label">{item.label}</span> {item.text}
           </span>
         </Row>
+      );
+    case "forked":
+      return (
+        <div class="tl-divider tl-divider-forked">
+          <span class="tl-divider-label">
+            {"\u21B3"} forked at seq {item.anchorSeq} {G.dot}{" "}
+            <button
+              class="fork-link mono"
+              title={`open fork ${item.session}`}
+              onClick={() => void openSession(item.session)}
+            >
+              {item.session}
+            </button>
+          </span>
+        </div>
       );
     case "unknown":
       return (

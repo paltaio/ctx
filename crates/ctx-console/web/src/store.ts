@@ -257,7 +257,26 @@ export type Item =
       text: string;
       isLog: boolean;
     }
+  | { kind: "forked"; seq: number; anchorSeq: number; session: string }
   | { kind: "unknown"; seq: number; type: string; data: unknown };
+
+// A fork's ancestry as the timeline holds it: the attach response's
+// lineage, enriched with the mechanism when the persisted
+// session.lineage event is in view.
+export interface LineageInfo {
+  parent: string;
+  seq: number;
+  mechanism?: string;
+}
+
+// One fork taken from this session, from a session.forked event in its
+// log. `seq` is the event's own log seq; `anchorSeq` is the boundary the
+// fork continued from - where the branch marker renders.
+export interface ForkMark {
+  seq: number;
+  anchorSeq: number;
+  session: string;
+}
 
 export interface Timeline {
   sid: string;
@@ -286,6 +305,11 @@ export interface Timeline {
   // session.kit event; absent for kit-less sessions and for sessions
   // whose logs predate the event (their name still rides session.list).
   kit?: { name: string; surface: KitSurface };
+  // present exactly for forks: from the attach response, and from the
+  // backfilled session.lineage event when it is in view
+  lineage?: LineageInfo;
+  // forks taken from this session, in event order
+  forks: ForkMark[];
 }
 
 export function emptyTimeline(sid: string): Timeline {
@@ -305,6 +329,7 @@ export function emptyTimeline(sid: string): Timeline {
     resultIdx: -1,
     totals: { input: 0, output: 0, cost: 0 },
     liveTurns: {},
+    forks: [],
   };
 }
 
@@ -424,6 +449,21 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
       const name = str(d.name);
       const surface = parseKitSurface(d.kit);
       if (name && surface) t.kit = { name, surface };
+      break;
+    }
+    case "session.lineage": {
+      // folded state only; the lineage banner renders it
+      t.lineage = {
+        parent: str(d.parent),
+        seq: num(d.seq),
+        mechanism: d.mechanism === undefined ? t.lineage?.mechanism : str(d.mechanism),
+      };
+      break;
+    }
+    case "session.forked": {
+      // Folded state only; the branch marker renders at the anchor seq
+      // the payload carries, not at this event's own position.
+      t.forks = [...t.forks, { seq: ev.seq, anchorSeq: num(d.seq), session: str(d.session) }];
       break;
     }
     case "agent.started": {
@@ -902,6 +942,30 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
   return t;
 }
 
+// Interleaves the session's branch markers into an item list: each
+// marker sits just after the last item at or before its anchor seq -
+// the fork point in this session's history.
+export function withForkMarks(t: Timeline, items: Item[]): Item[] {
+  if (t.forks.length === 0) return items;
+  const marks = [...t.forks].sort((a, b) => a.anchorSeq - b.anchorSeq || a.seq - b.seq);
+  const out: Item[] = [];
+  let next = 0;
+  for (const it of items) {
+    while (next < marks.length) {
+      const m = marks[next];
+      if (!m || m.anchorSeq >= it.seq) break;
+      out.push({ kind: "forked", seq: m.seq, anchorSeq: m.anchorSeq, session: m.session });
+      next++;
+    }
+    out.push(it);
+  }
+  for (; next < marks.length; next++) {
+    const m = marks[next];
+    if (m) out.push({ kind: "forked", seq: m.seq, anchorSeq: m.anchorSeq, session: m.session });
+  }
+  return out;
+}
+
 // The ids of an agent's children (the roots for undefined), in
 // first-appearance order.
 export function agentChildren(t: Timeline, parentId: string | undefined): string[] {
@@ -1033,6 +1097,9 @@ export interface AppState {
   createBusy: boolean;
   createError?: string;
   active?: string;
+  // seeds the composer of a just-opened fork with the message being
+  // edited; consumed by the composer on mount
+  composerPrefill?: { sid: string; text: string };
   timelines: Record<string, Timeline>;
   wsStatus: "idle" | "connecting" | "open" | "down";
   sendError?: string;

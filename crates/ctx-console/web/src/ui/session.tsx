@@ -1,8 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
   backToList,
+  forkSession,
   interruptSession,
   killSession,
+  openSession,
   refreshProfiles,
   runQueued,
   sendText,
@@ -13,8 +15,8 @@ import {
 import { ENGINE_IDS, asEngineId } from "../engines";
 import { fmtCost, fmtTokens } from "../format";
 import type { AgentInfo, AppState, Item, Timeline } from "../store";
-import { agentItems, getState, patch, workflowRuns } from "../store";
-import type { EngineProfile } from "../wire";
+import { agentItems, getState, patch, withForkMarks, workflowRuns } from "../store";
+import type { EngineProfile, ForkWorkspace } from "../wire";
 import { FINISHED_STATES } from "../wire";
 import { AgentRail, DrillBar, DrillTasks, TaskStrip, rebased } from "./agents";
 import { WorkflowView } from "./workflow";
@@ -56,6 +58,86 @@ function KillButton({ sid, disabled }: { sid: string; disabled: boolean }) {
     <button class="btn btn-ghost btn-sm" onClick={() => setArmed(true)}>
       Kill
     </button>
+  );
+}
+
+// What a requested fork branches from: a message's seq plus its text
+// for the composer prefill, or neither for a fork at the newest
+// boundary.
+export interface ForkAsk {
+  seq?: number;
+  text?: string;
+}
+
+function ForkDialog({ sid, ask, onClose }: { sid: string; ask: ForkAsk; onClose: () => void }) {
+  const [busy, setBusy] = useState<ForkWorkspace | undefined>(undefined);
+  const [error, setError] = useState<string | undefined>(undefined);
+
+  const pick = (workspace: ForkWorkspace) => {
+    if (busy) return;
+    setBusy(workspace);
+    setError(undefined);
+    void forkSession(sid, ask.seq, workspace, ask.text).then((err) => {
+      if (err) {
+        setBusy(undefined);
+        setError(err);
+      } else {
+        onClose();
+      }
+    });
+  };
+
+  return (
+    <div
+      class="modal-scrim"
+      onClick={() => {
+        if (!busy) onClose();
+      }}
+    >
+      <div
+        class="modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="fork session"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div class="modal-head">
+          <h2 class="modal-title">
+            {ask.seq !== undefined ? "Fork before this message" : "Fork now"}
+          </h2>
+          <span class="modal-engine">{sid}</span>
+        </div>
+        <p class="modal-sub">
+          The fork continues this conversation in a new session; this one is not touched.
+          {ask.seq !== undefined
+            ? " Its history ends just before the chosen message, and the composer opens with that message for editing - sending it is the rerun."
+            : " It starts from the conversation as it stands now."}{" "}
+          Pick what its workspace starts as.
+        </p>
+        <div class="fork-choices">
+          <button class="fork-choice" disabled={busy !== undefined} onClick={() => pick("fresh")}>
+            <span class="fork-choice-name">
+              {busy === "fresh" && <Spinner />} Fresh workspace
+            </span>
+            <span class="fork-choice-desc">A new empty directory.</span>
+          </button>
+          <button class="fork-choice" disabled={busy !== undefined} onClick={() => pick("copy")}>
+            <span class="fork-choice-name">
+              {busy === "copy" && <Spinner />} Copy workspace
+            </span>
+            <span class="fork-choice-desc">
+              A clone of this session's files as they are right now.
+            </span>
+          </button>
+        </div>
+        {error && <p class="form-error">{error}</p>}
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" disabled={busy !== undefined} onClick={onClose}>
+            Cancel
+          </button>
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -217,7 +299,11 @@ function Composer({
   // engine -> account named at session creation (SessionSummary.profiles)
   namedProfiles?: Record<string, string>;
 }) {
-  const [text, setText] = useState("");
+  // a fork opens with the composer holding the message being edited
+  const [text, setText] = useState(() => {
+    const p = getState().composerPrefill;
+    return p && p.sid === sid ? p.text : "";
+  });
   const [busy, setBusy] = useState(false);
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [runBusy, setRunBusy] = useState(false);
@@ -226,6 +312,19 @@ function Composer({
   const [engine, setEngine] = useState("");
   const nextDraft = useRef(1);
   const ref = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    const p = getState().composerPrefill;
+    if (!p || p.sid !== sid) return;
+    patch({ composerPrefill: undefined });
+    const el = ref.current;
+    if (el) {
+      el.style.height = "auto";
+      el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+      el.focus();
+      el.setSelectionRange(el.value.length, el.value.length);
+    }
+  }, []);
 
   // the engine and model the root agent runs on now; a blank override
   // keeps them, a different one rebinds on the next turn the composer
@@ -484,8 +583,13 @@ export function SessionScreen({ s }: { s: AppState }) {
   const [filesOpen, setFilesOpen] = useState(false);
   // the drilled agent's id; undefined shows the whole-session timeline
   const [agentSel, setAgentSel] = useState<string | undefined>(undefined);
+  // the fork being configured; undefined keeps the dialog closed
+  const [forkAsk, setForkAsk] = useState<ForkAsk | undefined>(undefined);
 
-  useEffect(() => setAgentSel(undefined), [sid]);
+  useEffect(() => {
+    setAgentSel(undefined);
+    setForkAsk(undefined);
+  }, [sid]);
 
   const itemCount = t?.items.length ?? 0;
   const lastSeq = t?.lastSeq ?? 0;
@@ -548,7 +652,7 @@ export function SessionScreen({ s }: { s: AppState }) {
   const items =
     sel !== undefined
       ? agentItems(t, sel).map((it) => rebased(it, selInfo?.depth ?? 0))
-      : visibleItems(t, s.showSystem);
+      : withForkMarks(t, visibleItems(t, s.showSystem));
   const pickAgent = (id?: string) => {
     setAgentSel(id);
     // a fresh view starts pinned to the live tail
@@ -641,6 +745,14 @@ export function SessionScreen({ s }: { s: AppState }) {
             {"\u00B7"} {fmtCost(t.totals.cost)}
           </span>
           <button
+            class="btn btn-ghost btn-sm"
+            disabled={s.wsStatus !== "open"}
+            title="Fork this session from its current point"
+            onClick={() => setForkAsk({})}
+          >
+            Fork
+          </button>
+          <button
             class={`btn btn-ghost btn-sm${filesOpen ? " btn-toggled" : ""}`}
             aria-pressed={filesOpen}
             onClick={() => setFilesOpen(!filesOpen)}
@@ -653,6 +765,28 @@ export function SessionScreen({ s }: { s: AppState }) {
           <KillButton sid={sid} disabled={FINISHED_STATES.has(t.state)} />
         </div>
       </header>
+      {t.lineage && (
+        <div class="lineage-bar">
+          <span class="lineage-glyph mono" aria-hidden="true">
+            {"\u21B3"}
+          </span>
+          <span>
+            forked from{" "}
+            <button
+              class="fork-link mono"
+              title={`open parent session ${t.lineage.parent}`}
+              onClick={() => {
+                const parent = t.lineage?.parent;
+                if (parent) void openSession(parent);
+              }}
+            >
+              {t.lineage.parent}
+            </button>{" "}
+            at seq <span class="num">{t.lineage.seq}</span>
+            {t.lineage.mechanism ? ` \u00B7 ${t.lineage.mechanism}` : ""}
+          </span>
+        </div>
+      )}
       {profileError && (
         <div class="account-error-bar" role="alert">
           <span>Account switch failed: {profileError}</span>
@@ -687,7 +821,14 @@ export function SessionScreen({ s }: { s: AppState }) {
                   </div>
                 )
               ) : (
-                items.map((it) => <TimelineItem sid={sid} item={it} key={it.seq} />)
+                items.map((it) => (
+                  <TimelineItem
+                    sid={sid}
+                    item={it}
+                    key={it.seq}
+                    onFork={(seq, text) => setForkAsk({ seq, text })}
+                  />
+                ))
               )}
             </div>
             {unstuck && (
@@ -731,6 +872,7 @@ export function SessionScreen({ s }: { s: AppState }) {
           <FilesPanel key={sid} sid={sid} sessionState={t.state} onClose={() => setFilesOpen(false)} />
         )}
       </div>
+      {forkAsk && <ForkDialog sid={sid} ask={forkAsk} onClose={() => setForkAsk(undefined)} />}
     </div>
   );
 }

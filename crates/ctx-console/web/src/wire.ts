@@ -84,6 +84,39 @@ export function asTaskPhase(value: string): TaskPhase | undefined {
   return value === "started" || value === "updated" || value === "finished" ? value : undefined;
 }
 
+// A fork's ancestry: the parent session, the boundary seq in the
+// parent's log it continued from, and who took the fork.
+export interface Lineage {
+  parent: string;
+  seq: number;
+  initiator: string;
+}
+
+export function asLineage(v: unknown): Lineage | undefined {
+  if (v === null || typeof v !== "object") return undefined;
+  const l = v as Record<string, unknown>;
+  if (typeof l.parent !== "string" || typeof l.seq !== "number") return undefined;
+  return {
+    parent: l.parent,
+    seq: l.seq,
+    initiator: typeof l.initiator === "string" ? l.initiator : "operator",
+  };
+}
+
+// What a fork's workspace starts as: a new empty directory, or a clone
+// of the parent's workspace at fork time.
+export type ForkWorkspace = "fresh" | "copy";
+
+// Successful `session.fork`: the new session, the resolved boundary seq
+// in the parent's log, and the binding the fork starts under.
+export interface SessionForkOk {
+  session: string;
+  seq: number;
+  mechanism: string;
+  engine: string;
+  model: string;
+}
+
 export interface SessionSummary {
   session: string;
   state: WireSessionState;
@@ -93,6 +126,8 @@ export interface SessionSummary {
   profiles?: Record<string, string>;
   // the kit named at create; absent for kit-less sessions
   kit?: string;
+  // present exactly for forks
+  lineage?: Lineage;
 }
 
 // How an MCP server is reached.

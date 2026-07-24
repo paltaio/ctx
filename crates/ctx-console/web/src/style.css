@@ -1175,6 +1175,53 @@ select.input {
   gap: 10px;
 }
 
+/* fork dialog workspace choice */
+
+.fork-choices {
+  display: flex;
+  gap: 10px;
+}
+
+.fork-choice {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 10px 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--dur) var(--ease), background-color var(--dur) var(--ease);
+}
+
+.fork-choice:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--surface-3);
+}
+
+.fork-choice:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.fork-choice-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.fork-choice-desc {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
 .login-link-row {
   display: flex;
   align-items: center;
@@ -1275,6 +1322,12 @@ select.input {
   display: flex;
   gap: 8px;
   flex: none;
+}
+
+.sess-fork-glyph {
+  flex: none;
+  color: var(--accent);
+  font-size: 13px;
 }
 
 .empty-note {
@@ -1528,6 +1581,83 @@ select.input {
 
 .tl-divider-diverged .tl-divider-label {
   color: var(--warn);
+}
+
+/* branch marker: a fork taken from this point of the history */
+
+.tl-divider-forked .tl-divider-label {
+  color: var(--accent);
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+}
+
+.fork-link {
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: inherit;
+  color: var(--accent);
+  text-transform: none;
+  letter-spacing: normal;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: rgba(217, 119, 87, 0.45);
+}
+
+.fork-link:hover {
+  color: var(--accent-hover);
+  text-decoration-color: var(--accent-hover);
+}
+
+/* fork affordance on operator messages, revealed on hover or focus */
+
+.input-fork {
+  flex: none;
+  align-self: center;
+  margin-right: 10px;
+  padding: 2px 8px;
+  font-size: 11px;
+  color: var(--text-faint);
+  background: none;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity var(--dur) var(--ease), color var(--dur) var(--ease),
+    border-color var(--dur) var(--ease);
+}
+
+.tl-input-row:hover .input-fork,
+.input-fork:focus-visible {
+  opacity: 1;
+}
+
+.input-fork:hover {
+  color: var(--accent);
+  border-color: var(--border-strong);
+}
+
+/* lineage banner on forked sessions */
+
+.lineage-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 16px;
+  font-size: 12px;
+  color: var(--text-muted);
+  background: var(--surface-1);
+  border-bottom: 1px solid var(--border);
+}
+
+.lineage-bar .fork-link {
+  font-size: 12px;
+}
+
+.lineage-glyph {
+  color: var(--accent);
 }
 
 .thinking summary {

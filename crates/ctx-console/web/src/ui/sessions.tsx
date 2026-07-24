@@ -21,11 +21,60 @@ import { Spinner, StateChip, Wordmark } from "./bits";
 // model id collides with it.
 const CUSTOM_MODEL = "__custom__";
 
-function SessionRow({ sess }: { sess: SessionSummary }) {
+// One session list entry placed in its fork tree: forks nest under
+// their parent, roots sit at depth 0.
+interface TreeRow {
+  sess: SessionSummary;
+  depth: number;
+}
+
+// Groups forks under their parents by following the rows' lineage
+// parent pointers. Forks whose parent is not listed (deleted, or not
+// visible) rank as roots; rows unreachable from any root (corrupt
+// pointer chains) are appended flat so nothing disappears.
+function sessionTree(sessions: SessionSummary[]): TreeRow[] {
+  const listed = new Set(sessions.map((x) => x.session));
+  const children = new Map<string, SessionSummary[]>();
+  const roots: SessionSummary[] = [];
+  for (const sess of sessions) {
+    const parent = sess.lineage?.parent;
+    if (parent !== undefined && parent !== sess.session && listed.has(parent)) {
+      const kids = children.get(parent);
+      if (kids) kids.push(sess);
+      else children.set(parent, [sess]);
+    } else {
+      roots.push(sess);
+    }
+  }
+  const out: TreeRow[] = [];
+  const placed = new Set<string>();
+  const walk = (sess: SessionSummary, depth: number) => {
+    if (placed.has(sess.session)) return;
+    placed.add(sess.session);
+    out.push({ sess, depth });
+    for (const kid of children.get(sess.session) ?? []) walk(kid, depth + 1);
+  };
+  for (const root of roots) walk(root, 0);
+  for (const sess of sessions) {
+    if (!placed.has(sess.session)) out.push({ sess, depth: 0 });
+  }
+  return out;
+}
+
+function SessionRow({ sess, depth }: { sess: SessionSummary; depth: number }) {
   const pins = Object.entries(sess.pins ?? {});
   return (
-    <li class="sess-row">
+    <li class="sess-row" style={depth > 0 ? { paddingLeft: `${depth * 22}px` } : undefined}>
       <button class="sess-open" onClick={() => void openSession(sess.session)}>
+        {sess.lineage && (
+          <span
+            class="sess-fork-glyph mono"
+            title={`forked from ${sess.lineage.parent} at seq ${sess.lineage.seq}`}
+            aria-label={`fork of ${sess.lineage.parent}`}
+          >
+            {"\u21B3"}
+          </span>
+        )}
         <span class="mono sess-id" title={sess.session}>
           {sess.session}
         </span>
@@ -216,8 +265,8 @@ export function SessionsScreen({ s }: { s: AppState }) {
             <p class="empty-note">No sessions yet. Start one below.</p>
           ) : (
             <ul class="sess-list">
-              {s.sessions.map((sess) => (
-                <SessionRow sess={sess} key={sess.session} />
+              {sessionTree(s.sessions).map(({ sess, depth }) => (
+                <SessionRow sess={sess} depth={depth} key={sess.session} />
               ))}
             </ul>
           )}

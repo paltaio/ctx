@@ -16,14 +16,17 @@ import type {
   EngineUsage,
   EventFrame,
   FileEntry,
+  ForkWorkspace,
   ImageStatus,
   KitRow,
   ProfileSummary,
   QuestionAnswers,
+  SessionForkOk,
   SessionInterruptData,
   SessionRunData,
   SessionSummary,
 } from "./wire";
+import { asLineage } from "./wire";
 import { WireClient } from "./ws";
 
 let client: WireClient | null = null;
@@ -622,7 +625,21 @@ export async function openSession(sid: string): Promise<void> {
 async function attach(sid: string): Promise<void> {
   const t = getState().timelines[sid];
   try {
-    await req("session.attach", { session: sid, after_seq: t?.lastSeq ?? 0 });
+    const r = await req<{ last_seq: number; lineage?: unknown }>("session.attach", {
+      session: sid,
+      after_seq: t?.lastSeq ?? 0,
+    });
+    const lineage = asLineage(r.lineage);
+    if (lineage) {
+      // the persisted session.lineage event may have added the
+      // mechanism already; keep it
+      update((s) => {
+        const tl = s.timelines[sid];
+        if (!tl) return s;
+        const merged = { parent: lineage.parent, seq: lineage.seq, mechanism: tl.lineage?.mechanism };
+        return { ...s, timelines: { ...s.timelines, [sid]: { ...tl, lineage: merged } } };
+      });
+    }
   } catch (err) {
     patch({ sendError: `attach failed: ${message(err)}` });
   }
@@ -695,6 +712,39 @@ export async function interruptSession(sid: string, agent?: string): Promise<voi
     patch({ sendError: message(err) });
     throw err;
   }
+}
+
+// Forks a session at the given boundary (absent means the newest one)
+// and opens the fork. `prefill` seeds the fork's composer with the
+// message being edited. Resolves to an error message on failure, so the
+// dialog that issued the fork can show it.
+export async function forkSession(
+  sid: string,
+  seq: number | undefined,
+  workspace: ForkWorkspace,
+  prefill?: string,
+): Promise<string | undefined> {
+  const data: Record<string, unknown> = { session: sid, workspace };
+  if (seq !== undefined) data.seq = seq;
+  let fork: SessionForkOk;
+  try {
+    fork = await req<SessionForkOk>("session.fork", data);
+  } catch (err) {
+    return message(err);
+  }
+  // the session screen reads the fork's summary from state.sessions, so
+  // refresh the list before opening
+  try {
+    const list = await req<{ sessions: SessionSummary[] }>("session.list", {});
+    patch({ sessions: list.sessions });
+  } catch {
+    /* the summary lands with the next list refresh */
+  }
+  if (prefill !== undefined) {
+    patch({ composerPrefill: { sid: fork.session, text: prefill } });
+  }
+  await openSession(fork.session);
+  return undefined;
 }
 
 export async function killSession(sid: string): Promise<void> {
