@@ -19,6 +19,7 @@ wire_enum! {
         "agent.model_diverged" => AgentModelDiverged(AgentModelDiverged),
         "turn.started" => TurnStarted(TurnStarted),
         "agent.carry" => AgentCarry(AgentCarry),
+        "agent.compacted" => AgentCompacted(AgentCompacted),
         "turn.interrupted" => TurnInterrupted(TurnInterrupted),
         "agent.text" => AgentText(AgentText),
         "agent.reasoning" => AgentReasoning(AgentReasoning),
@@ -291,6 +292,24 @@ pub struct CarryElision {
     /// delivered anyway.
     #[serde(default)]
     pub floor_overrun: bool,
+}
+
+/// An agent's transcript was compacted in place: a rendered prefix plus
+/// elision record replaced the compacted span so the next request fits
+/// under the context ceiling. The compaction twin of [`AgentCarry`]:
+/// exactly one per compaction, never throttled, elision itemized in the
+/// same structure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCompacted {
+    pub agent_id: String,
+    /// Rendered context tokens before the compaction.
+    pub tokens_before: u64,
+    /// Rendered context tokens after the compaction.
+    pub tokens_after: u64,
+    /// The usable-window figure the ceiling keyed off, in tokens.
+    pub window: u64,
+    /// What the compaction elided.
+    pub elision: CarryElision,
 }
 
 /// An operator interrupt cancelled an agent's running turn; the agent

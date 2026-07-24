@@ -71,14 +71,15 @@ mod request;
 mod response;
 
 pub use event::{
-    AgentCarry, AgentEngine, AgentFinished, AgentInput, AgentModel, AgentModelDiverged,
-    AgentReasoning, AgentSource, AgentStarted, AgentStatus, AgentSteered, AgentText,
-    ApprovalRequested, BridgeCancel, BridgeChunk, BridgeExec, BridgeOp, BridgeRead, BridgeRequest,
-    BridgeWrite, CarryElision, ContextUsage, Delivery, EngineAttempt, Event, LockConflict, Log,
-    LoginDone, LoginPrompt, Notify, QuestionAsked, QuestionExpired, QuestionOption, QuestionSpec,
-    RateLimited, RateLimitedAction, SessionBroken, SessionKit, SessionProfile, SessionResult,
-    SessionState, SessionStateChange, TaskPhase, TaskUpdate, TaskUsage, ToolCallback, ToolFinished,
-    ToolOutput, ToolStarted, TurnInterrupted, TurnStarted, TurnUsage, Usage,
+    AgentCarry, AgentCompacted, AgentEngine, AgentFinished, AgentInput, AgentModel,
+    AgentModelDiverged, AgentReasoning, AgentSource, AgentStarted, AgentStatus, AgentSteered,
+    AgentText, ApprovalRequested, BridgeCancel, BridgeChunk, BridgeExec, BridgeOp, BridgeRead,
+    BridgeRequest, BridgeWrite, CarryElision, ContextUsage, Delivery, EngineAttempt, Event,
+    LockConflict, Log, LoginDone, LoginPrompt, Notify, QuestionAsked, QuestionExpired,
+    QuestionOption, QuestionSpec, RateLimited, RateLimitedAction, SessionBroken, SessionKit,
+    SessionProfile, SessionResult, SessionState, SessionStateChange, TaskPhase, TaskUpdate,
+    TaskUsage, ToolCallback, ToolFinished, ToolOutput, ToolStarted, TurnInterrupted, TurnStarted,
+    TurnUsage, Usage,
 };
 pub use framing::{FrameCodec, FrameReader, FrameWriter, FramingError};
 pub use request::{
