@@ -2,9 +2,9 @@
 //! over the root agent's stamped fork anchors, a best-effort usage scan
 //! for logs predating anchors and for settled root turns visible past
 //! the newest anchor, the override reduction that decides a fork's
-//! starting binding and mechanism, and the host-side staging helpers
-//! fork provisioning runs (the render-prefix snapshot and the workspace
-//! clone).
+//! starting binding and mechanism, the host-side staging helpers fork
+//! provisioning runs (the render-prefix snapshot and the workspace
+//! clone), and the snapshot reader carry delivery replays from.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -226,6 +226,22 @@ pub fn write_prefix_snapshot(
     }
     fs::write(dst, data)?;
     Ok(truncated)
+}
+
+/// Reads a fork's render-prefix snapshot back as frames in file order.
+/// A flattened fork-of-fork snapshot spans several source sessions and
+/// its seqs restart at every hop, so file order is the only order the
+/// frames carry; consumers must not sort them or key on seq or sid.
+///
+/// # Errors
+///
+/// Returns an error when the file cannot be read or a line does not
+/// parse as an event frame.
+pub fn read_prefix_snapshot(path: &Path) -> io::Result<Vec<EventFrame>> {
+    let data = fs::read_to_string(path)?;
+    data.lines()
+        .map(|line| serde_json::from_str(line).map_err(io::Error::other))
+        .collect()
 }
 
 /// Clones a workspace tree host-side for a `copy` fork: regular files
@@ -729,6 +745,34 @@ mod tests {
         ]);
         let kept: Vec<u64> = prefix_frames(&log, 10).iter().map(|f| f.seq).collect();
         assert_eq!(kept, vec![2, 3, 5, 8, 9]);
+    }
+
+    #[test]
+    fn the_snapshot_reads_back_in_file_order() {
+        let dir = tempfile::tempdir().unwrap();
+        // A parent-fork snapshot whose seqs run past where the parent's
+        // own slice restarts: the flattened file is multi-sid and
+        // non-monotonic in seq, and file order is what survives.
+        let inherited: Vec<EventFrame> = [(5, input("origin")), (6, turn())]
+            .iter()
+            .map(|(seq, event)| EventFrame::new("g1", *seq, event).unwrap())
+            .collect();
+        let inherited_path = dir.path().join("parent-prefix.jsonl");
+        let mut data = Vec::new();
+        for frame in &inherited {
+            data.extend_from_slice(&serde_json::to_vec(frame).unwrap());
+            data.push(b'\n');
+        }
+        fs::write(&inherited_path, data).unwrap();
+        let dst = dir.path().join(FORK_PREFIX_FILE);
+        let truncated =
+            write_prefix_snapshot(Some(&inherited_path), &two_turn_log(), 4, &dst).unwrap();
+        assert!(!truncated);
+        let read = read_prefix_snapshot(&dst).unwrap();
+        assert_eq!(read[..inherited.len()], inherited[..]);
+        assert!(read[inherited.len()..].iter().all(|f| f.sid == "s1"));
+        let seqs: Vec<u64> = read.iter().map(|f| f.seq).collect();
+        assert_eq!(seqs, vec![5, 6, 2, 3]);
     }
 
     #[test]

@@ -19,11 +19,13 @@ use super::{
     PendingKind, PendingResolution, ResolvedSpawn, SessionError, locks, prologue,
 };
 use crate::bridge::BridgeClients;
+use crate::fork::{self, FORK_PREFIX_FILE};
 use crate::hub::EventHub;
 use crate::kits::{self, ResolvedKit};
 use crate::profiles;
 use crate::store::{
-    AgentMeta, ForkAnchor, NativeMeta, PendingRebind, RawTurn, SessionMeta, Store, StoreError,
+    AgentMeta, ForkAnchor, NativeMeta, PendingRebind, RawTurn, SESSIONS_DIR, SessionMeta, Store,
+    StoreError,
 };
 use ctx_engine::{
     Engine, ExecSpec, NativeEnd, NativeOp, ProfileAuth, RateLimitSignal, SessionFile, SteerAdvert,
@@ -5459,17 +5461,25 @@ impl SessionTask {
     /// engine, for a resume with nothing to bridge (decided without
     /// reading the log when the agent's dirty bit is clean), and when
     /// the log cannot be read: delivery degrades, the turn never fails.
+    /// The fork root is never "only ever run on this engine": its
+    /// inherited history lives in the prefix snapshot staged at fork
+    /// time, so its full replays render the snapshot followed by its
+    /// own history, while its bridges stay own-log-only.
     /// The budget chain runs here, at the boundary where a rebind applies:
     /// the session's `carry_budget` fraction of the adapter's
     /// `usable_window` answer, clamped under the engine's input-channel
     /// character cap.
     async fn prepare_carry(&mut self, id: &str) -> Option<(String, AgentCarry)> {
+        // The fork root holds a prefix snapshot: the fork boundary is
+        // history that exists outside this session's log.
+        let fork_root = id == ROOT_AGENT && self.meta.lineage.is_some();
         let (engine, engine_name, model, stored, mark) = {
             let agent = self.agents.get(id)?;
             // Marks record every engine the agent has run on; with no
             // mark beyond the current engine there was no switch, and
-            // the carry machinery must not even read the log.
-            if !agent.engine_marks.keys().any(|e| e != &agent.engine_name) {
+            // the carry machinery must not even read the log. The fork
+            // root is exempt: its inherited history predates every mark.
+            if !fork_root && !agent.engine_marks.keys().any(|e| e != &agent.engine_name) {
                 return None;
             }
             let stored = agent.engine_sessions.contains_key(&agent.engine_name);
@@ -5513,6 +5523,25 @@ impl SessionTask {
             .iter()
             .filter_map(|f| Event::decode(&f.r#type, &f.data).ok())
             .collect();
+        if fork_root && framing == CarryFraming::Replay {
+            // A full replay of the fork root opens with the inherited
+            // history; the fork's own log follows it.
+            match self.fork_prefix_events().await {
+                Some(mut inherited) => {
+                    inherited.append(&mut events);
+                    events = inherited;
+                }
+                None => {
+                    self.emit(Event::Log(Log {
+                        level: "warn".to_owned(),
+                        message: format!(
+                            "agent {id}: fork-prefix snapshot unreadable; the replay covers this session's own history only"
+                        ),
+                    }))
+                    .await;
+                }
+            }
+        }
         // The queue's undrained messages are this very turn's input,
         // delivered after the replay rather than inside it; their
         // agent.input events leave the render slice.
@@ -5560,6 +5589,34 @@ impl SessionTask {
                 elision: rendered.elision.into(),
             },
         ))
+    }
+
+    /// The fork root's inherited history, decoded from the prefix
+    /// snapshot in file order. The flattened snapshot spans source
+    /// sessions with seqs restarting at every hop, so file order is the
+    /// only order consulted. `None` when the snapshot cannot be read.
+    async fn fork_prefix_events(&self) -> Option<Vec<Event>> {
+        let path = self
+            .manager
+            .state_dir
+            .join(SESSIONS_DIR)
+            .join(&self.sid)
+            .join(FORK_PREFIX_FILE);
+        let frames = tokio::task::spawn_blocking(move || fork::read_prefix_snapshot(&path))
+            .await
+            .ok()?;
+        match frames {
+            Ok(frames) => Some(
+                frames
+                    .iter()
+                    .filter_map(|f| Event::decode(&f.r#type, &f.data).ok())
+                    .collect(),
+            ),
+            Err(e) => {
+                tracing::warn!(sid = %self.sid, error = %e, "fork-prefix snapshot unreadable");
+                None
+            }
+        }
     }
 
     /// The session's `carry_budget` policy fraction, defaulted when no
