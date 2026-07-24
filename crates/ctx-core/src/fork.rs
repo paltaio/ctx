@@ -143,7 +143,11 @@ pub fn mechanism(anchor: &ForkAnchor, overrides: &ForkOverrides) -> ForkMechanis
 /// Filters a parent log through the resolved boundary to the frames
 /// the carry renderer consumes for the root agent: its inputs, its
 /// final texts, its tool starts with their finishes, and its turn
-/// starts.
+/// starts. Inputs the boundary turn left unconsumed - accepted after
+/// the last turn start and not injected into the running turn - are
+/// resolved out here, where the `agent.steered` records are in view:
+/// the parent's model never saw a queued-unconsumed input, while an
+/// injected steer is consumed conversation the replay must render.
 pub fn prefix_frames(frames: &[EventFrame], boundary: u64) -> Vec<EventFrame> {
     let events: Vec<(u64, Event)> = frames
         .iter()
@@ -156,6 +160,13 @@ pub fn prefix_frames(frames: &[EventFrame], boundary: u64) -> Vec<EventFrame> {
     let Some(root) = root_agent(&events) else {
         return Vec::new();
     };
+    let last_turn = events
+        .iter()
+        .rev()
+        .find(|(seq, event)| {
+            *seq <= boundary && matches!(event, Event::TurnStarted(turn) if turn.agent_id == root)
+        })
+        .map(|(seq, _)| *seq);
     let mut calls: BTreeSet<&str> = BTreeSet::new();
     let mut keep: BTreeSet<u64> = BTreeSet::new();
     for (seq, event) in &events {
@@ -163,7 +174,11 @@ pub fn prefix_frames(frames: &[EventFrame], boundary: u64) -> Vec<EventFrame> {
             break;
         }
         let kept = match event {
-            Event::AgentInput(e) => e.agent_id == root,
+            Event::AgentInput(e) => {
+                e.agent_id == root
+                    && (last_turn.is_some_and(|turn| turn > *seq)
+                        || injected(&events, root, *seq, &e.text))
+            }
             Event::TurnStarted(e) => e.agent_id == root,
             Event::AgentText(e) => e.agent_id == root && e.r#final != Some(false),
             Event::ToolStarted(e) => {
@@ -354,13 +369,31 @@ fn boundary_target(events: &[(u64, Event)], root: Option<&str>, seq: u64, tail: 
 /// steer accept record - the closest preceding root `agent.steered`
 /// with no other root input between - carries the injected delivery.
 fn injected(events: &[(u64, Event)], root: &str, seq: u64, text: &str) -> bool {
-    events
-        .iter()
-        .rev()
-        .filter(|(s, _)| *s < seq)
-        .find_map(|(_, event)| match event {
-            Event::AgentInput(input) if input.agent_id == root => Some(false),
-            Event::AgentSteered(steer) if steer.agent_id == root => {
+    injected_steer(
+        events
+            .iter()
+            .rev()
+            .filter(|(s, _)| *s < seq)
+            .map(|(_, event)| event),
+        root,
+        text,
+    )
+}
+
+/// Whether an input of `agent` with `text` was injected into a running
+/// turn: its steer accept record - the closest preceding `agent.steered`
+/// of the agent with no other input of the agent between - carries the
+/// injected delivery. `preceding` yields the events before the input,
+/// newest first.
+pub(crate) fn injected_steer<'a>(
+    mut preceding: impl Iterator<Item = &'a Event>,
+    agent: &str,
+    text: &str,
+) -> bool {
+    preceding
+        .find_map(|event| match event {
+            Event::AgentInput(input) if input.agent_id == agent => Some(false),
+            Event::AgentSteered(steer) if steer.agent_id == agent => {
                 Some(steer.text == text && steer.delivery == Delivery::Injected)
             }
             _ => None,
@@ -745,6 +778,31 @@ mod tests {
         ]);
         let kept: Vec<u64> = prefix_frames(&log, 10).iter().map(|f| f.seq).collect();
         assert_eq!(kept, vec![2, 3, 5, 8, 9]);
+    }
+
+    #[test]
+    fn the_prefix_filter_splits_boundary_turn_inputs_by_delivery() {
+        // 1 started, 2 input, 3 turn, 4-5 an injected steer with its
+        // input, 6-7 a queued steer with its input, 8 final text,
+        // 9 usage: at the boundary the injected input was consumed by
+        // the running turn while the queued one awaits the next.
+        let log = frames(&[
+            started(),
+            input("go"),
+            turn(),
+            steered(Delivery::Injected, "join in"),
+            input("join in"),
+            steered(Delivery::Queued, "later"),
+            input("later"),
+            Event::AgentText(AgentText {
+                agent_id: "a1".to_owned(),
+                text: "done".to_owned(),
+                r#final: Some(true),
+            }),
+            usage(),
+        ]);
+        let kept: Vec<u64> = prefix_frames(&log, 9).iter().map(|f| f.seq).collect();
+        assert_eq!(kept, vec![2, 3, 5, 8]);
     }
 
     #[test]

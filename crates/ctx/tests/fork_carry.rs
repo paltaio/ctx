@@ -18,10 +18,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ctx::config::Config;
-use ctx::engine::Engine;
+use ctx::engine::{Engine, SteerAdvert, SteerClass};
 use ctx::sandbox::SandboxDriver;
 use ctx::store::{ForkAnchor, FsStore, Store};
-use ctx::wire::{AgentCarry, AgentText, Event, EventFrame, ForkMechanism, ForkWorkspace, Log};
+use ctx::wire::{
+    AgentCarry, AgentText, Delivery, Event, EventFrame, ForkMechanism, ForkWorkspace, Log,
+    SessionState,
+};
 use ctx::{Ctx, ForkSpec};
 use tempfile::TempDir;
 
@@ -38,7 +41,7 @@ use common_driver::FakeDriver;
 use common_events::completions;
 use common_fake::{
     ALPHA_WINDOW, BETA_WINDOW, CountingStore, EXIT_OK, ScriptEngine, final_line, lines,
-    session_line, text_line, two_engine_spec, wait_until,
+    session_line, sleep_line, text_line, two_engine_spec, wait_state, wait_until,
 };
 
 const REPLAY_BEGIN: &str = "=== begin inherited context ===";
@@ -555,6 +558,195 @@ async fn the_marks_gate_still_short_circuits_non_forks_and_bypasses_the_fork_roo
         "got {}",
         a[2].prompt
     );
+}
+
+#[tokio::test]
+async fn an_injected_steer_at_the_boundary_renders_in_the_fork_replay() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[
+            lines(&[
+                session_line("alpha-p1"),
+                sleep_line(3000),
+                final_line("phase one"),
+                EXIT_OK.to_owned(),
+            ]),
+            lines(&[final_line("fork answered"), EXIT_OK.to_owned()]),
+        ],
+    )
+    .with_steer_advert(SteerAdvert {
+        main: Some(SteerClass::Injected),
+        native: None,
+    });
+    let r = rig(&[&alpha], false).await;
+    let parent = r
+        .ctx
+        .create_session(two_engine_spec("start the task", "alpha"))
+        .await
+        .unwrap();
+    let parent_sid = parent.id().to_owned();
+    wait_state(&r.store, &parent_sid, SessionState::Running).await;
+    let delivery = r
+        .ctx
+        .manager()
+        .steer(&parent_sid, None, "steer toward tests")
+        .await
+        .unwrap();
+    assert_eq!(delivery, Delivery::Injected);
+    wait_until(&r.store, &parent_sid, |events| completions(events) == 1).await;
+    wait_anchors(&r.store, &parent_sid, 1).await;
+
+    let fork = r.ctx.fork_session(fork_spec(&parent_sid)).await.unwrap();
+    assert_eq!(fork.mechanism, ForkMechanism::Carry);
+    fork.session.send("what did we do").await.unwrap();
+    let sid = fork.session.id().to_owned();
+    wait_until(&r.store, &sid, |events| completions(events) == 1).await;
+
+    // The boundary turn consumed the injection mid-flight, so the text
+    // is inherited conversation and renders inside the replay.
+    let a = alpha.specs();
+    assert_eq!(a.len(), 2);
+    let (replay, rest) = a[1].prompt.split_once(REPLAY_END).unwrap();
+    assert!(replay.contains("start the task"), "got {replay}");
+    assert!(replay.contains("steer toward tests"), "got {replay}");
+    assert!(!replay.contains("what did we do"), "got {replay}");
+    assert!(rest.ends_with("what did we do"), "got {rest}");
+}
+
+#[tokio::test]
+async fn a_queued_input_before_the_boundary_stays_out_of_the_fork_replay() {
+    // No injected advertisement: a mid-turn steer degrades to the send
+    // queue, so its input sits before the boundary yet awaits the next
+    // turn - the parent's model never saw it.
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[
+            lines(&[
+                session_line("alpha-p1"),
+                sleep_line(3000),
+                text_line("parent groundwork"),
+                final_line("phase one"),
+                EXIT_OK.to_owned(),
+            ]),
+            lines(&[
+                text_line("second phase work"),
+                final_line("phase two"),
+                EXIT_OK.to_owned(),
+            ]),
+            lines(&[final_line("fork answered"), EXIT_OK.to_owned()]),
+        ],
+    );
+    let r = rig(&[&alpha], false).await;
+    let parent = r
+        .ctx
+        .create_session(two_engine_spec("start the task", "alpha"))
+        .await
+        .unwrap();
+    let parent_sid = parent.id().to_owned();
+    wait_state(&r.store, &parent_sid, SessionState::Running).await;
+    let delivery = r
+        .ctx
+        .manager()
+        .steer(&parent_sid, None, "queued midway")
+        .await
+        .unwrap();
+    assert_eq!(delivery, Delivery::Queued);
+    // The queued text drains straight into the second turn, so the
+    // session completes once, after both turns.
+    wait_until(&r.store, &parent_sid, |events| completions(events) == 1).await;
+    let anchors = wait_anchors(&r.store, &parent_sid, 2).await;
+
+    let fork = r
+        .ctx
+        .fork_session(ForkSpec {
+            seq: Some(anchors[0].seq),
+            ..fork_spec(&parent_sid)
+        })
+        .await
+        .unwrap();
+    fork.session.send("what happened").await.unwrap();
+    let sid = fork.session.id().to_owned();
+    wait_until(&r.store, &sid, |events| completions(events) == 1).await;
+
+    let a = alpha.specs();
+    assert_eq!(a.len(), 3);
+    let (replay, rest) = a[2].prompt.split_once(REPLAY_END).unwrap();
+    assert!(replay.contains("start the task"), "got {replay}");
+    assert!(replay.contains("parent groundwork"), "got {replay}");
+    assert!(!replay.contains("queued midway"), "got {replay}");
+    assert!(!replay.contains("second phase work"), "got {replay}");
+    assert!(rest.ends_with("what happened"), "got {rest}");
+}
+
+#[tokio::test]
+async fn the_forks_own_unconsumed_send_stays_out_of_its_full_replay() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[
+            lines(&[
+                session_line("alpha-p1"),
+                text_line("parent groundwork"),
+                final_line("phase one"),
+                EXIT_OK.to_owned(),
+            ]),
+            lines(&[
+                session_line("alpha-f1"),
+                final_line("phase two"),
+                EXIT_OK.to_owned(),
+            ]),
+            // The resume consuming the second send: a steer queues
+            // during its sleep, then the engine loses the session.
+            lines(&[
+                sleep_line(3000),
+                r#"{"lost_session":true}"#.to_owned(),
+                "#exit 1".to_owned(),
+            ]),
+            // The retry, fresh, replaying snapshot plus own history.
+            lines(&[
+                session_line("alpha-f2"),
+                final_line("recovered"),
+                EXIT_OK.to_owned(),
+            ]),
+            lines(&[final_line("drained"), EXIT_OK.to_owned()]),
+        ],
+    );
+    let r = rig(&[&alpha], false).await;
+    let parent = completed_parent(&r, "alpha").await;
+
+    let fork = r.ctx.fork_session(fork_spec(&parent)).await.unwrap();
+    let sid = fork.session.id().to_owned();
+    fork.session.send("go").await.unwrap();
+    wait_until(&r.store, &sid, |events| completions(events) == 1).await;
+    fork.session.send("keep going").await.unwrap();
+    wait_until(&r.store, &sid, |events| {
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::TurnStarted(_)))
+            .count()
+            == 2
+    })
+    .await;
+    let delivery = r
+        .ctx
+        .manager()
+        .steer(&sid, None, "parting note")
+        .await
+        .unwrap();
+    assert_eq!(delivery, Delivery::Queued);
+    wait_until(&r.store, &sid, |events| completions(events) == 2).await;
+
+    // The retry's replay renders the consumed send but not the note
+    // still awaiting a turn: the drop covers the fork's own slice.
+    let a = alpha.specs();
+    let retry = &a[3];
+    assert_eq!(retry.engine_session, None, "the retry starts fresh");
+    let (replay, _) = retry.prompt.split_once(REPLAY_END).unwrap();
+    assert!(replay.contains("parent groundwork"), "got {replay}");
+    assert!(replay.contains("keep going"), "got {replay}");
+    assert!(!replay.contains("parting note"), "got {replay}");
 }
 
 #[tokio::test]

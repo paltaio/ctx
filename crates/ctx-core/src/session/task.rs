@@ -1059,17 +1059,29 @@ fn attribute(event: Event, agent: &str) -> Event {
 /// Removes the agent's queued-but-unconsumed `agent.input` events from a
 /// carry render slice: an input with no later `turn.started` of the
 /// agent is exactly what the boundary turn is draining into its prompt,
-/// delivered after the replay rather than inside it.
+/// delivered after the replay rather than inside it. An injected
+/// steer's input also sits past the last turn start - the running turn
+/// consumed it mid-flight - so its `agent.steered` accept record keeps
+/// it in the render.
 fn drop_unconsumed_inputs(events: &mut Vec<Event>, agent: &str) {
     let consumed_until = events
         .iter()
         .rposition(|e| matches!(e, Event::TurnStarted(t) if t.agent_id == agent));
+    let dropped: Vec<bool> = events
+        .iter()
+        .enumerate()
+        .map(|(index, event)| {
+            matches!(event, Event::AgentInput(input)
+                if input.agent_id == agent
+                    && consumed_until.is_none_or(|last| index > last)
+                    && !fork::injected_steer(events[..index].iter().rev(), agent, &input.text))
+        })
+        .collect();
     let mut index = 0usize;
-    events.retain(|e| {
-        let unconsumed = matches!(e, Event::AgentInput(input) if input.agent_id == agent)
-            && consumed_until.is_none_or(|last| index > last);
+    events.retain(|_| {
+        let keep = !dropped[index];
         index += 1;
-        !unconsumed
+        keep
     });
 }
 
@@ -5523,6 +5535,12 @@ impl SessionTask {
             .iter()
             .filter_map(|f| Event::decode(&f.r#type, &f.data).ok())
             .collect();
+        // The queue's undrained messages are this very turn's input,
+        // delivered after the replay rather than inside it; their
+        // agent.input events leave the render slice. The drop covers
+        // this session's own slice only: a fork-prefix snapshot's tail
+        // was resolved when the snapshot was written.
+        drop_unconsumed_inputs(&mut events, id);
         if fork_root && framing == CarryFraming::Replay {
             // A full replay of the fork root opens with the inherited
             // history; the fork's own log follows it.
@@ -5542,10 +5560,6 @@ impl SessionTask {
                 }
             }
         }
-        // The queue's undrained messages are this very turn's input,
-        // delivered after the replay rather than inside it; their
-        // agent.input events leave the render slice.
-        drop_unconsumed_inputs(&mut events, id);
         if framing == CarryFraming::Bridge && !carry_content(&events, id) {
             // The read observed everything past the mark and found no
             // content, and nothing renderable can have landed since -

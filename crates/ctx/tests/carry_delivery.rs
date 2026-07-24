@@ -15,11 +15,13 @@
 
 use std::collections::BTreeMap;
 
+use ctx::engine::{SteerAdvert, SteerClass};
 use ctx::harness::HarnessConfig;
 use ctx::session::ManagerConfig;
 use ctx::store::{AgentMeta, SessionMeta, Store};
 use ctx::wire::{
-    AgentCarry, AgentInput, AgentText, CarryElision, Event, Policies, SessionState, TurnStarted,
+    AgentCarry, AgentInput, AgentText, CarryElision, Delivery, Event, Policies, SessionState,
+    TurnStarted,
 };
 
 #[path = "common/events.rs"]
@@ -30,8 +32,8 @@ mod common_fake;
 use common_events::completions;
 use common_fake::{
     ALPHA_WINDOW, BETA_WINDOW, EXIT_OK, Rig, ScriptEngine, counting_two_engine_rig, decode,
-    final_line, lines, session_line, text_line, two_engine_rig, two_engine_spec, wait_state,
-    wait_until,
+    final_line, lines, session_line, sleep_line, text_line, two_engine_rig, two_engine_spec,
+    wait_state, wait_until,
 };
 
 /// Script lines emitting a bash `tool.started` and its `tool.finished`;
@@ -529,6 +531,71 @@ async fn a_first_switch_to_a_new_engine_starts_fresh_with_a_full_replay() {
     assert!(carried[0].tokens > 0 && carried[0].tokens <= carried[0].budget);
     assert_eq!(carried[0].elision, CarryElision::default());
     assert_carry_precedes_turn_started(&events);
+}
+
+#[tokio::test]
+async fn an_injected_steer_renders_in_the_switch_replay() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[lines(&[
+            session_line("alpha-s1"),
+            sleep_line(3000),
+            text_line("alpha history text"),
+            final_line("phase one"),
+            EXIT_OK.to_owned(),
+        ])],
+    )
+    .with_steer_advert(SteerAdvert {
+        main: Some(SteerClass::Injected),
+        native: None,
+    });
+    let beta = ScriptEngine::configured_windowed("beta", BETA_WINDOW, &[lines(&[EXIT_OK])]);
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("map the codebase", "beta"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+    let delivery = rig
+        .manager
+        .steer(&sid, None, "focus the map on auth")
+        .await
+        .unwrap();
+    assert_eq!(delivery, Delivery::Injected);
+    wait_until(&rig.store, &sid, |events| completions(events) == 1).await;
+
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "rewrite in rust",
+            Some("fake-2"),
+            None,
+            Some("beta"),
+            true,
+        )
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+
+    // The injected input sits past its consuming turn's start in the
+    // log, yet the running turn saw it: the replay renders it while the
+    // switch's own send still rides after the markers.
+    let b = beta.specs();
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0].engine_session, None);
+    let (replay, rest) = b[0].prompt.split_once(REPLAY_END).unwrap();
+    assert!(replay.contains("map the codebase"), "got {replay}");
+    assert!(replay.contains("focus the map on auth"), "got {replay}");
+    assert!(!replay.contains("rewrite in rust"), "got {replay}");
+    assert!(rest.ends_with("rewrite in rust"), "got {rest}");
 }
 
 #[tokio::test]
