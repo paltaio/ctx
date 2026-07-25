@@ -32,12 +32,12 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
 use ctx_engine::{
-    AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, IoStep,
-    LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink,
-    ModelInfo, NativeEnd, NativeOp, Profile, ProfileAuth, Sandbox, SessionFile, SteerAdvert,
-    SteerClass, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo, degraded, failed,
-    line_echoes_value, now_unix_ms, oauth_status, proxy_env, read_credentials_json,
-    remove_credentials_file, run_login_scaffold, unsupported, uuid_v4,
+    AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, ForkPrefix, HealthReport,
+    IoStep, LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail,
+    LoginSink, ModelInfo, NativeEnd, NativeOp, Profile, ProfileAuth, Sandbox, SessionFile,
+    SteerAdvert, SteerClass, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
+    degraded, failed, line_echoes_value, now_unix_ms, oauth_status, proxy_env,
+    read_credentials_json, remove_credentials_file, run_login_scaffold, unsupported, uuid_v4,
 };
 use ctx_sandbox::{ExecHandle, SandboxError, SandboxId, hostwrite};
 use ctx_wire::kits::{McpServer, McpTransport, ResolvedKit};
@@ -98,6 +98,47 @@ const MODELS_MAX_PAGES: usize = 16;
 /// Codex rejects a single input over this many characters, regardless
 /// of its token count.
 const INPUT_CHAR_CAP: u64 = 1_048_576;
+
+/// The rollout root under the session's engine-state dir: codex's
+/// `sessions/` date tree, one JSONL rollout per thread.
+const ROLLOUT_ROOT: &str = "sessions";
+
+/// How many directory levels the rollout scan descends below the root:
+/// rollouts sit at `YYYY/MM/DD/`, and nothing codex writes nests deeper.
+const ROLLOUT_TREE_DEPTH: usize = 3;
+
+/// The rollout filename tail naming a thread. The full name is
+/// `rollout-<timestamp>-<thread-id>.jsonl`, and the timestamp is the
+/// thread's creation time - not derivable from the id, which is why
+/// resolution scans for this tail instead of composing a path.
+fn rollout_suffix(native_id: &str) -> String {
+    format!("-{native_id}.jsonl")
+}
+
+/// Collects every rollout under `dir` whose filename names the thread,
+/// as paths relative to the engine-state dir, descending at most
+/// `depth` directory levels. Unreadable directories contribute nothing.
+fn collect_rollouts(dir: &Path, rel: &Path, suffix: &str, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            if depth > 0 {
+                collect_rollouts(&entry.path(), &rel.join(name), suffix, depth - 1, out);
+            }
+        } else if kind.is_file() && name.starts_with("rollout-") && name.ends_with(suffix) {
+            out.push(rel.join(name));
+        }
+    }
+}
 
 /// The codex engine adapter.
 #[derive(Debug, Clone, Default)]
@@ -283,6 +324,31 @@ impl Engine for CodexEngine {
 
     fn kit_skills_dir(&self, _kit_name: &str) -> Option<String> {
         Some("skills".to_owned())
+    }
+
+    /// Resolution scans the date tree for the thread's filename tail.
+    /// When several rollouts name the same thread the greatest relative
+    /// path wins - the zero-padded date components and the timestamp
+    /// prefix make lexicographic order chronological, so the pick is
+    /// the newest rollout, deterministically.
+    fn fork_transcript(&self, state_dir: &Path, native_id: &str) -> Option<PathBuf> {
+        let suffix = rollout_suffix(native_id);
+        let mut matches = Vec::new();
+        collect_rollouts(
+            &state_dir.join(ROLLOUT_ROOT),
+            Path::new(ROLLOUT_ROOT),
+            &suffix,
+            ROLLOUT_TREE_DEPTH,
+            &mut matches,
+        );
+        matches.into_iter().max()
+    }
+
+    /// Plants the rollout alone, at its preserved date-tree path and
+    /// filename: codex resumes a thread from the filesystem, so the
+    /// fork's empty sqlite state needs no rows.
+    fn plant_fork(&self, prefix: &ForkPrefix, dst_state_dir: &Path) -> Result<String, EngineError> {
+        crate::plant::plant_prefix(prefix, dst_state_dir)
     }
 
     fn reserved_env_keys(&self) -> Vec<String> {
@@ -2756,4 +2822,82 @@ fn strip_ansi(line: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const THREAD_ID: &str = "0d9a2088-7e19-4bb3-a735-6e35a0deb7cd";
+
+    fn rollout_rel(date: &str, ts: &str, id: &str) -> PathBuf {
+        Path::new(ROLLOUT_ROOT)
+            .join(date)
+            .join(format!("rollout-{ts}-{id}.jsonl"))
+    }
+
+    fn write_rollout(dir: &Path, rel: &Path) {
+        std::fs::create_dir_all(dir.join(rel.parent().expect("date tree"))).expect("date tree");
+        std::fs::write(dir.join(rel), b"{}\n").expect("rollout");
+    }
+
+    #[test]
+    fn fork_transcript_resolves_the_rollout_only_when_one_names_the_thread() {
+        let engine = CodexEngine::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(engine.fork_transcript(dir.path(), THREAD_ID), None);
+
+        let other = rollout_rel(
+            "2026/07/24",
+            "2026-07-24T08-00-00-000",
+            "9c1b4a77-0000-4000-8000-000000000000",
+        );
+        write_rollout(dir.path(), &other);
+        assert_eq!(engine.fork_transcript(dir.path(), THREAD_ID), None);
+
+        let rel = rollout_rel("2026/07/24", "2026-07-24T09-15-00-000", THREAD_ID);
+        write_rollout(dir.path(), &rel);
+        assert_eq!(engine.fork_transcript(dir.path(), THREAD_ID), Some(rel));
+    }
+
+    #[test]
+    fn several_rollouts_naming_one_thread_resolve_to_the_newest_path() {
+        let engine = CodexEngine::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let older = rollout_rel("2026/07/23", "2026-07-23T22-40-00-000", THREAD_ID);
+        let newer = rollout_rel("2026/07/24", "2026-07-24T09-15-00-000", THREAD_ID);
+        write_rollout(dir.path(), &older);
+        write_rollout(dir.path(), &newer);
+        assert_eq!(engine.fork_transcript(dir.path(), THREAD_ID), Some(newer));
+    }
+
+    #[test]
+    fn plant_fork_lands_the_prefix_at_the_same_relative_path_preserving_the_id() {
+        let engine = CodexEngine::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rel = rollout_rel("2026/07/24", "2026-07-24T09-15-00-000", THREAD_ID);
+        let prefix = ForkPrefix {
+            native_id: THREAD_ID.to_owned(),
+            path: rel.clone(),
+            bytes: b"{\"type\":\"session_meta\"}\n".to_vec(),
+        };
+        let planted = engine.plant_fork(&prefix, dir.path()).expect("plant");
+        assert_eq!(planted, THREAD_ID);
+        let path = dir.path().join(&rel);
+        assert_eq!(std::fs::read(&path).expect("planted file"), prefix.bytes);
+        assert_eq!(
+            engine.fork_transcript(dir.path(), THREAD_ID),
+            Some(rel),
+            "the planted rollout resolves under the destination dir"
+        );
+        let stray: Vec<_> = std::fs::read_dir(path.parent().expect("parent"))
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(
+            stray.len(),
+            1,
+            "no temp file survives the rename: {stray:?}"
+        );
+    }
 }

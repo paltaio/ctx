@@ -1,9 +1,10 @@
-//! Live native-fork test, ignored by default: a two-turn claude parent
-//! forks at its newest boundary, the fork reports the native mechanism,
-//! and its first turn resumes the planted transcript carry-free -
-//! recalling prefix-only content without any replay delivery.
+//! Live native-fork tests, ignored by default: a two-turn parent forks
+//! at its newest boundary, the fork reports the native mechanism, and
+//! its first turn resumes the planted transcript carry-free - recalling
+//! prefix-only content without any replay delivery. One test per
+//! engine with a native path: claude and codex.
 //!
-//! Run explicitly (needs a logged-in host claude and the sandbox image
+//! Run explicitly (needs a logged-in host engine and the sandbox image
 //! build context):
 //! `cargo test -p ctx --test fork_native_live -- --ignored --test-threads 1`
 //!
@@ -29,7 +30,7 @@ use ctx::config::{Config, SandboxConfig};
 use ctx::sandbox::{DockerDriver, SandboxDriver, SandboxId};
 use ctx::store::{ForkAnchor, FsStore, Store};
 use ctx::wire::{Event, ForkMechanism, ForkWorkspace};
-use ctx::{Ctx, ForkSpec, SessionSpec};
+use ctx::{Ctx, ForkSpec, Session, SessionSpec};
 use futures_util::FutureExt;
 
 #[path = "common/credentials.rs"]
@@ -61,6 +62,10 @@ use common_live::{LiveEngine, build_test_image, seed_state, wait_until};
 const STAGE_WAIT: Duration = Duration::from_mins(5);
 
 const MODEL: &str = "haiku";
+
+const CODEX_MODEL: &str = "gpt-5.4-mini";
+
+const CODEX_EFFORT: &str = "low";
 
 const REPLAY_BEGIN: &str = "=== begin inherited context ===";
 
@@ -95,6 +100,17 @@ fn claude_spec(prompt: &str) -> SessionSpec {
     }
 }
 
+fn codex_spec(prompt: &str) -> SessionSpec {
+    SessionSpec {
+        engine: "codex".to_owned(),
+        model: Some(CODEX_MODEL.to_owned()),
+        effort: Some(CODEX_EFFORT.to_owned()),
+        prompt: prompt.to_owned(),
+        profiles: BTreeMap::from([("codex".to_owned(), "default".to_owned())]),
+        ..SessionSpec::default()
+    }
+}
+
 /// The root agent's stored native session id for an engine, straight
 /// from the persisted meta projection.
 fn root_engine_session(store: &FsStore, sid: &str, engine: &str) -> String {
@@ -121,6 +137,22 @@ async fn wait_native_anchor(store: &FsStore, sid: &str, n: usize) -> Vec<ForkAnc
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+/// Runs the seeded parent's interim turn and returns its anchors once
+/// two turns settled and the newest carries the native extension.
+async fn settle_two_turns(
+    ctx: &Ctx,
+    reads: &FsStore,
+    parent: &Session,
+    bound: &Mutex<Vec<SandboxId>>,
+) -> Vec<ForkAnchor> {
+    let sid = parent.id().to_owned();
+    track_binding(ctx, &sid, bound).await;
+    wait_until(reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
+    parent.send(INTERIM_PROMPT).await.unwrap();
+    wait_until(reads, &sid, STAGE_WAIT, |events| completions(events) >= 2).await;
+    wait_native_anchor(reads, &sid, 2).await
 }
 
 /// Waits for a session's sandbox binding and records it for cleanup.
@@ -188,17 +220,7 @@ async fn a_native_fork_resumes_the_planted_transcript_carry_free() {
     let bound: Mutex<Vec<SandboxId>> = Mutex::new(Vec::new());
 
     let outcome = AssertUnwindSafe(async {
-        track_binding(&ctx, &parent_sid, &bound).await;
-        wait_until(&reads, &parent_sid, STAGE_WAIT, |events| {
-            completions(events) >= 1
-        })
-        .await;
-        parent.send(INTERIM_PROMPT).await.unwrap();
-        wait_until(&reads, &parent_sid, STAGE_WAIT, |events| {
-            completions(events) >= 2
-        })
-        .await;
-        let anchors = wait_native_anchor(&reads, &parent_sid, 2).await;
+        let anchors = settle_two_turns(&ctx, &reads, &parent, &bound).await;
         let native_id = root_engine_session(&reads, &parent_sid, "claude");
         eprintln!(
             "parent settled two turns; native anchor at seq {}",
@@ -266,6 +288,123 @@ async fn a_native_fork_resumes_the_planted_transcript_carry_free() {
             "the fork recalls the parent's codeword: {answer:?}"
         );
         eprintln!("fork recalled the codeword over the resumed conversation");
+    })
+    .catch_unwind()
+    .await;
+
+    destroy_bound_sandboxes(&bound).await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// The codex arm: the anchored rollout path is a settle-time scan of
+/// the date tree, the plant preserves the path and thread id with no
+/// sqlite rows, and the fork's first turn resumes and appends the
+/// planted rollout in the sandbox - carry-free, recalling prefix-only
+/// content.
+#[tokio::test]
+#[ignore = "requires the local docker daemon plus codex credentials"]
+async fn a_native_codex_fork_resumes_the_planted_rollout_carry_free() {
+    build_test_image().await;
+    let (state, _profile) = seed_state(&LiveEngine::codex()).await;
+    let state_dir = state.path().to_owned();
+    let reads = FsStore::open(&state_dir).unwrap();
+
+    let ctx = Ctx::builder()
+        .config(test_config(&state_dir))
+        .build()
+        .await
+        .unwrap();
+    let parent = ctx.create_session(codex_spec(FACT_PROMPT)).await.unwrap();
+    let parent_sid = parent.id().to_owned();
+    eprintln!("live codex fork parent {parent_sid} created");
+
+    let bound: Mutex<Vec<SandboxId>> = Mutex::new(Vec::new());
+
+    let outcome = AssertUnwindSafe(async {
+        let anchors = settle_two_turns(&ctx, &reads, &parent, &bound).await;
+        let native_id = root_engine_session(&reads, &parent_sid, "codex");
+        let rel = anchors[1]
+            .path
+            .clone()
+            .expect("the native anchor names the rollout");
+        assert!(
+            rel.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(&format!("-{native_id}.jsonl"))),
+            "the anchored rollout names the thread: {rel:?}"
+        );
+        eprintln!(
+            "parent settled two turns; native anchor at seq {} over {}",
+            anchors[1].seq,
+            rel.display()
+        );
+
+        let fork = ctx
+            .fork_session(ForkSpec {
+                session: parent_sid.clone(),
+                seq: None,
+                workspace: ForkWorkspace::Fresh,
+                engine: None,
+                model: None,
+                effort: Some(CODEX_EFFORT.to_owned()),
+                profiles: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(fork.mechanism, ForkMechanism::Native);
+        assert_eq!(fork.seq, anchors[1].seq);
+        let fork_sid = fork.session.id().to_owned();
+        eprintln!("fork {fork_sid} provisioned native");
+
+        // The planted rollout preserves the date-tree path and filename
+        // under the fork's state.
+        let planted = state_dir
+            .join("sessions")
+            .join(&fork_sid)
+            .join("engine")
+            .join("codex")
+            .join(&rel);
+        assert!(planted.is_file(), "no planted rollout at {planted:?}");
+        let planted_len = fs::metadata(&planted).unwrap().len();
+
+        fork.session.send(RECALL_PROMPT).await.unwrap();
+        track_binding(&ctx, &fork_sid, &bound).await;
+        let events = wait_until(&reads, &fork_sid, STAGE_WAIT, |events| {
+            completions(events) >= 1
+        })
+        .await;
+
+        // Carry-free: no delivery record, and the resumed rollout holds
+        // no replay framing.
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::AgentCarry(_))),
+            "a native fork's first turn delivers no carry"
+        );
+        let transcript = fs::read_to_string(&planted).unwrap();
+        assert!(
+            !transcript.contains(REPLAY_BEGIN),
+            "the resumed conversation never received a replay"
+        );
+        // The sandboxed engine read and appended the planted rollout,
+        // kept the preserved thread, and recalled content that exists
+        // nowhere in the fork but the copied conversation.
+        assert!(
+            fs::metadata(&planted).unwrap().len() > planted_len,
+            "the fork's turn appended to the planted rollout"
+        );
+        assert_eq!(
+            root_engine_session(&reads, &fork_sid, "codex"),
+            native_id,
+            "the first fork turn resumed the preserved thread"
+        );
+        let answer = last_result_text(&events);
+        assert!(
+            answer.contains(CODEWORD),
+            "the fork recalls the parent's codeword: {answer:?}"
+        );
+        eprintln!("fork recalled the codeword over the resumed rollout");
     })
     .catch_unwind()
     .await;
