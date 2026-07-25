@@ -1,0 +1,346 @@
+//! Native truncate-copy fork staging over the fake engine: an
+//! unoverridden fork at a native-extended boundary plants the verified
+//! transcript prefix and resumes it carry-free on its first turn, a
+//! transcript that diverged from the anchored digest degrades to the
+//! carry replay with a warn on the fork's opening, and an effective
+//! engine or model override rides carry without touching the native
+//! path.
+
+#![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ctx::config::Config;
+use ctx::engine::Engine;
+use ctx::sandbox::SandboxDriver;
+use ctx::store::{ForkAnchor, FsStore, Store};
+use ctx::wire::{Event, ForkMechanism, ForkWorkspace, Log, SessionLineage};
+use ctx::{Ctx, ForkSpec};
+use tempfile::TempDir;
+
+#[path = "common/driver.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_driver;
+#[path = "common/events.rs"]
+mod common_events;
+#[path = "common/fake.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_fake;
+
+use common_driver::FakeDriver;
+use common_events::completions;
+use common_fake::{
+    EXIT_OK, ScriptEngine, create_spec, final_line, lines, session_line, wait_until,
+};
+
+const REPLAY_BEGIN: &str = "=== begin inherited context ===";
+
+/// The transcript bytes armed as the parent's native prefix.
+const PREFIX: &[u8] = b"{\"input\":\"start the task\"}\n{\"text\":\"phase one\"}\n";
+
+struct ForkRig {
+    ctx: Ctx,
+    store: FsStore,
+    state_dir: PathBuf,
+    _dir: TempDir,
+}
+
+async fn rig(engine: &Arc<ScriptEngine>) -> ForkRig {
+    let dir = TempDir::new().unwrap();
+    let state_dir = dir.path().to_owned();
+    let ctx = Ctx::builder()
+        .config(Config {
+            state_dir: state_dir.clone(),
+            ..Config::default()
+        })
+        .driver(Arc::new(FakeDriver::new()) as Arc<dyn SandboxDriver>)
+        .engine(Arc::clone(engine) as Arc<dyn Engine>)
+        .build()
+        .await
+        .unwrap();
+    let store = FsStore::open(&state_dir).unwrap();
+    ForkRig {
+        ctx,
+        store,
+        state_dir,
+        _dir: dir,
+    }
+}
+
+fn fork_spec(session: &str) -> ForkSpec {
+    ForkSpec {
+        session: session.to_owned(),
+        seq: None,
+        workspace: ForkWorkspace::Fresh,
+        engine: None,
+        model: None,
+        effort: None,
+        profiles: BTreeMap::new(),
+    }
+}
+
+fn sha256_hex(content: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, content);
+    let mut hex = String::with_capacity(64);
+    for b in digest.as_ref() {
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Polls the meta projection until the root agent's newest anchor
+/// carries the native extension, returning the anchors.
+async fn wait_native_anchor(store: &FsStore, sid: &str, n: usize) -> Vec<ForkAnchor> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let anchors = store.read_meta(sid).unwrap().agents["a1"].anchors.clone();
+        if anchors.len() >= n && anchors.last().unwrap().native_session.is_some() {
+            return anchors;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for a native anchor; got {anchors:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A completed two-turn parent whose newest boundary carries the native
+/// extension over [`PREFIX`]: the transcript is written between the
+/// turns, so the second settle resolves and digests it.
+async fn native_parent(r: &ForkRig) -> (String, Vec<ForkAnchor>) {
+    let parent = r
+        .ctx
+        .create_session(create_spec("start the task"))
+        .await
+        .unwrap();
+    let sid = parent.id().to_owned();
+    wait_until(&r.store, &sid, |events| completions(events) == 1).await;
+    let dir = r
+        .store
+        .engine_state_dir(&sid, "fake")
+        .unwrap()
+        .join("transcripts");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("es1.jsonl"), PREFIX).unwrap();
+    parent.send("again").await.unwrap();
+    wait_until(&r.store, &sid, |events| completions(events) == 2).await;
+    let anchors = wait_native_anchor(&r.store, &sid, 2).await;
+    (sid, anchors)
+}
+
+/// One clean fake turn on engine session `es1`.
+fn turn(text: &str) -> String {
+    lines(&[session_line("es1"), final_line(text), EXIT_OK.to_owned()])
+}
+
+fn lineage(events: &[Event]) -> SessionLineage {
+    events
+        .iter()
+        .find_map(|e| match e {
+            Event::SessionLineage(l) => Some(l.clone()),
+            _ => None,
+        })
+        .expect("a fork's log opens with session.lineage")
+}
+
+fn parent_transcript(r: &ForkRig, sid: &str) -> PathBuf {
+    r.state_dir
+        .join("sessions")
+        .join(sid)
+        .join("engine")
+        .join("fake")
+        .join("transcripts")
+        .join("es1.jsonl")
+}
+
+#[tokio::test]
+async fn a_native_fork_plants_the_prefix_and_stamps_its_first_anchor_with_the_extension() {
+    let engine = ScriptEngine::new(&[turn("one"), turn("two")]);
+    let r = rig(&engine).await;
+    let (parent, anchors) = native_parent(&r).await;
+    std::fs::write(
+        r.state_dir
+            .join("sessions")
+            .join(&parent)
+            .join("workspace")
+            .join("kept.txt"),
+        "kept",
+    )
+    .unwrap();
+
+    let fork = r
+        .ctx
+        .fork_session(ForkSpec {
+            workspace: ForkWorkspace::Copy,
+            ..fork_spec(&parent)
+        })
+        .await
+        .unwrap();
+    assert_eq!(fork.mechanism, ForkMechanism::Native);
+    assert_eq!(fork.seq, anchors[1].seq);
+    let sid = fork.session.id().to_owned();
+
+    // The verified prefix landed at the same relative path under the
+    // fork's engine-state dir.
+    let planted = parent_transcript(&r, &sid);
+    assert_eq!(std::fs::read(&planted).unwrap(), PREFIX);
+
+    // The lineage event records the native mechanism, and no warn rides
+    // the opening.
+    let events = common_fake::decode(&r.store.events_after(&sid, 0).unwrap());
+    assert_eq!(lineage(&events).mechanism, ForkMechanism::Native);
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Log(_))),
+        "a clean native staging logs nothing: {events:#?}"
+    );
+
+    // The root row resumes the preserved id, and its first anchor
+    // carries the planted transcript's extension at the lineage seq.
+    let meta = r.store.read_meta(&sid).unwrap();
+    let root = &meta.agents["a1"];
+    assert_eq!(
+        root.engine_sessions.get("fake").map(String::as_str),
+        Some("es1")
+    );
+    let lineage_seq = r.store.events_after(&sid, 0).unwrap()[1].seq;
+    assert_eq!(
+        root.anchors,
+        vec![ForkAnchor {
+            seq: lineage_seq,
+            engine: "fake".to_owned(),
+            model: "fake-1".to_owned(),
+            native_session: Some("es1".to_owned()),
+            path: Some(PathBuf::from("transcripts/es1.jsonl")),
+            bytes: Some(u64::try_from(PREFIX.len()).unwrap()),
+            sha256: Some(sha256_hex(PREFIX)),
+        }]
+    );
+
+    // Under a chown-capable daemon the planted transcript and the
+    // cloned workspace belong to the sandbox uid; a daemon already
+    // running as it leaves ownership as is.
+    if nix::unistd::Uid::effective().is_root() {
+        let ws = r.state_dir.join("sessions").join(&sid).join("workspace");
+        for path in [
+            planted.clone(),
+            planted.parent().unwrap().to_owned(),
+            ws.join("kept.txt"),
+            ws,
+        ] {
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().uid(),
+                1000,
+                "{} is not owned by the sandbox uid",
+                path.display()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_native_forks_first_turn_resumes_carry_free() {
+    let engine = ScriptEngine::new(&[turn("one"), turn("two"), turn("fork answered")]);
+    let r = rig(&engine).await;
+    let (parent, _) = native_parent(&r).await;
+
+    let fork = r.ctx.fork_session(fork_spec(&parent)).await.unwrap();
+    assert_eq!(fork.mechanism, ForkMechanism::Native);
+    fork.session.send("what did we do").await.unwrap();
+    let sid = fork.session.id().to_owned();
+    let events = wait_until(&r.store, &sid, |events| completions(events) == 1).await;
+
+    // The first turn execs the ordinary resume of the planted id, and
+    // the prompt is the send alone: no replay markers, no carry record.
+    let specs = engine.specs();
+    let first = specs.last().unwrap();
+    assert_eq!(first.engine_session.as_deref(), Some("es1"));
+    assert_eq!(first.prompt, "what did we do");
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::AgentCarry(_))),
+        "a native fork's resume carries nothing: {events:#?}"
+    );
+}
+
+#[tokio::test]
+async fn a_diverged_transcript_degrades_to_carry_with_a_warn_on_the_opening() {
+    let engine = ScriptEngine::new(&[turn("one"), turn("two"), turn("fork answered")]);
+    let r = rig(&engine).await;
+    let (parent, _) = native_parent(&r).await;
+    // A length-preserving rewrite: the read comes up whole and only the
+    // digest catches the divergence.
+    std::fs::write(parent_transcript(&r, &parent), vec![b'x'; PREFIX.len()]).unwrap();
+
+    let fork = r.ctx.fork_session(fork_spec(&parent)).await.unwrap();
+    assert_eq!(fork.mechanism, ForkMechanism::Carry);
+    let sid = fork.session.id().to_owned();
+
+    // The response, the lineage record, and the opening warn agree; no
+    // prefix is planted and the root row holds no resumable id.
+    let events = common_fake::decode(&r.store.events_after(&sid, 0).unwrap());
+    assert_eq!(lineage(&events).mechanism, ForkMechanism::Carry);
+    let warned = events.iter().any(|e| {
+        matches!(e, Event::Log(Log { level, message })
+            if level == "warn"
+                && message.contains("does not match the anchored digest")
+                && message.contains("the fork falls back to the carry replay"))
+    });
+    assert!(warned, "expected the divergence warn: {events:#?}");
+    assert!(!parent_transcript(&r, &sid).exists());
+    let meta = r.store.read_meta(&sid).unwrap();
+    let root = &meta.agents["a1"];
+    assert!(root.engine_sessions.is_empty());
+    assert_eq!(root.anchors[0].native_session, None);
+
+    // The first turn rides the carry replay, fresh native session.
+    fork.session.send("what did we do").await.unwrap();
+    wait_until(&r.store, &sid, |events| completions(events) == 1).await;
+    let specs = engine.specs();
+    let first = specs.last().unwrap();
+    assert_eq!(first.engine_session, None);
+    assert!(
+        first.prompt.contains(REPLAY_BEGIN) && first.prompt.contains("start the task"),
+        "got {}",
+        first.prompt
+    );
+}
+
+#[tokio::test]
+async fn an_effective_override_rides_carry_and_naming_the_anchor_binding_stays_native() {
+    let engine = ScriptEngine::new(&[turn("one"), turn("two")]);
+    let r = rig(&engine).await;
+    let (parent, _) = native_parent(&r).await;
+
+    let overridden = r
+        .ctx
+        .fork_session(ForkSpec {
+            model: Some("fake-2".to_owned()),
+            ..fork_spec(&parent)
+        })
+        .await
+        .unwrap();
+    assert_eq!(overridden.mechanism, ForkMechanism::Carry);
+    let sid = overridden.session.id().to_owned();
+    assert!(!parent_transcript(&r, &sid).exists());
+    let meta = r.store.read_meta(&sid).unwrap();
+    assert!(meta.agents["a1"].engine_sessions.is_empty());
+    let events = common_fake::decode(&r.store.events_after(&sid, 0).unwrap());
+    assert_eq!(lineage(&events).mechanism, ForkMechanism::Carry);
+
+    // Naming the anchor's own binding is no override.
+    let named = r
+        .ctx
+        .fork_session(ForkSpec {
+            engine: Some("fake".to_owned()),
+            model: Some("fake-1".to_owned()),
+            ..fork_spec(&parent)
+        })
+        .await
+        .unwrap();
+    assert_eq!(named.mechanism, ForkMechanism::Native);
+}

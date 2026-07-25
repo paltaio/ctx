@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,13 +24,13 @@ use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use ctx_engine::{
-    AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, IoStep,
-    LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink,
-    ModelInfo, NativeEnd, NativeOp, Profile, ProfileAuth, RateLimitSignal, Sandbox, SessionFile,
-    SteerAdvert, SteerClass, SteerFiles, ToolSurface, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
-    TurnUsage, UsageInfo, degraded, failed, line_echoes_value, nonempty, now_unix_ms, oauth_status,
-    proxy_env, read_credentials_json, remove_credentials_file, rfc3339_utc, run_login_scaffold,
-    unsupported, uuid_v4,
+    AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, ForkPrefix, HealthReport,
+    IoStep, LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail,
+    LoginSink, ModelInfo, NativeEnd, NativeOp, Profile, ProfileAuth, RateLimitSignal, Sandbox,
+    SessionFile, SteerAdvert, SteerClass, SteerFiles, ToolSurface, TurnEnd, TurnOutcome,
+    TurnParser, TurnSpec, TurnUsage, UsageInfo, degraded, failed, line_echoes_value, nonempty,
+    now_unix_ms, oauth_status, proxy_env, read_credentials_json, remove_credentials_file,
+    rfc3339_utc, run_login_scaffold, unsupported, uuid_v4,
 };
 use ctx_sandbox::{ExecHandle, SandboxError, SandboxId};
 use ctx_wire::kits::{McpServer, McpTransport, ResolvedKit};
@@ -184,6 +184,12 @@ const USAGE_MIN_SPACING: Duration = Duration::from_millis(750);
 /// the engine's `projects/<cwd-slug>` for the fixed `/workspace` cwd,
 /// reached host-side through the profile's shadow-home symlinks.
 const TRANSCRIPT_ROOT: &str = "projects/-workspace";
+
+/// The main-conversation transcript path for a native session id,
+/// relative to the engine-state dir.
+fn transcript_rel(native_id: &str) -> PathBuf {
+    Path::new(TRANSCRIPT_ROOT).join(format!("{native_id}.jsonl"))
+}
 
 /// The context window for `[1m]` model names.
 const WINDOW_1M: u64 = 1_000_000;
@@ -756,6 +762,18 @@ impl Engine for ClaudeEngine {
 
     fn kit_skills_dir(&self, kit_name: &str) -> Option<String> {
         Some(format!("{PLUGINS_DIR}/{kit_name}/skills"))
+    }
+
+    fn fork_transcript(&self, state_dir: &Path, native_id: &str) -> Option<PathBuf> {
+        let rel = transcript_rel(native_id);
+        state_dir.join(&rel).is_file().then_some(rel)
+    }
+
+    /// Plants the main-conversation transcript alone, under the
+    /// preserved id and filename; resume never reads the sidechain
+    /// subagent transcripts, so they are not copied.
+    fn plant_fork(&self, prefix: &ForkPrefix, dst_state_dir: &Path) -> Result<String, EngineError> {
+        crate::plant::plant_prefix(prefix, dst_state_dir)
     }
 
     fn reserved_env_keys(&self) -> Vec<String> {
@@ -3019,5 +3037,48 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn fork_transcript_resolves_the_project_path_only_when_the_file_exists() {
+        let engine = ClaudeEngine::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = "11111111-2222-3333-4444-555555555555";
+        assert_eq!(engine.fork_transcript(dir.path(), id), None);
+
+        let rel = PathBuf::from(format!("{TRANSCRIPT_ROOT}/{id}.jsonl"));
+        std::fs::create_dir_all(dir.path().join(TRANSCRIPT_ROOT)).expect("transcript root");
+        std::fs::write(dir.path().join(&rel), b"{}\n").expect("transcript");
+        assert_eq!(engine.fork_transcript(dir.path(), id), Some(rel));
+    }
+
+    #[test]
+    fn plant_fork_lands_the_prefix_at_the_same_relative_path_preserving_the_id() {
+        let engine = ClaudeEngine::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = "11111111-2222-3333-4444-555555555555";
+        let prefix = ForkPrefix {
+            native_id: id.to_owned(),
+            path: transcript_rel(id),
+            bytes: b"{\"type\":\"user\"}\n".to_vec(),
+        };
+        let planted = engine.plant_fork(&prefix, dir.path()).expect("plant");
+        assert_eq!(planted, id);
+        let path = dir.path().join(&prefix.path);
+        assert_eq!(std::fs::read(&path).expect("planted file"), prefix.bytes);
+        assert_eq!(
+            engine.fork_transcript(dir.path(), id),
+            Some(prefix.path.clone()),
+            "the planted transcript resolves under the destination dir"
+        );
+        let stray: Vec<_> = std::fs::read_dir(path.parent().expect("parent"))
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(
+            stray.len(),
+            1,
+            "no temp file survives the rename: {stray:?}"
+        );
     }
 }

@@ -4938,16 +4938,10 @@ impl SessionTask {
         let store = Arc::clone(&self.store);
         let sid = self.sid.clone();
         tokio::task::spawn_blocking(move || {
-            use std::fmt::Write as _;
-
             let state_dir = store.engine_state_dir(&sid, &engine_name).ok()?;
             let rel = engine.fork_transcript(&state_dir, &native_id)?;
             let data = std::fs::read(state_dir.join(&rel)).ok()?;
-            let digest = ring::digest::digest(&ring::digest::SHA256, &data);
-            let mut sha256 = String::with_capacity(64);
-            for b in digest.as_ref() {
-                let _ = write!(sha256, "{b:02x}");
-            }
+            let sha256 = fork::sha256_hex(&data);
             Some((rel, u64::try_from(data.len()).unwrap_or(u64::MAX), sha256))
         })
         .await

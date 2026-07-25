@@ -63,7 +63,7 @@ use serde_json::Value;
 use ctx_engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, ForkPrefix, HealthReport,
     LoginCtx, LoginFlow, LoginPromptDetail, ModelInfo, NativeEnd, NativeOp, Profile, Sandbox,
-    TurnOutcome, TurnParser, TurnSpec, UsageInfo, degraded, failed, remove_credentials_file,
+    TurnOutcome, TurnParser, TurnSpec, UsageInfo, degraded, remove_credentials_file,
 };
 use ctx_wire::wire::Event;
 
@@ -113,14 +113,7 @@ pub fn resolve_fork_transcript(state_dir: &Path, native_id: &str) -> Option<Path
 /// path under the destination engine-state dir and preserves the
 /// native id.
 pub fn plant_fork_prefix(prefix: &ForkPrefix, dst_state_dir: &Path) -> Result<String, EngineError> {
-    let path = dst_state_dir.join(&prefix.path);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| failed(format!("cannot create {}: {e}", parent.display())))?;
-    }
-    std::fs::write(&path, &prefix.bytes)
-        .map_err(|e| failed(format!("cannot write {}: {e}", path.display())))?;
-    Ok(prefix.native_id.clone())
+    crate::plant::plant_prefix(prefix, dst_state_dir)
 }
 
 /// A scripted engine adapter; every turn plays the same script.

@@ -5,3 +5,4 @@ pub mod claude;
 pub mod codex;
 #[doc(hidden)]
 pub mod fake;
+mod plant;

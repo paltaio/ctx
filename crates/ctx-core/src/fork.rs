@@ -102,6 +102,46 @@ pub fn resolve(
         })
 }
 
+/// The SHA-256 digest of `data`, lowercase hex.
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let digest = ring::digest::digest(&ring::digest::SHA256, data);
+    let mut hex = String::with_capacity(64);
+    for b in digest.as_ref() {
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Reads the anchored prefix of a native transcript: exactly `bytes`
+/// bytes of the file at `path`, verified against the anchored `sha256`.
+/// The file may have grown past the prefix - appends are the transcript
+/// lifecycle - but the read never observes them.
+///
+/// # Errors
+///
+/// Returns the divergence - an unreadable file, a file shorter than the
+/// anchored prefix, or a digest mismatch - phrased for the fork's warn
+/// log.
+pub(crate) fn verified_prefix(path: &Path, bytes: u64, sha256: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+
+    let file = fs::File::open(path).map_err(|e| format!("could not be read: {e}"))?;
+    let mut data = Vec::new();
+    file.take(bytes)
+        .read_to_end(&mut data)
+        .map_err(|e| format!("could not be read: {e}"))?;
+    let read = u64::try_from(data.len()).unwrap_or(u64::MAX);
+    if read < bytes {
+        return Err(format!("holds {read} bytes, short of the anchored {bytes}"));
+    }
+    if sha256_hex(&data) != sha256 {
+        return Err("does not match the anchored digest".to_owned());
+    }
+    Ok(data)
+}
+
 /// A fork request's effective engine and model overrides against its
 /// resolved boundary: an absent field inherits the boundary's binding,
 /// and a supplied value equal to it reduces to no override. The
@@ -855,6 +895,34 @@ mod tests {
         let switched = reduce_overrides(&anchor, Some("other"), Some("fake-1"));
         assert_eq!(switched.engine.as_deref(), Some("other"));
         assert_eq!(switched.model, None);
+    }
+
+    #[test]
+    fn the_verified_prefix_reads_exactly_the_anchored_bytes_of_a_grown_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let prefix = b"line one\n";
+        fs::write(&path, b"line one\nline two appended later\n").unwrap();
+        let bytes = u64::try_from(prefix.len()).unwrap();
+        let read = verified_prefix(&path, bytes, &sha256_hex(prefix)).unwrap();
+        assert_eq!(read, prefix);
+    }
+
+    #[test]
+    fn a_missing_short_or_rewritten_file_names_its_divergence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let anchored = sha256_hex(b"line one\n");
+        let missing = verified_prefix(&path, 9, &anchored).unwrap_err();
+        assert!(missing.starts_with("could not be read:"), "{missing}");
+
+        fs::write(&path, b"short\n").unwrap();
+        let short = verified_prefix(&path, 9, &anchored).unwrap_err();
+        assert_eq!(short, "holds 6 bytes, short of the anchored 9");
+
+        fs::write(&path, b"rewritten\n").unwrap();
+        let diverged = verified_prefix(&path, 9, &anchored).unwrap_err();
+        assert_eq!(diverged, "does not match the anchored digest");
     }
 
     #[test]

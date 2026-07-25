@@ -947,9 +947,7 @@ impl Ctx {
             .model
             .clone()
             .unwrap_or_else(|| anchor.model.clone());
-        // Native truncate-copy staging is engine-gated; forks ride the
-        // carry renderer.
-        let mechanism = ForkMechanism::Carry;
+        let mechanism = fork::mechanism(&anchor, &overrides);
         let mut profiles = meta.config.profiles.clone();
         profiles.extend(
             spec.profiles
@@ -973,7 +971,7 @@ impl Ctx {
             parent: spec.session.clone(),
             parent_meta: meta,
             parent_frames: frames,
-            boundary: seq,
+            anchor,
             requested_seq: spec.seq,
             engine: engine.clone(),
             model: model.clone(),
@@ -983,7 +981,7 @@ impl Ctx {
             profiles,
             owner,
         };
-        let sid = self.inner.manager.fork_session(seed).await?;
+        let (sid, mechanism) = self.inner.manager.fork_session(seed).await?;
         if let Err(e) = self.serve_sockets(&sid).await {
             // A fork must never leave a partial session behind: tear
             // the task down and remove the staged directory.

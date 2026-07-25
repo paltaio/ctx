@@ -27,7 +27,7 @@ use crate::kits::{self, KitError, ResolvedKit};
 use crate::store::{
     AgentMeta, ForkAnchor, SESSIONS_DIR, SessionMeta, Store, StoreError, WORKSPACE_DIR,
 };
-use ctx_engine::{CORE_RESERVED_ENV_KEYS, Engine, SteerClass, reserved_env_union};
+use ctx_engine::{CORE_RESERVED_ENV_KEYS, Engine, ForkPrefix, SteerClass, reserved_env_union};
 use ctx_image::cache::FetchError;
 use ctx_sandbox::{SandboxError, SandboxRegistry};
 use ctx_wire::egress::{EgressMode, EgressPolicy};
@@ -313,8 +313,9 @@ pub struct ForkSeed {
     pub parent_meta: SessionMeta,
     /// The parent's full event log, the render-prefix snapshot's input.
     pub parent_frames: Vec<EventFrame>,
-    /// The resolved conversation-boundary seq in the parent's log.
-    pub boundary: u64,
+    /// The resolved conversation-boundary anchor in the parent's log,
+    /// the native extension included when the boundary carries one.
+    pub anchor: ForkAnchor,
     /// The fork request's `seq`, when one was given.
     pub requested_seq: Option<u64>,
     /// The engine the fork starts on.
@@ -338,18 +339,20 @@ pub struct ForkSeed {
 /// The blocking half of fork provisioning, run store-side off the
 /// runtime: the fork's opening events, its meta projection with the
 /// first anchor at the `session.lineage` seq, its render-prefix
-/// snapshot, and the workspace clone on `copy`. Everything it writes
-/// lands under the fork's session directory, so a failure is cleaned by
-/// removing that directory.
+/// snapshot, the workspace clone on `copy`, and - on the native
+/// mechanism - the verified transcript prefix planted through the
+/// adapter. Everything it writes lands under the fork's session
+/// directory, so a failure is cleaned by removing that directory.
 struct ForkStaging {
     state_dir: PathBuf,
     sid: String,
     meta: SessionMeta,
+    adapter: Arc<dyn Engine>,
     parent: String,
     parent_is_fork: bool,
     parent_workspace: PathBuf,
     parent_frames: Vec<EventFrame>,
-    boundary: u64,
+    anchor: ForkAnchor,
     requested_seq: Option<u64>,
     effort: Option<String>,
     mechanism: ForkMechanism,
@@ -357,15 +360,81 @@ struct ForkStaging {
 }
 
 impl ForkStaging {
-    fn run(mut self, store: &dyn Store) -> Result<(Vec<EventFrame>, SessionMeta), StoreError> {
-        let degradations = self.stage_files()?;
+    fn run(
+        mut self,
+        store: &dyn Store,
+    ) -> Result<(Vec<EventFrame>, SessionMeta, ForkMechanism), StoreError> {
+        let mut degradations = self.stage_files()?;
+        let native = self.stage_native(store, &mut degradations)?;
         let (frames, anchor_seq) = self.append_opening(store, &degradations)?;
         self.meta.state = SessionState::WaitingInput;
-        self.meta
-            .agents
-            .insert(task::ROOT_AGENT.to_owned(), self.root_row(anchor_seq));
+        let row = self.root_row(anchor_seq, native.as_deref());
+        self.meta.agents.insert(task::ROOT_AGENT.to_owned(), row);
         store.write_meta(&self.sid, &self.meta)?;
-        Ok((frames, self.meta))
+        Ok((frames, self.meta, self.mechanism))
+    }
+
+    /// Stages the native truncate-copy: reads exactly the anchored byte
+    /// count from the parent's transcript, verifies the anchored digest
+    /// over it, and plants the prefix into the fork's engine-state dir
+    /// through the adapter, returning the native id the fork resumes.
+    /// Any failure to produce the verified prefix on the parent's side
+    /// downgrades the mechanism to carry with a degradation message and
+    /// never fails the fork; a failure planting the fork's own side
+    /// errors.
+    fn stage_native(
+        &mut self,
+        store: &dyn Store,
+        degradations: &mut Vec<String>,
+    ) -> Result<Option<String>, StoreError> {
+        if self.mechanism != ForkMechanism::Native {
+            return Ok(None);
+        }
+        let engine = self.meta.config.engine.clone();
+        let prefix = match self.native_prefix(store, &engine) {
+            Ok(prefix) => prefix,
+            Err(divergence) => {
+                degradations.push(format!(
+                    "{divergence}; the fork falls back to the carry replay"
+                ));
+                self.mechanism = ForkMechanism::Carry;
+                return Ok(None);
+            }
+        };
+        let dst = store.engine_state_dir(&self.sid, &engine)?;
+        let planted = self
+            .adapter
+            .plant_fork(&prefix, &dst)
+            .map_err(|e| StoreError::Io {
+                path: dst.join(&prefix.path),
+                source: io::Error::other(e),
+            })?;
+        Ok(Some(planted))
+    }
+
+    /// The verified transcript prefix behind the resolved boundary's
+    /// native extension, read from the parent's engine-state dir; `Err`
+    /// carries the divergence message the fork's opening warn names.
+    fn native_prefix(&self, store: &dyn Store, engine: &str) -> Result<ForkPrefix, String> {
+        let (Some(native_id), Some(rel), Some(bytes), Some(sha256)) = (
+            self.anchor.native_session.as_ref(),
+            self.anchor.path.as_ref(),
+            self.anchor.bytes,
+            self.anchor.sha256.as_ref(),
+        ) else {
+            return Err("the boundary anchor's native extension is incomplete".to_owned());
+        };
+        let src = store
+            .engine_state_dir(&self.parent, engine)
+            .map_err(|e| format!("the parent's engine state is unreachable: {e}"))?
+            .join(rel);
+        let data = fork::verified_prefix(&src, bytes, sha256)
+            .map_err(|divergence| format!("native transcript {} {divergence}", rel.display()))?;
+        Ok(ForkPrefix {
+            native_id: native_id.clone(),
+            path: rel.clone(),
+            bytes: data,
+        })
     }
 
     /// Appends the fork's opening event sequence - with one warn-level
@@ -393,7 +462,7 @@ impl ForkStaging {
             sid,
             &Event::SessionLineage(SessionLineage {
                 parent: self.parent.clone(),
-                seq: self.boundary,
+                seq: self.anchor.seq,
                 requested_seq: self.requested_seq,
                 initiator: ForkInitiator::Operator,
                 mechanism: self.mechanism,
@@ -448,16 +517,36 @@ impl ForkStaging {
     }
 
     /// The fork root's agent row: the effective binding, fresh
-    /// counters, and the fork's first anchor - a boundary-only record,
-    /// so forking the fork before its first own turn resolves to its
-    /// inherited state.
-    fn root_row(&self, anchor_seq: u64) -> AgentMeta {
+    /// counters, and the fork's first anchor at the lineage seq, so
+    /// forking the fork before its first own turn resolves to its
+    /// inherited state. A native fork stores the planted id under
+    /// `engine_sessions`, so its first turn execs the engine's ordinary
+    /// resume, and its first anchor carries the planted transcript's
+    /// native extension; a carry fork's anchor is boundary-only.
+    fn root_row(&self, anchor_seq: u64, native: Option<&str>) -> AgentMeta {
         let engine = self.meta.config.engine.clone();
         let model = self.meta.config.model.clone().unwrap_or_default();
-        AgentMeta {
-            parent_id: None,
+        let mut engine_sessions = BTreeMap::new();
+        let mut anchor = ForkAnchor {
+            seq: anchor_seq,
             engine: engine.clone(),
             model: model.clone(),
+            native_session: None,
+            path: None,
+            bytes: None,
+            sha256: None,
+        };
+        if let Some(id) = native {
+            engine_sessions.insert(engine.clone(), id.to_owned());
+            anchor.native_session = Some(id.to_owned());
+            anchor.path.clone_from(&self.anchor.path);
+            anchor.bytes = self.anchor.bytes;
+            anchor.sha256.clone_from(&self.anchor.sha256);
+        }
+        AgentMeta {
+            parent_id: None,
+            engine,
+            model,
             effort: self.effort.clone(),
             definition: None,
             tools: None,
@@ -465,21 +554,13 @@ impl ForkStaging {
             system_prompt_extra: None,
             depth: 0,
             status: None,
-            engine_sessions: BTreeMap::new(),
+            engine_sessions,
             engine_marks: BTreeMap::new(),
             pending_rebind: None,
             turns_used: 0,
             spent_usd: 0.0,
             native: None,
-            anchors: vec![ForkAnchor {
-                seq: anchor_seq,
-                engine,
-                model,
-                native_session: None,
-                path: None,
-                bytes: None,
-                sha256: None,
-            }],
+            anchors: vec![anchor],
         }
     }
 
@@ -503,7 +584,7 @@ impl ForkStaging {
         if fork::write_prefix_snapshot(
             parent_snapshot.as_deref(),
             &self.parent_frames,
-            self.boundary,
+            self.anchor.seq,
             &snapshot,
         )
         .map_err(|e| io_err(&snapshot, e))?
@@ -859,24 +940,31 @@ impl SessionManager {
     /// Provisions a fork: a new session inheriting the parent's meta
     /// snapshot verbatim, its opening events on a fresh log, its first
     /// fork anchor at the `session.lineage` seq, its render-prefix
-    /// snapshot, and its workspace per the requested mode - then spawns
-    /// its task resting at `waiting_input` with no sandbox. The parent's
-    /// log records one `session.forked` event, appended store-side so it
-    /// lands against idle, suspended, live mid-turn, orphaned, and
-    /// finished parents alike without touching the parent's task or
-    /// sandbox. Cap and budget counters start fresh.
+    /// snapshot, its workspace per the requested mode, and - on the
+    /// native mechanism - the verified transcript prefix planted into
+    /// its engine-state dir - then spawns its task resting at
+    /// `waiting_input` with no sandbox. The parent's log records one
+    /// `session.forked` event, appended store-side so it lands against
+    /// idle, suspended, live mid-turn, orphaned, and finished parents
+    /// alike without touching the parent's task or sandbox. Cap and
+    /// budget counters start fresh. Returns the fork's sid with the
+    /// mechanism it actually took: a native fork whose anchored prefix
+    /// cannot be verified degrades to carry during staging.
     ///
     /// # Errors
     ///
     /// Returns an error when the effective engine is not registered or
     /// host-side staging fails; a staging failure removes the fork's
     /// directory, leaving no partial session behind.
-    pub async fn fork_session(&self, seed: ForkSeed) -> Result<String, SessionError> {
+    pub async fn fork_session(
+        &self,
+        seed: ForkSeed,
+    ) -> Result<(String, ForkMechanism), SessionError> {
         let ForkSeed {
             parent,
             parent_meta,
             parent_frames,
-            boundary,
+            anchor,
             requested_seq,
             engine,
             model,
@@ -886,6 +974,7 @@ impl SessionManager {
             profiles,
             owner,
         } = seed;
+        let boundary = anchor.seq;
         let adapter = self
             .engine(&engine)
             .ok_or_else(|| SessionError::UnknownEngine {
@@ -940,11 +1029,12 @@ impl SessionManager {
                 state_dir,
                 sid: sid.clone(),
                 meta,
+                adapter: Arc::clone(&adapter),
                 parent: parent.clone(),
                 parent_is_fork: parent_meta.lineage.is_some(),
                 parent_workspace,
                 parent_frames,
-                boundary,
+                anchor,
                 requested_seq,
                 effort,
                 mechanism,
@@ -952,7 +1042,7 @@ impl SessionManager {
             };
             run_store(move || staging.run(store.as_ref())).await
         };
-        let (frames, meta) = match staged {
+        let (frames, meta, mechanism) = match staged {
             Ok(staged) => staged,
             Err(e) => {
                 self.remove_staged_fork(&sid).await;
@@ -964,8 +1054,8 @@ impl SessionManager {
         }
         self.spawn_fork_task(&sid, meta, adapter);
         self.record_forked(&parent, &sid, boundary).await;
-        tracing::info!(sid, parent, "session forked");
-        Ok(sid)
+        tracing::info!(sid, parent, ?mechanism, "session forked");
+        Ok((sid, mechanism))
     }
 
     /// Spawns a staged fork's session task from its projected meta, the
