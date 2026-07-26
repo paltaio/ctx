@@ -48,15 +48,22 @@ use ctx_wire::wire::{
 /// The root agent's id; agents are numbered in spawn order.
 pub(super) const ROOT_AGENT: &str = "a1";
 
+/// The prefix marking harness-authored input text, applied once where
+/// the text is composed: queued injections carry it in their queue-time
+/// `agent.input` payload, and the nudge prompts carry it in the composed
+/// prompt on no log row. Operator sends, spawn prompts, and steers are
+/// never prefixed.
+const HARNESS_PREFIX: &str = "[ctx] ";
+
 /// The follow-up a dead engine session is resumed with.
 const CONTINUATION_NUDGE: &str =
-    "Your previous turn ended unexpectedly. Continue the task from where it stopped.";
+    "[ctx] Your previous turn ended unexpectedly. Continue the task from where it stopped.";
 
 /// The follow-up after the context-budget backstop interrupted a turn, in
 /// place of the continuation nudge.
-const HANDOFF_NUDGE: &str = "Your previous turn was interrupted because your context grew past \
-    its budget. Do not continue the task. Commit what is safe, write handoff notes for a \
-    successor, and stop without marking the task complete.";
+const HANDOFF_NUDGE: &str = "[ctx] Your previous turn was interrupted because your context grew \
+    past its budget. Do not continue the task: record where things stand and what remains in \
+    the workspace, then stop without marking the task complete.";
 
 /// The most bytes the host reads back from a steer ack file; a legit ack
 /// is a few bytes, and the file is sandbox-writable.
@@ -90,8 +97,8 @@ fn wait_seconds(reset_unix: Option<i64>) -> u64 {
 
 /// The one turn a schema-bound root agent gets when it ends its final
 /// turn without a valid result.
-const RESULT_NUDGE: &str = "You have not submitted a result. Submit your final answer now by \
-    piping it as JSON through `ctx result` (stdin or --file) so it validates against the \
+const RESULT_NUDGE: &str = "[ctx] You have not submitted a result. Submit your final answer now \
+    by piping it as JSON through `ctx result` (stdin or --file) so it validates against the \
     session's result schema.";
 
 type Reply<T> = oneshot::Sender<Result<T, SessionError>>;
@@ -1660,10 +1667,12 @@ async fn run_turn(job: TurnJob) {
 }
 
 impl SessionTask {
-    /// The session-static prologue: built from the session's configured
-    /// caps and shared inputs, never any agent's remaining counters, so
-    /// the same text serves every agent reading the session-owned files.
-    fn static_prologue(&self) -> String {
+    /// The session-static prologue for one engine: built from the
+    /// session's configured caps and shared inputs, never any agent's
+    /// remaining counters, so the same text serves every agent reading
+    /// that engine's session-owned files. Per-engine only in the shell
+    /// ceiling its adapter attests.
+    fn static_prologue(&self, engine: &dyn Engine) -> String {
         let caps = self.meta.config.caps.clone().unwrap_or_default();
         prologue::build_static(&prologue::StaticPrologueInput {
             engines: self
@@ -1684,6 +1693,8 @@ impl SessionTask {
             helpers_mounted: self.manager.helpers_mounted,
             kit_memory: self.meta.kit.is_some(),
             bridge: self.bridge.target(&self.sid).is_some(),
+            shell_ceiling_s: engine.shell_ceiling_s(self.tool_timeout_s()),
+            budget_capped: caps.max_budget_usd.is_some(),
         })
     }
 
@@ -1696,13 +1707,13 @@ impl SessionTask {
     /// profile-auth inputs, and ahead of every watched turn; a failure
     /// is logged and the engine runs without the update.
     async fn write_session_files(&mut self) {
-        let prologue = self.static_prologue();
         let kit = self.meta.kit.as_ref();
         let jobs: Vec<(String, Vec<SessionFile>, Option<SkillsJob>)> = self
             .profile_engines
             .iter()
             .map(|(name, engine)| {
                 let auth = self.profile_auth(name);
+                let prologue = self.static_prologue(engine.as_ref());
                 let files = engine.session_files(Some(&prologue), kit, &auth);
                 let skills = kit
                     .and_then(|kit| {
@@ -3938,12 +3949,17 @@ impl SessionTask {
     }
 
     /// Removes an agent's still-queued copy of a notice, so a resolved
-    /// join delivers it exactly once.
+    /// join delivers it exactly once. The queued copy carries the
+    /// harness prefix the injection added; the stored notice does not.
     fn consume_queued(&mut self, agent: &str, notice: &str) {
         let Some(agent) = self.agents.get_mut(agent) else {
             return;
         };
-        if let Some(at) = agent.queue.iter().position(|queued| queued == notice) {
+        if let Some(at) = agent
+            .queue
+            .iter()
+            .position(|queued| queued.strip_prefix(HARNESS_PREFIX) == Some(notice))
+        {
             agent.queue.remove(at);
         }
     }
@@ -5004,10 +5020,15 @@ impl SessionTask {
                     .await;
                 } else {
                     // The final turn ended without a result while a schema
-                    // is set: one nudge turn demands it.
+                    // is set: one nudge turn demands it. The nudge is a
+                    // prompt-path delivery like the resume nudges: it
+                    // consumes no input and lands on no log row.
                     self.nudged = true;
-                    self.inject(ROOT_AGENT, RESULT_NUDGE.to_owned()).await;
-                    self.pump().await;
+                    if let Some(what) = self.exhausted_cap(ROOT_AGENT) {
+                        self.finish_cap(ROOT_AGENT, what).await;
+                    } else {
+                        self.start_turn(ROOT_AGENT, RESULT_NUDGE.to_owned()).await;
+                    }
                     self.recompute("nudging for a result").await;
                 }
             } else {
@@ -5637,6 +5658,16 @@ impl SessionTask {
             .map_or_else(|| Policies::default().carry_budget, |p| p.carry_budget)
     }
 
+    /// The session's `tool_timeout_s` policy value, defaulted when no
+    /// policies were set.
+    fn tool_timeout_s(&self) -> u64 {
+        self.meta
+            .config
+            .policies
+            .as_ref()
+            .map_or_else(|| Policies::default().tool_timeout_s, |p| p.tool_timeout_s)
+    }
+
     /// Assembles the prologue for an agent's turn from its remaining
     /// allowances; `None` for an unknown agent.
     fn turn_prologue(&self, id: &str, caps: &Caps) -> Option<String> {
@@ -5671,6 +5702,8 @@ impl SessionTask {
             helpers_mounted: self.manager.helpers_mounted,
             kit_memory: self.meta.kit.is_some(),
             bridge: self.bridge.target(&self.sid).is_some(),
+            shell_ceiling_s: agent.engine.shell_ceiling_s(self.tool_timeout_s()),
+            budget_capped: caps.max_budget_usd.is_some(),
         }))
     }
 
@@ -5686,6 +5719,7 @@ impl SessionTask {
         caps: &Caps,
         prologue: String,
     ) -> Option<(ExecSpec, Box<dyn TurnParser>, SteerAdvert)> {
+        let tool_timeout_s = self.tool_timeout_s();
         let agent = self.agents.get_mut(id)?;
         let armed = agent
             .ladder
@@ -5700,6 +5734,7 @@ impl SessionTask {
             max_budget_usd: caps
                 .max_budget_usd
                 .map(|budget| (budget - agent.spent_usd).max(0.0)),
+            tool_timeout_s,
             prologue: Some(prologue),
             system_prompt_extra: agent.system_prompt_extra.clone(),
             tools: agent.tools.clone(),
@@ -5940,12 +5975,16 @@ impl SessionTask {
         self.sync_meta().await;
     }
 
-    /// Queues a message for an agent's next turn boundary and kicks it.
+    /// Queues a harness notice for an agent's next turn boundary and
+    /// kicks it, prepending the `[ctx]` harness prefix - this is the
+    /// composition point for every queued injection, so the prefix
+    /// rides the queue-time `agent.input` payload and replays verbatim.
     /// A completed or failed target revives first, the message becoming
     /// the input of its resume turn; a terminal target (killed,
     /// cap-exceeded, or orphaned) discards the message with a `log`
     /// event, so a dead branch can never wedge the session.
     async fn inject(&mut self, id: &str, message: String) {
+        let message = format!("{HARNESS_PREFIX}{message}");
         // A native node takes no injection: the engine delivers into its
         // conversation itself.
         if self.agents.get(id).is_some_and(Agent::is_native) {

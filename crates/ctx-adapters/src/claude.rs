@@ -69,6 +69,10 @@ const ALLOWED_TOOLS: [&str; 12] = [
     "Workflow",
 ];
 
+/// The CLI's shell-timeout env knobs, set per exec from the turn's
+/// `tool_timeout_s` and declared reserved.
+const BASH_TIMEOUT_ENV_KEYS: [&str; 2] = ["BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS"];
+
 /// Where the session's claude engine-state dir mounts in the sandbox:
 /// the in-container home of the files [`ClaudeEngine::session_files`]
 /// authors, referenced from the turn argv.
@@ -660,9 +664,17 @@ impl Engine for ClaudeEngine {
             argv.push("--max-budget-usd".to_owned());
             argv.push(budget.to_string());
         }
+        let mut env = claude_env();
+        // Both variables at the same value make a hard per-call ceiling:
+        // the default binds calls without a model-supplied timeout, and
+        // the max clamps the rest.
+        let timeout_ms = t.tool_timeout_s.saturating_mul(1000).to_string();
+        for key in BASH_TIMEOUT_ENV_KEYS {
+            env.push((key.to_owned(), timeout_ms.clone()));
+        }
         ExecSpec::Sandbox {
             argv,
-            env: claude_env(),
+            env,
             cwd: Some("/workspace".to_owned()),
             stdin: Some(t.prompt.clone()),
             interactive: false,
@@ -777,7 +789,13 @@ impl Engine for ClaudeEngine {
     }
 
     fn reserved_env_keys(&self) -> Vec<String> {
-        claude_env().into_iter().map(|(key, _)| key).collect()
+        let mut keys: Vec<String> = claude_env().into_iter().map(|(key, _)| key).collect();
+        keys.extend(BASH_TIMEOUT_ENV_KEYS.map(str::to_owned));
+        keys
+    }
+
+    fn shell_ceiling_s(&self, tool_timeout_s: u64) -> Option<u64> {
+        Some(tool_timeout_s)
     }
 
     fn required_auth_keys(&self) -> &'static [&'static str] {

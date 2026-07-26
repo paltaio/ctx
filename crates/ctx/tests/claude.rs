@@ -135,6 +135,10 @@ fn a_first_turn_builds_the_headless_exec() {
         ("NO_PROXY", "127.0.0.1,localhost"),
         ("DISABLE_AUTOUPDATER", "1"),
         ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+        // Both variables at the spec's tool_timeout_s: the pair makes a
+        // hard per-call ceiling, one alone does not.
+        ("BASH_DEFAULT_TIMEOUT_MS", "120000"),
+        ("BASH_MAX_TIMEOUT_MS", "120000"),
     ];
     assert_eq!(
         env,
@@ -157,6 +161,8 @@ fn the_adapter_declares_its_env_key_vocabulary() {
         "NO_PROXY",
         "DISABLE_AUTOUPDATER",
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        "BASH_DEFAULT_TIMEOUT_MS",
+        "BASH_MAX_TIMEOUT_MS",
     ]
     .map(str::to_owned)
     .to_vec();
@@ -208,6 +214,20 @@ fn effort_and_cap_flags_appear_only_when_set() {
     assert_eq!(flag_value(&argv, "--effort"), Some("high"));
     assert_eq!(flag_value(&argv, "--max-turns"), Some("3"));
     assert_eq!(flag_value(&argv, "--max-budget-usd"), Some("0.25"));
+}
+
+#[test]
+fn the_shell_ceiling_rides_the_exec_env_and_is_attested() {
+    let engine = ClaudeEngine::new();
+    let turn = TurnSpec {
+        tool_timeout_s: 90,
+        ..spec(None)
+    };
+    let env = sandbox_exec(engine.turn_command(&turn)).env;
+    let value = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+    assert_eq!(value("BASH_DEFAULT_TIMEOUT_MS"), Some("90000"));
+    assert_eq!(value("BASH_MAX_TIMEOUT_MS"), Some("90000"));
+    assert_eq!(engine.shell_ceiling_s(90), Some(90));
 }
 
 #[test]

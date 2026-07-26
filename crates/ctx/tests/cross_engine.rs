@@ -123,8 +123,8 @@ async fn two_engines_serve_one_session_with_per_engine_resumes_and_windows() {
     assert_eq!(a.len(), 3, "the root ran three turns on alpha");
     assert_eq!(b.len(), 2, "the child ran two turns on beta");
     assert_eq!(a[0].prompt, "orchestrate across engines");
-    assert_eq!(a[1].prompt, "Agent a2 completed: child v1");
-    assert_eq!(a[2].prompt, "Agent a2 completed: child v2");
+    assert_eq!(a[1].prompt, "[ctx] Agent a2 completed: child v1");
+    assert_eq!(a[2].prompt, "[ctx] Agent a2 completed: child v2");
     assert_eq!(b[0].prompt, "child work");
     assert_eq!(b[1].prompt, "one more fix");
     assert!(a.iter().all(|s| s.model == "fake-1"));

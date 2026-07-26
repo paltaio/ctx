@@ -67,6 +67,9 @@ pub(crate) struct ScriptEngine {
     /// The per-input character cap the engine claims; `None` mirrors an
     /// engine with no input-channel cap.
     char_cap: Option<u64>,
+    /// The per-call shell ceiling the engine attests; `None` mirrors an
+    /// engine with no verified shell-timeout knob.
+    shell_ceiling: Option<u64>,
     /// Reserved env keys the engine declares beyond [`SCRIPT_ENV`].
     extra_reserved: Vec<String>,
     /// Base-URL env keys the engine declares.
@@ -107,6 +110,7 @@ impl ScriptEngine {
             runtime_window: false,
             surface: None,
             char_cap: None,
+            shell_ceiling: None,
             extra_reserved: Vec::new(),
             base_urls: &[],
             files_adapter: None,
@@ -147,6 +151,14 @@ impl ScriptEngine {
     /// before it is shared.
     pub(crate) fn with_char_cap(mut self: Arc<Self>, char_cap: u64) -> Arc<Self> {
         Arc::get_mut(&mut self).unwrap().char_cap = Some(char_cap);
+        self
+    }
+
+    /// Attests a per-call shell ceiling, so a test can watch the
+    /// prologue render the numeric timeout sentence; call on a freshly
+    /// built engine, before it is shared.
+    pub(crate) fn with_shell_ceiling(mut self: Arc<Self>, seconds: u64) -> Arc<Self> {
+        Arc::get_mut(&mut self).unwrap().shell_ceiling = Some(seconds);
         self
     }
 
@@ -359,6 +371,10 @@ impl Engine for ScriptEngine {
 
     fn input_char_cap(&self) -> Option<u64> {
         self.char_cap
+    }
+
+    fn shell_ceiling_s(&self, _tool_timeout_s: u64) -> Option<u64> {
+        self.shell_ceiling
     }
 
     fn context_window(&self, model: &str) -> Option<u64> {

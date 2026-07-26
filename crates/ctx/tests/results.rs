@@ -388,6 +388,19 @@ async fn a_final_turn_without_a_result_gets_one_nudge_then_fails() {
         "the nudge demands the result: {}",
         specs[1].prompt
     );
+    assert!(
+        specs[1].prompt.starts_with("[ctx] "),
+        "the nudge carries the harness prefix: {}",
+        specs[1].prompt
+    );
+    // A prompt-path delivery: the nudge consumes no input and lands on
+    // no log row.
+    assert!(
+        !events.iter().any(
+            |e| matches!(e, Event::AgentInput(i) if i.agent_id == "a1" && i.text != "forgetful")
+        ),
+        "the nudge is not recorded as agent input"
+    );
     assert!(events.iter().any(|e| matches!(
         e,
         Event::AgentFinished(f)

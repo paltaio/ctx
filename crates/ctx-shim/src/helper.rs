@@ -39,7 +39,17 @@ usage: ctx ask <prompt> [--option TEXT]... [--multi] [--allow-other] [--block S]
        ctx client read <path>
        ctx client write <path>";
 
+/// The ops this module serves; `ctx <op> --help` prints usage on stdout
+/// and exits 0 only for these, so an unknown op stays a usage error.
+const OPS: &[&str] = &[
+    "ask", "form", "notify", "spawn", "send", "agents", "stop", "fetch", "result", "tool", "wait",
+];
+
 pub(crate) fn run(op: &str, args: &[String]) -> ExitCode {
+    if OPS.contains(&op) && args.first().is_some_and(|arg| arg == "--help") {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
     let call = match build_call(op, args, &mut std::io::stdin()) {
         Ok(call) => call,
         Err(message) => {

@@ -28,6 +28,10 @@ usage: ctx client exec [--timeout S] [--cwd PATH] -- <argv...>
        ctx client write <path>";
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
+    if args.first().is_some_and(|arg| arg == "--help") {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
     let call = match build_call(args) {
         Ok(call) => call,
         Err(message) => {

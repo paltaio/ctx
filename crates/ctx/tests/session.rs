@@ -474,7 +474,7 @@ async fn a_live_child_defers_completion_until_its_summary_round_trip() {
     assert_eq!(results(&events), vec![("all done".to_owned(), None)]);
     let specs = rig.engine.specs();
     assert_eq!(specs.len(), 3);
-    assert_eq!(specs[2].prompt, "Agent a2 completed: child done");
+    assert_eq!(specs[2].prompt, "[ctx] Agent a2 completed: child done");
     assert_eq!(specs[0].effort, None, "no create effort stays none");
     assert_eq!(
         specs[1].effort.as_deref(),
@@ -593,7 +593,7 @@ async fn a_failed_childs_undelivered_notice_blocks_completion_until_delivered() 
     assert_eq!(specs.len(), 3);
     assert_eq!(
         specs[2].prompt,
-        "Agent a2 failed: engine reported a failed turn"
+        "[ctx] Agent a2 failed: engine reported a failed turn"
     );
     assert_eq!(results(&events), vec![("handled".to_owned(), None)]);
 }
@@ -671,8 +671,11 @@ async fn an_ancestors_stop_notifies_the_direct_parent() {
     )));
     let specs = rig.engine.specs();
     assert_eq!(specs.len(), 5);
-    assert_eq!(specs[3].prompt, "Agent a3 killed: stopped by agent a1");
-    assert_eq!(specs[4].prompt, "Agent a2 completed: noted");
+    assert_eq!(
+        specs[3].prompt,
+        "[ctx] Agent a3 killed: stopped by agent a1"
+    );
+    assert_eq!(specs[4].prompt, "[ctx] Agent a2 completed: noted");
 }
 
 #[tokio::test]
@@ -1380,7 +1383,7 @@ async fn a_detached_wait_suspends_the_session_and_a_late_answer_resumes_it() {
     assert_eq!(resolution, PendingResolution::Injected);
     wait_state(&rig.store, &sid, SessionState::Completed).await;
     let specs = rig.engine.specs();
-    assert_eq!(specs[1].prompt, "Answer to question q7: yes, ship it");
+    assert_eq!(specs[1].prompt, "[ctx] Answer to question q7: yes, ship it");
 }
 
 #[tokio::test]
@@ -1594,7 +1597,7 @@ async fn engine_death_resumes_with_a_nudge_then_fails_the_session() {
     );
     assert_eq!(
         specs[1].prompt,
-        "Your previous turn ended unexpectedly. Continue the task from where it stopped."
+        "[ctx] Your previous turn ended unexpectedly. Continue the task from where it stopped."
     );
     assert_eq!(
         finishes(&events),
@@ -1924,7 +1927,7 @@ async fn engine_death_recovers_when_the_nudged_resume_succeeds() {
     assert_eq!(specs[1].engine_session.as_deref(), Some("es-flaky"));
     assert_eq!(
         specs[1].prompt,
-        "Your previous turn ended unexpectedly. Continue the task from where it stopped."
+        "[ctx] Your previous turn ended unexpectedly. Continue the task from where it stopped."
     );
 }
 
@@ -2376,7 +2379,7 @@ async fn an_injected_notice_is_persisted_as_agent_input_at_queue_time() {
         .unwrap();
 
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
-    let notice = "Agent a2 completed: child done";
+    let notice = "[ctx] Agent a2 completed: child done";
     assert_eq!(
         inputs(&events),
         vec![
@@ -2439,7 +2442,13 @@ async fn a_continuation_nudge_is_not_emitted_as_agent_input() {
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
     // Two turns ran, but only the create prompt is external input; the
     // synthetic nudge is not.
-    assert_eq!(rig.engine.specs().len(), 2, "the turn was not resumed");
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2, "the turn was not resumed");
+    assert!(
+        specs[1].prompt.starts_with("[ctx] "),
+        "the nudge prompt carries the harness prefix: {}",
+        specs[1].prompt
+    );
     assert_eq!(
         inputs(&events),
         vec![("a1".to_owned(), "fragile".to_owned())]
@@ -2625,7 +2634,7 @@ async fn a_form_notify_and_multi_wait_turn_persists_the_golden_stream() {
             .iter()
             .enumerate()
             .filter(|(_, e)| {
-                matches!(e, Event::AgentInput(i) if i.agent_id == "a1" && i.text == notice)
+                matches!(e, Event::AgentInput(i) if i.agent_id == "a1" && i.text == format!("[ctx] {notice}"))
             })
             .map(|(at, _)| at)
             .collect();

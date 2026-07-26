@@ -27,9 +27,9 @@ use common_fake::{
 };
 
 /// The handoff nudge a backstop-interrupted agent is resumed with.
-const HANDOFF_NUDGE: &str = "Your previous turn was interrupted because your context grew past \
-    its budget. Do not continue the task. Commit what is safe, write handoff notes for a \
-    successor, and stop without marking the task complete.";
+const HANDOFF_NUDGE: &str = "[ctx] Your previous turn was interrupted because your context grew \
+    past its budget. Do not continue the task: record where things stand and what remains in \
+    the workspace, then stop without marking the task complete.";
 
 /// The test window; the default ceiling of 0.5 gives C = 500 tokens,
 /// step thresholds near 425/463/487, and a kill backstop at 510.
@@ -255,9 +255,9 @@ async fn threshold_messages_inject_once_each_in_order() {
     let steps = ContextBudget::default().steps;
     let specs = rig.engine.specs();
     assert_eq!(specs.len(), 4, "one turn per crossing, then the quiet end");
-    assert_eq!(specs[1].prompt, steps[0].message);
-    assert_eq!(specs[2].prompt, steps[1].message);
-    assert_eq!(specs[3].prompt, steps[2].message);
+    assert_eq!(specs[1].prompt, format!("[ctx] {}", steps[0].message));
+    assert_eq!(specs[2].prompt, format!("[ctx] {}", steps[1].message));
+    assert_eq!(specs[3].prompt, format!("[ctx] {}", steps[2].message));
     for step in &steps {
         let deliveries = specs
             .iter()
@@ -329,7 +329,8 @@ async fn an_undelivered_step_falls_back_to_injection_and_bumps_the_ack() {
     );
     let step = &ContextBudget::default().steps[0];
     assert_eq!(
-        specs[1].prompt, step.message,
+        specs[1].prompt,
+        format!("[ctx] {}", step.message),
         "the undelivered step arrives as a turn-boundary injection"
     );
 
@@ -412,7 +413,7 @@ async fn a_reopened_root_adopted_after_restart_rearms_the_ladder() {
     );
     assert_eq!(
         specs[1].prompt,
-        ContextBudget::default().steps[0].message,
+        format!("[ctx] {}", ContextBudget::default().steps[0].message),
         "the reopened root's ladder fires"
     );
     let usage = context_usage(&events);
@@ -497,7 +498,10 @@ async fn an_oversized_ack_reads_as_undelivered_and_the_fallback_still_fires() {
     wait_state(&rig.store, &sid, SessionState::Completed).await;
     let specs = rig.engine.specs();
     assert_eq!(specs.len(), 2, "the fallback turn still runs");
-    assert_eq!(specs[1].prompt, ContextBudget::default().steps[0].message);
+    assert_eq!(
+        specs[1].prompt,
+        format!("[ctx] {}", ContextBudget::default().steps[0].message)
+    );
     let ack: serde_json::Value =
         serde_json::from_slice(&std::fs::read(run.join("ladder-a1.ack.json")).unwrap()).unwrap();
     assert_eq!(ack, serde_json::json!({"step": 1}), "the host rewrote it");
@@ -526,7 +530,7 @@ async fn a_multi_step_jump_delivers_only_the_latest_step() {
     let steps = ContextBudget::default().steps;
     let specs = rig.engine.specs();
     assert_eq!(specs.len(), 2);
-    assert_eq!(specs[1].prompt, steps[2].message);
+    assert_eq!(specs[1].prompt, format!("[ctx] {}", steps[2].message));
     for skipped in &steps[..2] {
         assert!(
             !specs.iter().any(|s| s.prompt.contains(&skipped.message)),
@@ -802,7 +806,7 @@ async fn an_unacked_steer_falls_back_to_a_turn_boundary_injection() {
     assert_eq!(specs.len(), 2);
     assert_eq!(
         specs[1].prompt,
-        ContextBudget::default().steps[0].message,
+        format!("[ctx] {}", ContextBudget::default().steps[0].message),
         "the unacked step arrives as a turn-boundary injection"
     );
     assert_eq!(
@@ -964,7 +968,7 @@ async fn a_multi_step_jump_on_the_fallback_route_delivers_only_the_latest_step()
     let steps = ContextBudget::default().steps;
     let specs = rig.engine.specs();
     assert_eq!(specs.len(), 2);
-    assert_eq!(specs[1].prompt, steps[1].message);
+    assert_eq!(specs[1].prompt, format!("[ctx] {}", steps[1].message));
     assert!(
         !specs.iter().any(|s| s.prompt.contains(&steps[0].message)),
         "the superseded step at {} is never delivered",

@@ -91,6 +91,138 @@ async fn every_turn_carries_the_harness_prologue() {
         !prologue.contains("/ctx/memory"),
         "no memory line without a kit"
     );
+    assert!(
+        prologue.contains("The `ctx` CLI is on PATH at /usr/local/bin/ctx."),
+        "the binary location opens the prologue: {prologue}"
+    );
+    assert!(
+        prologue.contains("/workspace is a host directory that outlives this sandbox"),
+        "the workspace durable facts are stated: {prologue}"
+    );
+    assert!(
+        prologue.contains("All network egress transits the session proxy under one policy"),
+        "the egress fact is stated: {prologue}"
+    );
+    assert!(
+        prologue.contains(
+            "Engine-native memory and profile paths are session-scoped and invisible \
+             to the embedder; durable notes belong in /workspace."
+        ),
+        "the durable-state line is unconditional: {prologue}"
+    );
+    assert!(
+        prologue.contains("Inputs prefixed `[ctx]` are delivered by the harness"),
+        "the harness-prefix clause is stated: {prologue}"
+    );
+    assert!(
+        prologue.contains("This reference is the complete `ctx` command surface."),
+        "the command reference declares itself complete: {prologue}"
+    );
+    assert!(
+        prologue.contains(
+            "`--engine` and `--model` are both required unless `--agent` names a \
+             definition that supplies them"
+        ),
+        "spawn documents both required flags: {prologue}"
+    );
+    assert!(
+        prologue.contains("The request body is UTF-8 text"),
+        "fetch documents the UTF-8 body contract: {prologue}"
+    );
+    assert!(
+        prologue.contains("Send one before starting work that will take minutes"),
+        "the notify behavioral clause is stated: {prologue}"
+    );
+    assert!(
+        prologue.contains("ask instead of ending your turn with the question"),
+        "the ask behavioral clause is stated: {prologue}"
+    );
+}
+
+#[tokio::test]
+async fn the_timeout_sentence_is_numberless_without_an_attested_ceiling() {
+    // The fake engine attests no shell ceiling, so the fresh-process
+    // facts stand alone.
+    let rig = rig(&[lines(&[final_line("done"), EXIT_OK.to_owned()])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("time-blind"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let specs = rig.engine.specs();
+    let prologue = specs[0].prologue.as_deref().unwrap();
+    assert!(
+        !prologue.contains("A single shell call is killed after"),
+        "no numeric timeout without an attestation: {prologue}"
+    );
+    assert!(
+        prologue.contains(
+            "Each of your turns runs a fresh engine process: background shells and \
+             their state do not survive turn boundaries."
+        ),
+        "the fresh-process facts stand on their own: {prologue}"
+    );
+}
+
+#[tokio::test]
+async fn an_attested_shell_ceiling_renders_the_numeric_timeout_sentence() {
+    let engine = ScriptEngine::new(&[lines(&[final_line("done"), EXIT_OK.to_owned()])])
+        .with_shell_ceiling(90);
+    let rig = rig_with(engine, ManagerConfig::default(), HarnessConfig::default());
+    let sid = rig
+        .manager
+        .create_session(create_spec("timed"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let specs = rig.engine.specs();
+    let prologue = specs[0].prologue.as_deref().unwrap();
+    assert!(
+        prologue.contains("A single shell call is killed after 90 s."),
+        "the attested ceiling renders numerically: {prologue}"
+    );
+}
+
+#[tokio::test]
+async fn the_budget_notice_renders_only_under_a_budget_cap() {
+    let rig = rig(&[
+        lines(&[final_line("free"), EXIT_OK.to_owned()]),
+        lines(&[final_line("capped"), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("uncapped"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let mut spec = create_spec("capped");
+    spec.caps = Some(Caps {
+        max_budget_usd: Some(2.5),
+        ..Caps::default()
+    });
+    let capped_sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &capped_sid, SessionState::Completed).await;
+
+    let specs = rig.engine.specs();
+    let free = specs[0].prologue.as_deref().unwrap();
+    assert!(
+        !free.contains("A spend cap applies to your work."),
+        "no budget notice without a cap: {free}"
+    );
+    let capped = specs[1].prologue.as_deref().unwrap();
+    assert!(
+        capped.contains(
+            "A spend cap applies to your work. The budget ceiling the engine reports \
+             is your remaining cap measured at this turn's start - it shrinks across \
+             turns and is not a per-turn allowance. Near zero, stop taking on new work \
+             and record where things stand."
+        ),
+        "the budget notice renders under a cap: {capped}"
+    );
 }
 
 #[tokio::test]
@@ -113,7 +245,10 @@ async fn a_mounted_helpers_dir_is_announced_in_the_header() {
     let specs = rig.engine.specs();
     let prologue = specs[0].prologue.as_deref().unwrap();
     assert!(
-        prologue.contains("Embedder-provided helper CLIs are mounted at /ctx/bin."),
+        prologue.contains(
+            "Embedder-provided helper CLIs are mounted at /ctx/bin; \
+             only those helpers live there."
+        ),
         "the helpers mount is announced: {prologue}"
     );
 }

@@ -408,7 +408,7 @@ async fn a_lapsed_window_detaches_and_a_late_answer_injects_and_serves_wait() {
     assert_eq!(specs.len(), 2);
     assert_eq!(
         specs[1].prompt,
-        format!("Answer to question {id}: go ahead")
+        format!("[ctx] Answer to question {id}: go ahead")
     );
 }
 
@@ -517,7 +517,7 @@ async fn a_ttl_outliving_the_block_window_expires_the_detached_wait() {
     assert_eq!(
         specs[1].prompt,
         format!(
-            "Question {id} expired with no answer; none is coming, proceed on your own judgment."
+            "[ctx] Question {id} expired with no answer; none is coming, proceed on your own judgment."
         )
     );
 }
@@ -933,7 +933,10 @@ async fn a_late_single_selection_injects_the_label_raw() {
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Completed).await;
     let specs = rig.engine.specs();
-    assert_eq!(specs[1].prompt, format!("Answer to question {id}: yes"));
+    assert_eq!(
+        specs[1].prompt,
+        format!("[ctx] Answer to question {id}: yes")
+    );
 }
 
 #[tokio::test]
@@ -970,7 +973,7 @@ async fn a_late_partial_answer_injects_the_answers_object_as_compact_json() {
     assert_eq!(
         specs[1].prompt,
         format!(
-            "Answer to question {id}: {}",
+            "[ctx] Answer to question {id}: {}",
             r#"{"pick":{"selected":["a"],"source":"operator"}}"#
         )
     );
@@ -1671,7 +1674,7 @@ async fn an_approval_timeout_under_wait_detaches_and_a_late_allow_injects_the_ou
     wait_until(&rig.store, &sid, |_| rig.engine.specs().len() == 3).await;
     assert_eq!(
         rig.engine.specs()[2].prompt,
-        format!("Answer to approval {id}: spawned agent a2")
+        format!("[ctx] Answer to approval {id}: spawned agent a2")
     );
 }
 
@@ -1773,7 +1776,7 @@ async fn deny_after_outliving_the_block_window_injects_the_denial() {
     assert_eq!(specs.len(), 2);
     assert_eq!(
         specs[1].prompt,
-        format!("Answer to approval {id}: denied: approval timed out")
+        format!("[ctx] Answer to approval {id}: denied: approval timed out")
     );
 
     // A later answer is stale: the deny_after claimed the approval first.
@@ -1821,7 +1824,7 @@ async fn an_answer_before_the_deny_after_wins_and_runs_the_operation() {
     wait_until(&rig.store, &sid, |_| rig.engine.specs().len() == 3).await;
     assert_eq!(
         rig.engine.specs()[2].prompt,
-        format!("Answer to approval {id}: spawned agent a2")
+        format!("[ctx] Answer to approval {id}: spawned agent a2")
     );
 }
 
@@ -1970,7 +1973,7 @@ async fn a_detached_tool_call_injects_its_late_result() {
     wait_until(&rig.store, &sid, |_| rig.engine.specs().len() == 2).await;
     assert_eq!(
         rig.engine.specs()[1].prompt,
-        format!("Result of tool call {id}: \"done\"")
+        format!("[ctx] Result of tool call {id}: \"done\"")
     );
 }
 
@@ -2069,7 +2072,7 @@ async fn the_tool_timeout_fails_a_detached_call_into_an_injected_message() {
     wait_until(&rig.store, &sid, |_| rig.engine.specs().len() == 2).await;
     assert_eq!(
         rig.engine.specs()[1].prompt,
-        format!("Result of tool call {id}: tool call timed out")
+        format!("[ctx] Result of tool call {id}: tool call timed out")
     );
 }
 
@@ -2104,7 +2107,7 @@ async fn a_gone_owners_grace_clock_caps_the_remaining_wait() {
     wait_until(&rig.store, &sid, |_| rig.engine.specs().len() == 2).await;
     assert_eq!(
         rig.engine.specs()[1].prompt,
-        format!("Result of tool call {id}: tool call timed out")
+        format!("[ctx] Result of tool call {id}: tool call timed out")
     );
 }
 
@@ -2138,7 +2141,7 @@ async fn the_invocation_deadline_still_governs_while_the_owner_is_gone() {
     wait_until(&rig.store, &sid, |_| rig.engine.specs().len() == 2).await;
     assert_eq!(
         rig.engine.specs()[1].prompt,
-        format!("Result of tool call {id}: tool call timed out")
+        format!("[ctx] Result of tool call {id}: tool call timed out")
     );
 }
 
@@ -2596,7 +2599,7 @@ async fn a_lapsed_join_detaches_and_the_notice_injects_at_the_boundary() {
     wait_state(&rig.store, &sid, SessionState::Completed).await;
     let specs = rig.engine.specs();
     assert_eq!(specs.len(), 3);
-    assert_eq!(specs[2].prompt, "Agent a2 completed: child done");
+    assert_eq!(specs[2].prompt, "[ctx] Agent a2 completed: child done");
 }
 
 #[tokio::test]
@@ -2720,8 +2723,8 @@ async fn a_wait_on_a_deeper_descendant_consumes_nothing() {
     wait_state(&rig.store, &sid, SessionState::Completed).await;
     let specs = rig.engine.specs();
     assert_eq!(specs.len(), 5);
-    assert_eq!(specs[3].prompt, "Agent a3 completed: leaf done");
-    assert_eq!(specs[4].prompt, "Agent a2 completed: noted");
+    assert_eq!(specs[3].prompt, "[ctx] Agent a3 completed: leaf done");
+    assert_eq!(specs[4].prompt, "[ctx] Agent a2 completed: noted");
 }
 
 #[tokio::test]
@@ -2814,7 +2817,7 @@ async fn wait_any_delivers_the_first_finisher_and_leaves_the_other_notice_queued
     wait_state(&rig.store, &sid, SessionState::Completed).await;
     let specs = rig.engine.specs();
     assert_eq!(specs.len(), 4);
-    assert_eq!(specs[3].prompt, "Agent a3 completed: slow done");
+    assert_eq!(specs[3].prompt, "[ctx] Agent a3 completed: slow done");
 }
 
 #[tokio::test]
@@ -2858,7 +2861,7 @@ async fn a_lapsed_multi_wait_lists_stragglers_and_consumes_nothing() {
     wait_until(&rig.store, &sid, |_| rig.engine.specs().len() == 4).await;
     assert_eq!(
         rig.engine.specs()[3].prompt,
-        "Agent a2 completed: quick done"
+        "[ctx] Agent a2 completed: quick done"
     );
 
     // A later wait returns the already-resolved id's payload from stored

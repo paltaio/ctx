@@ -1080,17 +1080,20 @@ fn default_steps() -> Vec<ContextStep> {
     vec![
         ContextStep {
             at: 0.85,
-            message: "Start wrapping up: no new subtasks, drive to a committable state.".to_owned(),
+            message: "Start wrapping up: no new subtasks; bring current work to a stopping \
+                      point you can record."
+                .to_owned(),
         },
         ContextStep {
             at: 0.925,
-            message: "Finish only the current step, then commit and write handoff notes."
+            message: "Finish only the current step, then record where things stand and what \
+                      remains in the workspace."
                 .to_owned(),
         },
         ContextStep {
             at: 0.975,
-            message: "Stop now: commit what is safe, write handoff notes, do not mark the task \
-                      complete."
+            message: "Stop now: record state and remaining work in the workspace, and do not \
+                      mark the task complete."
                 .to_owned(),
         },
     ]

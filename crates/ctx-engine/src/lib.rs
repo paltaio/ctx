@@ -153,6 +153,19 @@ pub trait Engine: Send + Sync {
         None
     }
 
+    /// The per-call shell ceiling, in seconds, the adapter attests it
+    /// aligns for a session whose policy sets `tool_timeout_s`: the
+    /// prologue renders the numeric per-call timeout from this report
+    /// alone. An adapter attests `tool_timeout_s` only where its knob
+    /// is verified to bind per exec at the pinned CLI, the engine's
+    /// observed native ceiling where no working knob exists, and `None`
+    /// when it can attest neither; the sentence then renders without a
+    /// number.
+    fn shell_ceiling_s(&self, tool_timeout_s: u64) -> Option<u64> {
+        let _ = tool_timeout_s;
+        None
+    }
+
     /// The env keys the adapter's own env construction sets on every
     /// exec, unioned with [`CORE_RESERVED_ENV_KEYS`] into the engine's
     /// contribution to the reserved set ([`reserved_env_union`]).
@@ -338,6 +351,9 @@ pub struct TurnSpec {
     pub max_turns: Option<u32>,
     /// The agent's remaining budget allowance in USD, when capped.
     pub max_budget_usd: Option<f64>,
+    /// The session's uniform per-call ceiling in seconds; adapters with
+    /// a shell-timeout knob export it into the exec env.
+    pub tool_timeout_s: u64,
     /// The harness prologue, appended to the engine's system-prompt
     /// surface.
     pub prologue: Option<String>,

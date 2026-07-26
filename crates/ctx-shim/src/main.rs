@@ -26,10 +26,13 @@ fn main() -> ExitCode {
         .file_name()
         .is_some_and(|name| name == "ctx");
     let Some((command, tail)) = rest.split_first() else {
-        eprintln!("ctx: missing command");
-        eprintln!("{}", helper::USAGE);
-        return ExitCode::from(2);
+        println!("{}", helper::USAGE);
+        return ExitCode::SUCCESS;
     };
+    if command == "--help" {
+        println!("{}", helper::USAGE);
+        return ExitCode::SUCCESS;
+    }
     if !as_ctx && command == "init" {
         return init::run();
     }

@@ -5,10 +5,7 @@
 //!
 //! Run explicitly (the first run downloads the claude binary into the
 //! shared test cache):
-//! ```sh
-//! cargo build -p ctx-shim --release --target x86_64-unknown-linux-musl
-//! cargo test -p ctx --test image_live -- --ignored --test-threads 1
-//! ```
+//! `cargo test -p ctx --test image_live -- --ignored --test-threads 1`
 //!
 //! The test builds only the dedicated `ctx-sandbox-test:latest` tag (so
 //! layer cache persists across runs), creates only containers labeled
@@ -38,8 +35,12 @@ mod common_image;
 #[path = "common/sandbox.rs"]
 #[expect(dead_code, reason = "this binary uses only the sid helper")]
 mod common_sandbox;
+#[path = "common/shim.rs"]
+#[expect(dead_code, reason = "this binary uses only the shim builder")]
+mod common_shim;
 use common_image::{TEST_TAG, repo_root, seed_engine_cache};
 use common_sandbox::test_sid;
+use common_shim::build_shim;
 
 /// Runs argv in the sandbox with the autoupdater disabled, returning the
 /// exit code and both output streams.
@@ -62,7 +63,7 @@ async fn the_built_image_runs_the_shim_and_the_mounted_claude_binary() {
     let request = BuildRequest {
         tag: TEST_TAG.to_owned(),
         context_dir: root.join("image"),
-        shim: root.join("target/x86_64-unknown-linux-musl/release/ctx-shim"),
+        shim: build_shim(),
     };
 
     let builder = ImageBuilder::connect().expect("the daemon endpoint should parse");
@@ -124,8 +125,8 @@ async fn the_built_image_runs_the_shim_and_the_mounted_claude_binary() {
         let (code, _, _) = exec(&driver, &id, &["touch", "/ctx/engine-bin/claude/x"]).await;
         assert_ne!(code, 0, "the engine-bin mount should refuse writes");
 
-        let (code, _, usage) = exec(&driver, &id, &["ctx"]).await;
-        assert_eq!(code, 2, "the bare ctx helper should exit 2");
+        let (code, usage, _) = exec(&driver, &id, &["ctx"]).await;
+        assert_eq!(code, 0, "the bare ctx helper should print usage and exit 0");
         assert!(
             usage.contains("usage: ctx"),
             "the ctx symlink should reach the shim's helper usage, got: {usage}"
@@ -155,7 +156,7 @@ async fn a_helpers_dir_mount_resolves_by_bare_name_on_path() {
             &BuildRequest {
                 tag: TEST_TAG.to_owned(),
                 context_dir: root.join("image"),
-                shim: root.join("target/x86_64-unknown-linux-musl/release/ctx-shim"),
+                shim: build_shim(),
             },
             |line| eprintln!("{line}"),
         )

@@ -734,7 +734,7 @@ async fn a_notice_driven_turns_input_rides_a_later_switch_replay() {
     let id = response["detached"].as_str().unwrap().to_owned();
     wait_until(&rig.store, &sid, |events| completions(events) == 1).await;
     let notice = format!(
-        "Question {id} expired with no answer; none is coming, proceed on your own judgment."
+        "[ctx] Question {id} expired with no answer; none is coming, proceed on your own judgment."
     );
     assert_eq!(alpha.specs()[1].prompt, notice);
 

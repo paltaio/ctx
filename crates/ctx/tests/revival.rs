@@ -300,7 +300,7 @@ async fn a_child_recompletion_cascades_revival_to_the_root_and_a_fresh_result_wi
     assert_eq!(specs[3].prompt, "one more fix");
     assert_eq!(specs[3].engine_session.as_deref(), Some("child-1"));
     assert_eq!(
-        specs[4].prompt, "Agent a2 completed: child v2",
+        specs[4].prompt, "[ctx] Agent a2 completed: child v2",
         "the fresh summary revives the root"
     );
     assert_eq!(
@@ -478,6 +478,6 @@ async fn a_late_detached_answer_to_a_completed_child_revives_it() {
 
     let specs = rig.engine.specs();
     assert_eq!(specs.len(), 3);
-    assert_eq!(specs[2].prompt, "Answer to question q9: go left");
+    assert_eq!(specs[2].prompt, "[ctx] Answer to question q9: go left");
     assert_eq!(specs[2].engine_session.as_deref(), Some("child-1"));
 }
