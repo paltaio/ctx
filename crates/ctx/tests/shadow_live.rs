@@ -68,6 +68,8 @@ fn claude_exec(session_id: &str) -> ExecSpec {
         "dontAsk",
         "--setting-sources",
         "",
+        "--thinking-display",
+        "summarized",
         "--model",
         "haiku",
     ];

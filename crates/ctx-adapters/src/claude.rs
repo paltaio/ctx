@@ -525,6 +525,42 @@ impl ClaudeEngine {
     }
 }
 
+/// The turn's `--allowedTools` and `--disallowedTools` values.
+///
+/// `--allowedTools` grants permission without narrowing the tool
+/// surface, while `--disallowedTools` entries are removed from
+/// context outright. A definition `tools` list therefore narrows
+/// through removal: it becomes the allowlist, every standard
+/// allowlist tool outside it moves onto the disallow argv, and
+/// the containment entries stay appended - the restriction can
+/// only narrow this surface, never widen it.
+fn tool_lists(t: &TurnSpec) -> (String, String) {
+    let (mut allowed, disallowed) = match &t.tools {
+        Some(tools) => {
+            let mut disallowed: Vec<&str> = DISALLOWED_TOOLS.to_vec();
+            disallowed.extend(
+                ALLOWED_TOOLS
+                    .iter()
+                    .filter(|tool| !tools.iter().any(|kept| kept == *tool)),
+            );
+            (tools.join(","), disallowed.join(","))
+        }
+        None => (ALLOWED_TOOLS.join(","), DISALLOWED_TOOLS.join(",")),
+    };
+    // Under dontAsk an MCP tool call is denied unless allowlisted;
+    // one per-server `mcp__<name>` entry admits every tool the
+    // server exposes. The entries ride beside the standard surface
+    // and are orthogonal to a definition `tools` list, which
+    // narrows the native tools only.
+    for server in t.kit.iter().flat_map(|kit| &kit.manifest.mcp) {
+        if !allowed.is_empty() {
+            allowed.push(',');
+        }
+        let _ = write!(allowed, "mcp__{}", server.name);
+    }
+    (allowed, disallowed)
+}
+
 #[async_trait]
 impl Engine for ClaudeEngine {
     fn id(&self) -> EngineId {
@@ -572,36 +608,7 @@ impl Engine for ClaudeEngine {
             argv.push("--session-id".to_owned());
             argv.push(uuid_v4());
         }
-        // `--allowedTools` grants permission without narrowing the tool
-        // surface, while `--disallowedTools` entries are removed from
-        // context outright. A definition `tools` list therefore narrows
-        // through removal: it becomes the allowlist, every standard
-        // allowlist tool outside it moves onto the disallow argv, and
-        // the containment entries stay appended - the restriction can
-        // only narrow this surface, never widen it.
-        let (mut allowed, disallowed) = match &t.tools {
-            Some(tools) => {
-                let mut disallowed: Vec<&str> = DISALLOWED_TOOLS.to_vec();
-                disallowed.extend(
-                    ALLOWED_TOOLS
-                        .iter()
-                        .filter(|tool| !tools.iter().any(|kept| kept == *tool)),
-                );
-                (tools.join(","), disallowed.join(","))
-            }
-            None => (ALLOWED_TOOLS.join(","), DISALLOWED_TOOLS.join(",")),
-        };
-        // Under dontAsk an MCP tool call is denied unless allowlisted;
-        // one per-server `mcp__<name>` entry admits every tool the
-        // server exposes. The entries ride beside the standard surface
-        // and are orthogonal to a definition `tools` list, which
-        // narrows the native tools only.
-        for server in t.kit.iter().flat_map(|kit| &kit.manifest.mcp) {
-            if !allowed.is_empty() {
-                allowed.push(',');
-            }
-            let _ = write!(allowed, "mcp__{}", server.name);
-        }
+        let (allowed, disallowed) = tool_lists(t);
         argv.extend(
             [
                 "--disallowedTools",
@@ -612,6 +619,12 @@ impl Engine for ClaudeEngine {
                 "dontAsk",
                 "--setting-sources",
                 "",
+                // Hidden flag setting the API `thinking.display` request
+                // parameter; left unset, the API omits thinking text on
+                // models whose default is `omitted` (Opus 4.7+), and the
+                // empty blocks would feed `agent.reasoning` nothing.
+                "--thinking-display",
+                "summarized",
                 "--model",
                 &t.model,
             ]

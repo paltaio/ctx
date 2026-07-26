@@ -121,6 +121,8 @@ fn a_first_turn_builds_the_headless_exec() {
         "dontAsk",
         "--setting-sources",
         "",
+        "--thinking-display",
+        "summarized",
         "--model",
         "haiku",
     ];

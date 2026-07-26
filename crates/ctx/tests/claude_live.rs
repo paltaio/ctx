@@ -48,6 +48,10 @@ use common_live::{LiveEngine, RECALL_PROMPT, run_turn, with_live_session};
 const MARKER_PROMPT: &str = "Use your Write tool to create the file /workspace/marker.txt \
     containing exactly this single line: ctx-live-check\nThen reply with exactly: done";
 
+const THINKING_PROMPT: &str = "Think step by step before answering: a bat and a ball cost \
+    $1.10 total, the bat costs $1.00 more than the ball, what does the ball cost? \
+    Answer with just the number.";
+
 fn turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
     TurnSpec {
         engine_session: engine_session.map(str::to_owned),
@@ -141,6 +145,50 @@ async fn adapter_turns_run_tools_and_resume_in_the_sandbox() {
             "the resumed turn remembers the file: {answer}"
         );
         eprintln!("turn 2 ok: answer {answer:?}");
+    })
+    .await;
+}
+
+/// On haiku, whose API `thinking.display` default is already
+/// `summarized`, this proves `--thinking-display` is still accepted at
+/// the pin and that thinking text reaches `agent.reasoning` end to end;
+/// it does not prove text recovery on an omitted-default model.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and claude credentials"]
+async fn thinking_turns_stream_non_empty_reasoning() {
+    with_live_session(&LiveEngine::claude(), THINKING_PROMPT, async |live| {
+        let engine = ClaudeEngine::new();
+        let (events, outcome) = run_turn(
+            &live.driver,
+            &live.sandbox,
+            &engine,
+            &turn_spec(None, THINKING_PROMPT),
+        )
+        .await;
+        assert_eq!(outcome.end, Some(TurnEnd::Completed), "the turn succeeds");
+
+        let summaries: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::AgentReasoning(r) => Some(r.summary.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            summaries.iter().any(|s| !s.is_empty()),
+            "the turn should stream at least one non-empty reasoning summary; events: {events:?}"
+        );
+        let sample: String = summaries
+            .iter()
+            .find(|s| !s.is_empty())
+            .unwrap()
+            .chars()
+            .take(80)
+            .collect();
+        eprintln!(
+            "reasoning ok: {} summaries, first non-empty: {sample:?}",
+            summaries.len()
+        );
     })
     .await;
 }
