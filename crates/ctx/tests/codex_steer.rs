@@ -203,7 +203,7 @@ fn the_per_turn_advert_follows_the_drive() {
         prologue: None,
         system_prompt_extra: None,
         tools: None,
-        steer_settings: None,
+        settings: None,
         kit: None,
         watched: false,
     };

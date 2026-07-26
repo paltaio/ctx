@@ -15,7 +15,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::config::{Config, EgressConfig, SandboxConfig, SessionDefaults};
 use crate::egress::proxy::{EgressProxy, ProxyError};
-use crate::engine::claude::{ClaudeEngine, USAGE_WINDOW};
+use crate::engine::claude::{ClaudeEngine, ClaudeSettings, USAGE_WINDOW};
 use crate::engine::codex::CodexEngine;
 use crate::engine::{Engine, EngineError, LoginEnv, ModelInfo, UsageInfo};
 use crate::fork::{self, ForkError};
@@ -152,8 +152,9 @@ impl CtxBuilder {
     /// # Errors
     ///
     /// Returns an error for an empty `state_dir`, an invalid
-    /// `egress.extra_allow` entry, an unusable Docker endpoint, or a state
-    /// directory that cannot be opened.
+    /// `egress.extra_allow` entry, an invalid
+    /// `[engines.claude.settings]` deny entry, an unusable Docker
+    /// endpoint, or a state directory that cannot be opened.
     pub async fn build(self) -> Result<Ctx, CtxError> {
         let Config {
             state_dir,
@@ -218,7 +219,7 @@ impl CtxBuilder {
             login_env(
                 "claude", &pins, &driver, &sandbox, &binaries, &proxy, &scope,
             ),
-        );
+        )?;
         manager.register_engine(Arc::clone(&claude) as Arc<dyn Engine>);
         manager.register_engine(build_codex(login_env(
             "codex", &pins, &driver, &sandbox, &binaries, &proxy, &scope,
@@ -305,22 +306,33 @@ fn login_env(
     })
 }
 
-/// Assembles the claude adapter from config: the window settings, and
-/// the login wiring when one is built.
+/// Assembles the claude adapter from config: the window settings, the
+/// engine-native settings surface, and the login wiring when one is
+/// built.
+///
+/// # Errors
+///
+/// Returns [`CtxError::Config`] for an invalid
+/// `[engines.claude.settings]` deny entry.
 fn build_claude(
     engine_configs: &BTreeMap<String, crate::config::EngineConfig>,
     login: Option<LoginEnv>,
-) -> Arc<ClaudeEngine> {
+) -> Result<Arc<ClaudeEngine>, CtxError> {
     let engine_config = engine_configs.get("claude");
     let windows = engine_config.map(|e| e.windows.clone()).unwrap_or_default();
     let mut claude = ClaudeEngine::with_windows(windows);
     if let Some(window) = engine_config.and_then(|e| e.default_window) {
         claude = claude.with_default_window(window);
     }
+    if let Some(settings) = engine_config.map(|e| &e.settings) {
+        let settings =
+            ClaudeSettings::from_config(settings).map_err(|detail| CtxError::Config { detail })?;
+        claude = claude.with_settings(settings);
+    }
     if let Some(env) = login {
         claude = claude.with_login(env);
     }
-    Arc::new(claude)
+    Ok(Arc::new(claude))
 }
 
 /// Assembles the codex adapter: the login wiring when one is built.

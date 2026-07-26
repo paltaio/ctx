@@ -1,7 +1,8 @@
 //! The context-budget ladder against the fake engine: threshold
 //! escalation, `context.usage` throttling, steer-file delivery with the
 //! turn-end fallback, the kill backstop, the model-rebind window
-//! re-arm, and creation-time validation.
+//! re-arm, creation-time validation, and the per-agent engine-settings
+//! file riding ladder-less execs.
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
@@ -359,7 +360,7 @@ async fn an_undelivered_step_falls_back_to_injection_and_bumps_the_ack() {
     let specs = rig.engine.specs();
     assert_eq!(specs.len(), 2);
     assert_eq!(
-        specs[0].steer_settings.as_deref(),
+        specs[0].settings.as_deref(),
         Some("/ctx/sock/ladder-a1.settings.json"),
         "the settings container path rides every exec"
     );
@@ -688,11 +689,97 @@ async fn off_disables_the_ladder() {
     assert!(context_usage(&events).is_empty());
     let specs = rig.engine.specs();
     assert_eq!(specs.len(), 1, "no escalation turn");
-    assert_eq!(specs[0].steer_settings, None);
+    assert_eq!(specs[0].settings, None);
     let run = rig.store.run_dir(&sid).unwrap();
     assert!(
         !run.join("ladder-a1.settings.json").exists(),
         "no steer files are authored"
+    );
+}
+
+#[tokio::test]
+async fn an_engine_settings_file_rides_ladder_less_execs() {
+    const CONTENT: &str = r#"{"permissions":{"deny":["SendMessage"]}}"#;
+    // No window, so no ladder arms; the engine-settings file alone
+    // rides the exec.
+    let engine = ScriptEngine::new(&[lines(&[EXIT_OK.to_owned()])]).with_settings_file(CONTENT);
+    let rig = rig(engine);
+    let sid = rig
+        .manager
+        .create_session(create_spec("trimmed surface"))
+        .await
+        .unwrap();
+
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(
+        specs[0].settings.as_deref(),
+        Some("/ctx/sock/settings-a1.json"),
+        "the authored settings path rides the exec"
+    );
+    let run = rig.store.run_dir(&sid).unwrap();
+    let path = run.join("settings-a1.json");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), CONTENT);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+}
+
+#[tokio::test]
+async fn a_steer_less_armed_ladder_still_authors_the_standalone_file() {
+    const CONTENT: &str = r#"{"disableWorkflows":true}"#;
+    // The ladder arms (the engine reports a window) but the engine has
+    // no steer files: no merged file can carry the surface, so the
+    // standalone settings file rides the exec.
+    let engine = ScriptEngine::windowed(WINDOW, false, &[lines(&[EXIT_OK.to_owned()])])
+        .with_settings_file(CONTENT);
+    let rig = rig(engine);
+    let sid = rig
+        .manager
+        .create_session(create_spec("steer-less surface"))
+        .await
+        .unwrap();
+
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 1);
+    assert!(specs[0].watched, "the ladder is armed");
+    assert_eq!(
+        specs[0].settings.as_deref(),
+        Some("/ctx/sock/settings-a1.json"),
+        "the standalone file covers the exec when no steer file lands"
+    );
+    let run = rig.store.run_dir(&sid).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(run.join("settings-a1.json")).unwrap(),
+        CONTENT
+    );
+}
+
+#[tokio::test]
+async fn an_armed_ladder_authors_the_merged_file_and_no_standalone_one() {
+    let engine = ScriptEngine::windowed(WINDOW, true, &[lines(&[EXIT_OK.to_owned()])])
+        .with_settings_file("{}");
+    let rig = rig(engine);
+    let sid = rig
+        .manager
+        .create_session(create_spec("merged only"))
+        .await
+        .unwrap();
+
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let specs = rig.engine.specs();
+    assert_eq!(
+        specs[0].settings.as_deref(),
+        Some("/ctx/sock/ladder-a1.settings.json"),
+        "the armed ladder's merged file wins the exec"
+    );
+    let run = rig.store.run_dir(&sid).unwrap();
+    assert!(
+        !run.join("settings-a1.json").exists(),
+        "at most one settings file exists per agent"
     );
 }
 
@@ -814,10 +901,7 @@ async fn a_driven_turn_scales_the_ladder_from_the_runtime_window() {
     let specs = rig.engine.specs();
     assert_eq!(specs.len(), 1, "an acked steer needs no fallback turn");
     assert!(specs[0].watched, "the armed ladder marks the turn watched");
-    assert_eq!(
-        specs[0].steer_settings, None,
-        "the drive rides no hook files"
-    );
+    assert_eq!(specs[0].settings, None, "the drive rides no hook files");
     let usage = context_usage(&events);
     assert!(!usage.is_empty(), "the runtime window feeds the gauge");
     assert_eq!(usage[0], (430, WINDOW, 500));

@@ -45,6 +45,9 @@ pub(crate) struct ScriptEngine {
     /// Whether the engine claims a steer-file channel for mid-turn
     /// escalation delivery.
     steer: bool,
+    /// The engine-settings file content the engine declares for execs
+    /// without an armed ladder; `None` mirrors an empty surface.
+    settings: Option<String>,
     /// The steer capability the engine advertises; none/none by default.
     steer_advert: SteerAdvert,
     /// Texts the parsers' steer channels received; native texts record
@@ -103,6 +106,7 @@ impl ScriptEngine {
             model_windows: None,
             default_window: None,
             steer: false,
+            settings: None,
             steer_advert: SteerAdvert::default(),
             steered_texts: Arc::new(Mutex::new(Vec::new())),
             parser: None,
@@ -179,6 +183,14 @@ impl ScriptEngine {
     pub(crate) fn with_claude_session_files(mut self: Arc<Self>) -> Arc<Self> {
         Arc::get_mut(&mut self).unwrap().files_adapter =
             Some(Arc::new(ctx::engine::claude::ClaudeEngine::new()));
+        self
+    }
+
+    /// Declares an engine-settings file with the given content, so a
+    /// test can watch ladder-less execs author and load it; call on a
+    /// freshly built engine, before it is shared.
+    pub(crate) fn with_settings_file(mut self: Arc<Self>, content: &str) -> Arc<Self> {
+        Arc::get_mut(&mut self).unwrap().settings = Some(content.to_owned());
         self
     }
 
@@ -432,6 +444,16 @@ impl Engine for ScriptEngine {
             ack_name: format!("ladder-{agent}.ack.json"),
             settings_container: format!("/ctx/sock/ladder-{agent}.settings.json"),
         })
+    }
+
+    fn settings_file(&self, agent: &str) -> Option<ctx::engine::SettingsFile> {
+        self.settings
+            .as_ref()
+            .map(|content| ctx::engine::SettingsFile {
+                name: format!("settings-{agent}.json"),
+                content: content.clone(),
+                container: format!("/ctx/sock/settings-{agent}.json"),
+            })
     }
 
     async fn login(&self, _l: LoginCtx<'_>) -> Result<LoginFlow, EngineError> {

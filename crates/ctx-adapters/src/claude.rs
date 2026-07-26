@@ -5,7 +5,11 @@
 //! dontAsk`, so native tools execute without prompts; the engine's own
 //! subagent and workflow tools stay on and allowlisted, while
 //! `AskUserQuestion` and `ExitPlanMode` are disallowed so questions go
-//! through the harness helpers. The prompt rides on stdin.
+//! through the harness helpers. The prompt rides on stdin. Each exec
+//! loads at most one `--settings` file, the per-agent settings file:
+//! the `[engines.claude.settings]` surface ([`ClaudeSettings`]) and the
+//! context ladder's steer hook ride it as disjoint tenants, since the
+//! flag is last-wins whole-file replacement and never composes.
 //!
 //! First turns mint a fresh session id and pass it as `--session-id`, so
 //! the engine session is known from the exec's argv before the stream
@@ -27,11 +31,13 @@ use ctx_engine::{
     AccountInfo, AuthStatus, Compaction, Engine, EngineError, EngineId, ExecSpec, ForkPrefix,
     HealthReport, IoStep, LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome,
     LoginPromptDetail, LoginSink, ModelInfo, NativeEnd, NativeOp, Profile, ProfileAuth,
-    RateLimitSignal, Sandbox, SessionFile, SteerAdvert, SteerClass, SteerFiles, ToolSurface,
-    TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo, degraded, failed,
-    line_echoes_value, nonempty, now_unix_ms, oauth_status, proxy_env, read_credentials_json,
-    remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported, uuid_v4,
+    RateLimitSignal, Sandbox, SessionFile, SettingsFile, SteerAdvert, SteerClass, SteerFiles,
+    ToolSurface, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo, degraded,
+    failed, line_echoes_value, nonempty, now_unix_ms, oauth_status, proxy_env,
+    read_credentials_json, remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported,
+    uuid_v4,
 };
+use ctx_image::config::EngineSettingsConfig;
 use ctx_sandbox::{ExecHandle, SandboxError, SandboxId};
 use ctx_wire::kits::{McpServer, McpTransport, ResolvedKit};
 use ctx_wire::wire::{
@@ -48,6 +54,25 @@ const BIN: &str = "/ctx/engine-bin/claude/claude";
 /// Containment tools removed from the model's context outright, on
 /// every exec.
 const DISALLOWED_TOOLS: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
+
+/// The shipped default `permissions.deny` list: the CLI's own
+/// harness-shaped surfaces, which compete with the ctx harness or
+/// depend on a persistent or connected engine process the per-turn
+/// exec model never provides. A configured `deny` replaces it
+/// wholesale.
+const DEFAULT_DENY: [&str; 11] = [
+    "EnterPlanMode",
+    "ExitPlanMode",
+    "AskUserQuestion",
+    "SendMessage",
+    "PushNotification",
+    "RemoteTrigger",
+    "ReportFindings",
+    "ScheduleWakeup",
+    "CronCreate",
+    "CronDelete",
+    "CronList",
+];
 
 /// The standard allowlist: native tools granted permission to run
 /// without prompts. A definition `tools` list narrows within it.
@@ -202,6 +227,139 @@ const WINDOW_1M: u64 = 1_000_000;
 /// configured default names one.
 const WINDOW_DEFAULT: u64 = 200_000;
 
+/// The engine-native settings surface from `[engines.claude.settings]`:
+/// a `permissions.deny` list of bare tool names plus the engine disable
+/// switches, rendered into the per-agent settings file every turn exec
+/// loads via `--settings`. A bare-name deny entry removes its tool from
+/// the model's context and beats the `--allowedTools` grant, the same
+/// removal semantics as the `--disallowedTools` argv beside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the closed switch table: independent config keys, not a state machine"
+)]
+pub struct ClaudeSettings {
+    deny: Vec<String>,
+    disable_bundled_skills: bool,
+    disable_workflows: bool,
+    disable_remote_control: bool,
+    disable_claude_ai_connectors: bool,
+    disable_artifact: bool,
+}
+
+impl Default for ClaudeSettings {
+    /// The shipped surface: the default deny list, every switch off.
+    fn default() -> Self {
+        Self {
+            deny: DEFAULT_DENY.map(str::to_owned).to_vec(),
+            disable_bundled_skills: false,
+            disable_workflows: false,
+            disable_remote_control: false,
+            disable_claude_ai_connectors: false,
+            disable_artifact: false,
+        }
+    }
+}
+
+impl ClaudeSettings {
+    /// Validates and builds the surface from `[engines.claude.settings]`.
+    /// Deny entries must be bare tool names (`[A-Za-z][A-Za-z0-9_]*`):
+    /// a scoped rule like `Bash(rm *)` leaves the tool in context with
+    /// an unverified invocation-time denial shape, and a
+    /// standard-allowlist tool is not this knob's job to remove -
+    /// per-agent narrowing is a definition `tools` list. Duplicates
+    /// collapse; unknown names stay legal, since the deny surface is
+    /// pin-fluid and legitimate entries name tools outside the
+    /// documented surface. A configured `deny` replaces the shipped
+    /// default wholesale; an empty list means no deny entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns the rejected entry's failure, for the caller to fail
+    /// config load with.
+    pub fn from_config(config: &EngineSettingsConfig) -> Result<Self, String> {
+        let deny = match &config.deny {
+            None => DEFAULT_DENY.map(str::to_owned).to_vec(),
+            Some(entries) => {
+                let mut deny: Vec<String> = Vec::new();
+                for entry in entries {
+                    if !is_bare_tool_name(entry) {
+                        return Err(format!(
+                            "[engines.claude.settings] deny entry {entry:?} is not a bare \
+                             tool name"
+                        ));
+                    }
+                    if ALLOWED_TOOLS.contains(&entry.as_str()) {
+                        return Err(format!(
+                            "[engines.claude.settings] deny entry {entry:?} names a \
+                             standard-allowlist tool; narrow per agent with a definition \
+                             tools list instead"
+                        ));
+                    }
+                    if !deny.iter().any(|kept| kept == entry) {
+                        deny.push(entry.clone());
+                    }
+                }
+                deny
+            }
+        };
+        Ok(Self {
+            deny,
+            disable_bundled_skills: config.disable_bundled_skills,
+            disable_workflows: config.disable_workflows,
+            disable_remote_control: config.disable_remote_control,
+            disable_claude_ai_connectors: config.disable_claude_ai_connectors,
+            disable_artifact: config.disable_artifact,
+        })
+    }
+
+    /// The deny list as rendered, for assertions.
+    pub fn deny(&self) -> &[String] {
+        &self.deny
+    }
+
+    /// The surface's tenants of the per-agent settings file:
+    /// `permissions.deny` when the list is non-empty, plus each switch
+    /// set true under its engine key. Empty means the surface
+    /// contributes nothing and a hook-less exec carries no `--settings`.
+    fn tenants(&self) -> Map<String, Value> {
+        let mut tenants = Map::new();
+        if !self.deny.is_empty() {
+            tenants.insert("permissions".to_owned(), json!({ "deny": self.deny }));
+        }
+        for (key, on) in [
+            ("disableBundledSkills", self.disable_bundled_skills),
+            ("disableWorkflows", self.disable_workflows),
+            ("disableRemoteControl", self.disable_remote_control),
+            (
+                "disableClaudeAiConnectors",
+                self.disable_claude_ai_connectors,
+            ),
+            ("disableArtifact", self.disable_artifact),
+        ] {
+            if on {
+                tenants.insert(key.to_owned(), Value::Bool(true));
+            }
+        }
+        tenants
+    }
+}
+
+/// Whether a deny entry is a bare tool name: `[A-Za-z][A-Za-z0-9_]*`.
+fn is_bare_tool_name(entry: &str) -> bool {
+    let mut chars = entry.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The per-agent settings file's name in the session run dir; one file
+/// per agent whatever mix of tenants it carries.
+fn settings_name(agent: &str) -> String {
+    format!("settings-{agent}.json")
+}
+
 /// The claude engine adapter.
 #[derive(Debug, Clone, Default)]
 pub struct ClaudeEngine {
@@ -211,6 +369,9 @@ pub struct ClaudeEngine {
     /// Window for models the map and the `[1m]` rule both miss; absent,
     /// [`WINDOW_DEFAULT`] stands.
     default_window: Option<u64>,
+    /// The engine-native settings surface rendered into every agent's
+    /// settings file; the shipped default unless config replaces it.
+    settings: ClaudeSettings,
     /// The wiring login flows run against; without it login is
     /// unsupported.
     login: Option<LoginEnv>,
@@ -285,6 +446,14 @@ impl ClaudeEngine {
     #[must_use]
     pub fn with_default_window(mut self, window: u64) -> Self {
         self.default_window = Some(window);
+        self
+    }
+
+    /// Sets the engine-native settings surface from
+    /// `[engines.claude.settings]`.
+    #[must_use]
+    pub fn with_settings(mut self, settings: ClaudeSettings) -> Self {
+        self.settings = settings;
         self
     }
 
@@ -664,8 +833,9 @@ impl Engine for ClaudeEngine {
             argv.push(append);
         }
         // The one exception to `--setting-sources ""`: the host-authored
-        // steer settings file registering the ladder's delivery hook.
-        if let Some(settings) = &t.steer_settings {
+        // merged per-agent settings file, carrying the settings surface
+        // and the ladder's delivery hook as disjoint tenants.
+        if let Some(settings) = &t.settings {
             argv.push("--settings".to_owned());
             argv.push(settings.clone());
         }
@@ -732,26 +902,44 @@ impl Engine for ClaudeEngine {
         // Per-agent names, greppable in the run dir: the settings file
         // registers a PostToolUse hook whose command carries the agent's
         // state and ack container paths in argv, so the shim needs no
-        // environment and no agent-matching logic.
-        let settings_name = format!("ladder-{agent}.settings.json");
+        // environment and no agent-matching logic. The `--settings`
+        // flag is last-wins whole-file replacement, so the hook and the
+        // settings surface compose here into the one JSON object each
+        // exec loads: the surface owns `permissions` and the switch
+        // keys, the ladder owns `hooks`, no key is shared.
+        let settings_name = settings_name(agent);
         let state_name = format!("ladder-{agent}.state.json");
         let ack_name = format!("ladder-{agent}.ack.json");
         let command = format!("{SHIM_BIN} hook {SOCK_MOUNT}/{state_name} {SOCK_MOUNT}/{ack_name}");
-        let settings = json!({
-            "hooks": {
+        let mut merged = self.settings.tenants();
+        merged.insert(
+            "hooks".to_owned(),
+            json!({
                 "PostToolUse": [{
                     "matcher": "*",
                     "hooks": [{"type": "command", "command": command}],
                 }],
-            },
-        })
-        .to_string();
+            }),
+        );
         Some(SteerFiles {
             settings_container: format!("{SOCK_MOUNT}/{settings_name}"),
             settings_name,
-            settings,
+            settings: Value::Object(merged).to_string(),
             state_name,
             ack_name,
+        })
+    }
+
+    fn settings_file(&self, agent: &str) -> Option<SettingsFile> {
+        let tenants = self.settings.tenants();
+        if tenants.is_empty() {
+            return None;
+        }
+        let name = settings_name(agent);
+        Some(SettingsFile {
+            container: format!("{SOCK_MOUNT}/{name}"),
+            content: Value::Object(tenants).to_string(),
+            name,
         })
     }
 

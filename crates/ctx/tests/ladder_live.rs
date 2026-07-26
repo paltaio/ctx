@@ -173,6 +173,124 @@ async fn a_threshold_message_reaches_the_live_agent_mid_turn() {
     killed.expect("the session sandbox should be destroyed");
 }
 
+/// The engine-settings surface live, with the shipped default deny list
+/// active (no `[engines.claude.settings]` in config) and every switch
+/// off: one real session proves a default-denied tool that is
+/// observable headless (`SendMessage`) absent from the turn's
+/// `system/init` tools in the raw log, and the steer ladder still
+/// firing through the merged per-agent settings file - the
+/// merged-settings regression check.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and claude credentials"]
+async fn the_default_deny_rides_the_merged_file_and_the_ladder_still_fires() {
+    build_test_image().await;
+    let (state, _profile_dir) = seed_state(&LiveEngine::claude()).await;
+    let config = Config {
+        state_dir: state.path().to_owned(),
+        sandbox: SandboxConfig {
+            image: TEST_TAG.to_owned(),
+            ..SandboxConfig::default()
+        },
+        ..Config::default()
+    };
+    let ctx = Ctx::builder().config(config).build().await.unwrap();
+    let spec = SessionSpec {
+        engine: "claude".to_owned(),
+        model: Some("haiku".to_owned()),
+        effort: None,
+        prompt: PROMPT.to_owned(),
+        profiles: BTreeMap::from([("claude".to_owned(), "default".to_owned())]),
+        policies: Some(ladder()),
+        ..SessionSpec::default()
+    };
+    let sess = ctx.create_session(spec).await.unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("settings-surface session {sid} created");
+    let store = FsStore::open(state.path()).unwrap();
+
+    let outcome = AssertUnwindSafe(async {
+        let events = wait_until(&store, &sid, Duration::from_mins(5), |events| {
+            events.iter().any(|e| {
+                matches!(e, Event::SessionState(s)
+                    if s.state == SessionState::Completed || s.state == SessionState::Failed)
+            })
+        })
+        .await;
+        assert!(
+            events.iter().any(|e| matches!(e, Event::SessionState(s)
+                if s.state == SessionState::Completed)),
+            "the session completes: {events:#?}"
+        );
+        let session_dir = state.path().join("sessions").join(&sid);
+
+        // The merged file on disk carries both tenants.
+        let merged: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(session_dir.join("run/settings-a1.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            merged["hooks"]["PostToolUse"].is_array(),
+            "the ladder tenant is present: {merged}"
+        );
+        let deny = merged["permissions"]["deny"].as_array().unwrap();
+        assert!(
+            deny.iter().any(|n| n == "SendMessage"),
+            "the surface tenant carries the default deny: {merged}"
+        );
+
+        // (a) The default deny removed SendMessage from the model's
+        // context: the turn's system/init line lists the offered tools.
+        let raw = std::fs::read_to_string(session_dir.join("raw/t0001-a1")).unwrap();
+        let init = raw
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|v| v["type"] == "system" && v["subtype"] == "init")
+            .expect("the raw log carries the init line");
+        let tools: Vec<&str> = init["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.as_str())
+            .collect();
+        assert!(tools.contains(&"Bash"), "the tool list parsed: {tools:?}");
+        for denied in ["SendMessage", "CronCreate", "CronDelete", "CronList"] {
+            assert!(
+                !tools.contains(&denied),
+                "{denied} left init.tools under the default deny: {tools:?}"
+            );
+        }
+        assert!(
+            tools.contains(&"Workflow"),
+            "switches stay off: the workflow surface survives: {tools:?}"
+        );
+        eprintln!("init.tools ({}): {tools:?}", tools.len());
+
+        // (b) The ladder still fires through the merged file: the
+        // codeword reached the model mid-turn.
+        let (text, _) = session_result(&events).expect("the session yields a result");
+        assert!(
+            text.contains(CODEWORD),
+            "the escalation message reached the agent: {text:?}"
+        );
+        let turns = std::fs::read_dir(session_dir.join("raw")).unwrap().count();
+        assert_eq!(turns, 1, "the codeword arrived within the first turn");
+        let ack: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(session_dir.join("run/ladder-a1.ack.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ack["step"], 1, "the hook bumped the ack");
+        eprintln!("result text: {text:?}");
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+}
+
 // The codex app-server drive, live.
 
 /// Builds a live ctx over a state dir seeded with the codex profile.

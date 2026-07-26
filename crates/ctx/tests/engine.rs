@@ -36,7 +36,7 @@ fn turn(engine_session: Option<&str>) -> TurnSpec {
         prologue: None,
         system_prompt_extra: None,
         tools: None,
-        steer_settings: None,
+        settings: None,
         kit: None,
         watched: false,
     }

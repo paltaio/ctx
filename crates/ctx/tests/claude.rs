@@ -8,7 +8,8 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-use ctx::engine::claude::{ClaudeEngine, ClaudeParser, is_uuid, run_login_flow};
+use ctx::config::EngineSettingsConfig;
+use ctx::engine::claude::{ClaudeEngine, ClaudeParser, ClaudeSettings, is_uuid, run_login_flow};
 use ctx::engine::{
     AccountInfo, Compaction, Engine, EngineError, NativeEnd, NativeOp, ProfileAuth, SteerClass,
     TurnEnd, TurnOutcome, TurnParser, TurnSpec,
@@ -318,22 +319,23 @@ fn the_prompt_rides_stdin_not_argv() {
 }
 
 #[test]
-fn steer_settings_ride_the_settings_flag() {
+fn the_settings_path_rides_the_settings_flag() {
     let engine = ClaudeEngine::new();
     let argv = sandbox_exec(engine.turn_command(&spec(None))).argv;
     assert!(
         !argv.iter().any(|a| a == "--settings"),
-        "the flag is absent without an armed ladder"
+        "the flag is absent when no settings file is authored"
     );
 
     let turn = TurnSpec {
-        steer_settings: Some("/ctx/sock/ladder-a1.settings.json".to_owned()),
+        settings: Some("/ctx/sock/settings-a1.json".to_owned()),
         ..spec(None)
     };
     let argv = sandbox_exec(engine.turn_command(&turn)).argv;
     assert_eq!(
         flag_value(&argv, "--settings"),
-        Some("/ctx/sock/ladder-a1.settings.json")
+        Some("/ctx/sock/settings-a1.json"),
+        "the merged per-agent settings file is the single --settings"
     );
     assert_eq!(
         flag_value(&argv, "--setting-sources"),
@@ -590,13 +592,10 @@ fn steer_files_register_the_hook_with_container_paths_in_argv() {
     let files = ClaudeEngine::new()
         .steer_files("a2")
         .expect("claude steers through hooks");
-    assert_eq!(files.settings_name, "ladder-a2.settings.json");
+    assert_eq!(files.settings_name, "settings-a2.json");
     assert_eq!(files.state_name, "ladder-a2.state.json");
     assert_eq!(files.ack_name, "ladder-a2.ack.json");
-    assert_eq!(
-        files.settings_container,
-        "/ctx/sock/ladder-a2.settings.json"
-    );
+    assert_eq!(files.settings_container, "/ctx/sock/settings-a2.json");
 
     let settings: serde_json::Value = serde_json::from_str(&files.settings).unwrap();
     let hook = &settings["hooks"]["PostToolUse"][0];
@@ -608,6 +607,165 @@ fn steer_files_register_the_hook_with_container_paths_in_argv() {
         "/usr/local/bin/ctx-shim hook /ctx/sock/ladder-a2.state.json \
          /ctx/sock/ladder-a2.ack.json"
     );
+}
+
+/// The shipped default `permissions.deny` names.
+const DEFAULT_DENY: [&str; 11] = [
+    "EnterPlanMode",
+    "ExitPlanMode",
+    "AskUserQuestion",
+    "SendMessage",
+    "PushNotification",
+    "RemoteTrigger",
+    "ReportFindings",
+    "ScheduleWakeup",
+    "CronCreate",
+    "CronDelete",
+    "CronList",
+];
+
+/// A surface built from `[engines.claude.settings]` values.
+fn surface(deny: Option<&[&str]>) -> EngineSettingsConfig {
+    EngineSettingsConfig {
+        deny: deny.map(|names| names.iter().map(|n| (*n).to_owned()).collect()),
+        ..EngineSettingsConfig::default()
+    }
+}
+
+#[test]
+fn an_absent_deny_key_ships_the_default_list() {
+    let settings = ClaudeSettings::from_config(&EngineSettingsConfig::default()).unwrap();
+    assert_eq!(settings.deny(), DEFAULT_DENY.map(str::to_owned));
+    assert_eq!(settings, ClaudeSettings::default());
+}
+
+#[test]
+fn a_configured_deny_replaces_the_default_wholesale() {
+    let settings = ClaudeSettings::from_config(&surface(Some(&["NotebookEdit"]))).unwrap();
+    assert_eq!(settings.deny(), ["NotebookEdit".to_owned()]);
+
+    let none = ClaudeSettings::from_config(&surface(Some(&[]))).unwrap();
+    assert_eq!(none.deny(), [] as [String; 0], "an empty list means none");
+}
+
+#[test]
+fn deny_validation_rejects_scoped_rules_and_allowlist_names() {
+    for entry in ["Bash(rm *)", "Web Fetch", "1Tool", ""] {
+        let err = ClaudeSettings::from_config(&surface(Some(&[entry]))).unwrap_err();
+        assert!(
+            err.contains("not a bare tool name") && err.contains(entry),
+            "{entry:?} rejects naming the entry: {err}"
+        );
+    }
+    for entry in ["Bash", "Workflow", "Task", "Agent"] {
+        let err = ClaudeSettings::from_config(&surface(Some(&[entry]))).unwrap_err();
+        assert!(
+            err.contains("standard-allowlist") && err.contains(entry),
+            "{entry:?} rejects naming the entry: {err}"
+        );
+    }
+}
+
+#[test]
+fn deny_duplicates_collapse_and_unknown_names_stay_legal() {
+    let settings = ClaudeSettings::from_config(&surface(Some(&[
+        "DesignSync",
+        "NotARealTool",
+        "DesignSync",
+    ])))
+    .unwrap();
+    assert_eq!(
+        settings.deny(),
+        ["DesignSync".to_owned(), "NotARealTool".to_owned()],
+        "duplicates collapse, order kept; unknown names pass"
+    );
+}
+
+#[test]
+fn the_merged_settings_file_carries_the_surface_and_the_hook() {
+    // Ladder active + surface non-empty: one JSON object, the surface
+    // owning `permissions`, the ladder owning `hooks`.
+    let files = ClaudeEngine::new().steer_files("a1").unwrap();
+    let merged: serde_json::Value = serde_json::from_str(&files.settings).unwrap();
+    assert_eq!(
+        merged["permissions"]["deny"],
+        serde_json::json!(DEFAULT_DENY)
+    );
+    assert!(merged["hooks"]["PostToolUse"].is_array());
+    assert_eq!(
+        merged.as_object().unwrap().len(),
+        2,
+        "no switch keys while every switch is off: {merged}"
+    );
+
+    // Ladder active + surface empty: the hook-only file.
+    let empty = ClaudeEngine::new()
+        .with_settings(ClaudeSettings::from_config(&surface(Some(&[]))).unwrap())
+        .steer_files("a1")
+        .unwrap();
+    let hook_only: serde_json::Value = serde_json::from_str(&empty.settings).unwrap();
+    assert_eq!(
+        hook_only.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["hooks"]
+    );
+}
+
+#[test]
+fn the_settings_file_carries_the_surface_alone_or_nothing() {
+    // No ladder + surface non-empty: the file carries the surface alone.
+    let file = ClaudeEngine::new()
+        .settings_file("a3")
+        .expect("the default surface is non-empty");
+    assert_eq!(file.name, "settings-a3.json");
+    assert_eq!(file.container, "/ctx/sock/settings-a3.json");
+    let content: serde_json::Value = serde_json::from_str(&file.content).unwrap();
+    assert_eq!(
+        content,
+        serde_json::json!({"permissions": {"deny": DEFAULT_DENY}})
+    );
+
+    // No ladder + surface empty: no file, so the exec carries no
+    // `--settings` at all.
+    let empty = ClaudeEngine::new()
+        .with_settings(ClaudeSettings::from_config(&surface(Some(&[]))).unwrap());
+    assert_eq!(empty.settings_file("a3"), None);
+}
+
+#[test]
+fn switches_render_camel_case_keys_only_when_set() {
+    let config = EngineSettingsConfig {
+        deny: Some(vec!["DesignSync".to_owned()]),
+        disable_bundled_skills: true,
+        disable_workflows: true,
+        disable_remote_control: true,
+        disable_claude_ai_connectors: true,
+        disable_artifact: true,
+    };
+    let engine = ClaudeEngine::new().with_settings(ClaudeSettings::from_config(&config).unwrap());
+    let content: serde_json::Value =
+        serde_json::from_str(&engine.settings_file("a1").unwrap().content).unwrap();
+    assert_eq!(
+        content,
+        serde_json::json!({
+            "permissions": {"deny": ["DesignSync"]},
+            "disableBundledSkills": true,
+            "disableWorkflows": true,
+            "disableRemoteControl": true,
+            "disableClaudeAiConnectors": true,
+            "disableArtifact": true,
+        })
+    );
+
+    // A switch alone keeps the surface non-empty with no permissions key.
+    let one = EngineSettingsConfig {
+        deny: Some(Vec::new()),
+        disable_workflows: true,
+        ..EngineSettingsConfig::default()
+    };
+    let engine = ClaudeEngine::new().with_settings(ClaudeSettings::from_config(&one).unwrap());
+    let content: serde_json::Value =
+        serde_json::from_str(&engine.settings_file("a1").unwrap().content).unwrap();
+    assert_eq!(content, serde_json::json!({"disableWorkflows": true}));
 }
 
 #[test]

@@ -530,6 +530,12 @@ struct Agent {
     last_raw: Option<String>,
     /// The agent's last final message.
     last_text: Option<String>,
+    /// The in-container path of the agent's authored engine-settings
+    /// file, riding execs with no landed steer settings file; a landed
+    /// steer file carries the engine's settings surface itself.
+    settings: Option<String>,
+    /// Whether engine-settings authoring has been attempted.
+    settings_ready: bool,
     /// The agent's context-budget ladder, when the policy is armed and
     /// the engine reports a window for its model.
     ladder: Option<Ladder>,
@@ -1826,6 +1832,8 @@ impl SessionTask {
             turn_resumed: false,
             last_raw: None,
             last_text: None,
+            settings: None,
+            settings_ready: false,
             ladder,
             ladder_stale: false,
             rebind: None,
@@ -1946,6 +1954,8 @@ impl SessionTask {
                     turn_resumed: false,
                     last_raw: None,
                     last_text: None,
+                    settings: None,
+                    settings_ready: false,
                     ladder,
                     ladder_stale: false,
                     rebind,
@@ -2777,6 +2787,10 @@ impl SessionTask {
                 // read the log to decide its bridge.
                 agent.carry_dirty = true;
                 agent.ladder_stale = true;
+                // The settings surface is the adapter's; the new
+                // engine's file is authored at the next turn boundary.
+                agent.settings = None;
+                agent.settings_ready = false;
                 let escaped = if let Some(retry) = agent.retry.take() {
                     retry.token.cancel();
                     agent.rate_waited_s = agent.rate_waited_s.saturating_sub(retry.wait_s);
@@ -2925,6 +2939,8 @@ impl SessionTask {
             turn_resumed: false,
             last_raw: None,
             last_text: None,
+            settings: None,
+            settings_ready: false,
             ladder,
             ladder_stale: false,
             rebind: None,
@@ -3135,6 +3151,8 @@ impl SessionTask {
                 turn_resumed: false,
                 last_raw: None,
                 last_text: None,
+                settings: None,
+                settings_ready: false,
                 ladder: None,
                 ladder_stale: false,
                 rebind: None,
@@ -4462,7 +4480,8 @@ impl SessionTask {
                     level: "warn".to_owned(),
                     message: format!(
                         "agent {id}: steer files not authored ({detail}); context-budget \
-                         escalations fall back to turn-boundary injection"
+                         escalations fall back to turn-boundary injection and the engine \
+                         settings surface rides the standalone settings file"
                     ),
                 }))
                 .await;
@@ -4475,6 +4494,63 @@ impl SessionTask {
                 .await;
             }
         }
+    }
+
+    /// Authors an agent's engine-settings file in the session run dir
+    /// ahead of an exec with no landed steer settings file; a landed
+    /// steer file carries the engine's settings surface itself, so
+    /// nothing is authored here. Runs after [`Self::ensure_steer`], so
+    /// `ladder.steer` is populated iff the merged file actually landed:
+    /// a steer-less engine and a failed steer authoring both fall
+    /// through to the standalone file. One attempt per agent per
+    /// process: fresh agents re-author from the live config after a
+    /// daemon restart, adoption, or revival recreates the run dir. A
+    /// failure leaves the exec without a settings flag, never naming a
+    /// path that does not exist.
+    async fn ensure_settings(&mut self, id: &str) {
+        let file = {
+            let Some(agent) = self.agents.get_mut(id) else {
+                return;
+            };
+            let steered = agent
+                .ladder
+                .as_ref()
+                .is_some_and(|ladder| ladder.steer.is_some());
+            if steered || agent.settings_ready {
+                return;
+            }
+            agent.settings_ready = true;
+            agent.engine.settings_file(id)
+        };
+        let Some(file) = file else { return };
+        let store = Arc::clone(&self.store);
+        let sid = self.sid.clone();
+        let name = file.name;
+        let content = file.content;
+        let authored = tokio::task::spawn_blocking(move || {
+            let run = store.run_dir(&sid).map_err(|e| e.to_string())?;
+            hostwrite::write_replacing(&run.join(&name), content.as_bytes(), Some(0o644))
+                .map_err(|e| e.to_string())
+        })
+        .await;
+        let detail = match authored {
+            Ok(Ok(())) => {
+                if let Some(agent) = self.agents.get_mut(id) {
+                    agent.settings = Some(file.container);
+                }
+                return;
+            }
+            Ok(Err(detail)) => detail,
+            Err(_) => "authoring task failed".to_owned(),
+        };
+        self.emit(Event::Log(Log {
+            level: "warn".to_owned(),
+            message: format!(
+                "agent {id}: engine settings file not authored ({detail}); execs run \
+                 without the engine settings surface"
+            ),
+        }))
+        .await;
     }
 
     /// Rewrites an agent's steer state file with the newly armed step. A
@@ -5468,6 +5544,7 @@ impl SessionTask {
             None => prompt,
         };
         self.ensure_steer(id).await;
+        self.ensure_settings(id).await;
         // A watched turn runs under the engine's driven control surface,
         // which takes no per-invocation settings and reads the
         // session-owned files instead; those files are agent-writable
@@ -5802,12 +5879,12 @@ impl SessionTask {
             prologue: Some(prologue),
             system_prompt_extra: agent.system_prompt_extra.clone(),
             tools: agent.tools.clone(),
-            steer_settings: agent
+            settings: agent
                 .ladder
                 .as_ref()
-                .filter(|ladder| ladder.backstop == Backstop::Armed)
                 .and_then(|ladder| ladder.steer.as_ref())
-                .map(|paths| paths.settings.clone()),
+                .map(|paths| paths.settings.clone())
+                .or_else(|| agent.settings.clone()),
             kit: self.meta.kit.clone(),
             watched: armed,
         };

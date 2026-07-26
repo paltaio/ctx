@@ -194,6 +194,19 @@ pub trait Engine: Send + Sync {
         None
     }
 
+    /// The agent's engine-settings file, carrying the adapter's
+    /// engine-native settings surface alone. It covers execs with no
+    /// landed steer settings file: when [`Engine::steer_files`] yields
+    /// files and they land, that file must carry the settings surface
+    /// itself (the adapter's merge responsibility), so at most one
+    /// settings file exists per agent. `None` for an engine or
+    /// deployment whose surface is empty, whose execs then carry no
+    /// settings flag.
+    fn settings_file(&self, agent: &str) -> Option<SettingsFile> {
+        let _ = agent;
+        None
+    }
+
     /// The engine's per-invocation tool-restriction surface: the
     /// standard allowlist a definition `tools` list narrows within, and
     /// the containment entries that are never grantable. `None` for an
@@ -366,9 +379,11 @@ pub struct TurnSpec {
     /// own vocabulary; only set for engines with a tool-restriction
     /// mechanism ([`Engine::tool_surface`]).
     pub tools: Option<Vec<String>>,
-    /// The in-container path of the agent's steer settings file, when a
-    /// context-budget ladder is armed for it.
-    pub steer_settings: Option<String>,
+    /// The in-container path of the agent's per-agent settings file:
+    /// the merged steer-and-surface file while a ladder's steer file
+    /// landed, the standalone engine-settings file otherwise, and
+    /// `None` when neither is authored.
+    pub settings: Option<String>,
     /// The session's kit snapshot, for engines whose kit surface rides
     /// the turn exec instead of authored config alone; `None` for a
     /// kit-less session.
@@ -404,13 +419,26 @@ pub struct ForkPrefix {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SteerFiles {
     pub settings_name: String,
-    /// The settings content registering the delivery hook.
+    /// The settings content: the delivery hook, merged with the
+    /// engine's settings surface when the adapter carries one.
     pub settings: String,
     pub state_name: String,
     pub ack_name: String,
     /// The settings file's in-container path, passed on every exec via
-    /// [`TurnSpec::steer_settings`].
+    /// [`TurnSpec::settings`].
     pub settings_container: String,
+}
+
+/// A per-agent engine-settings file, named relative to the session run
+/// dir (mounted at `/ctx/sock`): host-authored at mode 0644 before the
+/// agent's next exec, read-only from inside.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsFile {
+    pub name: String,
+    pub content: String,
+    /// The file's in-container path, passed on every exec via
+    /// [`TurnSpec::settings`].
+    pub container: String,
 }
 
 /// An engine's per-invocation tool-restriction surface, ctx's own

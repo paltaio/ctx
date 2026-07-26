@@ -145,6 +145,37 @@ pub struct EngineConfig {
     /// map nor the engine's model-name rule covers; codex reports its
     /// window at runtime and ignores this key.
     pub default_window: Option<u64>,
+    /// Engine-native settings, rendered by the engine's adapter into
+    /// the per-agent settings file each of its execs loads; consumed by
+    /// the claude adapter.
+    pub settings: EngineSettingsConfig,
+}
+
+/// An engine's native-settings surface (`[engines.<id>.settings]`).
+/// The key table is closed: an unknown key fails config load.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the closed switch table: independent config keys, not a state machine"
+)]
+pub struct EngineSettingsConfig {
+    /// Bare tool names denied engine-side, removing each named tool
+    /// from the model's context. Replaces the adapter's shipped default
+    /// list wholesale; an empty list means no deny entries, and an
+    /// absent key means the shipped default.
+    pub deny: Option<Vec<String>>,
+    /// Drops the engine's bundled skills and their slash commands.
+    pub disable_bundled_skills: bool,
+    /// Removes the engine's native workflow surface.
+    pub disable_workflows: bool,
+    /// Blocks the engine's remote-control transport.
+    pub disable_remote_control: bool,
+    /// Keeps the engine from auto-connecting provider-cloud MCP
+    /// connectors.
+    pub disable_claude_ai_connectors: bool,
+    /// Disables the engine's artifact-publishing tool.
+    pub disable_artifact: bool,
 }
 
 /// Session defaults (`[defaults]`), applied when a
@@ -352,6 +383,53 @@ mod tests {
             off.defaults.policies.context_budget,
             Some(ContextBudgetPolicy::Off)
         );
+    }
+
+    #[test]
+    fn the_engine_settings_table_parses() {
+        let config: Config = toml::from_str(
+            r#"
+            [engines.claude.settings]
+            deny = ["NotebookEdit", "SendMessage", "DesignSync"]
+            disable_workflows = true
+            "#,
+        )
+        .unwrap();
+        let settings = &config.engines["claude"].settings;
+        assert_eq!(
+            settings.deny.as_deref(),
+            Some(
+                ["NotebookEdit", "SendMessage", "DesignSync"]
+                    .map(str::to_owned)
+                    .as_slice()
+            )
+        );
+        assert!(settings.disable_workflows);
+        assert!(!settings.disable_bundled_skills);
+        assert!(!settings.disable_remote_control);
+        assert!(!settings.disable_claude_ai_connectors);
+        assert!(!settings.disable_artifact);
+
+        // An absent deny key is distinct from an empty list: the former
+        // keeps the adapter's shipped default, the latter means none.
+        let empty: Config = toml::from_str("[engines.claude.settings]\ndeny = []").unwrap();
+        assert_eq!(
+            empty.engines["claude"].settings.deny.as_deref(),
+            Some(&[][..])
+        );
+        let absent: Config = toml::from_str("[engines.claude]\n").unwrap();
+        assert_eq!(absent.engines["claude"].settings.deny, None);
+    }
+
+    #[test]
+    fn an_unknown_engine_settings_key_fails_config_load() {
+        for text in [
+            "[engines.claude.settings]\ndisable_worklfows = true",
+            "[engines.claude.settings]\ndisableWorkflows = true",
+            "[engines.claude.settings]\nallow = [\"Bash\"]",
+        ] {
+            assert!(toml::from_str::<Config>(text).is_err(), "accepted {text:?}");
+        }
     }
 
     #[test]
