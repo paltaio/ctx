@@ -1308,6 +1308,7 @@ fn an_agent_compacted_event_round_trips() {
             cap_halvings: 1,
             floor_overrun: true,
         },
+        trigger: Some("auto".into()),
     });
     assert_eq!(event.wire_type(), "agent.compacted");
     let frame = EventFrame::new("s1", 5, &event).unwrap();
@@ -1317,17 +1318,20 @@ fn an_agent_compacted_event_round_trips() {
     };
     assert_eq!(Event::decode(&parsed.r#type, &parsed.data).unwrap(), event);
 
-    // An empty elision still rides the payload, every field explicit.
+    // An empty elision still rides the payload, every field explicit;
+    // an absent trigger stays off the payload.
     let empty = Event::AgentCompacted(AgentCompacted {
         agent_id: "a1".into(),
         tokens_before: 100,
         tokens_after: 90,
         window: 200_000,
         elision: CarryElision::default(),
+        trigger: None,
     });
     let data = empty.to_data().unwrap();
     assert_eq!(data["elision"]["messages_trimmed"], json!(0));
     assert_eq!(data["elision"]["floor_overrun"], json!(false));
+    assert!(data.get("trigger").is_none());
 }
 
 #[test]
@@ -1345,6 +1349,7 @@ fn an_agent_compacted_event_tolerates_unknown_fields() {
     assert_eq!(compacted.tokens_before, 5);
     assert_eq!(compacted.tokens_after, 2);
     assert_eq!(compacted.window, 3);
+    assert_eq!(compacted.trigger, None, "an absent trigger defaults");
     assert!(compacted.elision.floor_overrun);
     assert_eq!(
         compacted.elision.messages_trimmed, 0,

@@ -14,8 +14,8 @@ use ctx::harness::HarnessConfig;
 use ctx::session::{ManagerConfig, SessionError};
 use ctx::store::{AgentMeta, SessionMeta, Store};
 use ctx::wire::{
-    AgentStatus, ContextBudget, ContextBudgetPolicy, EngineDeathPolicy, Event, Policies,
-    SessionState,
+    AgentStatus, CarryElision, ContextBudget, ContextBudgetPolicy, EngineDeathPolicy, Event,
+    Policies, SessionState,
 };
 
 #[path = "common/fake.rs"]
@@ -123,6 +123,42 @@ async fn a_provider_model_swap_surfaces_and_rescales_the_ladder() {
         *windows.last().unwrap(),
         1_000_000,
         "the ladder rescaled to the served window: {windows:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_engine_native_compaction_emits_one_window_stamped_event() {
+    // The arm-time name-derived window the core stamps at the mid-turn
+    // marker; the captured turn's result rescales the ladder only at
+    // turn end.
+    const NAME_DERIVED: u64 = 200_000;
+    let engine = ScriptEngine::claude_parsed(NAME_DERIVED, &[claude_fixture("compact-auto.jsonl")]);
+    let rig = rig(engine);
+    let sid = rig
+        .manager
+        .create_session(create_spec("fill the context"))
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let compacted: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::AgentCompacted(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(compacted.len(), 1, "one marker, one event: {events:#?}");
+    let event = compacted[0];
+    assert_eq!(event.agent_id, "a1");
+    assert_eq!(event.tokens_before, 24_823);
+    assert_eq!(event.tokens_after, 1_823);
+    assert_eq!(event.window, NAME_DERIVED, "the core stamps the window");
+    assert_eq!(event.trigger.as_deref(), Some("auto"));
+    assert_eq!(
+        event.elision,
+        CarryElision::default(),
+        "an engine-native compaction rides an empty elision"
     );
 }
 

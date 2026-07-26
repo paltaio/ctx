@@ -9,7 +9,7 @@ import {
 } from "../actions";
 import { fileName, isImagePath, splitAttachments } from "../attachments";
 import { argsCommand, argsPaths, compactJson, fmtCost, fmtTokens, prettyJson } from "../format";
-import type { Item, QuestionSpec } from "../store";
+import type { CarryElision, Item, QuestionSpec } from "../store";
 import type { QuestionAnswer, QuestionAnswers } from "../wire";
 import { Spinner } from "./bits";
 
@@ -354,6 +354,18 @@ function count(n: number, noun: string): string {
   return `${n} ${noun}${n === 1 ? "" : "s"}`;
 }
 
+// The itemized cuts a carry or compaction reported; empty when the
+// producer itemized nothing.
+function elisionCuts(e: CarryElision): string[] {
+  const cuts: string[] = [];
+  if (e.messagesTrimmed) cuts.push(`${count(e.messagesTrimmed, "message")} trimmed`);
+  if (e.toolLinesDropped) cuts.push(`${count(e.toolLinesDropped, "tool line")} dropped`);
+  if (e.turnsCollapsed) cuts.push(`${count(e.turnsCollapsed, "turn")} collapsed`);
+  if (e.inputsDropped) cuts.push(`${count(e.inputsDropped, "input")} dropped`);
+  if (e.floorOverrun) cuts.push("budget floor overrun");
+  return cuts;
+}
+
 // An attached image, read out of the workspace over the wire into a
 // local object URL for the tag's lifetime.
 function AttachmentImage({ sid, rel }: { sid: string; rel: string }) {
@@ -501,19 +513,27 @@ export function TimelineItem({
         </div>
       );
     case "carry": {
-      const e = item.elision;
-      const cuts: string[] = [];
-      if (e.messagesTrimmed) cuts.push(`${count(e.messagesTrimmed, "message")} trimmed`);
-      if (e.toolLinesDropped) cuts.push(`${count(e.toolLinesDropped, "tool line")} dropped`);
-      if (e.turnsCollapsed) cuts.push(`${count(e.turnsCollapsed, "turn")} collapsed`);
-      if (e.inputsDropped) cuts.push(`${count(e.inputsDropped, "input")} dropped`);
-      if (e.floorOverrun) cuts.push("budget floor overrun");
+      const cuts = elisionCuts(item.elision);
       return (
         <Row glyph={G.dot} glyphClass="g-dim" depth={item.depth}>
           <span class="sys-row num">
             <span class="sys-label">carry</span> {fmtTokens(item.tokens)} tokens to {item.engine}{" "}
             {G.dot} budget {fmtTokens(item.budget)} of {fmtTokens(item.window)} window
             {item.fallback ? " (assumed)" : ""}
+            {cuts.length > 0 ? ` ${G.dot} elided: ${cuts.join(", ")}` : ""}
+          </span>
+        </Row>
+      );
+    }
+    case "compacted": {
+      const cuts = elisionCuts(item.elision);
+      return (
+        <Row glyph={G.dot} glyphClass="g-dim" depth={item.depth}>
+          <span class="sys-row num">
+            <span class="sys-label">compacted</span>{" "}
+            {`${fmtTokens(item.tokensBefore)} \u2192 ${fmtTokens(item.tokensAfter)}`} tokens
+            {item.window > 0 ? ` ${G.dot} ${fmtTokens(item.window)} window` : ""}
+            {item.trigger ? ` ${G.dot} ${item.trigger}` : ""}
             {cuts.length > 0 ? ` ${G.dot} elided: ${cuts.join(", ")}` : ""}
           </span>
         </Row>

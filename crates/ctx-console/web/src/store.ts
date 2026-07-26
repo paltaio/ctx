@@ -97,8 +97,8 @@ export interface LiveTurn {
   running: boolean;
 }
 
-// What an engine-switch carry replay cut to fit its budget; tool lines
-// sum the old-turn and recent-tail tiers.
+// What a carry replay or compaction cut, when itemized; tool lines sum
+// the old-turn and recent-tail tiers.
 export interface CarryElision {
   messagesTrimmed: number;
   toolLinesDropped: number;
@@ -218,6 +218,17 @@ export type Item =
       budget: number;
       window: number;
       fallback: boolean;
+      elision: CarryElision;
+    }
+  | {
+      kind: "compacted";
+      seq: number;
+      agentId: string;
+      depth: number;
+      tokensBefore: number;
+      tokensAfter: number;
+      window: number;
+      trigger?: string;
       elision: CarryElision;
     }
   | {
@@ -343,6 +354,17 @@ function str(v: unknown): string {
 
 function num(v: unknown): number {
   return typeof v === "number" ? v : 0;
+}
+
+function decodeElision(v: unknown): CarryElision {
+  const e = (v ?? {}) as Record<string, unknown>;
+  return {
+    messagesTrimmed: num(e.messages_trimmed),
+    toolLinesDropped: num(e.old_tool_lines_dropped) + num(e.tail_tool_lines_dropped),
+    turnsCollapsed: num(e.turns_collapsed),
+    inputsDropped: num(e.inputs_dropped),
+    floorOverrun: e.floor_overrun === true,
+  };
 }
 
 function parseQuestion(v: unknown): QuestionSpec | undefined {
@@ -533,7 +555,6 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
       break;
     }
     case "agent.carry": {
-      const e = (d.elision ?? {}) as Record<string, unknown>;
       t.items.push({
         kind: "carry",
         seq: ev.seq,
@@ -544,13 +565,21 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
         budget: num(d.budget),
         window: num(d.window),
         fallback: d.fallback === true,
-        elision: {
-          messagesTrimmed: num(e.messages_trimmed),
-          toolLinesDropped: num(e.old_tool_lines_dropped) + num(e.tail_tool_lines_dropped),
-          turnsCollapsed: num(e.turns_collapsed),
-          inputsDropped: num(e.inputs_dropped),
-          floorOverrun: e.floor_overrun === true,
-        },
+        elision: decodeElision(d.elision),
+      });
+      break;
+    }
+    case "agent.compacted": {
+      t.items.push({
+        kind: "compacted",
+        seq: ev.seq,
+        agentId,
+        depth,
+        tokensBefore: num(d.tokens_before),
+        tokensAfter: num(d.tokens_after),
+        window: num(d.window),
+        trigger: typeof d.trigger === "string" ? d.trigger : undefined,
+        elision: decodeElision(d.elision),
       });
       break;
     }

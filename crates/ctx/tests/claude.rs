@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use ctx::engine::claude::{ClaudeEngine, ClaudeParser, is_uuid, run_login_flow};
 use ctx::engine::{
-    AccountInfo, Engine, EngineError, NativeEnd, NativeOp, ProfileAuth, SteerClass, TurnEnd,
-    TurnOutcome, TurnParser, TurnSpec,
+    AccountInfo, Compaction, Engine, EngineError, NativeEnd, NativeOp, ProfileAuth, SteerClass,
+    TurnEnd, TurnOutcome, TurnParser, TurnSpec,
 };
 use ctx::kits::{KitManifest, KitSkill, McpServer, McpTransport, ResolvedKit};
 use ctx::profiles::ProfileKind;
@@ -59,6 +59,10 @@ fn parse_fixture_windowed(name: &str) -> (Vec<Event>, Option<u64>, TurnOutcome) 
     let window = parser.context_window();
     let outcome = Box::new(parser).finish();
     (events, window, outcome)
+}
+
+fn parse_fixture_with_compactions(name: &str) -> (Vec<Event>, Vec<Compaction>, TurnOutcome) {
+    common_turn::parse_fixture_with_compactions(Box::new(ClaudeParser::default()), "claude", name)
 }
 
 /// The `(requested, served)` pairs of the stream's `agent.model_diverged`
@@ -858,6 +862,87 @@ fn a_sticky_pair_re_emits_divergence_on_both_turns() {
 }
 
 #[test]
+fn an_auto_compaction_marker_yields_one_record_mid_turn() {
+    let (events, compactions, outcome) = parse_fixture_with_compactions("compact-auto.jsonl");
+
+    assert_eq!(
+        compactions,
+        vec![Compaction {
+            tokens_before: 24_823,
+            tokens_after: 1_823,
+            trigger: Some("auto".to_owned()),
+        }]
+    );
+    // The post-compaction synthetic summary user line is suppressed
+    // from the typed stream entirely, and every compaction line -
+    // marker, status lines, null-status compact_result line - is
+    // recognized.
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            Event::AgentInput(_) | Event::ToolStarted(_) | Event::ToolFinished(_)
+        )),
+        "the summary line yields no typed events: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Log(log)
+            if log.message.contains("unrecognized engine output"))),
+        "no compaction line degrades: {events:?}"
+    );
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.final_text.as_deref(), Some("10"));
+}
+
+#[test]
+fn a_manual_compaction_before_init_completes_with_no_assistant_output() {
+    let (events, compactions, outcome) = parse_fixture_with_compactions("compact-manual.jsonl");
+
+    assert_eq!(
+        compactions,
+        vec![Compaction {
+            tokens_before: 25_699,
+            tokens_after: 1_485,
+            trigger: Some("manual".to_owned()),
+        }]
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::AgentText(_) | Event::AgentInput(_))),
+        "the compaction turn carries no assistant output or input: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Log(log)
+            if log.message.contains("unrecognized engine output"))),
+        "no compaction line degrades: {events:?}"
+    );
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.final_text.as_deref(), Some(""));
+    assert_eq!(
+        outcome.engine_session.as_deref(),
+        Some("ca924755-e947-4cb9-8a72-1d56012f9f0d"),
+        "the session id harvests even though init is not the first line"
+    );
+}
+
+#[test]
+fn a_marker_missing_token_fields_degrades_without_a_record() {
+    let (events, compactions, outcome) = parse_fixture_with_compactions("compact-drift.jsonl");
+
+    assert!(compactions.is_empty(), "no token pair, no record");
+    assert!(
+        events.iter().any(|e| matches!(e, Event::Log(log)
+            if log.level == "warn" && log.message.contains("compact_boundary"))),
+        "the marker degrades to log: {events:?}"
+    );
+    assert_eq!(
+        outcome.end,
+        Some(TurnEnd::Completed),
+        "the turn never fails on a degraded marker"
+    );
+}
+
+#[test]
 fn every_fixture_line_is_recognized() {
     for name in [
         "basic-turn.jsonl",
@@ -1449,6 +1534,16 @@ fn sidechain_thinking_and_tool_pairs_normalize_like_the_parent_streams() {
     };
     assert_eq!(finish.call_id, "toolu_s1");
     assert!(finish.ok);
+
+    // A compacted sidechain's transcript-twin summary stays raw-log-only.
+    let events = parser.feed_transcript_line(
+        "k1",
+        r#"{"isSidechain":true,"type":"user","isCompactSummary":true,"message":{"role":"user","content":"This session is being continued from a previous conversation."}}"#,
+    );
+    assert!(
+        events.is_empty(),
+        "the compact summary yields no events: {events:?}"
+    );
 }
 
 #[test]

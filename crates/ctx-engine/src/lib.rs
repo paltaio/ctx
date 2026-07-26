@@ -509,6 +509,20 @@ pub enum NativeEnd {
     Orphaned,
 }
 
+/// An engine-native compaction observed on an agent's stream: the
+/// engine shrank its conversation in place and reported the token
+/// pair. The session layer stamps the agent's window and emits the
+/// `agent.compacted` event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Compaction {
+    /// Conversation tokens before the compaction.
+    pub tokens_before: u64,
+    /// Conversation tokens after the compaction.
+    pub tokens_after: u64,
+    /// The engine-reported cause, when the marker carries one.
+    pub trigger: Option<String>,
+}
+
 /// A stateful normalizer for one turn's engine output stream.
 ///
 /// The caller reads the engine process's stdout and stderr line by line,
@@ -601,6 +615,13 @@ pub trait TurnParser: Send {
     /// not yet taken; drained after every fed line. Empty for engines
     /// whose multi-agent surface is off or absent.
     fn take_native_ops(&mut self) -> Vec<NativeOp> {
+        Vec::new()
+    }
+
+    /// Engine-native compactions observed on the stream and not yet
+    /// taken; drained after every fed line, exactly one record per
+    /// observed marker. Empty for engines that report none.
+    fn take_compactions(&mut self) -> Vec<Compaction> {
         Vec::new()
     }
 

@@ -5,7 +5,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ctx::engine::{ExecSpec, NativeOp, TurnOutcome, TurnParser, TurnSpec};
+use ctx::engine::{Compaction, ExecSpec, NativeOp, TurnOutcome, TurnParser, TurnSpec};
 use ctx::wire::Event;
 
 fn fixture_path(dir: &str, name: &str) -> PathBuf {
@@ -44,6 +44,23 @@ pub(crate) fn parse_fixture_with_ops(
         ops.extend(parser.take_native_ops());
     }
     (events, ops, parser.finish())
+}
+
+/// Like [`parse_fixture`], also collecting the compaction records the
+/// stream yields, drained after every fed line as the runner drains
+/// them.
+pub(crate) fn parse_fixture_with_compactions(
+    mut parser: Box<dyn TurnParser>,
+    dir: &str,
+    name: &str,
+) -> (Vec<Event>, Vec<Compaction>, TurnOutcome) {
+    let mut events = Vec::new();
+    let mut compactions = Vec::new();
+    for line in fs::read_to_string(fixture_path(dir, name)).unwrap().lines() {
+        events.extend(parser.feed_line(line));
+        compactions.extend(parser.take_compactions());
+    }
+    (events, compactions, parser.finish())
 }
 
 /// A baseline turn spec on the given model; tests override the rest via

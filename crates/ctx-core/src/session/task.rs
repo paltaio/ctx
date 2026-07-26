@@ -28,21 +28,22 @@ use crate::store::{
     StoreError,
 };
 use ctx_engine::{
-    Engine, ExecSpec, NativeEnd, NativeOp, ProfileAuth, RateLimitSignal, SessionFile, SteerAdvert,
-    SteerClass, TurnEnd, TurnOutcome, TurnParser, TurnSpec, rfc3339_utc,
+    Compaction, Engine, ExecSpec, NativeEnd, NativeOp, ProfileAuth, RateLimitSignal, SessionFile,
+    SteerAdvert, SteerClass, TurnEnd, TurnOutcome, TurnParser, TurnSpec, rfc3339_utc,
 };
 use ctx_sandbox::{ExecStream, hostwrite};
 use ctx_wire::carry::{self, CarryFraming};
 use ctx_wire::egress::{EnvAdmission, admission_from_url};
 use ctx_wire::waits::Waits;
 use ctx_wire::wire::{
-    AgentCarry, AgentDefinition, AgentEngine, AgentFinished, AgentInput, AgentModel, AgentSource,
-    AgentStarted, AgentStatus, AgentSteered, ApprovalRequested, Caps, ContextBudget,
-    ContextBudgetPolicy, ContextStep, ContextUsage, Delivery, EgressSpec, EngineAttempt, Event,
-    EventFrame, KitSurface, LockConflict, Log, Notify, Policies, QuestionAsked, QuestionExpired,
-    RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction, SessionBroken, SessionCreate,
-    SessionKit, SessionProfile, SessionResult, SessionState, SessionStateChange, TaskUpdate,
-    ToolCallback, ToolFinished, ToolSpec, ToolStarted, TurnInterrupted, TurnStarted, Usage,
+    AgentCarry, AgentCompacted, AgentDefinition, AgentEngine, AgentFinished, AgentInput,
+    AgentModel, AgentSource, AgentStarted, AgentStatus, AgentSteered, ApprovalRequested, Caps,
+    CarryElision, ContextBudget, ContextBudgetPolicy, ContextStep, ContextUsage, Delivery,
+    EgressSpec, EngineAttempt, Event, EventFrame, KitSurface, LockConflict, Log, Notify, Policies,
+    QuestionAsked, QuestionExpired, RateLimitAction, RateLimitPolicy, RateLimited,
+    RateLimitedAction, SessionBroken, SessionCreate, SessionKit, SessionProfile, SessionResult,
+    SessionState, SessionStateChange, TaskUpdate, ToolCallback, ToolFinished, ToolSpec,
+    ToolStarted, TurnInterrupted, TurnStarted, Usage,
 };
 
 /// The root agent's id; agents are numbered in spawn order.
@@ -358,6 +359,14 @@ enum TurnMsg {
         turn: u32,
         tokens: u64,
         window: Option<u64>,
+    },
+    /// The stream reported engine-native compactions: the engine shrank
+    /// the agent's conversation in place, exactly one record per
+    /// observed marker.
+    Compacted {
+        agent: String,
+        turn: u32,
+        compactions: Vec<Compaction>,
     },
     /// The engine acknowledged delivering a ladder step mid-turn.
     Steered { agent: String, turn: u32, step: u64 },
@@ -1251,6 +1260,21 @@ async fn forward_line(
                 agent: agent.to_owned(),
                 turn,
                 ops,
+            })
+            .await
+            .is_err()
+    {
+        return Err(None);
+    }
+    // Compactions emit mid-turn at the marker line, one event per
+    // observed marker.
+    let compactions = parser.take_compactions();
+    if !compactions.is_empty()
+        && tx
+            .send(TurnMsg::Compacted {
+                agent: agent.to_owned(),
+                turn,
+                compactions,
             })
             .await
             .is_err()
@@ -4016,6 +4040,7 @@ impl SessionTask {
             TurnMsg::Line { agent, turn, .. }
             | TurnMsg::Session { agent, turn, .. }
             | TurnMsg::Occupancy { agent, turn, .. }
+            | TurnMsg::Compacted { agent, turn, .. }
             | TurnMsg::Steered { agent, turn, .. }
             | TurnMsg::InjectRefused { agent, turn, .. }
             | TurnMsg::Native { agent, turn, .. }
@@ -4065,6 +4090,11 @@ impl SessionTask {
                 ..
             } => {
                 self.on_occupancy(&agent, tokens, window).await;
+            }
+            TurnMsg::Compacted {
+                agent, compactions, ..
+            } => {
+                self.on_compacted(&agent, compactions).await;
             }
             TurnMsg::Steered { agent, step, .. } => {
                 // The engine acknowledged the step mid-turn; the turn-end
@@ -4290,6 +4320,40 @@ impl SessionTask {
             self.route_backstop_kill(ctl, token);
         }
         self.pump().await;
+    }
+
+    /// Emits `agent.compacted` for each engine-native compaction the
+    /// stream reported, stamped with the agent's current window figure:
+    /// the ladder's when one is armed, the engine's name-derived window
+    /// otherwise. The elision rides empty - the engine compacted
+    /// opaquely, so the cuts are unitemized and the token delta is the
+    /// measure.
+    async fn on_compacted(&mut self, id: &str, compactions: Vec<Compaction>) {
+        let window = {
+            let Some(agent) = self.agents.get(id) else {
+                return;
+            };
+            if !agent.live() {
+                return;
+            }
+            agent
+                .ladder
+                .as_ref()
+                .and_then(|l| l.window)
+                .or_else(|| agent.engine.context_window(&agent.model))
+                .unwrap_or(0)
+        };
+        for compaction in compactions {
+            self.emit(Event::AgentCompacted(AgentCompacted {
+                agent_id: id.to_owned(),
+                tokens_before: compaction.tokens_before,
+                tokens_after: compaction.tokens_after,
+                window,
+                elision: CarryElision::default(),
+                trigger: compaction.trigger,
+            }))
+            .await;
+        }
     }
 
     /// Routes the fired backstop's kill: an engine with a driven turn

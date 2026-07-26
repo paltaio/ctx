@@ -24,13 +24,13 @@ use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use ctx_engine::{
-    AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, ForkPrefix, HealthReport,
-    IoStep, LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail,
-    LoginSink, ModelInfo, NativeEnd, NativeOp, Profile, ProfileAuth, RateLimitSignal, Sandbox,
-    SessionFile, SteerAdvert, SteerClass, SteerFiles, ToolSurface, TurnEnd, TurnOutcome,
-    TurnParser, TurnSpec, TurnUsage, UsageInfo, degraded, failed, line_echoes_value, nonempty,
-    now_unix_ms, oauth_status, proxy_env, read_credentials_json, remove_credentials_file,
-    rfc3339_utc, run_login_scaffold, unsupported, uuid_v4,
+    AccountInfo, AuthStatus, Compaction, Engine, EngineError, EngineId, ExecSpec, ForkPrefix,
+    HealthReport, IoStep, LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome,
+    LoginPromptDetail, LoginSink, ModelInfo, NativeEnd, NativeOp, Profile, ProfileAuth,
+    RateLimitSignal, Sandbox, SessionFile, SteerAdvert, SteerClass, SteerFiles, ToolSurface,
+    TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo, degraded, failed,
+    line_echoes_value, nonempty, now_unix_ms, oauth_status, proxy_env, read_credentials_json,
+    remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported, uuid_v4,
 };
 use ctx_sandbox::{ExecHandle, SandboxError, SandboxId};
 use ctx_wire::kits::{McpServer, McpTransport, ResolvedKit};
@@ -1408,6 +1408,9 @@ pub struct ClaudeParser {
     /// `User-Agent` can track the running CLI; `None` for parsers built
     /// directly in tests.
     version_sink: Option<Arc<std::sync::Mutex<Option<String>>>>,
+    /// Compactions observed on the stream and not yet taken, one per
+    /// `compact_boundary` marker.
+    compactions: Vec<Compaction>,
     /// The tasks backing native nodes this turn, keyed by task id.
     native_tasks: HashMap<String, NativeTask>,
     /// Native-node lifecycle ops harvested and not yet taken.
@@ -1462,6 +1465,12 @@ impl TurnParser for ClaudeParser {
             Some("stream_event") => self.on_stream_event(&record, line),
             Some("assistant") => self.on_assistant(&record),
             Some("user") => {
+                // The post-compaction synthetic summary is engine-internal
+                // prompt framing, not a logical input: nothing typed rides
+                // it, and the raw log keeps it verbatim.
+                if record.get("isSynthetic").and_then(Value::as_bool) == Some(true) {
+                    return Vec::new();
+                }
                 self.harvest_workflow_run(&record);
                 on_user(&record)
             }
@@ -1514,6 +1523,10 @@ impl TurnParser for ClaudeParser {
 
     fn take_native_ops(&mut self) -> Vec<NativeOp> {
         std::mem::take(&mut self.native_ops)
+    }
+
+    fn take_compactions(&mut self) -> Vec<Compaction> {
+        std::mem::take(&mut self.compactions)
     }
 
     fn finish(self: Box<Self>) -> TurnOutcome {
@@ -1638,6 +1651,34 @@ impl ClaudeParser {
                 | "background_tasks_changed"
                 | "model_refusal_fallback",
             ) => Vec::new(),
+            // The engine compacted its conversation in place; the marker
+            // can precede `system/init` (a manual `/compact` runs before
+            // init is emitted, the turn ending `num_turns: 0` with an
+            // empty result). Only the token pair and trigger map; the
+            // raw log keeps the full marker, and a marker missing either
+            // token field yields no record and degrades instead.
+            Some("compact_boundary") => {
+                let metadata = record.get("compact_metadata").and_then(Value::as_object);
+                let before = metadata
+                    .and_then(|m| m.get("pre_tokens"))
+                    .and_then(Value::as_u64);
+                let after = metadata
+                    .and_then(|m| m.get("post_tokens"))
+                    .and_then(Value::as_u64);
+                let (Some(tokens_before), Some(tokens_after)) = (before, after) else {
+                    return vec![degraded(line)];
+                };
+                let trigger = metadata
+                    .and_then(|m| m.get("trigger"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                self.compactions.push(Compaction {
+                    tokens_before,
+                    tokens_after,
+                    trigger,
+                });
+                Vec::new()
+            }
             Some("task_started") => self.on_task_started(record, line),
             Some("task_updated") => self.on_task_updated(record, line),
             Some("task_notification") => self.on_task_notification(record, line),
@@ -1951,6 +1992,12 @@ fn assistant_events(content: &[Value], tools_started: &mut Vec<String>) -> Vec<E
 /// first is the node's prompt), and `tool_result` blocks close their
 /// `tool.*` pairs exactly as the parent stream's do.
 fn sidechain_user_events(record: &Map<String, Value>) -> Vec<Event> {
+    // A compacted sidechain's transcript-twin summary is engine-internal
+    // prompt framing, not a logical input: nothing typed rides it, and
+    // the raw log keeps it verbatim.
+    if record.get("isCompactSummary").and_then(Value::as_bool) == Some(true) {
+        return Vec::new();
+    }
     let content = record.get("message").and_then(|m| m.get("content"));
     match content {
         Some(Value::String(text)) if !text.is_empty() => {

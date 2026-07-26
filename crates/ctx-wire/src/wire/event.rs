@@ -351,22 +351,28 @@ pub struct CarryElision {
     pub floor_overrun: bool,
 }
 
-/// An agent's transcript was compacted in place: a rendered prefix plus
-/// elision record replaced the compacted span so the next request fits
-/// under the context ceiling. The compaction twin of [`AgentCarry`]:
-/// exactly one per compaction, never throttled, elision itemized in the
-/// same structure.
+/// An agent's engine conversation was compacted in place, observed or
+/// performed: the conversation shrank from `tokens_before` to
+/// `tokens_after`. The compaction twin of [`AgentCarry`]: exactly one
+/// per compaction, never throttled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCompacted {
     pub agent_id: String,
-    /// Rendered context tokens before the compaction.
+    /// Conversation tokens before the compaction.
     pub tokens_before: u64,
-    /// Rendered context tokens after the compaction.
+    /// Conversation tokens after the compaction.
     pub tokens_after: u64,
-    /// The usable-window figure the ceiling keyed off, in tokens.
+    /// The agent's current window figure, in tokens, stamped by the
+    /// session core at emission.
     pub window: u64,
-    /// What the compaction elided.
+    /// What the compaction elided, itemized when the producer rendered
+    /// the cuts. Empty means unitemized, never no-cut: the token delta
+    /// is the measure of what went.
     pub elision: CarryElision,
+    /// The producer-reported cause when one exists, an engine-opaque
+    /// string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
 }
 
 /// An operator interrupt cancelled an agent's running turn; the agent
