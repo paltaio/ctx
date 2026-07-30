@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use ctx::engine::fake::SCRIPT_ENV;
+use ctx::engine::opencode::OpencodeEngine;
 use ctx::engine::{Engine, ExecSpec};
 use ctx::harness::HarnessConfig;
 use ctx::sandbox::{
@@ -24,8 +25,8 @@ use ctx::session::{
 };
 use ctx::store::{FsStore, Store};
 use ctx::wire::{
-    AgentStatus, Caps, EngineDeathPolicy, Event, Policies, RateLimitAction, RateLimitPolicy,
-    RateLimitedAction, SessionState,
+    AgentStatus, Caps, EgressSpec, EngineDeathPolicy, Event, Policies, RateLimitAction,
+    RateLimitPolicy, RateLimitedAction, SessionState,
 };
 use serde_json::json;
 
@@ -387,6 +388,47 @@ async fn session_env_checks_reserved_keys_across_all_registered_engines() {
     spec.env = BTreeMap::from([("BETA_TOKEN".to_owned(), "t".to_owned())]);
     let err = rig.manager.create_session(spec).await.unwrap_err();
     assert_eq!(err.to_string(), "invalid env: BETA_TOKEN is reserved");
+}
+
+#[tokio::test]
+async fn a_registered_opencode_engine_reserves_home_for_every_session() {
+    let rig = rig(&[]);
+    rig.manager
+        .register_engine(Arc::new(OpencodeEngine::new()) as Arc<dyn Engine>);
+
+    // HOME is reserved by the opencode adapter alone; the union across
+    // registered engines refuses it on a fake-engine session, since
+    // session env survives an engine switch onto opencode.
+    let mut spec = create_spec("do it");
+    spec.env = BTreeMap::from([("HOME".to_owned(), "/elsewhere".to_owned())]);
+    let err = rig.manager.create_session(spec).await.unwrap_err();
+    assert_eq!(err.to_string(), "invalid env: HOME is reserved");
+}
+
+#[tokio::test]
+async fn a_registered_opencode_engine_seeds_its_provider_domain_into_every_policy() {
+    let rig = rig(&[]);
+    rig.manager
+        .register_engine(Arc::new(OpencodeEngine::new()) as Arc<dyn Engine>);
+
+    // A deny naming the provider domain is accepted but inert: the
+    // provider class is evaluated ahead of deny in every mode.
+    let mut spec = create_spec("do it");
+    spec.egress = Some(EgressSpec {
+        mode: None,
+        allow: Vec::new(),
+        deny: vec!["openrouter.ai".to_owned()],
+    });
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let policy = rig.manager.egress_policy(&sid).await.unwrap();
+    assert!(policy.check_connect("openrouter.ai", 443).is_ok());
+    assert!(
+        policy.check_connect("openrouter.ai", 8443).is_err(),
+        "providers stay pinned to 443 in allowlist mode"
+    );
+    assert!(policy.check_connect("registry.npmjs.org", 443).is_err());
 }
 
 #[tokio::test]

@@ -2481,6 +2481,49 @@ async fn profile_set_env_rejects_reserved_and_unparseable_base_url_keys_by_name(
 }
 
 #[tokio::test]
+async fn opencode_profile_set_env_rejects_the_reserved_floor_and_accepts_the_auth_key() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    send_req(
+        &mut client,
+        "c1",
+        &Request::ProfileCreate(ProfileCreate {
+            engine: "opencode".into(),
+            name: "keys".into(),
+            kind: Some(ProfileKind::Env),
+        }),
+    )
+    .await;
+    assert!(next_res(&mut client).await.ok);
+
+    let set_env = |key: &str, value: &str| {
+        Request::ProfileSetEnv(ProfileSetEnv {
+            engine: "opencode".into(),
+            name: "keys".into(),
+            env: BTreeMap::from([(key.to_owned(), value.to_owned())]),
+        })
+    };
+
+    // The adapter's own env floor, refused by name: the shadow-home
+    // mount and the inline config carrier.
+    for key in ["HOME", "OPENCODE_CONFIG_CONTENT"] {
+        send_req(&mut client, "c2", &set_env(key, "x")).await;
+        let res = next_res(&mut client).await;
+        assert_eq!(error_code(&res), ErrorCode::Invalid, "{key}: {res:?}");
+        assert!(
+            res.error.as_ref().unwrap().message.contains(key),
+            "rejection must name the key: {res:?}"
+        );
+    }
+
+    // The auth key env-kind profiles exist to set stays unreserved.
+    send_req(&mut client, "c3", &set_env("OPENROUTER_API_KEY", "sk-or-x")).await;
+    assert!(next_res(&mut client).await.ok);
+}
+
+#[tokio::test]
 async fn profile_env_is_not_found_on_a_missing_profile() {
     let d = core_daemon(FAST_SCRIPT).await;
     let mut client = connect(&d.socket).await;
