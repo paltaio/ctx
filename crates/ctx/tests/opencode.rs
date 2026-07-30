@@ -1,6 +1,7 @@
 //! The opencode adapter seam: turn exec construction, the inline
 //! `OPENCODE_CONFIG_CONTENT` config, the session-owned prologue file,
-//! and the env-kind auth surface.
+//! the env-kind auth surface, and stream normalization over captured
+//! CLI streams.
 
 #![expect(clippy::unwrap_used, clippy::panic, reason = "tests fail loudly")]
 
@@ -9,10 +10,11 @@ use std::path::Path;
 
 use ctx::engine::{
     AccountInfo, AuthStatus, Engine, EngineError, ExecSpec, LoginCtx, LoginInputs, LoginSink,
-    ProfileAuth, TurnOutcome, TurnParser, TurnSpec,
+    ProfileAuth, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
 };
 use ctx::kits::{KitManifest, ResolvedKit};
 use ctx::profiles::ProfileKind;
+use ctx::wire::Event;
 use ctx_adapters::opencode::{OpencodeEngine, OpencodeParser};
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -27,6 +29,10 @@ const MODEL: &str = "openrouter/openai/gpt-4.1-nano";
 
 fn spec(engine_session: Option<&str>) -> TurnSpec {
     common_turn::spec(MODEL, engine_session)
+}
+
+fn parse_fixture(name: &str) -> (Vec<Event>, TurnOutcome) {
+    common_turn::parse_fixture(Box::new(OpencodeParser::default()), "opencode", name)
 }
 
 /// The exec env's inline config, parsed.
@@ -306,21 +312,385 @@ fn window_and_cap_surfaces_attest_none() {
 }
 
 #[test]
-fn the_parser_placeholder_is_inert() {
+fn a_basic_turn_normalizes_to_final_text_and_usage() {
+    let (events, outcome) = parse_fixture("basic-turn.jsonl");
+
+    let [Event::AgentText(text)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert!(text.text.starts_with("Hello-ctx!"), "{}", text.text);
+    assert_eq!(text.r#final, Some(true), "text arrives whole, never delta");
+
+    assert_eq!(
+        outcome.engine_session.as_deref(),
+        Some("ses_050eb79cfffe9sSVqQHulmIq78")
+    );
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.final_text.as_deref(), Some(text.text.as_str()));
+    assert!(!outcome.lost_session);
+    // input 754 + cache.read 5888 + cache.write 0; output 38.
+    let usage = outcome.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (6642, 38));
+    assert!((usage.cost_usd.unwrap() - 0.000_237_8).abs() < 1e-9);
+}
+
+#[test]
+fn a_bash_turn_sums_usage_element_wise_across_steps() {
+    let (events, outcome) = parse_fixture("bash-turn.jsonl");
+
+    let [
+        Event::ToolStarted(started),
+        Event::ToolFinished(finished),
+        Event::AgentText(text),
+    ] = events.as_slice()
+    else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(started.tool, "bash");
+    assert_eq!(started.call_id, "call_U15hE6hECdsGjnmP0G3nZSXi");
+    assert_eq!(started.args["command"], "echo fixture-ok");
+    assert_eq!(finished.call_id, started.call_id);
+    assert!(finished.ok);
+    let result = finished.result.as_ref().unwrap();
+    assert_eq!(result["output"], "fixture-ok\n");
+    assert_eq!(result["metadata"]["exit"], 0);
+    assert!(text.text.contains("fixture-ok"));
+
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    // The two steps sum element-wise: input 114+153, output 31+17,
+    // cache.read 6528 charged per request and never deduplicated, cost
+    // 0.000187+0.0001853. The wire fold counts cache input-side:
+    // 267 + 13056 + 0.
+    let usage = outcome.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (13_323, 48));
+    assert!((usage.cost_usd.unwrap() - 0.000_372_3).abs() < 1e-9);
+}
+
+#[test]
+fn a_file_write_carries_the_lock_observer_path() {
+    let (events, outcome) = parse_fixture("file-write-turn.jsonl");
+
+    let [
+        Event::ToolStarted(started),
+        Event::ToolFinished(finished),
+        Event::AgentText(_),
+    ] = events.as_slice()
+    else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(started.tool, "write");
+    assert_eq!(started.args["file_path"], "/home/agent/work/probe.txt");
+    assert_eq!(started.args["content"], "hello-ctx");
+    assert!(
+        started.args.get("filePath").is_none(),
+        "the native spelling is renamed, not duplicated"
+    );
+    assert!(finished.ok);
+    assert_eq!(
+        finished.result.as_ref().unwrap()["output"],
+        "Wrote file successfully."
+    );
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+}
+
+#[test]
+fn a_file_edit_carries_the_lock_observer_path() {
+    let (events, outcome) = parse_fixture("file-edit-turn.jsonl");
+
+    let [
+        Event::ToolStarted(started),
+        Event::ToolFinished(finished),
+        Event::AgentText(_),
+    ] = events.as_slice()
+    else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(started.tool, "edit");
+    assert_eq!(started.args["file_path"], "/home/agent/work/probe.txt");
+    assert_eq!(started.args["oldString"], "hello-ctx");
+    assert_eq!(started.args["newString"], "hello-edited");
+    assert!(finished.ok);
+    let metadata = &finished.result.as_ref().unwrap()["metadata"];
+    assert_eq!(metadata["filediff"]["additions"], 1);
+    assert_eq!(metadata["filediff"]["deletions"], 1);
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+}
+
+#[test]
+fn a_step_can_carry_multiple_tool_calls() {
+    let (events, outcome) = parse_fixture("multi-tool-turn.jsonl");
+
+    let [
+        Event::ToolStarted(write),
+        Event::ToolFinished(write_done),
+        Event::ToolStarted(bash),
+        Event::ToolFinished(bash_done),
+        Event::AgentText(_),
+    ] = events.as_slice()
+    else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(write.tool, "write");
+    assert_eq!(write.args["file_path"], "/home/agent/work/multi.txt");
+    assert!(write_done.ok);
+    assert_eq!(bash.tool, "bash");
+    assert_eq!(bash.args["command"], "cat multi.txt");
+    assert!(bash_done.ok);
+    assert_ne!(write.call_id, bash.call_id);
+
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    // input 771+207, output 74+39, cache.read 5888+6528; the fold is
+    // 978 + 12416 input-side.
+    let usage = outcome.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (13_394, 113));
+    assert!((usage.cost_usd.unwrap() - 0.000_453_4).abs() < 1e-9);
+}
+
+#[test]
+fn resume_turns_reharvest_the_same_session_id() {
+    const SESSION: &str = "ses_050ea1742ffercL675pABuJ1Oh";
+    for name in [
+        "resume-turn-1.jsonl",
+        "resume-turn-2.jsonl",
+        "resume-turn-3-new-container.jsonl",
+    ] {
+        let (events, outcome) = parse_fixture(name);
+        assert_eq!(outcome.engine_session.as_deref(), Some(SESSION), "{name}");
+        assert_eq!(outcome.end, Some(TurnEnd::Completed), "{name}");
+        assert!(
+            matches!(events.as_slice(), [Event::AgentText(_)]),
+            "{name}: a resumed stream re-announces nothing: {events:?}"
+        );
+    }
+    let (_, outcome) = parse_fixture("resume-turn-3-new-container.jsonl");
+    assert_eq!(outcome.final_text.as_deref(), Some("kumquat"));
+}
+
+#[test]
+fn a_bad_model_fails_the_turn_with_the_opaque_ref() {
+    let (events, outcome) = parse_fixture("error-bad-model.jsonl");
+
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(log.level, "error");
+    assert_eq!(
+        log.message,
+        "opencode turn failed: UnknownError: Unexpected server error. \
+         Check server logs for details. (ref err_2bf729cf)"
+    );
+
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert_eq!(
+        outcome.engine_session.as_deref(),
+        Some("ses_050e99357ffeafVDxG7BjzdEWt"),
+        "even a sole error line hands back the session id"
+    );
+    assert_eq!(outcome.usage, None, "no step_finish means no usage");
+    assert!(!outcome.lost_session);
+}
+
+#[test]
+fn a_bad_key_fails_the_turn_without_the_provider_header_blob() {
+    let (events, outcome) = parse_fixture("error-bad-key.jsonl");
+
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(log.level, "error");
+    // Exact equality proves responseHeaders/responseBody never reach
+    // the typed event.
+    assert_eq!(
+        log.message,
+        "opencode turn failed: APIError: User not found. (status 401, retryable false)"
+    );
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert_eq!(outcome.usage, None);
+}
+
+#[test]
+fn a_truncated_stream_leaves_the_end_unclassified() {
+    for name in ["interrupt-sigterm.jsonl", "interrupt-sigkill.jsonl"] {
+        let (events, outcome) = parse_fixture(name);
+        assert!(
+            events.is_empty(),
+            "{name}: step framing emits nothing: {events:?}"
+        );
+        assert_eq!(
+            outcome.end, None,
+            "{name}: truncation resolves through the interrupt/death machinery"
+        );
+        assert!(
+            outcome.engine_session.is_some(),
+            "{name}: an interrupted turn still hands back a resumable session id"
+        );
+        assert_eq!(outcome.usage, None, "{name}");
+    }
+}
+
+#[test]
+fn the_permission_stall_classifies_completed_with_the_denial_on_the_wire() {
+    let (events, outcome) = parse_fixture("permission-denied-turn.jsonl");
+
+    let [Event::ToolStarted(started), Event::ToolFinished(finished)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(started.tool, "write");
+    assert_eq!(
+        started.args["file_path"], "/tmp/outside-probe.txt",
+        "the input survives a rejected call"
+    );
+    assert!(!finished.ok);
+    assert_eq!(
+        finished.error.as_deref(),
+        Some("The user rejected permission to use this specific tool call.")
+    );
+    assert_eq!(
+        finished.result, None,
+        "a rejected call loses state.metadata entirely"
+    );
+
+    assert_eq!(
+        outcome.end,
+        Some(TurnEnd::Completed),
+        "the engine ended the turn by its own decision; the denial rides the tool error"
+    );
+    assert_eq!(outcome.final_text, None);
+    let usage = outcome.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (6646, 25));
+}
+
+#[test]
+fn an_in_cwd_bash_turn_normalizes_like_any_tool_turn() {
+    let (events, outcome) = parse_fixture("bash-turn-no-auto-allowed.jsonl");
+
+    let [
+        Event::ToolStarted(started),
+        Event::ToolFinished(finished),
+        Event::AgentText(text),
+    ] = events.as_slice()
+    else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(started.tool, "bash");
+    assert!(finished.ok);
+    assert!(text.text.contains("denied-probe"));
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+}
+
+#[test]
+fn a_thinking_turn_emits_no_reasoning_events() {
+    let (events, outcome) = parse_fixture("thinking-turn.jsonl");
+
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::AgentReasoning(_))),
+        "no reasoning shape exists at the pin: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Log(_))),
+        "no fixture line degrades: {events:?}"
+    );
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.final_text.as_deref(), Some("2 + 2 equals 4."));
+}
+
+#[test]
+fn a_foreign_session_event_is_excluded_from_classification_and_usage() {
+    let mut parser = OpencodeParser::default();
+    let owned_start = r#"{"type":"step_start","timestamp":1,"sessionID":"ses_own","part":{"type":"step-start","sessionID":"ses_own"}}"#;
+    let foreign_finish = r#"{"type":"step_finish","timestamp":2,"sessionID":"ses_task","part":{"type":"step-finish","reason":"stop","sessionID":"ses_task","tokens":{"total":9999,"input":9000,"output":900,"reasoning":0,"cache":{"write":9,"read":90}},"cost":9.9}}"#;
+    let owned_finish = r#"{"type":"step_finish","timestamp":3,"sessionID":"ses_own","part":{"type":"step-finish","reason":"stop","sessionID":"ses_own","tokens":{"total":30,"input":10,"output":5,"reasoning":0,"cache":{"write":0,"read":15}},"cost":0.5}}"#;
+    let foreign_error = r#"{"type":"error","timestamp":4,"sessionID":"ses_task","error":{"name":"APIError","data":{"message":"boom"}}}"#;
+
+    assert!(parser.feed_line(owned_start).is_empty());
+    for line in [foreign_finish, foreign_error] {
+        let events = parser.feed_line(line);
+        let [Event::Log(log)] = events.as_slice() else {
+            panic!("a foreign event degrades to one log: {events:?}");
+        };
+        assert_eq!(log.level, "warn");
+        assert!(log.message.contains("foreign-session"), "{}", log.message);
+        // The foreign id is never adopted.
+        assert_eq!(parser.engine_session().as_deref(), Some("ses_own"));
+    }
+    let events = parser.feed_line(owned_finish);
+    assert!(events.is_empty());
+    let _ = parser.feed_line(foreign_error);
+    assert_eq!(parser.occupancy(), None, "no occupancy signal exists");
+
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.engine_session.as_deref(), Some("ses_own"));
+    assert_eq!(
+        outcome.end,
+        Some(TurnEnd::Completed),
+        "the last OWNED event decides; the trailing foreign error is excluded"
+    );
+    let usage = outcome.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (25, 5));
+    assert!((usage.cost_usd.unwrap() - 0.5).abs() < 1e-9);
+}
+
+#[test]
+fn unknown_shapes_degrade_to_log_without_failing_the_turn() {
     let mut parser = OpencodeEngine::new().parser();
+    for line in [
+        "not json at all",
+        r#"{"no_type":true}"#,
+        r#"{"type":"reasoning","timestamp":1,"sessionID":"ses_1","part":{"type":"reasoning","text":"hmm"}}"#,
+    ] {
+        let events = parser.feed_line(line);
+        let [Event::Log(log)] = events.as_slice() else {
+            panic!("expected one log event for {line:?}, got {events:?}");
+        };
+        assert_eq!(log.level, "warn");
+        assert!(log.message.contains(line));
+    }
+    let outcome = parser.finish();
+    assert_eq!(
+        outcome.engine_session.as_deref(),
+        Some("ses_1"),
+        "an unknown owned shape still harvests the session id"
+    );
+    assert_eq!(
+        outcome.end, None,
+        "an unknown owned shape as the last event classifies truncation"
+    );
+}
+
+#[test]
+fn an_empty_stream_finishes_unclassified() {
+    assert_eq!(
+        Box::new(OpencodeParser::default()).finish(),
+        TurnOutcome::default()
+    );
+}
+
+#[test]
+fn stderr_surfaces_ansi_stripped_as_log_warn() {
+    let mut parser = OpencodeParser::default();
+    assert!(parser.feed_stderr_line("").is_empty());
     assert!(
         parser
-            .feed_line(r#"{"type":"text","timestamp":1,"sessionID":"ses_1","part":{}}"#)
+            .feed_stderr_line("\u{1b}[93m\u{1b}[1m \u{1b}[0m")
             .is_empty()
     );
-    assert!(parser.feed_line("not json").is_empty());
-    assert_eq!(parser.engine_session(), None);
-    let outcome = parser.finish();
-    assert_eq!(outcome, TurnOutcome::default());
-    assert!(outcome.end.is_none(), "no turn end is classified yet");
 
-    // The concrete type builds the same inert parser.
-    assert_eq!(Box::new(OpencodeParser).finish(), TurnOutcome::default());
+    let events = parser.feed_stderr_line(
+        "\u{1b}[93m\u{1b}[1m! \u{1b}[0mpermission requested: external_directory (/tmp/*); auto-rejecting",
+    );
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert_eq!(
+        log.message,
+        "opencode stderr: ! permission requested: external_directory (/tmp/*); auto-rejecting"
+    );
+    assert_eq!(
+        Box::new(parser).finish().end,
+        None,
+        "stderr never classifies the turn"
+    );
 }
 
 fn profile_in(dir: &Path) -> ctx::engine::Profile {

@@ -2793,7 +2793,7 @@ pub fn stderr_event(line: &str) -> Option<Event> {
 
 /// Drops ANSI escape sequences: CSI runs through their final byte, OSC
 /// runs through BEL or ST, and lone two-byte escapes.
-fn strip_ansi(line: &str) -> String {
+pub(crate) fn strip_ansi(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars();
     while let Some(c) = chars.next() {

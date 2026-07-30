@@ -13,17 +13,21 @@
 //! authenticates, and no credential artifact ever exists in the
 //! profile.
 
+use std::fmt::Write as _;
+
 use async_trait::async_trait;
-use serde_json::json;
+use serde_json::{Map, Value, json};
 
 use ctx_engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx,
-    LoginFlow, ModelInfo, Profile, ProfileAuth, Sandbox, SessionFile, TurnOutcome, TurnParser,
-    TurnSpec, UsageInfo, proxy_env, unsupported,
+    LoginFlow, ModelInfo, Profile, ProfileAuth, Sandbox, SessionFile, TurnEnd, TurnOutcome,
+    TurnParser, TurnSpec, TurnUsage, UsageInfo, degraded, proxy_env, unsupported,
 };
 use ctx_wire::kits::ResolvedKit;
 use ctx_wire::profiles::ProfileKind;
-use ctx_wire::wire::Event;
+use ctx_wire::wire::{AgentText, Event, Log, ToolFinished, ToolStarted};
+
+use crate::codex::strip_ansi;
 
 pub const ENGINE_ID: &str = "opencode";
 
@@ -119,7 +123,7 @@ impl Engine for OpencodeEngine {
     }
 
     fn parser(&self) -> Box<dyn TurnParser> {
-        Box::new(OpencodeParser)
+        Box::new(OpencodeParser::default())
     }
 
     fn session_files(
@@ -239,24 +243,266 @@ fn effective_prompt(t: &TurnSpec) -> String {
     }
 }
 
-/// A placeholder for the `run --format json` stream normalizer; the
-/// real parser lands with the stream-mapping task. Inert by
-/// construction - it consumes nothing, harvests no session id, and
-/// finishes with no turn end - and unreachable, the engine staying
-/// unregistered until the real parser exists.
+/// The `opencode run --format json` stream normalizer; one per turn.
+///
+/// Two envelope shapes exist and no others: `{type, timestamp,
+/// sessionID, part}` and `{type: "error", timestamp, sessionID, error}`.
+/// Every event of both shapes carries `sessionID`, so the first event
+/// harvests the engine session id whatever the outcome; an event
+/// bearing a different id is foreign - excluded from classification
+/// and usage settlement, degraded to a log event, never a turn
+/// failure. `text` parts arrive whole (no delta stream) and surface as
+/// final `agent.text`; `tool_use` parts are emitted once, after the
+/// tool already finished, so `tool.started` and `tool.finished`
+/// synthesize from the single line. Usage is the element-wise sum over
+/// every owned `step_finish`. The last owned event classifies the
+/// turn: a `step_finish` is an engine-decided clean stop whatever its
+/// `reason` - the permission stall included, its denial already on the
+/// wire as the tool's error - a final `error` is a failure, and
+/// anything else leaves the end unclassified for the interrupt and
+/// engine-death machinery.
 #[derive(Debug, Default)]
-pub struct OpencodeParser;
+pub struct OpencodeParser {
+    outcome: TurnOutcome,
+    usage: UsageSum,
+}
+
+/// Element-wise sums over the turn's owned `step_finish` events, the
+/// only carriers of `tokens` and `cost`. Per-step values are
+/// per-request billing facts: a cache read is charged per request, so
+/// `cache_read` is never deduplicated, and nothing is take-last.
+#[derive(Debug, Default)]
+struct UsageSum {
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    cost: f64,
+}
 
 impl TurnParser for OpencodeParser {
-    fn feed_line(&mut self, _line: &str) -> Vec<Event> {
-        Vec::new()
+    fn feed_line(&mut self, line: &str) -> Vec<Event> {
+        let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line) else {
+            return vec![degraded(line)];
+        };
+        // Both envelope shapes carry a sessionID; a line without one is
+        // outside the stream's vocabulary.
+        let Some(session) = record
+            .get("sessionID")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            return vec![degraded(line)];
+        };
+        if let Some(owned) = self.outcome.engine_session.as_deref() {
+            if owned != session {
+                return vec![Event::Log(Log {
+                    level: "warn".to_owned(),
+                    message: format!("foreign-session engine output: {line}"),
+                })];
+            }
+        } else {
+            self.outcome.engine_session = Some(session.to_owned());
+        }
+        let part = record.get("part").and_then(Value::as_object);
+        match record.get("type").and_then(Value::as_str) {
+            Some("step_start") => {
+                self.outcome.end = None;
+                Vec::new()
+            }
+            Some("text") => {
+                self.outcome.end = None;
+                let text = part
+                    .and_then(|p| p.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if text.is_empty() {
+                    return Vec::new();
+                }
+                self.outcome.final_text = Some(text.to_owned());
+                vec![Event::AgentText(AgentText {
+                    agent_id: String::new(),
+                    text: text.to_owned(),
+                    r#final: Some(true),
+                })]
+            }
+            Some("tool_use") => {
+                self.outcome.end = None;
+                match part.and_then(tool_pair) {
+                    Some(events) => events,
+                    None => vec![degraded(line)],
+                }
+            }
+            Some("step_finish") => {
+                self.settle(part);
+                self.outcome.end = Some(TurnEnd::Completed);
+                Vec::new()
+            }
+            Some("error") => self.fail(record.get("error")),
+            _ => {
+                // Unknown owned shapes - `reasoning` is unverified at
+                // the pin - degrade, and as the last owned event still
+                // classify truncation under the total rule.
+                self.outcome.end = None;
+                vec![degraded(line)]
+            }
+        }
+    }
+
+    fn feed_stderr_line(&mut self, line: &str) -> Vec<Event> {
+        // stderr is empty on every clean run at the pin; what arrives
+        // is ANSI-stripped (the permission auto-reject warning is
+        // colored despite TERM=dumb) and surfaces whole - the
+        // known-benign suppression list is empty.
+        let stripped = strip_ansi(line);
+        let line = stripped.trim();
+        if line.is_empty() {
+            return Vec::new();
+        }
+        vec![Event::Log(Log {
+            level: "warn".to_owned(),
+            message: format!("opencode stderr: {line}"),
+        })]
     }
 
     fn engine_session(&self) -> Option<String> {
-        None
+        self.outcome.engine_session.clone()
     }
 
     fn finish(self: Box<Self>) -> TurnOutcome {
-        TurnOutcome::default()
+        self.outcome
+    }
+}
+
+impl OpencodeParser {
+    /// Folds one `step_finish` into the turn's usage sums and restates
+    /// the outcome's wire fold: the cache fields count input-side,
+    /// `output` is output-side, and the summed `cost` rides through.
+    fn settle(&mut self, part: Option<&Map<String, Value>>) {
+        let tokens = part.and_then(|p| p.get("tokens"));
+        let count = |value: Option<&Value>| value.and_then(Value::as_u64).unwrap_or(0);
+        let cache = tokens.and_then(|t| t.get("cache"));
+        self.usage.input += count(tokens.and_then(|t| t.get("input")));
+        self.usage.output += count(tokens.and_then(|t| t.get("output")));
+        self.usage.cache_read += count(cache.and_then(|c| c.get("read")));
+        self.usage.cache_write += count(cache.and_then(|c| c.get("write")));
+        self.usage.cost += part
+            .and_then(|p| p.get("cost"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        self.outcome.usage = Some(TurnUsage {
+            input_tokens: self.usage.input + self.usage.cache_read + self.usage.cache_write,
+            output_tokens: self.usage.output,
+            cost_usd: Some(self.usage.cost),
+        });
+    }
+
+    /// Ends the turn failed on an engine-reported `error` event and
+    /// logs its name, message, and machine-readable fields. The
+    /// provider-verbatim `responseHeaders`/`responseBody` blobs never
+    /// reach the typed event; the raw log keeps the line.
+    fn fail(&mut self, error: Option<&Value>) -> Vec<Event> {
+        self.outcome.end = Some(TurnEnd::Failed);
+        let name = error
+            .and_then(|e| e.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("UnknownError");
+        let field = |key: &str| error.and_then(|e| e.get("data")).and_then(|d| d.get(key));
+        let mut message = format!("opencode turn failed: {name}");
+        if let Some(text) = field("message")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+        {
+            let _ = write!(message, ": {text}");
+        }
+        let mut detail = Vec::new();
+        if let Some(reference) = field("ref").and_then(Value::as_str) {
+            detail.push(format!("ref {reference}"));
+        }
+        if let Some(status) = field("statusCode").and_then(Value::as_u64) {
+            detail.push(format!("status {status}"));
+        }
+        if let Some(retryable) = field("isRetryable").and_then(Value::as_bool) {
+            detail.push(format!("retryable {retryable}"));
+        }
+        if !detail.is_empty() {
+            let _ = write!(message, " ({})", detail.join(", "));
+        }
+        vec![Event::Log(Log {
+            level: "error".to_owned(),
+            message,
+        })]
+    }
+}
+
+/// The `tool.started`/`tool.finished` pair one `tool_use` part yields.
+/// The part is emitted once, after the tool already finished - no
+/// started or running state ever appears on the stream - so both
+/// events synthesize from the single line. `None` for a part outside
+/// the probed shape.
+fn tool_pair(part: &Map<String, Value>) -> Option<Vec<Event>> {
+    let call_id = part
+        .get("callID")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    let tool = normalize_tool(part.get("tool").and_then(Value::as_str)?);
+    let state = part.get("state").and_then(Value::as_object)?;
+    let finished = match state.get("status").and_then(Value::as_str) {
+        Some("completed") => ToolFinished {
+            call_id: call_id.to_owned(),
+            ok: true,
+            result: Some(json!({
+                "output": state.get("output").cloned().unwrap_or(Value::Null),
+                "metadata": state.get("metadata").cloned().unwrap_or(Value::Null),
+            })),
+            error: None,
+        },
+        Some("error") => ToolFinished {
+            call_id: call_id.to_owned(),
+            ok: false,
+            result: None,
+            error: Some(
+                state
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool call failed")
+                    .to_owned(),
+            ),
+        },
+        _ => return None,
+    };
+    Some(vec![
+        Event::ToolStarted(ToolStarted {
+            agent_id: String::new(),
+            call_id: call_id.to_owned(),
+            tool: tool.clone(),
+            args: tool_args(&tool, state),
+        }),
+        Event::ToolFinished(finished),
+    ])
+}
+
+/// The started event's args: the call's own `state.input` - the field
+/// set the tool was called with, and the one that survives a rejected
+/// call - with the `filePath` of a `write` or `edit` renamed to the
+/// normalized `file_path` the lock observer reads.
+fn tool_args(tool: &str, state: &Map<String, Value>) -> Value {
+    let mut args = state.get("input").cloned().unwrap_or(Value::Null);
+    if (tool == "write" || tool == "edit")
+        && let Some(object) = args.as_object_mut()
+        && let Some(path) = object.remove("filePath")
+    {
+        object.insert("file_path".to_owned(), path);
+    }
+    args
+}
+
+/// Maps opencode's tool names onto the normalized vocabulary; names
+/// arrive lowercase already, and unknown ones pass through lowercased.
+fn normalize_tool(name: &str) -> String {
+    match name {
+        "webfetch" => "web_fetch".to_owned(),
+        "todowrite" => "todo_write".to_owned(),
+        other => other.to_lowercase(),
     }
 }
