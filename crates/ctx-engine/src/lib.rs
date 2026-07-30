@@ -185,6 +185,14 @@ pub trait Engine: Send + Sync {
         &[]
     }
 
+    /// The profile kinds the engine's auth supports; `profile.create`
+    /// validates the requested or defaulted kind against this
+    /// declaration and refuses the rest as invalid. The default admits
+    /// both kinds.
+    fn supported_profile_kinds(&self) -> &'static [ProfileKind] {
+        &[ProfileKind::Oauth, ProfileKind::Env]
+    }
+
     /// The per-agent files a context-budget ladder needs in the session
     /// run dir, for engines steered mid-turn through them. `None` means
     /// the engine has no mid-turn channel and escalation messages queue
