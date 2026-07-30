@@ -333,6 +333,8 @@ export function SessionsScreen({ s }: { s: AppState }) {
                     <input
                       id="new-model"
                       class="input mono"
+                      placeholder="engine default"
+                      title="blank uses the engine's configured default model"
                       value={model}
                       onInput={(e) => setModel((e.target as HTMLInputElement).value)}
                     />

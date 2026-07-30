@@ -15,7 +15,7 @@ import {
   submitLoginCode,
 } from "../actions";
 import type { EngineId } from "../engines";
-import { ENGINE_IDS, engineMeta } from "../engines";
+import { ENGINE_IDS, engineMeta, envOnly } from "../engines";
 import { fmtDateUtc, ordinal, utcDayOfMonth } from "../format";
 import type { AppState, LoginFlow } from "../store";
 import type { EngineProfile, ProfileAuthStatus } from "../wire";
@@ -111,8 +111,10 @@ function AccountRow({
 }) {
   const signedOut = acct.status !== "authenticated";
   // env-kind accounts authenticate through their env var map; they have
-  // no sign-in flow, so the login affordances yield to the env editor
-  const isEnv = acct.kind === "env";
+  // no sign-in flow, so the login affordances yield to the env editor.
+  // On an env-only engine every account is env-kind, whatever the
+  // profile listing managed to merge in.
+  const isEnv = acct.kind === "env" || envOnly(engine);
   const identity = identitySegments(acct);
   return (
     <li class="acct-row">
@@ -171,8 +173,10 @@ function AddAccount({
   engine: EngineId;
   onEditEnv: (target: EnvTarget) => void;
 }) {
+  // an env-only engine pins the kind: there is no oauth flow to offer
+  const fixedEnv = envOnly(engine);
   const [name, setName] = useState("");
-  const [kind, setKind] = useState<"oauth" | "env">("oauth");
+  const [kind, setKind] = useState<"oauth" | "env">(fixedEnv ? "env" : "oauth");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | undefined>(undefined);
   const inputId = `acct-name-${engine}`;
@@ -213,21 +217,25 @@ function AddAccount({
           value={name}
           onInput={(e) => setName((e.target as HTMLInputElement).value)}
         />
-        <label class="visually-hidden" for={kindId}>
-          how the new {engine} account authenticates
-        </label>
-        <select
-          id={kindId}
-          class="input mono acct-kind-select"
-          value={kind}
-          title="oauth signs in through the provider; env authenticates through env vars (e.g. an API key)"
-          onChange={(e) =>
-            setKind((e.target as HTMLSelectElement).value === "env" ? "env" : "oauth")
-          }
-        >
-          <option value="oauth">oauth login</option>
-          <option value="env">env vars</option>
-        </select>
+        {!fixedEnv && (
+          <>
+            <label class="visually-hidden" for={kindId}>
+              how the new {engine} account authenticates
+            </label>
+            <select
+              id={kindId}
+              class="input mono acct-kind-select"
+              value={kind}
+              title="oauth signs in through the provider; env authenticates through env vars (e.g. an API key)"
+              onChange={(e) =>
+                setKind((e.target as HTMLSelectElement).value === "env" ? "env" : "oauth")
+              }
+            >
+              <option value="oauth">oauth login</option>
+              <option value="env">env vars</option>
+            </select>
+          </>
+        )}
         <button class="btn btn-ghost" type="submit" disabled={busy}>
           {busy ? <Spinner /> : "Add account"}
         </button>
@@ -255,7 +263,11 @@ function EngineAccounts({
     <div class="acct-engine">
       <h3 class="acct-engine-title mono">{engine}</h3>
       {accounts.length === 0 ? (
-        <p class="empty-note">No accounts yet. Add one below, then log it in.</p>
+        <p class="empty-note">
+          {envOnly(engine)
+            ? "No accounts yet. Add one below, then set its env vars."
+            : "No accounts yet. Add one below, then log it in."}
+        </p>
       ) : (
         <ul class="acct-list">
           {accounts.map((a) => (
@@ -311,7 +323,10 @@ export function EnvEditor({ target, onClose }: { target: EnvTarget; onClose: () 
     fetchEnvKeys(target.engine, target.name)
       .then((keys) => {
         if (!live) return;
-        const named = keys.map((key) => ({ id: nextId.current++, key, value: "" }));
+        // a fresh account with nothing stored starts on the engine's
+        // auth keys, so the operator sees what to fill in
+        const seed = keys.length > 0 ? keys : (engineMeta(target.engine).authEnvKeys ?? []);
+        const named = seed.map((key) => ({ id: nextId.current++, key, value: "" }));
         setRows(named.length > 0 ? named : [{ id: nextId.current++, key: "", value: "" }]);
       })
       .catch((err: unknown) => {
@@ -424,8 +439,9 @@ export function EnvEditor({ target, onClose }: { target: EnvTarget; onClose: () 
                   <input
                     id={`env-val-${r.id}`}
                     class="input mono env-val"
+                    type="password"
                     placeholder="value"
-                    autocomplete="off"
+                    autocomplete="new-password"
                     spellcheck={false}
                     value={r.value}
                     disabled={busy}

@@ -2,7 +2,7 @@
 // frontend hangs off this table: adding an engine means adding an entry
 // here (plus any payload parsing it needs).
 
-export const ENGINE_IDS = ["claude", "codex"] as const;
+export const ENGINE_IDS = ["claude", "codex", "opencode"] as const;
 
 export type EngineId = (typeof ENGINE_IDS)[number];
 
@@ -27,13 +27,20 @@ export interface QuotaWindow {
 }
 
 interface EngineMeta {
-  // wire method for `engine.login`
+  // wire method for `engine.login`; "env" marks an engine whose
+  // accounts authenticate through env vars alone - `engine.login` is
+  // never called, and the accounts UI offers the env editor instead of
+  // a login dialog
   loginMethod: string;
   // present when the login prompt asks for a code pasted back into the
   // dialog; device-auth flows poll on their own and take no input
   codeEntry?: { label: string };
-  // prefilled model for a new session
+  // prefilled model for a new session; empty sends no model, leaving
+  // the daemon's `[engines.<id>] default_model` config to resolve it
   defaultModel: string;
+  // env keys prefilled as empty rows when the env editor opens on a
+  // profile with no stored keys: the engine's auth surface
+  authEnvKeys?: string[];
   // `engine.models` serves the account's live model list, so forms can
   // offer a picker instead of free-text entry
   liveModels?: boolean;
@@ -60,10 +67,23 @@ const ENGINE_META: Record<EngineId, EngineMeta> = {
     liveModels: true,
     quotaWindows: codexQuotaWindows,
   },
+  opencode: {
+    loginMethod: "env",
+    defaultModel: "",
+    authEnvKeys: ["OPENROUTER_API_KEY"],
+    // `engine.usage` is unsupported, so no chip ever has windows to show
+    quotaWindows: () => [],
+  },
 };
 
 export function engineMeta(id: EngineId): EngineMeta {
   return ENGINE_META[id];
+}
+
+// Whether the engine's accounts are env-kind only, with no sign-in
+// flow to offer.
+export function envOnly(id: EngineId): boolean {
+  return engineMeta(id).loginMethod === "env";
 }
 
 const KIND_LABEL: Record<string, string> = { session: "5h", weekly_all: "7d" };
