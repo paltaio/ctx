@@ -2853,12 +2853,109 @@ async fn create_env_profile<T: AsyncRead + AsyncWrite + Unpin>(
 }
 
 #[tokio::test]
+async fn profile_create_validates_the_kind_against_the_engines_declaration() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    // opencode declares env alone: the wire-default oauth kind and an
+    // explicit oauth request both fail invalid naming the supported
+    // kinds, and neither materializes the profile.
+    for kind in [None, Some(ProfileKind::Oauth)] {
+        send_req(
+            &mut client,
+            "c1",
+            &Request::ProfileCreate(ProfileCreate {
+                engine: "opencode".into(),
+                name: "work".into(),
+                kind,
+            }),
+        )
+        .await;
+        let res = next_res(&mut client).await;
+        assert_eq!(error_code(&res), ErrorCode::Invalid, "{res:?}");
+        let message = &res.error.as_ref().unwrap().message;
+        assert!(
+            message.contains("oauth") && message.contains("supported kinds: env"),
+            "{res:?}"
+        );
+    }
+    assert!(!d.dir.path().join("state/profiles/opencode/work").exists());
+
+    // The declared kind passes.
+    send_req(
+        &mut client,
+        "c2",
+        &Request::ProfileCreate(ProfileCreate {
+            engine: "opencode".into(),
+            name: "work".into(),
+            kind: Some(ProfileKind::Env),
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "profile.create failed: {res:?}");
+
+    // Engines declaring both kinds still take the defaulted oauth.
+    for engine in ["claude", "codex"] {
+        send_req(
+            &mut client,
+            "c3",
+            &Request::ProfileCreate(ProfileCreate {
+                engine: engine.into(),
+                name: "work".into(),
+                kind: None,
+            }),
+        )
+        .await;
+        let res = next_res(&mut client).await;
+        assert!(res.ok, "{engine}: profile.create failed: {res:?}");
+    }
+}
+
+#[tokio::test]
+async fn engine_login_on_an_oauth_less_engine_is_invalid_and_materializes_nothing() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    // opencode declares env alone: a login naming a profile that does
+    // not exist yet is refused invalid without minting the
+    // oauth-by-absence profile the kind gate at profile.create refuses.
+    send_req(
+        &mut client,
+        "l1",
+        &Request::EngineLogin(EngineLogin {
+            engine: "opencode".into(),
+            profile: "fresh".into(),
+            method: "oauth".into(),
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert_eq!(error_code(&res), ErrorCode::Invalid, "{res:?}");
+    assert!(
+        res.error
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("no login flow"),
+        "{res:?}"
+    );
+    assert!(!d.dir.path().join("state/profiles/opencode/fresh").exists());
+}
+
+#[tokio::test]
 async fn engine_login_is_invalid_on_an_env_profile() {
     let d = core_daemon(FAST_SCRIPT).await;
     let mut client = connect(&d.socket).await;
     hello(&mut client).await;
 
-    for (engine, method) in [("claude", "oauth"), ("codex", "device-auth")] {
+    for (engine, method) in [
+        ("claude", "oauth"),
+        ("codex", "device-auth"),
+        ("opencode", "oauth"),
+    ] {
         create_env_profile(&mut client, engine, "keys", &[]).await;
         send_req(
             &mut client,
@@ -3014,6 +3111,20 @@ async fn engine_status_reads_an_env_profiles_auth_from_its_env_map() {
         ),
         ("codex", "alt", "CODEX_API_KEY", "sk-test", "authenticated"),
         ("codex", "blank", "OPENAI_API_KEY", "", "unauthenticated"),
+        (
+            "opencode",
+            "primary",
+            "OPENROUTER_API_KEY",
+            "sk-test",
+            "authenticated",
+        ),
+        (
+            "opencode",
+            "blank",
+            "OPENROUTER_API_KEY",
+            "",
+            "unauthenticated",
+        ),
     ];
     for (engine, name, key, value, status) in cases {
         create_env_profile(&mut client, engine, name, &[(key, value)]).await;

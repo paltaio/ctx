@@ -530,13 +530,20 @@ impl Store for FsStore {
             grant_to_sandbox_user(&path);
             // The profile's shadow symlinks target these paths from inside
             // the container; a directory symlink cannot be mkdir'd through
-            // while its target is missing, so the engine finds real
-            // directories here from its first turn.
+            // while its target is missing, and a file target is touched so
+            // an engine opening it through its symlink finds a real file.
+            // The engine sees real entries here from its first turn.
             for entry in crate::profiles::shadow_entries(engine) {
+                let name = Path::new(entry.name);
                 if entry.kind == crate::profiles::ShadowKind::Dir {
-                    let sub = path.join(entry.name);
-                    fs::create_dir(&sub).map_err(|e| io_err(&sub, e))?;
-                    grant_to_sandbox_user(&sub);
+                    create_granted(&path, name)?;
+                } else {
+                    if let Some(parent) = name.parent() {
+                        create_granted(&path, parent)?;
+                    }
+                    let target = path.join(name);
+                    File::create(&target).map_err(|e| io_err(&target, e))?;
+                    grant_to_sandbox_user(&target);
                 }
             }
         }
@@ -680,6 +687,22 @@ impl Store for FsStore {
         grant_to_sandbox_user(&dir);
         Ok(dir)
     }
+}
+
+/// Creates each missing component of `relative` under `root`, handing
+/// every directory it creates to the sandbox user so the engine can
+/// write into any level of a nested shadow target.
+fn create_granted(root: &Path, relative: &Path) -> Result<(), StoreError> {
+    let mut dir = root.to_owned();
+    for component in relative.components() {
+        dir.push(component);
+        match fs::create_dir(&dir) {
+            Ok(()) => grant_to_sandbox_user(&dir),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(io_err(&dir, e)),
+        }
+    }
+    Ok(())
 }
 
 /// Creates the runtime directory if missing, clamps it to 0700, and

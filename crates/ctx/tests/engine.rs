@@ -185,6 +185,7 @@ fn known_engine_ids_list_the_adapter_ids() {
         &[
             ctx::engine::claude::ENGINE_ID,
             ctx::engine::codex::ENGINE_ID,
+            ctx::engine::opencode::ENGINE_ID,
             ctx::engine::fake::ENGINE_ID,
         ]
     );

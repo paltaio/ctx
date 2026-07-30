@@ -672,7 +672,35 @@ fn codex_config(dir: &Path, default_model: Option<&str>) -> Config {
     config
 }
 
-async fn build_codex_ctx(config: Config, driver: &Arc<FakeDriver>) -> Ctx {
+/// A spec on the built-in opencode engine.
+fn opencode_spec(prompt: &str, model: Option<&str>) -> SessionSpec {
+    SessionSpec {
+        engine: "opencode".to_owned(),
+        model: model.map(str::to_owned),
+        effort: None,
+        prompt: prompt.to_owned(),
+        profiles: BTreeMap::from([("opencode".to_owned(), "default".to_owned())]),
+        ..SessionSpec::default()
+    }
+}
+
+/// A config pinning opencode to a seeded cache entry, with an optional
+/// default model.
+fn opencode_config(dir: &Path, default_model: Option<&str>) -> Config {
+    seed_engine_cache(dir, "opencode", "8.8.8");
+    let mut config = config(dir);
+    config.engines.insert(
+        "opencode".to_owned(),
+        ctx::config::EngineConfig {
+            default_model: default_model.map(str::to_owned),
+            version: Some("8.8.8".to_owned()),
+            ..ctx::config::EngineConfig::default()
+        },
+    );
+    config
+}
+
+async fn build_engine_ctx(config: Config, driver: &Arc<FakeDriver>) -> Ctx {
     Ctx::builder()
         .config(config)
         .driver(Arc::clone(driver) as Arc<dyn SandboxDriver>)
@@ -696,7 +724,7 @@ async fn root_started(sess: &ctx::Session) -> ctx::wire::AgentStarted {
 async fn codex_sessions_resolve_the_configured_default_model() {
     let dir = tempfile::tempdir().unwrap();
     let driver = Arc::new(FakeDriver::new());
-    let ctx = build_codex_ctx(codex_config(dir.path(), Some("gpt-5.5-codex")), &driver).await;
+    let ctx = build_engine_ctx(codex_config(dir.path(), Some("gpt-5.5-codex")), &driver).await;
 
     let sess = ctx
         .create_session(codex_spec("use the default", None))
@@ -722,7 +750,7 @@ async fn a_codex_session_without_any_model_fails_as_no_model() {
     let dir = tempfile::tempdir().unwrap();
     let driver = Arc::new(FakeDriver::new());
     // No [engines.codex] table: nothing configures a default model.
-    let ctx = build_codex_ctx(config(dir.path()), &driver).await;
+    let ctx = build_engine_ctx(config(dir.path()), &driver).await;
 
     let err = ctx
         .create_session(codex_spec("no model anywhere", None))
@@ -757,10 +785,63 @@ async fn a_codex_session_without_any_model_fails_as_no_model() {
 }
 
 #[tokio::test]
+async fn opencode_sessions_resolve_the_configured_default_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    let ctx = build_engine_ctx(
+        opencode_config(dir.path(), Some("openrouter/openai/gpt-6")),
+        &driver,
+    )
+    .await;
+
+    let sess = ctx
+        .create_session(opencode_spec("use the default", None))
+        .await
+        .unwrap();
+    let started = root_started(&sess).await;
+    assert_eq!(started.engine, "opencode");
+    assert_eq!(started.model.as_deref(), Some("openrouter/openai/gpt-6"));
+
+    // An explicit model beats the configured default.
+    let sess = ctx
+        .create_session(opencode_spec(
+            "override the model",
+            Some("openrouter/deepseek/deepseek-v4"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        root_started(&sess).await.model.as_deref(),
+        Some("openrouter/deepseek/deepseek-v4")
+    );
+}
+
+#[tokio::test]
+async fn an_opencode_session_without_any_model_fails_as_no_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    // No [engines.opencode] table: nothing configures a default model.
+    let ctx = build_engine_ctx(config(dir.path()), &driver).await;
+
+    let err = ctx
+        .create_session(opencode_spec("no model anywhere", None))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            &err,
+            CtxError::Session(SessionError::NoModel { engine }) if engine == "opencode"
+        ),
+        "got {err}"
+    );
+}
+
+#[tokio::test]
 async fn codex_session_files_land_at_creation_and_rewrite_on_tool_register() {
     let dir = tempfile::tempdir().unwrap();
     let driver = Arc::new(FakeDriver::new());
-    let ctx = build_codex_ctx(codex_config(dir.path(), Some("gpt-5.5-codex")), &driver).await;
+    let ctx = build_engine_ctx(codex_config(dir.path(), Some("gpt-5.5-codex")), &driver).await;
 
     let mut spec = codex_spec("write your home files", None);
     spec.caps = Some(ctx::wire::Caps {
@@ -845,7 +926,7 @@ async fn codex_session_files_land_at_creation_and_rewrite_on_tool_register() {
     drop(sess);
     drop(ctx);
     let driver = Arc::new(FakeDriver::new());
-    let ctx = build_codex_ctx(codex_config(dir.path(), Some("gpt-5.5-codex")), &driver).await;
+    let ctx = build_engine_ctx(codex_config(dir.path(), Some("gpt-5.5-codex")), &driver).await;
     ctx.adopt_session(&sid).await.unwrap();
     // Any task round-trip orders the read after the adopt's startup
     // rewrite.
@@ -919,7 +1000,7 @@ headers = { Authorization = "Bearer mcp-token" }
     )
     .unwrap();
 
-    let ctx = build_codex_ctx(codex_config(dir.path(), Some("gpt-5.5-codex")), &driver).await;
+    let ctx = build_engine_ctx(codex_config(dir.path(), Some("gpt-5.5-codex")), &driver).await;
     let mut spec = codex_spec("use the kit", None);
     spec.kit = Some("tools".to_owned());
     spec.env = BTreeMap::from([("APP_SESSION_TOKEN".to_owned(), "session-secret".to_owned())]);
@@ -1119,8 +1200,8 @@ async fn claude_sessions_write_no_session_files() {
         .unwrap();
     root_started(&sess).await;
 
-    // The engine-state dirs hold only the pre-created shadow
-    // directories; neither claude nor the fake engine authors files.
+    // The engine-state dirs hold only the pre-created shadow targets;
+    // neither claude nor the fake engine authors session files.
     for engine in ["claude", "fake"] {
         let engine_dir = dir
             .path()
@@ -1128,13 +1209,20 @@ async fn claude_sessions_write_no_session_files() {
             .join(sess.id())
             .join("engine")
             .join(engine);
-        let files: Vec<String> = std::fs::read_dir(&engine_dir)
+        let mut files: Vec<String> = std::fs::read_dir(&engine_dir)
             .unwrap()
             .map(|e| e.unwrap())
             .filter(|e| !e.path().is_dir())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(files, Vec::<String>::new(), "engine {engine}");
+        files.sort();
+        let mut expected: Vec<String> = ctx::profiles::shadow_entries(engine)
+            .iter()
+            .filter(|e| e.kind == ctx::profiles::ShadowKind::File)
+            .map(|e| e.name.to_owned())
+            .collect();
+        expected.sort();
+        assert_eq!(files, expected, "engine {engine}");
     }
 }
 

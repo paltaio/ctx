@@ -52,7 +52,7 @@ pub enum ProfileError {
     NotFound { engine: String, name: String },
     #[error("profile {engine}/{name} already exists")]
     Exists { engine: String, name: String },
-    #[error("{} exists and is not a shadow symlink", path.display())]
+    #[error("{} does not fit the shadow-home layout", path.display())]
     ShadowOccupied { path: PathBuf },
     #[error("io error at {}", path.display())]
     Io {
@@ -89,7 +89,11 @@ pub enum ShadowKind {
     File,
 }
 
-/// One engine-home entry redirected into session-owned state.
+/// One engine-home entry redirected into session-owned state. `name`
+/// is a path relative to the engine home, nesting allowed; a nested
+/// entry's intermediate parents materialize as real directories in the
+/// profile, never symlinks, since a parent can hold profile-owned
+/// credential files beside symlinked children.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShadowEntry {
     pub name: &'static str,
@@ -149,12 +153,35 @@ const CODEX_SHADOW: &[ShadowEntry] = &[
     file("memories_1.sqlite"),
 ];
 
+/// Everything opencode writes under its `HOME` besides the
+/// profile-owned artifacts (`auth.json`, `mcp-auth.json`, the
+/// `.config/opencode` tree, `.cache/opencode`), which live beside the
+/// symlinked entries, so `.local/share/opencode` is a real directory.
+///
+/// Every directory target must exist before the engine runs: opencode
+/// crashes at startup on a dangling directory symlink (a non-recursive
+/// mkdir dying EEXIST). The sqlite `-wal`/`-shm` sidecars need no
+/// entries: sqlite resolves the main db symlink and creates its
+/// journals next to the resolved file.
+const OPENCODE_SHADOW: &[ShadowEntry] = &[
+    dir(".local/share/opencode/log"),
+    dir(".local/share/opencode/repos"),
+    dir(".local/share/opencode/storage"),
+    dir(".local/share/opencode/snapshot"),
+    dir(".local/share/opencode/worktree"),
+    dir(".local/share/opencode/plans"),
+    dir(".local/share/opencode/tool-output"),
+    dir(".local/state/opencode"),
+    file(".local/share/opencode/opencode.db"),
+];
+
 /// The engine-home entries redirected into session-owned state; empty
 /// for engines with no shadow scheme.
 pub fn shadow_entries(engine: &str) -> &'static [ShadowEntry] {
     match engine {
         "claude" => CLAUDE_SHADOW,
         "codex" => CODEX_SHADOW,
+        "opencode" => OPENCODE_SHADOW,
         _ => &[],
     }
 }
@@ -177,9 +204,11 @@ pub fn profile(state_dir: &Path, engine: &str, name: &str) -> Result<Profile, Pr
 /// Materializes a profile: creates its directory (mode 0700, handed to
 /// the sandbox user that runs the engine against it) and plants
 /// the engine's shadow-home symlinks, each targeting the
-/// container-absolute `/ctx/engine/<engine>/<entry>`. Idempotent:
-/// existing symlinks are left (retargeted if wrong), and a real file or
-/// directory at a shadow path is refused rather than deleted.
+/// container-absolute `/ctx/engine/<engine>/<entry>`. A nested entry's
+/// intermediate parents are created first as real directories.
+/// Idempotent: existing symlinks are left (retargeted if wrong), and a
+/// real file or directory at a shadow path - or anything but a real
+/// directory at a parent path - is refused rather than deleted.
 ///
 /// # Errors
 ///
@@ -194,6 +223,7 @@ pub fn ensure(state_dir: &Path, engine: &str, name: &str) -> Result<Profile, Pro
     for entry in shadow_entries(engine) {
         let link = profile.dir.join(entry.name);
         let target = PathBuf::from(engine_state_mount(engine)).join(entry.name);
+        materialize_parents(&profile.dir, entry.name)?;
         match fs::symlink_metadata(&link) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 if fs::read_link(&link).map_err(|e| io_err(&link, e))? == target {
@@ -210,6 +240,31 @@ pub fn ensure(state_dir: &Path, engine: &str, name: &str) -> Result<Profile, Pro
         }
     }
     Ok(profile)
+}
+
+/// Materializes a nested shadow entry's intermediate parents as real
+/// directories in the profile, each handed to the sandbox user. A
+/// parent is never a symlink - it can hold profile-owned credential
+/// files beside symlinked children - so anything else at a parent path
+/// is refused. Flat entry names have no parents and pass through.
+fn materialize_parents(profile_dir: &Path, entry_name: &str) -> Result<(), ProfileError> {
+    let Some(parent) = Path::new(entry_name).parent() else {
+        return Ok(());
+    };
+    let mut dir = profile_dir.to_owned();
+    for component in parent.components() {
+        dir.push(component);
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(ProfileError::ShadowOccupied { path: dir }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&dir).map_err(|e| io_err(&dir, e))?;
+                grant_to_sandbox_user(&dir);
+            }
+            Err(e) => return Err(io_err(&dir, e)),
+        }
+    }
+    Ok(())
 }
 
 /// Creates an empty profile of the given kind, materialized exactly as

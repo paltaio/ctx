@@ -1834,17 +1834,34 @@ fn remote_code(e: &RemoteError) -> ErrorCode {
     }
 }
 
-/// Creates an empty profile of the requested kind.
+/// Creates an empty profile of the requested kind, validated against
+/// the engine's declared profile kinds: the requested (or defaulted
+/// oauth) kind must be one the adapter supports, refused as invalid
+/// naming the supported kinds otherwise.
 async fn profile_create_res(core: &Ctx, id: &str, create: ProfileCreate) -> ResFrame {
-    if core.manager().engine(&create.engine).is_none() {
+    let Some(adapter) = core.manager().engine(&create.engine) else {
         return ResFrame::error(
             id,
             ErrorCode::Invalid,
             format!("unknown engine {}", create.engine),
         );
+    };
+    let kind = create.kind.unwrap_or_default();
+    let supported = adapter.supported_profile_kinds();
+    if !supported.contains(&kind) {
+        let names: Vec<&str> = supported.iter().copied().map(kind_name).collect();
+        return ResFrame::error(
+            id,
+            ErrorCode::Invalid,
+            format!(
+                "engine {} does not support {} profiles; supported kinds: {}",
+                create.engine,
+                kind_name(kind),
+                names.join(", ")
+            ),
+        );
     }
     let state_dir = core.state_dir().to_owned();
-    let kind = create.kind.unwrap_or_default();
     let joined = tokio::task::spawn_blocking(move || {
         profiles::create(&state_dir, &create.engine, &create.name, kind)
     })
@@ -1853,6 +1870,14 @@ async fn profile_create_res(core: &Ctx, id: &str, create: ProfileCreate) -> ResF
         Ok(Ok(_)) => ResFrame::ok_empty(id),
         Ok(Err(e)) => ResFrame::error(id, profile_code(&e), error_chain(&e)),
         Err(_) => ResFrame::error(id, ErrorCode::Internal, "profile task failed"),
+    }
+}
+
+/// A profile kind's wire name.
+fn kind_name(kind: ProfileKind) -> &'static str {
+    match kind {
+        ProfileKind::Oauth => "oauth",
+        ProfileKind::Env => "env",
     }
 }
 
@@ -2762,6 +2787,10 @@ async fn login_setup(core: &Ctx, id: &str, login: EngineLogin) -> Result<LoginSe
 /// Materializes the target credential directory and builds the
 /// adapter's login flow with its prompt, input, and cancel wiring;
 /// shared by `engine.login` and the non-api-key arm of `account.login`.
+/// An engine whose declared profile kinds exclude `oauth` has no login
+/// flow at all - a login fills oauth credential artifacts - so the
+/// request is refused before it can materialize a profile of a kind
+/// `profile.create` would reject.
 async fn adapter_login_setup(
     core: &Ctx,
     id: &str,
@@ -2770,6 +2799,16 @@ async fn adapter_login_setup(
     name: &str,
     method: &str,
 ) -> Result<LoginSetup, ResFrame> {
+    if !engine
+        .supported_profile_kinds()
+        .contains(&ProfileKind::Oauth)
+    {
+        return Err(ResFrame::error(
+            id,
+            ErrorCode::Invalid,
+            format!("engine {engine_id} does not support oauth profiles and has no login flow"),
+        ));
+    }
     let profile = ensure_profile(core, id, engine_id, name).await?;
     let (prompt_tx, prompt_rx) = mpsc::channel(LOGIN_QUEUE);
     let (input_tx, input_rx) = mpsc::channel(LOGIN_QUEUE);

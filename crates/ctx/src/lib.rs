@@ -17,7 +17,7 @@ pub mod egress {
 pub mod engine {
     #[doc(hidden)]
     pub use ctx_adapters::fake;
-    pub use ctx_adapters::{claude, codex};
+    pub use ctx_adapters::{claude, codex, opencode};
     pub use ctx_engine::*;
 }
 #[doc(hidden)]

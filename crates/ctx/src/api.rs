@@ -17,6 +17,7 @@ use crate::config::{Config, EgressConfig, SandboxConfig, SessionDefaults};
 use crate::egress::proxy::{EgressProxy, ProxyError};
 use crate::engine::claude::{ClaudeEngine, ClaudeSettings, USAGE_WINDOW};
 use crate::engine::codex::CodexEngine;
+use crate::engine::opencode::OpencodeEngine;
 use crate::engine::{Engine, EngineError, LoginEnv, ModelInfo, UsageInfo};
 use crate::fork::{self, ForkError};
 use crate::harness::{AnswerError, HarnessConfig, HarnessError, HarnessServer};
@@ -155,6 +156,10 @@ impl CtxBuilder {
     /// `egress.extra_allow` entry, an invalid
     /// `[engines.claude.settings]` deny entry, an unusable Docker
     /// endpoint, or a state directory that cannot be opened.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one linear assembly; splitting scatters the wiring"
+    )]
     pub async fn build(self) -> Result<Ctx, CtxError> {
         let Config {
             state_dir,
@@ -224,6 +229,9 @@ impl CtxBuilder {
         manager.register_engine(build_codex(login_env(
             "codex", &pins, &driver, &sandbox, &binaries, &proxy, &scope,
         )));
+        // opencode has no login flow at its pin, so no login wiring
+        // exists to build.
+        manager.register_engine(Arc::new(OpencodeEngine::new()));
         for engine in self.engines {
             manager.register_engine(engine);
         }

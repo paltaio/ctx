@@ -35,6 +35,20 @@ const CODEX_FILES: &[&str] = &[
     "memories_1.sqlite",
 ];
 
+/// The engine-home entries opencode redirects into session-owned
+/// state: nested paths under its data and state roots.
+const OPENCODE_DIRS: &[&str] = &[
+    ".local/share/opencode/log",
+    ".local/share/opencode/repos",
+    ".local/share/opencode/storage",
+    ".local/share/opencode/snapshot",
+    ".local/share/opencode/worktree",
+    ".local/share/opencode/plans",
+    ".local/share/opencode/tool-output",
+    ".local/state/opencode",
+];
+const OPENCODE_FILES: &[&str] = &[".local/share/opencode/opencode.db"];
+
 fn assert_shadow_link(profile_dir: &Path, engine: &str, entry: &str) {
     let link = profile_dir.join(entry);
     let meta = fs::symlink_metadata(&link).unwrap();
@@ -74,6 +88,50 @@ fn ensure_plants_the_codex_shadow_home() {
     // profile-owned files, never symlinked.
     let planted = fs::read_dir(&profile.dir).unwrap().count();
     assert_eq!(planted, CODEX_DIRS.len() + CODEX_FILES.len());
+}
+
+#[test]
+fn ensure_plants_the_opencode_shadow_home_with_real_parents() {
+    let tmp = TempDir::new().unwrap();
+    let profile = profiles::ensure(tmp.path(), "opencode", "default").unwrap();
+
+    for entry in OPENCODE_DIRS.iter().chain(OPENCODE_FILES) {
+        assert_shadow_link(&profile.dir, "opencode", entry);
+    }
+    // Intermediate parents are real directories, never symlinks:
+    // `.local/share/opencode` holds the profile-owned
+    // `auth.json`/`mcp-auth.json` beside the symlinked entries.
+    for parent in [
+        ".local",
+        ".local/share",
+        ".local/share/opencode",
+        ".local/state",
+    ] {
+        let meta = fs::symlink_metadata(profile.dir.join(parent)).unwrap();
+        assert!(meta.is_dir(), "{parent} should be a real directory");
+    }
+    // The data root holds exactly the symlinked entries.
+    let planted = fs::read_dir(profile.dir.join(".local/share/opencode"))
+        .unwrap()
+        .count();
+    assert_eq!(planted, 8);
+
+    // A re-ensure over the materialized parents is a no-op.
+    let again = profiles::ensure(tmp.path(), "opencode", "default").unwrap();
+    assert_eq!(again, profile);
+}
+
+#[test]
+fn ensure_refuses_a_symlink_where_a_real_parent_belongs() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("profiles/opencode/default");
+    fs::create_dir_all(dir.join(".local")).unwrap();
+    std::os::unix::fs::symlink("/somewhere/else", dir.join(".local/share")).unwrap();
+
+    let err = profiles::ensure(tmp.path(), "opencode", "default").unwrap_err();
+    assert!(
+        matches!(err, ProfileError::ShadowOccupied { path } if path == dir.join(".local/share"))
+    );
 }
 
 #[test]
@@ -572,7 +630,7 @@ fn env_file_names_never_escape_the_profiles_root() {
 }
 
 #[test]
-fn session_creation_pre_creates_the_shadow_target_dirs() {
+fn session_creation_pre_creates_the_shadow_targets() {
     let tmp = TempDir::new().unwrap();
     let store = FsStore::open(tmp.path()).unwrap();
     let meta = SessionMeta {
@@ -586,6 +644,7 @@ fn session_creation_pre_creates_the_shadow_target_dirs() {
             profiles: BTreeMap::from([
                 ("claude".into(), "default".into()),
                 ("codex".into(), "work".into()),
+                ("opencode".into(), "work".into()),
             ]),
             env: BTreeMap::new(),
             workspace: None,
@@ -607,13 +666,18 @@ fn session_creation_pre_creates_the_shadow_target_dirs() {
     };
     store.create_session("s1", &meta).unwrap();
 
-    for engine in ["claude", "codex"] {
+    // Dir targets are made recursively (a dangling directory symlink
+    // cannot be mkdir'd through) and file targets are touched (an
+    // engine may open one through its symlink before writing).
+    for engine in ["claude", "codex", "opencode"] {
         let engine_dir = tmp.path().join("sessions/s1/engine").join(engine);
         for entry in profiles::shadow_entries(engine) {
             let path = engine_dir.join(entry.name);
             match entry.kind {
                 ShadowKind::Dir => assert!(path.is_dir(), "{} should be a real dir", entry.name),
-                ShadowKind::File => assert!(!path.exists(), "{} needs no target", entry.name),
+                ShadowKind::File => {
+                    assert!(path.is_file(), "{} should be touched", entry.name);
+                }
             }
         }
     }
