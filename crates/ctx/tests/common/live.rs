@@ -21,10 +21,12 @@ use ctx::egress::EgressPolicy;
 use ctx::egress::proxy::EgressProxy;
 use ctx::engine::claude::ClaudeEngine;
 use ctx::engine::codex::CodexEngine;
+use ctx::engine::opencode::OpencodeEngine;
 use ctx::engine::{Engine, ExecSpec, TurnOutcome, TurnSpec};
-use ctx::image::cache::{CLAUDE_PIN, CODEX_PIN};
+use ctx::image::cache::{CLAUDE_PIN, CODEX_PIN, OPENCODE_PIN};
 use ctx::image::{BuildRequest, ImageBuilder};
 use ctx::profiles;
+use ctx::profiles::{ProfileEnv, ProfileKind};
 use ctx::sandbox::{DeploymentScope, DockerDriver, SandboxDriver, SandboxId, SandboxSpec};
 use ctx::session::{ProcessError, ProcessRunner, RunningProcess};
 use ctx::store::{FsStore, SessionMeta, Store};
@@ -52,7 +54,23 @@ pub(crate) async fn run_turn(
     engine: &dyn Engine,
     spec: &TurnSpec,
 ) -> (Vec<Event>, TurnOutcome) {
-    let exec = engine.turn_command(spec);
+    run_turn_env(driver, id, engine, spec, &[]).await
+}
+
+/// Runs one adapter-built turn with extra env pairs on the exec, the
+/// seam the session manager uses to layer a profile's env map onto
+/// every turn, and feeds its stream through a fresh parser.
+pub(crate) async fn run_turn_env(
+    driver: &DockerDriver,
+    id: &SandboxId,
+    engine: &dyn Engine,
+    spec: &TurnSpec,
+    extra_env: &[(String, String)],
+) -> (Vec<Event>, TurnOutcome) {
+    let mut exec = engine.turn_command(spec);
+    if let ExecSpec::Sandbox { env, .. } = &mut exec {
+        env.extend(extra_env.iter().cloned());
+    }
     let (code, stdout, stderr) =
         tokio::time::timeout(Duration::from_mins(5), run(driver, id, &exec))
             .await
@@ -66,9 +84,17 @@ pub(crate) async fn run_turn(
     (events, parser.finish())
 }
 
+/// How a live profile gets its auth: an oauth-kind profile seeded by
+/// copying a host login's credential file, or an env-kind profile whose
+/// stored env map carries the named keys from the test process env.
+pub(crate) enum LiveLogin {
+    Host(HostLogin),
+    Env(&'static [&'static str]),
+}
+
 /// The per-engine knobs the live scaffold turns on: the engine's id,
 /// the cheap model live turns pin, the adapter's provider domains, the
-/// binary pin, and where the host login's credentials come from.
+/// binary pin, and where the profile's auth comes from.
 pub(crate) struct LiveEngine {
     pub(crate) id: &'static str,
     /// The model every live turn pins.
@@ -77,8 +103,8 @@ pub(crate) struct LiveEngine {
     pub(crate) domains: Vec<String>,
     /// The engine binary version live sessions record and run.
     pub(crate) pin: &'static str,
-    /// The host login the profile's credentials are copied from.
-    pub(crate) login: HostLogin,
+    /// Where the profile's auth comes from.
+    pub(crate) login: LiveLogin,
 }
 
 impl LiveEngine {
@@ -89,11 +115,11 @@ impl LiveEngine {
             model: "haiku",
             domains: ClaudeEngine::new().provider_domains(),
             pin: CLAUDE_PIN,
-            login: HostLogin {
+            login: LiveLogin::Host(HostLogin {
                 dir_var: "CLAUDE_CONFIG_DIR",
                 default_dir: ".claude",
                 file: ".credentials.json",
-            },
+            }),
         }
     }
 
@@ -104,11 +130,23 @@ impl LiveEngine {
             model: "gpt-5.4-mini",
             domains: CodexEngine::new().provider_domains(),
             pin: CODEX_PIN,
-            login: HostLogin {
+            login: LiveLogin::Host(HostLogin {
                 dir_var: "CODEX_HOME",
                 default_dir: ".codex",
                 file: "auth.json",
-            },
+            }),
+        }
+    }
+
+    /// The opencode live descriptor: env-kind auth only, no credential
+    /// file exists on any opencode path.
+    pub(crate) fn opencode() -> Self {
+        Self {
+            id: "opencode",
+            model: "openrouter/openai/gpt-4.1-nano",
+            domains: OpencodeEngine::new().provider_domains(),
+            pin: OPENCODE_PIN,
+            login: LiveLogin::Env(&["OPENROUTER_API_KEY"]),
         }
     }
 
@@ -271,14 +309,57 @@ pub(crate) async fn seed_state(engine: &LiveEngine) -> (tempfile::TempDir, PathB
     (state, profile_dir)
 }
 
-/// Seeds one engine's default profile, credentials, and pinned binary
+/// Seeds one engine's default profile, its auth, and its pinned binary
 /// into an existing state dir, returning the profile directory; a
 /// cross-engine session seeds every engine it names this way.
 pub(crate) async fn seed_engine(state: &Path, engine: &LiveEngine) -> PathBuf {
     let profile = profiles::ensure(state, engine.id, "default").unwrap();
-    seed_credentials(&engine.login, &profile.dir);
+    match &engine.login {
+        LiveLogin::Host(login) => seed_credentials(login, &profile.dir),
+        LiveLogin::Env(keys) => seed_profile_env(state, engine.id, keys),
+    }
     seed_engine_cache(state, engine.id, engine.pin).await;
     profile.dir
+}
+
+/// Marks the engine's default profile env-kind and fills its stored env
+/// map with the named keys read from the test process env, the state
+/// `profile.create` kind `env` plus `profile.set_env` produce. The
+/// values land only in the profile's host-side env file; they are never
+/// printed.
+fn seed_profile_env(state: &Path, engine: &str, keys: &[&str]) {
+    let env = keys
+        .iter()
+        .map(|key| {
+            let value = std::env::var(key);
+            assert!(
+                value.is_ok(),
+                "{key} must be exported in the test process env for a live {engine} run"
+            );
+            ((*key).to_owned(), value.unwrap())
+        })
+        .collect();
+    profiles::save_env(
+        state,
+        engine,
+        "default",
+        &ProfileEnv {
+            kind: ProfileKind::Env,
+            env,
+        },
+    )
+    .unwrap();
+}
+
+/// The stored env map of the engine's seeded default profile as exec
+/// env pairs, the layer the session manager merges into every turn
+/// exec on the engine.
+pub(crate) fn profile_env(state: &Path, engine: &LiveEngine) -> Vec<(String, String)> {
+    profiles::load_env(state, engine.id, "default")
+        .unwrap()
+        .env
+        .into_iter()
+        .collect()
 }
 
 /// Restricts the run dir to its owner and binds the session's egress
