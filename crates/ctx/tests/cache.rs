@@ -1,6 +1,7 @@
 //! The engine-binary cache against local mock release channels: the
 //! atomic publish protocol, checksum verification, corrupt-entry
-//! replacement, concurrent fetchers, and the codex tarball path.
+//! replacement, concurrent fetchers, and the codex and opencode
+//! tarball paths.
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
@@ -16,12 +17,15 @@ use ctx::wire::ErrorCode;
 #[path = "common/http.rs"]
 #[expect(dead_code, reason = "this binary uses only the release origins")]
 mod common_http;
-use common_http::{codex_release_origin, release_origin};
+use common_http::{codex_release_origin, opencode_release_origin, release_origin};
 
 const VERSION: &str = "9.9.9";
 
 const CODEX_ASSET: &str = "codex-x86_64-unknown-linux-musl.tar.gz";
 const CODEX_ENTRY: &str = "codex-x86_64-unknown-linux-musl";
+
+const OPENCODE_ASSET: &str = "opencode-linux-x64.tar.gz";
+const OPENCODE_ENTRY: &str = "opencode";
 
 fn fake_binary() -> Vec<u8> {
     b"#!/bin/sh\necho fake-claude\n".to_vec()
@@ -31,8 +35,12 @@ fn codex_binary() -> Vec<u8> {
     b"#!/bin/sh\necho fake-codex\n".to_vec()
 }
 
+fn opencode_binary() -> Vec<u8> {
+    b"#!/bin/sh\necho fake-opencode\n".to_vec()
+}
+
 /// A gzipped tarball holding the given entries at mode 0755.
-fn codex_tarball(entries: &[(&str, &[u8])]) -> Vec<u8> {
+fn tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     let mut builder = tar::Builder::new(gz);
     for (name, contents) in entries {
@@ -205,7 +213,7 @@ async fn an_engine_without_a_channel_is_invalid() {
 #[tokio::test]
 async fn a_codex_fetch_unpacks_the_tarball_and_publishes_the_binary() {
     let binary = codex_binary();
-    let tarball = codex_tarball(&[(CODEX_ENTRY, &binary)]);
+    let tarball = tar_gz(&[(CODEX_ENTRY, &binary)]);
     let digest = sha256_hex(&tarball);
     let (base, downloads, heads) =
         codex_release_origin(VERSION, CODEX_ASSET, tarball, &digest).await;
@@ -254,7 +262,7 @@ async fn a_codex_fetch_unpacks_the_tarball_and_publishes_the_binary() {
 
 #[tokio::test]
 async fn a_codex_checksum_mismatch_publishes_nothing() {
-    let tarball = codex_tarball(&[(CODEX_ENTRY, &codex_binary())]);
+    let tarball = tar_gz(&[(CODEX_ENTRY, &codex_binary())]);
     let (base, _, _) = codex_release_origin(
         VERSION,
         CODEX_ASSET,
@@ -274,7 +282,7 @@ async fn a_codex_checksum_mismatch_publishes_nothing() {
 
 #[tokio::test]
 async fn a_codex_version_without_an_upstream_release_is_not_found() {
-    let tarball = codex_tarball(&[(CODEX_ENTRY, &codex_binary())]);
+    let tarball = tar_gz(&[(CODEX_ENTRY, &codex_binary())]);
     let digest = sha256_hex(&tarball);
     let (base, _, _) = codex_release_origin(VERSION, CODEX_ASSET, tarball, &digest).await;
     let state = tempfile::tempdir().unwrap();
@@ -287,7 +295,7 @@ async fn a_codex_version_without_an_upstream_release_is_not_found() {
 
 #[tokio::test]
 async fn a_codex_release_missing_the_linux_asset_is_not_found() {
-    let tarball = codex_tarball(&[(CODEX_ENTRY, &codex_binary())]);
+    let tarball = tar_gz(&[(CODEX_ENTRY, &codex_binary())]);
     let digest = sha256_hex(&tarball);
     let (base, _, _) = codex_release_origin(
         VERSION,
@@ -324,7 +332,7 @@ async fn a_malformed_codex_tarball_publishes_nothing() {
 #[tokio::test]
 async fn a_codex_tarball_with_extra_entries_is_rejected() {
     let binary = codex_binary();
-    let tarball = codex_tarball(&[(CODEX_ENTRY, binary.as_slice()), ("README.md", b"docs")]);
+    let tarball = tar_gz(&[(CODEX_ENTRY, binary.as_slice()), ("README.md", b"docs")]);
     let digest = sha256_hex(&tarball);
     let (base, _, _) = codex_release_origin(VERSION, CODEX_ASSET, tarball, &digest).await;
     let state = tempfile::tempdir().unwrap();
@@ -334,4 +342,55 @@ async fn a_codex_tarball_with_extra_entries_is_rejected() {
     assert!(matches!(err, FetchError::Archive { .. }), "{err:?}");
     assert_eq!(err.wire_code(), ErrorCode::Engine);
     assert!(!cache.valid("codex", VERSION).await);
+}
+
+#[tokio::test]
+async fn an_opencode_fetch_unpacks_the_tarball_and_publishes_the_binary() {
+    let binary = opencode_binary();
+    let tarball = tar_gz(&[(OPENCODE_ENTRY, binary.as_slice())]);
+    let digest = sha256_hex(&tarball);
+    let (base, downloads, _) =
+        opencode_release_origin(VERSION, OPENCODE_ASSET, tarball, &digest).await;
+    let state = tempfile::tempdir().unwrap();
+    let cache = BinaryCache::new(state.path()).with_base_url("opencode", &base);
+
+    let dir = cache.ensure("opencode", VERSION, |_| {}).await.unwrap();
+    assert_eq!(dir, state.path().join("image/bin/opencode").join(VERSION));
+    assert!(cache.valid("opencode", VERSION).await);
+    assert_eq!(
+        fs::read(cache.binary_path("opencode", VERSION)).unwrap(),
+        binary
+    );
+    assert_eq!(downloads.load(Ordering::Relaxed), 1);
+    // The sidecar carries the digest with its sha256: prefix stripped.
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
+    assert_eq!(record["checksum"], digest);
+}
+
+#[tokio::test]
+async fn an_opencode_version_without_an_upstream_release_is_not_found() {
+    let tarball = tar_gz(&[(OPENCODE_ENTRY, &opencode_binary())]);
+    let digest = sha256_hex(&tarball);
+    let (base, _, _) = opencode_release_origin(VERSION, OPENCODE_ASSET, tarball, &digest).await;
+    let state = tempfile::tempdir().unwrap();
+    let cache = BinaryCache::new(state.path()).with_base_url("opencode", &base);
+
+    let err = cache.ensure("opencode", "0.0.0", |_| {}).await.unwrap_err();
+    assert!(matches!(err, FetchError::VersionNotFound { .. }), "{err:?}");
+    assert_eq!(err.wire_code(), ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn an_opencode_release_missing_the_linux_asset_is_not_found() {
+    let tarball = tar_gz(&[(OPENCODE_ENTRY, &opencode_binary())]);
+    let digest = sha256_hex(&tarball);
+    let (base, _, _) =
+        opencode_release_origin(VERSION, "opencode-linux-arm64.tar.gz", tarball, &digest).await;
+    let state = tempfile::tempdir().unwrap();
+    let cache = BinaryCache::new(state.path()).with_base_url("opencode", &base);
+
+    let err = cache.ensure("opencode", VERSION, |_| {}).await.unwrap_err();
+    assert!(matches!(err, FetchError::VersionNotFound { .. }), "{err:?}");
+    assert_eq!(err.wire_code(), ErrorCode::NotFound);
 }

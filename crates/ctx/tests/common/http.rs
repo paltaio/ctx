@@ -211,33 +211,74 @@ pub(crate) async fn release_origin(
     (base, downloads)
 }
 
-/// A mock codex release channel on the host loopback, shaped like the
-/// GitHub API: `/repos/openai/codex/releases/tags/rust-v{version}`
-/// answers with a release whose `asset_name` asset carries the digest
-/// and a download URL back on this origin,
-/// `/download/{asset_name}` serves the tarball bytes, and everything
-/// else is 404. Returns the base URL, a counter of tarball downloads
-/// served, and the recorded request heads.
-pub(crate) async fn codex_release_origin(
-    version: &str,
+/// A mock GitHub release channel on the host loopback:
+/// `/repos/{repo}/releases/tags/{tag}` answers with a release carrying
+/// a decoy asset and the `asset_name` asset with the digest and a
+/// download URL back on this origin, `/download/{asset_name}` serves
+/// the tarball bytes, and everything else is 404. Returns the base URL,
+/// a counter of tarball downloads served, and the recorded request
+/// heads.
+async fn github_release_origin(
+    repo: &str,
+    tag: &str,
     asset_name: &str,
     tarball: Vec<u8>,
     digest: &str,
 ) -> (String, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
     let download_path = format!("/download/{asset_name}");
     let release = {
+        let tag = tag.to_owned();
+        let asset_name = asset_name.to_owned();
+        let digest = digest.to_owned();
         let download_path = download_path.clone();
         move |port: u16| {
             format!(
-                r#"{{"tag_name":"rust-v{version}","assets":[{{"name":"{asset_name}","digest":"sha256:{digest}","browser_download_url":"http://127.0.0.1:{port}{download_path}"}}]}}"#
+                r#"{{"tag_name":"{tag}","assets":[{{"name":"decoy-darwin-arm64.zip","digest":"sha256:{decoy}","browser_download_url":"http://127.0.0.1:{port}/download/decoy"}},{{"name":"{asset_name}","digest":"sha256:{digest}","browser_download_url":"http://127.0.0.1:{port}{download_path}"}}]}}"#,
+                decoy = "0".repeat(64)
             )
         }
     };
     channel_origin(
-        format!("/repos/openai/codex/releases/tags/rust-v{version}"),
+        format!("/repos/{repo}/releases/tags/{tag}"),
         release,
         download_path,
         tarball,
+    )
+    .await
+}
+
+/// A mock codex release channel: the GitHub origin for `openai/codex`
+/// releases tagged `rust-v{version}`.
+pub(crate) async fn codex_release_origin(
+    version: &str,
+    asset_name: &str,
+    tarball: Vec<u8>,
+    digest: &str,
+) -> (String, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
+    github_release_origin(
+        "openai/codex",
+        &format!("rust-v{version}"),
+        asset_name,
+        tarball,
+        digest,
+    )
+    .await
+}
+
+/// A mock opencode release channel: the GitHub origin for
+/// `anomalyco/opencode` releases tagged `v{version}`.
+pub(crate) async fn opencode_release_origin(
+    version: &str,
+    asset_name: &str,
+    tarball: Vec<u8>,
+    digest: &str,
+) -> (String, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
+    github_release_origin(
+        "anomalyco/opencode",
+        &format!("v{version}"),
+        asset_name,
+        tarball,
+        digest,
     )
     .await
 }

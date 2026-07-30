@@ -37,6 +37,10 @@ pub const CLAUDE_PIN: &str = "2.1.218";
 /// `[engines.codex] version` overrides it.
 pub const CODEX_PIN: &str = "0.144.1";
 
+/// The built-in opencode binary pin, bumped with ctx releases;
+/// `[engines.opencode] version` overrides it.
+pub const OPENCODE_PIN: &str = "1.18.9";
+
 /// claude's official release channel.
 const CLAUDE_BASE_URL: &str = "https://downloads.claude.ai/claude-code-releases";
 
@@ -49,6 +53,16 @@ const CODEX_ASSET: &str = "codex-x86_64-unknown-linux-musl.tar.gz";
 
 /// The codex tarball's single entry, published as `codex`.
 const CODEX_ENTRY: &str = "codex-x86_64-unknown-linux-musl";
+
+/// opencode's official release channel: the GitHub API host carrying
+/// `anomalyco/opencode` release metadata and asset digests.
+const OPENCODE_BASE_URL: &str = "https://api.github.com";
+
+/// The opencode release asset holding the linux binary.
+const OPENCODE_ASSET: &str = "opencode-linux-x64.tar.gz";
+
+/// The opencode tarball's single entry, already named `opencode`.
+const OPENCODE_ENTRY: &str = "opencode";
 
 /// The User-Agent on every channel request; the GitHub API rejects
 /// requests without one.
@@ -85,6 +99,7 @@ pub fn resolved_pins(engines: &BTreeMap<String, EngineConfig>) -> BTreeMap<Strin
     let mut pins: BTreeMap<String, String> = [
         ("claude".to_owned(), CLAUDE_PIN.to_owned()),
         ("codex".to_owned(), CODEX_PIN.to_owned()),
+        ("opencode".to_owned(), OPENCODE_PIN.to_owned()),
     ]
     .into();
     for (engine, config) in engines {
@@ -217,12 +232,17 @@ enum Source {
     /// codex's channel: the GitHub release tagged `rust-v<version>`
     /// carries the linux-musl tarball asset and its sha256 digest.
     Codex { base_url: String },
+    /// opencode's channel: the GitHub release tagged `v<version>`
+    /// carries the linux-x64 tarball asset and its sha256 digest.
+    Opencode { base_url: String },
 }
 
 impl Source {
     fn set_base_url(&mut self, base_url: &str) {
         match self {
-            Self::Claude { base_url: base } | Self::Codex { base_url: base } => {
+            Self::Claude { base_url: base }
+            | Self::Codex { base_url: base }
+            | Self::Opencode { base_url: base } => {
                 base_url.clone_into(base);
             }
         }
@@ -247,6 +267,9 @@ impl Source {
             }
             Self::Codex { base_url } => {
                 fetch_codex_artifact(client, base_url, engine, version).await
+            }
+            Self::Opencode { base_url } => {
+                fetch_opencode_artifact(client, base_url, engine, version).await
             }
         }
     }
@@ -295,6 +318,12 @@ impl BinaryCache {
                     "codex".to_owned(),
                     Source::Codex {
                         base_url: CODEX_BASE_URL.to_owned(),
+                    },
+                ),
+                (
+                    "opencode".to_owned(),
+                    Source::Opencode {
+                        base_url: OPENCODE_BASE_URL.to_owned(),
                     },
                 ),
             ]
@@ -503,12 +532,47 @@ async fn fetch_codex_artifact(
     version: &str,
 ) -> Result<Artifact, FetchError> {
     let url = format!("{base}/repos/openai/codex/releases/tags/rust-v{version}");
+    fetch_github_artifact(client, &url, engine, version, CODEX_ASSET, CODEX_ENTRY).await
+}
+
+/// Resolves opencode's release artifact from the GitHub API: the release
+/// tagged `v<version>`, its linux-x64 tarball asset, and that asset's
+/// sha256 digest.
+async fn fetch_opencode_artifact(
+    client: &reqwest::Client,
+    base: &str,
+    engine: &str,
+    version: &str,
+) -> Result<Artifact, FetchError> {
+    let url = format!("{base}/repos/anomalyco/opencode/releases/tags/v{version}");
+    fetch_github_artifact(
+        client,
+        &url,
+        engine,
+        version,
+        OPENCODE_ASSET,
+        OPENCODE_ENTRY,
+    )
+    .await
+}
+
+/// Resolves a release artifact from the GitHub API `url` naming a
+/// release by tag: the `asset_name` tarball asset and that asset's
+/// sha256 digest.
+async fn fetch_github_artifact(
+    client: &reqwest::Client,
+    url: &str,
+    engine: &str,
+    version: &str,
+    asset_name: &str,
+    entry: &'static str,
+) -> Result<Artifact, FetchError> {
     let manifest_err = |detail: String| FetchError::Manifest {
-        url: url.clone(),
+        url: url.to_owned(),
         detail,
     };
     let response = client
-        .get(&url)
+        .get(url)
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
@@ -534,7 +598,7 @@ async fn fetch_codex_artifact(
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
-        .find(|asset| asset.get("name").and_then(serde_json::Value::as_str) == Some(CODEX_ASSET))
+        .find(|asset| asset.get("name").and_then(serde_json::Value::as_str) == Some(asset_name))
     else {
         // A release without the linux tarball has nothing to fetch.
         return Err(FetchError::VersionNotFound {
@@ -545,18 +609,18 @@ async fn fetch_codex_artifact(
     let digest = asset
         .get("digest")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| manifest_err(format!("no digest on {CODEX_ASSET}")))?;
+        .ok_or_else(|| manifest_err(format!("no digest on {asset_name}")))?;
     let checksum = digest
         .strip_prefix("sha256:")
         .ok_or_else(|| manifest_err(format!("digest {digest:?} is not sha256")))?;
     let download = asset
         .get("browser_download_url")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| manifest_err(format!("no browser_download_url on {CODEX_ASSET}")))?;
+        .ok_or_else(|| manifest_err(format!("no browser_download_url on {asset_name}")))?;
     Ok(Artifact {
         url: download.to_owned(),
         checksum: checksum.to_owned(),
-        layout: Layout::TarGz { entry: CODEX_ENTRY },
+        layout: Layout::TarGz { entry },
     })
 }
 
@@ -713,7 +777,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        CLAUDE_PIN, CODEX_PIN, FetchError, TargetError, fetch_targets, resolved_pins, version_dir,
+        CLAUDE_PIN, CODEX_PIN, FetchError, OPENCODE_PIN, TargetError, fetch_targets, resolved_pins,
+        version_dir,
     };
     use crate::config::EngineConfig;
     use ctx_wire::wire::ErrorCode;
@@ -746,9 +811,10 @@ mod tests {
     #[test]
     fn an_empty_config_resolves_the_builtin_pins() {
         let pins = resolved_pins(&BTreeMap::new());
-        assert_eq!(pins.len(), 2);
+        assert_eq!(pins.len(), 3);
         assert_eq!(pins.get("claude").map(String::as_str), Some(CLAUDE_PIN));
         assert_eq!(pins.get("codex").map(String::as_str), Some(CODEX_PIN));
+        assert_eq!(pins.get("opencode").map(String::as_str), Some(OPENCODE_PIN));
     }
 
     #[test]
