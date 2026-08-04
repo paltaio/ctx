@@ -46,8 +46,8 @@ use ctx_sandbox::{ExecHandle, SandboxError, SandboxId, hostwrite};
 use ctx_wire::kits::{McpServer, McpTransport, ResolvedKit};
 use ctx_wire::profiles::ProfileKind;
 use ctx_wire::wire::{
-    AgentReasoning, AgentText, Event, Log, TaskPhase, TaskUpdate, TaskUsage, ToolFinished,
-    ToolStarted, error_chain,
+    AgentModelDiverged, AgentReasoning, AgentText, Event, Log, TaskPhase, TaskUpdate, TaskUsage,
+    ToolFinished, ToolStarted, error_chain,
 };
 
 pub const ENGINE_ID: &str = "codex";
@@ -1775,7 +1775,9 @@ fn now_unix_secs() -> i64 {
 /// `turn.failed` and top-level `error` events end it failed. Codex
 /// reports an interrupt by silently truncating the stream, so once
 /// `turn.started` has been seen, a stream that ends without a terminal
-/// event classifies interrupted rather than engine death.
+/// event classifies interrupted rather than engine death. An
+/// engine-reported model reroute surfaces once per turn as
+/// `agent.model_diverged`.
 #[derive(Debug, Default)]
 pub struct CodexParser {
     outcome: TurnOutcome,
@@ -1784,6 +1786,9 @@ pub struct CodexParser {
     /// The last fatal error message logged, so a `turn.failed` restating
     /// the top-level `error` does not log twice.
     fatal_logged: Option<String>,
+    /// Whether this turn's `agent.model_diverged` has fired; it fires
+    /// once, on the turn's first engine-reported reroute.
+    diverged_emitted: bool,
 }
 
 /// Which item envelope a line carried; `item.updated` reads as a
@@ -1998,23 +2003,33 @@ impl CodexParser {
                 }
                 events
             }
-            // A non-fatal engine complaint riding the item stream; the
-            // fatal form is the top-level `error` event.
             Some("error") => {
                 if phase == ItemPhase::Started {
                     return Vec::new();
                 }
-                let message = item.get("message").and_then(Value::as_str).unwrap_or("");
-                if message.is_empty() {
-                    return Vec::new();
-                }
-                vec![Event::Log(Log {
-                    level: "warn".to_owned(),
-                    message: format!("codex: {message}"),
-                })]
+                self.on_error_item(item)
             }
             _ => vec![degraded(line)],
         }
+    }
+
+    /// A non-fatal engine complaint riding the item stream; the fatal
+    /// form is the top-level `error` event. A reroute complaint names
+    /// the requested and serving models and maps to the typed
+    /// divergence event instead of a log, keeping its reason off the
+    /// wire.
+    fn on_error_item(&mut self, item: &Map<String, Value>) -> Vec<Event> {
+        let message = item.get("message").and_then(Value::as_str).unwrap_or("");
+        if message.is_empty() {
+            return Vec::new();
+        }
+        if let Some((from, to)) = parse_reroute(message) {
+            return self.on_reroute(from, to);
+        }
+        vec![Event::Log(Log {
+            level: "warn".to_owned(),
+            message: format!("codex: {message}"),
+        })]
     }
 
     /// One edit event per changed path, in the claude edit shape
@@ -2077,6 +2092,36 @@ impl CodexParser {
             args,
         })]
     }
+
+    /// Emits `agent.model_diverged` for an engine-reported reroute:
+    /// once per turn, only when the served id differs from the
+    /// requested one, both ids the reroute record's own. The reroute
+    /// reason never reaches the wire; the raw log keeps the record.
+    fn on_reroute(&mut self, requested: &str, served: &str) -> Vec<Event> {
+        if self.diverged_emitted || requested == served {
+            return Vec::new();
+        }
+        self.diverged_emitted = true;
+        vec![Event::AgentModelDiverged(AgentModelDiverged {
+            agent_id: String::new(),
+            requested: requested.to_owned(),
+            served: served.to_owned(),
+        })]
+    }
+}
+
+/// The `(requested, served)` pair of an exec-stream reroute complaint:
+/// an `error` item whose message reads
+/// `model rerouted: <from> -> <to> (<reason>)`, the parenthesized
+/// reason required. `None` for any other message.
+fn parse_reroute(message: &str) -> Option<(&str, &str)> {
+    let rest = message.strip_prefix("model rerouted: ")?;
+    let (from, tail) = rest.split_once(" -> ")?;
+    let (to, reason) = tail.split_once(" (")?;
+    if !reason.ends_with(')') || from.is_empty() || to.is_empty() {
+        return None;
+    }
+    Some((from, to))
 }
 
 /// The `codex app-server` drive for one watched turn: a stateful
@@ -2317,6 +2362,23 @@ impl CodexAppServerParser {
             "thread/tokenUsage/updated" => {
                 self.on_token_usage(params);
                 Vec::new()
+            }
+            // The engine's reroute report: the serving model differed
+            // from the requested one. The typed event carries the
+            // record's own id pair; the reason stays raw-log-only.
+            "model/rerouted" => {
+                let from = params
+                    .and_then(|p| p.get("fromModel"))
+                    .and_then(Value::as_str)
+                    .filter(|model| !model.is_empty());
+                let to = params
+                    .and_then(|p| p.get("toModel"))
+                    .and_then(Value::as_str)
+                    .filter(|model| !model.is_empty());
+                let (Some(from), Some(to)) = (from, to) else {
+                    return vec![degraded(line)];
+                };
+                self.exec.on_reroute(from, to)
             }
             "turn/completed" => self.on_turn_completed(params),
             "turn/failed" => self.fail_error(params.and_then(|p| p.get("error")), None),

@@ -57,6 +57,18 @@ fn parse_lines(lines: &[&str]) -> (Vec<Event>, TurnOutcome) {
     (events, Box::new(parser).finish())
 }
 
+/// The `(requested, served)` pairs of the stream's `agent.model_diverged`
+/// events, in order.
+fn diverged(events: &[Event]) -> Vec<(&str, &str)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::AgentModelDiverged(d) => Some((d.requested.as_str(), d.served.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
 fn a_first_turn_builds_the_headless_exec() {
     let TurnExec {
@@ -850,6 +862,51 @@ fn a_failing_turn_logs_the_decoded_error_once_and_fails() {
     assert!(!outcome.lost_session, "a model error is not a lost thread");
     assert_eq!(outcome.usage, None);
     assert_eq!(outcome.final_text, None);
+}
+
+#[test]
+fn a_rerouted_exec_turn_emits_one_divergence() {
+    // The reroute complaint the engine emits when the API serves a
+    // model other than the requested one, in its error-item shape.
+    let (events, outcome) = parse_lines(&[
+        r#"{"type":"thread.started","thread_id":"th-1"}"#,
+        r#"{"type":"turn.started"}"#,
+        r#"{"type":"item.completed","item":{"id":"item_0","type":"error","message":"model rerouted: gpt-5.3-codex -> gpt-5.2 (HighRiskCyberActivity)"}}"#,
+        r#"{"type":"item.completed","item":{"id":"item_1","type":"error","message":"model rerouted: gpt-5.3-codex -> gpt-5.2 (HighRiskCyberActivity)"}}"#,
+        r#"{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"done"}}"#,
+        r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}"#,
+    ]);
+    // One event for the turn, from the record's own id pair; the
+    // restated complaint adds nothing.
+    assert_eq!(diverged(&events), vec![("gpt-5.3-codex", "gpt-5.2")]);
+    // The reroute record and its reason never reach the normalized
+    // stream as a log.
+    for event in &events {
+        if let Event::Log(log) = event {
+            assert!(
+                !log.message.contains("rerouted"),
+                "the reroute record stays raw-log-only: {log:?}"
+            );
+        }
+    }
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.final_text.as_deref(), Some("done"));
+}
+
+#[test]
+fn a_reroute_complaint_without_a_reason_stays_a_log() {
+    // The engine's reroute message always closes with a parenthesized
+    // reason; a message missing it is not the reroute shape and keeps
+    // the ordinary error-item warn log.
+    let (events, _) = parse_lines(&[
+        r#"{"type":"item.completed","item":{"id":"item_0","type":"error","message":"model rerouted: gpt-5.3-codex -> gpt-5.2"}}"#,
+    ]);
+    assert!(diverged(&events).is_empty());
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert!(log.message.contains("model rerouted"));
 }
 
 #[test]
@@ -2404,6 +2461,43 @@ fn the_watched_parser_is_the_app_server_drive() {
 fn the_drive_harvests_the_thread_id_as_the_engine_session() {
     let parser = started_drive();
     assert_eq!(parser.engine_session().as_deref(), Some("th-1"));
+}
+
+#[test]
+fn a_rerouted_watched_turn_emits_one_divergence() {
+    let mut parser = started_drive();
+    let events = parser.feed_line(
+        r#"{"method":"model/rerouted","params":{"threadId":"th-1","turnId":"tu-1","fromModel":"gpt-5.3-codex","toModel":"gpt-5.2","reason":"highRiskCyberActivity"}}"#,
+    );
+    assert_eq!(diverged(&events), vec![("gpt-5.3-codex", "gpt-5.2")]);
+    // A restated report changes nothing: the event fired for the turn.
+    assert!(
+        parser
+            .feed_line(
+                r#"{"method":"model/rerouted","params":{"threadId":"th-1","turnId":"tu-1","fromModel":"gpt-5.3-codex","toModel":"gpt-5.2","reason":"highRiskCyberActivity"}}"#,
+            )
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_child_thread_reroute_never_emits_divergence() {
+    let mut parser = started_drive();
+    // The child's stream is observe-only; its reroute stays off the
+    // watched turn's typed stream.
+    let events = parser.feed_line(
+        r#"{"method":"model/rerouted","params":{"threadId":"th-child","turnId":"tu-9","fromModel":"gpt-5.3-codex","toModel":"gpt-5.2","reason":"highRiskCyberActivity"}}"#,
+    );
+    assert!(diverged(&events).is_empty());
+}
+
+#[test]
+fn a_matching_reroute_pair_never_emits_divergence() {
+    let mut parser = started_drive();
+    let events = parser.feed_line(
+        r#"{"method":"model/rerouted","params":{"threadId":"th-1","turnId":"tu-1","fromModel":"gpt-5.2","toModel":"gpt-5.2","reason":"highRiskCyberActivity"}}"#,
+    );
+    assert!(diverged(&events).is_empty());
 }
 
 #[test]

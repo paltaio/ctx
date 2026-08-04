@@ -260,9 +260,10 @@ pub struct AgentEngine {
 
 /// The provider served a model other than the one this turn requested:
 /// a transparent, turn-scoped re-serve the engine announces on its own
-/// stream, not a rebind. Emitted on the first assistant event whose
-/// served id differs from the requested one, once per turn, re-emitted
-/// on every later turn that stays diverged, never when they match.
+/// stream, not a rebind. Emitted mid-turn on the turn's first record
+/// naming a served model that differs from the requested one, once per
+/// turn, re-emitted on every later turn that stays diverged, never
+/// when they match.
 /// `requested` and `served` are the engine's own resolved stream ids,
 /// never the ctx exec pin. Observational and ctx-agent-only: it never
 /// touches [`AgentModel`], the rebind slot, or engine marks, and a
