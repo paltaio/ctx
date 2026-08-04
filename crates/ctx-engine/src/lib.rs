@@ -166,6 +166,15 @@ pub trait Engine: Send + Sync {
         None
     }
 
+    /// Whether the engine reports per-turn cost
+    /// ([`TurnUsage::cost_usd`]). `max_budget_usd` meters reported cost
+    /// only, so the cap binds agents of declaring engines alone, and
+    /// the prologue's budget notice renders only for them; the default
+    /// declares no cost reporting.
+    fn reports_cost(&self) -> bool {
+        false
+    }
+
     /// The env keys the adapter's own env construction sets on every
     /// exec, unioned with [`CORE_RESERVED_ENV_KEYS`] into the engine's
     /// contribution to the reserved set ([`reserved_env_union`]).

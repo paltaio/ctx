@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use ctx::engine::TurnSpec;
 use ctx::harness::HarnessConfig;
-use ctx::session::ManagerConfig;
+use ctx::session::{ManagerConfig, SpawnSpec};
 use ctx::wire::{AgentDefinition, Caps, SessionState, ToolSpec};
 use serde_json::json;
 
@@ -17,16 +17,16 @@ use serde_json::json;
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
 use common_fake::{
-    EXIT_OK, Rig, ScriptEngine, create_spec, final_line, lines, rig, rig_with, sleep_line,
-    slow_turn, spawn_spec, wait_state, write_kit,
+    EXIT_OK, ScriptEngine, create_spec, final_line, lines, rig, rig_with, sleep_line, slow_turn,
+    spawn_spec, two_engine_rig, two_engine_spec, wait_state, write_kit,
 };
 
 /// Waits until the engine has been asked to run `n` turns, then returns
 /// the recorded specs.
-async fn wait_specs(rig: &Rig, n: usize) -> Vec<TurnSpec> {
+async fn wait_specs(engine: &ScriptEngine, n: usize) -> Vec<TurnSpec> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let specs = rig.engine.specs();
+        let specs = engine.specs();
         if specs.len() >= n {
             return specs;
         }
@@ -225,6 +225,155 @@ async fn the_budget_notice_renders_only_under_a_budget_cap() {
     );
 }
 
+/// A spawn onto the beta engine of a two-engine rig.
+fn beta_spawn(prompt: &str) -> SpawnSpec {
+    SpawnSpec {
+        engine: Some("beta".to_owned()),
+        model: Some("fake-1".to_owned()),
+        effort: None,
+        prompt: prompt.to_owned(),
+        agent: None,
+    }
+}
+
+#[tokio::test]
+async fn the_budget_notice_skips_agents_on_a_non_cost_engine() {
+    let alpha = ScriptEngine::configured("alpha", &[], &[slow_turn("root")]);
+    let beta = ScriptEngine::configured(
+        "beta",
+        &[],
+        &[lines(&[final_line("child"), EXIT_OK.to_owned()])],
+    )
+    .without_cost_reporting();
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let mut spec = two_engine_spec("capped work", "beta");
+    spec.caps = Some(Caps {
+        max_budget_usd: Some(2.5),
+        ..Caps::default()
+    });
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", beta_spawn("help out"))
+        .await
+        .unwrap();
+
+    let root = wait_specs(&alpha, 1).await[0].prologue.clone().unwrap();
+    assert!(
+        root.contains("A spend cap applies to your work."),
+        "the cost-reporting root sees the notice: {root}"
+    );
+    let child = wait_specs(&beta, 1).await[0].prologue.clone().unwrap();
+    assert!(
+        !child.contains("A spend cap applies to your work."),
+        "the non-cost child is not told about the cap: {child}"
+    );
+}
+
+#[tokio::test]
+async fn a_capped_create_on_a_non_cost_root_is_accepted_and_its_cost_child_sees_the_notice() {
+    let alpha =
+        ScriptEngine::configured("alpha", &[], &[slow_turn("root")]).without_cost_reporting();
+    let beta = ScriptEngine::configured(
+        "beta",
+        &[],
+        &[lines(&[final_line("child"), EXIT_OK.to_owned()])],
+    );
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let mut spec = two_engine_spec("capped work", "beta");
+    spec.caps = Some(Caps {
+        max_budget_usd: Some(2.5),
+        ..Caps::default()
+    });
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", beta_spawn("help out"))
+        .await
+        .unwrap();
+
+    let root = wait_specs(&alpha, 1).await[0].prologue.clone().unwrap();
+    assert!(
+        !root.contains("A spend cap applies to your work."),
+        "the non-cost root is not told about the cap: {root}"
+    );
+    let child = wait_specs(&beta, 1).await[0].prologue.clone().unwrap();
+    assert!(
+        child.contains("A spend cap applies to your work."),
+        "the cost-reporting child sees the notice: {child}"
+    );
+}
+
+/// The session's authored `AGENTS.md` for its `fake` engine.
+fn authored_agents_md(rig: &common_fake::Rig, sid: &str) -> String {
+    std::fs::read_to_string(
+        rig.state_dir()
+            .join("sessions")
+            .join(sid)
+            .join("engine/fake/AGENTS.md"),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn the_authored_static_prologue_gates_the_budget_notice_on_cost_reporting() {
+    let capped = |prompt: &str| {
+        let mut spec = create_spec(prompt);
+        spec.caps = Some(Caps {
+            max_budget_usd: Some(2.5),
+            ..Caps::default()
+        });
+        spec
+    };
+
+    let rig = rig_with(
+        ScriptEngine::new(&[lines(&[final_line("done"), EXIT_OK.to_owned()])])
+            .with_codex_session_files()
+            .without_cost_reporting(),
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let sid = rig
+        .manager
+        .create_session(capped("capped work"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let agents = authored_agents_md(&rig, &sid);
+    assert!(
+        !agents.contains("A spend cap applies to your work."),
+        "a non-cost engine's authored file carries no budget notice:\n{agents}"
+    );
+
+    let rig = rig_with(
+        ScriptEngine::new(&[lines(&[final_line("done"), EXIT_OK.to_owned()])])
+            .with_codex_session_files(),
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let sid = rig
+        .manager
+        .create_session(capped("capped work"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let agents = authored_agents_md(&rig, &sid);
+    assert!(
+        agents.contains("A spend cap applies to your work."),
+        "a cost-reporting engine's authored file carries the budget notice:\n{agents}"
+    );
+}
+
 #[tokio::test]
 async fn a_mounted_helpers_dir_is_announced_in_the_header() {
     let rig = rig_with(
@@ -269,7 +418,7 @@ async fn the_result_contract_is_root_only() {
         .await
         .unwrap();
 
-    let specs = wait_specs(&rig, 2).await;
+    let specs = wait_specs(&rig.engine, 2).await;
     let root = specs[0].prologue.as_deref().unwrap();
     assert!(root.contains("Result contract"));
     assert!(
@@ -314,7 +463,7 @@ async fn registered_tools_appear_in_later_prologues() {
         .await
         .unwrap();
 
-    let specs = wait_specs(&rig, 2).await;
+    let specs = wait_specs(&rig.engine, 2).await;
     let first = specs[0].prologue.as_deref().unwrap();
     assert!(!first.contains("Registered tools"));
     let second = specs[1].prologue.as_deref().unwrap();
@@ -443,7 +592,7 @@ async fn remaining_caps_track_usage_and_depth() {
         .await
         .unwrap();
 
-    let specs = wait_specs(&rig, 2).await;
+    let specs = wait_specs(&rig.engine, 2).await;
     let root = specs[0].prologue.as_deref().unwrap();
     assert!(
         root.contains("Remaining caps: 2 spawns, 2 live agent slots, depth 2 below you"),
@@ -507,7 +656,7 @@ async fn the_bridge_section_comes_and_goes_with_the_attached_client() {
         .send(&sid, None, "now use my machine", None, None, None, true)
         .await
         .unwrap();
-    wait_specs(&rig, 2).await;
+    wait_specs(&rig.engine, 2).await;
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
     bridge.detach(&sid, "conn1");
@@ -516,7 +665,7 @@ async fn the_bridge_section_comes_and_goes_with_the_attached_client() {
         .await
         .unwrap();
 
-    let specs = wait_specs(&rig, 3).await;
+    let specs = wait_specs(&rig.engine, 3).await;
     let first = specs[0].prologue.as_deref().unwrap();
     assert!(
         !first.contains("Client bridge:"),

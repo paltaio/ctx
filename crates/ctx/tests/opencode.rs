@@ -312,6 +312,11 @@ fn window_and_cap_surfaces_attest_none() {
 }
 
 #[test]
+fn the_adapter_declares_cost_reporting() {
+    assert!(OpencodeEngine::new().reports_cost());
+}
+
+#[test]
 fn a_basic_turn_normalizes_to_final_text_and_usage() {
     let (events, outcome) = parse_fixture("basic-turn.jsonl");
 

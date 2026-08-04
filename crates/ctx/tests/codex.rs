@@ -115,6 +115,11 @@ fn the_adapter_declares_its_env_key_vocabulary() {
 }
 
 #[test]
+fn the_adapter_declares_no_cost_reporting() {
+    assert!(!CodexEngine::new().reports_cost());
+}
+
+#[test]
 fn a_resume_turn_resumes_the_stored_thread_without_cd() {
     let stored = "0f2c1b8e-6d0f-4a4e-9b34-b81c1f0a3a77";
     let turn = TurnSpec {

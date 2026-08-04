@@ -29,6 +29,10 @@ use tokio::sync::Semaphore;
 
 /// An engine whose turns play queued scripts through the fake engine CLI,
 /// recording every [`TurnSpec`] it is asked to run.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent capability knobs tests arm one at a time"
+)]
 pub(crate) struct ScriptEngine {
     id: String,
     domains: Vec<String>,
@@ -73,6 +77,9 @@ pub(crate) struct ScriptEngine {
     /// The per-call shell ceiling the engine attests; `None` mirrors an
     /// engine with no verified shell-timeout knob.
     shell_ceiling: Option<u64>,
+    /// Whether the engine declares per-turn cost reporting; scripted
+    /// usage may carry `cost_usd`, so the default declares it.
+    reports_cost: bool,
     /// Reserved env keys the engine declares beyond [`SCRIPT_ENV`].
     extra_reserved: Vec<String>,
     /// Base-URL env keys the engine declares.
@@ -115,6 +122,7 @@ impl ScriptEngine {
             surface: None,
             char_cap: None,
             shell_ceiling: None,
+            reports_cost: true,
             extra_reserved: Vec::new(),
             base_urls: &[],
             files_adapter: None,
@@ -163,6 +171,14 @@ impl ScriptEngine {
     /// built engine, before it is shared.
     pub(crate) fn with_shell_ceiling(mut self: Arc<Self>, seconds: u64) -> Arc<Self> {
         Arc::get_mut(&mut self).unwrap().shell_ceiling = Some(seconds);
+        self
+    }
+
+    /// Declares no per-turn cost reporting, mirroring an engine like
+    /// codex whose usage carries tokens only; call on a freshly built
+    /// engine, before it is shared.
+    pub(crate) fn without_cost_reporting(mut self: Arc<Self>) -> Arc<Self> {
+        Arc::get_mut(&mut self).unwrap().reports_cost = false;
         self
     }
 
@@ -387,6 +403,10 @@ impl Engine for ScriptEngine {
 
     fn shell_ceiling_s(&self, _tool_timeout_s: u64) -> Option<u64> {
         self.shell_ceiling
+    }
+
+    fn reports_cost(&self) -> bool {
+        self.reports_cost
     }
 
     fn context_window(&self, model: &str) -> Option<u64> {

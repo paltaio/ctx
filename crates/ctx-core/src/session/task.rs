@@ -1701,7 +1701,8 @@ impl SessionTask {
     /// session's configured caps and shared inputs, never any agent's
     /// remaining counters, so the same text serves every agent reading
     /// that engine's session-owned files. Per-engine only in the shell
-    /// ceiling its adapter attests.
+    /// ceiling its adapter attests and the budget notice its cost
+    /// reporting gates.
     fn static_prologue(&self, engine: &dyn Engine) -> String {
         let caps = self.meta.config.caps.clone().unwrap_or_default();
         prologue::build_static(&prologue::StaticPrologueInput {
@@ -1724,7 +1725,7 @@ impl SessionTask {
             kit_memory: self.meta.kit.is_some(),
             bridge: self.bridge.target(&self.sid).is_some(),
             shell_ceiling_s: engine.shell_ceiling_s(self.tool_timeout_s()),
-            budget_capped: caps.max_budget_usd.is_some(),
+            budget_capped: caps.max_budget_usd.is_some() && engine.reports_cost(),
         })
     }
 
@@ -5844,7 +5845,7 @@ impl SessionTask {
             kit_memory: self.meta.kit.is_some(),
             bridge: self.bridge.target(&self.sid).is_some(),
             shell_ceiling_s: agent.engine.shell_ceiling_s(self.tool_timeout_s()),
-            budget_capped: caps.max_budget_usd.is_some(),
+            budget_capped: caps.max_budget_usd.is_some() && agent.engine.reports_cost(),
         }))
     }
 

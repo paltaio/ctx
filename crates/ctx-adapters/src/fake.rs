@@ -187,6 +187,11 @@ impl Engine for FakeEngine {
         vec![SCRIPT_ENV.to_owned()]
     }
 
+    fn reports_cost(&self) -> bool {
+        // Scripted `usage` records may carry `cost_usd`.
+        true
+    }
+
     fn required_auth_keys(&self) -> &'static [&'static str] {
         &[API_KEY_ENV]
     }

@@ -143,6 +143,12 @@ impl Engine for OpencodeEngine {
             .collect()
     }
 
+    fn reports_cost(&self) -> bool {
+        // Every `step_finish` carries a `cost` the usage fold sums into
+        // `cost_usd`.
+        true
+    }
+
     fn reserved_env_keys(&self) -> Vec<String> {
         // The model and prologue arguments shape only values; the key
         // set is fixed.

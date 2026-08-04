@@ -999,6 +999,11 @@ impl Engine for ClaudeEngine {
         Some(tool_timeout_s)
     }
 
+    fn reports_cost(&self) -> bool {
+        // Every turn-end `result` carries `total_cost_usd`.
+        true
+    }
+
     fn required_auth_keys(&self) -> &'static [&'static str] {
         &[
             "ANTHROPIC_API_KEY",

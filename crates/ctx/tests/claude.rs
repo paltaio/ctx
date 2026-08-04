@@ -238,6 +238,11 @@ fn the_shell_ceiling_rides_the_exec_env_and_is_attested() {
 }
 
 #[test]
+fn the_adapter_declares_cost_reporting() {
+    assert!(ClaudeEngine::new().reports_cost());
+}
+
+#[test]
 fn the_prologue_rides_append_system_prompt() {
     let engine = ClaudeEngine::new();
     let argv = sandbox_exec(engine.turn_command(&spec(None))).argv;

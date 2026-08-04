@@ -45,8 +45,8 @@ pub(super) struct PrologueInput<'a> {
     /// The per-call shell ceiling the agent's adapter attests for the
     /// session; `None` renders the timeout sentence without a number.
     pub shell_ceiling_s: Option<u64>,
-    /// Whether the session caps set `max_budget_usd`; the budget notice
-    /// renders only then.
+    /// Whether the session caps set `max_budget_usd` and the agent's
+    /// engine reports cost; the budget notice renders only then.
     pub budget_capped: bool,
 }
 
@@ -109,8 +109,8 @@ pub(super) struct StaticPrologueInput<'a> {
     /// The per-call shell ceiling the engine's adapter attests for the
     /// session; `None` renders the timeout sentence without a number.
     pub shell_ceiling_s: Option<u64>,
-    /// Whether the session caps set `max_budget_usd`; the budget notice
-    /// renders only then.
+    /// Whether the session caps set `max_budget_usd` and the engine
+    /// reports cost; the budget notice renders only then.
     pub budget_capped: bool,
 }
 
