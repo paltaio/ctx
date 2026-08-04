@@ -13,6 +13,7 @@
 //! authenticates, and no credential artifact ever exists in the
 //! profile.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use async_trait::async_trait;
@@ -97,13 +98,38 @@ const RESERVED_ENV_EXTRA: [&str; 9] = [
 ];
 
 /// The opencode engine adapter.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct OpencodeEngine;
+#[derive(Debug, Clone, Default)]
+pub struct OpencodeEngine {
+    /// Model string to context window in tokens, matched exactly, from
+    /// `[engines.opencode].windows`. No model-name rule exists: names
+    /// the map misses fall to `default_window`, then to no window.
+    windows: BTreeMap<String, u64>,
+    /// Window for models the map misses, from
+    /// `[engines.opencode].default_window`.
+    default_window: Option<u64>,
+}
 
 impl OpencodeEngine {
     /// Builds the opencode adapter.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Builds the adapter with a model-to-window map from
+    /// `[engines.opencode].windows`.
+    pub fn with_windows(windows: BTreeMap<String, u64>) -> Self {
+        Self {
+            windows,
+            ..Self::default()
+        }
+    }
+
+    /// Sets the window for models the map misses, from
+    /// `[engines.opencode].default_window`.
+    #[must_use]
+    pub fn with_default_window(mut self, window: u64) -> Self {
+        self.default_window = Some(window);
+        self
     }
 }
 
@@ -158,6 +184,14 @@ impl Engine for OpencodeEngine {
             })
             .into_iter()
             .collect()
+    }
+
+    fn context_window(&self, model: &str) -> Option<u64> {
+        // The stream never reports a window, so config is the only
+        // source: the model's nominal context window per slug. None
+        // arms no ladder and `context.usage` stays absent - a window
+        // is never guessed.
+        self.windows.get(model).copied().or(self.default_window)
     }
 
     fn reports_cost(&self) -> bool {
@@ -278,16 +312,20 @@ fn effective_prompt(t: &TurnSpec) -> String {
 /// final `agent.text`; `tool_use` parts are emitted once, after the
 /// tool already finished, so `tool.started` and `tool.finished`
 /// synthesize from the single line. Usage is the element-wise sum over
-/// every owned `step_finish`. The last owned event classifies the
-/// turn: a `step_finish` is an engine-decided clean stop whatever its
-/// `reason` - the permission stall included, its denial already on the
-/// wire as the tool's error - a final `error` is a failure, and
-/// anything else leaves the end unclassified for the interrupt and
-/// engine-death machinery.
+/// every owned `step_finish`; occupancy is the latest owned
+/// `step_finish`'s `tokens.total`, a whole-conversation snapshot the
+/// standing latest-wins contract takes as-is. The last owned event
+/// classifies the turn: a `step_finish` is an engine-decided clean
+/// stop whatever its `reason` - the permission stall included, its
+/// denial already on the wire as the tool's error - a final `error`
+/// is a failure, and anything else leaves the end unclassified for
+/// the interrupt and engine-death machinery.
 #[derive(Debug, Default)]
 pub struct OpencodeParser {
     outcome: TurnOutcome,
     usage: UsageSum,
+    /// The occupancy snapshot `settle` harvests.
+    occupancy: Option<u64>,
 }
 
 /// Element-wise sums over the turn's owned `step_finish` events, the
@@ -392,6 +430,10 @@ impl TurnParser for OpencodeParser {
         self.outcome.engine_session.clone()
     }
 
+    fn occupancy(&self) -> Option<u64> {
+        self.occupancy
+    }
+
     fn finish(self: Box<Self>) -> TurnOutcome {
         self.outcome
     }
@@ -405,6 +447,12 @@ impl OpencodeParser {
         let tokens = part.and_then(|p| p.get("tokens"));
         let count = |value: Option<&Value>| value.and_then(Value::as_u64).unwrap_or(0);
         let cache = tokens.and_then(|t| t.get("cache"));
+        // `tokens.total` is the whole conversation, not this step, so
+        // it feeds occupancy (latest wins) and is never summed; a
+        // finish without it leaves the last snapshot standing.
+        if let Some(total) = tokens.and_then(|t| t.get("total")).and_then(Value::as_u64) {
+            self.occupancy = Some(total);
+        }
         self.usage.input += count(tokens.and_then(|t| t.get("input")));
         self.usage.output += count(tokens.and_then(|t| t.get("output")));
         self.usage.cache_read += count(cache.and_then(|c| c.get("read")));

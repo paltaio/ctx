@@ -36,6 +36,19 @@ fn parse_fixture(name: &str) -> (Vec<Event>, TurnOutcome) {
     common_turn::parse_fixture(Box::new(OpencodeParser::default()), "opencode", name)
 }
 
+/// Feeds a captured stream through a fresh parser and returns its
+/// occupancy snapshot, read before `finish` consumes the parser.
+fn fixture_occupancy(name: &str) -> Option<u64> {
+    let mut parser = OpencodeParser::default();
+    for line in std::fs::read_to_string(common_turn::fixture_path("opencode", name))
+        .unwrap()
+        .lines()
+    {
+        let _ = parser.feed_line(line);
+    }
+    parser.occupancy()
+}
+
 /// The exec env's inline config, parsed.
 fn config_of(env: &[(String, String)]) -> Value {
     let (_, content) = env
@@ -638,8 +651,15 @@ fn a_foreign_session_event_is_excluded_from_classification_and_usage() {
     }
     let events = parser.feed_line(owned_finish);
     assert!(events.is_empty());
+    // A trailing foreign finish: a leaked harvest would leave 12345.
+    let trailing_foreign_finish = r#"{"type":"step_finish","timestamp":5,"sessionID":"ses_task","part":{"type":"step-finish","reason":"stop","sessionID":"ses_task","tokens":{"total":12345,"input":12000,"output":300,"reasoning":0,"cache":{"write":0,"read":45}},"cost":1.0}}"#;
+    let _ = parser.feed_line(trailing_foreign_finish);
     let _ = parser.feed_line(foreign_error);
-    assert_eq!(parser.occupancy(), None, "no occupancy signal exists");
+    assert_eq!(
+        parser.occupancy(),
+        Some(30),
+        "occupancy is the owned step_finish's total; foreign totals never feed it"
+    );
 
     let outcome = Box::new(parser).finish();
     assert_eq!(outcome.engine_session.as_deref(), Some("ses_own"));
@@ -651,6 +671,58 @@ fn a_foreign_session_event_is_excluded_from_classification_and_usage() {
     let usage = outcome.usage.unwrap();
     assert_eq!((usage.input_tokens, usage.output_tokens), (25, 5));
     assert!((usage.cost_usd.unwrap() - 0.5).abs() < 1e-9);
+}
+
+#[test]
+fn occupancy_is_the_latest_owned_step_finish_total() {
+    assert_eq!(
+        fixture_occupancy("multi-tool-turn.jsonl"),
+        Some(6774),
+        "the latest step's snapshot wins over the earlier 6733"
+    );
+}
+
+#[test]
+fn a_step_finish_without_tokens_leaves_the_last_snapshot_standing() {
+    let mut parser = OpencodeParser::default();
+    let with_tokens = r#"{"type":"step_finish","timestamp":1,"sessionID":"ses_1","part":{"type":"step-finish","reason":"tool-calls","tokens":{"total":42,"input":30,"output":2,"reasoning":0,"cache":{"write":0,"read":10}},"cost":0.1}}"#;
+    let without_tokens = r#"{"type":"step_finish","timestamp":2,"sessionID":"ses_1","part":{"type":"step-finish","reason":"stop","cost":0.1}}"#;
+    let _ = parser.feed_line(with_tokens);
+    let _ = parser.feed_line(without_tokens);
+    assert_eq!(parser.occupancy(), Some(42));
+}
+
+#[test]
+fn occupancy_snapshots_are_monotonic_across_resumed_turns() {
+    let totals = [
+        "resume-turn-1.jsonl",
+        "resume-turn-2.jsonl",
+        "resume-turn-3-new-container.jsonl",
+    ]
+    .map(fixture_occupancy);
+    assert_eq!(
+        totals,
+        [Some(6688), Some(6716), Some(6739)],
+        "tokens.total is a whole-conversation snapshot, not a per-turn delta"
+    );
+}
+
+#[test]
+fn the_window_comes_from_config_alone() {
+    let engine = OpencodeEngine::with_windows(BTreeMap::from([(MODEL.to_owned(), 1_047_576)]));
+    assert_eq!(engine.context_window(MODEL), Some(1_047_576));
+    assert_eq!(
+        engine.context_window("openrouter/deepseek/deepseek-v4"),
+        None,
+        "no model-name rule exists: an unmatched model has no window"
+    );
+    assert_eq!(
+        OpencodeEngine::with_windows(BTreeMap::from([(MODEL.to_owned(), 1_047_576)]))
+            .with_default_window(200_000)
+            .context_window("openrouter/deepseek/deepseek-v4"),
+        Some(200_000),
+        "default_window covers models the map misses"
+    );
 }
 
 #[test]

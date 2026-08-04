@@ -838,6 +838,47 @@ async fn an_opencode_session_without_any_model_fails_as_no_model() {
 }
 
 #[tokio::test]
+async fn an_opencode_turn_reports_context_usage_from_the_configured_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    // A scripted opencode stream: the step_finish carries the
+    // whole-conversation `tokens.total` snapshot the ladder reads.
+    driver.set_login_script(concat!(
+        r#"{"type":"step_start","timestamp":1,"sessionID":"ses_w","part":{"type":"step-start"}}"#,
+        "\n",
+        r#"{"type":"text","timestamp":2,"sessionID":"ses_w","part":{"type":"text","text":"done"}}"#,
+        "\n",
+        r#"{"type":"step_finish","timestamp":3,"sessionID":"ses_w","part":{"type":"step-finish","reason":"stop","tokens":{"total":300,"input":250,"output":20,"reasoning":0,"cache":{"write":0,"read":30}},"cost":0.01}}"#,
+        "\n",
+    ));
+    let mut config = opencode_config(dir.path(), Some("openrouter/openai/gpt-6"));
+    config
+        .engines
+        .get_mut("opencode")
+        .unwrap()
+        .windows
+        .insert("openrouter/openai/gpt-6".to_owned(), 1000);
+    let ctx = build_engine_ctx(config, &driver).await;
+
+    let sess = ctx
+        .create_session(opencode_spec("fill the window", None))
+        .await
+        .unwrap();
+    let mut events = sess.events();
+    let usage = wait_event(&mut events, |e| match e {
+        Event::ContextUsage(u) => Some(u),
+        _ => None,
+    })
+    .await;
+    assert_eq!(usage.agent_id, "a1");
+    assert_eq!(
+        (usage.tokens, usage.window, usage.ceiling),
+        (300, 1000, 500),
+        "the configured window arms the ladder at the default 0.5 ceiling"
+    );
+}
+
+#[tokio::test]
 async fn codex_session_files_land_at_creation_and_rewrite_on_tool_register() {
     let dir = tempfile::tempdir().unwrap();
     let driver = Arc::new(FakeDriver::new());

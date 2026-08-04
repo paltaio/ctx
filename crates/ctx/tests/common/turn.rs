@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use ctx::engine::{Compaction, ExecSpec, NativeOp, TurnOutcome, TurnParser, TurnSpec};
 use ctx::wire::Event;
 
-fn fixture_path(dir: &str, name: &str) -> PathBuf {
+pub(crate) fn fixture_path(dir: &str, name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(dir)

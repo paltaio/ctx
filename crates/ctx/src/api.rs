@@ -230,13 +230,7 @@ impl CtxBuilder {
             &engine_configs,
             login_env("codex", &pins, &driver, &sandbox, &binaries, &proxy, &scope),
         )?);
-        // opencode has no login flow at its pin, so no login wiring
-        // exists to build, and no settings surface, so a set settings
-        // table is refused.
-        if let Some(settings) = engine_configs.get("opencode").map(|e| &e.settings) {
-            opencode::refuse_settings(settings).map_err(|detail| CtxError::Config { detail })?;
-        }
-        manager.register_engine(Arc::new(OpencodeEngine::new()));
+        manager.register_engine(build_opencode(&engine_configs)?);
         for engine in self.engines {
             manager.register_engine(engine);
         }
@@ -369,6 +363,30 @@ fn build_codex(
         codex = codex.with_login(env);
     }
     Ok(Arc::new(codex))
+}
+
+/// Assembles the opencode adapter from config: the window settings
+/// alone. opencode has no login flow at its pin, so no login wiring
+/// exists to build, and no settings surface, so a set settings table
+/// is refused.
+///
+/// # Errors
+///
+/// Returns [`CtxError::Config`] for a set `[engines.opencode.settings]`
+/// table.
+fn build_opencode(
+    engine_configs: &BTreeMap<String, crate::config::EngineConfig>,
+) -> Result<Arc<dyn Engine>, CtxError> {
+    let engine_config = engine_configs.get("opencode");
+    if let Some(settings) = engine_config.map(|e| &e.settings) {
+        opencode::refuse_settings(settings).map_err(|detail| CtxError::Config { detail })?;
+    }
+    let windows = engine_config.map(|e| e.windows.clone()).unwrap_or_default();
+    let mut engine = OpencodeEngine::with_windows(windows);
+    if let Some(window) = engine_config.and_then(|e| e.default_window) {
+        engine = engine.with_default_window(window);
+    }
+    Ok(Arc::new(engine))
 }
 
 /// Refreshes every claude profile's usage on a rolling schedule: one
