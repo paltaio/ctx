@@ -917,6 +917,7 @@ fn no_fixture_line_degrades() {
         "failing-turn.jsonl",
         "file-change.jsonl",
         "interrupt.jsonl",
+        "rate-limited-turn.jsonl",
         "reasoning.jsonl",
         "resume-after-interrupt.jsonl",
         "resume.jsonl",
@@ -1025,6 +1026,37 @@ fn usage_limit_failures_flag_the_turn_for_the_rate_limit_policy() {
         r#"{"type":"error","message":"exceeded retry limit, last status: 500 Internal Server Error, request id: req_429abc"}"#,
     ]);
     assert_eq!(outcome.rate_limit, None);
+}
+
+#[test]
+fn a_usage_limited_turn_flags_the_rate_limit_and_logs_its_copy_once() {
+    let (events, outcome) = parse_fixture("rate-limited-turn.jsonl");
+
+    // The backend states the usage-limit copy plainly, not as a
+    // JSON-encoded provider payload: it reaches the log verbatim.
+    let [Event::Log(fatal)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(fatal.level, "error");
+    assert!(
+        fatal.message.contains(
+            "You've hit your usage limit. Visit https://chatgpt.com/codex/settings/usage"
+        )
+    );
+
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert!(!outcome.lost_session);
+    let signal = outcome
+        .rate_limit
+        .expect("the usage-limit copy is the signal");
+    // The reset rides the prose only; the exec stream carries no
+    // machine-readable instant to lift it from.
+    assert_eq!(signal.reset_unix, None);
+    assert!(
+        signal
+            .detail
+            .contains("try again at Aug 11th, 2026 3:28 AM")
+    );
 }
 
 #[test]
