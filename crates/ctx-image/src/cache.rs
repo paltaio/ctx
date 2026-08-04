@@ -35,7 +35,7 @@ pub const CLAUDE_PIN: &str = "2.1.218";
 
 /// The built-in codex binary pin, bumped with ctx releases;
 /// `[engines.codex] version` overrides it.
-pub const CODEX_PIN: &str = "0.144.1";
+pub const CODEX_PIN: &str = "0.146.0";
 
 /// The built-in opencode binary pin, bumped with ctx releases;
 /// `[engines.opencode] version` overrides it.

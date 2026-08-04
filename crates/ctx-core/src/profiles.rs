@@ -137,8 +137,8 @@ const CLAUDE_SHADOW: &[ShadowEntry] = &[
 /// The sqlite `-wal`/`-shm` sidecars need no entries: sqlite resolves
 /// the main db symlink and creates its journals next to the resolved
 /// file, so shadowing the main db is sufficient. The sqlite basenames
-/// carry a schema-version suffix tied to codex 0.144.1; a codex version
-/// bump must re-verify these names.
+/// carry a schema-version suffix tied to the pinned codex; a codex
+/// version bump must re-verify these names.
 const CODEX_SHADOW: &[ShadowEntry] = &[
     dir("sessions"),
     dir("shell_snapshots"),
@@ -151,6 +151,7 @@ const CODEX_SHADOW: &[ShadowEntry] = &[
     file("goals_1.sqlite"),
     file("logs_2.sqlite"),
     file("memories_1.sqlite"),
+    file("thread_history_1.sqlite"),
 ];
 
 /// Everything opencode writes under its `HOME` besides the

@@ -64,7 +64,7 @@ use common_live::{LiveEngine, build_test_image, seed_state, wait_until};
 const STAGE_WAIT: Duration = Duration::from_mins(5);
 
 /// The model every live turn pins, always at low reasoning effort.
-const MODEL: &str = "gpt-5.4-mini";
+const MODEL: &str = "gpt-5.6-luna";
 
 /// At the pinned codex, the collaboration tools sit behind deferred tool
 /// discovery: the model must load them through `tool_search` before it

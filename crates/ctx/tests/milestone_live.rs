@@ -109,7 +109,7 @@ impl Demo {
     fn codex() -> Self {
         Self {
             engine: "codex",
-            model: "gpt-5.4-mini",
+            model: "gpt-5.6-luna",
             effort: Some("low"),
             write_tool: "apply_patch tool",
             shell_tool: "shell tool",
@@ -719,7 +719,7 @@ You drive a scripted integration run. Follow the numbered steps exactly and in o
 each ctx command as its own separate Bash tool call and wait for its output before the \
 next step. Never run `ctx wait`.\n\
 \n\
-1. Use your Bash tool to run exactly: ctx spawn --engine codex --model gpt-5.4-mini \
+1. Use your Bash tool to run exactly: ctx spawn --engine codex --model gpt-5.6-luna \
 --effort low --prompt \"Create the file /workspace/from-codex.txt and then stop working. \
 The file's single line must be exactly: codex-crossed-over\"\n\
 2. End your turn with the single word: spawned\n\
@@ -764,7 +764,7 @@ async fn run_cross_engine(flow: &mut impl Flow) -> SessionResult {
         _ => None,
     })
     .await;
-    for flag in ["--engine codex", "--model gpt-5.4-mini", "--effort low"] {
+    for flag in ["--engine codex", "--model gpt-5.6-luna", "--effort low"] {
         assert!(
             spawn_command.contains(flag),
             "the spawn pins the codex child with {flag}: {spawn_command}"
@@ -957,7 +957,7 @@ async fn definition_spawn_codex_by_name() {
         &Demo::codex(),
         ctx::wire::AgentDefinition {
             engine: Some("codex".to_owned()),
-            model: Some("gpt-5.4-mini".to_owned()),
+            model: Some("gpt-5.6-luna".to_owned()),
             effort: Some("low".to_owned()),
             max_turns: None,
             system_prompt_extra: None,

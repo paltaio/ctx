@@ -127,7 +127,7 @@ impl LiveEngine {
     pub(crate) fn codex() -> Self {
         Self {
             id: "codex",
-            model: "gpt-5.4-mini",
+            model: "gpt-5.6-luna",
             domains: CodexEngine::new().provider_domains(),
             pin: CODEX_PIN,
             login: LiveLogin::Host(HostLogin {

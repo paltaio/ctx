@@ -63,7 +63,7 @@ const STAGE_WAIT: Duration = Duration::from_mins(5);
 
 const MODEL: &str = "haiku";
 
-const CODEX_MODEL: &str = "gpt-5.4-mini";
+const CODEX_MODEL: &str = "gpt-5.6-luna";
 
 const CODEX_EFFORT: &str = "low";
 

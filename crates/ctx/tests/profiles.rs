@@ -33,6 +33,7 @@ const CODEX_FILES: &[&str] = &[
     "goals_1.sqlite",
     "logs_2.sqlite",
     "memories_1.sqlite",
+    "thread_history_1.sqlite",
 ];
 
 /// The engine-home entries opencode redirects into session-owned

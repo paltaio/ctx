@@ -740,7 +740,7 @@ fn the_thread_id_is_readable_after_the_first_line() {
 
 #[test]
 fn lost_thread_failures_raise_the_lost_session_signal() {
-    // The wording codex 0.144.1 prints on stderr when resuming an
+    // The wording the pinned codex prints on stderr when resuming an
     // unknown thread, as it would read carried on the stream.
     let (_, outcome) = parse_lines(&[
         r#"{"type":"turn.started"}"#,

@@ -332,10 +332,10 @@ async fn wait_terminal(store: &FsStore, sid: &str) -> Vec<Event> {
     .await
 }
 
-/// The window is runtime-reported (258400 for gpt-5.4-mini), so C sits
-/// near 5k tokens and the first threshold near 500: the first request's
-/// usage snapshot crosses it, steering the step into the running turn.
-/// The kill backstop is pushed out of reach.
+/// The window is runtime-reported (272000 x 95% effective cap = 258400),
+/// so C sits near 5k tokens and the first threshold near 500: the first
+/// request's usage snapshot crosses it, steering the step into the
+/// running turn. The kill backstop is pushed out of reach.
 #[tokio::test]
 #[ignore = "requires the local docker daemon and codex credentials"]
 async fn a_steered_step_reaches_the_live_codex_agent_mid_turn() {

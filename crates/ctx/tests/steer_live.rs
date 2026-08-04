@@ -64,7 +64,7 @@ use common_live::{LiveEngine, build_test_image, seed_state, wait_until};
 /// turns.
 const STAGE_WAIT: Duration = Duration::from_mins(5);
 
-const CODEX_MODEL: &str = "gpt-5.4-mini";
+const CODEX_MODEL: &str = "gpt-5.6-luna";
 const CLAUDE_MODEL: &str = "haiku";
 
 fn test_config(state: &Path) -> Config {

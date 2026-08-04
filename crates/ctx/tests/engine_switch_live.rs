@@ -68,7 +68,7 @@ use common_live::{LiveEngine, build_test_image, seed_engine, seed_state, wait_un
 const STAGE_WAIT: Duration = Duration::from_mins(5);
 
 const CLAUDE_MODEL: &str = "haiku";
-const CODEX_MODEL: &str = "gpt-5.4-mini";
+const CODEX_MODEL: &str = "gpt-5.6-luna";
 
 /// The carry framing markers, as the builder renders them.
 const REPLAY_BEGIN: &str = "=== begin inherited context ===";

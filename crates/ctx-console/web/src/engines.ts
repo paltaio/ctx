@@ -63,7 +63,7 @@ const ENGINE_META: Record<EngineId, EngineMeta> = {
   },
   codex: {
     loginMethod: "device-auth",
-    defaultModel: "gpt-5.4-mini",
+    defaultModel: "gpt-5.6-luna",
     liveModels: true,
     quotaWindows: codexQuotaWindows,
   },

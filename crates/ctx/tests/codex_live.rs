@@ -50,7 +50,7 @@ use common_live::{LiveEngine, RECALL_PROMPT, run_turn, seed_state, with_live_ses
 use ctx::image::cache::{BinaryCache, CODEX_PIN};
 
 /// The model every live turn pins, always at low reasoning effort.
-const MODEL: &str = "gpt-5.4-mini";
+const MODEL: &str = "gpt-5.6-luna";
 
 const MARKER_PROMPT: &str = "Create the file /workspace/marker.txt containing exactly this \
     single line: ctx-live-check\nThen reply with exactly: done";
