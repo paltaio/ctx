@@ -159,8 +159,9 @@ pub trait Engine: Send + Sync {
     /// alone. An adapter attests `tool_timeout_s` only where its knob
     /// is verified to bind per exec at the pinned CLI, the engine's
     /// observed native ceiling where no working knob exists, and `None`
-    /// when it can attest neither; the sentence then renders without a
-    /// number.
+    /// when it can attest neither; the prologue then states that no
+    /// kill timer is imposed and the session's turn time limit is the
+    /// only bound.
     fn shell_ceiling_s(&self, tool_timeout_s: u64) -> Option<u64> {
         let _ = tool_timeout_s;
         None

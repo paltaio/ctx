@@ -140,9 +140,8 @@ async fn every_turn_carries_the_harness_prologue() {
 }
 
 #[tokio::test]
-async fn the_timeout_sentence_is_numberless_without_an_attested_ceiling() {
-    // The fake engine attests no shell ceiling, so the fresh-process
-    // facts stand alone.
+async fn an_unattested_ceiling_states_no_kill_timer_and_the_turn_bound() {
+    // The fake engine attests no shell ceiling.
     let rig = rig(&[lines(&[final_line("done"), EXIT_OK.to_owned()])]);
     let sid = rig
         .manager
@@ -156,6 +155,13 @@ async fn the_timeout_sentence_is_numberless_without_an_attested_ceiling() {
     assert!(
         !prologue.contains("A single shell call is killed after"),
         "no numeric timeout without an attestation: {prologue}"
+    );
+    assert!(
+        prologue.contains(
+            "No kill timer is imposed on a single shell call; a runaway command is \
+             bounded only by the session's turn time limit."
+        ),
+        "the unattested case states the turn bound governs: {prologue}"
     );
     assert!(
         prologue.contains(
@@ -216,10 +222,10 @@ async fn the_budget_notice_renders_only_under_a_budget_cap() {
     let capped = specs[1].prologue.as_deref().unwrap();
     assert!(
         capped.contains(
-            "A spend cap applies to your work. The budget ceiling the engine reports \
-             is your remaining cap measured at this turn's start - it shrinks across \
-             turns and is not a per-turn allowance. Near zero, stop taking on new work \
-             and record where things stand."
+            "A spend cap applies to your work. What remains under the cap is measured \
+             at each turn's start and shrinks across turns - it is not a per-turn \
+             allowance; any budget ceiling reported to you is that remaining amount. \
+             Near zero, stop taking on new work and record where things stand."
         ),
         "the budget notice renders under a cap: {capped}"
     );
@@ -371,6 +377,34 @@ async fn the_authored_static_prologue_gates_the_budget_notice_on_cost_reporting(
     assert!(
         agents.contains("A spend cap applies to your work."),
         "a cost-reporting engine's authored file carries the budget notice:\n{agents}"
+    );
+}
+
+#[tokio::test]
+async fn the_authored_static_prologue_states_the_turn_bound_without_an_attested_ceiling() {
+    let rig = rig_with(
+        ScriptEngine::new(&[lines(&[final_line("done"), EXIT_OK.to_owned()])])
+            .with_codex_session_files(),
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let sid = rig
+        .manager
+        .create_session(create_spec("time-blind"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let agents = authored_agents_md(&rig, &sid);
+    assert!(
+        !agents.contains("A single shell call is killed after"),
+        "no numeric timeout in the authored file without an attestation:\n{agents}"
+    );
+    assert!(
+        agents.contains(
+            "No kill timer is imposed on a single shell call; a runaway command is \
+             bounded only by the session's turn time limit."
+        ),
+        "the authored file states the turn bound governs:\n{agents}"
     );
 }
 

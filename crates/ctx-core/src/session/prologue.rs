@@ -43,7 +43,8 @@ pub(super) struct PrologueInput<'a> {
     /// authored.
     pub bridge: bool,
     /// The per-call shell ceiling the agent's adapter attests for the
-    /// session; `None` renders the timeout sentence without a number.
+    /// session; `None` renders the no-kill-timer statement with the
+    /// turn time limit as the only bound.
     pub shell_ceiling_s: Option<u64>,
     /// Whether the session caps set `max_budget_usd` and the agent's
     /// engine reports cost; the budget notice renders only then.
@@ -107,7 +108,8 @@ pub(super) struct StaticPrologueInput<'a> {
     /// authored.
     pub bridge: bool,
     /// The per-call shell ceiling the engine's adapter attests for the
-    /// session; `None` renders the timeout sentence without a number.
+    /// session; `None` renders the no-kill-timer statement with the
+    /// turn time limit as the only bound.
     pub shell_ceiling_s: Option<u64>,
     /// Whether the session caps set `max_budget_usd` and the engine
     /// reports cost; the budget notice renders only then.
@@ -206,6 +208,11 @@ fn header(
     );
     if let Some(seconds) = shell_ceiling_s {
         let _ = write!(text, "A single shell call is killed after {seconds} s. ");
+    } else {
+        text.push_str(
+            "No kill timer is imposed on a single shell call; a runaway command is \
+             bounded only by the session's turn time limit. ",
+        );
     }
     text.push_str(
         "Each of your turns runs a fresh engine process: background shells and their \
@@ -228,10 +235,10 @@ fn header(
     );
     if budget_capped {
         text.push_str(
-            "\n\nA spend cap applies to your work. The budget ceiling the engine reports \
-             is your remaining cap measured at this turn's start - it shrinks across \
-             turns and is not a per-turn allowance. Near zero, stop taking on new work \
-             and record where things stand.",
+            "\n\nA spend cap applies to your work. What remains under the cap is measured \
+             at each turn's start and shrinks across turns - it is not a per-turn \
+             allowance; any budget ceiling reported to you is that remaining amount. \
+             Near zero, stop taking on new work and record where things stand.",
         );
     }
     text.push_str(
