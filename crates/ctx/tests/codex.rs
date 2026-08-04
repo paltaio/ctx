@@ -1060,16 +1060,28 @@ fn a_usage_limited_turn_flags_the_rate_limit_and_logs_its_copy_once() {
 }
 
 #[test]
-fn reasoning_items_surface_as_agent_reasoning() {
-    let mut parser = CodexParser::default();
-    let events = parser.feed_line(
-        r#"{"type":"item.completed","item":{"id":"item_0","type":"reasoning","text":"weighing the options"}}"#,
-    );
-    let [Event::AgentReasoning(reasoning)] = events.as_slice() else {
-        panic!("unexpected events: {events:?}");
-    };
-    assert_eq!(reasoning.summary, "weighing the options");
+fn a_reasoning_turn_surfaces_the_summary_before_the_final_text() {
+    let (events, outcome) = parse_fixture("reasoning.jsonl");
 
+    // The item arrives completed only - reasoning has no started
+    // envelope on this stream - and carries its summary as `text`.
+    let [Event::AgentReasoning(reasoning), Event::AgentText(text)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(reasoning.summary, "**Calculating multiplication result**");
+    assert_eq!(text.text, "860446");
+    assert_eq!(text.r#final, Some(true));
+
+    // The reasoning item never stands in as the turn's answer.
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.final_text.as_deref(), Some("860446"));
+    let usage = outcome.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (12315, 52));
+}
+
+#[test]
+fn reasoning_items_fall_back_to_the_summary_field() {
+    let mut parser = CodexParser::default();
     // The summary field stands in when text is absent.
     let events = parser.feed_line(
         r#"{"type":"item.completed","item":{"id":"item_1","type":"reasoning","summary":"a summary form"}}"#,
