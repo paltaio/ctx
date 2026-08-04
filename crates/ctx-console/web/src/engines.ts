@@ -65,6 +65,7 @@ const ENGINE_META: Record<EngineId, EngineMeta> = {
     loginMethod: "device-auth",
     defaultModel: "gpt-5.6-luna",
     liveModels: true,
+    quotaRefreshMs: 60_000,
     quotaWindows: codexQuotaWindows,
   },
   opencode: {

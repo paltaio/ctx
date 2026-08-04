@@ -1350,6 +1350,138 @@ async fn usage_without_binary_wiring_stays_unsupported() {
     assert_eq!(op, "usage");
 }
 
+/// A prelude line for [`fake_app_server`] that appends one `x` to the
+/// profile's `spawns` file per invocation, so tests can count spawns.
+fn counting_prelude(dir: &Path) -> String {
+    format!("printf 'x' >> \"{}/spawns\"\n", dir.display())
+}
+
+fn spawns(dir: &Path) -> String {
+    fs::read_to_string(dir.join("spawns")).unwrap()
+}
+
+#[tokio::test]
+async fn repeated_usage_within_the_window_spawns_the_app_server_once() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("auth.json"), r#"{"OPENAI_API_KEY":"k"}"#).unwrap();
+    let read_response = format!(r#"{{"id":2,"result":{RATE_LIMITS_RESULT}}}"#);
+    let bin = fake_app_server(
+        dir.path(),
+        &counting_prelude(dir.path()),
+        &[r#"{"id":1,"result":{}}"#, &read_response],
+    );
+    let engine = CodexEngine::new().with_app_server_binary(bin);
+    let profile = profile_in(dir.path());
+    let expected = serde_json::from_str::<serde_json::Value>(RATE_LIMITS_RESULT).unwrap();
+
+    // Concurrent callers (the console's several chips) collapse onto
+    // one query rather than spawning app-servers in parallel.
+    let (a, b) = tokio::join!(engine.usage(&profile), engine.usage(&profile));
+    assert_eq!(a.unwrap().detail, expected);
+    assert_eq!(b.unwrap().detail, expected);
+    assert_eq!(engine.usage(&profile).await.unwrap().detail, expected);
+    assert_eq!(spawns(dir.path()), "x");
+}
+
+#[tokio::test]
+async fn a_failed_usage_within_the_window_is_not_respawned() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("auth.json"), r#"{"OPENAI_API_KEY":"k"}"#).unwrap();
+    let bin = fake_app_server(
+        dir.path(),
+        &counting_prelude(dir.path()),
+        &[
+            r#"{"id":1,"result":{}}"#,
+            r#"{"id":2,"error":{"code":-32000,"message":"not signed in"}}"#,
+        ],
+    );
+    let engine = CodexEngine::new().with_app_server_binary(bin);
+    let profile = profile_in(dir.path());
+
+    let first = engine.usage(&profile).await.unwrap_err().to_string();
+    let second = engine.usage(&profile).await.unwrap_err().to_string();
+    assert!(first.contains("not signed in"), "{first}");
+    assert_eq!(second, first);
+    assert_eq!(spawns(dir.path()), "x");
+}
+
+#[tokio::test]
+async fn a_cached_usage_reading_expires_after_the_window() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("auth.json"), r#"{"OPENAI_API_KEY":"k"}"#).unwrap();
+    let read_response = format!(r#"{{"id":2,"result":{RATE_LIMITS_RESULT}}}"#);
+    let bin = fake_app_server(
+        dir.path(),
+        &counting_prelude(dir.path()),
+        &[r#"{"id":1,"result":{}}"#, &read_response],
+    );
+    let engine = CodexEngine::new()
+        .with_app_server_binary(bin)
+        .with_usage_window(std::time::Duration::from_secs(2));
+    let profile = profile_in(dir.path());
+
+    engine.usage(&profile).await.unwrap();
+    engine.usage(&profile).await.unwrap();
+    assert_eq!(spawns(dir.path()), "x");
+
+    // Aged past the window, the next read spawns a fresh query.
+    tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+    engine.usage(&profile).await.unwrap();
+    assert_eq!(spawns(dir.path()), "xx");
+}
+
+#[tokio::test]
+async fn rewritten_credentials_expire_the_cached_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let auth = dir.path().join("auth.json");
+    fs::write(&auth, r#"{"OPENAI_API_KEY":"k"}"#).unwrap();
+    let read_response = format!(r#"{{"id":2,"result":{RATE_LIMITS_RESULT}}}"#);
+    let bin = fake_app_server(
+        dir.path(),
+        &counting_prelude(dir.path()),
+        &[r#"{"id":1,"result":{}}"#, &read_response],
+    );
+    let engine = CodexEngine::new().with_app_server_binary(bin);
+    let profile = profile_in(dir.path());
+
+    engine.usage(&profile).await.unwrap();
+    engine.usage(&profile).await.unwrap();
+    assert_eq!(spawns(dir.path()), "x");
+
+    // A fresh login rewrites the credential artifact; the moved mtime
+    // expires the cached reading and the next read queries fresh. The
+    // sleep keeps the two writes on distinct mtimes.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    fs::write(&auth, r#"{"OPENAI_API_KEY":"k2"}"#).unwrap();
+    engine.usage(&profile).await.unwrap();
+    assert_eq!(spawns(dir.path()), "xx");
+}
+
+#[tokio::test]
+async fn logout_drops_the_cached_usage_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("auth.json"), r#"{"OPENAI_API_KEY":"k"}"#).unwrap();
+    let read_response = format!(r#"{{"id":2,"result":{RATE_LIMITS_RESULT}}}"#);
+    let bin = fake_app_server(
+        dir.path(),
+        &counting_prelude(dir.path()),
+        &[r#"{"id":1,"result":{}}"#, &read_response],
+    );
+    let engine = CodexEngine::new().with_app_server_binary(bin);
+    let profile = profile_in(dir.path());
+
+    // Prime the cache with a good reading.
+    engine.usage(&profile).await.unwrap();
+
+    // Logout drops the cached reading with the credentials: the next
+    // read reaches for the removed artifact and errs instead of
+    // serving the logged-out profile's quota.
+    engine.logout(&profile).await.unwrap();
+    let err = engine.usage(&profile).await.unwrap_err().to_string();
+    assert!(err.contains("log the profile in"), "{err}");
+    assert_eq!(spawns(dir.path()), "x");
+}
+
 /// The probed shape of one `model/list` result page, a hidden entry
 /// included.
 const MODELS_RESULT: &str = r#"{"data":[{"id":"gpt-5.6-terra","model":"gpt-5.6-terra","displayName":"GPT-5.6 Terra","hidden":false,"isDefault":true,"defaultReasoningEffort":"medium"},{"id":"gpt-5.4-mini","model":"gpt-5.4-mini","hidden":false,"isDefault":false},{"id":"gpt-hidden","displayName":"Hidden","hidden":true}],"nextCursor":null}"#;

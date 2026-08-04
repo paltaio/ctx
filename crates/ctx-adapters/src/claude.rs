@@ -32,10 +32,10 @@ use ctx_engine::{
     HealthReport, IoStep, LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome,
     LoginPromptDetail, LoginSink, ModelInfo, NativeEnd, NativeOp, Profile, ProfileAuth,
     RateLimitSignal, Sandbox, SessionFile, SettingsFile, SteerAdvert, SteerClass, SteerFiles,
-    ToolSurface, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo, degraded,
-    failed, line_echoes_value, nonempty, now_unix_ms, oauth_status, proxy_env,
-    read_credentials_json, remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported,
-    uuid_v4,
+    ToolSurface, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
+    credentials_mtime, degraded, error_message, failed, line_echoes_value, nonempty, now_unix_ms,
+    oauth_status, proxy_env, read_credentials_json, remove_credentials_file, rfc3339_utc,
+    run_login_scaffold, unsupported, uuid_v4,
 };
 use ctx_image::config::EngineSettingsConfig;
 use ctx_sandbox::{ExecHandle, SandboxError, SandboxId};
@@ -1162,26 +1162,6 @@ impl Engine for ClaudeEngine {
     async fn health(&self, _s: &dyn Sandbox) -> Result<HealthReport, EngineError> {
         Err(unsupported("health"))
     }
-}
-
-/// The message a usage failure is remembered by. The usage path only
-/// produces [`EngineError::Failed`], whose message rebuilds the error
-/// verbatim through [`failed`]; any other variant is remembered by its
-/// display text and comes back wrapped as `Failed`.
-fn error_message(e: &EngineError) -> String {
-    match e {
-        EngineError::Failed { message } => message.clone(),
-        other @ EngineError::Unsupported { .. } => other.to_string(),
-    }
-}
-
-/// The credentials file's mtime, `None` when the file or its metadata is
-/// unreadable.
-async fn credentials_mtime(path: &Path) -> Option<std::time::SystemTime> {
-    tokio::fs::metadata(path)
-        .await
-        .ok()
-        .and_then(|m| m.modified().ok())
 }
 
 /// Reads the profile's OAuth access token. The value goes only into the

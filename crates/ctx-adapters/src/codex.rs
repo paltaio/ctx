@@ -23,7 +23,8 @@ use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -36,9 +37,9 @@ use ctx_engine::{
     IoStep, LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail,
     LoginSink, ModelInfo, NativeEnd, NativeOp, Profile, ProfileAuth, RateLimitSignal, Sandbox,
     SessionFile, SteerAdvert, SteerClass, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage,
-    UsageInfo, degraded, failed, line_echoes_value, now_unix_ms, oauth_status, proxy_env,
-    read_credentials_json, remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported,
-    uuid_v4,
+    UsageInfo, credentials_mtime, degraded, error_message, failed, line_echoes_value, now_unix_ms,
+    oauth_status, proxy_env, read_credentials_json, remove_credentials_file, rfc3339_utc,
+    run_login_scaffold, unsupported, uuid_v4,
 };
 use ctx_image::config::EngineSettingsConfig;
 use ctx_sandbox::{ExecHandle, SandboxError, SandboxId, hostwrite};
@@ -207,6 +208,16 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// the kill.
 const QUERY_EXIT_GRACE: Duration = Duration::from_secs(2);
 
+/// How long a fetched rate-limit reading is served from cache before a
+/// profile's next read spawns a fresh query. A failed query is
+/// remembered for the same span: within it the profile is not
+/// re-spawned, and callers get the last good reading when one exists or
+/// the remembered error otherwise. The window is short because the
+/// reading moves with every turn and the query spends no model tokens -
+/// what it bounds is the app-server spawn behind each read. Also the
+/// console's refresh cadence.
+const USAGE_WINDOW: Duration = Duration::from_mins(1);
+
 /// Host env overrides that could reroute an app-server query's auth
 /// away from the seeded credential copy; stripped from the spawn so
 /// the disposable home's `auth.json` is the only credential source.
@@ -273,6 +284,62 @@ pub struct CodexEngine {
     /// Overrides the pinned binary usage and model queries spawn; tests
     /// point it at a scripted stand-in.
     app_server_bin: Option<PathBuf>,
+    /// Overrides [`USAGE_WINDOW`]; tests shrink it.
+    usage_window: Option<Duration>,
+    /// Serializes and caches usage queries across all clones so
+    /// callers cannot race into parallel spawns; only a cancelled
+    /// caller's detached query may briefly overlap the next one.
+    usage_gate: Arc<UsageGate>,
+}
+
+/// The shared throttle behind [`CodexEngine::usage`]: callers
+/// serialize on the gate, with a per-profile cache read back within
+/// [`USAGE_WINDOW`]. Failed queries are cached for the same window, so
+/// a profile that cannot be read is not re-spawned on every console
+/// poll. The mutex is `tokio`'s because the guarded section awaits the
+/// query - that is what serializes callers. A caller cancelled
+/// mid-query drops the guard while its query finishes detached (see
+/// [`app_server_query`]), so that query may briefly overlap the next
+/// caller's spawn.
+#[derive(Debug, Default)]
+struct UsageGate {
+    inner: tokio::sync::Mutex<GateState>,
+}
+
+#[derive(Debug, Default)]
+struct GateState {
+    /// Last good reading per profile key.
+    cache: HashMap<String, CachedUsage>,
+    /// Last failed query per profile key. Cleared by the next
+    /// successful query.
+    errors: HashMap<String, UsageFailure>,
+}
+
+/// One cached usage reading.
+#[derive(Debug)]
+struct CachedUsage {
+    /// When the reading was fetched.
+    at: Instant,
+    /// The credential artifact's mtime once the query settled (its
+    /// token-refresh copy-back included), `None` when it was
+    /// unreadable. A login or logout moves the mtime and expires the
+    /// entry: another account's quota must not serve from cache.
+    credentials_mtime: Option<SystemTime>,
+    info: UsageInfo,
+}
+
+/// One remembered usage-query failure.
+#[derive(Debug)]
+struct UsageFailure {
+    /// When the query failed.
+    at: Instant,
+    /// The credential artifact's mtime when the query failed, `None`
+    /// when it was unreadable. A fresh login rewrites the file, and the
+    /// changed mtime expires the entry early: renewed credentials
+    /// deserve a fresh attempt.
+    credentials_mtime: Option<SystemTime>,
+    /// The failure message the error is rebuilt from.
+    message: String,
 }
 
 impl CodexEngine {
@@ -302,6 +369,19 @@ impl CodexEngine {
     pub fn with_app_server_binary(mut self, bin: PathBuf) -> Self {
         self.app_server_bin = Some(bin);
         self
+    }
+
+    /// Shrinks the usage cache window from [`USAGE_WINDOW`].
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_usage_window(mut self, window: Duration) -> Self {
+        self.usage_window = Some(window);
+        self
+    }
+
+    /// How long both good readings and failures are served from cache.
+    fn cache_window(&self) -> Duration {
+        self.usage_window.unwrap_or(USAGE_WINDOW)
     }
 
     /// The binary an app-server query for `op` spawns: the test
@@ -578,16 +658,83 @@ impl Engine for CodexEngine {
     }
 
     async fn usage(&self, p: &Profile) -> Result<UsageInfo, EngineError> {
-        let bin = self.query_binary("usage").await?;
-        let detail = app_server_query(&bin, &p.dir, "account/rateLimits/read", json!({})).await?;
-        Ok(UsageInfo {
-            detail,
-            fetched_at: now_unix_ms(),
-        })
+        let key = p.dir.to_string_lossy().into_owned();
+        let auth_path = p.dir.join(AUTH_FILE);
+        // Holding the gate across the query is deliberate: concurrent
+        // callers queue here instead of spawning app-servers in
+        // parallel, and the winner's reading serves the rest.
+        let mut state = self.usage_gate.inner.lock().await;
+        let mtime = credentials_mtime(&auth_path).await;
+        if let Some(cached) = state.cache.get(&key)
+            && cached.credentials_mtime == mtime
+            && cached.at.elapsed() < self.cache_window()
+        {
+            return Ok(cached.info.clone());
+        }
+        // A failure within the window is also served from cache: the
+        // last good reading when one exists, the remembered error
+        // otherwise. Either way nothing spawns.
+        if let Some(failure) = state.errors.get(&key)
+            && failure.credentials_mtime == mtime
+            && failure.at.elapsed() < self.cache_window()
+        {
+            return match state.cache.get(&key) {
+                Some(cached) if cached.credentials_mtime == mtime => Ok(cached.info.clone()),
+                _ => Err(failed(failure.message.clone())),
+            };
+        }
+        let result = match self.query_binary("usage").await {
+            Ok(bin) => app_server_query(&bin, &p.dir, "account/rateLimits/read", json!({})).await,
+            // Missing wiring is config absence, not a query outcome; it
+            // is never memoized and keeps its variant on every call.
+            Err(e @ EngineError::Unsupported { .. }) => return Err(e),
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(detail) => {
+                state.errors.remove(&key);
+                let info = UsageInfo {
+                    detail,
+                    fetched_at: now_unix_ms(),
+                };
+                // The mtime is read after the query, so a token refresh
+                // the query copied back does not expire its own reading.
+                let entry = CachedUsage {
+                    at: Instant::now(),
+                    credentials_mtime: credentials_mtime(&auth_path).await,
+                    info: info.clone(),
+                };
+                state.cache.insert(key, entry);
+                Ok(info)
+            }
+            Err(e) => {
+                let failure = UsageFailure {
+                    at: Instant::now(),
+                    credentials_mtime: credentials_mtime(&auth_path).await,
+                    message: error_message(&e),
+                };
+                state.errors.insert(key.clone(), failure);
+                // A failed re-read still serves the last good reading;
+                // the error surfaces only when nothing was cached.
+                match state.cache.get(&key) {
+                    Some(cached) if cached.credentials_mtime == mtime => Ok(cached.info.clone()),
+                    _ => Err(e),
+                }
+            }
+        }
     }
 
     async fn logout(&self, p: &Profile) -> Result<(), EngineError> {
-        remove_credentials_file(&p.dir.join(AUTH_FILE)).await
+        remove_credentials_file(&p.dir.join(AUTH_FILE)).await?;
+        // The gate's cached reading and remembered failure came from
+        // the removed credentials; drop them so a later usage read
+        // queries fresh instead of reporting a logged-out profile's
+        // quota.
+        let key = p.dir.to_string_lossy().into_owned();
+        let mut state = self.usage_gate.inner.lock().await;
+        state.cache.remove(&key);
+        state.errors.remove(&key);
+        Ok(())
     }
 
     async fn health(&self, _s: &dyn Sandbox) -> Result<HealthReport, EngineError> {

@@ -1149,6 +1149,26 @@ pub async fn read_credentials_json<T: DeserializeOwned>(
     }
 }
 
+/// The message a usage failure is remembered by. The usage path only
+/// produces [`EngineError::Failed`], whose message rebuilds the error
+/// verbatim through [`failed`]; any other variant is remembered by its
+/// display text and comes back wrapped as `Failed`.
+pub fn error_message(e: &EngineError) -> String {
+    match e {
+        EngineError::Failed { message } => message.clone(),
+        other @ EngineError::Unsupported { .. } => other.to_string(),
+    }
+}
+
+/// The credential file's mtime, `None` when the file or its metadata is
+/// unreadable.
+pub async fn credentials_mtime(path: &Path) -> Option<std::time::SystemTime> {
+    tokio::fs::metadata(path)
+        .await
+        .ok()
+        .and_then(|m| m.modified().ok())
+}
+
 /// Removes a credential file; a file already absent is a success, so
 /// logout stays idempotent.
 pub async fn remove_credentials_file(path: &Path) -> Result<(), EngineError> {
