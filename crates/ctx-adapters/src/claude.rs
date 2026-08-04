@@ -29,13 +29,13 @@ use tokio_util::sync::CancellationToken;
 
 use ctx_engine::{
     AccountInfo, AuthStatus, Compaction, Engine, EngineError, EngineId, ExecSpec, ForkPrefix,
-    HealthReport, IoStep, LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome,
-    LoginPromptDetail, LoginSink, ModelInfo, NativeEnd, NativeOp, Profile, ProfileAuth,
-    RateLimitSignal, Sandbox, SessionFile, SettingsFile, SteerAdvert, SteerClass, SteerFiles,
-    ToolSurface, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
-    credentials_mtime, degraded, error_message, failed, line_echoes_value, nonempty, now_unix_ms,
-    oauth_status, proxy_env, read_credentials_json, remove_credentials_file, rfc3339_utc,
-    run_login_scaffold, unsupported, uuid_v4,
+    HealthReport, IoStep, LOGIN_SILENCE_TIMEOUT, LoginCtx, LoginEnv, LoginFlow, LoginInputs,
+    LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo, NativeEnd, NativeOp, Profile,
+    ProfileAuth, RateLimitSignal, Sandbox, SessionFile, SettingsFile, SilenceDeadline, SteerAdvert,
+    SteerClass, SteerFiles, ToolSurface, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage,
+    UsageInfo, credentials_mtime, degraded, error_message, failed, line_echoes_value, nonempty,
+    now_unix_ms, oauth_status, proxy_env, read_credentials_json, remove_credentials_file,
+    rfc3339_utc, run_login_scaffold, unsupported, uuid_v4,
 };
 use ctx_image::config::EngineSettingsConfig;
 use ctx_sandbox::{ExecHandle, SandboxError, SandboxId};
@@ -144,14 +144,6 @@ const URL_MARKER: &str = "If the browser didn't open, visit: ";
 
 /// What the operator is told alongside each login URL.
 const LOGIN_INSTRUCTIONS: &str = "Open the link, authorize, then paste the code below.";
-
-/// Bounds engine silence during a login flow, but only while the flow is
-/// not waiting for operator input: a process that produces no output and
-/// does not exit within this window is killed, and the flow fails unless
-/// a submitted code has landed a fresh credential artifact. Waiting on
-/// the human (a relayed prompt with no code yet) stays unbounded;
-/// cancellation remains the caller's out.
-const LOGIN_SILENCE_TIMEOUT: Duration = Duration::from_mins(2);
 
 /// How long a login process may keep running after a fresh credential
 /// artifact appears: one that lingers past this window is killed and the
@@ -1393,7 +1385,7 @@ async fn drive_login_io(
     let mut grace: Option<tokio::time::Instant> = None;
     let mut poll = tokio::time::interval(LOGIN_CREDENTIAL_POLL);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut deadline = tokio::time::Instant::now() + LOGIN_SILENCE_TIMEOUT;
+    let mut deadline = SilenceDeadline::start();
     loop {
         let step = tokio::select! {
             () = cancel.cancelled() => IoStep::Cancelled,
@@ -1412,7 +1404,7 @@ async fn drive_login_io(
             {
                 return Ok(LoginIoEnd::CredentialsSettled);
             }
-            () = tokio::time::sleep_until(deadline), if !awaiting => {
+            () = deadline.expired(), if !awaiting => {
                 return Ok(LoginIoEnd::SilenceTimeout {
                     code_submitted: !submitted.is_empty(),
                 });
@@ -1434,7 +1426,7 @@ async fn drive_login_io(
                 handle.write_stdin(format!("{code}\n").as_bytes()).await?;
                 submitted.push(code);
                 awaiting = false;
-                deadline = tokio::time::Instant::now() + LOGIN_SILENCE_TIMEOUT;
+                deadline.reset();
             }
             IoStep::Chunk(None) => {
                 let exit = handle.wait().await?;
@@ -1447,7 +1439,7 @@ async fn drive_login_io(
                 });
             }
             IoStep::Chunk(Some(chunk)) => {
-                deadline = tokio::time::Instant::now() + LOGIN_SILENCE_TIMEOUT;
+                deadline.reset();
                 buf.extend_from_slice(&chunk.bytes);
                 while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
                     let line: Vec<u8> = buf.drain(..=pos).collect();
@@ -2627,12 +2619,8 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use tokio::sync::mpsc;
-
     use super::*;
-    use ctx_image::cache::BinaryCache;
-    use ctx_sandbox::proxy::EgressProxy;
-    use ctx_sandbox::{ExecChunk, ExecStream, SandboxDriver, SandboxInfo, SandboxSpec};
+    use crate::login_rig::{OneExecDriver, ScriptedLoginExec, login_channels, test_login_env};
 
     #[test]
     fn init_line_publishes_the_cli_version() {
@@ -2688,122 +2676,7 @@ mod tests {
         );
     }
 
-    /// A scripted login exec for paused-time tests: plays each chunk
-    /// after its gap, then either ends the stream (exiting with
-    /// `exit_code`) or stays silent forever.
-    struct ScriptedLoginExec {
-        chunks: VecDeque<(Duration, &'static str)>,
-        eof_after_script: bool,
-        exit_code: i64,
-        killed: Arc<AtomicBool>,
-        /// The pending chunk's absolute delivery instant, fixed at its
-        /// first poll so a recreated `next_chunk` future resumes the
-        /// same wait instead of restarting the gap.
-        due: Option<tokio::time::Instant>,
-    }
-
-    #[async_trait]
-    impl ExecHandle for ScriptedLoginExec {
-        async fn next_chunk(&mut self) -> Result<Option<ExecChunk>, SandboxError> {
-            // The chunk is popped only once delivered so a select race
-            // lost mid-wait neither swallows it nor restarts its gap.
-            let Some((gap, text)) = self.chunks.front().copied() else {
-                if self.eof_after_script {
-                    return Ok(None);
-                }
-                return std::future::pending().await;
-            };
-            let due = *self
-                .due
-                .get_or_insert_with(|| tokio::time::Instant::now() + gap);
-            tokio::time::sleep_until(due).await;
-            self.due = None;
-            self.chunks.pop_front();
-            Ok(Some(ExecChunk {
-                stream: ExecStream::Stdout,
-                bytes: text.as_bytes().to_vec(),
-            }))
-        }
-
-        async fn write_stdin(&mut self, _bytes: &[u8]) -> Result<(), SandboxError> {
-            Ok(())
-        }
-
-        async fn wait(&mut self) -> Result<i64, SandboxError> {
-            Ok(self.exit_code)
-        }
-
-        async fn kill(&mut self) {
-            self.killed.store(true, Ordering::SeqCst);
-        }
-    }
-
-    /// A driver handing out one prepared exec handle.
-    struct OneExecDriver {
-        handle: std::sync::Mutex<Option<Box<dyn ExecHandle>>>,
-    }
-
-    #[async_trait]
-    impl SandboxDriver for OneExecDriver {
-        async fn create(&self, _spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
-            Ok(SandboxId::new("sb1"))
-        }
-
-        async fn exec(
-            &self,
-            _id: &SandboxId,
-            _e: &ExecSpec,
-        ) -> Result<Box<dyn ExecHandle>, SandboxError> {
-            Ok(self
-                .handle
-                .lock()
-                .expect("driver lock")
-                .take()
-                .expect("one exec per driver"))
-        }
-
-        async fn destroy(&self, _id: &SandboxId) -> Result<(), SandboxError> {
-            Ok(())
-        }
-
-        async fn list(&self, _label_filters: &[String]) -> Result<Vec<SandboxInfo>, SandboxError> {
-            Ok(Vec::new())
-        }
-    }
-
     const TEST_URL_LINE: &str = "If the browser didn't open, visit: https://claude.com/oauth/1\n";
-
-    fn test_login_env(driver: Arc<dyn SandboxDriver>) -> LoginEnv {
-        LoginEnv {
-            driver,
-            image: "ctx-sandbox:test".to_owned(),
-            binaries: Arc::new(BinaryCache::new("/nonexistent")),
-            version: "0".to_owned(),
-            proxy: Arc::new(EgressProxy::new()),
-            state_dir: PathBuf::from("/nonexistent"),
-            state_dir_digest: "0011aabbccdd".to_owned(),
-        }
-    }
-
-    struct LoginChannels {
-        prompts: mpsc::Receiver<LoginPromptDetail>,
-        sink: LoginSink,
-        input_tx: mpsc::Sender<String>,
-        inputs: LoginInputs,
-        cancel: CancellationToken,
-    }
-
-    fn login_channels() -> LoginChannels {
-        let (prompt_tx, prompts) = mpsc::channel(4);
-        let (input_tx, input_rx) = mpsc::channel(4);
-        LoginChannels {
-            prompts,
-            sink: LoginSink::new(prompt_tx),
-            input_tx,
-            inputs: LoginInputs::new(input_rx),
-            cancel: CancellationToken::new(),
-        }
-    }
 
     #[tokio::test(start_paused = true)]
     async fn a_stalled_login_exchange_times_out_and_kills_the_process() {

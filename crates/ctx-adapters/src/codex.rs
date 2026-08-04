@@ -34,12 +34,13 @@ use tokio_util::sync::CancellationToken;
 
 use ctx_engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, ForkPrefix, HealthReport,
-    IoStep, LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail,
-    LoginSink, ModelInfo, NativeEnd, NativeOp, Profile, ProfileAuth, RateLimitSignal, Sandbox,
-    SessionFile, SteerAdvert, SteerClass, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage,
-    UsageInfo, credentials_mtime, degraded, error_message, failed, line_echoes_value, now_unix_ms,
-    oauth_status, proxy_env, read_credentials_json, remove_credentials_file, rfc3339_utc,
-    run_login_scaffold, unsupported, uuid_v4,
+    IoStep, LOGIN_SILENCE_TIMEOUT, LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome,
+    LoginPromptDetail, LoginSink, ModelInfo, NativeEnd, NativeOp, Profile, ProfileAuth,
+    RateLimitSignal, Sandbox, SessionFile, SilenceDeadline, SteerAdvert, SteerClass, TurnEnd,
+    TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo, credentials_mtime, degraded,
+    error_message, failed, line_echoes_value, now_unix_ms, oauth_status, proxy_env,
+    read_credentials_json, remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported,
+    uuid_v4,
 };
 use ctx_image::config::EngineSettingsConfig;
 use ctx_sandbox::{ExecHandle, SandboxError, SandboxId, hostwrite};
@@ -1461,7 +1462,10 @@ pub async fn run_login_flow(
 
 /// Runs the login process and judges its end: exit 0 with the
 /// credential file present is success, anything else fails with the
-/// last key-free output line as detail.
+/// last key-free output line as detail. An API-key process silent past
+/// [`LOGIN_SILENCE_TIMEOUT`] after the key is written is killed and the
+/// flow fails naming the timeout; device-auth carries no ctx-side bound
+/// because its CLI self-terminates when the device code expires.
 async fn login_exec(
     env: &LoginEnv,
     id: &SandboxId,
@@ -1491,10 +1495,23 @@ async fn login_exec(
         .await
         .map_err(|e| failed(error_chain(&e)))?;
     let outcome = match method {
-        LoginMethod::DeviceAuth => drive_device_auth(handle.as_mut(), events, cancel).await,
-        LoginMethod::ApiKey => drive_api_key(handle.as_mut(), events, input, cancel).await,
-    }
-    .map_err(|e| failed(error_chain(&e)))?;
+        LoginMethod::DeviceAuth => drive_device_auth(handle.as_mut(), events, cancel)
+            .await
+            .map_err(|e| failed(error_chain(&e)))?,
+        LoginMethod::ApiKey => match drive_api_key(handle.as_mut(), events, input, cancel)
+            .await
+            .map_err(|e| failed(error_chain(&e)))?
+        {
+            ApiKeyIoEnd::Process(outcome) => outcome,
+            ApiKeyIoEnd::SilenceTimeout => {
+                handle.kill().await;
+                return Err(failed(format!(
+                    "codex login stalled: no engine output for {}s; the process was killed",
+                    LOGIN_SILENCE_TIMEOUT.as_secs()
+                )));
+            }
+        },
+    };
     let Some(code) = outcome.exit else {
         handle.kill().await;
         return Err(failed("login cancelled"));
@@ -1515,7 +1532,10 @@ async fn login_exec(
 /// Drives the device-auth output stream: harvests the verification URL
 /// and one-time code from the ANSI-colored banner, emits one prompt
 /// once both are known, and waits for process EOF - the CLI polls
-/// silently until the browser approval, and nothing is typed back.
+/// silently until the browser approval, and nothing is typed back. That
+/// poll is legitimately silent for as long as the device code lives, so
+/// this loop carries no silence deadline; the CLI self-terminates when
+/// the code expires.
 async fn drive_device_auth(
     handle: &mut dyn ExecHandle,
     events: &LoginSink,
@@ -1568,15 +1588,24 @@ async fn drive_device_auth(
     }
 }
 
+/// How the API-key io loop ended: the process spoke for itself, or the
+/// silence deadline fired after the submitted key.
+enum ApiKeyIoEnd {
+    Process(LoginIoOutcome),
+    SilenceTimeout,
+}
+
 /// Drives the API-key login: prompts for the key, writes the one pasted
 /// value to the process's stdin, and waits for process EOF. The key
-/// never appears in the reported line.
+/// never appears in the reported line. The silence deadline arms once
+/// the key is written - until then the flow waits on the human,
+/// unbounded - and every received chunk resets it.
 async fn drive_api_key(
     handle: &mut dyn ExecHandle,
     events: &LoginSink,
     input: &mut LoginInputs,
     cancel: &CancellationToken,
-) -> Result<LoginIoOutcome, SandboxError> {
+) -> Result<ApiKeyIoEnd, SandboxError> {
     events
         .prompt(LoginPromptDetail {
             url: None,
@@ -1587,33 +1616,39 @@ async fn drive_api_key(
     let mut buf: Vec<u8> = Vec::new();
     let mut last_line = None;
     let mut submitted: Option<String> = None;
+    let mut deadline = SilenceDeadline::start();
     loop {
         let step = tokio::select! {
             () = cancel.cancelled() => IoStep::Cancelled,
             value = input.recv(), if submitted.is_none() => IoStep::Input(value),
             chunk = handle.next_chunk() => IoStep::Chunk(chunk?),
+            () = deadline.expired(), if submitted.is_some() => {
+                return Ok(ApiKeyIoEnd::SilenceTimeout);
+            }
         };
         match step {
             // A closed input feed means the caller is gone; that is a
             // cancellation in all but name.
             IoStep::Cancelled | IoStep::Input(None) => {
-                return Ok(LoginIoOutcome {
+                return Ok(ApiKeyIoEnd::Process(LoginIoOutcome {
                     exit: None,
                     last_line,
-                });
+                }));
             }
             IoStep::Input(Some(key)) => {
                 handle.write_stdin(format!("{key}\n").as_bytes()).await?;
                 submitted = Some(key);
+                deadline.reset();
             }
             IoStep::Chunk(None) => {
                 let exit = handle.wait().await?;
-                return Ok(LoginIoOutcome {
+                return Ok(ApiKeyIoEnd::Process(LoginIoOutcome {
                     exit: Some(exit),
                     last_line,
-                });
+                }));
             }
             IoStep::Chunk(Some(chunk)) => {
+                deadline.reset();
                 buf.extend_from_slice(&chunk.bytes);
                 for line in drain_lines(&mut buf) {
                     if !line.is_empty()
@@ -3314,7 +3349,11 @@ pub(crate) fn strip_ansi(line: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
+    use crate::login_rig::{OneExecDriver, ScriptedLoginExec, login_channels, test_login_env};
 
     const THREAD_ID: &str = "0d9a2088-7e19-4bb3-a735-6e35a0deb7cd";
 
@@ -3387,5 +3426,207 @@ mod tests {
             1,
             "no temp file survives the rename: {stray:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wedged_api_key_login_times_out_and_kills_the_process() {
+        let killed = Arc::new(AtomicBool::new(false));
+        let handle = ScriptedLoginExec {
+            chunks: VecDeque::new(),
+            eof_after_script: false,
+            exit_code: 0,
+            killed: Arc::clone(&killed),
+            due: None,
+        };
+        let env = test_login_env(Arc::new(OneExecDriver {
+            handle: std::sync::Mutex::new(Some(Box::new(handle))),
+        }));
+        let mut ch = login_channels();
+        let sandbox = SandboxId::new("sb1");
+        let started = tokio::time::Instant::now();
+
+        let flow = login_exec(
+            &env,
+            &sandbox,
+            LoginMethod::ApiKey,
+            Path::new("/nonexistent"),
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        );
+        let feeder = async {
+            let prompt = ch.prompts.recv().await.expect("a prompt");
+            assert!(prompt.url.is_none());
+            ch.input_tx
+                .send("sk-test-key".to_owned())
+                .await
+                .expect("the key should send");
+        };
+        let (result, ()) = tokio::join!(flow, feeder);
+
+        let message = error_message(&result.expect_err("the wedged login should fail"));
+        assert!(message.contains("120s"), "{message}");
+        assert!(message.contains("killed"), "{message}");
+        assert!(killed.load(Ordering::SeqCst), "the process was not killed");
+        assert!(started.elapsed() >= LOGIN_SILENCE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn api_key_output_within_the_window_resets_the_silence_deadline() {
+        let killed = Arc::new(AtomicBool::new(false));
+        let handle = ScriptedLoginExec {
+            chunks: VecDeque::from([
+                (Duration::from_secs(100), "validating the key\n"),
+                (Duration::from_secs(100), "Successfully logged in\n"),
+            ]),
+            eof_after_script: true,
+            exit_code: 0,
+            killed: Arc::clone(&killed),
+            due: None,
+        };
+        let env = test_login_env(Arc::new(OneExecDriver {
+            handle: std::sync::Mutex::new(Some(Box::new(handle))),
+        }));
+        let profile = tempfile::tempdir().expect("a profile dir");
+        tokio::fs::write(profile.path().join(AUTH_FILE), "{}")
+            .await
+            .expect("the credentials should write");
+        let mut ch = login_channels();
+        let sandbox = SandboxId::new("sb1");
+        let started = tokio::time::Instant::now();
+
+        let flow = login_exec(
+            &env,
+            &sandbox,
+            LoginMethod::ApiKey,
+            profile.path(),
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        );
+        let feeder = async {
+            ch.prompts.recv().await.expect("a prompt");
+            ch.input_tx
+                .send("sk-test-key".to_owned())
+                .await
+                .expect("the key should send");
+        };
+        let (result, ()) = tokio::join!(flow, feeder);
+
+        assert!(result.expect("the keyed login should succeed").is_none());
+        assert!(!killed.load(Ordering::SeqCst), "the process was killed");
+        assert!(started.elapsed() >= LOGIN_SILENCE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn awaiting_the_pasted_key_is_never_bounded() {
+        let mut handle = ScriptedLoginExec {
+            chunks: VecDeque::new(),
+            eof_after_script: false,
+            exit_code: 0,
+            killed: Arc::new(AtomicBool::new(false)),
+            due: None,
+        };
+        let mut ch = login_channels();
+
+        let flow = drive_api_key(&mut handle, &ch.sink, &mut ch.inputs, &ch.cancel);
+        tokio::pin!(flow);
+        let early = tokio::select! {
+            end = flow.as_mut() => Some(end),
+            () = tokio::time::sleep(LOGIN_SILENCE_TIMEOUT * 10) => None,
+        };
+        assert!(early.is_none(), "the flow ended while awaiting the key");
+        assert!(ch.prompts.recv().await.is_some(), "no prompt was relayed");
+
+        ch.cancel.cancel();
+        let end = flow.await.expect("the io loop should end cleanly");
+        assert!(matches!(
+            end,
+            ApiKeyIoEnd::Process(LoginIoOutcome { exit: None, .. })
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_key_pasted_after_the_window_still_gets_a_fresh_deadline() {
+        let killed = Arc::new(AtomicBool::new(false));
+        // The chunk lands 300s after loop entry: past the instant fixed
+        // at start, inside the window restarted by the key at 240s.
+        let handle = ScriptedLoginExec {
+            chunks: VecDeque::from([(Duration::from_mins(5), "Successfully logged in\n")]),
+            eof_after_script: true,
+            exit_code: 0,
+            killed: Arc::clone(&killed),
+            due: None,
+        };
+        let env = test_login_env(Arc::new(OneExecDriver {
+            handle: std::sync::Mutex::new(Some(Box::new(handle))),
+        }));
+        let profile = tempfile::tempdir().expect("a profile dir");
+        tokio::fs::write(profile.path().join(AUTH_FILE), "{}")
+            .await
+            .expect("the credentials should write");
+        let mut ch = login_channels();
+        let sandbox = SandboxId::new("sb1");
+        let started = tokio::time::Instant::now();
+
+        let flow = login_exec(
+            &env,
+            &sandbox,
+            LoginMethod::ApiKey,
+            profile.path(),
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        );
+        let feeder = async {
+            ch.prompts.recv().await.expect("a prompt");
+            tokio::time::sleep(LOGIN_SILENCE_TIMEOUT * 2).await;
+            ch.input_tx
+                .send("sk-test-key".to_owned())
+                .await
+                .expect("the key should send");
+        };
+        let (result, ()) = tokio::join!(flow, feeder);
+
+        assert!(
+            result
+                .expect("the late-keyed login should succeed")
+                .is_none()
+        );
+        assert!(!killed.load(Ordering::SeqCst), "the process was killed");
+        assert!(started.elapsed() >= LOGIN_SILENCE_TIMEOUT * 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn device_auth_silence_never_trips_the_bound() {
+        let mut handle = ScriptedLoginExec {
+            chunks: VecDeque::from([
+                (Duration::ZERO, "Go to https://auth.openai.com/device\n"),
+                (Duration::ZERO, "Enter code ABCD-12345\n"),
+            ]),
+            eof_after_script: false,
+            exit_code: 0,
+            killed: Arc::new(AtomicBool::new(false)),
+            due: None,
+        };
+        let mut ch = login_channels();
+
+        let flow = drive_device_auth(&mut handle, &ch.sink, &ch.cancel);
+        tokio::pin!(flow);
+        let early = tokio::select! {
+            end = flow.as_mut() => Some(end),
+            () = tokio::time::sleep(LOGIN_SILENCE_TIMEOUT * 10) => None,
+        };
+        assert!(early.is_none(), "the poll ended during the silent wait");
+        let prompt = ch.prompts.recv().await.expect("a prompt");
+        assert_eq!(
+            prompt.url.as_deref(),
+            Some("https://auth.openai.com/device")
+        );
+        assert_eq!(prompt.user_code.as_deref(), Some("ABCD-12345"));
+
+        ch.cancel.cancel();
+        let end = flow.await.expect("the io loop should end cleanly");
+        assert!(matches!(end, LoginIoOutcome { exit: None, .. }));
     }
 }

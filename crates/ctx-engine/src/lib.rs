@@ -12,6 +12,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -962,6 +963,40 @@ pub enum IoStep {
     Cancelled,
     Input(Option<String>),
     Chunk(Option<ExecChunk>),
+}
+
+/// Bounds engine silence during a login flow, but only while the flow is
+/// not waiting for operator input: a process that produces no output and
+/// does not exit within this window is killed and the io loop ends, the
+/// caller judging the outcome (claude settles ok when a submitted code
+/// has landed a fresh credential artifact; codex fails). Waiting on the
+/// human (a relayed prompt with no value pasted back yet) stays
+/// unbounded; cancellation remains the caller's out.
+pub const LOGIN_SILENCE_TIMEOUT: Duration = Duration::from_mins(2);
+
+/// A resettable [`LOGIN_SILENCE_TIMEOUT`] deadline for login io loops.
+/// The loop selects on [`expired`](Self::expired) guarded by its own
+/// engine-owes-output condition and calls [`reset`](Self::reset) on
+/// every received chunk and every value written to the process; the
+/// absolute instant makes the recreated select future resume the same
+/// wait.
+pub struct SilenceDeadline(tokio::time::Instant);
+
+impl SilenceDeadline {
+    /// Starts the window.
+    pub fn start() -> Self {
+        Self(tokio::time::Instant::now() + LOGIN_SILENCE_TIMEOUT)
+    }
+
+    /// Restarts the window; the engine just spoke or was spoken to.
+    pub fn reset(&mut self) {
+        self.0 = tokio::time::Instant::now() + LOGIN_SILENCE_TIMEOUT;
+    }
+
+    /// Resolves when the window lapses.
+    pub async fn expired(&self) {
+        tokio::time::sleep_until(self.0).await;
+    }
 }
 
 /// Whether an output line echoes a submitted login value. The value is
