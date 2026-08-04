@@ -259,7 +259,10 @@ fn session_files_pin_settings_and_carry_the_prologue() {
         panic!("expected config.toml and AGENTS.md, got {files:?}");
     };
     assert_eq!(config.name, "config.toml");
-    assert_eq!(config.content, "web_search = \"cached\"\n");
+    assert_eq!(
+        config.content,
+        "web_search = \"cached\"\nmodel_reasoning_summary = \"detailed\"\n"
+    );
     assert_eq!(agents.name, "AGENTS.md");
     assert_eq!(agents.content, "harness instructions\nwith lines");
 }
@@ -318,6 +321,7 @@ fn kit_mcp_servers_author_native_stdio_and_http_tables() {
     assert_eq!(
         config.content,
         "web_search = \"cached\"\n\
+         model_reasoning_summary = \"detailed\"\n\
          \n\
          [mcp_servers.context7]\n\
          command = \"npx\"\n\
@@ -345,13 +349,17 @@ fn a_kit_without_mcp_servers_authors_the_pinned_config_alone() {
     let [config] = files.as_slice() else {
         panic!("expected only config.toml, got {files:?}");
     };
-    assert_eq!(config.content, "web_search = \"cached\"\n");
+    assert_eq!(
+        config.content,
+        "web_search = \"cached\"\nmodel_reasoning_summary = \"detailed\"\n"
+    );
 }
 
 /// The full `[engines.codex.settings]` surface, every key set.
 fn full_settings() -> EngineSettingsConfig {
     EngineSettingsConfig {
         web_search: Some("live".to_owned()),
+        model_reasoning_summary: Some("none".to_owned()),
         update_plan_enabled: Some(false),
         background_terminal_max_timeout: Some(60_000),
         agents_enabled: Some(false),
@@ -368,7 +376,10 @@ fn an_empty_settings_table_leaves_the_authored_config_unchanged() {
     assert_eq!(settings, CodexSettings::default());
     let engine = CodexEngine::new().with_settings(settings);
     let files = engine.session_files(None, None, &ProfileAuth::default());
-    assert_eq!(files[0].content, "web_search = \"cached\"\n");
+    assert_eq!(
+        files[0].content,
+        "web_search = \"cached\"\nmodel_reasoning_summary = \"detailed\"\n"
+    );
 }
 
 #[test]
@@ -379,6 +390,7 @@ fn settings_keys_render_into_the_authored_config() {
     assert_eq!(
         files[0].content,
         "web_search = \"live\"\n\
+         model_reasoning_summary = \"none\"\n\
          background_terminal_max_timeout = 60000\n\
          \n\
          [agents]\n\
@@ -400,7 +412,24 @@ fn the_settings_web_search_mode_replaces_the_default_line() {
     };
     let engine = CodexEngine::new().with_settings(CodexSettings::from_config(&config).unwrap());
     let files = engine.session_files(None, None, &ProfileAuth::default());
-    assert_eq!(files[0].content, "web_search = \"disabled\"\n");
+    assert_eq!(
+        files[0].content,
+        "web_search = \"disabled\"\nmodel_reasoning_summary = \"detailed\"\n"
+    );
+}
+
+#[test]
+fn the_settings_reasoning_summary_mode_replaces_the_default_line() {
+    let config = EngineSettingsConfig {
+        model_reasoning_summary: Some("none".to_owned()),
+        ..EngineSettingsConfig::default()
+    };
+    let engine = CodexEngine::new().with_settings(CodexSettings::from_config(&config).unwrap());
+    let files = engine.session_files(None, None, &ProfileAuth::default());
+    assert_eq!(
+        files[0].content,
+        "web_search = \"cached\"\nmodel_reasoning_summary = \"none\"\n"
+    );
 }
 
 #[test]
@@ -428,6 +457,7 @@ fn settings_tables_sit_between_the_provider_entry_and_kit_tables() {
     assert_eq!(
         files[0].content,
         "web_search = \"cached\"\n\
+         model_reasoning_summary = \"detailed\"\n\
          model_provider = \"ctx\"\n\
          \n\
          [model_providers.ctx]\n\
@@ -473,6 +503,16 @@ fn foreign_and_invalid_settings_keys_are_refused() {
     let err = CodexSettings::from_config(&bogus).unwrap_err();
     assert!(
         err.contains("web_search") && err.contains("disabled, cached, indexed, live"),
+        "the modes are enumerated: {err}"
+    );
+
+    let bogus = EngineSettingsConfig {
+        model_reasoning_summary: Some("verbose".to_owned()),
+        ..EngineSettingsConfig::default()
+    };
+    let err = CodexSettings::from_config(&bogus).unwrap_err();
+    assert!(
+        err.contains("model_reasoning_summary") && err.contains("auto, concise, detailed, none"),
         "the modes are enumerated: {err}"
     );
 
@@ -528,6 +568,7 @@ fn config_for(auth: &ProfileAuth) -> String {
 fn provider_config(env_key: &str, base_url: &str) -> String {
     format!(
         "web_search = \"cached\"\n\
+         model_reasoning_summary = \"detailed\"\n\
          model_provider = \"ctx\"\n\
          \n\
          [model_providers.ctx]\n\
@@ -610,7 +651,10 @@ fn an_oauth_profile_authors_no_provider_entry_even_with_a_base_url() {
             ),
         ]),
     };
-    assert_eq!(config_for(&auth), "web_search = \"cached\"\n");
+    assert_eq!(
+        config_for(&auth),
+        "web_search = \"cached\"\nmodel_reasoning_summary = \"detailed\"\n"
+    );
 }
 
 #[test]

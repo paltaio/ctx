@@ -182,6 +182,10 @@ pub struct EngineSettingsConfig {
     /// The codex `web_search` mode, replacing the adapter's `cached`
     /// default: `disabled`, `cached`, `indexed`, or `live`.
     pub web_search: Option<String>,
+    /// The codex `model_reasoning_summary` mode, replacing the
+    /// adapter's `detailed` default: `auto`, `concise`, `detailed`, or
+    /// `none`.
+    pub model_reasoning_summary: Option<String>,
     /// The codex `tools.update_plan.enabled` switch.
     pub update_plan_enabled: Option<bool>,
     /// The codex top-level `background_terminal_max_timeout`, in
@@ -211,6 +215,7 @@ impl EngineSettingsConfig {
             disable_claude_ai_connectors,
             disable_artifact,
             web_search,
+            model_reasoning_summary,
             update_plan_enabled,
             background_terminal_max_timeout,
             agents_enabled,
@@ -229,6 +234,7 @@ impl EngineSettingsConfig {
             ),
             ("disable_artifact", *disable_artifact),
             ("web_search", web_search.is_some()),
+            ("model_reasoning_summary", model_reasoning_summary.is_some()),
             ("update_plan_enabled", update_plan_enabled.is_some()),
             (
                 "background_terminal_max_timeout",
@@ -500,6 +506,7 @@ mod tests {
             r#"
             [engines.codex.settings]
             web_search = "live"
+            model_reasoning_summary = "none"
             update_plan_enabled = false
             background_terminal_max_timeout = 60000
             agents_enabled = false
@@ -511,6 +518,7 @@ mod tests {
         .unwrap();
         let settings = &config.engines["codex"].settings;
         assert_eq!(settings.web_search.as_deref(), Some("live"));
+        assert_eq!(settings.model_reasoning_summary.as_deref(), Some("none"));
         assert_eq!(settings.update_plan_enabled, Some(false));
         assert_eq!(settings.background_terminal_max_timeout, Some(60_000));
         assert_eq!(settings.agents_enabled, Some(false));
@@ -527,6 +535,7 @@ mod tests {
             settings.set_keys(),
             [
                 "web_search",
+                "model_reasoning_summary",
                 "update_plan_enabled",
                 "background_terminal_max_timeout",
                 "agents_enabled",

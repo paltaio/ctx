@@ -64,9 +64,19 @@ const WEB_SEARCH_DEFAULT: &str = "cached";
 /// The modes codex's `web_search` key accepts.
 const WEB_SEARCH_MODES: [&str; 4] = ["disabled", "cached", "indexed", "live"];
 
+/// The `model_reasoning_summary` mode the authored `config.toml`
+/// carries when `[engines.codex.settings]` sets none. Under codex's
+/// own default reasoning summaries come back empty, so the stream
+/// feeds no `agent.reasoning`.
+const REASONING_SUMMARY_DEFAULT: &str = "detailed";
+
+/// The modes codex's `model_reasoning_summary` key accepts.
+const REASONING_SUMMARY_MODES: [&str; 4] = ["auto", "concise", "detailed", "none"];
+
 /// The keys of the `[engines.codex.settings]` surface.
-const SETTINGS_KEYS: [&str; 7] = [
+const SETTINGS_KEYS: [&str; 8] = [
     "web_search",
+    "model_reasoning_summary",
     "update_plan_enabled",
     "background_terminal_max_timeout",
     "agents_enabled",
@@ -77,15 +87,17 @@ const SETTINGS_KEYS: [&str; 7] = [
 
 /// The engine-native settings surface from `[engines.codex.settings]`:
 /// operator-set codex config keys, rendered into the session-owned
-/// `config.toml` beside the adapter's own lines. `web_search` replaces
-/// the adapter's default mode line; `update_plan_enabled` renders as
-/// `[tools] update_plan.enabled`; `background_terminal_max_timeout` is
+/// `config.toml` beside the adapter's own lines. `web_search` and
+/// `model_reasoning_summary` replace the adapter's default mode lines;
+/// `update_plan_enabled` renders as `[tools] update_plan.enabled`;
+/// `background_terminal_max_timeout` is
 /// codex's top-level key of the same name, in milliseconds; the four
 /// `agents` knobs render into one `[agents]` table. Absent keys leave
 /// the authored file unchanged.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CodexSettings {
     web_search: Option<String>,
+    model_reasoning_summary: Option<String>,
     update_plan_enabled: Option<bool>,
     background_terminal_max_timeout: Option<u64>,
     agents_enabled: Option<bool>,
@@ -97,10 +109,10 @@ pub struct CodexSettings {
 impl CodexSettings {
     /// Validates and builds the surface from `[engines.codex.settings]`.
     /// A key another engine's surface owns is refused naming this
-    /// engine; `web_search` must name one of codex's modes; the
-    /// subagent model and reasoning-effort strings must be non-empty
-    /// (the engine accepts arbitrary effort strings, so no value list
-    /// applies).
+    /// engine; `web_search` and `model_reasoning_summary` must each
+    /// name one of codex's modes; the subagent model and
+    /// reasoning-effort strings must be non-empty (the engine accepts
+    /// arbitrary effort strings, so no value list applies).
     ///
     /// # Errors
     ///
@@ -122,6 +134,14 @@ impl CodexSettings {
                  disabled, cached, indexed, live"
             ));
         }
+        if let Some(mode) = &config.model_reasoning_summary
+            && !REASONING_SUMMARY_MODES.contains(&mode.as_str())
+        {
+            return Err(format!(
+                "[engines.codex.settings] model_reasoning_summary {mode:?} is not one of \
+                 auto, concise, detailed, none"
+            ));
+        }
         for (key, value) in [
             ("default_subagent_model", &config.default_subagent_model),
             (
@@ -137,6 +157,7 @@ impl CodexSettings {
         }
         Ok(Self {
             web_search: config.web_search.clone(),
+            model_reasoning_summary: config.model_reasoning_summary.clone(),
             update_plan_enabled: config.update_plan_enabled,
             background_terminal_max_timeout: config.background_terminal_max_timeout,
             agents_enabled: config.agents_enabled,
@@ -787,11 +808,12 @@ fn provider_entry(
     ProviderEntry { env_key, base_url }
 }
 
-/// The authored `config.toml`: the `web_search` mode (the settings
-/// surface's, else the adapter default) and any settings-set top-level
-/// keys, the provider selection and its `[model_providers.ctx]` table
-/// for an env-kind profile, the settings surface's `[agents]` and
-/// `[tools]` tables, then one `mcp_servers` table per kit MCP server in
+/// The authored `config.toml`: the `web_search` and
+/// `model_reasoning_summary` modes (the settings surface's, else the
+/// adapter defaults) and any settings-set top-level keys, the
+/// provider selection and its `[model_providers.ctx]` table for an
+/// env-kind profile, the settings surface's `[agents]` and `[tools]`
+/// tables, then one `mcp_servers` table per kit MCP server in
 /// manifest order - the stdio shape (`command`/`args`/`env`) or the
 /// streamable-http shape (`url`/`http_headers`), matching codex's
 /// `McpServerTransportConfig` vocabulary.
@@ -806,6 +828,16 @@ fn config_toml(
         out,
         "web_search = {}",
         toml_string(settings.web_search.as_deref().unwrap_or(WEB_SEARCH_DEFAULT))
+    );
+    let _ = writeln!(
+        out,
+        "model_reasoning_summary = {}",
+        toml_string(
+            settings
+                .model_reasoning_summary
+                .as_deref()
+                .unwrap_or(REASONING_SUMMARY_DEFAULT)
+        )
     );
     if let Some(ms) = settings.background_terminal_max_timeout {
         let _ = writeln!(out, "background_terminal_max_timeout = {ms}");

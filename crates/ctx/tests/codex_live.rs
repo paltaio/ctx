@@ -1,7 +1,8 @@
 //! Live codex adapter test against the local daemon, ignored by
 //! default: the adapter's own turn commands run real codex turns in a
 //! sandbox, the parser normalizes the streams, a second turn resumes
-//! the harvested thread, and a mid-turn kill classifies interrupted.
+//! the harvested thread, a turn streams reasoning summaries, and a
+//! mid-turn kill classifies interrupted.
 //!
 //! Run explicitly (needs a logged-in host codex - `CODEX_HOME` is
 //! honored - and the sandbox image build context):
@@ -57,6 +58,8 @@ const MARKER_PROMPT: &str = "Create the file /workspace/marker.txt containing ex
 
 const SLEEP_PROMPT: &str = "Use your shell tool to run exactly this command: sleep 30\n\
     Then reply with exactly: done";
+
+const REASONING_PROMPT: &str = "Compute 928 * 927 and reply with just the number.";
 
 fn turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
     TurnSpec {
@@ -212,6 +215,45 @@ async fn adapter_turns_run_tools_and_resume_in_the_sandbox() {
             "the resumed turn remembers the file: {answer}"
         );
         eprintln!("turn 2 ok: answer {answer:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon and codex credentials"]
+async fn a_turn_streams_reasoning_events() {
+    with_live_session(&LiveEngine::codex(), REASONING_PROMPT, async |live| {
+        let engine = CodexEngine::new();
+        author_session_files(live.state.path(), &live.sid, &engine);
+        let (events, outcome) = run_turn(
+            &live.driver,
+            &live.sandbox,
+            &engine,
+            &turn_spec(None, REASONING_PROMPT),
+        )
+        .await;
+        assert_eq!(outcome.end, Some(TurnEnd::Completed), "the turn succeeds");
+        let summaries: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::AgentReasoning(r) => Some(r.summary.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !summaries.is_empty(),
+            "the authored config requests detailed reasoning summaries, so the \
+             turn streams agent.reasoning; events: {events:?}"
+        );
+        let usage = outcome
+            .usage
+            .expect("turn.completed should carry the usage");
+        eprintln!(
+            "reasoning ok: {} summaries, {} in / {} out tokens",
+            summaries.len(),
+            usage.input_tokens,
+            usage.output_tokens
+        );
     })
     .await;
 }
