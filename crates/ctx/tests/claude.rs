@@ -672,6 +672,19 @@ fn deny_validation_rejects_scoped_rules_and_allowlist_names() {
 }
 
 #[test]
+fn a_foreign_engine_settings_key_is_refused() {
+    let config = EngineSettingsConfig {
+        web_search: Some("live".to_owned()),
+        ..EngineSettingsConfig::default()
+    };
+    let err = ClaudeSettings::from_config(&config).unwrap_err();
+    assert!(
+        err.contains("not a claude settings key") && err.contains("web_search"),
+        "the foreign key is named: {err}"
+    );
+}
+
+#[test]
 fn deny_duplicates_collapse_and_unknown_names_stay_legal() {
     let settings = ClaudeSettings::from_config(&surface(Some(&[
         "DesignSync",
@@ -745,6 +758,7 @@ fn switches_render_camel_case_keys_only_when_set() {
         disable_remote_control: true,
         disable_claude_ai_connectors: true,
         disable_artifact: true,
+        ..EngineSettingsConfig::default()
     };
     let engine = ClaudeEngine::new().with_settings(ClaudeSettings::from_config(&config).unwrap());
     let content: serde_json::Value =

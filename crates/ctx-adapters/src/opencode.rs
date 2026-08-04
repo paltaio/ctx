@@ -23,6 +23,7 @@ use ctx_engine::{
     LoginFlow, ModelInfo, Profile, ProfileAuth, Sandbox, SessionFile, TurnEnd, TurnOutcome,
     TurnParser, TurnSpec, TurnUsage, UsageInfo, degraded, proxy_env, unsupported,
 };
+use ctx_image::config::EngineSettingsConfig;
 use ctx_wire::kits::ResolvedKit;
 use ctx_wire::profiles::ProfileKind;
 use ctx_wire::wire::{AgentText, Event, Log, ToolFinished, ToolStarted};
@@ -30,6 +31,22 @@ use ctx_wire::wire::{AgentText, Event, Log, ToolFinished, ToolStarted};
 use crate::codex::strip_ansi;
 
 pub const ENGINE_ID: &str = "opencode";
+
+/// Refuses the `[engines.opencode.settings]` table: opencode consumes
+/// no engine-native settings, so any set key fails config load.
+///
+/// # Errors
+///
+/// Returns the rejected key's failure, for the caller to fail config
+/// load with.
+pub fn refuse_settings(config: &EngineSettingsConfig) -> Result<(), String> {
+    if let Some(key) = config.set_keys().first() {
+        return Err(format!(
+            "[engines.opencode.settings] key {key:?} is not an opencode settings key"
+        ));
+    }
+    Ok(())
+}
 
 /// The opencode CLI's fixed path inside the sandbox: the pinned
 /// version's cache directory mounts read-only at

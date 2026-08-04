@@ -11,8 +11,10 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
+use ctx::config::EngineSettingsConfig;
 use ctx::engine::codex::{
-    CodexAppServerParser, CodexEngine, CodexParser, LoginMethod, run_login_flow, stderr_event,
+    CodexAppServerParser, CodexEngine, CodexParser, CodexSettings, LoginMethod, run_login_flow,
+    stderr_event,
 };
 use ctx::engine::{
     AccountInfo, AuthStatus, Engine, EngineError, ExecSpec, LoginCtx, LoginInputs, LoginSink,
@@ -332,6 +334,152 @@ fn a_kit_without_mcp_servers_authors_the_pinned_config_alone() {
         panic!("expected only config.toml, got {files:?}");
     };
     assert_eq!(config.content, "web_search = \"cached\"\n");
+}
+
+/// The full `[engines.codex.settings]` surface, every key set.
+fn full_settings() -> EngineSettingsConfig {
+    EngineSettingsConfig {
+        web_search: Some("live".to_owned()),
+        update_plan_enabled: Some(false),
+        background_terminal_max_timeout: Some(60_000),
+        agents_enabled: Some(false),
+        default_subagent_model: Some("gpt-5.6-luna".to_owned()),
+        default_subagent_reasoning_effort: Some("low".to_owned()),
+        max_concurrent_threads_per_session: Some(4),
+        ..EngineSettingsConfig::default()
+    }
+}
+
+#[test]
+fn an_empty_settings_table_leaves_the_authored_config_unchanged() {
+    let settings = CodexSettings::from_config(&EngineSettingsConfig::default()).unwrap();
+    assert_eq!(settings, CodexSettings::default());
+    let engine = CodexEngine::new().with_settings(settings);
+    let files = engine.session_files(None, None, &ProfileAuth::default());
+    assert_eq!(files[0].content, "web_search = \"cached\"\n");
+}
+
+#[test]
+fn settings_keys_render_into_the_authored_config() {
+    let engine =
+        CodexEngine::new().with_settings(CodexSettings::from_config(&full_settings()).unwrap());
+    let files = engine.session_files(None, None, &ProfileAuth::default());
+    assert_eq!(
+        files[0].content,
+        "web_search = \"live\"\n\
+         background_terminal_max_timeout = 60000\n\
+         \n\
+         [agents]\n\
+         enabled = false\n\
+         default_subagent_model = \"gpt-5.6-luna\"\n\
+         default_subagent_reasoning_effort = \"low\"\n\
+         max_concurrent_threads_per_session = 4\n\
+         \n\
+         [tools]\n\
+         update_plan = { enabled = false }\n"
+    );
+}
+
+#[test]
+fn the_settings_web_search_mode_replaces_the_default_line() {
+    let config = EngineSettingsConfig {
+        web_search: Some("disabled".to_owned()),
+        ..EngineSettingsConfig::default()
+    };
+    let engine = CodexEngine::new().with_settings(CodexSettings::from_config(&config).unwrap());
+    let files = engine.session_files(None, None, &ProfileAuth::default());
+    assert_eq!(files[0].content, "web_search = \"disabled\"\n");
+}
+
+#[test]
+fn settings_tables_sit_between_the_provider_entry_and_kit_tables() {
+    let config = EngineSettingsConfig {
+        agents_enabled: Some(false),
+        ..EngineSettingsConfig::default()
+    };
+    let kit = kit_with_servers(vec![McpServer {
+        name: "docs".to_owned(),
+        transport: McpTransport::Http,
+        command: None,
+        args: Vec::new(),
+        env: BTreeMap::new(),
+        url: Some("https://mcp.example.com/mcp".to_owned()),
+        headers: BTreeMap::new(),
+        egress: Vec::new(),
+    }]);
+    let engine = CodexEngine::new().with_settings(CodexSettings::from_config(&config).unwrap());
+    let files = engine.session_files(
+        None,
+        Some(&kit),
+        &env_auth(&[("OPENAI_API_KEY", "sk-value")]),
+    );
+    assert_eq!(
+        files[0].content,
+        "web_search = \"cached\"\n\
+         model_provider = \"ctx\"\n\
+         \n\
+         [model_providers.ctx]\n\
+         name = \"ctx\"\n\
+         base_url = \"https://api.openai.com/v1\"\n\
+         env_key = \"OPENAI_API_KEY\"\n\
+         wire_api = \"responses\"\n\
+         \n\
+         [agents]\n\
+         enabled = false\n\
+         \n\
+         [mcp_servers.docs]\n\
+         url = \"https://mcp.example.com/mcp\"\n"
+    );
+}
+
+#[test]
+fn foreign_and_invalid_settings_keys_are_refused() {
+    let foreign = EngineSettingsConfig {
+        deny: Some(vec!["SendMessage".to_owned()]),
+        ..EngineSettingsConfig::default()
+    };
+    let err = CodexSettings::from_config(&foreign).unwrap_err();
+    assert!(
+        err.contains("not a codex settings key") && err.contains("deny"),
+        "the foreign key is named: {err}"
+    );
+
+    let switch = EngineSettingsConfig {
+        disable_workflows: true,
+        ..EngineSettingsConfig::default()
+    };
+    let err = CodexSettings::from_config(&switch).unwrap_err();
+    assert!(
+        err.contains("not a codex settings key") && err.contains("disable_workflows"),
+        "the foreign switch is named: {err}"
+    );
+
+    let bogus = EngineSettingsConfig {
+        web_search: Some("bogus".to_owned()),
+        ..EngineSettingsConfig::default()
+    };
+    let err = CodexSettings::from_config(&bogus).unwrap_err();
+    assert!(
+        err.contains("web_search") && err.contains("disabled, cached, indexed, live"),
+        "the modes are enumerated: {err}"
+    );
+
+    for config in [
+        EngineSettingsConfig {
+            default_subagent_model: Some(String::new()),
+            ..EngineSettingsConfig::default()
+        },
+        EngineSettingsConfig {
+            default_subagent_reasoning_effort: Some(String::new()),
+            ..EngineSettingsConfig::default()
+        },
+    ] {
+        let err = CodexSettings::from_config(&config).unwrap_err();
+        assert!(
+            err.contains("non-empty"),
+            "the empty string is refused: {err}"
+        );
+    }
 }
 
 #[test]

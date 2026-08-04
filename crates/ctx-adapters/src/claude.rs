@@ -271,13 +271,29 @@ impl ClaudeSettings {
     /// collapse; unknown names stay legal, since the deny surface is
     /// pin-fluid and legitimate entries name tools outside the
     /// documented surface. A configured `deny` replaces the shipped
-    /// default wholesale; an empty list means no deny entries.
+    /// default wholesale; an empty list means no deny entries. A key
+    /// another engine's surface owns is refused naming this engine.
     ///
     /// # Errors
     ///
     /// Returns the rejected entry's failure, for the caller to fail
     /// config load with.
     pub fn from_config(config: &EngineSettingsConfig) -> Result<Self, String> {
+        const SETTINGS_KEYS: [&str; 6] = [
+            "deny",
+            "disable_bundled_skills",
+            "disable_workflows",
+            "disable_remote_control",
+            "disable_claude_ai_connectors",
+            "disable_artifact",
+        ];
+        for key in config.set_keys() {
+            if !SETTINGS_KEYS.contains(&key) {
+                return Err(format!(
+                    "[engines.claude.settings] key {key:?} is not a claude settings key"
+                ));
+            }
+        }
         let deny = match &config.deny {
             None => DEFAULT_DENY.map(str::to_owned).to_vec(),
             Some(entries) => {

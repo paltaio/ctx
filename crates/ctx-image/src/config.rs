@@ -145,14 +145,17 @@ pub struct EngineConfig {
     /// map nor the engine's model-name rule covers; codex reports its
     /// window at runtime and ignores this key.
     pub default_window: Option<u64>,
-    /// Engine-native settings, rendered by the engine's adapter into
-    /// the per-agent settings file each of its execs loads; consumed by
-    /// the claude adapter.
+    /// Engine-native settings, validated and rendered by the engine's
+    /// adapter into the native settings file its execs load; consumed
+    /// by the claude and codex adapters.
     pub settings: EngineSettingsConfig,
 }
 
 /// An engine's native-settings surface (`[engines.<id>.settings]`).
-/// The key table is closed: an unknown key fails config load.
+/// The key table is closed: an unknown key fails config load. The
+/// table is shared across engines; each adapter consumes its own keys
+/// and refuses the rest, so a key set under the wrong engine also
+/// fails config load.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[expect(
@@ -176,6 +179,76 @@ pub struct EngineSettingsConfig {
     pub disable_claude_ai_connectors: bool,
     /// Disables the engine's artifact-publishing tool.
     pub disable_artifact: bool,
+    /// The codex `web_search` mode, replacing the adapter's `cached`
+    /// default: `disabled`, `cached`, `indexed`, or `live`.
+    pub web_search: Option<String>,
+    /// The codex `tools.update_plan.enabled` switch.
+    pub update_plan_enabled: Option<bool>,
+    /// The codex top-level `background_terminal_max_timeout`, in
+    /// milliseconds.
+    pub background_terminal_max_timeout: Option<u64>,
+    /// The codex `agents.enabled` switch.
+    pub agents_enabled: Option<bool>,
+    /// The codex `agents.default_subagent_model`.
+    pub default_subagent_model: Option<String>,
+    /// The codex `agents.default_subagent_reasoning_effort`.
+    pub default_subagent_reasoning_effort: Option<String>,
+    /// The codex `agents.max_concurrent_threads_per_session`.
+    pub max_concurrent_threads_per_session: Option<u64>,
+}
+
+impl EngineSettingsConfig {
+    /// The names of the keys the table sets: the optional keys present
+    /// and the switches turned on. Adapters refuse the ones outside
+    /// their own surface. The exhaustive destructure makes a field
+    /// added to the table a compile error here until it is listed.
+    pub fn set_keys(&self) -> Vec<&'static str> {
+        let Self {
+            deny,
+            disable_bundled_skills,
+            disable_workflows,
+            disable_remote_control,
+            disable_claude_ai_connectors,
+            disable_artifact,
+            web_search,
+            update_plan_enabled,
+            background_terminal_max_timeout,
+            agents_enabled,
+            default_subagent_model,
+            default_subagent_reasoning_effort,
+            max_concurrent_threads_per_session,
+        } = self;
+        [
+            ("deny", deny.is_some()),
+            ("disable_bundled_skills", *disable_bundled_skills),
+            ("disable_workflows", *disable_workflows),
+            ("disable_remote_control", *disable_remote_control),
+            (
+                "disable_claude_ai_connectors",
+                *disable_claude_ai_connectors,
+            ),
+            ("disable_artifact", *disable_artifact),
+            ("web_search", web_search.is_some()),
+            ("update_plan_enabled", update_plan_enabled.is_some()),
+            (
+                "background_terminal_max_timeout",
+                background_terminal_max_timeout.is_some(),
+            ),
+            ("agents_enabled", agents_enabled.is_some()),
+            ("default_subagent_model", default_subagent_model.is_some()),
+            (
+                "default_subagent_reasoning_effort",
+                default_subagent_reasoning_effort.is_some(),
+            ),
+            (
+                "max_concurrent_threads_per_session",
+                max_concurrent_threads_per_session.is_some(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(key, set)| set.then_some(key))
+        .collect()
+    }
 }
 
 /// Session defaults (`[defaults]`), applied when a
@@ -419,6 +492,50 @@ mod tests {
         );
         let absent: Config = toml::from_str("[engines.claude]\n").unwrap();
         assert_eq!(absent.engines["claude"].settings.deny, None);
+    }
+
+    #[test]
+    fn the_codex_engine_settings_keys_parse() {
+        let config: Config = toml::from_str(
+            r#"
+            [engines.codex.settings]
+            web_search = "live"
+            update_plan_enabled = false
+            background_terminal_max_timeout = 60000
+            agents_enabled = false
+            default_subagent_model = "gpt-5.6-luna"
+            default_subagent_reasoning_effort = "low"
+            max_concurrent_threads_per_session = 4
+            "#,
+        )
+        .unwrap();
+        let settings = &config.engines["codex"].settings;
+        assert_eq!(settings.web_search.as_deref(), Some("live"));
+        assert_eq!(settings.update_plan_enabled, Some(false));
+        assert_eq!(settings.background_terminal_max_timeout, Some(60_000));
+        assert_eq!(settings.agents_enabled, Some(false));
+        assert_eq!(
+            settings.default_subagent_model.as_deref(),
+            Some("gpt-5.6-luna")
+        );
+        assert_eq!(
+            settings.default_subagent_reasoning_effort.as_deref(),
+            Some("low")
+        );
+        assert_eq!(settings.max_concurrent_threads_per_session, Some(4));
+        assert_eq!(
+            settings.set_keys(),
+            [
+                "web_search",
+                "update_plan_enabled",
+                "background_terminal_max_timeout",
+                "agents_enabled",
+                "default_subagent_model",
+                "default_subagent_reasoning_effort",
+                "max_concurrent_threads_per_session",
+            ]
+        );
+        assert_eq!(EngineSettingsConfig::default().set_keys(), [] as [&str; 0]);
     }
 
     #[test]

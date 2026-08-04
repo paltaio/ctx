@@ -40,6 +40,7 @@ use ctx_engine::{
     read_credentials_json, remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported,
     uuid_v4,
 };
+use ctx_image::config::EngineSettingsConfig;
 use ctx_sandbox::{ExecHandle, SandboxError, SandboxId, hostwrite};
 use ctx_wire::kits::{McpServer, McpTransport, ResolvedKit};
 use ctx_wire::profiles::ProfileKind;
@@ -54,8 +55,127 @@ pub const ENGINE_ID: &str = "codex";
 /// cache directory mounts read-only at `/ctx/engine-bin/codex`.
 const BIN: &str = "/ctx/engine-bin/codex/codex";
 
-/// The pinned settings every turn reads from `CODEX_HOME/config.toml`.
-const CONFIG_TOML: &str = "web_search = \"cached\"\n";
+/// The `web_search` mode the authored `config.toml` carries when
+/// `[engines.codex.settings]` sets none.
+const WEB_SEARCH_DEFAULT: &str = "cached";
+
+/// The modes codex's `web_search` key accepts.
+const WEB_SEARCH_MODES: [&str; 4] = ["disabled", "cached", "indexed", "live"];
+
+/// The keys of the `[engines.codex.settings]` surface.
+const SETTINGS_KEYS: [&str; 7] = [
+    "web_search",
+    "update_plan_enabled",
+    "background_terminal_max_timeout",
+    "agents_enabled",
+    "default_subagent_model",
+    "default_subagent_reasoning_effort",
+    "max_concurrent_threads_per_session",
+];
+
+/// The engine-native settings surface from `[engines.codex.settings]`:
+/// operator-set codex config keys, rendered into the session-owned
+/// `config.toml` beside the adapter's own lines. `web_search` replaces
+/// the adapter's default mode line; `update_plan_enabled` renders as
+/// `[tools] update_plan.enabled`; `background_terminal_max_timeout` is
+/// codex's top-level key of the same name, in milliseconds; the four
+/// `agents` knobs render into one `[agents]` table. Absent keys leave
+/// the authored file unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodexSettings {
+    web_search: Option<String>,
+    update_plan_enabled: Option<bool>,
+    background_terminal_max_timeout: Option<u64>,
+    agents_enabled: Option<bool>,
+    default_subagent_model: Option<String>,
+    default_subagent_reasoning_effort: Option<String>,
+    max_concurrent_threads_per_session: Option<u64>,
+}
+
+impl CodexSettings {
+    /// Validates and builds the surface from `[engines.codex.settings]`.
+    /// A key another engine's surface owns is refused naming this
+    /// engine; `web_search` must name one of codex's modes; the
+    /// subagent model and reasoning-effort strings must be non-empty
+    /// (the engine accepts arbitrary effort strings, so no value list
+    /// applies).
+    ///
+    /// # Errors
+    ///
+    /// Returns the rejected key's failure, for the caller to fail
+    /// config load with.
+    pub fn from_config(config: &EngineSettingsConfig) -> Result<Self, String> {
+        for key in config.set_keys() {
+            if !SETTINGS_KEYS.contains(&key) {
+                return Err(format!(
+                    "[engines.codex.settings] key {key:?} is not a codex settings key"
+                ));
+            }
+        }
+        if let Some(mode) = &config.web_search
+            && !WEB_SEARCH_MODES.contains(&mode.as_str())
+        {
+            return Err(format!(
+                "[engines.codex.settings] web_search {mode:?} is not one of \
+                 disabled, cached, indexed, live"
+            ));
+        }
+        for (key, value) in [
+            ("default_subagent_model", &config.default_subagent_model),
+            (
+                "default_subagent_reasoning_effort",
+                &config.default_subagent_reasoning_effort,
+            ),
+        ] {
+            if value.as_deref() == Some("") {
+                return Err(format!(
+                    "[engines.codex.settings] {key} must be a non-empty string"
+                ));
+            }
+        }
+        Ok(Self {
+            web_search: config.web_search.clone(),
+            update_plan_enabled: config.update_plan_enabled,
+            background_terminal_max_timeout: config.background_terminal_max_timeout,
+            agents_enabled: config.agents_enabled,
+            default_subagent_model: config.default_subagent_model.clone(),
+            default_subagent_reasoning_effort: config.default_subagent_reasoning_effort.clone(),
+            max_concurrent_threads_per_session: config.max_concurrent_threads_per_session,
+        })
+    }
+
+    /// Appends the surface's `[agents]` and `[tools]` tables; a table
+    /// none of whose keys are set is not written.
+    fn write_tables(&self, out: &mut String) {
+        if self.agents_enabled.is_some()
+            || self.default_subagent_model.is_some()
+            || self.default_subagent_reasoning_effort.is_some()
+            || self.max_concurrent_threads_per_session.is_some()
+        {
+            out.push_str("\n[agents]\n");
+            if let Some(on) = self.agents_enabled {
+                let _ = writeln!(out, "enabled = {on}");
+            }
+            if let Some(model) = &self.default_subagent_model {
+                let _ = writeln!(out, "default_subagent_model = {}", toml_string(model));
+            }
+            if let Some(effort) = &self.default_subagent_reasoning_effort {
+                let _ = writeln!(
+                    out,
+                    "default_subagent_reasoning_effort = {}",
+                    toml_string(effort)
+                );
+            }
+            if let Some(cap) = self.max_concurrent_threads_per_session {
+                let _ = writeln!(out, "max_concurrent_threads_per_session = {cap}");
+            }
+        }
+        if let Some(on) = self.update_plan_enabled {
+            out.push_str("\n[tools]\n");
+            let _ = writeln!(out, "update_plan = {{ enabled = {on} }}");
+        }
+    }
+}
 
 /// The provider endpoint an env-kind profile without a base-URL key
 /// routes to.
@@ -144,6 +264,9 @@ fn collect_rollouts(dir: &Path, rel: &Path, suffix: &str, depth: usize, out: &mu
 /// The codex engine adapter.
 #[derive(Debug, Clone, Default)]
 pub struct CodexEngine {
+    /// The engine-native settings surface rendered into every session's
+    /// `config.toml`; empty unless config sets it.
+    settings: CodexSettings,
     /// The wiring login flows run against, and where app-server queries
     /// resolve the pinned binary; without it both are unsupported.
     login: Option<LoginEnv>,
@@ -156,6 +279,14 @@ impl CodexEngine {
     /// Builds the codex adapter.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the engine-native settings surface from
+    /// `[engines.codex.settings]`.
+    #[must_use]
+    pub fn with_settings(mut self, settings: CodexSettings) -> Self {
+        self.settings = settings;
+        self
     }
 
     /// Arms login flows with the core wiring they run against.
@@ -312,7 +443,7 @@ impl Engine for CodexEngine {
             .then(|| provider_entry(self.required_auth_keys(), self.base_url_keys(), &auth.env));
         let mut files = vec![SessionFile {
             name: "config.toml".to_owned(),
-            content: config_toml(kit, provider.as_ref()),
+            content: config_toml(&self.settings, kit, provider.as_ref()),
         }];
         if let Some(prologue) = prologue {
             files.push(SessionFile {
@@ -508,22 +639,37 @@ fn provider_entry(
     ProviderEntry { env_key, base_url }
 }
 
-/// The authored `config.toml`: the pinned settings, the provider
-/// selection and its `[model_providers.ctx]` table for an env-kind
-/// profile, then one `mcp_servers` table per kit MCP server in
+/// The authored `config.toml`: the `web_search` mode (the settings
+/// surface's, else the adapter default) and any settings-set top-level
+/// keys, the provider selection and its `[model_providers.ctx]` table
+/// for an env-kind profile, the settings surface's `[agents]` and
+/// `[tools]` tables, then one `mcp_servers` table per kit MCP server in
 /// manifest order - the stdio shape (`command`/`args`/`env`) or the
 /// streamable-http shape (`url`/`http_headers`), matching codex's
 /// `McpServerTransportConfig` vocabulary.
-fn config_toml(kit: Option<&ResolvedKit>, provider: Option<&ProviderEntry>) -> String {
-    let mut out = CONFIG_TOML.to_owned();
+fn config_toml(
+    settings: &CodexSettings,
+    kit: Option<&ResolvedKit>,
+    provider: Option<&ProviderEntry>,
+) -> String {
+    let mut out = String::new();
+    // Top-level keys must precede any table.
+    let _ = writeln!(
+        out,
+        "web_search = {}",
+        toml_string(settings.web_search.as_deref().unwrap_or(WEB_SEARCH_DEFAULT))
+    );
+    if let Some(ms) = settings.background_terminal_max_timeout {
+        let _ = writeln!(out, "background_terminal_max_timeout = {ms}");
+    }
     if let Some(provider) = provider {
-        // The selection is a top-level key and must precede any table.
         out.push_str("model_provider = \"ctx\"\n");
         out.push_str("\n[model_providers.ctx]\nname = \"ctx\"\n");
         let _ = writeln!(out, "base_url = {}", toml_string(&provider.base_url));
         let _ = writeln!(out, "env_key = {}", toml_string(&provider.env_key));
         out.push_str("wire_api = \"responses\"\n");
     }
+    settings.write_tables(&mut out);
     let Some(kit) = kit else {
         return out;
     };

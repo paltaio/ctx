@@ -16,8 +16,8 @@ use tokio_util::task::TaskTracker;
 use crate::config::{Config, EgressConfig, SandboxConfig, SessionDefaults};
 use crate::egress::proxy::{EgressProxy, ProxyError};
 use crate::engine::claude::{ClaudeEngine, ClaudeSettings, USAGE_WINDOW};
-use crate::engine::codex::CodexEngine;
-use crate::engine::opencode::OpencodeEngine;
+use crate::engine::codex::{CodexEngine, CodexSettings};
+use crate::engine::opencode::{self, OpencodeEngine};
 use crate::engine::{Engine, EngineError, LoginEnv, ModelInfo, UsageInfo};
 use crate::fork::{self, ForkError};
 use crate::harness::{AnswerError, HarnessConfig, HarnessError, HarnessServer};
@@ -154,8 +154,8 @@ impl CtxBuilder {
     ///
     /// Returns an error for an empty `state_dir`, an invalid
     /// `egress.extra_allow` entry, an invalid
-    /// `[engines.claude.settings]` deny entry, an unusable Docker
-    /// endpoint, or a state directory that cannot be opened.
+    /// `[engines.<id>.settings]` entry, an unusable Docker endpoint, or
+    /// a state directory that cannot be opened.
     #[expect(
         clippy::too_many_lines,
         reason = "one linear assembly; splitting scatters the wiring"
@@ -226,11 +226,16 @@ impl CtxBuilder {
             ),
         )?;
         manager.register_engine(Arc::clone(&claude) as Arc<dyn Engine>);
-        manager.register_engine(build_codex(login_env(
-            "codex", &pins, &driver, &sandbox, &binaries, &proxy, &scope,
-        )));
+        manager.register_engine(build_codex(
+            &engine_configs,
+            login_env("codex", &pins, &driver, &sandbox, &binaries, &proxy, &scope),
+        )?);
         // opencode has no login flow at its pin, so no login wiring
-        // exists to build.
+        // exists to build, and no settings surface, so a set settings
+        // table is refused.
+        if let Some(settings) = engine_configs.get("opencode").map(|e| &e.settings) {
+            opencode::refuse_settings(settings).map_err(|detail| CtxError::Config { detail })?;
+        }
         manager.register_engine(Arc::new(OpencodeEngine::new()));
         for engine in self.engines {
             manager.register_engine(engine);
@@ -321,7 +326,7 @@ fn login_env(
 /// # Errors
 ///
 /// Returns [`CtxError::Config`] for an invalid
-/// `[engines.claude.settings]` deny entry.
+/// `[engines.claude.settings]` entry.
 fn build_claude(
     engine_configs: &BTreeMap<String, crate::config::EngineConfig>,
     login: Option<LoginEnv>,
@@ -343,13 +348,27 @@ fn build_claude(
     Ok(Arc::new(claude))
 }
 
-/// Assembles the codex adapter: the login wiring when one is built.
-fn build_codex(login: Option<LoginEnv>) -> Arc<dyn Engine> {
+/// Assembles the codex adapter from config: the engine-native settings
+/// surface, and the login wiring when one is built.
+///
+/// # Errors
+///
+/// Returns [`CtxError::Config`] for an invalid
+/// `[engines.codex.settings]` entry.
+fn build_codex(
+    engine_configs: &BTreeMap<String, crate::config::EngineConfig>,
+    login: Option<LoginEnv>,
+) -> Result<Arc<dyn Engine>, CtxError> {
     let mut codex = CodexEngine::new();
+    if let Some(settings) = engine_configs.get("codex").map(|e| &e.settings) {
+        let settings =
+            CodexSettings::from_config(settings).map_err(|detail| CtxError::Config { detail })?;
+        codex = codex.with_settings(settings);
+    }
     if let Some(env) = login {
         codex = codex.with_login(env);
     }
-    Arc::new(codex)
+    Ok(Arc::new(codex))
 }
 
 /// Refreshes every claude profile's usage on a rolling schedule: one

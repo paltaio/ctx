@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use ctx::config::EngineSettingsConfig;
 use ctx::engine::{
     AccountInfo, AuthStatus, Engine, EngineError, ExecSpec, LoginCtx, LoginInputs, LoginSink,
     ProfileAuth, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
@@ -42,6 +43,23 @@ fn config_of(env: &[(String, String)]) -> Value {
         .find(|(key, _)| key == "OPENCODE_CONFIG_CONTENT")
         .expect("every exec carries the inline config");
     serde_json::from_str(content).expect("the inline config is json")
+}
+
+#[test]
+fn any_engine_settings_key_is_refused() {
+    assert_eq!(
+        ctx_adapters::opencode::refuse_settings(&EngineSettingsConfig::default()),
+        Ok(())
+    );
+    let config = EngineSettingsConfig {
+        web_search: Some("live".to_owned()),
+        ..EngineSettingsConfig::default()
+    };
+    let err = ctx_adapters::opencode::refuse_settings(&config).unwrap_err();
+    assert!(
+        err.contains("not an opencode settings key") && err.contains("web_search"),
+        "the set key is named: {err}"
+    );
 }
 
 #[test]
