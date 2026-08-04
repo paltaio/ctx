@@ -34,10 +34,11 @@ use tokio_util::sync::CancellationToken;
 use ctx_engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, ForkPrefix, HealthReport,
     IoStep, LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail,
-    LoginSink, ModelInfo, NativeEnd, NativeOp, Profile, ProfileAuth, Sandbox, SessionFile,
-    SteerAdvert, SteerClass, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
-    degraded, failed, line_echoes_value, now_unix_ms, oauth_status, proxy_env,
-    read_credentials_json, remove_credentials_file, run_login_scaffold, unsupported, uuid_v4,
+    LoginSink, ModelInfo, NativeEnd, NativeOp, Profile, ProfileAuth, RateLimitSignal, Sandbox,
+    SessionFile, SteerAdvert, SteerClass, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage,
+    UsageInfo, degraded, failed, line_echoes_value, now_unix_ms, oauth_status, proxy_env,
+    read_credentials_json, remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported,
+    uuid_v4,
 };
 use ctx_sandbox::{ExecHandle, SandboxError, SandboxId, hostwrite};
 use ctx_wire::kits::{McpServer, McpTransport, ResolvedKit};
@@ -1595,7 +1596,8 @@ impl TurnParser for CodexParser {
 impl CodexParser {
     /// Ends the turn failed on an engine-reported error: logs the decoded
     /// message once across the `error`/`turn.failed` pair, and flags a
-    /// failure whose text names a lost engine session.
+    /// failure whose text names a lost engine session or a reached usage
+    /// limit.
     fn fail(&mut self, message: Option<String>) -> Vec<Event> {
         self.outcome.end = Some(TurnEnd::Failed);
         let Some(message) = message else {
@@ -1603,6 +1605,9 @@ impl CodexParser {
         };
         if is_lost_session(&message) {
             self.outcome.lost_session = true;
+        }
+        if is_rate_limit_text(&message) {
+            flag_rate_limit(&mut self.outcome, message.clone());
         }
         if self.fatal_logged.as_deref() == Some(message.as_str()) {
             return Vec::new();
@@ -2021,14 +2026,24 @@ impl CodexAppServerParser {
                 Vec::new()
             }
             "turn/completed" => self.on_turn_completed(params),
-            "turn/failed" => {
-                let message = params
-                    .and_then(|p| p.get("error"))
+            "turn/failed" => self.fail_error(params.and_then(|p| p.get("error")), None),
+            // A server error report: transient when `willRetry` (the
+            // server retries and the turn keeps running), with a
+            // terminal failure still arriving via `turn/completed`.
+            // Only the usage-limit classification is consumed here -
+            // it flags the turn for the rate-limit policy - and the
+            // frame otherwise rides the degraded path like any shape
+            // the session does not consume.
+            "error" => {
+                let error = params.and_then(|p| p.get("error"));
+                let message = error
                     .and_then(|e| e.get("message"))
                     .and_then(Value::as_str)
                     .map(decode_error_message);
-                self.fatal(message)
+                self.note_usage_limit(error, message.as_deref());
+                vec![degraded(line)]
             }
+            "account/rateLimits/updated" => self.on_rate_limits(params),
             "configWarning" => {
                 let summary = params
                     .and_then(|p| p.get("summary"))
@@ -2053,8 +2068,7 @@ impl CodexAppServerParser {
             | "thread/goal/updated"
             | "thread/goal/cleared"
             | "mcpServer/startupStatus/updated"
-            | "remoteControl/status/changed"
-            | "account/rateLimits/updated" => Vec::new(),
+            | "remoteControl/status/changed" => Vec::new(),
             _ => vec![degraded(line)],
         }
     }
@@ -2116,18 +2130,57 @@ impl CodexAppServerParser {
                 self.exec.outcome.end = Some(TurnEnd::Interrupted);
                 Vec::new()
             }
-            other => {
-                let message = turn
-                    .and_then(|t| t.get("error"))
-                    .and_then(|e| e.get("message"))
-                    .and_then(Value::as_str)
-                    .map_or_else(
-                        || format!("turn ended with status {other:?}"),
-                        decode_error_message,
-                    );
-                self.fatal(Some(message))
-            }
+            other => self.fail_error(
+                turn.and_then(|t| t.get("error")),
+                Some(format!("turn ended with status {other:?}")),
+            ),
         }
+    }
+
+    /// Ends the turn failed on the engine's error object; a usage-limit
+    /// classification flags the turn with the rate-limit signal.
+    fn fail_error(&mut self, error: Option<&Value>, fallback: Option<String>) -> Vec<Event> {
+        let message = error
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .map(decode_error_message)
+            .or(fallback);
+        self.note_usage_limit(error, message.as_deref());
+        self.fatal(message)
+    }
+
+    /// Flags the turn for the rate-limit policy when an error object
+    /// names a reached usage limit, by its typed `codexErrorInfo` of
+    /// `usageLimitExceeded` or its message copy.
+    fn note_usage_limit(&mut self, error: Option<&Value>, message: Option<&str>) {
+        let typed = error
+            .and_then(|e| e.get("codexErrorInfo"))
+            .and_then(Value::as_str)
+            == Some("usageLimitExceeded");
+        if typed || message.is_some_and(is_rate_limit_text) {
+            let detail = message.map_or_else(|| "usage limit exceeded".to_owned(), str::to_owned);
+            flag_rate_limit(&mut self.exec.outcome, detail);
+        }
+    }
+
+    /// A rolling rate-limit snapshot: a routine usage update carries
+    /// nothing the turn needs, but one reporting a reached limit is the
+    /// authoritative rate-limit signal - it flags the turn for the
+    /// rate-limit policy and logs the limit.
+    fn on_rate_limits(&mut self, params: Option<&Map<String, Value>>) -> Vec<Event> {
+        let Some(signal) = params
+            .and_then(|p| p.get("rateLimits"))
+            .and_then(Value::as_object)
+            .and_then(rate_limit_signal)
+        else {
+            return Vec::new();
+        };
+        let message = signal.detail.clone();
+        self.exec.outcome.rate_limit = Some(signal);
+        vec![Event::Log(Log {
+            level: "warn".to_owned(),
+            message,
+        })]
     }
 
     /// One item notification, translated to the exec stream's shape and
@@ -2764,6 +2817,86 @@ fn is_lost_session(message: &str) -> bool {
         && ["not found", "does not exist"]
             .iter()
             .any(|needle| message.contains(needle))
+}
+
+/// Whether an engine error text carries the backend's usage-limit copy:
+/// the "You've hit your usage limit" family, the workspace
+/// credits/spend-cap variants, or a retry run exhausted by 429s.
+fn is_rate_limit_text(error: &str) -> bool {
+    error.contains("You've hit your usage limit")
+        || error.contains("Your workspace is out of credits")
+        || error.contains("You hit your spend cap")
+        || error.contains("exceeded retry limit, last status: 429")
+}
+
+/// Flags the turn for the rate-limit policy, keeping the reset instant
+/// an earlier snapshot signal carried.
+fn flag_rate_limit(outcome: &mut TurnOutcome, detail: String) {
+    let reset_unix = outcome.rate_limit.as_ref().and_then(|s| s.reset_unix);
+    outcome.rate_limit = Some(RateLimitSignal { reset_unix, detail });
+}
+
+/// The rate-limit signal in a `rateLimits` snapshot, when it reports a
+/// reached limit: `rateLimitReachedType` set or `spendControlReached`
+/// true. A snapshot reporting only usage yields none. The reset is the
+/// spend-control limit's own `individualLimit.resetsAt` when spend
+/// control tripped, else the earliest `resetsAt` across exhausted
+/// windows (used percent at 100), falling back to the earliest
+/// reported one.
+fn rate_limit_signal(snapshot: &Map<String, Value>) -> Option<RateLimitSignal> {
+    let reached = snapshot
+        .get("rateLimitReachedType")
+        .and_then(Value::as_str)
+        .filter(|kind| !kind.is_empty());
+    let spend_control = snapshot.get("spendControlReached").and_then(Value::as_bool) == Some(true);
+    if reached.is_none() && !spend_control {
+        return None;
+    }
+    let mut detail = String::from("codex rate limit reached");
+    if let Some(kind) = reached {
+        let _ = write!(detail, " ({kind})");
+    }
+    if spend_control {
+        detail.push_str(", spend control reached");
+    }
+    if let Some(name) = snapshot
+        .get("limitName")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+    {
+        let _ = write!(detail, " on {name}");
+    }
+    let mut exhausted = None;
+    let mut earliest = None;
+    for label in ["primary", "secondary"] {
+        let Some(window) = snapshot.get(label).and_then(Value::as_object) else {
+            continue;
+        };
+        let used = window.get("usedPercent").and_then(Value::as_f64);
+        if let Some(used) = used {
+            let _ = write!(detail, ", {label} {used}% used");
+            if let Some(mins) = window.get("windowDurationMins").and_then(Value::as_i64) {
+                let _ = write!(detail, " of {mins}m window");
+            }
+        }
+        let Some(reset) = window.get("resetsAt").and_then(Value::as_i64) else {
+            continue;
+        };
+        earliest = Some(earliest.map_or(reset, |r: i64| r.min(reset)));
+        if used.is_some_and(|u| u >= 100.0) {
+            exhausted = Some(exhausted.map_or(reset, |r: i64| r.min(reset)));
+        }
+    }
+    let spend_reset = snapshot
+        .get("individualLimit")
+        .and_then(|limit| limit.get("resetsAt"))
+        .and_then(Value::as_i64)
+        .filter(|_| spend_control);
+    let reset_unix = spend_reset.or(exhausted).or(earliest);
+    if let Some(reset) = reset_unix {
+        let _ = write!(detail, ", resets at {}", rfc3339_utc(reset));
+    }
+    Some(RateLimitSignal { reset_unix, detail })
 }
 
 /// Codex stderr lines that carry no information: prompt-plumbing notes

@@ -786,6 +786,38 @@ fn lost_thread_failures_raise_the_lost_session_signal() {
 }
 
 #[test]
+fn usage_limit_failures_flag_the_turn_for_the_rate_limit_policy() {
+    // The backend's usage-limit copy on a failed turn is the exec
+    // stream's only rate-limit surface; it carries no machine-readable
+    // reset.
+    let (_, outcome) = parse_lines(&[
+        r#"{"type":"turn.started"}"#,
+        r#"{"type":"turn.failed","error":{"message":"You've hit your usage limit. Try again at 3:45 PM."}}"#,
+    ]);
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    let signal = outcome
+        .rate_limit
+        .expect("the usage-limit copy is the signal");
+    assert_eq!(signal.reset_unix, None);
+    assert!(signal.detail.contains("usage limit"));
+
+    // A retry run exhausted by 429s classifies too.
+    let (_, outcome) = parse_lines(&[
+        r#"{"type":"turn.started"}"#,
+        r#"{"type":"error","message":"exceeded retry limit, last status: 429 Too Many Requests, request id: req_1"}"#,
+    ]);
+    assert!(outcome.rate_limit.is_some());
+
+    // Retry exhaustion on any other status stays engine-death material,
+    // even when a request id happens to contain 429.
+    let (_, outcome) = parse_lines(&[
+        r#"{"type":"turn.started"}"#,
+        r#"{"type":"error","message":"exceeded retry limit, last status: 500 Internal Server Error, request id: req_429abc"}"#,
+    ]);
+    assert_eq!(outcome.rate_limit, None);
+}
+
+#[test]
 fn reasoning_items_surface_as_agent_reasoning() {
     let mut parser = CodexParser::default();
     let events = parser.feed_line(
@@ -2285,6 +2317,93 @@ fn benign_app_server_chatter_is_silent_and_unknown_shapes_degrade() {
     );
     let plain = parser.feed_line("not json");
     assert!(matches!(&plain[..], [Event::Log(_)]));
+}
+
+#[test]
+fn a_reached_rate_limit_snapshot_flags_the_turn_with_its_reset() {
+    let mut parser = started_drive();
+    let events = parser.feed_line(
+        r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","limitName":null,"primary":{"usedPercent":100,"windowDurationMins":300,"resetsAt":1786100000},"secondary":{"usedPercent":41,"windowDurationMins":10080,"resetsAt":1785600105},"credits":{"hasCredits":false,"unlimited":false,"balance":"0"},"individualLimit":null,"planType":"plus","rateLimitReachedType":"rate_limit_reached"},"rateLimitsByLimitId":{}}}"#,
+    );
+    assert!(
+        matches!(&events[..], [Event::Log(l)] if l.level == "warn"),
+        "a reached limit logs a warning, got {events:?}"
+    );
+    // The signal survives a failure whose message says nothing about
+    // limits, so the death routes to the rate-limit policy.
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"failed","error":{"message":"stream disconnected before completion: connection reset"}}}}"#,
+    );
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    let signal = outcome.rate_limit.expect("a reached limit is the signal");
+    assert_eq!(
+        signal.reset_unix,
+        Some(1_786_100_000),
+        "the exhausted window's reset wins over an earlier non-exhausted one"
+    );
+    assert!(signal.detail.contains("rate_limit_reached"));
+    assert!(signal.detail.contains("primary 100% used"));
+}
+
+#[test]
+fn a_routine_rate_limit_snapshot_stays_silent() {
+    let mut parser = started_drive();
+    let events = parser.feed_line(
+        r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","limitName":null,"primary":{"usedPercent":12,"windowDurationMins":300,"resetsAt":1785600105},"secondary":null,"credits":{"hasCredits":true,"unlimited":false,"balance":"0"},"individualLimit":null,"planType":"plus","rateLimitReachedType":null},"rateLimitsByLimitId":{}}}"#,
+    );
+    assert_eq!(events, Vec::new(), "a usage update is not a limit");
+    assert_eq!(Box::new(parser).finish().rate_limit, None);
+}
+
+#[test]
+fn a_spend_control_snapshot_flags_the_turn_with_the_individual_limit_reset() {
+    let mut parser = started_drive();
+    let events = parser.feed_line(
+        r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","limitName":"codex","primary":{"usedPercent":55,"windowDurationMins":300,"resetsAt":1785600105},"secondary":null,"credits":null,"individualLimit":{"limit":"20.00","used":"20.00","remainingPercent":0,"resetsAt":1785700000},"spendControlReached":true,"planType":"team","rateLimitReachedType":null},"rateLimitsByLimitId":{}}}"#,
+    );
+    assert!(matches!(&events[..], [Event::Log(l)] if l.level == "warn"));
+    let signal = Box::new(parser).finish().rate_limit.unwrap();
+    assert!(signal.detail.contains("spend control reached"));
+    assert_eq!(
+        signal.reset_unix,
+        Some(1_785_700_000),
+        "the spend-control limit's own reset wins over the rate-limit windows"
+    );
+}
+
+#[test]
+fn a_typed_usage_limit_error_flags_a_watched_turn() {
+    let mut parser = started_drive();
+    let events = parser.feed_line(
+        r#"{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"failed","error":{"message":"Some copy the classifier has never seen.","codexErrorInfo":"usageLimitExceeded"}}}}"#,
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Log(l) if l.level == "error"))
+    );
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    let signal = outcome
+        .rate_limit
+        .expect("the typed classification is the signal");
+    assert_eq!(signal.detail, "Some copy the classifier has never seen.");
+}
+
+#[test]
+fn a_transient_usage_limit_error_notification_flags_without_ending_the_turn() {
+    let mut parser = started_drive();
+    parser.feed_line(
+        r#"{"method":"error","params":{"error":{"message":"You've hit your usage limit. Try again at 3:45 PM.","codexErrorInfo":"usageLimitExceeded"},"willRetry":true,"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    assert!(!parser.turn_over(), "a retried error does not end the turn");
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, None);
+    let signal = outcome
+        .rate_limit
+        .expect("the flag arms the rate-limit policy for a later death");
+    assert!(signal.detail.contains("usage limit"));
 }
 
 #[test]
