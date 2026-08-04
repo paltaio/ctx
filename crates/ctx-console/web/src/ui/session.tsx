@@ -12,7 +12,7 @@ import {
   showAccounts,
   startLogin,
 } from "../actions";
-import { ENGINE_IDS, asEngineId } from "../engines";
+import { ENGINE_IDS, asEngineId, envOnly } from "../engines";
 import { fmtCost, fmtTokens } from "../format";
 import type { AgentInfo, AppState, Item, Timeline } from "../store";
 import { agentItems, getState, patch, withForkMarks, workflowRuns } from "../store";
@@ -661,9 +661,11 @@ export function SessionScreen({ s }: { s: AppState }) {
   };
   const authed = engine ? s.profiles[engine].filter((p) => p.status === "authenticated") : [];
   const expired = engine ? s.profiles[engine].filter((p) => p.status === "expired") : [];
-  // an env-kind account has no sign-in flow to restart
+  // an env-kind account has no sign-in flow to restart; on an env-only
+  // engine every account is env-kind, whatever the profile listing
+  // managed to merge in
   const currentIsEnv = engine
-    ? s.profiles[engine].find((p) => p.name === current)?.kind === "env"
+    ? s.profiles[engine].find((p) => p.name === current)?.kind === "env" || envOnly(engine)
     : false;
   const egress = s.sessionEgress[sid];
   // the create-time snapshot from the persisted session.kit event; the
@@ -719,7 +721,7 @@ export function SessionScreen({ s }: { s: AppState }) {
                   Re-auth
                 </button>
               )}
-              {current && (
+              {current && !currentIsEnv && (
                 <QuotaChip engine={engine} profile={current} wsUp={s.wsStatus === "open"} />
               )}
             </>

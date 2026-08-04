@@ -70,7 +70,7 @@ const ENGINE_META: Record<EngineId, EngineMeta> = {
   },
   opencode: {
     loginMethod: "env",
-    defaultModel: "",
+    defaultModel: "openrouter/openai/gpt-4.1-nano",
     authEnvKeys: ["OPENROUTER_API_KEY"],
     // `engine.usage` is unsupported, so no chip ever has windows to show
     quotaWindows: () => [],
