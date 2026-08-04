@@ -1,10 +1,13 @@
-//! Live shadow-home test against the local daemon, ignored by default:
-//! a real claude turn runs in a sandbox wired with the production
-//! profile and session mounts, and its transcript lands in session-owned
-//! state on the host by traveling through the profile's shadow symlinks.
+//! Live shadow-home tests against the local daemon, ignored by default:
+//! a real engine turn runs in a sandbox wired with the production
+//! profile and session mounts, and its state lands session-owned on the
+//! host by traveling through the profile's shadow symlinks - the claude
+//! transcript through `projects`, the codex rollout and sqlite state
+//! through the full `CODEX_HOME` shadow set.
 //!
-//! Run explicitly (needs a logged-in host claude and the sandbox image
-//! build context):
+//! Run explicitly (needs a logged-in host claude, a logged-in host
+//! codex - `CODEX_HOME` is honored - and the sandbox image build
+//! context):
 //! `cargo test -p ctx --test shadow_live -- --ignored --test-threads 1`
 //!
 //! The test builds only the dedicated `ctx-sandbox-test:latest` tag,
@@ -21,11 +24,12 @@
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ctx::engine::ExecSpec;
-use ctx::engine::uuid_v4;
+use ctx::engine::codex::CodexEngine;
+use ctx::engine::{Engine, ExecSpec, ProfileAuth, TurnEnd, TurnSpec, uuid_v4};
+use ctx::profiles::{ShadowKind, shadow_entries};
 
 #[path = "common/credentials.rs"]
 mod common_credentials;
@@ -34,10 +38,7 @@ mod common_exec;
 #[path = "common/image.rs"]
 mod common_image;
 #[path = "common/live.rs"]
-#[expect(
-    dead_code,
-    reason = "this binary uses only the scaffold's session runner"
-)]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_live;
 #[path = "common/sandbox.rs"]
 #[expect(dead_code, reason = "this binary uses only the sid helper")]
@@ -45,7 +46,7 @@ mod common_sandbox;
 #[path = "common/shim.rs"]
 mod common_shim;
 use common_exec::run;
-use common_live::{LiveEngine, with_live_session};
+use common_live::{LiveEngine, run_turn, with_live_session};
 use common_shim::BRIDGE_PROXY_URL;
 
 const PROMPT: &str = "Reply with exactly: ok";
@@ -150,6 +151,184 @@ async fn a_claude_turn_writes_its_transcript_through_the_shadow_home() {
         assert_transcript_landed(live.state.path(), &live.sid, &session_id, &live.profile_dir);
 
         let after = fs::metadata(&credentials).unwrap();
+        let untouched = after.ino() == seeded.ino()
+            && (after.mtime(), after.mtime_nsec()) == (seeded.mtime(), seeded.mtime_nsec());
+        eprintln!(
+            "credentials inode {} -> {}, mtime {}.{:09} -> {}.{:09}: {}",
+            seeded.ino(),
+            after.ino(),
+            seeded.mtime(),
+            seeded.mtime_nsec(),
+            after.mtime(),
+            after.mtime_nsec(),
+            if untouched { "untouched" } else { "rewritten" }
+        );
+    })
+    .await;
+}
+
+fn codex_turn_spec(prompt: &str) -> TurnSpec {
+    TurnSpec {
+        engine_session: None,
+        prompt: prompt.to_owned(),
+        model: LiveEngine::codex().model.to_owned(),
+        effort: Some("low".to_owned()),
+        max_turns: None,
+        max_budget_usd: None,
+        tool_timeout_s: 120,
+        prologue: None,
+        system_prompt_extra: None,
+        tools: None,
+        settings: None,
+        kit: None,
+        watched: false,
+    }
+}
+
+/// Authors the adapter's session-owned files into the session's
+/// engine-state dir, as the session manager does before the first turn,
+/// so codex reads its pinned config through the profile's shadow
+/// symlinks.
+fn author_codex_session_files(state: &Path, sid: &str, engine: &CodexEngine) {
+    let dir = state.join("sessions").join(sid).join("engine/codex");
+    for file in engine.session_files(None, None, &ProfileAuth::default()) {
+        fs::write(dir.join(&file.name), file.content).unwrap();
+    }
+}
+
+/// The `rollout-*.jsonl` transcripts under a directory tree.
+fn rollout_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(rollout_files(&path));
+        } else if path.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy();
+            name.starts_with("rollout-") && name.ends_with(".jsonl")
+        }) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// Asserts every codex shadow entry still resolves through the
+/// profile's symlink into the session engine dir, with the session-side
+/// target matching the entry's kind.
+fn assert_codex_shadow_resolves(state: &Path, sid: &str, profile_dir: &Path) {
+    let engine_dir = state.join("sessions").join(sid).join("engine/codex");
+    for entry in shadow_entries("codex") {
+        let link = profile_dir.join(entry.name);
+        let meta = fs::symlink_metadata(&link).unwrap();
+        assert!(
+            meta.file_type().is_symlink(),
+            "the profile's {} entry should still be a symlink",
+            entry.name
+        );
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            Path::new("/ctx/engine/codex").join(entry.name),
+            "the {} symlink should target the session engine mount",
+            entry.name
+        );
+        let target = engine_dir.join(entry.name);
+        match entry.kind {
+            ShadowKind::Dir => assert!(
+                target.is_dir(),
+                "{} should be a session-side directory",
+                entry.name
+            ),
+            ShadowKind::File => assert!(
+                target.is_file(),
+                "{} should be a session-side file",
+                entry.name
+            ),
+        }
+    }
+}
+
+/// Session-state files (rollouts, sqlite databases) reachable under a
+/// directory without following symlinks.
+fn real_session_state(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).unwrap();
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            found.extend(real_session_state(&path));
+        } else if path.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy();
+            name.starts_with("rollout-") || name.ends_with(".sqlite")
+        }) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon and codex credentials"]
+async fn a_codex_turn_writes_its_state_through_the_shadow_home() {
+    with_live_session(&LiveEngine::codex(), PROMPT, async |live| {
+        let auth = live.profile_dir.join("auth.json");
+        let seeded = fs::metadata(&auth).unwrap();
+        let engine = CodexEngine::new();
+        author_codex_session_files(live.state.path(), &live.sid, &engine);
+
+        let (_, outcome) = run_turn(
+            &live.driver,
+            &live.sandbox,
+            &engine,
+            &codex_turn_spec(PROMPT),
+        )
+        .await;
+        assert_eq!(outcome.end, Some(TurnEnd::Completed), "the turn succeeds");
+
+        assert_codex_shadow_resolves(live.state.path(), &live.sid, &live.profile_dir);
+
+        let engine_dir = live
+            .state
+            .path()
+            .join("sessions")
+            .join(&live.sid)
+            .join("engine/codex");
+        let rollouts = rollout_files(&engine_dir.join("sessions"));
+        assert!(
+            !rollouts.is_empty(),
+            "a rollout should land under the session-side sessions dir"
+        );
+        eprintln!("rollout landed: {}", rollouts[0].display());
+
+        let sqlite_sizes: Vec<(&str, u64)> = shadow_entries("codex")
+            .iter()
+            .filter(|e| e.name.ends_with(".sqlite"))
+            .map(|e| (e.name, fs::metadata(engine_dir.join(e.name)).unwrap().len()))
+            .collect();
+        assert!(
+            sqlite_sizes.iter().any(|(_, size)| *size > 0),
+            "the turn should write sqlite state through the shadow symlinks; \
+             databases the turn does not touch stay at their pre-created 0 \
+             bytes: {sqlite_sizes:?}"
+        );
+        eprintln!("session-side sqlite sizes: {sqlite_sizes:?}");
+
+        let leaked = real_session_state(&live.profile_dir);
+        assert!(
+            leaked.is_empty(),
+            "the profile mount should carry no session state: {leaked:?}"
+        );
+
+        let after = fs::metadata(&auth).unwrap();
         let untouched = after.ino() == seeded.ino()
             && (after.mtime(), after.mtime_nsec()) == (seeded.mtime(), seeded.mtime_nsec());
         eprintln!(

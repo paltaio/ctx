@@ -1,11 +1,14 @@
 //! Live prologue smoke against the local daemon, ignored by default: a
-//! manager-owned claude session runs its turns inside the sandbox, and
-//! the prologue is the agent's only source of helper syntax - it asks a
+//! manager-owned session runs its turns inside the sandbox, and the
+//! prologue is the agent's only source of helper syntax - it asks a
 //! question through `ctx ask`, receives the answer inside the blocking
-//! window, and submits a schema-validated `ctx result`.
+//! window, and submits a schema-validated `ctx result`. One test per
+//! engine delivery channel: claude rides `--append-system-prompt`,
+//! codex the session-authored `AGENTS.md` under `CODEX_HOME`.
 //!
-//! Run explicitly (needs a logged-in host claude and the sandbox image
-//! build context):
+//! Run explicitly (needs a logged-in host claude, a logged-in host
+//! codex - `CODEX_HOME` is honored - and the sandbox image build
+//! context):
 //! `cargo test -p ctx --test prologue_live -- --ignored --test-threads 1`
 //!
 //! The test builds only the dedicated `ctx-sandbox-test:latest` tag,
@@ -26,6 +29,7 @@ use std::time::Duration;
 
 use ctx::egress::proxy::EgressProxy;
 use ctx::engine::claude::ClaudeEngine;
+use ctx::engine::codex::CodexEngine;
 use ctx::harness::{HarnessConfig, HarnessServer};
 use ctx::sandbox::{DockerDriver, SandboxDriver, SandboxId};
 use ctx::server::EventHub;
@@ -97,9 +101,9 @@ struct LiveRig {
     runner_tx: watch::Sender<Option<Arc<dyn ProcessRunner>>>,
 }
 
-async fn wire() -> LiveRig {
+async fn wire(engine: &LiveEngine) -> LiveRig {
     build_test_image().await;
-    let (state, _profile_dir) = seed_state(&LiveEngine::claude()).await;
+    let (state, _profile_dir) = seed_state(engine).await;
 
     let store = Arc::new(FsStore::open(state.path()).unwrap());
     let (runner_tx, runner_rx) = watch::channel(None::<Arc<dyn ProcessRunner>>);
@@ -109,7 +113,10 @@ async fn wire() -> LiveRig {
         Arc::new(LateRunner { rx: runner_rx }),
         ManagerConfig::default(),
     ));
-    manager.register_engine(Arc::new(ClaudeEngine::new()));
+    match engine.id {
+        "claude" => manager.register_engine(Arc::new(ClaudeEngine::new())),
+        _ => manager.register_engine(Arc::new(CodexEngine::new())),
+    }
     let harness = Arc::new(HarnessServer::new(
         Arc::clone(&manager),
         Arc::clone(&store) as Arc<dyn Store>,
@@ -129,24 +136,26 @@ async fn wire() -> LiveRig {
 impl LiveRig {
     /// Serves the session's sockets and creates its sandbox, returning
     /// the sandbox id.
-    async fn attach_sandbox(&self, sid: &str, profile_map: &BTreeMap<String, String>) -> SandboxId {
-        let engine = LiveEngine::claude();
+    async fn attach_sandbox(
+        &self,
+        engine: &LiveEngine,
+        sid: &str,
+        profile_map: &BTreeMap<String, String>,
+    ) -> SandboxId {
         let run_dir = self.store.run_dir(sid).unwrap();
-        serve_proxy(&engine, &self.proxy, sid, &run_dir).await;
+        serve_proxy(engine, &self.proxy, sid, &run_dir).await;
         self.harness.serve_session(sid).await.unwrap();
-        create_sandbox(&engine, &self.driver, self.state.path(), sid, profile_map).await
+        create_sandbox(engine, &self.driver, self.state.path(), sid, profile_map).await
     }
 }
 
-#[tokio::test]
-#[ignore = "requires the local docker daemon and claude credentials"]
-async fn the_prologue_alone_drives_ask_and_result_through_the_sandbox() {
+async fn prologue_drives_ask_and_result(engine: LiveEngine) {
     assert!(
         !PROMPT.contains("ctx"),
         "the prompt states the task; the helper syntax comes from the prologue"
     );
-    let profile_map = BTreeMap::from([("claude".to_owned(), "default".to_owned())]);
-    let rig = wire().await;
+    let profile_map = BTreeMap::from([(engine.id.to_owned(), "default".to_owned())]);
+    let rig = wire(&engine).await;
     let LiveRig {
         store,
         manager,
@@ -159,9 +168,9 @@ async fn the_prologue_alone_drives_ask_and_result_through_the_sandbox() {
 
     let sid = manager
         .create_session(SessionCreate {
-            engine: "claude".to_owned(),
-            model: Some("haiku".to_owned()),
-            effort: None,
+            engine: engine.id.to_owned(),
+            model: Some(engine.model.to_owned()),
+            effort: (engine.id == "codex").then(|| "low".to_owned()),
             prompt: PROMPT.to_owned(),
             profiles: profile_map.clone(),
             env: BTreeMap::new(),
@@ -179,7 +188,7 @@ async fn the_prologue_alone_drives_ask_and_result_through_the_sandbox() {
         })
         .await
         .unwrap();
-    let sandbox = rig.attach_sandbox(&sid, &profile_map).await;
+    let sandbox = rig.attach_sandbox(&engine, &sid, &profile_map).await;
 
     let result = AssertUnwindSafe(async {
         let (code, _, _) = run(driver, &sandbox, &bridge_wait_exec()).await;
@@ -239,4 +248,16 @@ async fn the_prologue_alone_drives_ask_and_result_through_the_sandbox() {
         std::panic::resume_unwind(panic);
     }
     destroyed.expect("the sandbox should be destroyed");
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon and claude credentials"]
+async fn the_prologue_alone_drives_ask_and_result_through_the_sandbox() {
+    prologue_drives_ask_and_result(LiveEngine::claude()).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon and codex credentials"]
+async fn the_codex_prologue_alone_drives_ask_and_result_through_the_sandbox() {
+    prologue_drives_ask_and_result(LiveEngine::codex()).await;
 }

@@ -1,15 +1,19 @@
-//! Live model-rebind test, ignored by default: a claude session runs its
+//! Live model-rebind tests, ignored by default: a session runs its
 //! first turn on one model, a `session.send` carrying a second model
 //! rebinds the agent, and the resumed turn runs on the new model while
-//! continuing the same conversation.
+//! continuing the same conversation. Each engine's own record proves
+//! the switch: the verbatim claude stream names the model per turn, the
+//! codex rollout records one `turn_context` per turn.
 //!
-//! Run explicitly (needs a logged-in host claude and the sandbox image
-//! build context):
+//! Run explicitly (needs a logged-in host claude, a logged-in host
+//! codex - `CODEX_HOME` is honored - and the sandbox image build
+//! context):
 //! `cargo test -p ctx --test model_change_live -- --ignored --test-threads 1`
 //!
-//! The test builds only the dedicated `ctx-sandbox-test:latest` tag and
-//! destroys its sandbox even when an assertion fails. Credentials are
-//! copied as opaque bytes; their contents are never read or printed.
+//! The tests build only the dedicated `ctx-sandbox-test:latest` tag and
+//! destroy their sandboxes even when an assertion fails. Credentials
+//! are copied as opaque bytes; their contents are never read or
+//! printed.
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 #![expect(
@@ -20,12 +24,15 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::panic::AssertUnwindSafe;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ctx::config::{Config, SandboxConfig};
-use ctx::store::FsStore;
+use ctx::store::{FsStore, Store};
+use ctx::wire::Event;
 use ctx::{Ctx, SessionSpec};
 use futures_util::FutureExt;
+use serde_json::Value;
 
 #[path = "common/credentials.rs"]
 mod common_credentials;
@@ -51,7 +58,7 @@ use common_events::completions;
 use common_image::TEST_TAG;
 use common_live::{LiveEngine, build_test_image, seed_state, wait_until};
 
-/// How long one turn may take; each is at most a couple of haiku turns.
+/// How long one turn may take; each is a single cheap-model turn.
 const STAGE_WAIT: Duration = Duration::from_mins(5);
 
 const MARKER_PROMPT: &str = "Use your Write tool to create the file /workspace/marker.txt \
@@ -122,6 +129,198 @@ async fn a_send_with_a_model_resumes_the_conversation_on_the_new_model() {
              conversation continued across the model switch"
         );
         eprintln!("live model-change ok: turn 1 haiku, turn 2 sonnet, conversation continuous");
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+}
+
+const CODEX_FIRST_MODEL: &str = "gpt-5.6-luna";
+const CODEX_SECOND_MODEL: &str = "gpt-5.4-mini";
+
+const CODEX_CODEWORD: &str = "quartz-harbor-7";
+
+const CODEX_FACT_PROMPT: &str = "Remember this codeword for later in this session: \
+    quartz-harbor-7\nDo not run any tools. Reply with exactly: noted";
+
+const CODEX_RECALL_PROMPT: &str = "What is the codeword from earlier in this session? Do not \
+    run any tools. Reply with just the codeword.";
+
+/// The (model, effort) payloads of the `agent.model` rebind events, in
+/// order.
+fn model_rebinds(events: &[Event]) -> Vec<(String, Option<String>)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::AgentModel(m) => Some((m.model.clone(), m.effort.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The latest completion's `session.result` text.
+fn last_result_text(events: &[Event]) -> String {
+    events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::SessionResult(r) => Some(r.text.clone()),
+            _ => None,
+        })
+        .expect("a completed session leaves a session.result")
+}
+
+/// The root agent's stored native session id for an engine, straight
+/// from the persisted meta projection.
+fn root_engine_session(store: &FsStore, sid: &str, engine: &str) -> String {
+    let meta = store.read_meta(sid).unwrap();
+    meta.agents["a1"]
+        .engine_sessions
+        .get(engine)
+        .expect("the agent table holds the engine's stored session")
+        .clone()
+}
+
+/// The `.jsonl` files under a directory tree whose file name carries
+/// the needle.
+fn collect_jsonl(dir: &Path, needle: &str, into: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_jsonl(&path, needle, into);
+        } else if path.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy();
+            name.contains(needle) && name.ends_with(".jsonl")
+        }) {
+            into.push(path);
+        }
+    }
+}
+
+/// The engine's own on-host record of one native session - here the
+/// codex rollout named by the native id under
+/// `sessions/<sid>/engine/<engine>/` - which carries a `turn_context`
+/// line naming the model each turn ran on. Rollout file names carry
+/// their start timestamp, so the sorted paths concatenate in
+/// chronological order.
+fn native_record(state: &Path, sid: &str, engine: &str, native_id: &str) -> String {
+    let root = state.join("sessions").join(sid).join("engine").join(engine);
+    let mut paths = Vec::new();
+    collect_jsonl(&root, native_id, &mut paths);
+    assert!(
+        !paths.is_empty(),
+        "no native record for {native_id} under {}",
+        root.display()
+    );
+    paths.sort();
+    paths
+        .iter()
+        .map(|path| fs::read_to_string(path).unwrap())
+        .collect()
+}
+
+/// The model slugs of a rollout's `turn_context` lines, in order:
+/// codex's own record of the model each turn ran on.
+fn rollout_turn_models(rollout: &str) -> Vec<String> {
+    rollout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|v| v.get("type").and_then(Value::as_str) == Some("turn_context"))
+        .map(|v| {
+            v["payload"]["model"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect()
+}
+
+/// The rebind rides the follow-up send: one `agent.model` fires with
+/// the new model, the resumed turn rides the stored thread, and the
+/// rollout's `turn_context` lines record turn 1 on the first model and
+/// the resumed turn on the second, the recalled codeword proving the
+/// same conversation continued across the switch.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and codex credentials"]
+async fn a_send_with_a_model_resumes_the_codex_thread_on_the_new_model() {
+    build_test_image().await;
+    let engine = LiveEngine::codex();
+    let (state, _profile_dir) = seed_state(&engine).await;
+    let config = Config {
+        state_dir: state.path().to_owned(),
+        sandbox: SandboxConfig {
+            image: TEST_TAG.to_owned(),
+            ..SandboxConfig::default()
+        },
+        ..Config::default()
+    };
+    let ctx = Ctx::builder().config(config).build().await.unwrap();
+    let sess = ctx
+        .create_session(SessionSpec {
+            engine: "codex".to_owned(),
+            model: Some(CODEX_FIRST_MODEL.to_owned()),
+            effort: Some("low".to_owned()),
+            prompt: CODEX_FACT_PROMPT.to_owned(),
+            profiles: BTreeMap::from([("codex".to_owned(), "default".to_owned())]),
+            ..SessionSpec::default()
+        })
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("live codex model-change session {sid} created");
+
+    let reads = FsStore::open(state.path()).unwrap();
+    let outcome = AssertUnwindSafe(async {
+        // Turn 1 completes on the first model, leaving the root idle
+        // and reopenable.
+        wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
+        let thread = root_engine_session(&reads, &sid, "codex");
+        eprintln!("turn 1 done on {CODEX_FIRST_MODEL}, stored thread {thread}");
+
+        // The rebind rides the follow-up send: reopen the root on the
+        // second model.
+        sess.send_with_model(CODEX_RECALL_PROMPT, CODEX_SECOND_MODEL, Some("low"))
+            .await
+            .unwrap();
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 2).await;
+
+        assert_eq!(
+            model_rebinds(&events),
+            vec![(CODEX_SECOND_MODEL.to_owned(), Some("low".to_owned()))],
+            "one agent.model per accepted rebind, carrying the new model"
+        );
+
+        // The resumed turn rode the stored thread, and codex's own
+        // rollout records the model each turn actually ran on.
+        assert_eq!(
+            root_engine_session(&reads, &sid, "codex"),
+            thread,
+            "the model rebind resumes the stored thread"
+        );
+        let rollout = native_record(state.path(), &sid, "codex", &thread);
+        let models = rollout_turn_models(&rollout);
+        assert_eq!(
+            models,
+            vec![CODEX_FIRST_MODEL.to_owned(), CODEX_SECOND_MODEL.to_owned()],
+            "the rollout runs turn 1 on the first model and the resumed \
+             turn on the second"
+        );
+
+        // The resumed turn completed on the same conversation.
+        let answer = last_result_text(&events);
+        assert!(
+            answer.contains(CODEX_CODEWORD),
+            "the resumed thread recalls the codeword: {answer:?}"
+        );
+        eprintln!("live codex model-change ok: turn models {models:?}, answer {answer:?}");
     })
     .catch_unwind()
     .await;
