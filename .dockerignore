@@ -1,0 +1,4 @@
+# The keel monorepo Dockerfile consumes only .git from this context;
+# nothing else here (including target/) is a build input.
+*
+!.git
