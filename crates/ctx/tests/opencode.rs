@@ -10,8 +10,8 @@ use std::path::Path;
 
 use ctx::config::EngineSettingsConfig;
 use ctx::engine::{
-    AccountInfo, AuthStatus, Engine, EngineError, ExecSpec, LoginCtx, LoginInputs, LoginSink,
-    ProfileAuth, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
+    AccountInfo, AuthStatus, Engine, EngineError, ExecSpec, ForkPrefix, LoginCtx, LoginInputs,
+    LoginSink, ProfileAuth, SteerAdvert, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
 };
 use ctx::kits::{KitManifest, ResolvedKit};
 use ctx::profiles::ProfileKind;
@@ -557,6 +557,39 @@ fn window_and_cap_surfaces_attest_none() {
 #[test]
 fn the_adapter_declares_cost_reporting() {
     assert!(OpencodeEngine::new().reports_cost());
+}
+
+#[test]
+fn the_advert_carries_no_steer_channel_on_either_kind() {
+    let engine = OpencodeEngine::new();
+    assert_eq!(engine.steer_advert(), SteerAdvert::default());
+    assert_eq!(engine.turn_steer(&spec(None)), SteerAdvert::default());
+}
+
+#[test]
+fn the_adapter_declares_no_tool_surface() {
+    assert!(OpencodeEngine::new().tool_surface().is_none());
+}
+
+#[test]
+fn kit_skills_have_no_native_dir() {
+    assert_eq!(OpencodeEngine::new().kit_skills_dir("tools"), None);
+}
+
+#[test]
+fn native_forks_are_unsupported() {
+    let engine = OpencodeEngine::new();
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(engine.fork_transcript(dir.path(), "ses_abc"), None);
+    let prefix = ForkPrefix {
+        native_id: "ses_abc".to_owned(),
+        path: Path::new("ses_abc.json").to_path_buf(),
+        bytes: b"{}\n".to_vec(),
+    };
+    let Err(EngineError::Unsupported { op }) = engine.plant_fork(&prefix, dir.path()) else {
+        panic!("expected unsupported fork planting");
+    };
+    assert_eq!(op, "fork planting");
 }
 
 #[test]
