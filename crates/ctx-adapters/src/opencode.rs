@@ -21,8 +21,8 @@ use serde_json::{Map, Value, json};
 
 use ctx_engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx,
-    LoginFlow, ModelInfo, Profile, ProfileAuth, Sandbox, SessionFile, TurnEnd, TurnOutcome,
-    TurnParser, TurnSpec, TurnUsage, UsageInfo, degraded, proxy_env, unsupported,
+    LoginFlow, ModelInfo, Profile, ProfileAuth, RateLimitSignal, Sandbox, SessionFile, TurnEnd,
+    TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo, degraded, proxy_env, unsupported,
 };
 use ctx_image::config::EngineSettingsConfig;
 use ctx_wire::kits::ResolvedKit;
@@ -319,14 +319,28 @@ fn effective_prompt(t: &TurnSpec) -> String {
 /// stop whatever its `reason` - the permission stall included, its
 /// denial already on the wire as the tool's error - a final `error`
 /// is a failure, and anything else leaves the end unclassified for
-/// the interrupt and engine-death machinery.
+/// the interrupt and engine-death machinery. An `APIError` with
+/// `statusCode` 429 also flags the rate-limit signal, reset instant
+/// absent - the typed event carries none. A resume against an id the
+/// engine store lacks fails pre-network with zero stdout and one
+/// stderr line, `Error: Session not found` once ANSI-stripped; the
+/// lost-session flag lands only when that line arrives on a stream
+/// with no owned stdout events.
 #[derive(Debug, Default)]
 pub struct OpencodeParser {
     outcome: TurnOutcome,
     usage: UsageSum,
     /// The occupancy snapshot `settle` harvests.
     occupancy: Option<u64>,
+    /// Whether stderr carried the failed-resume not-found line;
+    /// `finish` folds it into `lost_session` only when no owned
+    /// stdout event ever arrived.
+    not_found_stderr: bool,
 }
+
+/// The failed-resume stderr line, ANSI-stripped: an unknown
+/// `--session` id exits 1 with this as the whole of both streams.
+const LOST_SESSION_STDERR: &str = "Error: Session not found";
 
 /// Element-wise sums over the turn's owned `step_finish` events, the
 /// only carriers of `tokens` and `cost`. Per-step values are
@@ -420,6 +434,9 @@ impl TurnParser for OpencodeParser {
         if line.is_empty() {
             return Vec::new();
         }
+        if line == LOST_SESSION_STDERR {
+            self.not_found_stderr = true;
+        }
         vec![Event::Log(Log {
             level: "warn".to_owned(),
             message: format!("opencode stderr: {line}"),
@@ -435,7 +452,12 @@ impl TurnParser for OpencodeParser {
     }
 
     fn finish(self: Box<Self>) -> TurnOutcome {
-        self.outcome
+        let mut outcome = self.outcome;
+        // A failed resume writes the not-found line and nothing to
+        // stdout; the same text on a stream that produced owned
+        // events never counts.
+        outcome.lost_session = self.not_found_stderr && outcome.engine_session.is_none();
+        outcome
     }
 }
 
@@ -471,7 +493,11 @@ impl OpencodeParser {
     /// Ends the turn failed on an engine-reported `error` event and
     /// logs its name, message, and machine-readable fields. The
     /// provider-verbatim `responseHeaders`/`responseBody` blobs never
-    /// reach the typed event; the raw log keeps the line.
+    /// reach the typed event; the raw log keeps the line. An
+    /// `APIError` with `statusCode` 429 also flags the turn for the
+    /// rate-limit policy - status 429 alone, never 5xx or
+    /// `isRetryable` - with no reset instant, the event carrying
+    /// none.
     fn fail(&mut self, error: Option<&Value>) -> Vec<Event> {
         self.outcome.end = Some(TurnEnd::Failed);
         let name = error
@@ -498,6 +524,12 @@ impl OpencodeParser {
         }
         if !detail.is_empty() {
             let _ = write!(message, " ({})", detail.join(", "));
+        }
+        if name == "APIError" && field("statusCode").and_then(Value::as_u64) == Some(429) {
+            self.outcome.rate_limit = Some(RateLimitSignal {
+                reset_unix: None,
+                detail: message.clone(),
+            });
         }
         vec![Event::Log(Log {
             level: "error".to_owned(),

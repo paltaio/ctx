@@ -542,6 +542,91 @@ fn a_bad_key_fails_the_turn_without_the_provider_header_blob() {
     );
     assert_eq!(outcome.end, Some(TurnEnd::Failed));
     assert_eq!(outcome.usage, None);
+    assert_eq!(outcome.rate_limit, None, "only status 429 is a rate limit");
+}
+
+#[test]
+fn a_429_error_flags_the_rate_limit_and_still_fails_the_turn() {
+    // Synthetic stream: no live 429 was ever elicited, so the line is
+    // the captured 401 envelope with rate-limit field values.
+    let (events, outcome) = parse_fixture("error-rate-limit-synthetic.jsonl");
+
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(log.level, "error");
+    assert_eq!(
+        log.message,
+        "opencode turn failed: APIError: Rate limit exceeded (status 429, retryable true)"
+    );
+
+    assert_eq!(
+        outcome.end,
+        Some(TurnEnd::Failed),
+        "the signal never reclassifies the turn"
+    );
+    let signal = outcome.rate_limit.expect("status 429 is the signal");
+    assert_eq!(
+        signal.reset_unix, None,
+        "the typed event carries no reset time"
+    );
+    assert!(signal.detail.contains("status 429"), "{}", signal.detail);
+    assert!(!outcome.lost_session);
+}
+
+#[test]
+fn a_retryable_5xx_error_is_not_a_rate_limit() {
+    let mut parser = OpencodeParser::default();
+    let line = r#"{"type":"error","timestamp":1,"sessionID":"ses_1","error":{"name":"APIError","data":{"message":"Internal server error","statusCode":500,"isRetryable":true}}}"#;
+    let _ = parser.feed_line(line);
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert_eq!(
+        outcome.rate_limit, None,
+        "neither 5xx nor isRetryable alone classifies"
+    );
+}
+
+#[test]
+fn a_failed_resume_flags_lost_session_from_stderr_alone() {
+    let stderr =
+        std::fs::read_to_string(common_turn::fixture_path("opencode", "lost-session.stderr"))
+            .unwrap();
+    let mut parser = OpencodeParser::default();
+    let mut events = Vec::new();
+    for line in stderr.lines() {
+        events.extend(parser.feed_stderr_line(line));
+    }
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert_eq!(log.message, "opencode stderr: Error: Session not found");
+
+    let outcome = Box::new(parser).finish();
+    assert!(outcome.lost_session);
+    assert_eq!(
+        outcome.engine_session, None,
+        "a failed resume writes no stdout event"
+    );
+    assert_eq!(outcome.end, None, "the exit code carries the failure");
+}
+
+#[test]
+fn the_not_found_text_never_counts_once_owned_output_exists() {
+    let owned = r#"{"type":"step_start","timestamp":1,"sessionID":"ses_1","part":{"type":"step-start","sessionID":"ses_1"}}"#;
+    let stderr = "\u{1b}[91m\u{1b}[1mError: \u{1b}[0mSession not found";
+
+    // Either ordering of the streams leaves the flag unset.
+    let mut parser = OpencodeParser::default();
+    let _ = parser.feed_line(owned);
+    let _ = parser.feed_stderr_line(stderr);
+    assert!(!Box::new(parser).finish().lost_session);
+
+    let mut parser = OpencodeParser::default();
+    let _ = parser.feed_stderr_line(stderr);
+    let _ = parser.feed_line(owned);
+    assert!(!Box::new(parser).finish().lost_session);
 }
 
 #[test]
