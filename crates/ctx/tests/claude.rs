@@ -673,15 +673,35 @@ fn deny_validation_rejects_scoped_rules_and_allowlist_names() {
 
 #[test]
 fn a_foreign_engine_settings_key_is_refused() {
-    let config = EngineSettingsConfig {
-        web_search: Some("live".to_owned()),
-        ..EngineSettingsConfig::default()
-    };
-    let err = ClaudeSettings::from_config(&config).unwrap_err();
-    assert!(
-        err.contains("not a claude settings key") && err.contains("web_search"),
-        "the foreign key is named: {err}"
-    );
+    // Each codex- and opencode-owned key, set alone.
+    for line in [
+        "web_search = \"live\"",
+        "model_reasoning_summary = \"none\"",
+        "update_plan_enabled = false",
+        "background_terminal_max_timeout = 60000",
+        "agents_enabled = false",
+        "default_subagent_model = \"gpt-5.6-luna\"",
+        "default_subagent_reasoning_effort = \"low\"",
+        "max_concurrent_threads_per_session = 4",
+        "compaction_auto = false",
+        "compaction_prune = true",
+        "compaction_tail_turns = 3",
+        "compaction_preserve_recent_tokens = 1000",
+        "compaction_reserved = 2000",
+        "subagent_depth = 2",
+        "tool_output_max_lines = 200",
+        "tool_output_max_bytes = 65536",
+        "shell = \"/bin/dash\"",
+        "snapshot = false",
+    ] {
+        let config: EngineSettingsConfig = toml::from_str(line).unwrap();
+        let key = line.split(' ').next().unwrap();
+        let err = ClaudeSettings::from_config(&config).unwrap_err();
+        assert!(
+            err.contains("not a claude settings key") && err.contains(key),
+            "the foreign key is named: {err}"
+        );
+    }
 }
 
 #[test]

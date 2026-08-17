@@ -496,6 +496,28 @@ fn foreign_and_invalid_settings_keys_are_refused() {
         "the foreign switch is named: {err}"
     );
 
+    // Each opencode-owned key, set alone.
+    for line in [
+        "compaction_auto = false",
+        "compaction_prune = true",
+        "compaction_tail_turns = 3",
+        "compaction_preserve_recent_tokens = 1000",
+        "compaction_reserved = 2000",
+        "subagent_depth = 2",
+        "tool_output_max_lines = 200",
+        "tool_output_max_bytes = 65536",
+        "shell = \"/bin/dash\"",
+        "snapshot = false",
+    ] {
+        let config: EngineSettingsConfig = toml::from_str(line).unwrap();
+        let key = line.split(' ').next().unwrap();
+        let err = CodexSettings::from_config(&config).unwrap_err();
+        assert!(
+            err.contains("not a codex settings key") && err.contains(key),
+            "the foreign key is named: {err}"
+        );
+    }
+
     let bogus = EngineSettingsConfig {
         web_search: Some("bogus".to_owned()),
         ..EngineSettingsConfig::default()

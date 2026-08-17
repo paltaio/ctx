@@ -139,15 +139,16 @@ pub struct EngineConfig {
     /// once at session creation and recorded in the session's meta.
     pub version: Option<String>,
     /// Model string to context-window size in tokens, matched exactly;
-    /// unmatched names fall back to the engine's built-in rule.
+    /// consumed by any engine whose adapter takes a configured window.
+    /// Unmatched names fall to the engine's own model-name rule when
+    /// one exists, then to `default_window`.
     pub windows: BTreeMap<String, u64>,
-    /// Context window in tokens for models that neither the `windows`
-    /// map nor the engine's model-name rule covers; codex reports its
-    /// window at runtime and ignores this key.
+    /// Context window in tokens for models the `windows` map and any
+    /// engine model-name rule both miss; ignored by engines that
+    /// report their window at runtime.
     pub default_window: Option<u64>,
     /// Engine-native settings, validated and rendered by the engine's
-    /// adapter into the native settings file its execs load; consumed
-    /// by the claude and codex adapters.
+    /// adapter into the native settings its execs load.
     pub settings: EngineSettingsConfig,
 }
 
@@ -199,6 +200,31 @@ pub struct EngineSettingsConfig {
     pub default_subagent_reasoning_effort: Option<String>,
     /// The codex `agents.max_concurrent_threads_per_session`.
     pub max_concurrent_threads_per_session: Option<u64>,
+    /// The opencode `compaction.auto` switch.
+    pub compaction_auto: Option<bool>,
+    /// The opencode `compaction.prune` switch.
+    pub compaction_prune: Option<bool>,
+    /// The opencode `compaction.tail_turns` count.
+    pub compaction_tail_turns: Option<u64>,
+    /// The opencode `compaction.preserve_recent_tokens` count.
+    pub compaction_preserve_recent_tokens: Option<u64>,
+    /// The opencode `compaction.reserved` token count.
+    pub compaction_reserved: Option<u64>,
+    /// The opencode `subagent_depth` nesting cap; `0` is legal.
+    pub subagent_depth: Option<u64>,
+    /// The opencode `tool_output.max_lines` truncation threshold;
+    /// must be greater than zero.
+    pub tool_output_max_lines: Option<u64>,
+    /// The opencode `tool_output.max_bytes` truncation threshold;
+    /// must be greater than zero.
+    pub tool_output_max_bytes: Option<u64>,
+    /// The opencode `shell` the bash tool runs under: an absolute
+    /// path or a name on `PATH`, as a non-empty string. The engine
+    /// accepts a nonexistent path and silently falls back to bash.
+    pub shell: Option<String>,
+    /// The opencode `snapshot` switch; `false` skips the data-root
+    /// snapshot repository.
+    pub snapshot: Option<bool>,
 }
 
 impl EngineSettingsConfig {
@@ -222,6 +248,16 @@ impl EngineSettingsConfig {
             default_subagent_model,
             default_subagent_reasoning_effort,
             max_concurrent_threads_per_session,
+            compaction_auto,
+            compaction_prune,
+            compaction_tail_turns,
+            compaction_preserve_recent_tokens,
+            compaction_reserved,
+            subagent_depth,
+            tool_output_max_lines,
+            tool_output_max_bytes,
+            shell,
+            snapshot,
         } = self;
         [
             ("deny", deny.is_some()),
@@ -250,6 +286,19 @@ impl EngineSettingsConfig {
                 "max_concurrent_threads_per_session",
                 max_concurrent_threads_per_session.is_some(),
             ),
+            ("compaction_auto", compaction_auto.is_some()),
+            ("compaction_prune", compaction_prune.is_some()),
+            ("compaction_tail_turns", compaction_tail_turns.is_some()),
+            (
+                "compaction_preserve_recent_tokens",
+                compaction_preserve_recent_tokens.is_some(),
+            ),
+            ("compaction_reserved", compaction_reserved.is_some()),
+            ("subagent_depth", subagent_depth.is_some()),
+            ("tool_output_max_lines", tool_output_max_lines.is_some()),
+            ("tool_output_max_bytes", tool_output_max_bytes.is_some()),
+            ("shell", shell.is_some()),
+            ("snapshot", snapshot.is_some()),
         ]
         .into_iter()
         .filter_map(|(key, set)| set.then_some(key))
@@ -545,6 +594,52 @@ mod tests {
             ]
         );
         assert_eq!(EngineSettingsConfig::default().set_keys(), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn the_opencode_engine_settings_keys_parse() {
+        let config: Config = toml::from_str(
+            r#"
+            [engines.opencode.settings]
+            compaction_auto = false
+            compaction_prune = true
+            compaction_tail_turns = 3
+            compaction_preserve_recent_tokens = 1000
+            compaction_reserved = 2000
+            subagent_depth = 0
+            tool_output_max_lines = 200
+            tool_output_max_bytes = 65536
+            shell = "/bin/dash"
+            snapshot = false
+            "#,
+        )
+        .unwrap();
+        let settings = &config.engines["opencode"].settings;
+        assert_eq!(settings.compaction_auto, Some(false));
+        assert_eq!(settings.compaction_prune, Some(true));
+        assert_eq!(settings.compaction_tail_turns, Some(3));
+        assert_eq!(settings.compaction_preserve_recent_tokens, Some(1000));
+        assert_eq!(settings.compaction_reserved, Some(2000));
+        assert_eq!(settings.subagent_depth, Some(0));
+        assert_eq!(settings.tool_output_max_lines, Some(200));
+        assert_eq!(settings.tool_output_max_bytes, Some(65_536));
+        assert_eq!(settings.shell.as_deref(), Some("/bin/dash"));
+        assert_eq!(settings.snapshot, Some(false));
+        assert_eq!(
+            settings.set_keys(),
+            [
+                "compaction_auto",
+                "compaction_prune",
+                "compaction_tail_turns",
+                "compaction_preserve_recent_tokens",
+                "compaction_reserved",
+                "subagent_depth",
+                "tool_output_max_lines",
+                "tool_output_max_bytes",
+                "shell",
+                "snapshot",
+            ]
+        );
     }
 
     #[test]

@@ -17,7 +17,7 @@ use crate::config::{Config, EgressConfig, SandboxConfig, SessionDefaults};
 use crate::egress::proxy::{EgressProxy, ProxyError};
 use crate::engine::claude::{ClaudeEngine, ClaudeSettings, USAGE_WINDOW};
 use crate::engine::codex::{CodexEngine, CodexSettings};
-use crate::engine::opencode::{self, OpencodeEngine};
+use crate::engine::opencode::{OpencodeEngine, OpencodeSettings};
 use crate::engine::{Engine, EngineError, LoginEnv, ModelInfo, UsageInfo};
 use crate::fork::{self, ForkError};
 use crate::harness::{AnswerError, HarnessConfig, HarnessError, HarnessServer};
@@ -365,26 +365,27 @@ fn build_codex(
     Ok(Arc::new(codex))
 }
 
-/// Assembles the opencode adapter from config: the window settings
-/// alone. opencode has no login flow at its pin, so no login wiring
-/// exists to build, and no settings surface, so a set settings table
-/// is refused.
+/// Assembles the opencode adapter from config: the window settings and
+/// the engine-native settings surface. opencode has no login flow at
+/// its pin, so no login wiring exists to build.
 ///
 /// # Errors
 ///
-/// Returns [`CtxError::Config`] for a set `[engines.opencode.settings]`
-/// table.
+/// Returns [`CtxError::Config`] for an invalid
+/// `[engines.opencode.settings]` entry.
 fn build_opencode(
     engine_configs: &BTreeMap<String, crate::config::EngineConfig>,
 ) -> Result<Arc<dyn Engine>, CtxError> {
     let engine_config = engine_configs.get("opencode");
-    if let Some(settings) = engine_config.map(|e| &e.settings) {
-        opencode::refuse_settings(settings).map_err(|detail| CtxError::Config { detail })?;
-    }
     let windows = engine_config.map(|e| e.windows.clone()).unwrap_or_default();
     let mut engine = OpencodeEngine::with_windows(windows);
     if let Some(window) = engine_config.and_then(|e| e.default_window) {
         engine = engine.with_default_window(window);
+    }
+    if let Some(settings) = engine_config.map(|e| &e.settings) {
+        let settings = OpencodeSettings::from_config(settings)
+            .map_err(|detail| CtxError::Config { detail })?;
+        engine = engine.with_settings(settings);
     }
     Ok(Arc::new(engine))
 }

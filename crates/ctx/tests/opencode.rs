@@ -16,7 +16,7 @@ use ctx::engine::{
 use ctx::kits::{KitManifest, ResolvedKit};
 use ctx::profiles::ProfileKind;
 use ctx::wire::Event;
-use ctx_adapters::opencode::{OpencodeEngine, OpencodeParser};
+use ctx_adapters::opencode::{OpencodeEngine, OpencodeParser, OpencodeSettings};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -58,20 +58,94 @@ fn config_of(env: &[(String, String)]) -> Value {
     serde_json::from_str(content).expect("the inline config is json")
 }
 
+/// The full `[engines.opencode.settings]` surface, every key set.
+fn full_settings() -> EngineSettingsConfig {
+    EngineSettingsConfig {
+        deny: Some(vec!["webfetch".to_owned(), "todowrite".to_owned()]),
+        disable_bundled_skills: true,
+        disable_workflows: true,
+        compaction_auto: Some(false),
+        compaction_prune: Some(true),
+        compaction_tail_turns: Some(3),
+        compaction_preserve_recent_tokens: Some(1000),
+        compaction_reserved: Some(2000),
+        subagent_depth: Some(2),
+        tool_output_max_lines: Some(200),
+        tool_output_max_bytes: Some(65_536),
+        shell: Some("/bin/dash".to_owned()),
+        snapshot: Some(false),
+        ..EngineSettingsConfig::default()
+    }
+}
+
 #[test]
-fn any_engine_settings_key_is_refused() {
-    assert_eq!(
-        ctx_adapters::opencode::refuse_settings(&EngineSettingsConfig::default()),
-        Ok(())
-    );
-    let config = EngineSettingsConfig {
-        web_search: Some("live".to_owned()),
+fn a_foreign_engine_settings_key_is_refused() {
+    // Each claude/codex-owned key, set alone.
+    for line in [
+        "disable_remote_control = true",
+        "disable_claude_ai_connectors = true",
+        "disable_artifact = true",
+        "web_search = \"live\"",
+        "model_reasoning_summary = \"none\"",
+        "update_plan_enabled = false",
+        "background_terminal_max_timeout = 60000",
+        "agents_enabled = false",
+        "default_subagent_model = \"gpt-5.6-luna\"",
+        "default_subagent_reasoning_effort = \"low\"",
+        "max_concurrent_threads_per_session = 4",
+    ] {
+        let config: EngineSettingsConfig = toml::from_str(line).unwrap();
+        let key = line.split(' ').next().unwrap();
+        let err = OpencodeSettings::from_config(&config).unwrap_err();
+        assert!(
+            err.contains("not an opencode settings key") && err.contains(key),
+            "the foreign key is named: {err}"
+        );
+    }
+}
+
+#[test]
+fn settings_validation_rejects_wildcards_zeroes_and_empty_values() {
+    let deny = |entries: &[&str]| EngineSettingsConfig {
+        deny: Some(entries.iter().map(|e| (*e).to_owned()).collect()),
         ..EngineSettingsConfig::default()
     };
-    let err = ctx_adapters::opencode::refuse_settings(&config).unwrap_err();
-    assert!(
-        err.contains("not an opencode settings key") && err.contains("web_search"),
-        "the set key is named: {err}"
+    for entry in ["*", "web*", "*fetch"] {
+        let err = OpencodeSettings::from_config(&deny(&[entry])).unwrap_err();
+        assert!(
+            err.contains("wildcard") && err.contains(entry),
+            "{entry:?} rejects as a wildcard: {err}"
+        );
+    }
+    for entry in ["", "web fetch", "1tool", "bash(rm)"] {
+        let err = OpencodeSettings::from_config(&deny(&[entry])).unwrap_err();
+        assert!(
+            err.contains("not a bare tool name") && err.contains(&format!("{entry:?}")),
+            "{entry:?} rejects naming the entry: {err}"
+        );
+    }
+    for key in ["tool_output_max_lines", "tool_output_max_bytes"] {
+        let config: EngineSettingsConfig = toml::from_str(&format!("{key} = 0")).unwrap();
+        let err = OpencodeSettings::from_config(&config).unwrap_err();
+        assert!(
+            err.contains(key) && err.contains("greater than zero"),
+            "a zero {key} is refused at config load: {err}"
+        );
+    }
+    let empty_shell = EngineSettingsConfig {
+        shell: Some(String::new()),
+        ..EngineSettingsConfig::default()
+    };
+    let err = OpencodeSettings::from_config(&empty_shell).unwrap_err();
+    assert!(err.contains("shell") && err.contains("non-empty"), "{err}");
+}
+
+#[test]
+fn the_full_settings_surface_is_accepted() {
+    assert!(OpencodeSettings::from_config(&full_settings()).is_ok());
+    assert_eq!(
+        OpencodeSettings::from_config(&EngineSettingsConfig::default()),
+        Ok(OpencodeSettings::default())
     );
 }
 
@@ -246,6 +320,95 @@ fn a_prologue_less_turn_omits_the_instructions_key() {
     let object = config.as_object().unwrap();
     assert_eq!(object.len(), 3, "no instructions key: {config}");
     assert!(object.get("instructions").is_none());
+}
+
+#[test]
+fn the_settings_surface_renders_into_the_inline_config() {
+    let engine = OpencodeEngine::new()
+        .with_settings(OpencodeSettings::from_config(&full_settings()).unwrap());
+    let config = config_of(&sandbox_exec(engine.turn_command(&spec(None))).env);
+    assert_eq!(
+        config,
+        serde_json::json!({
+            "share": "disabled",
+            "autoupdate": false,
+            "small_model": MODEL,
+            "tools": {"skill": false, "task": false, "todowrite": false, "webfetch": false},
+            "compaction": {
+                "auto": false,
+                "preserve_recent_tokens": 1000,
+                "prune": true,
+                "reserved": 2000,
+                "tail_turns": 3
+            },
+            "subagent_depth": 2,
+            "tool_output": {"max_bytes": 65536, "max_lines": 200},
+            "shell": "/bin/dash",
+            "snapshot": false,
+        })
+    );
+}
+
+#[test]
+fn an_empty_settings_table_leaves_the_inline_config_unchanged() {
+    let engine = OpencodeEngine::new().with_settings(OpencodeSettings::default());
+    let config = config_of(&sandbox_exec(engine.turn_command(&spec(None))).env);
+    assert_eq!(
+        config,
+        serde_json::json!({
+            "share": "disabled",
+            "autoupdate": false,
+            "small_model": MODEL,
+        })
+    );
+}
+
+#[test]
+fn deny_and_the_switches_merge_into_one_tools_map() {
+    let config = EngineSettingsConfig {
+        deny: Some(vec![
+            "task".to_owned(),
+            "grep".to_owned(),
+            "grep".to_owned(),
+        ]),
+        disable_workflows: true,
+        ..EngineSettingsConfig::default()
+    };
+    let engine =
+        OpencodeEngine::new().with_settings(OpencodeSettings::from_config(&config).unwrap());
+    let rendered = config_of(&sandbox_exec(engine.turn_command(&spec(None))).env);
+    assert_eq!(
+        rendered["tools"],
+        serde_json::json!({"grep": false, "task": false}),
+        "deny naming task plus disable_workflows is one entry, and duplicates collapse"
+    );
+    assert_eq!(
+        rendered.as_object().unwrap().len(),
+        4,
+        "the three contract keys plus tools: {rendered}"
+    );
+}
+
+#[test]
+fn partial_compaction_and_tool_output_objects_carry_only_set_fields() {
+    let config = EngineSettingsConfig {
+        compaction_auto: Some(false),
+        tool_output_max_lines: Some(10),
+        ..EngineSettingsConfig::default()
+    };
+    let engine =
+        OpencodeEngine::new().with_settings(OpencodeSettings::from_config(&config).unwrap());
+    let rendered = config_of(&sandbox_exec(engine.turn_command(&spec(None))).env);
+    assert_eq!(rendered["compaction"], serde_json::json!({"auto": false}));
+    assert_eq!(
+        rendered["tool_output"],
+        serde_json::json!({"max_lines": 10})
+    );
+    assert_eq!(
+        rendered.as_object().unwrap().len(),
+        5,
+        "no unset nested field is rendered: {rendered}"
+    );
 }
 
 #[test]

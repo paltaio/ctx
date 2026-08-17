@@ -33,20 +33,188 @@ use crate::codex::strip_ansi;
 
 pub const ENGINE_ID: &str = "opencode";
 
-/// Refuses the `[engines.opencode.settings]` table: opencode consumes
-/// no engine-native settings, so any set key fails config load.
-///
-/// # Errors
-///
-/// Returns the rejected key's failure, for the caller to fail config
-/// load with.
-pub fn refuse_settings(config: &EngineSettingsConfig) -> Result<(), String> {
-    if let Some(key) = config.set_keys().first() {
-        return Err(format!(
-            "[engines.opencode.settings] key {key:?} is not an opencode settings key"
-        ));
+/// The keys of the `[engines.opencode.settings]` surface.
+const SETTINGS_KEYS: [&str; 13] = [
+    "deny",
+    "disable_bundled_skills",
+    "disable_workflows",
+    "compaction_auto",
+    "compaction_prune",
+    "compaction_tail_turns",
+    "compaction_preserve_recent_tokens",
+    "compaction_reserved",
+    "subagent_depth",
+    "tool_output_max_lines",
+    "tool_output_max_bytes",
+    "shell",
+    "snapshot",
+];
+
+/// The engine-native settings surface from
+/// `[engines.opencode.settings]`: operator-set opencode config keys,
+/// rendered into the inline `OPENCODE_CONFIG_CONTENT` JSON beside the
+/// adapter's own keys. `deny`, `disable_workflows` (opencode's `task`
+/// tool), and `disable_bundled_skills` (its `skill` tool) merge into
+/// one `tools` map of `{"<name>": false}` entries; the `compaction_*`
+/// and `tool_output_*` keys render as the `compaction` and
+/// `tool_output` objects, each carrying only the set fields - the
+/// engine rejects unknown top-level keys but silently ignores unknown
+/// nested ones, so the flat typed keys are the typo guard. Absent keys
+/// leave the inline config unchanged; no default deny list ships.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpencodeSettings {
+    deny: Vec<String>,
+    disable_bundled_skills: bool,
+    disable_workflows: bool,
+    compaction_auto: Option<bool>,
+    compaction_prune: Option<bool>,
+    compaction_tail_turns: Option<u64>,
+    compaction_preserve_recent_tokens: Option<u64>,
+    compaction_reserved: Option<u64>,
+    subagent_depth: Option<u64>,
+    tool_output_max_lines: Option<u64>,
+    tool_output_max_bytes: Option<u64>,
+    shell: Option<String>,
+    snapshot: Option<bool>,
+}
+
+impl OpencodeSettings {
+    /// Validates and builds the surface from
+    /// `[engines.opencode.settings]`. A key another engine's surface
+    /// owns is refused naming this engine. Deny entries must be bare
+    /// tool names (`[A-Za-z][A-Za-z0-9_]*`), duplicates collapsing:
+    /// the engine wildcard-matches `tools` keys (`"*"` strips every
+    /// tool), so a wildcard entry is refused rather than passed
+    /// through. The `tool_output_*` values must be greater than zero -
+    /// the engine rejects `0` at run time, so config load fails
+    /// instead - and `shell` must be non-empty; a well-formed `shell`
+    /// value naming a nonexistent path stays unvalidatable, the engine
+    /// accepting it and silently falling back to bash.
+    ///
+    /// # Errors
+    ///
+    /// Returns the rejected key's failure, for the caller to fail
+    /// config load with.
+    pub fn from_config(config: &EngineSettingsConfig) -> Result<Self, String> {
+        for key in config.set_keys() {
+            if !SETTINGS_KEYS.contains(&key) {
+                return Err(format!(
+                    "[engines.opencode.settings] key {key:?} is not an opencode settings key"
+                ));
+            }
+        }
+        let mut deny: Vec<String> = Vec::new();
+        for entry in config.deny.as_deref().unwrap_or_default() {
+            if entry.contains('*') {
+                return Err(format!(
+                    "[engines.opencode.settings] deny entry {entry:?} is a wildcard; \
+                     deny takes bare tool names only"
+                ));
+            }
+            if !is_bare_tool_name(entry) {
+                return Err(format!(
+                    "[engines.opencode.settings] deny entry {entry:?} is not a bare \
+                     tool name"
+                ));
+            }
+            if !deny.iter().any(|kept| kept == entry) {
+                deny.push(entry.clone());
+            }
+        }
+        for (key, value) in [
+            ("tool_output_max_lines", config.tool_output_max_lines),
+            ("tool_output_max_bytes", config.tool_output_max_bytes),
+        ] {
+            if value == Some(0) {
+                return Err(format!(
+                    "[engines.opencode.settings] {key} must be greater than zero"
+                ));
+            }
+        }
+        if config.shell.as_deref() == Some("") {
+            return Err("[engines.opencode.settings] shell must be a non-empty string".to_owned());
+        }
+        Ok(Self {
+            deny,
+            disable_bundled_skills: config.disable_bundled_skills,
+            disable_workflows: config.disable_workflows,
+            compaction_auto: config.compaction_auto,
+            compaction_prune: config.compaction_prune,
+            compaction_tail_turns: config.compaction_tail_turns,
+            compaction_preserve_recent_tokens: config.compaction_preserve_recent_tokens,
+            compaction_reserved: config.compaction_reserved,
+            subagent_depth: config.subagent_depth,
+            tool_output_max_lines: config.tool_output_max_lines,
+            tool_output_max_bytes: config.tool_output_max_bytes,
+            shell: config.shell.clone(),
+            snapshot: config.snapshot,
+        })
     }
-    Ok(())
+
+    /// Folds the surface into the inline config: the merged `tools`
+    /// map (deny entries plus the two switches' tool names, duplicate
+    /// names collapsing), the `compaction` and `tool_output` objects
+    /// carrying only their set fields, and the scalar keys. An empty
+    /// surface adds nothing.
+    fn render(&self, config: &mut Value) {
+        let mut tools = Map::new();
+        for name in &self.deny {
+            tools.insert(name.clone(), Value::Bool(false));
+        }
+        if self.disable_workflows {
+            tools.insert("task".to_owned(), Value::Bool(false));
+        }
+        if self.disable_bundled_skills {
+            tools.insert("skill".to_owned(), Value::Bool(false));
+        }
+        if !tools.is_empty() {
+            config["tools"] = Value::Object(tools);
+        }
+        let compaction: Map<String, Value> = [
+            ("auto", self.compaction_auto.map(Value::from)),
+            ("prune", self.compaction_prune.map(Value::from)),
+            ("tail_turns", self.compaction_tail_turns.map(Value::from)),
+            (
+                "preserve_recent_tokens",
+                self.compaction_preserve_recent_tokens.map(Value::from),
+            ),
+            ("reserved", self.compaction_reserved.map(Value::from)),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|v| (key.to_owned(), v)))
+        .collect();
+        if !compaction.is_empty() {
+            config["compaction"] = Value::Object(compaction);
+        }
+        if let Some(depth) = self.subagent_depth {
+            config["subagent_depth"] = json!(depth);
+        }
+        let tool_output: Map<String, Value> = [
+            ("max_lines", self.tool_output_max_lines),
+            ("max_bytes", self.tool_output_max_bytes),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|v| (key.to_owned(), Value::from(v))))
+        .collect();
+        if !tool_output.is_empty() {
+            config["tool_output"] = Value::Object(tool_output);
+        }
+        if let Some(shell) = &self.shell {
+            config["shell"] = json!(shell);
+        }
+        if let Some(snapshot) = self.snapshot {
+            config["snapshot"] = json!(snapshot);
+        }
+    }
+}
+
+/// Whether a deny entry is a bare tool name: `[A-Za-z][A-Za-z0-9_]*`.
+fn is_bare_tool_name(entry: &str) -> bool {
+    let mut chars = entry.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// The opencode CLI's fixed path inside the sandbox: the pinned
@@ -107,6 +275,9 @@ pub struct OpencodeEngine {
     /// Window for models the map misses, from
     /// `[engines.opencode].default_window`.
     default_window: Option<u64>,
+    /// The engine-native settings surface rendered into every exec's
+    /// inline config; empty unless config sets it.
+    settings: OpencodeSettings,
 }
 
 impl OpencodeEngine {
@@ -129,6 +300,14 @@ impl OpencodeEngine {
     #[must_use]
     pub fn with_default_window(mut self, window: u64) -> Self {
         self.default_window = Some(window);
+        self
+    }
+
+    /// Sets the engine-native settings surface from
+    /// `[engines.opencode.settings]`.
+    #[must_use]
+    pub fn with_settings(mut self, settings: OpencodeSettings) -> Self {
+        self.settings = settings;
         self
     }
 }
@@ -157,7 +336,7 @@ impl Engine for OpencodeEngine {
         }
         ExecSpec::Sandbox {
             argv,
-            env: opencode_env(&t.model, t.prologue.is_some()),
+            env: opencode_env(&t.model, t.prologue.is_some(), &self.settings),
             cwd: Some("/workspace".to_owned()),
             stdin: Some(effective_prompt(t)),
             interactive: false,
@@ -201,9 +380,9 @@ impl Engine for OpencodeEngine {
     }
 
     fn reserved_env_keys(&self) -> Vec<String> {
-        // The model and prologue arguments shape only values; the key
-        // set is fixed.
-        opencode_env("", false)
+        // The model, prologue, and settings arguments shape only
+        // values; the key set is fixed.
+        opencode_env("", false, &self.settings)
             .into_iter()
             .map(|(key, _)| key)
             .chain(RESERVED_ENV_EXTRA.map(str::to_owned))
@@ -256,12 +435,12 @@ impl Engine for OpencodeEngine {
 
 /// The env every opencode exec gets: the profile as `HOME`, the inline
 /// config, the pinned disable set, and the loopback proxy bridge.
-fn opencode_env(model: &str, prologue: bool) -> Vec<(String, String)> {
+fn opencode_env(model: &str, prologue: bool, settings: &OpencodeSettings) -> Vec<(String, String)> {
     let mut env = vec![
         ("HOME".to_owned(), PROFILE_HOME.to_owned()),
         (
             "OPENCODE_CONFIG_CONTENT".to_owned(),
-            config_content(model, prologue),
+            config_content(model, prologue, settings),
         ),
     ];
     env.extend(PINNED_ENV.map(|(k, v)| (k.to_owned(), v.to_owned())));
@@ -273,9 +452,10 @@ fn opencode_env(model: &str, prologue: bool) -> Vec<(String, String)> {
 /// suppresses the CLI's config bootstrap write: share and autoupdate
 /// pinned off, `small_model` pinned to the turn's model - unpinned,
 /// the hidden per-session title-generation request rides a model ctx
-/// never chose - and `instructions` naming the prologue file when the
-/// session authored one.
-fn config_content(model: &str, prologue: bool) -> String {
+/// never chose - `instructions` naming the prologue file when the
+/// session authored one, and the `[engines.opencode.settings]`
+/// surface's keys.
+fn config_content(model: &str, prologue: bool, settings: &OpencodeSettings) -> String {
     let mut config = json!({
         "share": "disabled",
         "autoupdate": false,
@@ -284,6 +464,7 @@ fn config_content(model: &str, prologue: bool) -> String {
     if prologue {
         config["instructions"] = json!([PROLOGUE_CONTAINER]);
     }
+    settings.render(&mut config);
     config.to_string()
 }
 
