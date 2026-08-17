@@ -225,6 +225,9 @@ pub struct EngineSettingsConfig {
     /// The opencode `snapshot` switch; `false` skips the data-root
     /// snapshot repository.
     pub snapshot: Option<bool>,
+    /// The opencode `--thinking` exec flag, on by default: `false`
+    /// omits it, and the engine then prints no reasoning parts.
+    pub thinking: Option<bool>,
 }
 
 impl EngineSettingsConfig {
@@ -258,6 +261,7 @@ impl EngineSettingsConfig {
             tool_output_max_bytes,
             shell,
             snapshot,
+            thinking,
         } = self;
         [
             ("deny", deny.is_some()),
@@ -299,6 +303,7 @@ impl EngineSettingsConfig {
             ("tool_output_max_bytes", tool_output_max_bytes.is_some()),
             ("shell", shell.is_some()),
             ("snapshot", snapshot.is_some()),
+            ("thinking", thinking.is_some()),
         ]
         .into_iter()
         .filter_map(|(key, set)| set.then_some(key))
@@ -611,6 +616,7 @@ mod tests {
             tool_output_max_bytes = 65536
             shell = "/bin/dash"
             snapshot = false
+            thinking = false
             "#,
         )
         .unwrap();
@@ -625,6 +631,7 @@ mod tests {
         assert_eq!(settings.tool_output_max_bytes, Some(65_536));
         assert_eq!(settings.shell.as_deref(), Some("/bin/dash"));
         assert_eq!(settings.snapshot, Some(false));
+        assert_eq!(settings.thinking, Some(false));
         assert_eq!(
             settings.set_keys(),
             [
@@ -638,6 +645,7 @@ mod tests {
                 "tool_output_max_bytes",
                 "shell",
                 "snapshot",
+                "thinking",
             ]
         );
     }

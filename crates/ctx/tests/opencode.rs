@@ -74,6 +74,7 @@ fn full_settings() -> EngineSettingsConfig {
         tool_output_max_bytes: Some(65_536),
         shell: Some("/bin/dash".to_owned()),
         snapshot: Some(false),
+        thinking: Some(false),
         ..EngineSettingsConfig::default()
     }
 }
@@ -166,6 +167,7 @@ fn a_first_turn_builds_the_headless_exec() {
         "--auto",
         "-m",
         MODEL,
+        "--thinking",
     ];
     assert_eq!(argv, expected.map(str::to_owned).to_vec());
 
@@ -212,6 +214,7 @@ fn a_resume_turn_appends_the_stored_session() {
         "--auto",
         "-m",
         MODEL,
+        "--thinking",
         "--session",
         stored,
     ];
@@ -240,12 +243,58 @@ fn effort_maps_to_variant_only_when_set() {
         "--auto",
         "-m",
         MODEL,
+        "--thinking",
         "--variant",
         "high",
         "--session",
         "ses_1",
     ];
     assert_eq!(argv, expected.map(str::to_owned).to_vec());
+}
+
+#[test]
+fn thinking_rides_every_exec_unless_settings_turn_it_off() {
+    for config in [
+        EngineSettingsConfig::default(),
+        EngineSettingsConfig {
+            thinking: Some(true),
+            ..EngineSettingsConfig::default()
+        },
+    ] {
+        let engine =
+            OpencodeEngine::new().with_settings(OpencodeSettings::from_config(&config).unwrap());
+        let argv = sandbox_exec(engine.turn_command(&spec(None))).argv;
+        assert!(
+            argv.iter().any(|a| a == "--thinking"),
+            "--thinking is on by default and when set true: {argv:?}"
+        );
+    }
+
+    let off = EngineSettingsConfig {
+        thinking: Some(false),
+        ..EngineSettingsConfig::default()
+    };
+    let engine = OpencodeEngine::new().with_settings(OpencodeSettings::from_config(&off).unwrap());
+    let TurnExec { argv, env, .. } = sandbox_exec(engine.turn_command(&spec(None)));
+    let expected = [
+        "/ctx/engine-bin/opencode/opencode",
+        "run",
+        "--format",
+        "json",
+        "--auto",
+        "-m",
+        MODEL,
+    ];
+    assert_eq!(argv, expected.map(str::to_owned).to_vec());
+    assert_eq!(
+        config_of(&env),
+        serde_json::json!({
+            "share": "disabled",
+            "autoupdate": false,
+            "small_model": MODEL,
+        }),
+        "thinking is an argv switch, never a config key"
+    );
 }
 
 #[test]
@@ -868,7 +917,7 @@ fn a_thinking_turn_emits_no_reasoning_events() {
 
     assert!(
         !events.iter().any(|e| matches!(e, Event::AgentReasoning(_))),
-        "no reasoning shape exists at the pin: {events:?}"
+        "the non-reasoning pin model emits no reasoning part under --thinking: {events:?}"
     );
     assert!(
         !events.iter().any(|e| matches!(e, Event::Log(_))),
@@ -876,6 +925,41 @@ fn a_thinking_turn_emits_no_reasoning_events() {
     );
     assert_eq!(outcome.end, Some(TurnEnd::Completed));
     assert_eq!(outcome.final_text.as_deref(), Some("2 + 2 equals 4."));
+}
+
+#[test]
+fn a_reasoning_turn_emits_the_part_whole_and_folds_its_tokens_into_output() {
+    let (events, outcome) = parse_fixture("reasoning-turn.jsonl");
+
+    let [Event::AgentReasoning(reasoning), Event::AgentText(text)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(
+        reasoning.summary,
+        "The user says: \"Reply with the single word OK. Do not use any tools.\"\n\n\
+         So we must output a final message containing only the single word \"OK\". \
+         Should be in final channel. No extra punctuation. No formatting? Probably \
+         just \"OK\". In final channel.",
+        "the reasoning part's text surfaces whole, once"
+    );
+    assert_eq!(text.text, "OK");
+    assert_eq!(text.r#final, Some(true));
+
+    assert_eq!(
+        outcome.engine_session.as_deref(),
+        Some("ses_feebb4319ffeK2ni35zBpdKuq4")
+    );
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.final_text.as_deref(), Some("OK"));
+    // input 6314 + cache.read 0 + cache.write 0; output 4 + reasoning 62.
+    let usage = outcome.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (6314, 66));
+    assert!((usage.cost_usd.unwrap() - 0.000_244_838).abs() < 1e-12);
+    assert_eq!(
+        fixture_occupancy("reasoning-turn.jsonl"),
+        Some(6380),
+        "tokens.total is input + output + reasoning + cache.read"
+    );
 }
 
 #[test]
@@ -979,7 +1063,7 @@ fn unknown_shapes_degrade_to_log_without_failing_the_turn() {
     for line in [
         "not json at all",
         r#"{"no_type":true}"#,
-        r#"{"type":"reasoning","timestamp":1,"sessionID":"ses_1","part":{"type":"reasoning","text":"hmm"}}"#,
+        r#"{"type":"future_part","timestamp":1,"sessionID":"ses_1","part":{"type":"future-part","text":"hmm"}}"#,
     ] {
         let events = parser.feed_line(line);
         let [Event::Log(log)] = events.as_slice() else {

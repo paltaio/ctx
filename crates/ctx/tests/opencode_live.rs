@@ -1,9 +1,10 @@
 //! Live opencode adapter test against the local daemon, ignored by
 //! default: the adapter's own turn commands run real opencode turns in
 //! a sandbox on an env-kind profile, the parser normalizes the streams,
-//! a second turn resumes the harvested engine session, and a mid-turn
-//! kill leaves the stream unclassified for the truncation machinery
-//! without wedging the session.
+//! a second turn resumes the harvested engine session, a turn on a
+//! reasoning-capable model streams reasoning, and a mid-turn kill
+//! leaves the stream unclassified for the truncation machinery without
+//! wedging the session.
 //!
 //! Run explicitly (needs `OPENROUTER_API_KEY` in the test process env
 //! and the sandbox image build context):
@@ -58,11 +59,22 @@ const MARKER_PROMPT: &str = "Use your write tool to create the file /workspace/m
 const SLEEP_PROMPT: &str = "Use your bash tool to run exactly this single command: \
     touch /workspace/started && sleep 30\nThen reply with exactly: done";
 
+const REASONING_PROMPT: &str = "Reply with the single word OK. Do not use any tools.";
+
+/// The one model live opencode turns run besides the pin: the pin
+/// model emits no reasoning parts, so the reasoning test's single
+/// tool-free turn runs on this reasoning-capable one.
+const REASONING_MODEL: &str = "openrouter/openai/gpt-oss-120b";
+
 fn turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
+    turn_spec_on(LiveEngine::opencode().model, engine_session, prompt)
+}
+
+fn turn_spec_on(model: &str, engine_session: Option<&str>, prompt: &str) -> TurnSpec {
     TurnSpec {
         engine_session: engine_session.map(str::to_owned),
         prompt: prompt.to_owned(),
-        model: LiveEngine::opencode().model.to_owned(),
+        model: model.to_owned(),
         effort: None,
         max_turns: None,
         max_budget_usd: None,
@@ -203,6 +215,51 @@ async fn adapter_turns_run_tools_and_resume_in_the_sandbox() {
             "the resumed turn remembers the file: {answer}"
         );
         eprintln!("turn 2 ok: answer {answer:?}");
+    })
+    .await;
+    assert_no_leftover(&sid).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon and an OPENROUTER_API_KEY"]
+async fn a_reasoning_model_turn_streams_reasoning_events() {
+    let mut sid = String::new();
+    with_live_session(&LiveEngine::opencode(), REASONING_PROMPT, async |live| {
+        sid = live.sid.clone();
+        let engine = OpencodeEngine::new();
+        let auth = profile_env(live.state.path(), &LiveEngine::opencode());
+        let (events, outcome) = run_turn_env(
+            &live.driver,
+            &live.sandbox,
+            &engine,
+            &turn_spec_on(REASONING_MODEL, None, REASONING_PROMPT),
+            &auth,
+        )
+        .await;
+        assert_eq!(outcome.end, Some(TurnEnd::Completed), "the turn succeeds");
+        let summaries: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::AgentReasoning(r) => Some(r.summary.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !summaries.is_empty(),
+            "the default exec carries --thinking, so a reasoning model streams \
+             agent.reasoning; events: {events:?}"
+        );
+        let usage = outcome.usage.expect("step_finish should settle the usage");
+        assert!(
+            usage.output_tokens > 0,
+            "output tokens carry the reasoning fold: {usage:?}"
+        );
+        eprintln!(
+            "reasoning ok: {} summaries, {} in / {} out tokens",
+            summaries.len(),
+            usage.input_tokens,
+            usage.output_tokens
+        );
     })
     .await;
     assert_no_leftover(&sid).await;

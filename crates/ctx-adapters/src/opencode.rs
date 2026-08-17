@@ -8,10 +8,15 @@
 //! pipe gates the run indefinitely - and never argv, whose per-string
 //! kernel cap and quote-wrapping corrupt large prompts. A resume
 //! appends `--session`; model strings pass through verbatim as
-//! `provider/model` slugs and effort maps to `--variant`. Auth is
-//! env-kind only: `OPENROUTER_API_KEY` on the exec env alone
-//! authenticates, and no credential artifact ever exists in the
-//! profile.
+//! `provider/model` slugs and effort maps to `--variant`, whose legal
+//! ids are per-model in the binary's compiled catalog - an unknown id
+//! is dropped by the engine without a warning and the turn runs as if
+//! the flag were absent. `--thinking` rides every exec unless the
+//! settings surface turns it off: it gates the emission of `reasoning`
+//! parts only and never reaches the provider, so reasoning tokens are
+//! billed either way. Auth is env-kind only: `OPENROUTER_API_KEY` on
+//! the exec env alone authenticates, and no credential artifact ever
+//! exists in the profile.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -27,14 +32,14 @@ use ctx_engine::{
 use ctx_image::config::EngineSettingsConfig;
 use ctx_wire::kits::ResolvedKit;
 use ctx_wire::profiles::ProfileKind;
-use ctx_wire::wire::{AgentText, Event, Log, ToolFinished, ToolStarted};
+use ctx_wire::wire::{AgentReasoning, AgentText, Event, Log, ToolFinished, ToolStarted};
 
 use crate::codex::strip_ansi;
 
 pub const ENGINE_ID: &str = "opencode";
 
 /// The keys of the `[engines.opencode.settings]` surface.
-const SETTINGS_KEYS: [&str; 13] = [
+const SETTINGS_KEYS: [&str; 14] = [
     "deny",
     "disable_bundled_skills",
     "disable_workflows",
@@ -48,6 +53,7 @@ const SETTINGS_KEYS: [&str; 13] = [
     "tool_output_max_bytes",
     "shell",
     "snapshot",
+    "thinking",
 ];
 
 /// The engine-native settings surface from
@@ -61,6 +67,8 @@ const SETTINGS_KEYS: [&str; 13] = [
 /// engine rejects unknown top-level keys but silently ignores unknown
 /// nested ones, so the flat typed keys are the typo guard. Absent keys
 /// leave the inline config unchanged; no default deny list ships.
+/// `thinking` is the one argv key: it decides whether the exec carries
+/// `--thinking`, on unless set `false`, and never enters the config.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpencodeSettings {
     deny: Vec<String>,
@@ -76,6 +84,7 @@ pub struct OpencodeSettings {
     tool_output_max_bytes: Option<u64>,
     shell: Option<String>,
     snapshot: Option<bool>,
+    thinking: Option<bool>,
 }
 
 impl OpencodeSettings {
@@ -148,7 +157,14 @@ impl OpencodeSettings {
             tool_output_max_bytes: config.tool_output_max_bytes,
             shell: config.shell.clone(),
             snapshot: config.snapshot,
+            thinking: config.thinking,
         })
+    }
+
+    /// Whether the exec carries `--thinking`: on unless the surface
+    /// sets `thinking = false`.
+    fn thinking(&self) -> bool {
+        self.thinking != Some(false)
     }
 
     /// Folds the surface into the inline config: the merged `tools`
@@ -326,6 +342,9 @@ impl Engine for OpencodeEngine {
         let mut argv = vec![BIN.to_owned()];
         argv.extend(["run", "--format", "json", "--auto", "-m"].map(str::to_owned));
         argv.push(t.model.clone());
+        if self.settings.thinking() {
+            argv.push("--thinking".to_owned());
+        }
         if let Some(effort) = &t.effort {
             argv.push("--variant".to_owned());
             argv.push(effort.clone());
@@ -490,10 +509,14 @@ fn effective_prompt(t: &TurnSpec) -> String {
 /// bearing a different id is foreign - excluded from classification
 /// and usage settlement, degraded to a log event, never a turn
 /// failure. `text` parts arrive whole (no delta stream) and surface as
-/// final `agent.text`; `tool_use` parts are emitted once, after the
-/// tool already finished, so `tool.started` and `tool.finished`
-/// synthesize from the single line. Usage is the element-wise sum over
-/// every owned `step_finish`; occupancy is the latest owned
+/// final `agent.text`; `reasoning` parts arrive whole the same way,
+/// one `agent.reasoning` per part; `tool_use` parts are emitted once,
+/// after the tool already finished, so `tool.started` and
+/// `tool.finished` synthesize from the single line. Usage is the
+/// element-wise sum over every owned `step_finish`, the summed
+/// `reasoning` folding into `output_tokens` beside the summed `output`
+/// (reasoning tokens bill at the output rate and are counted outside
+/// `output` on the stream); occupancy is the latest owned
 /// `step_finish`'s `tokens.total`, a whole-conversation snapshot the
 /// standing latest-wins contract takes as-is. The last owned event
 /// classifies the turn: a `step_finish` is an engine-decided clean
@@ -527,10 +550,13 @@ const LOST_SESSION_STDERR: &str = "Error: Session not found";
 /// only carriers of `tokens` and `cost`. Per-step values are
 /// per-request billing facts: a cache read is charged per request, so
 /// `cache_read` is never deduplicated, and nothing is take-last.
+/// `reasoning` counts the tokens the stream reports outside `output`;
+/// the wire fold adds the two.
 #[derive(Debug, Default)]
 struct UsageSum {
     input: u64,
     output: u64,
+    reasoning: u64,
     cache_read: u64,
     cache_write: u64,
     cost: f64,
@@ -582,6 +608,22 @@ impl TurnParser for OpencodeParser {
                     r#final: Some(true),
                 })]
             }
+            Some("reasoning") => {
+                self.outcome.end = None;
+                let summary = part
+                    .and_then(|p| p.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if summary.is_empty() {
+                    return Vec::new();
+                }
+                // `metadata.openrouter.reasoning_details` repeats the
+                // text in provider shape; the raw log keeps it.
+                vec![Event::AgentReasoning(AgentReasoning {
+                    agent_id: String::new(),
+                    summary: summary.to_owned(),
+                })]
+            }
             Some("tool_use") => {
                 self.outcome.end = None;
                 match part.and_then(tool_pair) {
@@ -596,9 +638,8 @@ impl TurnParser for OpencodeParser {
             }
             Some("error") => self.fail(record.get("error")),
             _ => {
-                // Unknown owned shapes - `reasoning` is unverified at
-                // the pin - degrade, and as the last owned event still
-                // classify truncation under the total rule.
+                // Unknown owned shapes degrade, and as the last owned
+                // event still classify truncation under the total rule.
                 self.outcome.end = None;
                 vec![degraded(line)]
             }
@@ -645,7 +686,9 @@ impl TurnParser for OpencodeParser {
 impl OpencodeParser {
     /// Folds one `step_finish` into the turn's usage sums and restates
     /// the outcome's wire fold: the cache fields count input-side,
-    /// `output` is output-side, and the summed `cost` rides through.
+    /// `output` and `reasoning` are output-side, and the summed `cost`
+    /// rides through - the engine's own arithmetic already prices
+    /// reasoning at the output rate.
     fn settle(&mut self, part: Option<&Map<String, Value>>) {
         let tokens = part.and_then(|p| p.get("tokens"));
         let count = |value: Option<&Value>| value.and_then(Value::as_u64).unwrap_or(0);
@@ -658,6 +701,7 @@ impl OpencodeParser {
         }
         self.usage.input += count(tokens.and_then(|t| t.get("input")));
         self.usage.output += count(tokens.and_then(|t| t.get("output")));
+        self.usage.reasoning += count(tokens.and_then(|t| t.get("reasoning")));
         self.usage.cache_read += count(cache.and_then(|c| c.get("read")));
         self.usage.cache_write += count(cache.and_then(|c| c.get("write")));
         self.usage.cost += part
@@ -666,7 +710,7 @@ impl OpencodeParser {
             .unwrap_or(0.0);
         self.outcome.usage = Some(TurnUsage {
             input_tokens: self.usage.input + self.usage.cache_read + self.usage.cache_write,
-            output_tokens: self.usage.output,
+            output_tokens: self.usage.output + self.usage.reasoning,
             cost_usd: Some(self.usage.cost),
         });
     }

@@ -693,6 +693,7 @@ fn a_foreign_engine_settings_key_is_refused() {
         "tool_output_max_bytes = 65536",
         "shell = \"/bin/dash\"",
         "snapshot = false",
+        "thinking = false",
     ] {
         let config: EngineSettingsConfig = toml::from_str(line).unwrap();
         let key = line.split(' ').next().unwrap();
