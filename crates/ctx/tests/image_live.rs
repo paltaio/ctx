@@ -1,10 +1,11 @@
-//! Live sandbox-image test against the local daemon, ignored by default:
-//! builds the environment-only image through the Engine API builder,
-//! then runs the ctx shim and the cached claude binary from a read-only
-//! engine-bin mount inside a container created from it.
+//! Live sandbox-image tests against the local daemon, ignored by
+//! default: builds the environment-only image through the Engine API
+//! builder, then runs the ctx shim and the cached claude binary from a
+//! read-only engine-bin mount inside a container created from it; a
+//! second test runs the cached opencode binary the same way.
 //!
-//! Run explicitly (the first run downloads the claude binary into the
-//! shared test cache):
+//! Run explicitly (the first run downloads the claude and opencode
+//! binaries into the shared test cache):
 //! `cargo test -p ctx --test image_live -- --ignored --test-threads 1`
 //!
 //! The test builds only the dedicated `ctx-sandbox-test:latest` tag (so
@@ -23,7 +24,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::panic::AssertUnwindSafe;
 
 use ctx::engine::ExecSpec;
-use ctx::image::cache::{BinaryCache, CLAUDE_PIN};
+use ctx::image::cache::{BinaryCache, CLAUDE_PIN, OPENCODE_PIN};
 use ctx::image::{BuildRequest, ImageBuilder};
 use ctx::sandbox::{BindMount, DockerDriver, MountMode, SandboxDriver, SandboxId, SandboxSpec};
 use futures_util::FutureExt;
@@ -45,9 +46,26 @@ use common_shim::build_shim;
 /// Runs argv in the sandbox with the autoupdater disabled, returning the
 /// exit code and both output streams.
 async fn exec(driver: &DockerDriver, id: &SandboxId, argv: &[&str]) -> (i64, String, String) {
+    exec_env(
+        driver,
+        id,
+        argv,
+        &[("DISABLE_AUTOUPDATER".to_owned(), "1".to_owned())],
+    )
+    .await
+}
+
+/// Runs argv in the sandbox with the given env, returning the exit code
+/// and both output streams.
+async fn exec_env(
+    driver: &DockerDriver,
+    id: &SandboxId,
+    argv: &[&str],
+    env: &[(String, String)],
+) -> (i64, String, String) {
     let spec = ExecSpec::Sandbox {
         argv: argv.iter().map(ToString::to_string).collect(),
-        env: vec![("DISABLE_AUTOUPDATER".to_owned(), "1".to_owned())],
+        env: env.to_vec(),
         cwd: None,
         stdin: None,
         interactive: false,
@@ -135,6 +153,89 @@ async fn the_built_image_runs_the_shim_and_the_mounted_claude_binary() {
         let (code, link, _) = exec(&driver, &id, &["readlink", "/usr/local/bin/ctx"]).await;
         assert_eq!(code, 0);
         assert_eq!(link.trim(), "/usr/local/bin/ctx-shim");
+    })
+    .catch_unwind()
+    .await;
+
+    let destroyed = driver.destroy(&id).await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+    destroyed.expect("the sandbox should be destroyed");
+}
+
+/// The opencode binary - a Bun single-file executable linked against
+/// glibc alone - executes from the read-only engine-bin mount and
+/// reports the pin. It creates its config, data, state, and cache roots
+/// under `HOME` on any invocation, so the exec names the image user's
+/// home; the mount itself refuses writes.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and downloads the opencode binary"]
+async fn the_built_image_runs_the_mounted_opencode_binary() {
+    let root = repo_root();
+    let builder = ImageBuilder::connect().expect("the daemon endpoint should parse");
+    builder
+        .build(
+            &BuildRequest {
+                tag: TEST_TAG.to_owned(),
+                context_dir: root.join("image"),
+                shim: build_shim(),
+            },
+            |line| eprintln!("{line}"),
+        )
+        .await
+        .expect("the image should build");
+
+    let state = tempfile::tempdir().expect("the state dir should create");
+    seed_engine_cache(state.path(), "opencode", OPENCODE_PIN).await;
+
+    let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
+    let sid = test_sid();
+    let mut spec = SandboxSpec::new(TEST_TAG, &sid, "test-state");
+    spec.command = vec!["sleep".to_owned(), "300".to_owned()];
+    spec.extra_labels
+        .push(("ctx.test".to_owned(), "1".to_owned()));
+    spec.mounts = vec![BindMount {
+        host: BinaryCache::new(state.path()).version_dir("opencode", OPENCODE_PIN),
+        container: "/ctx/engine-bin/opencode".to_owned(),
+        mode: MountMode::ReadOnly,
+    }];
+    let id = driver
+        .create(&spec)
+        .await
+        .expect("the sandbox should create and start");
+
+    let env = [
+        ("HOME".to_owned(), "/home/agent".to_owned()),
+        ("OPENCODE_DISABLE_AUTOUPDATE".to_owned(), "1".to_owned()),
+        ("OPENCODE_DISABLE_MODELS_FETCH".to_owned(), "1".to_owned()),
+        (
+            "OPENCODE_DISABLE_DEFAULT_PLUGINS".to_owned(),
+            "1".to_owned(),
+        ),
+    ];
+    let result = AssertUnwindSafe(async {
+        // The image is the environment only: no engine CLI on PATH.
+        let (code, _, _) = exec(&driver, &id, &["sh", "-c", "command -v opencode"]).await;
+        assert_ne!(code, 0, "the image should carry no opencode binary");
+
+        // The pinned binary executes from the read-only mount.
+        let bin = "/ctx/engine-bin/opencode/opencode";
+        let (code, version, stderr) = exec_env(&driver, &id, &[bin, "--version"], &env).await;
+        eprintln!("{bin} --version -> {} (exit {code})", version.trim());
+        assert_eq!(
+            code, 0,
+            "opencode --version should exit 0, stderr: {stderr}"
+        );
+        assert_eq!(
+            version.trim(),
+            OPENCODE_PIN,
+            "the mounted binary should report the pinned version"
+        );
+
+        // The mount is read-only from inside.
+        let (code, _, _) = exec(&driver, &id, &["touch", "/ctx/engine-bin/opencode/x"]).await;
+        assert_ne!(code, 0, "the engine-bin mount should refuse writes");
     })
     .catch_unwind()
     .await;

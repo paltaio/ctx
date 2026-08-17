@@ -1,8 +1,9 @@
 //! The stderr seam through the session layer: every stderr line reaches
 //! the raw turn log, parsers overriding the default stderr feed
-//! normalize meaningful lines into events, and a codex lost-thread
-//! failure on a resume clears the stored engine session so the next
-//! attempt starts a fresh conversation.
+//! normalize meaningful lines into events (codex suppressing its benign
+//! lines, opencode stripping ANSI color from every line), and a codex
+//! lost-thread failure on a resume clears the stored engine session so
+//! the next attempt starts a fresh conversation.
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
@@ -145,6 +146,60 @@ async fn an_overriding_parser_normalizes_stderr_into_events() {
     let raw = raw_log(&rig, &sid, "t0001-a1");
     assert!(raw.contains("Reading prompt from stdin..."));
     assert!(raw.contains("something went sideways"));
+}
+
+fn opencode_rig(scripts: &[String]) -> Rig {
+    common_fake::rig_with(
+        ScriptEngine::opencode_parsed(scripts),
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    )
+}
+
+// Opencode-shaped stream lines for the opencode-parsed engine: every
+// event carries the session id, and `step_finish` closes the turn.
+
+fn opencode_line(kind: &str, part: &str) -> String {
+    format!(r#"{{"type":"{kind}","timestamp":1,"sessionID":"ses_1","part":{{{part}}}}}"#)
+}
+
+/// The permission auto-reject warning as the CLI colors it despite
+/// `TERM=dumb`; the one stderr line a clean opencode turn can carry.
+const COLORED_STDERR: &str = "#stderr \u{1b}[93m\u{1b}[1m! \u{1b}[0mpermission requested: \
+                              external_directory (/tmp/*); auto-rejecting";
+
+#[tokio::test]
+async fn the_opencode_parser_strips_ansi_from_stderr_before_surfacing_it() {
+    let rig = opencode_rig(&[lines(&[
+        opencode_line("step_start", r#""type":"step-start""#),
+        COLORED_STDERR.to_owned(),
+        opencode_line("text", r#""type":"text","text":"done""#),
+        opencode_line(
+            "step_finish",
+            r#""type":"step-finish","reason":"stop","tokens":{"total":3,"input":1,"output":1,"reasoning":0,"cache":{"write":0,"read":1}},"cost":0.1"#,
+        ),
+    ])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("do it"))
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let logs = logs(&events);
+    assert!(
+        logs.iter().any(|m| m
+            == "opencode stderr: ! permission requested: external_directory (/tmp/*); \
+                auto-rejecting"),
+        "the stderr line surfaces ANSI-stripped as a log event, got {logs:?}"
+    );
+    assert!(
+        !logs.iter().any(|m| m.contains('\u{1b}')),
+        "no escape sequence reaches an event, got {logs:?}"
+    );
+    // The raw log keeps the line verbatim, color included.
+    let raw = raw_log(&rig, &sid, "t0001-a1");
+    assert!(raw.contains("\u{1b}[93m\u{1b}[1m! \u{1b}[0mpermission requested"));
 }
 
 /// Waits until the session has completed `n` times.

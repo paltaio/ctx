@@ -4,17 +4,22 @@
 //! question through `ctx ask`, receives the answer inside the blocking
 //! window, and submits a schema-validated `ctx result`. One test per
 //! engine delivery channel: claude rides `--append-system-prompt`,
-//! codex the session-authored `AGENTS.md` under `CODEX_HOME`.
+//! codex the session-authored `AGENTS.md` under `CODEX_HOME`, opencode
+//! the session-authored `prologue.md` its inline config's
+//! `instructions` key names by container-absolute path. The opencode
+//! arm's prompt walks its pin model through the prologue's entries by
+//! description; the command names still come from the file alone.
 //!
 //! Run explicitly (needs a logged-in host claude, a logged-in host
-//! codex - `CODEX_HOME` is honored - and the sandbox image build
-//! context):
+//! codex - `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
+//! process env, and the sandbox image build context):
 //! `cargo test -p ctx --test prologue_live -- --ignored --test-threads 1`
 //!
 //! The test builds only the dedicated `ctx-sandbox-test:latest` tag,
 //! creates only containers labeled with the session id plus a `ctx.test`
 //! marker, and removes them even when an assertion fails. Credentials
-//! are copied as opaque bytes; their contents are never read or printed.
+//! are copied as opaque bytes and env keys land only in the profile's
+//! host-side env file; their contents are never read or printed.
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 #![expect(
@@ -30,6 +35,7 @@ use std::time::Duration;
 use ctx::egress::proxy::EgressProxy;
 use ctx::engine::claude::ClaudeEngine;
 use ctx::engine::codex::CodexEngine;
+use ctx::engine::opencode::OpencodeEngine;
 use ctx::harness::{HarnessConfig, HarnessServer};
 use ctx::sandbox::{DockerDriver, SandboxDriver, SandboxId};
 use ctx::server::EventHub;
@@ -70,6 +76,24 @@ const PROMPT: &str = "Ask the human operator for the secret codeword. Once you h
     answer, finish by submitting your typed result: a JSON object whose \"codeword\" field \
     carries the codeword exactly as the operator gave it.";
 
+/// The same task for the opencode pin model, which answers a bare "ask
+/// the operator" with a shell `echo` or `read`, misreads the ask usage
+/// line as flag-only, and ends its turn on an announcement unless
+/// pointed, step by step, at the helper entries its instructions carry
+/// (quoted by their descriptions, the question's argument slot spelled
+/// out) and told to submit only once the answer printed. Like
+/// [`PROMPT`], it names no helper command.
+const OPENCODE_PROMPT: &str = "Your instructions list helper commands with their usage. Step \
+    1: find the helper whose description begins \"ask the human operator one question\" and \
+    use your bash tool to run it exactly as its usage line shows: the command name, then the \
+    question What is the secret codeword? in double quotes as its only argument, no flags. \
+    Wait for the answer it prints. The operator is not at your terminal, so `echo`, `read`, \
+    and plain replies never reach them and are not that helper. Step 2: once the codeword has \
+    printed, find the helper whose description begins \"submit the session's final result\" \
+    and use your bash tool to pipe into it a JSON object whose \"codeword\" field carries the \
+    codeword exactly as printed. Do not write a reply or end your turn before step 2 has run, \
+    and submit nothing before the codeword has printed.";
+
 const ANSWER: &str = "aurora-shift-9";
 
 fn codeword_schema() -> Value {
@@ -107,15 +131,21 @@ async fn wire(engine: &LiveEngine) -> LiveRig {
 
     let store = Arc::new(FsStore::open(state.path()).unwrap());
     let (runner_tx, runner_rx) = watch::channel(None::<Arc<dyn ProcessRunner>>);
+    // The manager reads each turn's profile env from the state dir; an
+    // env-kind profile's key reaches the exec only through it.
     let manager = Arc::new(SessionManager::new(
         Arc::clone(&store) as Arc<dyn Store>,
         Arc::new(EventHub::default()),
         Arc::new(LateRunner { rx: runner_rx }),
-        ManagerConfig::default(),
+        ManagerConfig {
+            state_dir: state.path().to_owned(),
+            ..ManagerConfig::default()
+        },
     ));
     match engine.id {
         "claude" => manager.register_engine(Arc::new(ClaudeEngine::new())),
-        _ => manager.register_engine(Arc::new(CodexEngine::new())),
+        "codex" => manager.register_engine(Arc::new(CodexEngine::new())),
+        _ => manager.register_engine(Arc::new(OpencodeEngine::new())),
     }
     let harness = Arc::new(HarnessServer::new(
         Arc::clone(&manager),
@@ -150,8 +180,13 @@ impl LiveRig {
 }
 
 async fn prologue_drives_ask_and_result(engine: LiveEngine) {
+    let prompt = if engine.id == "opencode" {
+        OPENCODE_PROMPT
+    } else {
+        PROMPT
+    };
     assert!(
-        !PROMPT.contains("ctx"),
+        !prompt.contains("ctx"),
         "the prompt states the task; the helper syntax comes from the prologue"
     );
     let profile_map = BTreeMap::from([(engine.id.to_owned(), "default".to_owned())]);
@@ -171,7 +206,7 @@ async fn prologue_drives_ask_and_result(engine: LiveEngine) {
             engine: engine.id.to_owned(),
             model: Some(engine.model.to_owned()),
             effort: (engine.id == "codex").then(|| "low".to_owned()),
-            prompt: PROMPT.to_owned(),
+            prompt: prompt.to_owned(),
             profiles: profile_map.clone(),
             env: BTreeMap::new(),
             workspace: None,
@@ -260,4 +295,14 @@ async fn the_prologue_alone_drives_ask_and_result_through_the_sandbox() {
 #[ignore = "requires the local docker daemon and codex credentials"]
 async fn the_codex_prologue_alone_drives_ask_and_result_through_the_sandbox() {
     prologue_drives_ask_and_result(LiveEngine::codex()).await;
+}
+
+/// The opencode channel end to end: the manager authors `prologue.md`
+/// into the session engine dir, the exec's inline config names it at
+/// `/ctx/engine/opencode/prologue.md`, and the model runs the helper
+/// syntax only that file carries.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and an OPENROUTER_API_KEY"]
+async fn the_opencode_prologue_alone_drives_ask_and_result_through_the_sandbox() {
+    prologue_drives_ask_and_result(LiveEngine::opencode()).await;
 }

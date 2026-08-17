@@ -4,20 +4,25 @@
 //! core restart and adoption - resumes the stored claude session with a
 //! bridge over only the interim events; a codex root proves `exec
 //! resume` of its stored thread survives an interim claude turn that
-//! edits the shared workspace.
+//! edits the shared workspace; a claude root switches to opencode and
+//! back and into opencode again, proving the replay is sized at the
+//! configured window, the switch-back bridges, and the second switch
+//! resumes the stored opencode session.
 //!
 //! Run explicitly (needs a logged-in host claude, a logged-in host
-//! codex - `CODEX_HOME` is honored - and the sandbox image build
-//! context):
+//! codex - `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
+//! process env, and the sandbox image build context):
 //! `cargo test -p ctx --test engine_switch_live -- --ignored --test-threads 1`
 //!
 //! The tests build only the dedicated `ctx-sandbox-test:latest` tag,
 //! create only containers labeled with their own session ids, and
 //! remove them even when an assertion fails. Credentials are copied as
-//! opaque bytes; their contents are never read or printed. Evidence of
-//! what each engine received rides its own native record on the host -
-//! the claude project transcript and the codex rollout under the
-//! session's engine state - so no extra turns are spent on echoes.
+//! opaque bytes and env keys land only in the profile's host-side env
+//! file; their contents are never read or printed. Evidence of what
+//! each engine received rides its own native record on the host - the
+//! claude project transcript and the codex rollout under the session's
+//! engine state - so no extra turns are spent on echoes; opencode's
+//! stream and store name no prompt text, so its arm reads the answers.
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 #![expect(
@@ -32,10 +37,10 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use ctx::config::{Config, SandboxConfig};
+use ctx::config::{Config, EngineConfig, SandboxConfig};
 use ctx::sandbox::{DockerDriver, SandboxDriver, SandboxId};
 use ctx::store::{FsStore, Store};
-use ctx::wire::Event;
+use ctx::wire::{AgentCarry, Event};
 use ctx::{Ctx, SessionSpec};
 use futures_util::FutureExt;
 
@@ -69,23 +74,34 @@ const STAGE_WAIT: Duration = Duration::from_mins(5);
 
 const CLAUDE_MODEL: &str = "haiku";
 const CODEX_MODEL: &str = "gpt-5.6-luna";
+const OPENCODE_MODEL: &str = "openrouter/openai/gpt-4.1-nano";
+
+/// The pin model's nominal context window, configured under
+/// `[engines.opencode].windows` for the opencode arm.
+const OPENCODE_WINDOW: u64 = 1_047_576;
 
 /// The carry framing markers, as the builder renders them.
 const REPLAY_BEGIN: &str = "=== begin inherited context ===";
 const BRIDGE_BEGIN: &str = "=== begin interim context ===";
 
-/// A spec whose root runs on the given engine with both engines
-/// profiled, so a later send may rebind either way.
-fn switch_spec(engine: &str, model: &str, effort: Option<&str>, prompt: &str) -> SessionSpec {
+/// A spec whose root runs on the given engine with every named engine
+/// profiled, so a later send may rebind among them.
+fn switch_spec(
+    profiles: &[&str],
+    engine: &str,
+    model: &str,
+    effort: Option<&str>,
+    prompt: &str,
+) -> SessionSpec {
     SessionSpec {
         engine: engine.to_owned(),
         model: Some(model.to_owned()),
         effort: effort.map(str::to_owned),
         prompt: prompt.to_owned(),
-        profiles: BTreeMap::from([
-            ("claude".to_owned(), "default".to_owned()),
-            ("codex".to_owned(), "default".to_owned()),
-        ]),
+        profiles: profiles
+            .iter()
+            .map(|engine| ((*engine).to_owned(), "default".to_owned()))
+            .collect(),
         ..SessionSpec::default()
     }
 }
@@ -99,6 +115,17 @@ fn test_config(state: &Path) -> Config {
         },
         ..Config::default()
     }
+}
+
+/// The `agent.carry` delivery records, in order.
+fn carries(events: &[Event]) -> Vec<AgentCarry> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::AgentCarry(c) => Some(c.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The engines of the `agent.engine` rebind events, in order.
@@ -224,7 +251,13 @@ async fn a_switch_back_across_a_restart_resumes_the_stored_claude_session_with_a
         .await
         .unwrap();
     let sess = ctx
-        .create_session(switch_spec("claude", CLAUDE_MODEL, None, FACT_PROMPT))
+        .create_session(switch_spec(
+            &["claude", "codex"],
+            "claude",
+            CLAUDE_MODEL,
+            None,
+            FACT_PROMPT,
+        ))
         .await
         .unwrap();
     let sid = sess.id().to_owned();
@@ -383,7 +416,13 @@ async fn codex_exec_resume_survives_interim_workspace_changes() {
         .await
         .unwrap();
     let sess = ctx
-        .create_session(switch_spec("codex", CODEX_MODEL, Some("low"), WRITE_PROMPT))
+        .create_session(switch_spec(
+            &["claude", "codex"],
+            "codex",
+            CODEX_MODEL,
+            Some("low"),
+            WRITE_PROMPT,
+        ))
         .await
         .unwrap();
     let sid = sess.id().to_owned();
@@ -452,6 +491,153 @@ async fn codex_exec_resume_survives_interim_workspace_changes() {
         );
         eprintln!(
             "codex resume ok: thread {thread} resumed over the edited workspace, answer {answer:?}"
+        );
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+}
+
+/// A claude root switches to opencode - a fresh session whose prompt
+/// carries the full replay, sized at the window configured for the pin
+/// model with no fallback mark - and the recalled codeword proves the
+/// replay reached the model, opencode's stream naming no prompt text.
+/// The switch back resumes the stored claude session with a bridge in
+/// its own transcript, and a second switch to opencode resumes the
+/// stored opencode session - same id re-harvested, a bridge-sized carry
+/// - recalling the codeword from its own resumed context. An engine
+/// rebind resets effort by design, so every send pins the model alone.
+#[tokio::test]
+#[ignore = "requires the local docker daemon, claude credentials, and an OPENROUTER_API_KEY"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one choreography drives the replay, bridge, and resume assertions"
+)]
+async fn a_claude_root_switches_into_opencode_and_back_with_a_configured_window() {
+    build_test_image().await;
+    let (state, _claude_profile) = seed_state(&LiveEngine::claude()).await;
+    seed_engine(state.path(), &LiveEngine::opencode()).await;
+    let state_dir = state.path().to_owned();
+    let reads = FsStore::open(&state_dir).unwrap();
+
+    let mut config = test_config(&state_dir);
+    config.engines.insert(
+        "opencode".to_owned(),
+        EngineConfig {
+            windows: BTreeMap::from([(OPENCODE_MODEL.to_owned(), OPENCODE_WINDOW)]),
+            ..EngineConfig::default()
+        },
+    );
+    let ctx = Ctx::builder().config(config).build().await.unwrap();
+    let sess = ctx
+        .create_session(switch_spec(
+            &["claude", "opencode"],
+            "claude",
+            CLAUDE_MODEL,
+            None,
+            FACT_PROMPT,
+        ))
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("live opencode switch session {sid} created");
+
+    let outcome = AssertUnwindSafe(async {
+        wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
+        let claude_id = root_engine_session(&reads, &sid, "claude");
+        eprintln!("turn 1 done on claude, stored session {claude_id}");
+
+        // The first switch: a fresh opencode session whose prompt is the
+        // full replay of the claude turn, sized at the configured window.
+        sess.send_with_engine(RECALL_PROMPT, "opencode", Some(OPENCODE_MODEL), None)
+            .await
+            .unwrap();
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 2).await;
+        let opencode_id = root_engine_session(&reads, &sid, "opencode");
+        let replay = carries(&events);
+        assert_eq!(replay.len(), 1, "one carry per switch: {replay:?}");
+        assert_eq!(replay[0].engine, "opencode");
+        assert_eq!(
+            (replay[0].window, replay[0].fallback),
+            (OPENCODE_WINDOW, false),
+            "the replay is sized at the configured window, no fallback mark: {:?}",
+            replay[0]
+        );
+        assert!(
+            replay[0].tokens > 0 && replay[0].tokens <= replay[0].budget,
+            "the replay charges within its budget: {:?}",
+            replay[0]
+        );
+        let answer = last_result_text(&events);
+        assert!(
+            answer.contains(CODEWORD),
+            "the fresh opencode session recalls the codeword only from the replay: {answer:?}"
+        );
+        eprintln!("fresh switch ok: opencode session {opencode_id} received the replay");
+
+        // The switch back resumes the stored claude session with a
+        // bridge over the interim opencode turn.
+        sess.send_with_engine(INTERIM_PROMPT, "claude", Some(CLAUDE_MODEL), None)
+            .await
+            .unwrap();
+        wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 3).await;
+        assert_eq!(
+            root_engine_session(&reads, &sid, "claude"),
+            claude_id,
+            "the switch-back resumes the stored claude session"
+        );
+        let transcript = native_record(&state_dir, &sid, "claude", &claude_id);
+        assert!(
+            transcript.contains(BRIDGE_BEGIN),
+            "the switch-back turn's input carries the bridge marker"
+        );
+        assert!(
+            !transcript.contains(REPLAY_BEGIN),
+            "the resumed claude session never received a full replay"
+        );
+        eprintln!("switch-back ok: claude session {claude_id} resumed with a bridge");
+
+        // The second switch resumes the stored opencode session with a
+        // bridge over the interim claude turn.
+        sess.send_with_engine(RECALL_PROMPT, "opencode", Some(OPENCODE_MODEL), None)
+            .await
+            .unwrap();
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 4).await;
+        assert_eq!(
+            root_engine_session(&reads, &sid, "opencode"),
+            opencode_id,
+            "the second switch resumes the stored opencode session"
+        );
+        let deliveries = carries(&events);
+        assert_eq!(deliveries.len(), 3, "one carry per switch: {deliveries:?}");
+        let bridge = &deliveries[2];
+        assert_eq!(bridge.engine, "opencode");
+        assert_eq!(
+            (bridge.window, bridge.fallback),
+            (OPENCODE_WINDOW, false),
+            "the bridge is sized at the configured window too: {bridge:?}"
+        );
+        let answer = last_result_text(&events);
+        assert!(
+            answer.contains(CODEWORD),
+            "the resumed opencode session recalls the codeword: {answer:?}"
+        );
+        assert_eq!(
+            engine_switches(&events),
+            vec![
+                "opencode".to_owned(),
+                "claude".to_owned(),
+                "opencode".to_owned()
+            ],
+            "one agent.engine per accepted rebind"
+        );
+        eprintln!(
+            "opencode resume ok: session {opencode_id} resumed with a bridge, answer {answer:?}"
         );
     })
     .catch_unwind()

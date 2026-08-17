@@ -1,21 +1,25 @@
 //! Live env-profile turns through the wire, ignored by default: an
 //! env-kind profile created over `profile.create`/`profile.set_env`
-//! carries API-key auth and a proxy base URL, the `engine.status`
-//! sweep reports it authenticated with the account identity unknown,
-//! and one pinned turn per engine completes against the proxied
-//! backend. The proxy host enters the session's egress allow set from
-//! the profile's base-URL env key alone; the tests set no egress
-//! fields of their own.
+//! carries API-key auth (and, for claude and codex, a proxy base URL),
+//! the `engine.status` sweep reports it authenticated with the account
+//! identity unknown, and one pinned turn per engine completes. The
+//! proxy host enters the session's egress allow set from the profile's
+//! base-URL env key alone; the tests set no egress fields of their
+//! own. opencode is env-kind only, so its arm is the engine's one auth
+//! path: the key alone, against its provider domain.
 //!
 //! Run explicitly (needs the local docker daemon, the sandbox image
-//! build context, and a proxy speaking both provider protocols):
+//! build context, a proxy speaking both provider protocols for the
+//! claude and codex arms, and `OPENROUTER_API_KEY` for the opencode
+//! arm):
 //! `CTX_LIVE_PROXY_ORIGIN=https://proxy.example CTX_LIVE_PROXY_KEY=... \
+//!  OPENROUTER_API_KEY=... \
 //!  cargo test -p ctx --test env_profile_live -- --ignored --test-threads 1`
 //!
 //! `CTX_LIVE_PROXY_ORIGIN` is the proxy's origin with no path: the
 //! claude profile takes it verbatim as `ANTHROPIC_BASE_URL`, the codex
-//! profile takes it `/v1`-suffixed as `OPENAI_BASE_URL`. Both values
-//! reach the daemon only over the wire and are never printed.
+//! profile takes it `/v1`-suffixed as `OPENAI_BASE_URL`. Every key
+//! value reaches the daemon only over the wire and is never printed.
 
 #![expect(
     clippy::unwrap_used,
@@ -81,6 +85,11 @@ fn proxy_origin() -> String {
 /// The proxy API key, from the runner's env.
 fn proxy_key() -> String {
     std::env::var("CTX_LIVE_PROXY_KEY").expect("CTX_LIVE_PROXY_KEY must carry the proxy API key")
+}
+
+/// The openrouter API key, from the runner's env.
+fn openrouter_key() -> String {
+    std::env::var("OPENROUTER_API_KEY").expect("OPENROUTER_API_KEY must carry the openrouter key")
 }
 
 /// Boots `ctx serve` on a fresh state dir seeded with the engine's
@@ -303,4 +312,43 @@ async fn an_env_profile_codex_turn_authenticates_and_completes_through_the_proxy
         "every turn_context names the pinned model: {models:?}"
     );
     eprintln!("codex rollout turn_context models: {models:?}");
+}
+
+/// The opencode turn is the env-kind-only engine's whole auth story:
+/// the profile's `OPENROUTER_API_KEY` reaches the engine as process
+/// env, the turn completes against the provider domain, and no
+/// credential artifact exists anywhere in the state dir afterwards -
+/// nothing persists to `auth.json` on this path.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and an OPENROUTER_API_KEY"]
+async fn an_env_profile_opencode_turn_authenticates_from_the_key_alone() {
+    let engine = LiveEngine::opencode();
+    let env = BTreeMap::from([("OPENROUTER_API_KEY".to_owned(), openrouter_key())]);
+    let (state, sid) = env_profile_turn(&engine, None, env).await;
+
+    for artifact in ["auth.json", "mcp-auth.json"] {
+        assert!(
+            !file_named_exists(state.path(), artifact),
+            "an env profile leaves no {artifact} anywhere in the state dir"
+        );
+    }
+
+    // The engine's own state landed session-side through the shadow
+    // symlinks, and the stream's first line carried the engine session.
+    let session_dir = state.path().join("sessions").join(&sid);
+    let db = session_dir.join("engine/opencode/.local/share/opencode/opencode.db");
+    assert!(
+        fs::metadata(&db).unwrap().len() > 0,
+        "the sqlite store lands in session-owned state"
+    );
+    let mut lines = Vec::new();
+    collect_json_lines(&session_dir.join("raw"), "", &mut lines);
+    let session = lines
+        .iter()
+        .find_map(|v| v.get("sessionID").and_then(Value::as_str));
+    assert!(
+        session.is_some_and(|id| !id.is_empty()),
+        "every stream event carries the engine session id"
+    );
+    eprintln!("opencode engine session: {session:?}");
 }

@@ -3,17 +3,18 @@
 //! rebinds the agent, and the resumed turn runs on the new model while
 //! continuing the same conversation. Each engine's own record proves
 //! the switch: the verbatim claude stream names the model per turn, the
-//! codex rollout records one `turn_context` per turn.
+//! codex rollout records one `turn_context` per turn, and opencode's
+//! sqlite store keeps each assistant message's model id.
 //!
 //! Run explicitly (needs a logged-in host claude, a logged-in host
-//! codex - `CODEX_HOME` is honored - and the sandbox image build
-//! context):
+//! codex - `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
+//! process env, and the sandbox image build context):
 //! `cargo test -p ctx --test model_change_live -- --ignored --test-threads 1`
 //!
 //! The tests build only the dedicated `ctx-sandbox-test:latest` tag and
 //! destroy their sandboxes even when an assertion fails. Credentials
-//! are copied as opaque bytes; their contents are never read or
-//! printed.
+//! are copied as opaque bytes and env keys land only in the profile's
+//! host-side env file; their contents are never read or printed.
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 #![expect(
@@ -321,6 +322,139 @@ async fn a_send_with_a_model_resumes_the_codex_thread_on_the_new_model() {
             "the resumed thread recalls the codeword: {answer:?}"
         );
         eprintln!("live codex model-change ok: turn models {models:?}, answer {answer:?}");
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+}
+
+/// The second model an opencode rebind lands on; the pin is the first.
+/// Both are in the pinned binary's compiled openrouter catalog.
+const OPENCODE_SECOND_MODEL: &str = "openrouter/openai/gpt-4.1-mini";
+
+/// The opencode data root under the session engine dir: the sqlite
+/// store and its sidecars land here through the profile's shadow links.
+const OPENCODE_DATA_ROOT: &str = "engine/opencode/.local/share/opencode";
+
+/// Whether the engine's own store records an assistant message on the
+/// model: opencode keeps each message's `modelID` in a JSON `data`
+/// column, and a message row is far smaller than a page, so its text
+/// sits contiguous in the database file or its `-wal` sidecar. Every
+/// file under the session-side data root is scanned bytewise for the
+/// serialized field.
+fn opencode_store_records_model(state: &Path, sid: &str, model: &str) -> bool {
+    let bare = model
+        .strip_prefix("openrouter/")
+        .expect("opencode models are provider-prefixed slugs");
+    let needle = format!(r#""modelID":"{bare}""#);
+    let root = state.join("sessions").join(sid).join(OPENCODE_DATA_ROOT);
+    let mut files = Vec::new();
+    collect_files(&root, &mut files);
+    assert!(
+        !files.is_empty(),
+        "no engine state under {}",
+        root.display()
+    );
+    files.iter().any(|path| {
+        let bytes = fs::read(path).unwrap();
+        bytes
+            .windows(needle.len())
+            .any(|window| window == needle.as_bytes())
+    })
+}
+
+/// The regular files under a directory tree.
+fn collect_files(dir: &Path, into: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files(&path, into);
+        } else if path.is_file() {
+            into.push(path);
+        }
+    }
+}
+
+/// The rebind rides the follow-up send: one `agent.model` fires with
+/// the new model, the resumed turn rides the stored session (`--session`
+/// with a new `-m`), the engine's sqlite store records assistant
+/// messages on both models, and the recalled codeword proves the same
+/// conversation continued across the switch. No stream event carries
+/// the served model, so the store is the engine-side record.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and an OPENROUTER_API_KEY"]
+async fn a_send_with_a_model_resumes_the_opencode_session_on_the_new_model() {
+    build_test_image().await;
+    let engine = LiveEngine::opencode();
+    let first_model = engine.model;
+    let (state, _profile_dir) = seed_state(&engine).await;
+    let config = Config {
+        state_dir: state.path().to_owned(),
+        sandbox: SandboxConfig {
+            image: TEST_TAG.to_owned(),
+            ..SandboxConfig::default()
+        },
+        ..Config::default()
+    };
+    let ctx = Ctx::builder().config(config).build().await.unwrap();
+    let sess = ctx
+        .create_session(SessionSpec {
+            engine: "opencode".to_owned(),
+            model: Some(first_model.to_owned()),
+            effort: None,
+            prompt: CODEX_FACT_PROMPT.to_owned(),
+            profiles: BTreeMap::from([("opencode".to_owned(), "default".to_owned())]),
+            ..SessionSpec::default()
+        })
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("live opencode model-change session {sid} created");
+
+    let reads = FsStore::open(state.path()).unwrap();
+    let outcome = AssertUnwindSafe(async {
+        wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
+        let session = root_engine_session(&reads, &sid, "opencode");
+        eprintln!("turn 1 done on {first_model}, stored session {session}");
+        assert!(
+            opencode_store_records_model(state.path(), &sid, first_model),
+            "the store records turn 1's assistant message on {first_model}"
+        );
+
+        sess.send_with_model(CODEX_RECALL_PROMPT, OPENCODE_SECOND_MODEL, None)
+            .await
+            .unwrap();
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 2).await;
+
+        assert_eq!(
+            model_rebinds(&events),
+            vec![(OPENCODE_SECOND_MODEL.to_owned(), None)],
+            "one agent.model per accepted rebind, carrying the new model"
+        );
+        assert_eq!(
+            root_engine_session(&reads, &sid, "opencode"),
+            session,
+            "the model rebind resumes the stored session"
+        );
+        assert!(
+            opencode_store_records_model(state.path(), &sid, OPENCODE_SECOND_MODEL),
+            "the store records the resumed turn's assistant message on {OPENCODE_SECOND_MODEL}"
+        );
+
+        let answer = last_result_text(&events);
+        assert!(
+            answer.contains(CODEX_CODEWORD),
+            "the resumed session recalls the codeword: {answer:?}"
+        );
+        eprintln!("live opencode model-change ok: answer {answer:?}");
     })
     .catch_unwind()
     .await;

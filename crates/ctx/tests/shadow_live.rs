@@ -3,18 +3,20 @@
 //! profile and session mounts, and its state lands session-owned on the
 //! host by traveling through the profile's shadow symlinks - the claude
 //! transcript through `projects`, the codex rollout and sqlite state
-//! through the full `CODEX_HOME` shadow set.
+//! through the full `CODEX_HOME` shadow set, the opencode sqlite store
+//! through the nested data-root links under its `HOME`.
 //!
 //! Run explicitly (needs a logged-in host claude, a logged-in host
-//! codex - `CODEX_HOME` is honored - and the sandbox image build
-//! context):
+//! codex - `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
+//! process env, and the sandbox image build context):
 //! `cargo test -p ctx --test shadow_live -- --ignored --test-threads 1`
 //!
 //! The test builds only the dedicated `ctx-sandbox-test:latest` tag,
 //! creates only containers labeled with its own random session id plus a
 //! `ctx.test` marker, and removes them even when an assertion fails.
-//! Credentials are copied as opaque bytes; their contents are never read
-//! or printed.
+//! Credentials are copied as opaque bytes and env keys land only in the
+//! profile's host-side env file; their contents are never read or
+//! printed.
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 #![expect(
@@ -28,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ctx::engine::codex::CodexEngine;
+use ctx::engine::opencode::OpencodeEngine;
 use ctx::engine::{Engine, ExecSpec, ProfileAuth, TurnEnd, TurnSpec, uuid_v4};
 use ctx::profiles::{ShadowKind, shadow_entries};
 
@@ -46,7 +49,7 @@ mod common_sandbox;
 #[path = "common/shim.rs"]
 mod common_shim;
 use common_exec::run;
-use common_live::{LiveEngine, run_turn, with_live_session};
+use common_live::{LiveEngine, profile_env, run_turn, run_turn_env, with_live_session};
 use common_shim::BRIDGE_PROXY_URL;
 
 const PROMPT: &str = "Reply with exactly: ok";
@@ -216,12 +219,12 @@ fn rollout_files(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Asserts every codex shadow entry still resolves through the
+/// Asserts every shadow entry of the engine still resolves through the
 /// profile's symlink into the session engine dir, with the session-side
 /// target matching the entry's kind.
-fn assert_codex_shadow_resolves(state: &Path, sid: &str, profile_dir: &Path) {
-    let engine_dir = state.join("sessions").join(sid).join("engine/codex");
-    for entry in shadow_entries("codex") {
+fn assert_shadow_resolves(engine: &str, state: &Path, sid: &str, profile_dir: &Path) {
+    let engine_dir = state.join("sessions").join(sid).join("engine").join(engine);
+    for entry in shadow_entries(engine) {
         let link = profile_dir.join(entry.name);
         let meta = fs::symlink_metadata(&link).unwrap();
         assert!(
@@ -231,7 +234,7 @@ fn assert_codex_shadow_resolves(state: &Path, sid: &str, profile_dir: &Path) {
         );
         assert_eq!(
             fs::read_link(&link).unwrap(),
-            Path::new("/ctx/engine/codex").join(entry.name),
+            Path::new("/ctx/engine").join(engine).join(entry.name),
             "the {} symlink should target the session engine mount",
             entry.name
         );
@@ -251,9 +254,9 @@ fn assert_codex_shadow_resolves(state: &Path, sid: &str, profile_dir: &Path) {
     }
 }
 
-/// Session-state files (rollouts, sqlite databases) reachable under a
+/// Session-state files matching the name predicate reachable under a
 /// directory without following symlinks.
-fn real_session_state(dir: &Path) -> Vec<PathBuf> {
+fn real_session_state(dir: &Path, is_state: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -265,15 +268,27 @@ fn real_session_state(dir: &Path) -> Vec<PathBuf> {
             continue;
         }
         if meta.is_dir() {
-            found.extend(real_session_state(&path));
-        } else if path.file_name().is_some_and(|name| {
-            let name = name.to_string_lossy();
-            name.starts_with("rollout-") || name.ends_with(".sqlite")
-        }) {
+            found.extend(real_session_state(&path, is_state));
+        } else if path
+            .file_name()
+            .is_some_and(|name| is_state(&name.to_string_lossy()))
+        {
             found.push(path);
         }
     }
     found
+}
+
+/// Whether a file name is codex session state: a rollout or a sqlite
+/// database.
+fn is_codex_state(name: &str) -> bool {
+    name.starts_with("rollout-") || name.ends_with(".sqlite")
+}
+
+/// Whether a file name is opencode session state: the sqlite store or
+/// one of its `-wal`/`-shm` sidecars.
+fn is_opencode_state(name: &str) -> bool {
+    name.starts_with("opencode.db")
 }
 
 #[tokio::test]
@@ -294,7 +309,7 @@ async fn a_codex_turn_writes_its_state_through_the_shadow_home() {
         .await;
         assert_eq!(outcome.end, Some(TurnEnd::Completed), "the turn succeeds");
 
-        assert_codex_shadow_resolves(live.state.path(), &live.sid, &live.profile_dir);
+        assert_shadow_resolves("codex", live.state.path(), &live.sid, &live.profile_dir);
 
         let engine_dir = live
             .state
@@ -322,7 +337,7 @@ async fn a_codex_turn_writes_its_state_through_the_shadow_home() {
         );
         eprintln!("session-side sqlite sizes: {sqlite_sizes:?}");
 
-        let leaked = real_session_state(&live.profile_dir);
+        let leaked = real_session_state(&live.profile_dir, &is_codex_state);
         assert!(
             leaked.is_empty(),
             "the profile mount should carry no session state: {leaked:?}"
@@ -341,6 +356,94 @@ async fn a_codex_turn_writes_its_state_through_the_shadow_home() {
             after.mtime_nsec(),
             if untouched { "untouched" } else { "rewritten" }
         );
+    })
+    .await;
+}
+
+fn opencode_turn_spec(prompt: &str) -> TurnSpec {
+    TurnSpec {
+        engine_session: None,
+        prompt: prompt.to_owned(),
+        model: LiveEngine::opencode().model.to_owned(),
+        effort: None,
+        max_turns: None,
+        max_budget_usd: None,
+        tool_timeout_s: 120,
+        prologue: None,
+        system_prompt_extra: None,
+        tools: None,
+        settings: None,
+        kit: None,
+        watched: false,
+    }
+}
+
+/// The opencode data root under the engine's `HOME`, the parent every
+/// shadow entry but `.local/state/opencode` nests under.
+const OPENCODE_DATA_ROOT: &str = ".local/share/opencode";
+
+const OPENCODE_PROMPT: &str = "Do not use any tools. Reply with exactly: ok";
+
+/// A tool-free opencode turn writes its sqlite store into session-owned
+/// state through the nested shadow links, whose real-directory parents
+/// and every symlink survive the run; the profile keeps no session
+/// state and, on the env-kind path, gains no credential artifact.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and an OPENROUTER_API_KEY"]
+async fn an_opencode_turn_writes_its_state_through_the_shadow_home() {
+    let live_engine = LiveEngine::opencode();
+    with_live_session(&live_engine, OPENCODE_PROMPT, async |live| {
+        let engine = OpencodeEngine::new();
+        let auth = profile_env(live.state.path(), &live_engine);
+        let (_, outcome) = run_turn_env(
+            &live.driver,
+            &live.sandbox,
+            &engine,
+            &opencode_turn_spec(OPENCODE_PROMPT),
+            &auth,
+        )
+        .await;
+        assert_eq!(outcome.end, Some(TurnEnd::Completed), "the turn succeeds");
+
+        assert_shadow_resolves("opencode", live.state.path(), &live.sid, &live.profile_dir);
+        for parent in [".local", ".local/share", OPENCODE_DATA_ROOT, ".local/state"] {
+            let meta = fs::symlink_metadata(live.profile_dir.join(parent)).unwrap();
+            assert!(
+                meta.is_dir() && !meta.file_type().is_symlink(),
+                "{parent} should stay a real profile directory"
+            );
+        }
+
+        let data_root = live
+            .state
+            .path()
+            .join("sessions")
+            .join(&live.sid)
+            .join("engine/opencode")
+            .join(OPENCODE_DATA_ROOT);
+        let db = data_root.join("opencode.db");
+        let db_len = fs::metadata(&db).unwrap().len();
+        assert!(
+            db_len > 0,
+            "the turn should write the sqlite store through the db symlink"
+        );
+        eprintln!("session-side store {db_len} bytes");
+
+        let leaked = real_session_state(&live.profile_dir, &is_opencode_state);
+        assert!(
+            leaked.is_empty(),
+            "the profile mount should carry no session state: {leaked:?}"
+        );
+        for artifact in ["auth.json", "mcp-auth.json"] {
+            assert!(
+                !live
+                    .profile_dir
+                    .join(OPENCODE_DATA_ROOT)
+                    .join(artifact)
+                    .exists(),
+                "env-kind auth persists no {artifact} in the profile"
+            );
+        }
     })
     .await;
 }

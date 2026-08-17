@@ -6,14 +6,14 @@
 //! unchanged model beside the new effort.
 //!
 //! Run explicitly (needs a logged-in host claude, a logged-in host
-//! codex - `CODEX_HOME` is honored - and the sandbox image build
-//! context):
+//! codex - `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
+//! process env, and the sandbox image build context):
 //! `cargo test -p ctx --test effort_change_live -- --ignored --test-threads 1`
 //!
 //! The tests build only the dedicated `ctx-sandbox-test:latest` tag and
 //! destroy their sandboxes even when an assertion fails. Credentials
-//! are copied as opaque bytes; their contents are never read or
-//! printed.
+//! are copied as opaque bytes and env keys land only in the profile's
+//! host-side env file; their contents are never read or printed.
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 #![expect(
@@ -63,6 +63,7 @@ const STAGE_WAIT: Duration = Duration::from_mins(5);
 
 const CLAUDE_MODEL: &str = "haiku";
 const CODEX_MODEL: &str = "gpt-5.6-luna";
+const OPENCODE_MODEL: &str = "openrouter/openai/gpt-4.1-nano";
 
 const CODEWORD: &str = "ember-lantern-42";
 
@@ -329,6 +330,71 @@ async fn an_effort_only_send_resumes_the_codex_thread_at_the_new_effort() {
             "the resumed thread recalls the codeword: {answer:?}"
         );
         eprintln!("live codex effort-change ok: turn contexts {contexts:?}, answer {answer:?}");
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+}
+
+/// The rebind rides a send carrying the pinned model and a new effort;
+/// one `agent.model` fires with the unchanged model and the new effort,
+/// and the resumed turn completes on the stored session. Effort reaches
+/// opencode as `--variant`, whose legal ids are per-model in the
+/// binary's catalog: the pin model has none, so the engine drops the
+/// value in silence and the turn runs unconfigured - no stream field
+/// and no store column reflects it. The arm proves the rebind and the
+/// completed resume, not an engine-side effect.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and an OPENROUTER_API_KEY"]
+async fn an_effort_only_send_resumes_the_opencode_session_at_the_new_binding() {
+    build_test_image().await;
+    let engine = LiveEngine::opencode();
+    let (state, _profile_dir) = seed_state(&engine).await;
+    let ctx = Ctx::builder()
+        .config(test_config(state.path()))
+        .build()
+        .await
+        .unwrap();
+    let sess = ctx
+        .create_session(effort_spec(&engine, OPENCODE_MODEL, "low"))
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("live opencode effort-change session {sid} created");
+
+    let reads = FsStore::open(state.path()).unwrap();
+    let outcome = AssertUnwindSafe(async {
+        wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
+        let session = root_engine_session(&reads, &sid, "opencode");
+        eprintln!("turn 1 done at effort low, stored session {session}");
+
+        // The effort-only rebind: same model, new effort.
+        sess.send_with_model(RECALL_PROMPT, OPENCODE_MODEL, Some("high"))
+            .await
+            .unwrap();
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 2).await;
+
+        assert_eq!(
+            model_rebinds(&events),
+            vec![(OPENCODE_MODEL.to_owned(), Some("high".to_owned()))],
+            "one agent.model per accepted rebind, unchanged model, new effort"
+        );
+        assert_eq!(
+            root_engine_session(&reads, &sid, "opencode"),
+            session,
+            "the effort rebind resumes the stored session"
+        );
+        let answer = last_result_text(&events);
+        assert!(
+            answer.contains(CODEWORD),
+            "the resumed session recalls the codeword: {answer:?}"
+        );
+        eprintln!("live opencode effort-change ok: rebind event carried, answer {answer:?}");
     })
     .catch_unwind()
     .await;

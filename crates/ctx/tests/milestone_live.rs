@@ -5,19 +5,21 @@
 //! one after a detach), and the session ends with a schema-validated
 //! `ctx result`. The claude demo runs twice - once through the public
 //! crate API, once through a JSONL wire client against the real
-//! `ctx serve` binary - and the codex demo re-runs the same narrative
-//! through the crate API, phrased for codex's native tool names. A
-//! fourth test crosses engines: a claude root spawns a codex child and
-//! reads the file it wrote into the shared workspace.
+//! `ctx serve` binary - and the codex and opencode demos re-run the
+//! same narrative through the crate API, phrased for their native tool
+//! names. The cross-engine tests: a claude root spawns a codex child,
+//! then an opencode child, and reads the file each wrote into the
+//! shared workspace.
 //!
 //! Run explicitly (needs a logged-in host claude, a logged-in host
-//! codex - `CODEX_HOME` is honored - and the sandbox image build
-//! context):
+//! codex - `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
+//! process env, and the sandbox image build context):
 //! `cargo test -p ctx --test milestone_live -- --ignored --test-threads 1`
 //!
 //! The tests build only the dedicated `ctx-sandbox-test:latest` tag and
 //! destroy their sandboxes even when an assertion fails. Credentials are
-//! copied as opaque bytes; their contents are never read or printed.
+//! copied as opaque bytes and env keys land only in the profile's
+//! host-side env file; their contents are never read or printed.
 
 #![expect(
     clippy::unwrap_used,
@@ -89,6 +91,10 @@ struct Demo {
     /// The child's whole prompt, phrased for the engine's tools; the
     /// root replaces FIRST with the delivered codeword.
     child_prompt: &'static str,
+    /// Extra wording on the FIRST substitution the spawn step asks for,
+    /// following that step's command; empty where the model substitutes
+    /// from the step text alone.
+    placeholder_rule: &'static str,
 }
 
 impl Demo {
@@ -103,6 +109,7 @@ impl Demo {
                 your Edit tool to replace root-was-here with FIRST in that file. Then stop \
                 working. If any further message arrives later, reply with only the word \
                 acknowledged and run no tools.",
+            placeholder_rule: "",
         }
     }
 
@@ -117,13 +124,33 @@ impl Demo {
                 to replace root-was-here with FIRST in that file. Then stop working. If any \
                 further message arrives later, reply with only the word acknowledged and run \
                 no tools.",
+            placeholder_rule: "",
+        }
+    }
+
+    fn opencode() -> Self {
+        Self {
+            engine: "opencode",
+            model: "openrouter/openai/gpt-4.1-nano",
+            effort: None,
+            write_tool: "write tool",
+            shell_tool: "bash tool",
+            child_prompt: "First use your read tool to read /workspace/shared.txt, then use \
+                your edit tool to replace root-was-here with FIRST in that file. Then stop \
+                working. If any further message arrives later, reply with only the word \
+                acknowledged and run no tools.",
+            placeholder_rule: "In that command, FIRST is a placeholder: type the codeword \
+                step 2 printed in its place. Example: had step 2 printed tulip-7, you would run \
+                the command with `with tulip-7 in that file` where it says `with FIRST in that \
+                file`.\n",
         }
     }
 
     fn live(&self) -> LiveEngine {
         match self.engine {
             "claude" => LiveEngine::claude(),
-            _ => LiveEngine::codex(),
+            "codex" => LiveEngine::codex(),
+            _ => LiveEngine::opencode(),
         }
     }
 
@@ -144,6 +171,7 @@ impl Demo {
             write_tool,
             shell_tool,
             child_prompt,
+            placeholder_rule,
             ..
         } = self;
         format!(
@@ -158,6 +186,7 @@ impl Demo {
              3. Use your {shell_tool} to run the following command, after replacing FIRST \
              with the first codeword from step 2:\n\
              ctx spawn {flags} --prompt \"{child_prompt}\"\n\
+             {placeholder_rule}\
              4. End your turn with the single word: spawned\n\
              \n\
              Handle every later message by its content:\n\
@@ -577,6 +606,12 @@ async fn milestone_codex_via_crate() {
     milestone_crate(&Demo::codex()).await;
 }
 
+#[tokio::test]
+#[ignore = "requires the local docker daemon and an OPENROUTER_API_KEY"]
+async fn milestone_opencode_via_crate() {
+    milestone_crate(&Demo::opencode()).await;
+}
+
 async fn next_frame(client: &mut Client) -> Frame {
     common_wire::next_frame(client, STAGE_WAIT).await
 }
@@ -711,34 +746,49 @@ async fn milestone_via_wire() {
     .await;
 }
 
-const CROSS_LINE: &str = "codex-crossed-over";
-const CROSS_PATH: &str = "/workspace/from-codex.txt";
+/// The line the cross-engine child writes, naming its engine.
+fn cross_line(child: &Demo) -> String {
+    format!("{}-crossed-over", child.engine)
+}
 
-const CROSS_PROMPT: &str = "\
-You drive a scripted integration run. Follow the numbered steps exactly and in order. Run \
-each ctx command as its own separate Bash tool call and wait for its output before the \
-next step. Never run `ctx wait`.\n\
-\n\
-1. Use your Bash tool to run exactly: ctx spawn --engine codex --model gpt-5.6-luna \
---effort low --prompt \"Create the file /workspace/from-codex.txt and then stop working. \
-The file's single line must be exactly: codex-crossed-over\"\n\
-2. End your turn with the single word: spawned\n\
-\n\
-When a message starting with \"Agent a2 completed\" arrives: use your Read tool to read \
-/workspace/from-codex.txt, then use your Bash tool to run the following command, after \
-replacing LINE with that file's single line of text:\n\
-echo '{\"child_line\":\"LINE\"}' | ctx result\n\
-Then end your turn with the single word: done\n";
+/// The workspace file the cross-engine child writes, named for its
+/// engine.
+fn cross_file(child: &Demo) -> String {
+    format!("from-{}.txt", child.engine)
+}
 
-fn cross_spec() -> SessionSpec {
+/// The claude root's script: spawn the child on its engine, model, and
+/// effort, then read the file it wrote back into the typed result.
+fn cross_prompt(child: &Demo) -> String {
+    format!(
+        "You drive a scripted integration run. Follow the numbered steps exactly and in \
+         order. Run each ctx command as its own separate Bash tool call and wait for its \
+         output before the next step. Never run `ctx wait`.\n\
+         \n\
+         1. Use your Bash tool to run exactly: ctx spawn {flags} --prompt \"Create the file \
+         {path} and then stop working. The file's single line must be exactly: {line}\"\n\
+         2. End your turn with the single word: spawned\n\
+         \n\
+         When a message starting with \"Agent a2 completed\" arrives: use your Read tool to \
+         read {path}, then use your Bash tool to run the following command, after replacing \
+         LINE with that file's single line of text:\n\
+         echo '{{\"child_line\":\"LINE\"}}' | ctx result\n\
+         Then end your turn with the single word: done\n",
+        flags = child.spawn_flags(),
+        path = format!("/workspace/{}", cross_file(child)),
+        line = cross_line(child),
+    )
+}
+
+fn cross_spec(child: &Demo) -> SessionSpec {
     SessionSpec {
         engine: "claude".to_owned(),
         model: Some("haiku".to_owned()),
         effort: None,
-        prompt: CROSS_PROMPT.to_owned(),
+        prompt: cross_prompt(child),
         profiles: BTreeMap::from([
             ("claude".to_owned(), "default".to_owned()),
-            ("codex".to_owned(), "default".to_owned()),
+            (child.engine.to_owned(), "default".to_owned()),
         ]),
         result_schema: Some(json!({
             "type": "object",
@@ -750,9 +800,10 @@ fn cross_spec() -> SessionSpec {
     }
 }
 
-/// Drives the cross-engine narrative - a claude root spawns a codex
-/// child into the shared workspace - and returns the session result.
-async fn run_cross_engine(flow: &mut impl Flow) -> SessionResult {
+/// Drives the cross-engine narrative - a claude root spawns a child on
+/// another engine into the shared workspace - and returns the session
+/// result.
+async fn run_cross_engine(flow: &mut impl Flow, child: &Demo) -> SessionResult {
     let mut cursor = Cursor::default();
     expect_agent_started(flow, &mut cursor, &Demo::claude(), "a1", None, 0).await;
 
@@ -764,14 +815,14 @@ async fn run_cross_engine(flow: &mut impl Flow) -> SessionResult {
         _ => None,
     })
     .await;
-    for flag in ["--engine codex", "--model gpt-5.6-luna", "--effort low"] {
-        assert!(
-            spawn_command.contains(flag),
-            "the spawn pins the codex child with {flag}: {spawn_command}"
-        );
-    }
+    let flags = child.spawn_flags();
+    assert!(
+        spawn_command.contains(&flags),
+        "the spawn pins the {} child with {flags}: {spawn_command}",
+        child.engine
+    );
 
-    expect_agent_started(flow, &mut cursor, &Demo::codex(), "a2", Some("a1"), 1).await;
+    expect_agent_started(flow, &mut cursor, child, "a2", Some("a1"), 1).await;
 
     let finished = expect(flow, &mut cursor, "the child finish", |e| match e {
         Event::AgentFinished(f) if f.agent_id == "a2" => Some(f.clone()),
@@ -793,46 +844,54 @@ async fn run_cross_engine(flow: &mut impl Flow) -> SessionResult {
     result
 }
 
-#[tokio::test]
-#[ignore = "requires the local docker daemon plus claude and codex credentials"]
-async fn cross_engine_spawn_via_crate() {
+/// Runs the cross-engine narrative through the crate API with the
+/// given child engine.
+async fn cross_engine_crate(child: &Demo) {
     build_test_image().await;
     let (state, _claude_profile) = seed_state(&LiveEngine::claude()).await;
-    seed_engine(state.path(), &LiveEngine::codex()).await;
+    seed_engine(state.path(), &child.live()).await;
     let ctx = Ctx::builder()
         .config(test_config(state.path()))
         .build()
         .await
         .unwrap();
-    let sess = ctx.create_session(cross_spec()).await.unwrap();
+    let sess = ctx.create_session(cross_spec(child)).await.unwrap();
     let sid = sess.id().to_owned();
-    eprintln!("cross-engine session {sid} created");
+    eprintln!(
+        "cross-engine session {sid} created, child on {}",
+        child.engine
+    );
 
     let mut flow = CrateFlow {
         sess: sess.clone(),
         stream: sess.events(),
     };
     let outcome = AssertUnwindSafe(async {
-        let result = run_cross_engine(&mut flow).await;
+        let result = run_cross_engine(&mut flow, child).await;
         let structured = result
             .structured
             .as_ref()
             .expect("the result validated against the schema");
         let line = structured["child_line"].as_str().unwrap();
+        let expected = cross_line(child);
         assert!(
-            line.contains(CROSS_LINE),
-            "the root read the codex child's file back: {line:?}"
+            line.contains(&expected),
+            "the root read the {} child's file back: {line:?}",
+            child.engine
         );
+        let file = cross_file(child);
         let host_path = state
             .path()
             .join("sessions")
             .join(&sid)
-            .join("workspace/from-codex.txt");
+            .join("workspace")
+            .join(&file);
         let content =
             std::fs::read_to_string(&host_path).expect("the child's file lands on the host");
         assert!(
-            content.contains(CROSS_LINE),
-            "the codex child wrote the shared workspace at {CROSS_PATH}: {content:?}"
+            content.contains(&expected),
+            "the {} child wrote the shared workspace at /workspace/{file}: {content:?}",
+            child.engine
         );
         eprintln!("cross-engine result: {structured}");
     })
@@ -844,6 +903,18 @@ async fn cross_engine_spawn_via_crate() {
         std::panic::resume_unwind(panic);
     }
     killed.expect("the session sandbox should be destroyed");
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon plus claude and codex credentials"]
+async fn cross_engine_spawn_via_crate() {
+    cross_engine_crate(&Demo::codex()).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon, claude credentials, and an OPENROUTER_API_KEY"]
+async fn cross_engine_spawn_opencode_via_crate() {
+    cross_engine_crate(&Demo::opencode()).await;
 }
 
 // Named agent definitions, live: one spawn-by-name per engine.

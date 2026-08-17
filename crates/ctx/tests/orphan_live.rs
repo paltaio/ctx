@@ -1,19 +1,23 @@
 //! Live orphan-recovery smoke against the local daemon, ignored by
-//! default: a manager-owned claude session starts a long bash command in
-//! the sandbox, the manager's runtime is torn down mid-turn the way a
-//! dying daemon would be (the container and its engine process survive),
-//! and a fresh manager over the same state dir reconciles the container
-//! as orphaned, quiesces the leftover engine process, and resumes the
-//! engine session with a follow-up that must recall the first turn.
+//! default: a manager-owned session starts a long bash command in the
+//! sandbox, the manager's runtime is torn down mid-turn the way a dying
+//! daemon would be (the container and its engine process survive), and
+//! a fresh manager over the same state dir reconciles the container as
+//! orphaned, quiesces the leftover engine process, and resumes the
+//! engine session with a follow-up that must recall the first turn. One
+//! test per engine: claude, and opencode - whose stream reports a tool
+//! call only after it finished, so the running command shows in the
+//! container's process list alone.
 //!
-//! Run explicitly (needs a logged-in host claude and the sandbox image
-//! build context):
+//! Run explicitly (needs a logged-in host claude, `OPENROUTER_API_KEY`
+//! in the test process env, and the sandbox image build context):
 //! `cargo test -p ctx --test orphan_live -- --ignored --test-threads 1`
 //!
 //! The test builds only the dedicated `ctx-sandbox-test:latest` tag,
 //! creates only containers labeled with the session id plus a `ctx.test`
 //! marker, and removes them even when an assertion fails. Credentials
-//! are copied as opaque bytes; their contents are never read or printed.
+//! are copied as opaque bytes and env keys land only in the profile's
+//! host-side env file; their contents are never read or printed.
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 #![expect(
@@ -23,12 +27,14 @@
 
 use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ctx::egress::proxy::EgressProxy;
-use ctx::engine::ExecSpec;
 use ctx::engine::claude::ClaudeEngine;
+use ctx::engine::opencode::OpencodeEngine;
+use ctx::engine::{Engine, ExecSpec};
 use ctx::harness::{HarnessConfig, HarnessServer};
 use ctx::sandbox::{DeploymentScope, DockerDriver, SandboxDriver, SandboxId, SandboxRegistry};
 use ctx::server::EventHub;
@@ -38,7 +44,6 @@ use ctx::session::{
 use ctx::store::{FsStore, Store};
 use ctx::wire::{Event, SessionCreate, SessionState};
 use futures_util::FutureExt;
-use serde_json::Value;
 use tokio::sync::watch;
 
 #[path = "common/credentials.rs"]
@@ -72,18 +77,22 @@ const FOLLOW_UP: &str = "Do not wait for that command and do not run any more to
     short sentence, state the exact shell command you were asked to run at the start of this \
     session, then end your turn.";
 
-/// Whether a bash tool call carrying the sleep command has started.
-fn sleep_started(events: &[Event]) -> bool {
-    events.iter().any(|e| match e {
-        Event::ToolStarted(t) => {
-            t.tool == "bash"
-                && t.args
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .is_some_and(|c| c.contains("sleep 300"))
-        }
-        _ => false,
-    })
+/// The engine's adapter, registered on every manager the test builds.
+fn adapter(engine: &LiveEngine) -> Arc<dyn Engine> {
+    match engine.id {
+        "claude" => Arc::new(ClaudeEngine::new()),
+        _ => Arc::new(OpencodeEngine::new()),
+    }
+}
+
+/// The config of every manager the test builds: the manager reads each
+/// turn's profile env from the state dir, and an env-kind profile's key
+/// reaches the exec only through it.
+fn manager_config(state: &Path) -> ManagerConfig {
+    ManagerConfig {
+        state_dir: state.to_owned(),
+        ..ManagerConfig::default()
+    }
 }
 
 /// One line per process in the container: its cmdline, spaces for NULs.
@@ -119,23 +128,21 @@ struct Severed {
     _runner_tx: watch::Sender<Option<Arc<dyn ProcessRunner>>>,
 }
 
-#[test]
-#[ignore = "requires the local docker daemon and claude credentials"]
-fn a_dead_managers_session_is_orphaned_quiesced_and_resumed() {
-    let profile_map = BTreeMap::from([("claude".to_owned(), "default".to_owned())]);
+fn orphan_recovery(engine: &LiveEngine) {
+    let profile_map = BTreeMap::from([(engine.id.to_owned(), "default".to_owned())]);
 
     // Phase one: a manager owns a session whose turn is stuck in a long
     // bash sleep, then its whole runtime is dropped without cleanup -
     // tasks die mid-poll, nothing terminates the exec, the container
     // and the engine process keep running.
     let rt1 = tokio::runtime::Runtime::new().unwrap();
-    let severed = rt1.block_on(start_severed_session(&profile_map));
+    let severed = rt1.block_on(start_severed_session(engine, &profile_map));
     rt1.shutdown_background();
     std::thread::sleep(Duration::from_secs(2));
 
     let rt2 = tokio::runtime::Runtime::new().unwrap();
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        rt2.block_on(recover(&severed));
+        rt2.block_on(recover(engine, &severed));
     }));
     let destroyed = rt2.block_on(async {
         let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
@@ -147,19 +154,21 @@ fn a_dead_managers_session_is_orphaned_quiesced_and_resumed() {
     destroyed.expect("the sandbox should be destroyed");
 }
 
-async fn start_severed_session(profile_map: &BTreeMap<String, String>) -> Severed {
-    let engine = LiveEngine::claude();
+async fn start_severed_session(
+    engine: &LiveEngine,
+    profile_map: &BTreeMap<String, String>,
+) -> Severed {
     build_test_image().await;
-    let (state, _profile_dir) = seed_state(&engine).await;
+    let (state, _profile_dir) = seed_state(engine).await;
     let store = Arc::new(FsStore::open(state.path()).unwrap());
     let (runner_tx, runner_rx) = watch::channel(None::<Arc<dyn ProcessRunner>>);
     let manager = Arc::new(SessionManager::new(
         Arc::clone(&store) as Arc<dyn Store>,
         Arc::new(EventHub::default()),
         Arc::new(LateRunner { rx: runner_rx }),
-        ManagerConfig::default(),
+        manager_config(state.path()),
     ));
-    manager.register_engine(Arc::new(ClaudeEngine::new()));
+    manager.register_engine(adapter(engine));
     let harness = Arc::new(HarnessServer::new(
         Arc::clone(&manager),
         Arc::clone(&store) as Arc<dyn Store>,
@@ -170,8 +179,8 @@ async fn start_severed_session(profile_map: &BTreeMap<String, String>) -> Severe
 
     let sid = manager
         .create_session(SessionCreate {
-            engine: "claude".to_owned(),
-            model: Some("haiku".to_owned()),
+            engine: engine.id.to_owned(),
+            model: Some(engine.model.to_owned()),
             effort: None,
             prompt: PROMPT.to_owned(),
             profiles: profile_map.clone(),
@@ -191,9 +200,9 @@ async fn start_severed_session(profile_map: &BTreeMap<String, String>) -> Severe
         .await
         .unwrap();
     let run_dir = store.run_dir(&sid).unwrap();
-    serve_proxy(&engine, &proxy, &sid, &run_dir).await;
+    serve_proxy(engine, &proxy, &sid, &run_dir).await;
     harness.serve_session(&sid).await.unwrap();
-    let sandbox = create_sandbox(&engine, &driver, state.path(), &sid, profile_map).await;
+    let sandbox = create_sandbox(engine, &driver, state.path(), &sid, profile_map).await;
 
     let result = AssertUnwindSafe(async {
         let (code, _, _) = run(&driver, &sandbox, &bridge_wait_exec()).await;
@@ -205,21 +214,23 @@ async fn start_severed_session(profile_map: &BTreeMap<String, String>) -> Severe
             )) as Arc<dyn ProcessRunner>))
             .unwrap();
 
-        wait_until(&store, &sid, Duration::from_mins(5), sleep_started).await;
-        // The engine session id must already be durable, or nothing
-        // could resume the severed turn.
-        let meta = store.read_meta(&sid).unwrap();
-        assert!(
-            !meta.agents["a1"].engine_sessions.is_empty(),
-            "the engine session id is persisted mid-turn"
-        );
-        // The sleep is a real process in the container, not just a
-        // streamed tool call.
-        let deadline = tokio::time::Instant::now() + Duration::from_mins(1);
-        while !cmdlines(&driver, &sandbox).await.contains("sleep 300") {
+        // The sleep is a real process in the container - the process
+        // list, not the stream, announces it for every engine - and the
+        // engine session id must already be durable, or nothing could
+        // resume the severed turn.
+        let deadline = tokio::time::Instant::now() + Duration::from_mins(5);
+        loop {
+            let announced = store.read_meta(&sid).unwrap().agents["a1"]
+                .engine_sessions
+                .contains_key(engine.id);
+            let sleeping = cmdlines(&driver, &sandbox).await.contains("sleep 300");
+            if announced && sleeping {
+                break;
+            }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "the sleep never appeared in the container"
+                "the sleep never appeared in the container with the engine session \
+                 persisted (announced {announced}, sleeping {sleeping})"
             );
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
@@ -243,7 +254,7 @@ async fn start_severed_session(profile_map: &BTreeMap<String, String>) -> Severe
     }
 }
 
-async fn recover(severed: &Severed) {
+async fn recover(engine: &LiveEngine, severed: &Severed) {
     let sid = &severed.sid;
     let store = Arc::new(FsStore::open(severed.state.path()).unwrap());
     let driver = Arc::new(DockerDriver::connect().expect("the daemon endpoint should parse"));
@@ -255,9 +266,9 @@ async fn recover(severed: &Severed) {
         Arc::clone(&store) as Arc<dyn Store>,
         Arc::new(EventHub::default()),
         Arc::new(SessionSandboxRunner::new(Arc::clone(&registry))),
-        ManagerConfig::default(),
+        manager_config(severed.state.path()),
     ));
-    manager.register_engine(Arc::new(ClaudeEngine::new()));
+    manager.register_engine(adapter(engine));
     let harness = Arc::new(HarnessServer::new(
         Arc::clone(&manager),
         Arc::clone(&store) as Arc<dyn Store>,
@@ -265,7 +276,7 @@ async fn recover(severed: &Severed) {
     ));
     let proxy = Arc::new(EgressProxy::new());
     let run_dir = store.run_dir(sid).unwrap();
-    serve_proxy(&LiveEngine::claude(), &proxy, sid, &run_dir).await;
+    serve_proxy(engine, &proxy, sid, &run_dir).await;
     harness.serve_session(sid).await.unwrap();
 
     // The leftover engine process survived the manager's death.
@@ -311,4 +322,16 @@ async fn recover(severed: &Severed) {
 
     proxy.shutdown();
     harness.shutdown();
+}
+
+#[test]
+#[ignore = "requires the local docker daemon and claude credentials"]
+fn a_dead_managers_session_is_orphaned_quiesced_and_resumed() {
+    orphan_recovery(&LiveEngine::claude());
+}
+
+#[test]
+#[ignore = "requires the local docker daemon and an OPENROUTER_API_KEY"]
+fn a_dead_managers_opencode_session_is_orphaned_quiesced_and_resumed() {
+    orphan_recovery(&LiveEngine::opencode());
 }

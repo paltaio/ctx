@@ -408,6 +408,70 @@ async fn the_authored_static_prologue_states_the_turn_bound_without_an_attested_
     );
 }
 
+/// The session's authored `prologue.md` for its `fake` engine: the
+/// file the opencode adapter's inline config names through
+/// `instructions`.
+fn authored_prologue_md(rig: &common_fake::Rig, sid: &str) -> String {
+    std::fs::read_to_string(
+        rig.state_dir()
+            .join("sessions")
+            .join(sid)
+            .join("engine/fake/prologue.md"),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn the_authored_opencode_prologue_file_carries_the_static_prologue() {
+    let rig = rig_with(
+        ScriptEngine::new(&[lines(&[final_line("done"), EXIT_OK.to_owned()])])
+            .with_opencode_session_files(),
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let mut spec = create_spec("capped work");
+    spec.caps = Some(Caps {
+        max_budget_usd: Some(2.5),
+        ..Caps::default()
+    });
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let prologue = authored_prologue_md(&rig, &sid);
+    assert!(
+        prologue.contains("Session caps: 20 total spawns, 5 live agent slots, max depth 3"),
+        "the authored file is the session-static prologue:\n{prologue}"
+    );
+    for op in ["ctx ask", "ctx spawn", "ctx result"] {
+        assert!(prologue.contains(&format!("`{op}")), "missing {op} usage");
+    }
+    assert!(
+        prologue.contains(
+            "No kill timer is imposed on a single shell call; a runaway command is \
+             bounded only by the session's turn time limit."
+        ),
+        "no ceiling is attested, so the authored file states the turn bound:\n{prologue}"
+    );
+    assert!(
+        prologue.contains("A spend cap applies to your work."),
+        "a cost-reporting engine's authored file carries the budget notice:\n{prologue}"
+    );
+    let engine_dir = rig
+        .state_dir()
+        .join("sessions")
+        .join(&sid)
+        .join("engine/fake");
+    let authored: Vec<String> = std::fs::read_dir(&engine_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        authored,
+        ["prologue.md"],
+        "the prologue file is the whole authored set"
+    );
+}
+
 #[tokio::test]
 async fn a_mounted_helpers_dir_is_announced_in_the_header() {
     let rig = rig_with(

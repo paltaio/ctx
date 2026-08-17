@@ -202,6 +202,16 @@ impl ScriptEngine {
         self
     }
 
+    /// Delegates session-file authoring to the opencode adapter, so rig
+    /// tests can watch the session-owned `prologue.md` its inline
+    /// config's `instructions` key names; call on a freshly built
+    /// engine, before it is shared.
+    pub(crate) fn with_opencode_session_files(mut self: Arc<Self>) -> Arc<Self> {
+        Arc::get_mut(&mut self).unwrap().files_adapter =
+            Some(Arc::new(ctx::engine::opencode::OpencodeEngine::new()));
+        self
+    }
+
     /// Declares an engine-settings file with the given content, so a
     /// test can watch ladder-less execs author and load it; call on a
     /// freshly built engine, before it is shared.
@@ -263,6 +273,16 @@ impl ScriptEngine {
     pub(crate) fn codex_parsed(scripts: &[String]) -> Arc<Self> {
         Arc::new(Self {
             parser: Some(|| Box::new(ctx::engine::codex::CodexParser::default())),
+            ..Self::base(scripts)
+        })
+    }
+
+    /// An engine whose turns parse through the opencode normalizer, so
+    /// opencode stream and stderr shapes drive the session layer end to
+    /// end; the scripts must play opencode-shaped output.
+    pub(crate) fn opencode_parsed(scripts: &[String]) -> Arc<Self> {
+        Arc::new(Self {
+            parser: Some(|| Box::new(ctx::engine::opencode::OpencodeParser::default())),
             ..Self::base(scripts)
         })
     }
