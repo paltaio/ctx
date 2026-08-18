@@ -212,24 +212,32 @@ async fn an_external_workspace_rides_the_mount_table() {
 }
 
 /// Seeds a valid cache entry for an engine version: sidecar plus a fake
-/// binary whose size matches the record, so no real fetch runs.
-fn seed_engine_cache(state: &Path, engine: &str, version: &str) {
+/// binary and the named companions, each sized as the record says, so
+/// no real fetch runs.
+fn seed_engine_cache(state: &Path, engine: &str, version: &str, companions: &[&str]) {
     let dir = state.join("image/bin").join(engine).join(version);
     std::fs::create_dir_all(&dir).unwrap();
     let binary = format!("#!/bin/sh\necho {version}\n");
     std::fs::write(dir.join(engine), &binary).unwrap();
-    std::fs::write(
-        dir.join("meta.json"),
-        format!(
-            r#"{{"version":"{version}","size":{},"checksum":"seeded"}}"#,
-            binary.len()
-        ),
-    )
-    .unwrap();
+    let companions: Vec<Value> = companions
+        .iter()
+        .map(|name| {
+            let body = format!("#!/bin/sh\necho {name}\n");
+            std::fs::write(dir.join(name), &body).unwrap();
+            json!({"name": name, "size": body.len(), "checksum": "seeded"})
+        })
+        .collect();
+    let record = json!({
+        "version": version,
+        "size": binary.len(),
+        "checksum": "seeded",
+        "companions": companions,
+    });
+    std::fs::write(dir.join("meta.json"), record.to_string()).unwrap();
 }
 
 fn seed_cache_entry(state: &Path, version: &str) {
-    seed_engine_cache(state, "claude", version);
+    seed_engine_cache(state, "claude", version, &[]);
 }
 
 /// A spec on the fake engine whose profiles also name claude, so the
@@ -659,7 +667,7 @@ fn codex_spec(prompt: &str, model: Option<&str>) -> SessionSpec {
 /// A config pinning codex to a seeded cache entry, with an optional
 /// default model.
 fn codex_config(dir: &Path, default_model: Option<&str>) -> Config {
-    seed_engine_cache(dir, "codex", "7.7.7");
+    seed_engine_cache(dir, "codex", "7.7.7", &["codex-code-mode-host"]);
     let mut config = config(dir);
     config.engines.insert(
         "codex".to_owned(),
@@ -687,7 +695,7 @@ fn opencode_spec(prompt: &str, model: Option<&str>) -> SessionSpec {
 /// A config pinning opencode to a seeded cache entry, with an optional
 /// default model.
 fn opencode_config(dir: &Path, default_model: Option<&str>) -> Config {
-    seed_engine_cache(dir, "opencode", "8.8.8");
+    seed_engine_cache(dir, "opencode", "8.8.8", &[]);
     let mut config = config(dir);
     config.engines.insert(
         "opencode".to_owned(),

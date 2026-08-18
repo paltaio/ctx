@@ -483,7 +483,8 @@ impl Engine for CodexEngine {
         argv.push("--model".to_owned());
         argv.push(t.model.clone());
         // `-c` values parse as TOML; the quotes pin a string value.
-        // Codex accepts minimal|low|medium|high|xhigh.
+        // Codex accepts none|minimal|low|medium|high|xhigh|max|ultra
+        // and passes any other string through as a custom effort.
         if let Some(effort) = &t.effort {
             argv.push("-c".to_owned());
             argv.push(format!("model_reasoning_effort=\"{effort}\""));
@@ -1175,17 +1176,17 @@ async fn spawn_and_drive(
 }
 
 /// The usable input window for `model` from a models-cache payload:
-/// floor(`context_window` x `effective_context_window_percent` / 100).
-/// `max_context_window` diverges from the live input budget and is
-/// never read. `None` when the payload or the model's entry does not
-/// carry the figure.
+/// floor(`context_window` x `effective_context_window_percent` / 100)
+/// of the entry whose `slug` is the model. `max_context_window`
+/// diverges from the live input budget and is never read. `None` when
+/// the payload or the model's entry does not carry the figure.
 fn cache_usable_window(bytes: &[u8], model: &str) -> Option<u64> {
     let cache: Value = serde_json::from_slice(bytes).ok()?;
     let entry = cache
         .get("models")?
         .as_array()?
         .iter()
-        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(model))?;
+        .find(|entry| entry.get("slug").and_then(Value::as_str) == Some(model))?;
     let window = entry.get("context_window").and_then(Value::as_u64)?;
     let percent = entry
         .get("effective_context_window_percent")

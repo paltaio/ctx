@@ -151,7 +151,9 @@ const CODEX_SHADOW: &[ShadowEntry] = &[
     file("goals_1.sqlite"),
     file("logs_2.sqlite"),
     file("memories_1.sqlite"),
+    file("queue_1.sqlite"),
     file("thread_history_1.sqlite"),
+    dir("thread-writer-locks"),
 ];
 
 /// Everything opencode writes under its `HOME` besides the

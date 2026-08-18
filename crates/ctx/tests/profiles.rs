@@ -25,7 +25,14 @@ const CLAUDE_DIRS: &[&str] = &[
 const CLAUDE_FILES: &[&str] = &["history.jsonl", ".last-cleanup"];
 
 /// The engine-home entries codex redirects into session-owned state.
-const CODEX_DIRS: &[&str] = &["sessions", "shell_snapshots", "skills", "log", "tmp"];
+const CODEX_DIRS: &[&str] = &[
+    "sessions",
+    "shell_snapshots",
+    "skills",
+    "log",
+    "tmp",
+    "thread-writer-locks",
+];
 const CODEX_FILES: &[&str] = &[
     "config.toml",
     "AGENTS.md",
@@ -33,6 +40,7 @@ const CODEX_FILES: &[&str] = &[
     "goals_1.sqlite",
     "logs_2.sqlite",
     "memories_1.sqlite",
+    "queue_1.sqlite",
     "thread_history_1.sqlite",
 ];
 

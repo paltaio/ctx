@@ -1802,9 +1802,10 @@ async fn models_without_binary_wiring_stays_unsupported() {
     assert_eq!(op, "models");
 }
 
-/// A models cache whose `context_window` and `max_context_window`
-/// diverge, so a read of the wrong field is visible.
-const MODELS_CACHE: &str = r#"{"models":[{"id":"gpt-5.5","context_window":272000,"max_context_window":1000000,"effective_context_window_percent":95,"truncation_policy":{"mode":"tokens","limit":10000}}]}"#;
+/// A models cache in codex's on-disk shape (entries keyed by `slug`)
+/// whose `context_window` and `max_context_window` diverge, so a read
+/// of the wrong field is visible.
+const MODELS_CACHE: &str = r#"{"models":[{"slug":"gpt-5.5","context_window":272000,"max_context_window":1000000,"effective_context_window_percent":95,"truncation_policy":{"mode":"tokens","limit":10000}}]}"#;
 
 #[tokio::test]
 async fn usable_window_reads_the_profile_cache_with_context_window() {

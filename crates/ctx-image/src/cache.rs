@@ -2,20 +2,22 @@
 //! official release channels, verified against the channel's checksum
 //! source, and published under `<state>/image/bin/<engine>/<version>/`
 //! for read-only mounting into sandboxes. Each engine's channel is one
-//! [`Source`]: where the checksum and artifact come from, and how the
-//! binary comes out of the download.
+//! [`Source`]: where the checksum and artifacts come from, and how each
+//! file comes out of its download. A source publishes the binary under
+//! the engine's name and may publish companion files beside it.
 //!
-//! Writes are atomic: the download lands in a temp file inside the
+//! Writes are atomic: every download lands in a temp file inside the
 //! version directory, the sidecar record is written first, and the rename
-//! that publishes the binary comes last. An entry is valid iff both files
-//! exist and the binary's size matches the record. Concurrent fetchers
-//! (the daemon, `ctx stdio` children, the `ctx image fetch` CLI) share
-//! the same protocol: the first rename wins, a fetcher finding a complete
-//! entry succeeds as a no-op, and a corrupt entry is replaced through the
-//! same temp-and-rename path, so the binary is never absent from a
-//! directory a live sandbox has mounted.
+//! that publishes the binary comes last. An entry is valid iff the
+//! record names exactly the companions the engine's channel publishes,
+//! and the binary and every companion exist with the recorded sizes.
+//! Concurrent fetchers (the daemon, `ctx stdio` children, the `ctx image
+//! fetch` CLI) share the same protocol: the first rename wins, a fetcher
+//! finding a complete entry succeeds as a no-op, and a corrupt or stale
+//! entry is replaced through the same temp-and-rename path, so the
+//! binary is never absent from a directory a live sandbox has mounted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -35,7 +37,7 @@ pub const CLAUDE_PIN: &str = "2.1.218";
 
 /// The built-in codex binary pin, bumped with ctx releases;
 /// `[engines.codex] version` overrides it.
-pub const CODEX_PIN: &str = "0.146.0";
+pub const CODEX_PIN: &str = "0.147.0";
 
 /// The built-in opencode binary pin, bumped with ctx releases;
 /// `[engines.opencode] version` overrides it.
@@ -53,6 +55,17 @@ const CODEX_ASSET: &str = "codex-x86_64-unknown-linux-musl.tar.gz";
 
 /// The codex tarball's single entry, published as `codex`.
 const CODEX_ENTRY: &str = "codex-x86_64-unknown-linux-musl";
+
+/// The codex release asset holding the code-mode host, which codex
+/// resolves beside its own binary; code-mode-only models fail closed
+/// without it.
+const CODEX_HOST_ASSET: &str = "codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz";
+
+/// The code-mode host tarball's single entry.
+const CODEX_HOST_ENTRY: &str = "codex-code-mode-host-x86_64-unknown-linux-musl";
+
+/// The code-mode host's published name, the one codex looks up.
+const CODEX_HOST_NAME: &str = "codex-code-mode-host";
 
 /// opencode's official release channel: the GitHub API host carrying
 /// `anomalyco/opencode` release metadata and asset digests.
@@ -167,6 +180,12 @@ pub enum FetchError {
     InvalidVersion { version: String },
     #[error("engine {engine} has no release {version}")]
     VersionNotFound { engine: String, version: String },
+    #[error("release {version} of engine {engine} has no asset {asset}")]
+    AssetNotFound {
+        engine: String,
+        version: String,
+        asset: String,
+    },
     #[error("manifest fetch failed for {url}: {detail}")]
     Manifest { url: String, detail: String },
     #[error("download into {} failed: {detail}", path.display())]
@@ -195,7 +214,7 @@ impl FetchError {
     pub fn wire_code(&self) -> ErrorCode {
         match self {
             Self::UnknownEngine { .. } | Self::InvalidVersion { .. } => ErrorCode::Invalid,
-            Self::VersionNotFound { .. } => ErrorCode::NotFound,
+            Self::VersionNotFound { .. } | Self::AssetNotFound { .. } => ErrorCode::NotFound,
             Self::Manifest { .. }
             | Self::Download { .. }
             | Self::Checksum { .. }
@@ -213,24 +232,36 @@ fn io_err(path: &Path, source: io::Error) -> FetchError {
 }
 
 /// The sidecar record published alongside a cached binary. An entry is
-/// valid iff the binary and this record both exist and the binary's size
-/// matches `size`.
+/// valid iff this record lists exactly the companions the engine's
+/// channel publishes, and the binary and every companion exist with
+/// their recorded sizes.
 #[derive(Debug, Serialize, Deserialize)]
 struct Record {
     version: String,
     size: u64,
     checksum: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    companions: Vec<CompanionRecord>,
+}
+
+/// One companion file's entry in the sidecar record.
+#[derive(Debug, Serialize, Deserialize)]
+struct CompanionRecord {
+    name: String,
+    size: u64,
+    checksum: String,
 }
 
 /// One engine's release channel: where its pinned binary and checksum
-/// come from, and the shape the release artifact arrives in.
+/// come from, and the shape each release artifact arrives in.
 enum Source {
     /// claude's channel: `<base>/<version>/manifest.json` carries the
     /// linux-x64 checksum and `<base>/<version>/linux-x64/claude` is the
     /// bare binary.
     Claude { base_url: String },
     /// codex's channel: the GitHub release tagged `rust-v<version>`
-    /// carries the linux-musl tarball asset and its sha256 digest.
+    /// carries the linux-musl tarball asset, the code-mode host tarball
+    /// asset published beside the binary, and their sha256 digests.
     Codex { base_url: String },
     /// opencode's channel: the GitHub release tagged `v<version>`
     /// carries the linux-x64 tarball asset and its sha256 digest.
@@ -248,31 +279,58 @@ impl Source {
         }
     }
 
-    /// Resolves one version's release artifact: its download URL, the
-    /// checksum the channel promises for it, and its layout.
+    /// The companion names this channel publishes beside the binary. A
+    /// valid entry's record lists exactly these.
+    fn companions(&self) -> &'static [&'static str] {
+        match self {
+            Self::Claude { .. } | Self::Opencode { .. } => &[],
+            Self::Codex { .. } => &[CODEX_HOST_NAME],
+        }
+    }
+
+    /// Resolves one version's release: the binary artifact and any
+    /// companion artifacts, each with its download URL, the checksum the
+    /// channel promises for it, and its layout.
     async fn resolve(
         &self,
         client: &reqwest::Client,
         engine: &str,
         version: &str,
-    ) -> Result<Artifact, FetchError> {
+    ) -> Result<Release, FetchError> {
         match self {
             Self::Claude { base_url } => {
                 let checksum = fetch_claude_checksum(client, base_url, engine, version).await?;
-                Ok(Artifact {
-                    url: format!("{base_url}/{version}/linux-x64/{engine}"),
-                    checksum,
-                    layout: Layout::Binary,
+                Ok(Release {
+                    binary: Artifact {
+                        url: format!("{base_url}/{version}/linux-x64/{engine}"),
+                        checksum,
+                        layout: Layout::Binary,
+                    },
+                    companions: Vec::new(),
                 })
             }
             Self::Codex { base_url } => {
-                fetch_codex_artifact(client, base_url, engine, version).await
+                fetch_codex_release(client, base_url, engine, version).await
             }
             Self::Opencode { base_url } => {
-                fetch_opencode_artifact(client, base_url, engine, version).await
+                fetch_opencode_release(client, base_url, engine, version).await
             }
         }
     }
+}
+
+/// One version's resolved release: the binary, published under the
+/// engine's name, and the companions published beside it.
+struct Release {
+    binary: Artifact,
+    companions: Vec<Companion>,
+}
+
+/// A companion file published in the version directory next to the
+/// binary, under `name`.
+struct Companion {
+    name: &'static str,
+    artifact: Artifact,
 }
 
 /// One resolved release artifact.
@@ -281,16 +339,15 @@ struct Artifact {
     url: String,
     /// The sha256 hex digest the channel promises for the download.
     checksum: String,
-    /// How the binary comes out of the download.
+    /// How the file comes out of the download.
     layout: Layout,
 }
 
 /// The shape a release artifact arrives in.
 enum Layout {
-    /// The artifact is the binary itself.
+    /// The artifact is the file itself.
     Binary,
-    /// A gzipped tarball whose single `entry` is the binary, published
-    /// under the engine's name.
+    /// A gzipped tarball whose single `entry` is the file.
     TarGz { entry: &'static str },
 }
 
@@ -352,13 +409,18 @@ impl BinaryCache {
         self.version_dir(engine, version).join(engine)
     }
 
-    /// Whether the cache holds a valid entry: binary and sidecar both
-    /// present, and the binary's size matching the record. Checksums are
-    /// verified on fetch only; a published entry is never modified.
+    /// Whether the cache holds a valid entry: a sidecar naming exactly
+    /// the companions the engine's channel publishes, and the binary and
+    /// every companion present at their recorded sizes. An engine with no
+    /// channel has no valid entry. Checksums are verified on fetch only;
+    /// a published entry is never modified.
     pub async fn valid(&self, engine: &str, version: &str) -> bool {
         if !valid_name(engine) || !valid_name(version) {
             return false;
         }
+        let Some(source) = self.sources.get(engine) else {
+            return false;
+        };
         let dir = self.version_dir(engine, version);
         let Ok(data) = tokio::fs::read(dir.join(RECORD_FILE)).await else {
             return false;
@@ -369,9 +431,23 @@ impl BinaryCache {
         if record.version != version {
             return false;
         }
-        tokio::fs::metadata(self.binary_path(engine, version))
-            .await
-            .is_ok_and(|meta| meta.is_file() && meta.len() == record.size)
+        let recorded: BTreeSet<&str> = record
+            .companions
+            .iter()
+            .map(|companion| companion.name.as_str())
+            .collect();
+        if recorded != source.companions().iter().copied().collect() {
+            return false;
+        }
+        if !file_has_size(&self.binary_path(engine, version), record.size).await {
+            return false;
+        }
+        for companion in &record.companions {
+            if !file_has_size(&dir.join(&companion.name), companion.size).await {
+                return false;
+            }
+        }
+        true
     }
 
     /// Ensures the version is cached: a complete entry succeeds as a
@@ -384,8 +460,9 @@ impl BinaryCache {
     ///
     /// Returns [`FetchError::UnknownEngine`] for an engine with no
     /// release channel, [`FetchError::VersionNotFound`] for a version
-    /// with no upstream release, and download, checksum, and io errors
-    /// otherwise.
+    /// with no upstream release, [`FetchError::AssetNotFound`] for a
+    /// release lacking one of its linux assets, and download, checksum,
+    /// and io errors otherwise.
     pub async fn ensure(
         &self,
         engine: &str,
@@ -406,11 +483,17 @@ impl BinaryCache {
         if self.valid(engine, version).await {
             return Ok(dir);
         }
+        let source = &self.sources[engine];
         let binary = self.binary_path(engine, version);
-        if tokio::fs::try_exists(&binary).await.unwrap_or(false) {
+        if any_exists(
+            std::iter::once(binary.clone())
+                .chain(source.companions().iter().map(|name| dir.join(name))),
+        )
+        .await
+        {
             progress(format!(
                 "replacing corrupt cache entry at {}",
-                binary.display()
+                dir.display()
             ));
         }
         tokio::fs::create_dir_all(&dir)
@@ -428,57 +511,173 @@ impl BinaryCache {
                 detail: format!("http client failed: {e}"),
             })?;
 
-        let artifact = self.sources[engine]
-            .resolve(&client, engine, version)
-            .await?;
-        progress(format!("fetching {engine} {version} from {}", artifact.url));
+        let release = source.resolve(&client, engine, version).await?;
 
-        let temp = dir.join(format!(".{engine}.tmp-{}", random_suffix()));
-        let download = download_verified(&client, &artifact, &temp, &mut |bytes| {
-            progress(format!("fetching {engine} {version}: {bytes} bytes so far"));
-        })
-        .await;
-        let downloaded = match download {
-            Ok(size) => size,
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&temp).await;
-                return Err(e);
+        // Every file is downloaded, verified, and staged before anything
+        // is published; a failure on any of them discards the whole batch.
+        let label = format!("{engine} {version}");
+        let binary_file = stage_verified(
+            &client,
+            &release.binary,
+            engine,
+            &dir,
+            &label,
+            &mut progress,
+        )
+        .await?;
+        let mut companion_files = Vec::with_capacity(release.companions.len());
+        for companion in &release.companions {
+            let label = format!("{engine} {version} {}", companion.name);
+            let file = stage_verified(
+                &client,
+                &companion.artifact,
+                companion.name,
+                &dir,
+                &label,
+                &mut progress,
+            )
+            .await;
+            match file {
+                Ok(file) => companion_files.push(file),
+                Err(e) => {
+                    discard(&binary_file, &companion_files).await;
+                    return Err(e);
+                }
             }
-        };
-        let (staged, size) = stage(&artifact.layout, engine, &dir, temp, downloaded).await?;
-
-        // The sidecar goes first, then the rename that publishes the
-        // binary; validity requires both, so a crash between the two
-        // leaves the entry invalid, never half-published.
-        let record = Record {
-            version: version.to_owned(),
-            size,
-            checksum: artifact.checksum,
-        };
-        let record_temp = dir.join(format!(".{RECORD_FILE}.tmp-{}", random_suffix()));
-        let publish = async {
-            let record_bytes = serde_json::to_vec(&record).map_err(|e| FetchError::Download {
-                path: dir.clone(),
-                detail: format!("sidecar record failed to serialize: {e}"),
-            })?;
-            tokio::fs::write(&record_temp, &record_bytes)
-                .await
-                .map_err(|e| io_err(&record_temp, e))?;
-            tokio::fs::rename(&record_temp, dir.join(RECORD_FILE))
-                .await
-                .map_err(|e| io_err(&dir, e))?;
-            tokio::fs::rename(&staged, &binary)
-                .await
-                .map_err(|e| io_err(&binary, e))
-        };
-        if let Err(e) = publish.await {
-            let _ = tokio::fs::remove_file(&record_temp).await;
-            let _ = tokio::fs::remove_file(&staged).await;
+        }
+        if let Err(e) = publish(
+            &dir,
+            &binary,
+            version,
+            &release,
+            &binary_file,
+            &companion_files,
+        )
+        .await
+        {
+            discard(&binary_file, &companion_files).await;
             return Err(e);
         }
-        progress(format!("fetched {engine} {version} ({size} bytes)"));
+        let total = binary_file.size + companion_files.iter().map(|file| file.size).sum::<u64>();
+        progress(format!("fetched {engine} {version} ({total} bytes)"));
         Ok(dir)
     }
+}
+
+/// Whether `path` is a regular file of exactly `size` bytes.
+async fn file_has_size(path: &Path, size: u64) -> bool {
+    tokio::fs::metadata(path)
+        .await
+        .is_ok_and(|meta| meta.is_file() && meta.len() == size)
+}
+
+/// Whether any of the paths exists.
+async fn any_exists(paths: impl Iterator<Item = PathBuf>) -> bool {
+    for path in paths {
+        if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A verified file staged in the version directory, waiting for the
+/// rename that publishes it.
+struct StagedFile {
+    temp: PathBuf,
+    size: u64,
+}
+
+/// Removes staged files that will not be published.
+async fn discard(binary: &StagedFile, companions: &[StagedFile]) {
+    for file in std::iter::once(binary).chain(companions) {
+        let _ = tokio::fs::remove_file(&file.temp).await;
+    }
+}
+
+/// Publishes the staged files: the sidecar record goes first, then the
+/// renames that publish the companions (staged in the release's order),
+/// and the binary's rename last. Validity requires all of them, so a
+/// crash anywhere in between leaves the entry invalid, never
+/// half-published.
+async fn publish(
+    dir: &Path,
+    binary: &Path,
+    version: &str,
+    release: &Release,
+    binary_file: &StagedFile,
+    companion_files: &[StagedFile],
+) -> Result<(), FetchError> {
+    let record = Record {
+        version: version.to_owned(),
+        size: binary_file.size,
+        checksum: release.binary.checksum.clone(),
+        companions: companion_files
+            .iter()
+            .zip(&release.companions)
+            .map(|(file, companion)| CompanionRecord {
+                name: companion.name.to_owned(),
+                size: file.size,
+                checksum: companion.artifact.checksum.clone(),
+            })
+            .collect(),
+    };
+    let record_bytes = serde_json::to_vec(&record).map_err(|e| FetchError::Download {
+        path: dir.to_owned(),
+        detail: format!("sidecar record failed to serialize: {e}"),
+    })?;
+    let record_temp = dir.join(format!(".{RECORD_FILE}.tmp-{}", random_suffix()));
+    let renames = async {
+        tokio::fs::write(&record_temp, &record_bytes)
+            .await
+            .map_err(|e| io_err(&record_temp, e))?;
+        tokio::fs::rename(&record_temp, dir.join(RECORD_FILE))
+            .await
+            .map_err(|e| io_err(dir, e))?;
+        for (file, companion) in companion_files.iter().zip(&record.companions) {
+            let target = dir.join(&companion.name);
+            tokio::fs::rename(&file.temp, &target)
+                .await
+                .map_err(|e| io_err(&target, e))?;
+        }
+        tokio::fs::rename(&binary_file.temp, binary)
+            .await
+            .map_err(|e| io_err(binary, e))
+    };
+    let result = renames.await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&record_temp).await;
+    }
+    result
+}
+
+/// Downloads the artifact into the version directory, verifies it, and
+/// stages the file it holds under a temp name; the download temp is
+/// removed on every path and the staged temp on failure. `label` names
+/// the file in progress lines.
+async fn stage_verified(
+    client: &reqwest::Client,
+    artifact: &Artifact,
+    name: &str,
+    dir: &Path,
+    label: &str,
+    progress: &mut impl FnMut(String),
+) -> Result<StagedFile, FetchError> {
+    progress(format!("fetching {label} from {}", artifact.url));
+    let temp = dir.join(format!(".{name}.tmp-{}", random_suffix()));
+    let download = download_verified(client, artifact, &temp, &mut |bytes| {
+        progress(format!("fetching {label}: {bytes} bytes so far"));
+    })
+    .await;
+    let downloaded = match download {
+        Ok(size) => size,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(e);
+        }
+    };
+    let (temp, size) = stage(&artifact.layout, name, dir, temp, downloaded).await?;
+    Ok(StagedFile { temp, size })
 }
 
 /// Reads claude's release manifest and returns the linux-x64 checksum.
@@ -522,51 +721,64 @@ async fn fetch_claude_checksum(
         .ok_or_else(|| manifest_err("no platforms[\"linux-x64\"].checksum".to_owned()))
 }
 
-/// Resolves codex's release artifact from the GitHub API: the release
-/// tagged `rust-v<version>`, its linux-musl tarball asset, and that
-/// asset's sha256 digest.
-async fn fetch_codex_artifact(
+/// Resolves codex's release from the GitHub API: the release tagged
+/// `rust-v<version>`, its linux-musl tarball asset, the code-mode host
+/// tarball asset, and their sha256 digests.
+async fn fetch_codex_release(
     client: &reqwest::Client,
     base: &str,
     engine: &str,
     version: &str,
-) -> Result<Artifact, FetchError> {
+) -> Result<Release, FetchError> {
     let url = format!("{base}/repos/openai/codex/releases/tags/rust-v{version}");
-    fetch_github_artifact(client, &url, engine, version, CODEX_ASSET, CODEX_ENTRY).await
+    let release = fetch_github_release(client, &url, engine, version).await?;
+    Ok(Release {
+        binary: github_asset(&release, &url, engine, version, CODEX_ASSET, CODEX_ENTRY)?,
+        companions: vec![Companion {
+            name: CODEX_HOST_NAME,
+            artifact: github_asset(
+                &release,
+                &url,
+                engine,
+                version,
+                CODEX_HOST_ASSET,
+                CODEX_HOST_ENTRY,
+            )?,
+        }],
+    })
 }
 
-/// Resolves opencode's release artifact from the GitHub API: the release
-/// tagged `v<version>`, its linux-x64 tarball asset, and that asset's
-/// sha256 digest.
-async fn fetch_opencode_artifact(
+/// Resolves opencode's release from the GitHub API: the release tagged
+/// `v<version>`, its linux-x64 tarball asset, and that asset's sha256
+/// digest.
+async fn fetch_opencode_release(
     client: &reqwest::Client,
     base: &str,
     engine: &str,
     version: &str,
-) -> Result<Artifact, FetchError> {
+) -> Result<Release, FetchError> {
     let url = format!("{base}/repos/anomalyco/opencode/releases/tags/v{version}");
-    fetch_github_artifact(
-        client,
-        &url,
-        engine,
-        version,
-        OPENCODE_ASSET,
-        OPENCODE_ENTRY,
-    )
-    .await
+    let release = fetch_github_release(client, &url, engine, version).await?;
+    Ok(Release {
+        binary: github_asset(
+            &release,
+            &url,
+            engine,
+            version,
+            OPENCODE_ASSET,
+            OPENCODE_ENTRY,
+        )?,
+        companions: Vec::new(),
+    })
 }
 
-/// Resolves a release artifact from the GitHub API `url` naming a
-/// release by tag: the `asset_name` tarball asset and that asset's
-/// sha256 digest.
-async fn fetch_github_artifact(
+/// Reads the release the GitHub API `url` names by tag.
+async fn fetch_github_release(
     client: &reqwest::Client,
     url: &str,
     engine: &str,
     version: &str,
-    asset_name: &str,
-    entry: &'static str,
-) -> Result<Artifact, FetchError> {
+) -> Result<serde_json::Value, FetchError> {
     let manifest_err = |detail: String| FetchError::Manifest {
         url: url.to_owned(),
         detail,
@@ -591,8 +803,23 @@ async fn fetch_github_artifact(
         .bytes()
         .await
         .map_err(|e| manifest_err(e.to_string()))?;
-    let release: serde_json::Value =
-        serde_json::from_slice(&body).map_err(|e| manifest_err(e.to_string()))?;
+    serde_json::from_slice(&body).map_err(|e| manifest_err(e.to_string()))
+}
+
+/// Resolves the `asset_name` tarball asset of a GitHub release read from
+/// `url`, with the sha256 digest the API reports for it.
+fn github_asset(
+    release: &serde_json::Value,
+    url: &str,
+    engine: &str,
+    version: &str,
+    asset_name: &str,
+    entry: &'static str,
+) -> Result<Artifact, FetchError> {
+    let manifest_err = |detail: String| FetchError::Manifest {
+        url: url.to_owned(),
+        detail,
+    };
     let Some(asset) = release
         .get("assets")
         .and_then(serde_json::Value::as_array)
@@ -600,10 +827,10 @@ async fn fetch_github_artifact(
         .flatten()
         .find(|asset| asset.get("name").and_then(serde_json::Value::as_str) == Some(asset_name))
     else {
-        // A release without the linux tarball has nothing to fetch.
-        return Err(FetchError::VersionNotFound {
+        return Err(FetchError::AssetNotFound {
             engine: engine.to_owned(),
             version: version.to_owned(),
+            asset: asset_name.to_owned(),
         });
     };
     let digest = asset
@@ -624,12 +851,12 @@ async fn fetch_github_artifact(
     })
 }
 
-/// Turns the verified download at `temp` into the binary staged for
-/// publication, per the artifact's layout, returning the staged path and
-/// the binary's size. `temp` is consumed either way.
+/// Turns the verified download at `temp` into the file staged for
+/// publication under `name`, per the artifact's layout, returning the
+/// staged path and the file's size. `temp` is consumed either way.
 async fn stage(
     layout: &Layout,
-    engine: &str,
+    name: &str,
     dir: &Path,
     temp: PathBuf,
     downloaded: u64,
@@ -637,7 +864,7 @@ async fn stage(
     match layout {
         Layout::Binary => Ok((temp, downloaded)),
         Layout::TarGz { entry } => {
-            let out = dir.join(format!(".{engine}.tmp-{}", random_suffix()));
+            let out = dir.join(format!(".{name}.tmp-{}", random_suffix()));
             let unpack = {
                 let archive = temp.clone();
                 let out = out.clone();
@@ -861,6 +1088,12 @@ mod tests {
             version: "0.0.0".to_owned(),
         };
         assert_eq!(missing.wire_code(), ErrorCode::NotFound);
+        let missing_asset = FetchError::AssetNotFound {
+            engine: "codex".to_owned(),
+            version: "0.0.0".to_owned(),
+            asset: "codex-x86_64-unknown-linux-musl.tar.gz".to_owned(),
+        };
+        assert_eq!(missing_asset.wire_code(), ErrorCode::NotFound);
         let failed = FetchError::Download {
             path: "/state/image/bin/claude/2.1.201".into(),
             detail: "offline".to_owned(),
