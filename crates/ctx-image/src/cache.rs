@@ -39,7 +39,7 @@ pub const CODEX_PIN: &str = "0.146.0";
 
 /// The built-in opencode binary pin, bumped with ctx releases;
 /// `[engines.opencode] version` overrides it.
-pub const OPENCODE_PIN: &str = "1.18.13";
+pub const OPENCODE_PIN: &str = "1.18.18";
 
 /// claude's official release channel.
 const CLAUDE_BASE_URL: &str = "https://downloads.claude.ai/claude-code-releases";

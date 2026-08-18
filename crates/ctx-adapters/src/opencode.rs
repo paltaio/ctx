@@ -64,8 +64,8 @@ const SETTINGS_KEYS: [&str; 14] = [
 /// one `tools` map of `{"<name>": false}` entries; the `compaction_*`
 /// and `tool_output_*` keys render as the `compaction` and
 /// `tool_output` objects, each carrying only the set fields - the
-/// engine rejects unknown top-level keys but silently ignores unknown
-/// nested ones, so the flat typed keys are the typo guard. Absent keys
+/// engine ignores unknown keys at every level, so the flat typed keys
+/// are the only typo guard. Absent keys
 /// leave the inline config unchanged; no default deny list ships.
 /// `thinking` is the one argv key: it decides whether the exec carries
 /// `--thinking`, on unless set `false`, and never enters the config.
