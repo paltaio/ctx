@@ -142,6 +142,7 @@ fn a_first_turn_builds_the_headless_exec() {
         ("NO_PROXY", "127.0.0.1,localhost"),
         ("DISABLE_AUTOUPDATER", "1"),
         ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+        ("CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH", "1"),
         // Both variables at the spec's tool_timeout_s: the pair makes a
         // hard per-call ceiling, one alone does not.
         ("BASH_DEFAULT_TIMEOUT_MS", "120000"),
@@ -168,6 +169,7 @@ fn the_adapter_declares_its_env_key_vocabulary() {
         "NO_PROXY",
         "DISABLE_AUTOUPDATER",
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH",
         "BASH_DEFAULT_TIMEOUT_MS",
         "BASH_MAX_TIMEOUT_MS",
     ]
@@ -1861,14 +1863,13 @@ fn session_ids_are_harvested_only_when_valid_and_latest_wins() {
 fn an_api_retry_surfaces_as_engine_retrying() {
     let mut parser = ClaudeParser::default();
     let events = parser.feed_line(
-        r#"{"type":"system","subtype":"api_retry","attempt":2,"delay_ms":4000,"error":"overloaded_error"}"#,
+        r#"{"type":"system","subtype":"api_retry","attempt":2,"retry_delay_ms":4000,"error":"overloaded_error"}"#,
     );
     let [Event::EngineRetrying(retry)] = events.as_slice() else {
         panic!("unexpected events: {events:?}");
     };
     assert_eq!(retry.attempt, 2);
-    assert!(retry.detail.contains("overloaded_error"));
-    assert!(retry.detail.contains("4000"));
+    assert_eq!(retry.detail, "overloaded_error (retrying in 4000 ms)");
 }
 
 #[test]

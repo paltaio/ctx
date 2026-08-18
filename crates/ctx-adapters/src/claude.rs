@@ -181,7 +181,7 @@ const MODELS_MAX_PAGES: usize = 16;
 /// rate-limited bucket that returns persistent 429s. The version is read
 /// from a turn's init line ([`ClaudeEngine::cli_version`]); this bootstrap
 /// value stands in only until the first turn reports the real one.
-const FALLBACK_CLI_VERSION: &str = "2.1.205";
+const FALLBACK_CLI_VERSION: &str = "2.1.234";
 
 /// Connect and total bounds on a usage request.
 const USAGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1180,7 +1180,9 @@ async fn read_access_token(path: &Path) -> Result<String, EngineError> {
 }
 
 /// The env every claude exec gets: the profile as home, the loopback
-/// proxy bridge, and the CLI's disable switches.
+/// proxy bridge, the CLI's disable switches, and the subagent depth
+/// pin: `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1` keeps native subagents
+/// one level under the turn's agent (a subagent cannot spawn its own).
 fn claude_env() -> Vec<(String, String)> {
     let mut env = vec![(
         "CLAUDE_CONFIG_DIR".to_owned(),
@@ -1191,6 +1193,7 @@ fn claude_env() -> Vec<(String, String)> {
         [
             ("DISABLE_AUTOUPDATER", "1"),
             ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+            ("CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH", "1"),
         ]
         .map(|(k, v)| (k.to_owned(), v.to_owned())),
     );
@@ -1744,49 +1747,61 @@ impl ClaudeParser {
         }
     }
 
+    fn on_init(&mut self, record: &Map<String, Value>) -> Vec<Event> {
+        let model = record.get("model").and_then(Value::as_str).unwrap_or("?");
+        // `init.model` is the requested id, not the serving one:
+        // it does not flip on a provider swap, so it anchors the
+        // divergence compare's requested side.
+        if model != "?" {
+            self.requested_model = Some(model.to_owned());
+        }
+        let version = record
+            .get("claude_code_version")
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        if version != "?"
+            && let Some(sink) = &self.version_sink
+            && let Ok(mut slot) = sink.lock()
+        {
+            *slot = Some(version.to_owned());
+        }
+        let session = self.outcome.engine_session.as_deref().unwrap_or("?");
+        let mut events = vec![Event::Log(Log {
+            level: "info".to_owned(),
+            message: format!("claude init: model {model}, version {version}, session {session}"),
+        })];
+        // A plugin that fails to load is demoted and the turn runs
+        // without it; kit skills ride a ctx-authored plugin, so the
+        // symptom would otherwise be silently absent skills.
+        if let Some(errors) = record.get("plugin_errors").and_then(Value::as_array) {
+            for entry in errors {
+                let plugin = entry.get("plugin").and_then(Value::as_str).unwrap_or("?");
+                let message = entry.get("message").and_then(Value::as_str).unwrap_or("?");
+                events.push(Event::Log(Log {
+                    level: "warn".to_owned(),
+                    message: format!("claude plugin {plugin} failed to load: {message}"),
+                }));
+            }
+        }
+        // An `--mcp-config` entry that fails validation is skipped and
+        // the turn runs without that server; kits author those entries,
+        // so the symptom would otherwise be a silently missing tool set.
+        if let Some(errors) = record.get("mcp_server_errors").and_then(Value::as_array) {
+            for entry in errors {
+                let name = entry.get("name").and_then(Value::as_str).unwrap_or("?");
+                let message = entry.get("message").and_then(Value::as_str).unwrap_or("?");
+                events.push(Event::Log(Log {
+                    level: "warn".to_owned(),
+                    message: format!("claude mcp server {name} skipped: {message}"),
+                }));
+            }
+        }
+        events
+    }
+
     fn on_system(&mut self, record: &Map<String, Value>, line: &str) -> Vec<Event> {
         match record.get("subtype").and_then(Value::as_str) {
-            Some("init") => {
-                let model = record.get("model").and_then(Value::as_str).unwrap_or("?");
-                // `init.model` is the requested id, not the serving one:
-                // it does not flip on a provider swap, so it anchors the
-                // divergence compare's requested side.
-                if model != "?" {
-                    self.requested_model = Some(model.to_owned());
-                }
-                let version = record
-                    .get("claude_code_version")
-                    .and_then(Value::as_str)
-                    .unwrap_or("?");
-                if version != "?"
-                    && let Some(sink) = &self.version_sink
-                    && let Ok(mut slot) = sink.lock()
-                {
-                    *slot = Some(version.to_owned());
-                }
-                let session = self.outcome.engine_session.as_deref().unwrap_or("?");
-                let mut events = vec![Event::Log(Log {
-                    level: "info".to_owned(),
-                    message: format!(
-                        "claude init: model {model}, version {version}, session {session}"
-                    ),
-                })];
-                // A plugin that fails to load is demoted and the turn
-                // runs without it; kit skills ride a ctx-authored
-                // plugin, so the symptom would otherwise be silently
-                // absent skills.
-                if let Some(errors) = record.get("plugin_errors").and_then(Value::as_array) {
-                    for entry in errors {
-                        let plugin = entry.get("plugin").and_then(Value::as_str).unwrap_or("?");
-                        let message = entry.get("message").and_then(Value::as_str).unwrap_or("?");
-                        events.push(Event::Log(Log {
-                            level: "warn".to_owned(),
-                            message: format!("claude plugin {plugin} failed to load: {message}"),
-                        }));
-                    }
-                }
-                events
-            }
+            Some("init") => self.on_init(record),
             Some("api_retry") => {
                 let attempt = record
                     .get("attempt")
@@ -1808,7 +1823,7 @@ impl ClaudeParser {
                     });
                 }
                 let mut detail = error;
-                if let Some(delay) = record.get("delay_ms").and_then(Value::as_u64) {
+                if let Some(delay) = record.get("retry_delay_ms").and_then(Value::as_u64) {
                     let _ = write!(detail, " (retrying in {delay} ms)");
                 }
                 vec![Event::EngineRetrying(EngineAttempt {
@@ -2660,6 +2675,29 @@ mod tests {
             [
                 "claude plugin tools failed to load: unsatisfied dependency version",
                 "claude plugin other failed to load: bad manifest",
+            ]
+        );
+    }
+
+    #[test]
+    fn init_mcp_server_errors_surface_as_warn_logs() {
+        let engine = ClaudeEngine::default();
+        let mut parser = engine.parser();
+        let events = parser.feed_line(
+            r#"{"type":"system","subtype":"init","model":"haiku","mcp_server_errors":[{"name":"kit-tools","type":"stdio","message":"command not found"},{"name":"remote","type":"http","message":"invalid url"}]}"#,
+        );
+        let warnings: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Log(log) if log.level == "warn" => Some(log.message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            warnings,
+            [
+                "claude mcp server kit-tools skipped: command not found",
+                "claude mcp server remote skipped: invalid url",
             ]
         );
     }
