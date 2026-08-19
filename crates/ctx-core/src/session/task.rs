@@ -1006,23 +1006,7 @@ fn write_engine_files(
     let dir = store
         .engine_state_dir(sid, engine)
         .map_err(|e| e.to_string())?;
-    if hostwrite::ensure_real_dir(&dir)
-        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?
-    {
-        hostwrite::grant_dir_to_sandbox_user(&dir);
-    }
-    for file in files {
-        if let Some(parent) = Path::new(&file.name)
-            .parent()
-            .filter(|p| *p != Path::new(""))
-        {
-            create_granted_dirs(&dir, parent)
-                .map_err(|e| format!("cannot create {}: {e}", dir.join(parent).display()))?;
-        }
-        let path = dir.join(&file.name);
-        hostwrite::write_replacing(&path, file.content.as_bytes(), None)
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    }
+    write_files_into(&dir, files)?;
     if let Some((target, skills)) = skills {
         create_granted_dirs(&dir, Path::new(target))
             .map_err(|e| format!("cannot create {}: {e}", dir.join(target).display()))?;
@@ -1031,6 +1015,31 @@ fn write_engine_files(
             kits::materialize_skill(source, &target, name)
                 .map_err(|e| format!("cannot materialize skill {name}: {e}"))?;
         }
+    }
+    Ok(())
+}
+
+/// Writes files into an engine-state dir, each through a sibling temp
+/// file and an atomic rename: the dir and any subpath levels are
+/// repaired to real directories and handed to the sandbox user, and
+/// nothing is written through a planted symlink.
+fn write_files_into(dir: &Path, files: &[SessionFile]) -> Result<(), String> {
+    if hostwrite::ensure_real_dir(dir)
+        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?
+    {
+        hostwrite::grant_dir_to_sandbox_user(dir);
+    }
+    for file in files {
+        if let Some(parent) = Path::new(&file.name)
+            .parent()
+            .filter(|p| *p != Path::new(""))
+        {
+            create_granted_dirs(dir, parent)
+                .map_err(|e| format!("cannot create {}: {e}", dir.join(parent).display()))?;
+        }
+        let path = dir.join(&file.name);
+        hostwrite::write_replacing(&path, file.content.as_bytes(), None)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     }
     Ok(())
 }
@@ -1435,6 +1444,25 @@ async fn end_after_eof(
     }
 }
 
+/// What a turn build hands the spawn site: the exec, the turn's
+/// parser, its steer advertisement, and the adapter-declared files.
+type PreparedTurn = (ExecSpec, Box<dyn TurnParser>, SteerAdvert, Vec<SessionFile>);
+
+/// A turn's adapter-declared files ([`Engine::turn_files`]), resolved
+/// at turn build. The turn task materializes them before the process
+/// spawns; a carried resolution failure settles the turn as not-run.
+enum TurnFiles {
+    /// The adapter declared none.
+    None,
+    /// Files to land in the resolved engine-state dir.
+    Pending {
+        dir: PathBuf,
+        files: Vec<SessionFile>,
+    },
+    /// The engine-state dir could not be resolved.
+    Unresolved { detail: String },
+}
+
 /// Everything one turn task needs.
 struct TurnJob {
     sid: String,
@@ -1442,6 +1470,9 @@ struct TurnJob {
     /// The session turn number every message this turn sends carries.
     turn: u32,
     exec: ExecSpec,
+    /// The files the exec needs on disk before it starts, written
+    /// host-side ahead of the spawn.
+    files: TurnFiles,
     runner: Arc<dyn ProcessRunner>,
     parser: Box<dyn TurnParser>,
     raw: RawTurn,
@@ -1523,6 +1554,20 @@ async fn apply_ctl(
     }
 }
 
+/// Writes a turn's adapter-declared files into the engine-state dir
+/// through the guarded host-write machinery, ahead of the process
+/// spawn; the error is the not-run detail.
+async fn materialize_turn_files(files: TurnFiles) -> Result<(), String> {
+    let (dir, files) = match files {
+        TurnFiles::None => return Ok(()),
+        TurnFiles::Pending { dir, files } => (dir, files),
+        TurnFiles::Unresolved { detail } => return Err(detail),
+    };
+    tokio::task::spawn_blocking(move || write_files_into(&dir, &files))
+        .await
+        .map_err(|_| "turn-files task failed".to_owned())?
+}
+
 /// Spawns a turn's engine process. Spawning provisions the sandbox on
 /// the lazy-recreation path, which can take minutes, so the cancel
 /// token is watched throughout: a kill lands during provisioning
@@ -1561,6 +1606,7 @@ async fn run_turn(job: TurnJob) {
         agent,
         turn,
         exec,
+        files,
         runner,
         mut parser,
         mut raw,
@@ -1575,6 +1621,14 @@ async fn run_turn(job: TurnJob) {
         let agent = agent.clone();
         TurnMsg::Ended { agent, turn, ended }
     };
+    // Every declared file must be on disk, complete, before the exec
+    // starts: an exec against a stale file would silently replay the
+    // previous turn, so a failed write settles not-run and the process
+    // never spawns.
+    if let Err(detail) = materialize_turn_files(files).await {
+        let _ = tx.send(ended(TurnEnded::NotRun { detail })).await;
+        return;
+    }
     let mut process = match spawn_process(&sid, &exec, runner.as_ref(), &token).await {
         Ok(process) => process,
         Err(end) => {
@@ -5517,6 +5571,31 @@ impl SessionTask {
             .flatten()
     }
 
+    /// Resolves the engine-state dir an agent's adapter-declared turn
+    /// files land in. A resolution failure is carried on the job for
+    /// the turn task to settle as not-run: no exec may start against a
+    /// stale file.
+    async fn resolve_turn_files(&self, id: &str, files: Vec<SessionFile>) -> TurnFiles {
+        if files.is_empty() {
+            return TurnFiles::None;
+        }
+        let Some(engine) = self.agents.get(id).map(|a| a.engine_name.clone()) else {
+            return TurnFiles::Unresolved {
+                detail: format!("agent {id} is gone"),
+            };
+        };
+        let store = Arc::clone(&self.store);
+        let sid = self.sid.clone();
+        let resolved = tokio::task::spawn_blocking(move || store.engine_state_dir(&sid, &engine))
+            .await
+            .map_err(|_| "engine-state dir resolution task failed".to_owned())
+            .and_then(|dir| dir.map_err(|e| e.to_string()));
+        match resolved {
+            Ok(dir) => TurnFiles::Pending { dir, files },
+            Err(detail) => TurnFiles::Unresolved { detail },
+        }
+    }
+
     /// Runs one engine invocation for an agent: builds the spec with the
     /// remaining allowances, opens the raw log, and spawns the turn task.
     async fn start_turn(&mut self, id: &str, prompt: String) {
@@ -5563,10 +5642,12 @@ impl SessionTask {
         let Some(prologue) = self.turn_prologue(id, &caps) else {
             return;
         };
-        let Some((exec, parser, turn_steer)) = self.prepare_turn(id, prompt, &caps, prologue)
+        let Some((exec, parser, turn_steer, files)) =
+            self.prepare_turn(id, prompt, &caps, prologue)
         else {
             return;
         };
+        let files = self.resolve_turn_files(id, files).await;
         self.next_turn += 1;
         let turn = self.next_turn;
         let turn_name = format!("t{turn:04}-{id}");
@@ -5595,6 +5676,7 @@ impl SessionTask {
             agent: id.to_owned(),
             turn,
             exec,
+            files,
             runner: Arc::clone(&self.runner),
             parser,
             raw,
@@ -5860,7 +5942,7 @@ impl SessionTask {
         prompt: String,
         caps: &Caps,
         prologue: String,
-    ) -> Option<(ExecSpec, Box<dyn TurnParser>, SteerAdvert)> {
+    ) -> Option<PreparedTurn> {
         let tool_timeout_s = self.tool_timeout_s();
         let agent = self.agents.get_mut(id)?;
         let armed = agent
@@ -5869,6 +5951,7 @@ impl SessionTask {
             .is_some_and(|ladder| ladder.backstop == Backstop::Armed);
         let spec = TurnSpec {
             engine_session: agent.engine_sessions.get(&agent.engine_name).cloned(),
+            agent: id.to_owned(),
             prompt,
             model: agent.model.clone(),
             effort: agent.effort.clone(),
@@ -5894,6 +5977,7 @@ impl SessionTask {
         let mut exec = agent.engine.turn_command(&spec);
         let parser = agent.engine.turn_parser(&spec);
         let turn_steer = agent.engine.turn_steer(&spec);
+        let files = agent.engine.turn_files(&spec);
         let token = agent.token.clone();
         let engine_name = agent.engine_name.clone();
         if let ExecSpec::Sandbox { env, .. } = &mut exec {
@@ -5907,7 +5991,7 @@ impl SessionTask {
                 ],
             );
         }
-        Some((exec, parser, turn_steer))
+        Some((exec, parser, turn_steer, files))
     }
 
     /// The kit env layer for a turn: the manifest snapshot resolved at

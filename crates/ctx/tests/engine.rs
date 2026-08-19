@@ -27,6 +27,7 @@ use common_driver::FakeDriver;
 fn turn(engine_session: Option<&str>) -> TurnSpec {
     TurnSpec {
         engine_session: engine_session.map(str::to_owned),
+        agent: "a1".to_owned(),
         prompt: "do the thing".to_owned(),
         model: "fake-1".to_owned(),
         effort: None,

@@ -307,8 +307,10 @@ pub enum ExecSpec {
         /// when `None`.
         cwd: Option<String>,
         /// Written to the process's stdin once started; `None` leaves
-        /// stdin empty. Prompts ride here, never argv. Unless
-        /// `interactive` is set, stdin closes after the payload.
+        /// stdin empty. The claude, codex, and opencode prompts ride
+        /// here, never argv; grok's prompt rides a session-owned file
+        /// whose path rides argv. Unless `interactive` is set, stdin
+        /// closes after the payload.
         stdin: Option<String>,
         /// Keeps stdin open after the payload, fed through
         /// [`ExecHandle::write_stdin`].

@@ -68,6 +68,7 @@ pub(crate) fn parse_fixture_with_compactions(
 pub(crate) fn spec(model: &str, engine_session: Option<&str>) -> TurnSpec {
     TurnSpec {
         engine_session: engine_session.map(str::to_owned),
+        agent: "a1".to_owned(),
         prompt: "do the thing".to_owned(),
         model: model.to_owned(),
         effort: None,

@@ -64,6 +64,7 @@ const REASONING_PROMPT: &str = "Compute 928 * 927 and reply with just the number
 fn turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
     TurnSpec {
         engine_session: engine_session.map(str::to_owned),
+        agent: "a1".to_owned(),
         prompt: prompt.to_owned(),
         model: MODEL.to_owned(),
         effort: Some("low".to_owned()),

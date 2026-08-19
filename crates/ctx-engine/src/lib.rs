@@ -103,6 +103,18 @@ pub trait Engine: Send + Sync {
     /// carries no engine session, a resume of that session when it does.
     fn turn_command(&self, t: &TurnSpec) -> ExecSpec;
 
+    /// The files this turn's exec needs on disk before it starts, named
+    /// relative to the session's engine-state dir, content included.
+    /// Consulted for every turn built through [`Engine::turn_command`]:
+    /// the session manager materializes each file host-side before the
+    /// process spawns, and a failed write fails the turn without
+    /// spawning it. The default declares none, for engines whose execs
+    /// read nothing per turn.
+    fn turn_files(&self, t: &TurnSpec) -> Vec<SessionFile> {
+        let _ = t;
+        Vec::new()
+    }
+
     /// A fresh parser for one turn's output stream.
     fn parser(&self) -> Box<dyn TurnParser>;
 
@@ -374,6 +386,10 @@ pub enum SteerClass {
 pub struct TurnSpec {
     /// The engine-native session to resume; a first turn has none.
     pub engine_session: Option<String>,
+    /// The session agent id (`a<n>`) the turn runs for, set at turn
+    /// build; adapters with per-agent turn files derive their names
+    /// from it.
+    pub agent: String,
     /// The prompt or follow-up going in.
     pub prompt: String,
     pub model: String,

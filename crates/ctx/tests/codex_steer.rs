@@ -194,6 +194,7 @@ fn the_per_turn_advert_follows_the_drive() {
     let engine = CodexEngine::new();
     let unwatched = TurnSpec {
         engine_session: None,
+        agent: "a1".to_owned(),
         prompt: "hi".to_owned(),
         model: "gpt-5.4-mini".to_owned(),
         effort: None,

@@ -55,6 +55,7 @@ const THINKING_PROMPT: &str = "Think step by step before answering: a bat and a 
 fn turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
     TurnSpec {
         engine_session: engine_session.map(str::to_owned),
+        agent: "a1".to_owned(),
         prompt: prompt.to_owned(),
         model: "haiku".to_owned(),
         effort: None,

@@ -73,6 +73,7 @@ fn turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
 fn turn_spec_on(model: &str, engine_session: Option<&str>, prompt: &str) -> TurnSpec {
     TurnSpec {
         engine_session: engine_session.map(str::to_owned),
+        agent: "a1".to_owned(),
         prompt: prompt.to_owned(),
         model: model.to_owned(),
         effort: None,

@@ -2848,3 +2848,91 @@ async fn agent_started_carries_the_pinned_effort_for_root_and_spawn() {
         ]
     );
 }
+
+#[tokio::test]
+async fn turn_files_are_on_disk_complete_before_each_exec() {
+    let engine = ScriptEngine::new(&[
+        lines(&[final_line("first done"), EXIT_OK.to_owned()]),
+        lines(&[final_line("second done"), EXIT_OK.to_owned()]),
+    ])
+    .with_turn_files();
+    let rig = common_fake::rig_with(engine, ManagerConfig::default(), HarnessConfig::default());
+    let sid = rig
+        .manager
+        .create_session(create_spec("first prompt"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let path = rig
+        .store
+        .engine_state_dir(&sid, "fake")
+        .unwrap()
+        .join("prompt-a1.txt");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "first prompt");
+
+    // The probe snapshots the file as the process spawns: the new
+    // turn's prompt there proves the write lands before the exec
+    // starts, and that each exec overwrites the previous turn's file.
+    rig.runner.probe_file_at_spawn(path.clone());
+    rig.manager
+        .send(&sid, None, "second prompt", None, None, None, true)
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed))
+            .count()
+            == 2
+    })
+    .await;
+    assert_eq!(rig.runner.probed(), vec![Some("second prompt".to_owned())]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "second prompt");
+}
+
+#[tokio::test]
+async fn a_turn_file_write_failure_settles_not_run_and_never_spawns() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let engine = ScriptEngine::new(&[lines(&[final_line("first done"), EXIT_OK.to_owned()])])
+        .with_turn_files();
+    let mut spec = create_spec("first prompt");
+    spec.policies = death_policy(0);
+    let rig = common_fake::rig_with(engine, ManagerConfig::default(), HarnessConfig::default());
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let spawned = rig.runner.specs().len();
+
+    let dir = rig.store.engine_state_dir(&sid, "fake").unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    rig.manager
+        .send(&sid, None, "second prompt", None, None, None, true)
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let died: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::EngineDied(d) => Some(d.detail.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(died.len(), 1, "the failed write rides the death path");
+    assert!(
+        died[0].contains("cannot write"),
+        "the write error is the detail: {died:?}"
+    );
+    assert_eq!(
+        rig.runner.specs().len(),
+        spawned,
+        "the process never spawns on a failed turn-file write"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("prompt-a1.txt")).unwrap(),
+        "first prompt",
+        "the stale file is never handed to an exec"
+    );
+}

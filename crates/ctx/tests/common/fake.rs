@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use ctx::engine::fake::{FakeParser, SCRIPT_ENV, plant_fork_prefix, resolve_fork_transcript};
 use ctx::engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, ForkPrefix, HealthReport,
-    LoginCtx, LoginFlow, ModelInfo, NativeOp, Profile, ProfileAuth, Sandbox, SteerAdvert,
-    SteerFiles, ToolSurface, TurnOutcome, TurnParser, TurnSpec, UsageInfo,
+    LoginCtx, LoginFlow, ModelInfo, NativeOp, Profile, ProfileAuth, Sandbox, SessionFile,
+    SteerAdvert, SteerFiles, ToolSurface, TurnOutcome, TurnParser, TurnSpec, UsageInfo,
 };
 use ctx::harness::{HarnessConfig, HarnessServer};
 use ctx::kits::ResolvedKit;
@@ -82,6 +82,9 @@ pub(crate) struct ScriptEngine {
     reports_cost: bool,
     /// Reserved env keys the engine declares beyond [`SCRIPT_ENV`].
     extra_reserved: Vec<String>,
+    /// Whether each turn declares one per-agent prompt file through
+    /// `turn_files`, its content the turn's prompt.
+    turn_files: bool,
     /// Base-URL env keys the engine declares.
     base_urls: &'static [&'static str],
     /// The adapter this engine delegates session-file authoring and
@@ -124,6 +127,7 @@ impl ScriptEngine {
             shell_ceiling: None,
             reports_cost: true,
             extra_reserved: Vec::new(),
+            turn_files: false,
             base_urls: &[],
             files_adapter: None,
             scripts: Mutex::new(scripts.iter().cloned().collect()),
@@ -240,6 +244,15 @@ impl ScriptEngine {
             .unwrap()
             .extra_reserved
             .push(key.to_owned());
+        self
+    }
+
+    /// Declares one `prompt-<agent>.txt` turn file per exec, its
+    /// content the turn's prompt, so a test can watch the turn driver
+    /// materialize it before the process spawns; call on a freshly
+    /// built engine, before it is shared.
+    pub(crate) fn with_turn_files(mut self: Arc<Self>) -> Arc<Self> {
+        Arc::get_mut(&mut self).unwrap().turn_files = true;
         self
     }
 
@@ -376,6 +389,16 @@ impl Engine for ScriptEngine {
             interactive: self.app_server,
             tty: false,
         }
+    }
+
+    fn turn_files(&self, t: &TurnSpec) -> Vec<SessionFile> {
+        if !self.turn_files {
+            return Vec::new();
+        }
+        vec![SessionFile {
+            name: format!("prompt-{}.txt", t.agent),
+            content: t.prompt.clone(),
+        }]
     }
 
     fn parser(&self) -> Box<dyn TurnParser> {
@@ -580,6 +603,9 @@ pub(crate) struct RecordingRunner {
     inner: LocalProcessRunner,
     specs: Mutex<Vec<ExecSpec>>,
     fail_next: AtomicBool,
+    /// A file to snapshot at each spawn, with the snapshots taken.
+    probe: Mutex<Option<PathBuf>>,
+    probed: Mutex<Vec<Option<String>>>,
 }
 
 impl RecordingRunner {
@@ -588,6 +614,8 @@ impl RecordingRunner {
             inner: LocalProcessRunner::with_bin_dir(bin_dir()),
             specs: Mutex::new(Vec::new()),
             fail_next: AtomicBool::new(false),
+            probe: Mutex::new(None),
+            probed: Mutex::new(Vec::new()),
         })
     }
 
@@ -600,6 +628,19 @@ impl RecordingRunner {
     pub(crate) fn fail_next_spawn(&self) {
         self.fail_next.store(true, Ordering::SeqCst);
     }
+
+    /// Snapshots the named file at each later spawn, so a test can
+    /// prove a turn file is on disk, complete, before its process
+    /// starts.
+    pub(crate) fn probe_file_at_spawn(&self, path: PathBuf) {
+        *self.probe.lock().unwrap() = Some(path);
+    }
+
+    /// The probed file's content at each spawn since the probe was
+    /// set; `None` records a spawn with the file absent.
+    pub(crate) fn probed(&self) -> Vec<Option<String>> {
+        self.probed.lock().unwrap().clone()
+    }
 }
 
 #[async_trait]
@@ -609,6 +650,10 @@ impl ProcessRunner for RecordingRunner {
         sid: &str,
         spec: &ExecSpec,
     ) -> Result<Box<dyn RunningProcess>, ProcessError> {
+        if let Some(path) = self.probe.lock().unwrap().clone() {
+            let content = std::fs::read_to_string(path).ok();
+            self.probed.lock().unwrap().push(content);
+        }
         self.specs.lock().unwrap().push(spec.clone());
         if self.fail_next.swap(false, Ordering::SeqCst) {
             return Err(ProcessError::NoProcess);

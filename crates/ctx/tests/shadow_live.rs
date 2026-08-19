@@ -173,6 +173,7 @@ async fn a_claude_turn_writes_its_transcript_through_the_shadow_home() {
 fn codex_turn_spec(prompt: &str) -> TurnSpec {
     TurnSpec {
         engine_session: None,
+        agent: "a1".to_owned(),
         prompt: prompt.to_owned(),
         model: LiveEngine::codex().model.to_owned(),
         effort: Some("low".to_owned()),
@@ -363,6 +364,7 @@ async fn a_codex_turn_writes_its_state_through_the_shadow_home() {
 fn opencode_turn_spec(prompt: &str) -> TurnSpec {
     TurnSpec {
         engine_session: None,
+        agent: "a1".to_owned(),
         prompt: prompt.to_owned(),
         model: LiveEngine::opencode().model.to_owned(),
         effort: None,
