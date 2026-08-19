@@ -18,14 +18,17 @@
 //! env alone.
 
 use async_trait::async_trait;
+use serde_json::{Map, Value, json};
 
 use ctx_engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx,
-    LoginFlow, ModelInfo, Profile, ProfileAuth, Sandbox, SessionFile, TurnOutcome, TurnParser,
-    TurnSpec, UsageInfo, degraded, proxy_env, unsupported, uuid_v4,
+    LoginFlow, ModelInfo, Profile, ProfileAuth, Sandbox, SessionFile, TurnEnd, TurnOutcome,
+    TurnParser, TurnSpec, TurnUsage, UsageInfo, degraded, proxy_env, unsupported, uuid_v4,
 };
 use ctx_wire::kits::ResolvedKit;
-use ctx_wire::wire::Event;
+use ctx_wire::wire::{AgentReasoning, AgentText, Event, Log, ToolFinished, ToolStarted};
+
+use crate::codex::strip_ansi;
 
 pub const ENGINE_ID: &str = "grok";
 
@@ -193,7 +196,15 @@ impl Engine for GrokEngine {
     }
 
     fn parser(&self) -> Box<dyn TurnParser> {
-        Box::new(GrokParser)
+        Box::new(GrokParser::default())
+    }
+
+    fn turn_parser(&self, t: &TurnSpec) -> Box<dyn TurnParser> {
+        // A resume knows its engine session from the spec, so the
+        // parser starts with the id `end.sessionId` is cross-checked
+        // against; a fresh turn's minted `-s` id reaches the parser
+        // only through that `end` line.
+        Box::new(GrokParser::new(t.engine_session.clone()))
     }
 
     fn session_files(
@@ -308,21 +319,439 @@ fn grok_env() -> Vec<(String, String)> {
     env
 }
 
-/// An inert stream normalizer: every line degrades to a log event, no
-/// metadata is harvested, and the turn ends unclassified.
+/// The grok streaming-json normalizer; one per turn.
+///
+/// `text` and `thought` arrive as per-token chunks with no aggregate
+/// line anywhere in the format, so the concatenated `data` is the
+/// authoritative content: chunks stream as non-final `agent.text`
+/// frames, and the line ending a run flushes the whole concatenation -
+/// one final `agent.text`, one `agent.reasoning` per run. `thought` is
+/// a summary channel; token counts never derive from it. Tool events
+/// pair by `toolCallId`: `tool_call` (always `pending`) opens the pair
+/// and the terminal `tool_call_update` (`completed`/`failed`) closes
+/// it; the intermediate updates put nothing typed on the stream.
+/// `available_commands` is a constant inventory and drops to a log
+/// event; documented-but-uncaptured types degrade like any unknown
+/// line. Usage settles from `end.usage` alone - cache buckets count
+/// input-side, `reasoning_tokens` is a subset of `output_tokens` and
+/// never an addend, `cost_usd` is `total_cost_usd` - while occupancy
+/// is `input_tokens + cache_read_input_tokens` of the latest `usage`
+/// line, a whole-conversation snapshot, latest wins. An `end` settles
+/// the turn completed whatever its `stopReason`: `cancelled` is the
+/// turn-allowance stop behind a bare `max_turns_reached` line or the
+/// permission denial behind a terminal `failed` update carrying the
+/// cancellation text, and any other value - or a `cancelled` with
+/// neither discriminator preceding it - degrades to a log event. A
+/// sole `error` event fails the turn; the `Not signed in.` wording is
+/// a rejected credential, the shape a real 401 takes. A network fault
+/// emits no error line at all, and a stream ending with neither `end`
+/// nor `error` stays unclassified for the interrupt and engine-death
+/// machinery. `sessionId` rides only `end` and is a consistency
+/// cross-check against the id ctx minted: a mismatched `end` is
+/// foreign - excluded from classification and settlement, degraded to
+/// a log event, never adopted. A resume of an id the engine store
+/// lacks fails stderr-only - empty stdout, exit 1, then the
+/// remote-restore failure line - and the lost-session flag lands only
+/// when that stripped line arrives on a stream with no owned stdout
+/// events.
 #[derive(Debug, Default)]
-pub struct GrokParser;
+pub struct GrokParser {
+    outcome: TurnOutcome,
+    /// The current `thought` run's concatenated chunks.
+    thought: String,
+    /// The current `text` run's concatenated chunks.
+    text: String,
+    /// The latest `usage` line's occupancy snapshot.
+    occupancy: Option<u64>,
+    /// What the previous stdout line was, discriminating a following
+    /// `cancelled` end.
+    preceding: Preceding,
+    /// Whether any stdout line arrived; a failed resume writes none.
+    saw_stdout: bool,
+    /// stderr carried the failed remote-restore line; `finish` folds
+    /// it into `lost_session` only when stdout stayed empty.
+    restore_failed_stderr: bool,
+}
+
+/// The stdout line classes that discriminate a `cancelled` end, read
+/// from the immediately preceding line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Preceding {
+    #[default]
+    Other,
+    /// A bare `max_turns_reached` line: the turn-allowance stop.
+    MaxTurns,
+    /// A terminal `failed` update carrying the cancellation text: the
+    /// permission denial, visible as the tool's failed event.
+    Denial,
+}
+
+/// The failed-resume stderr line's stable prefix: `-r` of an id the
+/// engine store lacks exits 1 with empty stdout and this line after
+/// two noise lines.
+const RESTORE_FAILED_STDERR: &str = "Error: Failed to restore session from remote:";
+
+/// The error-line prefix of a rejected credential; the engine maps a
+/// 401 onto this wording, so it never means an unconfigured profile.
+const NOT_SIGNED_IN: &str = "Not signed in.";
+
+/// The terminal-update text of a permission denial.
+const USER_CANCELLED: &str = "User cancelled the execution";
+
+impl GrokParser {
+    /// Builds the parser for one turn: a resume carries the engine
+    /// session ctx stored, a fresh turn none.
+    pub fn new(engine_session: Option<String>) -> Self {
+        Self {
+            outcome: TurnOutcome {
+                engine_session,
+                ..TurnOutcome::default()
+            },
+            ..Self::default()
+        }
+    }
+}
 
 impl TurnParser for GrokParser {
     fn feed_line(&mut self, line: &str) -> Vec<Event> {
-        vec![degraded(line)]
+        self.saw_stdout = true;
+        let preceding = std::mem::take(&mut self.preceding);
+        let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line) else {
+            let mut events = self.flush();
+            events.push(degraded(line));
+            return events;
+        };
+        match record.get("type").and_then(Value::as_str) {
+            Some(kind @ ("thought" | "text")) => {
+                let Some(data) = record.get("data").and_then(Value::as_str) else {
+                    return vec![degraded(line)];
+                };
+                if kind == "thought" {
+                    // A text run before this chunk belongs to the
+                    // previous response; flush it whole.
+                    let events = self.flush_text();
+                    self.thought.push_str(data);
+                    return events;
+                }
+                let mut events = self.flush_thought();
+                self.text.push_str(data);
+                if !data.is_empty() {
+                    events.push(Event::AgentText(AgentText {
+                        agent_id: String::new(),
+                        text: data.to_owned(),
+                        r#final: Some(false),
+                    }));
+                }
+                events
+            }
+            Some("available_commands") => {
+                let mut events = self.flush();
+                let count = |key: &str| {
+                    record
+                        .get(key)
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len)
+                };
+                events.push(Event::Log(Log {
+                    level: "info".to_owned(),
+                    message: format!(
+                        "grok available_commands: {} tools, {} commands",
+                        count("tools"),
+                        count("commands")
+                    ),
+                }));
+                events
+            }
+            Some("usage") => {
+                let mut events = self.flush();
+                match record.get("usage").and_then(Value::as_object) {
+                    Some(usage) => {
+                        let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+                        // Caching moves tokens between the two
+                        // counters, so their sum is the conversation
+                        // snapshot; the `signature` sibling stays
+                        // raw-log-only.
+                        self.occupancy =
+                            Some(count("input_tokens") + count("cache_read_input_tokens"));
+                    }
+                    None => events.push(degraded(line)),
+                }
+                events
+            }
+            Some("tool_call") => {
+                let mut events = self.flush();
+                match tool_call_event(&record) {
+                    Some(event) => events.push(event),
+                    None => events.push(degraded(line)),
+                }
+                events
+            }
+            Some("tool_call_update") => {
+                let mut events = self.flush();
+                events.extend(self.on_tool_update(&record, line));
+                events
+            }
+            Some("max_turns_reached") => {
+                let events = self.flush();
+                self.preceding = Preceding::MaxTurns;
+                events
+            }
+            Some("end") => {
+                let mut events = self.flush();
+                events.extend(self.on_end(&record, line, preceding));
+                events
+            }
+            Some("error") => {
+                let mut events = self.flush();
+                events.extend(self.on_error(&record));
+                events
+            }
+            _ => {
+                let mut events = self.flush();
+                events.push(degraded(line));
+                events
+            }
+        }
+    }
+
+    fn feed_stderr_line(&mut self, line: &str) -> Vec<Event> {
+        // stderr is empty on every clean run; what arrives is
+        // ANSI-stripped (possible despite TERM=dumb) and surfaces
+        // whole - failures carry an `Error: ` mirror of the stdout
+        // error, and no known-benign suppression list exists.
+        let stripped = strip_ansi(line);
+        let line = stripped.trim();
+        if line.is_empty() {
+            return Vec::new();
+        }
+        if line.starts_with(RESTORE_FAILED_STDERR) {
+            self.restore_failed_stderr = true;
+        }
+        vec![Event::Log(Log {
+            level: "warn".to_owned(),
+            message: format!("grok stderr: {line}"),
+        })]
     }
 
     fn engine_session(&self) -> Option<String> {
-        None
+        self.outcome.engine_session.clone()
+    }
+
+    fn occupancy(&self) -> Option<u64> {
+        self.occupancy
     }
 
     fn finish(self: Box<Self>) -> TurnOutcome {
-        TurnOutcome::default()
+        // A run truncated mid-chunk leaves its buffers unflushed; the
+        // turn is interrupted and the raw log keeps the partial data.
+        let mut outcome = self.outcome;
+        outcome.lost_session = self.restore_failed_stderr && !self.saw_stdout;
+        outcome
+    }
+}
+
+impl GrokParser {
+    /// Flushes a finished `thought` run as one whole reasoning summary.
+    fn flush_thought(&mut self) -> Vec<Event> {
+        if self.thought.is_empty() {
+            return Vec::new();
+        }
+        let summary = std::mem::take(&mut self.thought);
+        vec![Event::AgentReasoning(AgentReasoning {
+            agent_id: String::new(),
+            summary,
+        })]
+    }
+
+    /// Flushes a finished `text` run as one final frame carrying the
+    /// whole concatenation, the run's authoritative text.
+    fn flush_text(&mut self) -> Vec<Event> {
+        if self.text.is_empty() {
+            return Vec::new();
+        }
+        let text = std::mem::take(&mut self.text);
+        self.outcome.final_text = Some(text.clone());
+        vec![Event::AgentText(AgentText {
+            agent_id: String::new(),
+            text,
+            r#final: Some(true),
+        })]
+    }
+
+    /// Flushes both delta runs; any non-delta line ends them.
+    fn flush(&mut self) -> Vec<Event> {
+        let mut events = self.flush_thought();
+        events.extend(self.flush_text());
+        events
+    }
+
+    /// Closes a tool pair on the terminal update; the `status: null`
+    /// description line and `in_progress` partial output put nothing
+    /// typed on the stream.
+    fn on_tool_update(&mut self, record: &Map<String, Value>, line: &str) -> Vec<Event> {
+        let Some(call_id) = record
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            return vec![degraded(line)];
+        };
+        match record.get("status").and_then(Value::as_str) {
+            Some("completed") => vec![Event::ToolFinished(ToolFinished {
+                call_id: call_id.to_owned(),
+                ok: true,
+                result: Some(json!({
+                    "content": record.get("content").cloned().unwrap_or(Value::Null),
+                    "raw_output": record.get("rawOutput").cloned().unwrap_or(Value::Null),
+                })),
+                error: None,
+            })],
+            Some("failed") => {
+                let text = content_text(record.get("content"));
+                if text.contains(USER_CANCELLED) {
+                    self.preceding = Preceding::Denial;
+                }
+                vec![Event::ToolFinished(ToolFinished {
+                    call_id: call_id.to_owned(),
+                    ok: false,
+                    result: None,
+                    error: Some(if text.is_empty() {
+                        "tool call failed".to_owned()
+                    } else {
+                        text
+                    }),
+                })]
+            }
+            None | Some("in_progress") => Vec::new(),
+            Some(_) => vec![degraded(line)],
+        }
+    }
+
+    /// Settles the turn from an `end` line: the session cross-check,
+    /// the usage fold, and the completed classification with its
+    /// unmatched-`stopReason` degradation.
+    fn on_end(
+        &mut self,
+        record: &Map<String, Value>,
+        line: &str,
+        preceding: Preceding,
+    ) -> Vec<Event> {
+        let session = record
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty());
+        match (self.outcome.engine_session.as_deref(), session) {
+            (Some(known), Some(id)) if known != id => {
+                // A mismatched id would settle a foreign conversation;
+                // the line is excluded and the known id stands.
+                return vec![Event::Log(Log {
+                    level: "warn".to_owned(),
+                    message: format!("foreign-session engine output: {line}"),
+                })];
+            }
+            (None, Some(id)) => self.outcome.engine_session = Some(id.to_owned()),
+            _ => {}
+        }
+        let usage = record.get("usage").and_then(Value::as_object);
+        let cost_usd = record.get("total_cost_usd").and_then(Value::as_f64);
+        let mut events = Vec::new();
+        if usage.is_none() && cost_usd.is_none() {
+            // Neither field carries a settlement; the line degrades
+            // instead of folding a fabricated zero usage.
+            events.push(degraded(line));
+        } else {
+            let count = |key: &str| {
+                usage
+                    .and_then(|u| u.get(key))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+            };
+            self.outcome.usage = Some(TurnUsage {
+                input_tokens: count("input_tokens")
+                    + count("cache_read_input_tokens")
+                    + count("cache_creation_input_tokens"),
+                output_tokens: count("output_tokens"),
+                cost_usd,
+            });
+        }
+        // Every arm classifies completed - the engine settled the turn
+        // with a full `end` and its usage. `end_turn` and a
+        // discriminated `cancelled` match; anything else surfaces its
+        // value as a log event.
+        self.outcome.end = Some(TurnEnd::Completed);
+        let reason = record
+            .get("stopReason")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if reason == "end_turn" || (reason == "cancelled" && preceding != Preceding::Other) {
+            return events;
+        }
+        events.push(Event::Log(Log {
+            level: "warn".to_owned(),
+            message: format!("grok end: unmatched stopReason {reason:?} classified completed"),
+        }));
+        events
+    }
+
+    /// Fails the turn on an engine-reported `error` line; the
+    /// `Not signed in.` wording names the rejected credential.
+    fn on_error(&mut self, record: &Map<String, Value>) -> Vec<Event> {
+        self.outcome.end = Some(TurnEnd::Failed);
+        let message = record.get("message").and_then(Value::as_str).unwrap_or("");
+        let label = if message.starts_with(NOT_SIGNED_IN) {
+            "grok turn failed (credential rejected)"
+        } else {
+            "grok turn failed"
+        };
+        vec![Event::Log(Log {
+            level: "error".to_owned(),
+            message: format!("{label}: {message}"),
+        })]
+    }
+}
+
+/// The `tool.started` a `tool_call` line opens its pair with; `None`
+/// for a line outside the captured shape. `rawInput` rides as the args
+/// verbatim - its `file_path` is absolute on `write` and
+/// `search_replace`, the lock-observer field; `locations[]` is empty
+/// on this line and never read.
+fn tool_call_event(record: &Map<String, Value>) -> Option<Event> {
+    let call_id = record
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    let name = record.get("toolName").and_then(Value::as_str)?;
+    Some(Event::ToolStarted(ToolStarted {
+        agent_id: String::new(),
+        call_id: call_id.to_owned(),
+        tool: normalize_tool(name),
+        args: record.get("rawInput").cloned().unwrap_or(Value::Null),
+    }))
+}
+
+/// The human-readable text of an update's `content` items: the
+/// `content`-typed entries' inner text, concatenated. Diff items carry
+/// paths and text pairs, not message text.
+fn content_text(content: Option<&Value>) -> String {
+    let mut out = String::new();
+    for item in content.and_then(Value::as_array).into_iter().flatten() {
+        if let Some(text) = item
+            .get("content")
+            .and_then(|c| c.get("text"))
+            .and_then(Value::as_str)
+        {
+            out.push_str(text);
+        }
+    }
+    out
+}
+
+/// Maps grok's tool names onto the normalized vocabulary; other names
+/// pass through verbatim, `write` included.
+fn normalize_tool(name: &str) -> String {
+    match name {
+        "run_terminal_command" => "bash".to_owned(),
+        "search_replace" => "edit".to_owned(),
+        other => other.to_owned(),
     }
 }

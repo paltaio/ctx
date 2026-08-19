@@ -1,6 +1,7 @@
 //! The grok adapter seam: turn exec construction, the per-turn prompt
 //! file, the `--rules` prologue composition, the session-owned
-//! `config.toml`, and the declared auth and env vocabulary.
+//! `config.toml`, the declared auth and env vocabulary, and stream
+//! normalization over captured CLI streams.
 
 #![expect(clippy::unwrap_used, clippy::panic, reason = "tests fail loudly")]
 
@@ -9,12 +10,12 @@ use std::collections::BTreeMap;
 use ctx::engine::claude::is_uuid;
 use ctx::engine::{
     AccountInfo, Engine, EngineError, ForkPrefix, LoginCtx, LoginInputs, LoginSink, ProfileAuth,
-    SteerAdvert, TurnOutcome, TurnSpec,
+    SteerAdvert, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
 };
 use ctx::kits::{KitManifest, ResolvedKit};
 use ctx::profiles::ProfileKind;
 use ctx::wire::Event;
-use ctx_adapters::grok::GrokEngine;
+use ctx_adapters::grok::{GrokEngine, GrokParser};
 use std::path::Path;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -454,10 +455,696 @@ async fn health_reports_unsupported() {
     assert_eq!(op, "health");
 }
 
+fn parse_fixture(name: &str) -> (Vec<Event>, TurnOutcome) {
+    common_turn::parse_fixture(Box::new(GrokParser::default()), "grok", name)
+}
+
+/// Parses a captured resume stream with the engine session the spec
+/// carries, the id `end.sessionId` is cross-checked against.
+fn parse_fixture_resuming(session: &str, name: &str) -> (Vec<Event>, TurnOutcome) {
+    common_turn::parse_fixture(
+        Box::new(GrokParser::new(Some(session.to_owned()))),
+        "grok",
+        name,
+    )
+}
+
+/// Feeds a captured stream through a fresh parser and returns its
+/// occupancy snapshot, read before `finish` consumes the parser.
+fn fixture_occupancy(name: &str) -> Option<u64> {
+    let mut parser = GrokParser::default();
+    for line in std::fs::read_to_string(common_turn::fixture_path("grok", name))
+        .unwrap()
+        .lines()
+    {
+        let _ = parser.feed_line(line);
+    }
+    parser.occupancy()
+}
+
+/// The usage fold as `(input_tokens, output_tokens)`.
+fn folded(outcome: &TurnOutcome) -> (u64, u64) {
+    let usage = outcome.usage.as_ref().unwrap();
+    (usage.input_tokens, usage.output_tokens)
+}
+
 #[test]
-fn the_parser_degrades_every_line_and_finishes_unclassified() {
-    let mut parser = GrokEngine::new().parser();
-    for line in [r#"{"type":"text","data":"hello"}"#, "not json at all"] {
+fn the_turn_parser_starts_from_the_spec_session() {
+    let engine = GrokEngine::new();
+    let stored = "8f2c1b8e-6d0f-4a4e-9b1c-2f3a4b5c6d7e";
+    assert_eq!(
+        engine.turn_parser(&spec(Some(stored))).engine_session(),
+        Some(stored.to_owned()),
+        "a resume parser knows the id before any stream line"
+    );
+    assert_eq!(
+        engine.turn_parser(&spec(None)).engine_session(),
+        None,
+        "a fresh turn's id arrives only on the end line"
+    );
+}
+
+#[test]
+fn a_basic_turn_concatenates_deltas_and_settles_from_end() {
+    let (events, outcome) = parse_fixture("basic-turn.jsonl");
+
+    let [
+        Event::Log(first),
+        Event::Log(second),
+        Event::AgentReasoning(reasoning),
+        Event::AgentText(chunk),
+        Event::AgentText(whole),
+        Event::Log(third),
+    ] = events.as_slice()
+    else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    for log in [first, second, third] {
+        assert_eq!(log.level, "info");
+        assert_eq!(log.message, "grok available_commands: 23 tools, 6 commands");
+    }
+    assert_eq!(
+        reasoning.summary,
+        "The user wants me to reply with exactly the word \"ok\" and nothing else. No tools.",
+        "thought chunks concatenate into one whole summary"
+    );
+    assert_eq!((chunk.text.as_str(), chunk.r#final), ("ok", Some(false)));
+    assert_eq!(
+        (whole.text.as_str(), whole.r#final),
+        ("ok", Some(true)),
+        "the run-ending line flushes the authoritative concatenation"
+    );
+
+    assert_eq!(
+        outcome.engine_session.as_deref(),
+        Some("df5ee4b1-d49b-4813-a6fc-8a24c6eb0003")
+    );
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.final_text.as_deref(), Some("ok"));
+    assert!(!outcome.lost_session);
+    // input 8862 + cache_read 128 + cache_creation 0; output 21 alone,
+    // reasoning_tokens 20 being a subset and never an addend.
+    assert_eq!(folded(&outcome), (8990, 21));
+    let cost = outcome.usage.unwrap().cost_usd.unwrap();
+    assert!((cost - 0.006_082_056).abs() < 1e-12, "{cost}");
+}
+
+#[test]
+fn a_resume_parser_cross_checks_the_end_session_id() {
+    let (_, outcome) =
+        parse_fixture_resuming("df5ee4b1-d49b-4813-a6fc-8a24c6eb0003", "basic-turn.jsonl");
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(
+        outcome.engine_session.as_deref(),
+        Some("df5ee4b1-d49b-4813-a6fc-8a24c6eb0003")
+    );
+}
+
+#[test]
+fn a_mismatched_end_is_foreign_and_never_adopted() {
+    let known = "8f2c1b8e-6d0f-4a4e-9b1c-2f3a4b5c6d7e";
+    let (events, outcome) = parse_fixture_resuming(known, "basic-turn.jsonl");
+    let Some(Event::Log(log)) = events.last() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert!(
+        log.message.starts_with("foreign-session engine output:"),
+        "{}",
+        log.message
+    );
+    assert_eq!(
+        outcome.engine_session.as_deref(),
+        Some(known),
+        "the known id stands; the foreign one is never adopted"
+    );
+    assert_eq!(outcome.end, None, "a foreign end classifies nothing");
+    assert_eq!(outcome.usage, None, "a foreign end settles nothing");
+}
+
+#[test]
+fn a_thinking_turn_maps_thought_to_one_reasoning_summary() {
+    let (events, outcome) = parse_fixture("thinking-turn.jsonl");
+
+    let reasoning: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::AgentReasoning(r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    let [summary] = reasoning.as_slice() else {
+        panic!("one whole summary per thought run: {events:?}");
+    };
+    assert_eq!(
+        summary.summary,
+        "The user wants me to calculate 17*23, think it through, and reply with just \
+         the number. No tools.\n"
+    );
+
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.final_text.as_deref(), Some("391"));
+    // reasoning_tokens 57 stays inside output_tokens 58.
+    assert_eq!(folded(&outcome), (11_043, 58));
+    assert_eq!(
+        fixture_occupancy("thinking-turn.jsonl"),
+        Some(11_043),
+        "occupancy is input + cache_read of the usage line"
+    );
+}
+
+#[test]
+fn a_bash_turn_pairs_the_tool_call_with_its_terminal_update() {
+    let (events, outcome) = parse_fixture("bash-turn.jsonl");
+
+    let started: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolStarted(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    let finished: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolFinished(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    let ([started], [finished]) = (started.as_slice(), finished.as_slice()) else {
+        panic!("one pair; intermediate updates put nothing typed: {events:?}");
+    };
+    assert_eq!(started.tool, "bash", "run_terminal_command normalizes");
+    assert_eq!(
+        started.call_id,
+        "call-c5983426-dac0-4a05-99b4-c5f5430d082f-0"
+    );
+    assert_eq!(started.args["command"], "echo ctx-probe-42");
+    assert_eq!(
+        started.args["description"],
+        "Run exact ctx-probe echo command"
+    );
+    assert_eq!(finished.call_id, started.call_id);
+    assert!(finished.ok);
+    let result = finished.result.as_ref().unwrap();
+    assert_eq!(result["content"][0]["content"]["text"], "ctx-probe-42\n");
+    assert_eq!(
+        result["raw_output"]["output_for_prompt"],
+        "exit: 0\nctx-probe-42\n"
+    );
+
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.final_text.as_deref(), Some("done"));
+    // end.usage sums the two per-response usage lines: 22023 + 128 + 0.
+    assert_eq!(folded(&outcome), (22_151, 70));
+    assert_eq!(
+        fixture_occupancy("bash-turn.jsonl"),
+        Some(11_111),
+        "the latest usage line wins: 10983 + 128"
+    );
+}
+
+#[test]
+fn a_file_write_carries_the_lock_observer_path() {
+    let (events, outcome) = parse_fixture("file-write-turn.jsonl");
+
+    let Some(Event::ToolStarted(started)) =
+        events.iter().find(|e| matches!(e, Event::ToolStarted(_)))
+    else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(started.tool, "write", "write stays write");
+    assert_eq!(started.args["file_path"], "/workspace/probe.txt");
+    assert_eq!(started.args["content"], "hello-ctx\n");
+    let Some(Event::ToolFinished(finished)) =
+        events.iter().find(|e| matches!(e, Event::ToolFinished(_)))
+    else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert!(finished.ok);
+
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(folded(&outcome), (22_177, 56));
+    assert_eq!(
+        fixture_occupancy("file-write-turn.jsonl"),
+        Some(11_124),
+        "the second usage line's input 116 + cache_read 11008"
+    );
+}
+
+#[test]
+fn a_file_edit_carries_the_lock_observer_path() {
+    let (events, outcome) = parse_fixture("file-edit-turn.jsonl");
+
+    let Some(Event::ToolStarted(started)) =
+        events.iter().find(|e| matches!(e, Event::ToolStarted(_)))
+    else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(started.tool, "edit", "search_replace normalizes");
+    assert_eq!(started.args["file_path"], "/workspace/probe.txt");
+    assert_eq!(started.args["old_string"], "hello-ctx");
+    assert_eq!(started.args["new_string"], "goodbye-ctx");
+
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(folded(&outcome), (22_179, 85));
+}
+
+#[test]
+fn a_multi_tool_turn_pairs_each_call_and_tracks_occupancy() {
+    let (events, outcome) = parse_fixture("multi-tool-turn.jsonl");
+
+    let pairs: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolStarted(t) => Some(("started", t.call_id.as_str(), t.tool.as_str())),
+            Event::ToolFinished(t) => Some(("finished", t.call_id.as_str(), "")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            (
+                "started",
+                "call-eaf3e4ad-5faf-4d0b-9bad-d8baa0640978-0",
+                "bash"
+            ),
+            (
+                "finished",
+                "call-eaf3e4ad-5faf-4d0b-9bad-d8baa0640978-0",
+                ""
+            ),
+            (
+                "started",
+                "call-e7a4070f-d8eb-4f89-bf0d-a06a5836a799-1",
+                "write"
+            ),
+            (
+                "finished",
+                "call-e7a4070f-d8eb-4f89-bf0d-a06a5836a799-1",
+                ""
+            ),
+            (
+                "started",
+                "call-d9cd8961-a2f4-4aa4-a2db-3209d4d673c9-2",
+                "bash"
+            ),
+            (
+                "finished",
+                "call-d9cd8961-a2f4-4aa4-a2db-3209d4d673c9-2",
+                ""
+            ),
+        ],
+        "three pairs in stream order, each closed by its terminal update"
+    );
+
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    // end.usage sums four responses: 10937 + 33664 + 0 input-side.
+    assert_eq!(folded(&outcome), (44_601, 140));
+    let cost = outcome.usage.unwrap().cost_usd.unwrap();
+    assert!((cost - 0.011_156_488).abs() < 1e-12, "{cost}");
+}
+
+#[test]
+fn occupancy_reports_the_latest_usage_line() {
+    let mut parser = GrokParser::default();
+    let mut snapshots = Vec::new();
+    for line in std::fs::read_to_string(common_turn::fixture_path("grok", "multi-tool-turn.jsonl"))
+        .unwrap()
+        .lines()
+    {
+        let _ = parser.feed_line(line);
+        if snapshots.last() != Some(&parser.occupancy()) {
+            snapshots.push(parser.occupancy());
+        }
+    }
+    assert_eq!(
+        snapshots,
+        [None, Some(11_057), Some(11_130), Some(11_186), Some(11_228)],
+        "input + cache_read per usage line, latest wins"
+    );
+}
+
+#[test]
+fn resume_turns_keep_the_session_and_advance_occupancy() {
+    const SESSION: &str = "41271164-5ac9-48ea-88a3-31d8f24a884d";
+    let turns = [
+        ("resume-turn-1.jsonl", "saved", 11_039),
+        ("resume-turn-2.jsonl", "heliotrope-9", 11_108),
+        ("resume-turn-3-new-container.jsonl", "heliotrope-9", 11_168),
+    ];
+    for (name, text, occupancy) in turns {
+        let (_, outcome) = parse_fixture_resuming(SESSION, name);
+        assert_eq!(outcome.engine_session.as_deref(), Some(SESSION), "{name}");
+        assert_eq!(outcome.end, Some(TurnEnd::Completed), "{name}");
+        assert_eq!(outcome.final_text.as_deref(), Some(text), "{name}");
+        assert!(outcome.usage.unwrap().cost_usd.is_some(), "{name}");
+        assert_eq!(fixture_occupancy(name), Some(occupancy), "{name}");
+    }
+}
+
+#[test]
+fn the_apikey_twins_settle_cost_like_the_oauth_captures() {
+    let (_, outcome) = parse_fixture("basic-turn-apikey.jsonl");
+    assert_eq!(
+        outcome.engine_session.as_deref(),
+        Some("d03fd187-880e-44c1-aad1-8e7a6856dcd9")
+    );
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(folded(&outcome), (9278, 21));
+    let cost = outcome.usage.unwrap().cost_usd.unwrap();
+    assert!((cost - 0.018_682).abs() < 1e-12, "{cost}");
+
+    let (_, outcome) = parse_fixture_resuming(
+        "da9c155b-56fe-43c4-b500-f3fa6cf4816a",
+        "resume-turn-apikey.jsonl",
+    );
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(folded(&outcome), (9350, 38));
+    let cost = outcome.usage.unwrap().cost_usd.unwrap();
+    assert!((cost - 0.003_260_8).abs() < 1e-12, "{cost}");
+    assert_eq!(fixture_occupancy("resume-turn-apikey.jsonl"), Some(9350));
+}
+
+#[test]
+fn an_ask_user_turn_completes_with_the_engine_answering_itself() {
+    let (events, outcome) = parse_fixture("ask-user-turn.jsonl");
+
+    let Some(Event::ToolStarted(started)) =
+        events.iter().find(|e| matches!(e, Event::ToolStarted(_)))
+    else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(
+        started.tool, "ask_user_question",
+        "unmapped names ride verbatim"
+    );
+    let Some(Event::ToolFinished(finished)) =
+        events.iter().find(|e| matches!(e, Event::ToolFinished(_)))
+    else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert!(
+        finished.ok,
+        "the synthetic no-operator reply completes, never cancels"
+    );
+    assert_eq!(
+        finished.result.as_ref().unwrap()["content"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .split('.')
+            .next(),
+        Some("No user is available to answer questions in this non-interactive session")
+    );
+
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(folded(&outcome), (22_274, 307));
+    let final_text = outcome.final_text.unwrap();
+    assert!(
+        final_text.contains("tell me your preferred color"),
+        "the last text run is the final message: {final_text}"
+    );
+}
+
+#[test]
+fn the_permission_denial_completes_with_the_failed_tool_event() {
+    let (events, outcome) = parse_fixture("permission-denied-turn.jsonl");
+
+    let Some(Event::ToolFinished(finished)) =
+        events.iter().find(|e| matches!(e, Event::ToolFinished(_)))
+    else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert!(!finished.ok);
+    assert_eq!(
+        finished.error.as_deref(),
+        Some("User cancelled the execution for tool `run_terminal_command`")
+    );
+    assert_eq!(finished.result, None);
+
+    assert_eq!(
+        outcome.end,
+        Some(TurnEnd::Completed),
+        "the engine ended the turn by its own decision; the denial rides the tool event"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(
+            e, Event::Log(log) if log.message.contains("stopReason")
+        )),
+        "a discriminated cancelled degrades nothing: {events:?}"
+    );
+    assert_eq!(outcome.final_text, None);
+    assert_eq!(folded(&outcome), (11_038, 51));
+}
+
+#[test]
+fn a_max_turns_stop_completes_through_the_bare_marker() {
+    let (events, outcome) = parse_fixture("max-turns.jsonl");
+
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert!(
+        !events.iter().any(|e| matches!(
+            e, Event::Log(log) if log.message.contains("stopReason")
+        )),
+        "max_turns_reached discriminates the cancelled end: {events:?}"
+    );
+    assert_eq!(
+        outcome.final_text.as_deref(),
+        Some("I'll run the two echo commands in order, then reply.")
+    );
+    assert_eq!(folded(&outcome), (11_036, 58));
+
+    // The stderr mirror surfaces as a log line and changes nothing.
+    let mut parser = GrokParser::default();
+    let events = parser.feed_stderr_line("Error: max turns reached");
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert_eq!(log.message, "grok stderr: Error: max turns reached");
+    assert!(!Box::new(parser).finish().lost_session);
+}
+
+#[test]
+fn an_undiscriminated_or_unknown_stop_reason_completes_and_logs() {
+    let end = |reason: &str| {
+        format!(
+            r#"{{"type":"end","stopReason":"{reason}","sessionId":"a1b2","usage":{{"input_tokens":10,"output_tokens":2,"cache_read_input_tokens":5,"cache_creation_input_tokens":0,"reasoning_tokens":1}},"num_turns":1,"total_cost_usd":0.01}}"#
+        )
+    };
+
+    // Synthetic: no capture carries an unknown stopReason.
+    let mut parser = GrokParser::default();
+    let events = parser.feed_line(&end("aborted"));
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert_eq!(
+        log.message,
+        "grok end: unmatched stopReason \"aborted\" classified completed"
+    );
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(folded(&outcome), (15, 2));
+
+    // A cancelled with neither discriminator preceding it.
+    let mut parser = GrokParser::default();
+    let events = parser.feed_line(&end("cancelled"));
+    assert!(
+        matches!(events.as_slice(), [Event::Log(log)] if log.message.contains("\"cancelled\"")),
+        "{events:?}"
+    );
+    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Completed));
+
+    // The discriminator is the immediately preceding line; anything
+    // between it and the end clears it.
+    let mut parser = GrokParser::default();
+    let _ = parser.feed_line(r#"{"type":"max_turns_reached"}"#);
+    let _ = parser.feed_line(r#"{"type":"available_commands","tools":[],"commands":[]}"#);
+    let events = parser.feed_line(&end("cancelled"));
+    assert!(
+        matches!(events.as_slice(), [Event::Log(log)] if log.message.contains("stopReason")),
+        "{events:?}"
+    );
+    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Completed));
+}
+
+#[test]
+fn an_end_with_neither_usage_nor_cost_settles_no_usage() {
+    // Synthetic: every capture's end carries both fields.
+    let mut parser = GrokParser::default();
+    let events = parser
+        .feed_line(r#"{"type":"end","stopReason":"end_turn","sessionId":"a1b2","num_turns":1}"#);
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert!(
+        log.message.contains("unrecognized engine output"),
+        "{log:?}"
+    );
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.usage, None);
+}
+
+#[test]
+fn a_rejected_credential_fails_as_credential_rejected() {
+    let (events, outcome) = parse_fixture("error-bad-key.jsonl");
+
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(log.level, "error");
+    assert!(
+        log.message
+            .starts_with("grok turn failed (credential rejected): Not signed in."),
+        "{}",
+        log.message
+    );
+
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert_eq!(outcome.usage, None, "a sole error settles nothing");
+    assert!(!outcome.lost_session);
+
+    // The stderr mirror surfaces line by line as warn logs.
+    let mut parser = GrokParser::default();
+    let mut events = Vec::new();
+    for line in std::fs::read_to_string(common_turn::fixture_path("grok", "error-bad-key.stderr"))
+        .unwrap()
+        .lines()
+    {
+        events.extend(parser.feed_stderr_line(line));
+    }
+    assert!(
+        events.iter().all(|e| matches!(
+            e, Event::Log(log) if log.level == "warn" && log.message.starts_with("grok stderr: ")
+        )),
+        "{events:?}"
+    );
+    assert!(!Box::new(parser).finish().lost_session);
+}
+
+#[test]
+fn a_bad_model_fails_offline_with_the_engine_message() {
+    let (events, outcome) = parse_fixture("error-bad-model.jsonl");
+
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(log.level, "error");
+    assert_eq!(
+        log.message,
+        "grok turn failed: Couldn't set model 'no-such-model': Invalid params: \
+         \"unknown model id\". Run 'grok models' to see available models."
+    );
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert_eq!(outcome.usage, None);
+    assert_eq!(outcome.engine_session, None, "no end line carries an id");
+}
+
+#[test]
+fn a_truncated_stream_leaves_the_end_unclassified() {
+    for (name, text) in [
+        ("interrupt-sigterm.jsonl", "Running that exact command now."),
+        ("interrupt-sigkill.jsonl", "Running that command now."),
+    ] {
+        let (events, outcome) = parse_fixture(name);
+        assert!(
+            events.iter().any(|e| matches!(e, Event::ToolStarted(_))),
+            "{name}: the call opened before the kill: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::ToolFinished(_))),
+            "{name}: no terminal update ever arrived: {events:?}"
+        );
+        assert_eq!(
+            outcome.end, None,
+            "{name}: truncation resolves through the interrupt/death machinery"
+        );
+        assert_eq!(outcome.usage, None, "{name}: no end means no settlement");
+        assert_eq!(
+            outcome.engine_session, None,
+            "{name}: only the end line carries the id"
+        );
+        assert_eq!(outcome.final_text.as_deref(), Some(text), "{name}");
+        assert_eq!(fixture_occupancy(name), Some(11_037), "{name}");
+        assert!(!outcome.lost_session, "{name}");
+
+        // A killed resume still hands back the spec's id.
+        let stored = "8f2c1b8e-6d0f-4a4e-9b1c-2f3a4b5c6d7e";
+        let (_, outcome) = parse_fixture_resuming(stored, name);
+        assert_eq!(outcome.engine_session.as_deref(), Some(stored), "{name}");
+        assert_eq!(outcome.end, None, "{name}");
+    }
+}
+
+#[test]
+fn a_failed_resume_flags_lost_session_from_stderr_alone() {
+    let stored = "d3256dea-fa15-4beb-9b27-4b7048673311";
+    let stderr =
+        std::fs::read_to_string(common_turn::fixture_path("grok", "lost-session.stderr")).unwrap();
+
+    let mut parser = GrokParser::new(Some(stored.to_owned()));
+    let mut events = Vec::new();
+    for line in stderr.lines() {
+        events.extend(parser.feed_stderr_line(line));
+    }
+    assert_eq!(events.len(), 3, "each noise line surfaces: {events:?}");
+    let Some(Event::Log(log)) = events.last() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert!(
+        log.message
+            .contains("Failed to restore session from remote")
+            && log.message.contains("404 Not Found"),
+        "{}",
+        log.message
+    );
+    let outcome = Box::new(parser).finish();
+    assert!(outcome.lost_session);
+    assert_eq!(outcome.end, None, "the exit code carries the failure");
+    assert_eq!(outcome.engine_session.as_deref(), Some(stored));
+
+    // The same line arrives ANSI-colored in the wild.
+    let mut parser = GrokParser::new(Some(stored.to_owned()));
+    let _ = parser.feed_stderr_line(
+        "\u{1b}[31mError: Failed to restore session from remote: boom 404 Not Found\u{1b}[0m",
+    );
+    assert!(Box::new(parser).finish().lost_session);
+
+    // The same text never counts once stdout carried an owned event.
+    let mut parser = GrokParser::new(Some(stored.to_owned()));
+    let _ = parser.feed_line(r#"{"type":"available_commands","tools":[],"commands":[]}"#);
+    for line in stderr.lines() {
+        let _ = parser.feed_stderr_line(line);
+    }
+    assert!(!Box::new(parser).finish().lost_session);
+}
+
+#[test]
+fn a_prologue_rules_turn_normalizes_like_any_other() {
+    let (_, outcome) = parse_fixture("prologue-rules.jsonl");
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.final_text.as_deref(), Some("MARKER-77\nHello!"));
+    assert_eq!(
+        outcome.engine_session.as_deref(),
+        Some("127b2ee3-35ef-44bb-a6b9-601df9462a38")
+    );
+    assert_eq!(folded(&outcome), (11_059, 39));
+}
+
+#[test]
+fn unknown_lines_degrade_to_log_without_failing_the_turn() {
+    let mut parser = GrokParser::default();
+    for line in [
+        r#"{"type":"plan","entries":[]}"#,
+        r#"{"type":"auto_compact_start"}"#,
+        r#"{"type":"image_compressed"}"#,
+        "not json at all",
+    ] {
         let events = parser.feed_line(line);
         let [Event::Log(log)] = events.as_slice() else {
             panic!("expected one log event for {line:?}, got {events:?}");
@@ -465,6 +1152,13 @@ fn the_parser_degrades_every_line_and_finishes_unclassified() {
         assert_eq!(log.level, "warn");
         assert!(log.message.contains(line));
     }
-    assert_eq!(parser.engine_session(), None);
-    assert_eq!(parser.finish(), TurnOutcome::default());
+    let _ = parser.feed_line(
+        r#"{"type":"end","stopReason":"end_turn","sessionId":"a1b2","usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"total_cost_usd":0.001}"#,
+    );
+    let outcome = Box::new(parser).finish();
+    assert_eq!(
+        outcome.end,
+        Some(TurnEnd::Completed),
+        "degraded lines never fail a turn the engine settles"
+    );
 }
