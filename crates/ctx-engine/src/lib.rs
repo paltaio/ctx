@@ -1015,6 +1015,16 @@ impl SilenceDeadline {
     }
 }
 
+/// How long a login process may keep running after a fresh credential
+/// artifact appears before it is killed and the flow settles ok. An
+/// engine may linger past the approval on post-auth work, so the
+/// artifact appearing, not the exit, is the flow's verdict.
+pub const LOGIN_EXIT_GRACE: Duration = Duration::from_secs(20);
+
+/// How often a login io loop checks for a fresh credential artifact
+/// while one appearing would settle the flow.
+pub const LOGIN_CREDENTIAL_POLL: Duration = Duration::from_millis(500);
+
 /// Whether an output line echoes a submitted login value. The value is
 /// normalized for the comparison: a line counts as echoing it when it
 /// contains any nonempty trimmed line of the value, so a secret pasted
@@ -1218,6 +1228,16 @@ pub async fn credentials_mtime(path: &Path) -> Option<std::time::SystemTime> {
         .await
         .ok()
         .and_then(|m| m.modified().ok())
+}
+
+/// Whether the credential artifact is fresh against a pre-exec mtime
+/// snapshot (`None` = absent): present where it was absent, or present
+/// with a changed mtime. An absent or unreadable artifact is never
+/// fresh, and an overwrite that leaves the mtime equal counts as
+/// unchanged.
+pub async fn credentials_fresh(path: &Path, snapshot: Option<std::time::SystemTime>) -> bool {
+    let current = credentials_mtime(path).await;
+    current.is_some() && current != snapshot
 }
 
 /// Removes a credential file; a file already absent is a success, so

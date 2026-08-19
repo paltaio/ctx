@@ -17,18 +17,31 @@
 //! is a profile `auth.json` or the `XAI_API_KEY` env var on the exec
 //! env alone.
 
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::Path;
+use std::time::SystemTime;
+
 use async_trait::async_trait;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio_util::sync::CancellationToken;
 
 use ctx_engine::{
-    AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx,
-    LoginFlow, ModelInfo, Profile, ProfileAuth, Sandbox, SessionFile, TurnEnd, TurnOutcome,
-    TurnParser, TurnSpec, TurnUsage, UsageInfo, degraded, proxy_env, unsupported, uuid_v4,
+    AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport,
+    LOGIN_CREDENTIAL_POLL, LOGIN_EXIT_GRACE, LOGIN_SILENCE_TIMEOUT, LoginCtx, LoginEnv, LoginFlow,
+    LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo, Profile, ProfileAuth, Sandbox,
+    SessionFile, SilenceDeadline, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
+    credentials_fresh, credentials_mtime, degraded, failed, nonempty, oauth_status, proxy_env,
+    read_credentials_json, remove_credentials_file, run_login_scaffold, unsupported, uuid_v4,
 };
+use ctx_sandbox::{ExecHandle, SandboxError, SandboxId};
 use ctx_wire::kits::ResolvedKit;
-use ctx_wire::wire::{AgentReasoning, AgentText, Event, Log, ToolFinished, ToolStarted};
+use ctx_wire::wire::{
+    AgentReasoning, AgentText, Event, Log, ToolFinished, ToolStarted, error_chain,
+};
 
-use crate::codex::strip_ansi;
+use crate::codex::{drain_lines, now_unix_secs, strip_ansi, verification_url};
 
 pub const ENGINE_ID: &str = "grok";
 
@@ -44,6 +57,25 @@ const PROFILE_HOME: &str = "/ctx/profile/grok";
 /// The session engine-state dir's in-container mount, where the
 /// per-turn prompt file lands.
 const ENGINE_STATE_MOUNT: &str = "/ctx/engine/grok";
+
+/// The credential artifact a login writes into the profile.
+const AUTH_FILE: &str = "auth.json";
+
+/// The advisory lock the engine leaves beside the credential file;
+/// logout removes it with the credentials.
+const AUTH_LOCK_FILE: &str = "auth.json.lock";
+
+/// The one host a login flow's device exchange dials: the disposable
+/// login sandbox's whole egress allowlist. The verification URL is on
+/// `accounts.x.ai`, opened by the human's browser, never by the CLI.
+const AUTH_DOMAINS: [&str; 1] = ["auth.x.ai"];
+
+/// The issuer prefix of the credential file's scope key
+/// (`https://auth.x.ai::<client-id>`); the client id is opaque.
+const SCOPE_ISSUER_PREFIX: &str = "https://auth.x.ai";
+
+/// What the operator is told alongside the device-auth URL and code.
+const DEVICE_INSTRUCTIONS: &str = "Open the link and confirm the code in the browser.";
 
 /// The pinned env every turn exec carries beside the home pair: the
 /// native subagent and workflow tools removed from the tool schema,
@@ -114,12 +146,23 @@ const CONTEXT_WINDOW: u64 = 500_000;
 
 /// The grok engine adapter.
 #[derive(Debug, Clone, Default)]
-pub struct GrokEngine;
+pub struct GrokEngine {
+    /// The wiring login flows run against; without it login is
+    /// unsupported.
+    login: Option<LoginEnv>,
+}
 
 impl GrokEngine {
     /// Builds the grok adapter.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Arms login flows with the core wiring they run against.
+    #[must_use]
+    pub fn with_login(mut self, env: LoginEnv) -> Self {
+        self.login = Some(env);
+        self
     }
 }
 
@@ -248,16 +291,66 @@ impl Engine for GrokEngine {
         &["GROK_XAI_API_BASE_URL"]
     }
 
-    async fn login(&self, _l: LoginCtx<'_>) -> Result<LoginFlow, EngineError> {
-        Err(unsupported("login"))
+    async fn login(&self, l: LoginCtx<'_>) -> Result<LoginFlow, EngineError> {
+        if l.method != "device-auth" {
+            return Err(unsupported(&format!("login method {}", l.method)));
+        }
+        let Some(env) = self.login.clone() else {
+            return Err(unsupported("login"));
+        };
+        // The sandbox mounts the pinned binary's cache directory, so a
+        // missing version is fetched here; a failed fetch fails the
+        // login request.
+        let binary_dir = env
+            .binaries
+            .ensure("grok", &env.version, |line| {
+                tracing::debug!(line, "login binary fetch");
+            })
+            .await
+            .map_err(|e| failed(error_chain(&e)))?;
+        let profile_dir = l.profile.dir.clone();
+        let events = l.events;
+        let cancel = l.cancel;
+        // Nothing is ever typed back into a device-auth flow; the
+        // caller's input feed is dropped unread.
+        Ok(LoginFlow {
+            task: Box::pin(async move {
+                run_login_flow(&env, &binary_dir, &profile_dir, &events, &cancel).await
+            }),
+        })
     }
 
-    async fn auth_status(&self, _p: &Profile) -> Result<AuthStatus, EngineError> {
-        Err(unsupported("auth status"))
+    async fn auth_status(&self, p: &Profile) -> Result<AuthStatus, EngineError> {
+        let path = p.dir.join(AUTH_FILE);
+        let Some(scopes) = read_credentials_json::<BTreeMap<String, ScopeEntry>>(&path).await?
+        else {
+            return Ok(AuthStatus::Unauthenticated);
+        };
+        let Some(entry) = scope_entry(scopes) else {
+            return Ok(AuthStatus::Unauthenticated);
+        };
+        let lapsed = entry
+            .expires_at
+            .as_deref()
+            .and_then(rfc3339_secs)
+            .is_some_and(|exp| exp <= now_unix_secs());
+        Ok(oauth_status(lapsed, entry.refresh_token.as_deref()))
     }
 
-    async fn account(&self, _p: &Profile) -> AccountInfo {
-        AccountInfo::default()
+    async fn account(&self, p: &Profile) -> AccountInfo {
+        let Ok(Some(scopes)) =
+            read_credentials_json::<BTreeMap<String, ScopeEntry>>(&p.dir.join(AUTH_FILE)).await
+        else {
+            return AccountInfo::default();
+        };
+        // The email is the whole identity: `user_id` and `team_id` have
+        // no `AccountInfo` field, and the file's `create_time` is the
+        // current access token's issue instant, moved by every refresh,
+        // never a login or subscription timestamp.
+        AccountInfo {
+            email: scope_entry(scopes).and_then(|entry| nonempty(entry.email)),
+            ..AccountInfo::default()
+        }
     }
 
     async fn models(&self, _p: &Profile) -> Result<Vec<ModelInfo>, EngineError> {
@@ -268,8 +361,9 @@ impl Engine for GrokEngine {
         Err(unsupported("usage"))
     }
 
-    async fn logout(&self, _p: &Profile) -> Result<(), EngineError> {
-        Err(unsupported("logout"))
+    async fn logout(&self, p: &Profile) -> Result<(), EngineError> {
+        remove_credentials_file(&p.dir.join(AUTH_FILE)).await?;
+        remove_credentials_file(&p.dir.join(AUTH_LOCK_FILE)).await
     }
 
     async fn health(&self, _s: &dyn Sandbox) -> Result<HealthReport, EngineError> {
@@ -310,13 +404,320 @@ fn grok_env() -> Vec<(String, String)> {
     ];
     env.extend(PINNED_ENV.map(|(k, v)| (k.to_owned(), v.to_owned())));
     env.extend(proxy_env());
+    extend_lowercase_proxy(&mut env);
+    env
+}
+
+/// The env a login exec gets: the home pair keeping the flow's writes
+/// inside the profile mount, a dumb terminal, and the proxy bridge.
+/// The turn env's pinned disable set stays off: it shapes the tool
+/// schema and telemetry of a turn, and the login sandbox's allowlist
+/// admits nothing beyond the auth host anyway.
+fn grok_login_env() -> Vec<(String, String)> {
+    let mut env = vec![
+        ("HOME".to_owned(), PROFILE_HOME.to_owned()),
+        ("GROK_HOME".to_owned(), PROFILE_HOME.to_owned()),
+        ("TERM".to_owned(), "dumb".to_owned()),
+    ];
+    env.extend(proxy_env());
+    extend_lowercase_proxy(&mut env);
+    env
+}
+
+/// Duplicates the `HTTPS_PROXY`/`NO_PROXY` pair lowercase at the same
+/// values; the engine's HTTP stack reads only the lowercase names.
+fn extend_lowercase_proxy(env: &mut Vec<(String, String)>) {
     let lowercase: Vec<(String, String)> = env
         .iter()
         .filter(|(key, _)| key == "HTTPS_PROXY" || key == "NO_PROXY")
         .map(|(key, value)| (key.to_lowercase(), value.clone()))
         .collect();
     env.extend(lowercase);
-    env
+}
+
+/// Runs one login flow end to end on the shared scaffold: the
+/// disposable sandbox is scoped to the xAI auth host and runs
+/// `grok login --device-auth`.
+#[doc(hidden)]
+pub async fn run_login_flow(
+    env: &LoginEnv,
+    binary_dir: &Path,
+    profile_dir: &Path,
+    events: &LoginSink,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, EngineError> {
+    run_login_scaffold(
+        env,
+        "grok",
+        PROFILE_HOME,
+        &AUTH_DOMAINS,
+        binary_dir,
+        profile_dir,
+        async |id| login_exec(env, id, profile_dir, events, cancel).await,
+    )
+    .await
+}
+
+/// Runs the login process and judges its end against a snapshot of the
+/// credential artifact taken before the exec starts: a fresh artifact -
+/// one that appeared or was rewritten since the snapshot - is success
+/// on every path, regardless of how the process exits. Whether the CLI
+/// self-terminates when the device code expires is unknown, so an exit
+/// without a fresh artifact is judged by its code (0 with the artifact
+/// present succeeds, anything else fails with the last output line as
+/// detail). A process that lingers past [`LOGIN_EXIT_GRACE`] after the
+/// artifact appears is killed and the flow succeeds on it. A process
+/// silent past [`LOGIN_SILENCE_TIMEOUT`] before the prompt is out is
+/// killed and the flow fails naming the timeout; once the prompt is
+/// relayed the CLI polls silently while the flow waits on the human,
+/// unbounded.
+async fn login_exec(
+    env: &LoginEnv,
+    id: &SandboxId,
+    profile_dir: &Path,
+    events: &LoginSink,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, EngineError> {
+    let credentials = profile_dir.join(AUTH_FILE);
+    let snapshot = credentials_mtime(&credentials).await;
+    let spec = ExecSpec::Sandbox {
+        argv: [BIN, "login", "--device-auth"].map(str::to_owned).to_vec(),
+        env: grok_login_env(),
+        cwd: None,
+        stdin: None,
+        interactive: false,
+        tty: false,
+    };
+    let mut handle = env
+        .driver
+        .exec(id, &spec)
+        .await
+        .map_err(|e| failed(error_chain(&e)))?;
+    let outcome = match drive_device_auth(handle.as_mut(), &credentials, snapshot, events, cancel)
+        .await
+        .map_err(|e| failed(error_chain(&e)))?
+    {
+        LoginIoEnd::Process(outcome) => outcome,
+        LoginIoEnd::CredentialsSettled => {
+            handle.kill().await;
+            return Ok(None);
+        }
+        LoginIoEnd::SilenceTimeout => {
+            handle.kill().await;
+            if credentials_fresh(&credentials, snapshot).await {
+                return Ok(None);
+            }
+            return Err(failed(format!(
+                "grok login stalled: no engine output for {}s; the process was killed",
+                LOGIN_SILENCE_TIMEOUT.as_secs()
+            )));
+        }
+    };
+    let Some(code) = outcome.exit else {
+        handle.kill().await;
+        return Err(failed("login cancelled"));
+    };
+    if credentials_fresh(&credentials, snapshot).await {
+        return Ok(None);
+    }
+    let authenticated = tokio::fs::try_exists(&credentials).await.unwrap_or(false);
+    if code == 0 && authenticated {
+        return Ok(None);
+    }
+    let mut message = format!("grok login failed (exit {code})");
+    if let Some(line) = outcome.last_line {
+        let _ = write!(message, ": {line}");
+    }
+    Err(failed(message))
+}
+
+/// How the device-auth io loop ended: the process spoke for itself, the
+/// exit grace lapsed after a fresh credential artifact, or the silence
+/// deadline fired before the prompt was out.
+enum LoginIoEnd {
+    Process(LoginIoOutcome),
+    CredentialsSettled,
+    SilenceTimeout,
+}
+
+/// Drives the device-auth output stream: harvests the verification URL
+/// and one-time code from the startup burst (ANSI-stripped - one dim
+/// caution line arrives despite `TERM=dumb`), emits one prompt once
+/// both are known, and ends at process EOF, cancellation, the exit
+/// grace, or the silence deadline. Nothing is ever typed back. The
+/// silence deadline covers only the run-up to the prompt: once the URL
+/// and code are relayed the CLI polls silently for as long as the human
+/// takes, so the wait is unbounded. From the prompt on, the loop polls
+/// for a fresh credential artifact at `credentials` - one created or
+/// rewritten since `snapshot` - on an interval whose ticks survive lost
+/// select races. A fresh artifact arms a [`LOGIN_EXIT_GRACE`] window,
+/// and a process still running when that lapses ends the loop as
+/// [`LoginIoEnd::CredentialsSettled`].
+async fn drive_device_auth(
+    handle: &mut dyn ExecHandle,
+    credentials: &Path,
+    snapshot: Option<SystemTime>,
+    events: &LoginSink,
+    cancel: &CancellationToken,
+) -> Result<LoginIoEnd, SandboxError> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut last_line = None;
+    let mut url: Option<String> = None;
+    let mut user_code: Option<String> = None;
+    let mut prompted = false;
+    let mut grace: Option<tokio::time::Instant> = None;
+    let mut poll = tokio::time::interval(LOGIN_CREDENTIAL_POLL);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut deadline = SilenceDeadline::start();
+    loop {
+        let chunk = tokio::select! {
+            () = cancel.cancelled() => {
+                return Ok(LoginIoEnd::Process(LoginIoOutcome {
+                    exit: None,
+                    last_line,
+                }));
+            }
+            chunk = handle.next_chunk() => chunk?,
+            _ = poll.tick(), if prompted && grace.is_none() => {
+                if credentials_fresh(credentials, snapshot).await {
+                    grace = Some(tokio::time::Instant::now() + LOGIN_EXIT_GRACE);
+                }
+                continue;
+            }
+            () = tokio::time::sleep_until(grace.unwrap_or_else(tokio::time::Instant::now)),
+                if grace.is_some() =>
+            {
+                return Ok(LoginIoEnd::CredentialsSettled);
+            }
+            () = deadline.expired(), if !prompted => {
+                return Ok(LoginIoEnd::SilenceTimeout);
+            }
+        };
+        let Some(chunk) = chunk else {
+            let exit = handle.wait().await?;
+            return Ok(LoginIoEnd::Process(LoginIoOutcome {
+                exit: Some(exit),
+                last_line,
+            }));
+        };
+        deadline.reset();
+        buf.extend_from_slice(&chunk.bytes);
+        for line in drain_lines(&mut buf) {
+            if url.is_none() {
+                url = verification_url(&line);
+            }
+            if user_code.is_none() {
+                user_code = device_code(&line);
+            }
+            if !prompted && let (Some(url), Some(code)) = (url.as_deref(), user_code.as_deref()) {
+                events
+                    .prompt(LoginPromptDetail {
+                        url: Some(url.to_owned()),
+                        user_code: Some(code.to_owned()),
+                        instructions: DEVICE_INSTRUCTIONS.to_owned(),
+                    })
+                    .await;
+                prompted = true;
+            }
+            if !line.is_empty() {
+                last_line = Some(line);
+            }
+        }
+    }
+}
+
+/// The one-time code on one burst line: the first `XXXX-XXXX` token.
+/// The verification URL carries the code only inside its query string,
+/// which stays one long token, so only the code's own line matches.
+fn device_code(line: &str) -> Option<String> {
+    line.split_whitespace()
+        .map(|token| token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-'))
+        .find(|token| is_device_code(token))
+        .map(str::to_owned)
+}
+
+/// Whether a token has the `XXXX-XXXX` device-code shape: uppercase
+/// alphanumerics around one dash.
+fn is_device_code(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() == 9
+        && bytes.iter().enumerate().all(|(i, b)| match i {
+            4 => *b == b'-',
+            _ => b.is_ascii_uppercase() || b.is_ascii_digit(),
+        })
+}
+
+/// The credential fields of one `auth.json` scope entry, and nothing
+/// else; the token values themselves are never deserialized beyond the
+/// refresh token's presence test.
+#[derive(Deserialize)]
+struct ScopeEntry {
+    /// The current access token's expiry, an RFC 3339 UTC instant.
+    #[serde(default)]
+    expires_at: Option<String>,
+    /// Present when the token can be renewed in place; its value is
+    /// never read, only tested for presence.
+    #[serde(default)]
+    refresh_token: Option<String>,
+    /// The account email.
+    #[serde(default)]
+    email: Option<String>,
+}
+
+/// The file's single scope entry: the one whose key names the auth
+/// issuer, falling back to the first entry when every key is opaque.
+fn scope_entry(scopes: BTreeMap<String, ScopeEntry>) -> Option<ScopeEntry> {
+    let mut fallback = None;
+    for (key, entry) in scopes {
+        if key.starts_with(SCOPE_ISSUER_PREFIX) {
+            return Some(entry);
+        }
+        fallback.get_or_insert(entry);
+    }
+    fallback
+}
+
+/// Parses an RFC 3339 UTC `Z` instant with an optional fractional
+/// part (`2027-01-02T03:04:05.123456789Z`) to unix seconds. The value
+/// is engine-written, so the parse checks field ranges but trusts the
+/// rest: the fraction is dropped unexamined and a calendar-impossible
+/// day still converts. An unreadable expiry reads as not lapsed, like
+/// an undecodable JWT claim in the codex file.
+fn rfc3339_secs(value: &str) -> Option<i64> {
+    let value = value.strip_suffix('Z')?;
+    let (date, time) = value.split_once('T')?;
+    let time = time.split_once('.').map_or(time, |(whole, _)| whole);
+    let mut date_parts = date.split('-');
+    let year: i64 = date_parts.next()?.parse().ok()?;
+    let month: i64 = date_parts.next()?.parse().ok()?;
+    let day: i64 = date_parts.next()?.parse().ok()?;
+    let mut time_parts = time.split(':');
+    let hour: i64 = time_parts.next()?.parse().ok()?;
+    let minute: i64 = time_parts.next()?.parse().ok()?;
+    let second: i64 = time_parts.next()?.parse().ok()?;
+    if date_parts.next().is_some()
+        || time_parts.next().is_some()
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// A proleptic Gregorian date to days since 1970-01-01 (Howard
+/// Hinnant's `days_from_civil`).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 /// The grok streaming-json normalizer; one per turn.
@@ -753,5 +1154,163 @@ fn normalize_tool(name: &str) -> String {
         "run_terminal_command" => "bash".to_owned(),
         "search_replace" => "edit".to_owned(),
         other => other.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use ctx_engine::error_message;
+
+    use super::*;
+    use crate::login_rig::{OneExecDriver, ScriptedLoginExec, login_channels, test_login_env};
+
+    /// The captured startup burst: the indented verification URL, the
+    /// confirm line with the code indented on its own line, and the
+    /// dim caution line that arrives despite `TERM=dumb`.
+    const TEST_BURST: &str = "Sign in to Grok\n\
+        \x20 https://accounts.x.ai/oauth2/device?user_code=ABCD-1234\n\
+        Confirm this code in your browser:\n\
+        \x20 ABCD-1234\n\
+        \u{1b}[2mThis code expires shortly.\u{1b}[0m\n";
+
+    #[tokio::test(start_paused = true)]
+    async fn the_prompted_wait_outlives_the_silence_timeout_and_settles() {
+        let killed = Arc::new(AtomicBool::new(false));
+        let handle = ScriptedLoginExec {
+            chunks: VecDeque::from([(Duration::ZERO, TEST_BURST)]),
+            eof_after_script: false,
+            exit_code: 0,
+            killed: Arc::clone(&killed),
+            due: None,
+        };
+        let env = test_login_env(Arc::new(OneExecDriver {
+            handle: std::sync::Mutex::new(Some(Box::new(handle))),
+        }));
+        let profile = tempfile::tempdir().expect("a profile dir");
+        let mut ch = login_channels();
+        let sandbox = SandboxId::new("sb1");
+        let started = tokio::time::Instant::now();
+
+        let flow = login_exec(&env, &sandbox, profile.path(), &ch.sink, &ch.cancel);
+        let feeder = async {
+            let prompt = ch.prompts.recv().await.expect("a prompt");
+            assert_eq!(
+                prompt.url.as_deref(),
+                Some("https://accounts.x.ai/oauth2/device?user_code=ABCD-1234")
+            );
+            assert_eq!(prompt.user_code.as_deref(), Some("ABCD-1234"));
+            // The human takes far longer than the silence window; the
+            // prompted wait must survive it untouched.
+            tokio::time::sleep(5 * LOGIN_SILENCE_TIMEOUT).await;
+            tokio::fs::write(profile.path().join(AUTH_FILE), "{}")
+                .await
+                .expect("the credentials should write");
+        };
+        let (result, ()) = tokio::join!(flow, feeder);
+
+        assert!(result.expect("the settled login should succeed").is_none());
+        assert!(killed.load(Ordering::SeqCst), "the process was not killed");
+        assert!(started.elapsed() >= 5 * LOGIN_SILENCE_TIMEOUT + LOGIN_EXIT_GRACE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_without_anchors_times_out_and_kills_the_process() {
+        let killed = Arc::new(AtomicBool::new(false));
+        let handle = ScriptedLoginExec {
+            chunks: VecDeque::from([(Duration::ZERO, "warming up\n")]),
+            eof_after_script: false,
+            exit_code: 0,
+            killed: Arc::clone(&killed),
+            due: None,
+        };
+        let env = test_login_env(Arc::new(OneExecDriver {
+            handle: std::sync::Mutex::new(Some(Box::new(handle))),
+        }));
+        let profile = tempfile::tempdir().expect("a profile dir");
+        let ch = login_channels();
+        let sandbox = SandboxId::new("sb1");
+        let started = tokio::time::Instant::now();
+
+        let result = login_exec(&env, &sandbox, profile.path(), &ch.sink, &ch.cancel).await;
+
+        let message = error_message(&result.expect_err("the promptless silence should fail"));
+        assert!(message.contains("120s"), "{message}");
+        assert!(message.contains("killed"), "{message}");
+        assert!(killed.load(Ordering::SeqCst), "the process was not killed");
+        assert!(started.elapsed() >= LOGIN_SILENCE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exit_without_the_artifact_fails_even_at_exit_zero() {
+        let killed = Arc::new(AtomicBool::new(false));
+        let handle = ScriptedLoginExec {
+            chunks: VecDeque::from([(Duration::ZERO, TEST_BURST)]),
+            eof_after_script: true,
+            exit_code: 0,
+            killed: Arc::clone(&killed),
+            due: None,
+        };
+        let env = test_login_env(Arc::new(OneExecDriver {
+            handle: std::sync::Mutex::new(Some(Box::new(handle))),
+        }));
+        let profile = tempfile::tempdir().expect("a profile dir");
+        let mut ch = login_channels();
+        let sandbox = SandboxId::new("sb1");
+
+        let flow = login_exec(&env, &sandbox, profile.path(), &ch.sink, &ch.cancel);
+        let feeder = async {
+            let prompt = ch.prompts.recv().await.expect("a prompt");
+            assert!(prompt.url.is_some());
+        };
+        let (result, ()) = tokio::join!(flow, feeder);
+
+        let message = error_message(&result.expect_err("the artifact-less exit should fail"));
+        assert!(message.contains("exit 0"), "{message}");
+        assert!(
+            message.contains("This code expires shortly."),
+            "the detail should carry the last stripped line: {message}"
+        );
+        assert!(!message.contains('\u{1b}'), "ANSI leaked: {message}");
+        assert!(!killed.load(Ordering::SeqCst), "the process was killed");
+    }
+
+    #[test]
+    fn device_codes_match_the_four_four_shape() {
+        assert!(is_device_code("ABCD-1234"));
+        assert!(is_device_code("A1B2-C3D4"));
+        assert!(!is_device_code("abcd-1234"));
+        assert!(!is_device_code("ABCD-12345"));
+        assert!(!is_device_code("ABCD1234"));
+        assert!(!is_device_code("ABC-D1234"));
+        assert_eq!(device_code("  ABCD-1234"), Some("ABCD-1234".to_owned()));
+        assert_eq!(
+            device_code("  https://accounts.x.ai/oauth2/device?user_code=ABCD-1234"),
+            None,
+            "the URL's query token must not stand in for the code line"
+        );
+    }
+
+    #[test]
+    fn rfc3339_secs_reads_z_instants_and_rejects_the_rest() {
+        assert_eq!(rfc3339_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(rfc3339_secs("1970-01-01T00:00:00.999999999Z"), Some(0));
+        assert_eq!(rfc3339_secs("2026-08-19T00:00:01Z"), Some(1_787_097_601));
+        for wrong in [
+            "2026-08-19T00:00:01",
+            "2026-08-19 00:00:01Z",
+            "2026-08-19T00:00:01+00:00",
+            "not a date",
+            "",
+        ] {
+            assert_eq!(rfc3339_secs(wrong), None, "{wrong:?} should not parse");
+        }
+        // Round trip against the standing formatter.
+        let now = now_unix_secs();
+        assert_eq!(rfc3339_secs(&ctx_engine::rfc3339_utc(now)), Some(now));
     }
 }

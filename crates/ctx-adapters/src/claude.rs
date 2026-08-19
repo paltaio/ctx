@@ -29,13 +29,14 @@ use tokio_util::sync::CancellationToken;
 
 use ctx_engine::{
     AccountInfo, AuthStatus, Compaction, Engine, EngineError, EngineId, ExecSpec, ForkPrefix,
-    HealthReport, IoStep, LOGIN_SILENCE_TIMEOUT, LoginCtx, LoginEnv, LoginFlow, LoginInputs,
-    LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo, NativeEnd, NativeOp, Profile,
-    ProfileAuth, RateLimitSignal, Sandbox, SessionFile, SettingsFile, SilenceDeadline, SteerAdvert,
-    SteerClass, SteerFiles, ToolSurface, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage,
-    UsageInfo, credentials_mtime, degraded, error_message, failed, line_echoes_value, nonempty,
-    now_unix_ms, oauth_status, proxy_env, read_credentials_json, remove_credentials_file,
-    rfc3339_utc, run_login_scaffold, unsupported, uuid_v4,
+    HealthReport, IoStep, LOGIN_CREDENTIAL_POLL, LOGIN_EXIT_GRACE, LOGIN_SILENCE_TIMEOUT, LoginCtx,
+    LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo,
+    NativeEnd, NativeOp, Profile, ProfileAuth, RateLimitSignal, Sandbox, SessionFile, SettingsFile,
+    SilenceDeadline, SteerAdvert, SteerClass, SteerFiles, ToolSurface, TurnEnd, TurnOutcome,
+    TurnParser, TurnSpec, TurnUsage, UsageInfo, credentials_fresh, credentials_mtime, degraded,
+    error_message, failed, line_echoes_value, nonempty, now_unix_ms, oauth_status, proxy_env,
+    read_credentials_json, remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported,
+    uuid_v4,
 };
 use ctx_image::config::EngineSettingsConfig;
 use ctx_sandbox::{ExecHandle, SandboxError, SandboxId};
@@ -144,18 +145,6 @@ const URL_MARKER: &str = "If the browser didn't open, visit: ";
 
 /// What the operator is told alongside each login URL.
 const LOGIN_INSTRUCTIONS: &str = "Open the link, authorize, then paste the code below.";
-
-/// How long a login process may keep running after a fresh credential
-/// artifact appears: one that lingers past this window is killed and the
-/// flow succeeds on the artifact alone. The CLI's first run on an empty
-/// profile performs unbounded post-auth setup after writing the
-/// credentials, so the artifact appearing, not the exit, is the flow's
-/// verdict.
-const LOGIN_EXIT_GRACE: Duration = Duration::from_secs(20);
-
-/// How often the login io loop checks for a fresh credential artifact
-/// while a submitted code awaits the process's verdict.
-const LOGIN_CREDENTIAL_POLL: Duration = Duration::from_millis(500);
 
 /// The provider's OAuth usage endpoint: the quota source behind the
 /// CLI's own `/usage` screen. Undocumented; community-mapped and may
@@ -1470,16 +1459,6 @@ async fn drive_login_io(
             }
         }
     }
-}
-
-/// Whether the credential artifact is fresh against a pre-exec mtime
-/// snapshot (`None` = absent): present where it was absent, or present
-/// with a changed mtime. An absent or unreadable artifact is never
-/// fresh, and an overwrite that leaves the mtime equal counts as
-/// unchanged.
-async fn credentials_fresh(path: &Path, snapshot: Option<std::time::SystemTime>) -> bool {
-    let current = credentials_mtime(path).await;
-    current.is_some() && current != snapshot
 }
 
 /// One page of the models endpoint, reduced to the fields the listing

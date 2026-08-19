@@ -1,28 +1,41 @@
 //! The grok adapter seam: turn exec construction, the per-turn prompt
 //! file, the `--rules` prologue composition, the session-owned
-//! `config.toml`, the declared auth and env vocabulary, and stream
-//! normalization over captured CLI streams.
+//! `config.toml`, the declared auth and env vocabulary, the profile
+//! auth inspection, the scripted login flow, and stream normalization
+//! over captured CLI streams.
 
 #![expect(clippy::unwrap_used, clippy::panic, reason = "tests fail loudly")]
 
 use std::collections::BTreeMap;
+use std::fs;
 
 use ctx::engine::claude::is_uuid;
 use ctx::engine::{
-    AccountInfo, Engine, EngineError, ForkPrefix, LoginCtx, LoginInputs, LoginSink, ProfileAuth,
-    SteerAdvert, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
+    AccountInfo, AuthStatus, Engine, EngineError, ForkPrefix, LoginCtx, LoginInputs, LoginSink,
+    ProfileAuth, SteerAdvert, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
 };
 use ctx::kits::{KitManifest, ResolvedKit};
 use ctx::profiles::ProfileKind;
+use ctx::sandbox::SandboxDriver;
 use ctx::wire::Event;
-use ctx_adapters::grok::{GrokEngine, GrokParser};
+use ctx_adapters::grok::{GrokEngine, GrokParser, run_login_flow};
 use std::path::Path;
+use std::sync::Arc;
 use tokio::sync::mpsc;
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
+#[path = "common/driver.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_driver;
+#[path = "common/login.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_login;
 #[path = "common/turn.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_turn;
+use common_driver::FakeDriver;
+use common_login::{LOGIN_WAIT, assert_run_dir_cleaned, login_env, login_rig};
 use common_turn::{TurnExec, flag_value, sandbox_exec};
 
 const MODEL: &str = "grok-4.5";
@@ -390,41 +403,20 @@ fn native_forks_are_unsupported() {
     assert_eq!(op, "fork planting");
 }
 
+fn profile_in(dir: &Path) -> ctx::engine::Profile {
+    ctx::engine::Profile {
+        name: "default".to_owned(),
+        dir: dir.to_owned(),
+    }
+}
+
 #[tokio::test]
 async fn management_surfaces_report_unsupported() {
     let engine = GrokEngine::new();
     assert_eq!(engine.id().as_str(), "grok");
     let dir = tempfile::tempdir().unwrap();
-    let profile = ctx::engine::Profile {
-        name: "default".to_owned(),
-        dir: dir.path().to_owned(),
-    };
+    let profile = profile_in(dir.path());
 
-    let (prompt_tx, _prompts) = mpsc::channel(1);
-    let (_input_tx, input_rx) = mpsc::channel(1);
-    let result = engine
-        .login(LoginCtx {
-            profile: &profile,
-            method: "device-auth",
-            cancel: CancellationToken::new(),
-            events: LoginSink::new(prompt_tx),
-            input: LoginInputs::new(input_rx),
-        })
-        .await;
-    let Err(EngineError::Unsupported { op }) = result else {
-        panic!("expected an unsupported login, got a flow");
-    };
-    assert_eq!(op, "login");
-
-    let Err(EngineError::Unsupported { op }) = engine.auth_status(&profile).await else {
-        panic!("expected unsupported auth status");
-    };
-    assert_eq!(op, "auth status");
-    assert_eq!(engine.account(&profile).await, AccountInfo::default());
-    let Err(EngineError::Unsupported { op }) = engine.logout(&profile).await else {
-        panic!("expected unsupported logout");
-    };
-    assert_eq!(op, "logout");
     let Err(EngineError::Unsupported { op }) = engine.models(&profile).await else {
         panic!("expected unsupported models");
     };
@@ -453,6 +445,396 @@ async fn health_reports_unsupported() {
         panic!("health is not routed yet");
     };
     assert_eq!(op, "health");
+}
+
+/// An `auth.json` under the captured single-scope shape, with obviously
+/// fake placeholder values.
+fn scope_file(expires_at: &str, refresh_token: Option<&str>) -> String {
+    let mut entry = serde_json::json!({
+        "key": "placeholder-access-token",
+        "expires_at": expires_at,
+        "email": "dev@example.com",
+        "user_id": "placeholder-user",
+        "team_id": "placeholder-team",
+        "create_time": "2026-01-01T00:00:00.000000000Z",
+    });
+    if let Some(refresh) = refresh_token {
+        entry["refresh_token"] = serde_json::json!(refresh);
+    }
+    serde_json::json!({ "https://auth.x.ai::placeholder-client-id": entry }).to_string()
+}
+
+#[tokio::test]
+async fn auth_status_folds_the_scope_entry_through_oauth_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = GrokEngine::new();
+    let profile = profile_in(dir.path());
+    let path = dir.path().join("auth.json");
+
+    // No auth file yet.
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        AuthStatus::Unauthenticated
+    );
+
+    // A live token with a refresh token.
+    fs::write(
+        &path,
+        scope_file(
+            "2099-01-01T00:00:00.123456789Z",
+            Some("placeholder-refresh"),
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        AuthStatus::Authenticated
+    );
+
+    // A lapsed token with a refresh token is still usable: the engine
+    // renews it in place on next use, so this is not a re-login.
+    fs::write(
+        &path,
+        scope_file(
+            "2020-01-01T00:00:00.000000001Z",
+            Some("placeholder-refresh"),
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        AuthStatus::Authenticated
+    );
+
+    // A lapsed token with no refresh token needs a fresh login.
+    fs::write(&path, scope_file("2020-01-01T00:00:00.000000001Z", None)).unwrap();
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        AuthStatus::Expired
+    );
+
+    // An empty refresh token is not a usable refresh token.
+    fs::write(
+        &path,
+        scope_file("2020-01-01T00:00:00.000000001Z", Some("")),
+    )
+    .unwrap();
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        AuthStatus::Expired
+    );
+
+    // The scope key's client id is opaque: an unrecognized key still
+    // reads as the file's single entry.
+    let opaque = serde_json::json!({ "opaque-scope-key": {
+        "key": "placeholder",
+        "expires_at": "2020-01-01T00:00:00.000000001Z",
+    }});
+    fs::write(&path, opaque.to_string()).unwrap();
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        AuthStatus::Expired
+    );
+
+    // An unreadable expiry is not a lapse signal.
+    let undated = serde_json::json!({ "https://auth.x.ai::placeholder-client-id": {
+        "key": "placeholder",
+        "expires_at": "not a date",
+    }});
+    fs::write(&path, undated.to_string()).unwrap();
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        AuthStatus::Authenticated
+    );
+
+    // A file with no scope entry carries no credentials.
+    fs::write(&path, "{}").unwrap();
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        AuthStatus::Unauthenticated
+    );
+}
+
+#[tokio::test]
+async fn a_malformed_auth_file_errors_without_quoting_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json");
+    fs::write(
+        &path,
+        r#"{"https://auth.x.ai::placeholder": {"key": "do-not-leak""#,
+    )
+    .unwrap();
+
+    let err = GrokEngine::new()
+        .auth_status(&profile_in(dir.path()))
+        .await
+        .unwrap_err();
+    let rendered = err.to_string();
+    assert!(
+        !rendered.contains("do-not-leak"),
+        "file content leaked: {rendered}"
+    );
+    assert!(
+        rendered.contains(path.to_str().unwrap()),
+        "the error names the path: {rendered}"
+    );
+}
+
+#[tokio::test]
+async fn account_reads_only_the_email_from_the_scope_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = GrokEngine::new();
+    let profile = profile_in(dir.path());
+    let path = dir.path().join("auth.json");
+
+    // No auth file yet: identity unknown.
+    assert_eq!(engine.account(&profile).await, AccountInfo::default());
+
+    // The full entry names only the email: `user_id`, `team_id`, and
+    // `create_time` map to no field.
+    fs::write(
+        &path,
+        scope_file(
+            "2099-01-01T00:00:00.123456789Z",
+            Some("placeholder-refresh"),
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        engine.account(&profile).await,
+        AccountInfo {
+            email: Some("dev@example.com".into()),
+            ..AccountInfo::default()
+        }
+    );
+
+    // An empty email is no email.
+    let empty = serde_json::json!({ "https://auth.x.ai::placeholder-client-id": {
+        "key": "placeholder",
+        "email": "",
+    }});
+    fs::write(&path, empty.to_string()).unwrap();
+    assert_eq!(engine.account(&profile).await, AccountInfo::default());
+
+    // Unparseable auth json degrades to unknown, never an error.
+    fs::write(&path, "{not json").unwrap();
+    assert_eq!(engine.account(&profile).await, AccountInfo::default());
+}
+
+#[tokio::test]
+async fn logout_removes_the_credentials_and_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = GrokEngine::new();
+    let profile = profile_in(dir.path());
+    let auth = dir.path().join("auth.json");
+    let lock = dir.path().join("auth.json.lock");
+    fs::write(
+        &auth,
+        scope_file(
+            "2099-01-01T00:00:00.123456789Z",
+            Some("placeholder-refresh"),
+        ),
+    )
+    .unwrap();
+    fs::write(&lock, "12345:1700000000").unwrap();
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        AuthStatus::Authenticated
+    );
+
+    engine.logout(&profile).await.unwrap();
+    assert!(!auth.exists(), "the auth file survived logout");
+    assert!(!lock.exists(), "the lock file survived logout");
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        AuthStatus::Unauthenticated
+    );
+
+    // Logging out the logged-out profile stays ok.
+    engine.logout(&profile).await.unwrap();
+
+    // A lock without credentials is still removed.
+    fs::write(&lock, "12345:1700000000").unwrap();
+    engine.logout(&profile).await.unwrap();
+    assert!(!lock.exists(), "the lone lock survived logout");
+}
+
+/// A scripted `login --device-auth`: the captured startup burst - the
+/// indented verification URL, the confirm line with the code indented
+/// on its own line, and the dim-SGR caution line - then a silent poll
+/// window for the operator, then a nonzero exit, so only the artifact
+/// can settle the flow.
+const DEVICE_SCRIPT_SETTLE: &str = "Sign in to Grok\n\
+    \x20 https://accounts.x.ai/oauth2/device?user_code=WXYZ-1234\n\
+    Confirm this code in your browser:\n\
+    \x20 WXYZ-1234\n\
+    \u{1b}[2mThis code expires shortly.\u{1b}[0m\n\
+    #sleep 2000\n\
+    #exit 1\n";
+
+/// A scripted `login --device-auth` that exits clean without ever
+/// writing the credential.
+const DEVICE_SCRIPT_NO_ARTIFACT: &str = "Sign in to Grok\n\
+    \x20 https://accounts.x.ai/oauth2/device?user_code=WXYZ-1234\n\
+    Confirm this code in your browser:\n\
+    \x20 WXYZ-1234\n\
+    \u{1b}[2mThis code expires shortly.\u{1b}[0m\n\
+    #exit 0\n";
+
+/// A scripted `login --device-auth` that polls forever.
+const DEVICE_SCRIPT_POLLING: &str = "Sign in to Grok\n\
+    \x20 https://accounts.x.ai/oauth2/device?user_code=WXYZ-1234\n\
+    Confirm this code in your browser:\n\
+    \x20 WXYZ-1234\n\
+    #sleep 600000\n\
+    #exit 0\n";
+
+#[tokio::test]
+async fn a_device_auth_flow_prompts_url_and_code_and_settles_on_the_artifact() {
+    let mut rig = login_rig(DEVICE_SCRIPT_SETTLE);
+
+    let flow = run_login_flow(
+        &rig.env,
+        Path::new("/nonexistent-bin"),
+        &rig.profile,
+        &rig.sink,
+        &rig.cancel,
+    );
+    let feeder = async {
+        let prompt = timeout(LOGIN_WAIT, rig.prompts.recv())
+            .await
+            .expect("a prompt in time")
+            .expect("a prompt");
+        assert_eq!(
+            prompt.url.as_deref(),
+            Some("https://accounts.x.ai/oauth2/device?user_code=WXYZ-1234"),
+            "the URL is parsed out of the indented line"
+        );
+        assert_eq!(prompt.user_code.as_deref(), Some("WXYZ-1234"));
+        assert!(!prompt.instructions.is_empty());
+        // The operator approves in the browser and the CLI's poll lands
+        // the credential; the scripted stand-in cannot write into the
+        // profile itself, so the file appears here mid-flow.
+        fs::write(rig.profile.join("auth.json"), b"{\"k\":\"placeholder\"}").unwrap();
+    };
+    let (result, ()) = tokio::join!(flow, feeder);
+    assert_eq!(result.unwrap(), None);
+    let argvs = rig.driver.exec_argvs("sb1");
+    assert_eq!(
+        argvs,
+        vec![
+            ["/ctx/engine-bin/grok/grok", "login", "--device-auth"]
+                .map(str::to_owned)
+                .to_vec()
+        ]
+    );
+    let spec = rig.driver.created.lock().unwrap()[0].clone();
+    assert_eq!(
+        spec.state_dir_digest, rig.env.state_dir_digest,
+        "the disposable login sandbox carries the deployment digest"
+    );
+    assert_eq!(rig.driver.destroyed_ids().len(), 1, "the sandbox leaked");
+    assert_run_dir_cleaned(rig.state.path());
+}
+
+#[tokio::test]
+async fn an_exit_without_the_artifact_fails_with_the_output_as_detail() {
+    let mut rig = login_rig(DEVICE_SCRIPT_NO_ARTIFACT);
+
+    let flow = run_login_flow(
+        &rig.env,
+        Path::new("/nonexistent-bin"),
+        &rig.profile,
+        &rig.sink,
+        &rig.cancel,
+    );
+    let feeder = async {
+        let _ = timeout(LOGIN_WAIT, rig.prompts.recv())
+            .await
+            .expect("a prompt in time")
+            .expect("a prompt");
+    };
+    let (result, ()) = tokio::join!(flow, feeder);
+    let Err(EngineError::Failed { message }) = result else {
+        panic!("expected a failed login, got {result:?}");
+    };
+    assert!(message.contains("exit 0"), "detail: {message}");
+    assert!(
+        message.contains("This code expires shortly."),
+        "the detail carries the last stripped output line: {message}"
+    );
+    assert!(!message.contains('\u{1b}'), "ANSI leaked: {message}");
+    assert_eq!(rig.driver.destroyed_ids().len(), 1, "the sandbox leaked");
+    assert_run_dir_cleaned(rig.state.path());
+}
+
+#[tokio::test]
+async fn a_cancelled_device_auth_flow_destroys_its_sandbox() {
+    let mut rig = login_rig(DEVICE_SCRIPT_POLLING);
+
+    let flow = run_login_flow(
+        &rig.env,
+        Path::new("/nonexistent-bin"),
+        &rig.profile,
+        &rig.sink,
+        &rig.cancel,
+    );
+    let feeder = async {
+        let _ = timeout(LOGIN_WAIT, rig.prompts.recv())
+            .await
+            .expect("a prompt in time")
+            .expect("a prompt");
+        rig.cancel.cancel();
+    };
+    let (result, ()) = tokio::join!(flow, feeder);
+    let Err(EngineError::Failed { message }) = result else {
+        panic!("expected a cancelled login, got {result:?}");
+    };
+    assert!(message.contains("cancelled"), "detail: {message}");
+    assert_eq!(rig.driver.destroyed_ids().len(), 1, "the sandbox leaked");
+    assert_run_dir_cleaned(rig.state.path());
+}
+
+#[tokio::test]
+async fn login_rejects_unknown_methods_and_stays_unsupported_unarmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = profile_in(dir.path());
+
+    // No login wiring: even the supported method is unsupported.
+    let (prompt_tx, _prompts) = mpsc::channel(1);
+    let (_input_tx, input_rx) = mpsc::channel(1);
+    let result = GrokEngine::new()
+        .login(LoginCtx {
+            profile: &profile,
+            method: "device-auth",
+            cancel: CancellationToken::new(),
+            events: LoginSink::new(prompt_tx),
+            input: LoginInputs::new(input_rx),
+        })
+        .await;
+    let Err(EngineError::Unsupported { op }) = result else {
+        panic!("expected an unsupported login");
+    };
+    assert_eq!(op, "login");
+
+    // Armed wiring still rejects a method grok does not offer.
+    let driver = Arc::new(FakeDriver::new()) as Arc<dyn SandboxDriver>;
+    let engine = GrokEngine::new().with_login(login_env(driver, dir.path()));
+    let (prompt_tx, _prompts) = mpsc::channel(1);
+    let (_input_tx, input_rx) = mpsc::channel(1);
+    let result = engine
+        .login(LoginCtx {
+            profile: &profile,
+            method: "api-key",
+            cancel: CancellationToken::new(),
+            events: LoginSink::new(prompt_tx),
+            input: LoginInputs::new(input_rx),
+        })
+        .await;
+    let Err(EngineError::Unsupported { op }) = result else {
+        panic!("expected an unsupported login method");
+    };
+    assert_eq!(op, "login method api-key");
 }
 
 fn parse_fixture(name: &str) -> (Vec<Event>, TurnOutcome) {

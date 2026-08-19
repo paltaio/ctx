@@ -1699,7 +1699,7 @@ async fn drive_api_key(
 
 /// Splits complete lines off an exec output buffer, ANSI-stripped and
 /// trimmed.
-fn drain_lines(buf: &mut Vec<u8>) -> Vec<String> {
+pub(crate) fn drain_lines(buf: &mut Vec<u8>) -> Vec<String> {
     let mut lines = Vec::new();
     while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
         let line: Vec<u8> = buf.drain(..=pos).collect();
@@ -1711,7 +1711,7 @@ fn drain_lines(buf: &mut Vec<u8>) -> Vec<String> {
 }
 
 /// The verification URL on one banner line: the first `https://` token.
-fn verification_url(line: &str) -> Option<String> {
+pub(crate) fn verification_url(line: &str) -> Option<String> {
     let at = line.find("https://")?;
     let url = line[at..].split_whitespace().next()?;
     Some(url.trim_end_matches(['.', ',', ')']).to_owned())
@@ -1825,7 +1825,7 @@ fn base64url_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn now_unix_secs() -> i64 {
+pub(crate) fn now_unix_secs() -> i64 {
     let since_epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
