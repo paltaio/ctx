@@ -273,3 +273,20 @@ pub(crate) async fn opencode_release_origin(
 ) -> (String, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
     github_release_origin("anomalyco/opencode", &format!("v{version}"), assets).await
 }
+
+/// A mock grok release channel on the host loopback:
+/// `/grok-{version}-linux-x86_64` serves the binary bytes and everything
+/// else is 404. Returns the base URL and a counter of binary downloads
+/// served.
+pub(crate) async fn grok_release_origin(
+    version: &str,
+    binary: Vec<u8>,
+) -> (String, Arc<AtomicUsize>) {
+    let (base, downloads, _) = channel_origin(
+        String::new(),
+        |_| String::new(),
+        vec![(format!("/grok-{version}-linux-x86_64"), binary)],
+    )
+    .await;
+    (base, downloads)
+}

@@ -1,7 +1,8 @@
 //! The engine-binary cache against local mock release channels: the
 //! atomic publish protocol, checksum verification, corrupt-entry
 //! replacement, concurrent fetchers, the codex and opencode tarball
-//! paths, and codex's companion code-mode host.
+//! paths, codex's companion code-mode host, and grok's pinned-checksum
+//! bare binary.
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
@@ -17,7 +18,10 @@ use ctx::wire::ErrorCode;
 #[path = "common/http.rs"]
 #[expect(dead_code, reason = "this binary uses only the release origins")]
 mod common_http;
-use common_http::{ReleaseAsset, codex_release_origin, opencode_release_origin, release_origin};
+use common_http::{
+    ReleaseAsset, codex_release_origin, grok_release_origin, opencode_release_origin,
+    release_origin,
+};
 
 const VERSION: &str = "9.9.9";
 
@@ -44,6 +48,10 @@ fn codex_host() -> Vec<u8> {
 
 fn opencode_binary() -> Vec<u8> {
     b"#!/bin/sh\necho fake-opencode\n".to_vec()
+}
+
+fn grok_binary() -> Vec<u8> {
+    b"#!/bin/sh\necho fake-grok\n".to_vec()
 }
 
 /// A gzipped tarball holding the given entries at mode 0755.
@@ -592,6 +600,93 @@ async fn an_opencode_fetch_unpacks_the_tarball_and_publishes_the_binary() {
         serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
     assert_eq!(record["checksum"], digest);
     assert!(record.get("companions").is_none(), "{record}");
+}
+
+#[tokio::test]
+async fn a_grok_fetch_publishes_the_binary_against_the_pinned_checksum() {
+    let binary = grok_binary();
+    let (base, downloads) = grok_release_origin(VERSION, binary.clone()).await;
+    let state = tempfile::tempdir().unwrap();
+    let cache = BinaryCache::new(state.path())
+        .with_base_url("grok", &base)
+        .with_checksum("grok", &sha256_hex(&binary));
+
+    let mut progress = Vec::new();
+    let dir = cache
+        .ensure("grok", VERSION, |line| progress.push(line))
+        .await
+        .unwrap();
+    assert_eq!(dir, state.path().join("image/bin/grok").join(VERSION));
+    assert!(cache.valid("grok", VERSION).await);
+    assert_eq!(
+        fs::read(cache.binary_path("grok", VERSION)).unwrap(),
+        binary
+    );
+    let mode = fs::metadata(cache.binary_path("grok", VERSION))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o755, "the published binary is executable");
+    assert_eq!(downloads.load(Ordering::Relaxed), 1);
+    // The sidecar carries the pinned checksum and lists no companions.
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
+    assert_eq!(record["checksum"], sha256_hex(&binary));
+    assert!(record.get("companions").is_none(), "{record}");
+    assert!(
+        progress.iter().any(|line| line.contains(VERSION)),
+        "fetch progress names the version: {progress:?}"
+    );
+    let leftovers = dotfiles(&dir);
+    assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+}
+
+#[tokio::test]
+async fn a_grok_checksum_mismatch_publishes_nothing() {
+    let (base, _) = grok_release_origin(VERSION, grok_binary()).await;
+    let state = tempfile::tempdir().unwrap();
+    let cache = BinaryCache::new(state.path())
+        .with_base_url("grok", &base)
+        .with_checksum("grok", &sha256_hex(b"something else"));
+
+    let err = cache.ensure("grok", VERSION, |_| {}).await.unwrap_err();
+    assert!(matches!(err, FetchError::Checksum { .. }), "{err:?}");
+    assert_eq!(err.wire_code(), ErrorCode::Engine);
+    assert!(!cache.valid("grok", VERSION).await);
+    assert!(!cache.binary_path("grok", VERSION).exists());
+    let leftovers = dotfiles(&cache.version_dir("grok", VERSION));
+    assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+}
+
+#[tokio::test]
+async fn a_grok_download_of_the_wrong_size_fails_the_checksum() {
+    let binary = grok_binary();
+    let truncated = binary[..binary.len() - 4].to_vec();
+    let (base, _) = grok_release_origin(VERSION, truncated).await;
+    let state = tempfile::tempdir().unwrap();
+    let cache = BinaryCache::new(state.path())
+        .with_base_url("grok", &base)
+        .with_checksum("grok", &sha256_hex(&binary));
+
+    let err = cache.ensure("grok", VERSION, |_| {}).await.unwrap_err();
+    assert!(matches!(err, FetchError::Checksum { .. }), "{err:?}");
+    assert_eq!(err.wire_code(), ErrorCode::Engine);
+    assert!(!cache.valid("grok", VERSION).await);
+    assert!(!cache.binary_path("grok", VERSION).exists());
+}
+
+#[tokio::test]
+async fn a_grok_version_without_an_upstream_release_is_not_found() {
+    let binary = grok_binary();
+    let (base, _) = grok_release_origin(VERSION, binary.clone()).await;
+    let state = tempfile::tempdir().unwrap();
+    let cache = BinaryCache::new(state.path())
+        .with_base_url("grok", &base)
+        .with_checksum("grok", &sha256_hex(&binary));
+
+    let err = cache.ensure("grok", "0.0.0", |_| {}).await.unwrap_err();
+    assert!(matches!(err, FetchError::VersionNotFound { .. }), "{err:?}");
+    assert_eq!(err.wire_code(), ErrorCode::NotFound);
 }
 
 #[tokio::test]

@@ -43,6 +43,15 @@ pub const CODEX_PIN: &str = "0.147.0";
 /// `[engines.opencode] version` overrides it.
 pub const OPENCODE_PIN: &str = "1.18.18";
 
+/// The built-in grok binary pin, bumped with ctx releases;
+/// `[engines.grok] version` overrides it, though an overridden version
+/// fails checksum verification until `GROK_SHA256` is re-pinned.
+pub const GROK_PIN: &str = "1.0.5";
+
+/// The pinned grok binary's sha256, recorded beside the pin at bump
+/// time; grok's channel publishes no checksum of its own.
+const GROK_SHA256: &str = "9ba87444e1819e8f6104adbbf4676a870c204380aa5c3e1c38a926c4ea677238";
+
 /// claude's official release channel.
 const CLAUDE_BASE_URL: &str = "https://downloads.claude.ai/claude-code-releases";
 
@@ -76,6 +85,9 @@ const OPENCODE_ASSET: &str = "opencode-linux-x64.tar.gz";
 
 /// The opencode tarball's single entry, already named `opencode`.
 const OPENCODE_ENTRY: &str = "opencode";
+
+/// grok's official release channel.
+const GROK_BASE_URL: &str = "https://x.ai/cli";
 
 /// The User-Agent on every channel request; the GitHub API rejects
 /// requests without one.
@@ -113,6 +125,7 @@ pub fn resolved_pins(engines: &BTreeMap<String, EngineConfig>) -> BTreeMap<Strin
         ("claude".to_owned(), CLAUDE_PIN.to_owned()),
         ("codex".to_owned(), CODEX_PIN.to_owned()),
         ("opencode".to_owned(), OPENCODE_PIN.to_owned()),
+        ("grok".to_owned(), GROK_PIN.to_owned()),
     ]
     .into();
     for (engine, config) in engines {
@@ -266,6 +279,10 @@ enum Source {
     /// opencode's channel: the GitHub release tagged `v<version>`
     /// carries the linux-x64 tarball asset and its sha256 digest.
     Opencode { base_url: String },
+    /// grok's channel: `<base>/grok-<version>-linux-x86_64` is the bare
+    /// binary. The channel publishes no checksum, so the sha256 pinned
+    /// beside the version pin verifies the download.
+    Grok { base_url: String, checksum: String },
 }
 
 impl Source {
@@ -273,7 +290,8 @@ impl Source {
         match self {
             Self::Claude { base_url: base }
             | Self::Codex { base_url: base }
-            | Self::Opencode { base_url: base } => {
+            | Self::Opencode { base_url: base }
+            | Self::Grok { base_url: base, .. } => {
                 base_url.clone_into(base);
             }
         }
@@ -283,7 +301,7 @@ impl Source {
     /// valid entry's record lists exactly these.
     fn companions(&self) -> &'static [&'static str] {
         match self {
-            Self::Claude { .. } | Self::Opencode { .. } => &[],
+            Self::Claude { .. } | Self::Opencode { .. } | Self::Grok { .. } => &[],
             Self::Codex { .. } => &[CODEX_HOST_NAME],
         }
     }
@@ -305,6 +323,7 @@ impl Source {
                         url: format!("{base_url}/{version}/linux-x64/{engine}"),
                         checksum,
                         layout: Layout::Binary,
+                        missing_release: None,
                     },
                     companions: Vec::new(),
                 })
@@ -315,6 +334,18 @@ impl Source {
             Self::Opencode { base_url } => {
                 fetch_opencode_release(client, base_url, engine, version).await
             }
+            Self::Grok { base_url, checksum } => Ok(Release {
+                binary: Artifact {
+                    url: format!("{base_url}/{engine}-{version}-linux-x86_64"),
+                    checksum: checksum.clone(),
+                    layout: Layout::Binary,
+                    missing_release: Some(MissingRelease {
+                        engine: engine.to_owned(),
+                        version: version.to_owned(),
+                    }),
+                },
+                companions: Vec::new(),
+            }),
         }
     }
 }
@@ -341,6 +372,17 @@ struct Artifact {
     checksum: String,
     /// How the file comes out of the download.
     layout: Layout,
+    /// The release a 404 on the download reports missing. Set by a
+    /// channel that resolves releases without contacting the origin,
+    /// where the download is the first request that can discover the
+    /// version has no release.
+    missing_release: Option<MissingRelease>,
+}
+
+/// The (engine, version) release a download 404 reports missing.
+struct MissingRelease {
+    engine: String,
+    version: String,
 }
 
 /// The shape a release artifact arrives in.
@@ -383,6 +425,13 @@ impl BinaryCache {
                         base_url: OPENCODE_BASE_URL.to_owned(),
                     },
                 ),
+                (
+                    "grok".to_owned(),
+                    Source::Grok {
+                        base_url: GROK_BASE_URL.to_owned(),
+                        checksum: GROK_SHA256.to_owned(),
+                    },
+                ),
             ]
             .into(),
         }
@@ -396,6 +445,20 @@ impl BinaryCache {
             .get_mut(engine)
             .expect("the engine should have a built-in channel")
             .set_base_url(base_url);
+        self
+    }
+
+    /// Overrides an engine's pinned checksum; grok's channel is the one
+    /// that pins one.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_checksum(mut self, engine: &str, checksum: &str) -> Self {
+        let pinned = match self.sources.get_mut(engine) {
+            Some(Source::Grok { checksum, .. }) => Some(checksum),
+            _ => None,
+        }
+        .expect("the engine's channel should pin a checksum");
+        checksum.clone_into(pinned);
         self
     }
 
@@ -848,6 +911,7 @@ fn github_asset(
         url: download.to_owned(),
         checksum: checksum.to_owned(),
         layout: Layout::TarGz { entry },
+        missing_release: None,
     })
 }
 
@@ -944,6 +1008,14 @@ async fn download_verified(
         .send()
         .await
         .map_err(|e| download_err(e.to_string()))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND
+        && let Some(missing) = &artifact.missing_release
+    {
+        return Err(FetchError::VersionNotFound {
+            engine: missing.engine.clone(),
+            version: missing.version.clone(),
+        });
+    }
     if !response.status().is_success() {
         return Err(download_err(format!("status {}", response.status())));
     }
@@ -1004,8 +1076,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        CLAUDE_PIN, CODEX_PIN, FetchError, OPENCODE_PIN, TargetError, fetch_targets, resolved_pins,
-        version_dir,
+        CLAUDE_PIN, CODEX_PIN, FetchError, GROK_PIN, OPENCODE_PIN, TargetError, fetch_targets,
+        resolved_pins, version_dir,
     };
     use crate::config::EngineConfig;
     use ctx_wire::wire::ErrorCode;
@@ -1038,10 +1110,11 @@ mod tests {
     #[test]
     fn an_empty_config_resolves_the_builtin_pins() {
         let pins = resolved_pins(&BTreeMap::new());
-        assert_eq!(pins.len(), 3);
+        assert_eq!(pins.len(), 4);
         assert_eq!(pins.get("claude").map(String::as_str), Some(CLAUDE_PIN));
         assert_eq!(pins.get("codex").map(String::as_str), Some(CODEX_PIN));
         assert_eq!(pins.get("opencode").map(String::as_str), Some(OPENCODE_PIN));
+        assert_eq!(pins.get("grok").map(String::as_str), Some(GROK_PIN));
     }
 
     #[test]
