@@ -21,9 +21,10 @@ use ctx::egress::EgressPolicy;
 use ctx::egress::proxy::EgressProxy;
 use ctx::engine::claude::ClaudeEngine;
 use ctx::engine::codex::CodexEngine;
+use ctx::engine::grok::GrokEngine;
 use ctx::engine::opencode::OpencodeEngine;
 use ctx::engine::{Engine, ExecSpec, TurnOutcome, TurnSpec};
-use ctx::image::cache::{CLAUDE_PIN, CODEX_PIN, OPENCODE_PIN};
+use ctx::image::cache::{CLAUDE_PIN, CODEX_PIN, GROK_PIN, OPENCODE_PIN};
 use ctx::image::{BuildRequest, ImageBuilder};
 use ctx::profiles;
 use ctx::profiles::{ProfileEnv, ProfileKind};
@@ -35,7 +36,9 @@ use futures_util::FutureExt;
 use serde_json::Value;
 use tokio::sync::watch;
 
-use crate::common_credentials::{HostLogin, seed_credentials};
+use crate::common_credentials::{
+    FileLogin, HostLogin, seed_credential_file, seed_credentials, write_back_credential_file,
+};
 use crate::common_exec::run;
 use crate::common_image::{TEST_TAG, repo_root, seed_engine_cache};
 use crate::common_sandbox::test_sid;
@@ -85,11 +88,14 @@ pub(crate) async fn run_turn_env(
 }
 
 /// How a live profile gets its auth: an oauth-kind profile seeded by
-/// copying a host login's credential file, or an env-kind profile whose
-/// stored env map carries the named keys from the test process env.
+/// copying a host login's credential file, an env-kind profile whose
+/// stored env map carries the named keys from the test process env, or
+/// an oauth-kind profile seeded from a dedicated ctx-owned credential
+/// file named by a process env var and written back after the run.
 pub(crate) enum LiveLogin {
     Host(HostLogin),
     Env(&'static [&'static str]),
+    File(FileLogin),
 }
 
 /// The per-engine knobs the live scaffold turns on: the engine's id,
@@ -135,6 +141,34 @@ impl LiveEngine {
                 default_dir: ".codex",
                 file: "auth.json",
             }),
+        }
+    }
+
+    /// The grok live descriptor: an oauth profile seeded from the
+    /// dedicated credential file `GROK_LIVE_AUTH_FILE` names, never
+    /// from a user's own `~/.grok` login - a grok refresh rotates both
+    /// tokens, so a copied user credential would fork a live token
+    /// family. The scaffold copies a rotated file back over the source
+    /// after each session.
+    pub(crate) fn grok() -> Self {
+        Self {
+            id: "grok",
+            model: "grok-4.5",
+            domains: GrokEngine::new().provider_domains(),
+            pin: GROK_PIN,
+            login: LiveLogin::File(FileLogin {
+                path_var: "GROK_LIVE_AUTH_FILE",
+                file: "auth.json",
+            }),
+        }
+    }
+
+    /// The env-kind grok live descriptor: the API key alone
+    /// authenticates, and no credential file enters the profile.
+    pub(crate) fn grok_env() -> Self {
+        Self {
+            login: LiveLogin::Env(&["XAI_API_KEY"]),
+            ..Self::grok()
         }
     }
 
@@ -317,6 +351,7 @@ pub(crate) async fn seed_engine(state: &Path, engine: &LiveEngine) -> PathBuf {
     match &engine.login {
         LiveLogin::Host(login) => seed_credentials(login, &profile.dir),
         LiveLogin::Env(keys) => seed_profile_env(state, engine.id, keys),
+        LiveLogin::File(login) => seed_credential_file(login, &profile.dir),
     }
     seed_engine_cache(state, engine.id, engine.pin).await;
     profile.dir
@@ -447,8 +482,29 @@ pub(crate) async fn with_live_session(
     .await;
     let destroyed = live.driver.destroy(&live.sandbox).await;
     live.proxy.shutdown();
+    preserve_rotated_credentials(engine, live);
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
     }
     destroyed.expect("the sandbox should be destroyed");
+}
+
+/// Copies a rotated file-login credential back over its env-named
+/// source after the session, pass or fail: a live turn can refresh the
+/// profile's credential file with rotated tokens, superseding the
+/// source's refresh token, so the freshest copy must not die with the
+/// session's temp state dir. When the copy-back fails, the state dir
+/// is kept so the rotated file survives for manual recovery.
+fn preserve_rotated_credentials(engine: &LiveEngine, live: LiveSession) {
+    let LiveLogin::File(login) = &engine.login else {
+        return;
+    };
+    if let Err(e) = write_back_credential_file(login, &live.profile_dir) {
+        let _ = live.state.keep();
+        eprintln!(
+            "credential write-back onto {} failed: {e}; the rotated file is kept at {}",
+            login.path_var,
+            live.profile_dir.join(login.file).display()
+        );
+    }
 }

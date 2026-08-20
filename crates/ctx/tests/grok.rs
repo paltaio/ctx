@@ -61,6 +61,9 @@ sessions = false
 rules = false
 skills = false
 mcps = false
+
+[marketplace]
+default_skills_installs_purged = true
 ";
 
 fn spec(engine_session: Option<&str>) -> TurnSpec {

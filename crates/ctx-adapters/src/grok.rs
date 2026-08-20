@@ -115,8 +115,10 @@ const RESERVED_ENV_EXTRA: [&str; 13] = [
 /// catalog prefetch off, and the `.claude/` and `.cursor/` workspace
 /// compat trees off - the engine's only off switches; `CLAUDE.md`,
 /// `AGENTS.md`, and `.grok/rules/` stay user surfaces read by design.
-/// Grok appends one `[marketplace]` table at bootstrap and otherwise
-/// preserves the file verbatim, so re-authoring is idempotent.
+/// The `[marketplace]` key is delivery machinery, not a setting: the
+/// bootstrap rewrites any config that does not parse it as `true` by
+/// temp-file rename, which would replace the delivery symlink, so
+/// authoring it makes the bootstrap a no-op.
 const CONFIG_TOML: &str = "\
 [cli]
 auto_update = false
@@ -136,6 +138,9 @@ sessions = false
 rules = false
 skills = false
 mcps = false
+
+[marketplace]
+default_skills_installs_purged = true
 ";
 
 /// The context window of every catalog model, in tokens. Model strings
