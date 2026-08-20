@@ -2,7 +2,7 @@
 // frontend hangs off this table: adding an engine means adding an entry
 // here (plus any payload parsing it needs).
 
-export const ENGINE_IDS = ["claude", "codex", "opencode"] as const;
+export const ENGINE_IDS = ["claude", "codex", "grok", "opencode"] as const;
 
 export type EngineId = (typeof ENGINE_IDS)[number];
 
@@ -67,6 +67,13 @@ const ENGINE_META: Record<EngineId, EngineMeta> = {
     liveModels: true,
     quotaRefreshMs: 60_000,
     quotaWindows: codexQuotaWindows,
+  },
+  grok: {
+    loginMethod: "device-auth",
+    defaultModel: "grok-4.5",
+    authEnvKeys: ["XAI_API_KEY"],
+    // `engine.usage` is unsupported, so no chip ever has windows to show
+    quotaWindows: () => [],
   },
   opencode: {
     loginMethod: "env",
