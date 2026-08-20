@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ctx::config::Config;
+use ctx::config::{Config, EngineSettingsConfig};
 use ctx::engine::ExecSpec;
 use ctx::engine::fake::FakeEngine;
 use ctx::harness::AnswerError;
@@ -708,6 +708,34 @@ fn opencode_config(dir: &Path, default_model: Option<&str>) -> Config {
     config
 }
 
+/// A spec on the built-in grok engine.
+fn grok_spec(prompt: &str, model: Option<&str>) -> SessionSpec {
+    SessionSpec {
+        engine: "grok".to_owned(),
+        model: model.map(str::to_owned),
+        effort: None,
+        prompt: prompt.to_owned(),
+        profiles: BTreeMap::from([("grok".to_owned(), "default".to_owned())]),
+        ..SessionSpec::default()
+    }
+}
+
+/// A config pinning grok to a seeded cache entry, with an optional
+/// default model.
+fn grok_config(dir: &Path, default_model: Option<&str>) -> Config {
+    seed_engine_cache(dir, "grok", "6.6.6", &[]);
+    let mut config = config(dir);
+    config.engines.insert(
+        "grok".to_owned(),
+        ctx::config::EngineConfig {
+            default_model: default_model.map(str::to_owned),
+            version: Some("6.6.6".to_owned()),
+            ..ctx::config::EngineConfig::default()
+        },
+    );
+    config
+}
+
 async fn build_engine_ctx(config: Config, driver: &Arc<FakeDriver>) -> Ctx {
     Ctx::builder()
         .config(config)
@@ -843,6 +871,85 @@ async fn an_opencode_session_without_any_model_fails_as_no_model() {
         ),
         "got {err}"
     );
+}
+
+#[tokio::test]
+async fn grok_sessions_resolve_the_configured_default_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    let ctx = build_engine_ctx(grok_config(dir.path(), Some("grok-4.5")), &driver).await;
+
+    let sess = ctx
+        .create_session(grok_spec("use the default", None))
+        .await
+        .unwrap();
+    let started = root_started(&sess).await;
+    assert_eq!(started.engine, "grok");
+    assert_eq!(started.model.as_deref(), Some("grok-4.5"));
+
+    // An explicit model beats the configured default.
+    let sess = ctx
+        .create_session(grok_spec("override the model", Some("grok-4.6")))
+        .await
+        .unwrap();
+    assert_eq!(root_started(&sess).await.model.as_deref(), Some("grok-4.6"));
+}
+
+#[tokio::test]
+async fn a_grok_session_without_any_model_fails_as_no_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    // No [engines.grok] table: nothing configures a default model.
+    let ctx = build_engine_ctx(config(dir.path()), &driver).await;
+
+    let err = ctx
+        .create_session(grok_spec("no model anywhere", None))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            &err,
+            CtxError::Session(SessionError::NoModel { engine }) if engine == "grok"
+        ),
+        "got {err}"
+    );
+}
+
+#[tokio::test]
+async fn a_grok_settings_key_fails_config_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    // grok has no settings surface: every key is foreign.
+    for settings in [
+        EngineSettingsConfig {
+            deny: Some(vec!["SendMessage".to_owned()]),
+            ..EngineSettingsConfig::default()
+        },
+        EngineSettingsConfig {
+            disable_workflows: true,
+            ..EngineSettingsConfig::default()
+        },
+    ] {
+        let key = *settings.set_keys().first().unwrap();
+        let mut config = grok_config(dir.path(), Some("grok-4.5"));
+        config.engines.get_mut("grok").unwrap().settings = settings;
+        let err = Ctx::builder()
+            .config(config)
+            .driver(Arc::clone(&driver) as Arc<dyn SandboxDriver>)
+            .build()
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                &err,
+                CtxError::Config { detail }
+                    if detail.contains("not a grok settings key") && detail.contains(key)
+            ),
+            "the foreign key is named: {err}"
+        );
+    }
 }
 
 #[tokio::test]

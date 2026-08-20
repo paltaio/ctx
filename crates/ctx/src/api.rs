@@ -17,6 +17,7 @@ use crate::config::{Config, EgressConfig, SandboxConfig, SessionDefaults};
 use crate::egress::proxy::{EgressProxy, ProxyError};
 use crate::engine::claude::{ClaudeEngine, ClaudeSettings, USAGE_WINDOW};
 use crate::engine::codex::{CodexEngine, CodexSettings};
+use crate::engine::grok::GrokEngine;
 use crate::engine::opencode::{OpencodeEngine, OpencodeSettings};
 use crate::engine::{Engine, EngineError, LoginEnv, ModelInfo, UsageInfo};
 use crate::fork::{self, ForkError};
@@ -231,6 +232,10 @@ impl CtxBuilder {
             login_env("codex", &pins, &driver, &sandbox, &binaries, &proxy, &scope),
         )?);
         manager.register_engine(build_opencode(&engine_configs)?);
+        manager.register_engine(build_grok(
+            &engine_configs,
+            login_env("grok", &pins, &driver, &sandbox, &binaries, &proxy, &scope),
+        )?);
         for engine in self.engines {
             manager.register_engine(engine);
         }
@@ -363,6 +368,31 @@ fn build_codex(
         codex = codex.with_login(env);
     }
     Ok(Arc::new(codex))
+}
+
+/// Assembles the grok adapter: the login wiring when one is built.
+/// grok has no engine-native settings surface; its `default_model` and
+/// `version` config keys are consumed by the generic machinery.
+///
+/// # Errors
+///
+/// Returns [`CtxError::Config`] for any `[engines.grok.settings]` key.
+fn build_grok(
+    engine_configs: &BTreeMap<String, crate::config::EngineConfig>,
+    login: Option<LoginEnv>,
+) -> Result<Arc<dyn Engine>, CtxError> {
+    if let Some(engine_config) = engine_configs.get("grok")
+        && let Some(key) = engine_config.settings.set_keys().first()
+    {
+        return Err(CtxError::Config {
+            detail: format!("[engines.grok.settings] key {key:?} is not a grok settings key"),
+        });
+    }
+    let mut grok = GrokEngine::new();
+    if let Some(env) = login {
+        grok = grok.with_login(env);
+    }
+    Ok(Arc::new(grok))
 }
 
 /// Assembles the opencode adapter from config: the window settings and

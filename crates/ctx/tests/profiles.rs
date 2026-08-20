@@ -58,6 +58,19 @@ const OPENCODE_DIRS: &[&str] = &[
 ];
 const OPENCODE_FILES: &[&str] = &[".local/share/opencode/opencode.db"];
 
+/// The engine-home entries grok redirects into session-owned state.
+const GROK_DIRS: &[&str] = &[
+    "sessions",
+    "logs",
+    "memtrace",
+    "worktrees",
+    "memory",
+    "trace-exports",
+    "crash",
+    "debug",
+];
+const GROK_FILES: &[&str] = &["config.toml", "worktrees.db", "active_sessions.lock"];
+
 fn assert_shadow_link(profile_dir: &Path, engine: &str, entry: &str) {
     let link = profile_dir.join(entry);
     let meta = fs::symlink_metadata(&link).unwrap();
@@ -97,6 +110,23 @@ fn ensure_plants_the_codex_shadow_home() {
     // profile-owned files, never symlinked.
     let planted = fs::read_dir(&profile.dir).unwrap().count();
     assert_eq!(planted, CODEX_DIRS.len() + CODEX_FILES.len());
+}
+
+#[test]
+fn ensure_plants_the_grok_shadow_home() {
+    let tmp = TempDir::new().unwrap();
+    let profile = profiles::ensure(tmp.path(), "grok", "work").unwrap();
+
+    assert_eq!(profile.dir, tmp.path().join("profiles/grok/work"));
+    for entry in GROK_DIRS.iter().chain(GROK_FILES) {
+        assert_shadow_link(&profile.dir, "grok", entry);
+    }
+    // agent_id, auth.json, and active_sessions.json stay real
+    // profile-owned files, never symlinked; grok rewrites
+    // active_sessions.json by temp-file rename, which would replace a
+    // planted symlink with a real file.
+    let planted = fs::read_dir(&profile.dir).unwrap().count();
+    assert_eq!(planted, GROK_DIRS.len() + GROK_FILES.len());
 }
 
 #[test]
@@ -654,6 +684,7 @@ fn session_creation_pre_creates_the_shadow_targets() {
                 ("claude".into(), "default".into()),
                 ("codex".into(), "work".into()),
                 ("opencode".into(), "work".into()),
+                ("grok".into(), "work".into()),
             ]),
             env: BTreeMap::new(),
             workspace: None,
@@ -678,7 +709,7 @@ fn session_creation_pre_creates_the_shadow_targets() {
     // Dir targets are made recursively (a dangling directory symlink
     // cannot be mkdir'd through) and file targets are touched (an
     // engine may open one through its symlink before writing).
-    for engine in ["claude", "codex", "opencode"] {
+    for engine in ["claude", "codex", "opencode", "grok"] {
         let engine_dir = tmp.path().join("sessions/s1/engine").join(engine);
         for entry in profiles::shadow_entries(engine) {
             let path = engine_dir.join(entry.name);

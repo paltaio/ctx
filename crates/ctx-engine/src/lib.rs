@@ -38,7 +38,7 @@ pub use ctx_sandbox::{ExecSpec, Sandbox};
 /// deployment's registered engines: the union admits embedder-registered
 /// custom engines, and including the shipped set keeps a kit naming
 /// every shipped engine valid under a deployment that registers fewer.
-pub const KNOWN_ENGINE_IDS: &[&str] = &["claude", "codex", "opencode", "fake"];
+pub const KNOWN_ENGINE_IDS: &[&str] = &["claude", "codex", "opencode", "grok", "fake"];
 
 /// Names one engine adapter.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

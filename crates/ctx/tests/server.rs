@@ -1535,8 +1535,8 @@ async fn attach_to_a_broken_session_replays_backfill_then_the_seq_zero_broken_fr
     );
     assert_quiet(&mut watcher).await;
 
-    // A second fresh attach gets it too, proving re-delivery is per-attach
-    // and not a one-shot.
+    // A second fresh attach gets it too, proving re-delivery happens on
+    // every attach rather than only the first.
     let mut second = connect(&d.socket).await;
     hello(&mut second).await;
     send_req(
@@ -2940,7 +2940,7 @@ async fn profile_create_validates_the_kind_against_the_engines_declaration() {
     assert!(res.ok, "profile.create failed: {res:?}");
 
     // Engines declaring both kinds still take the defaulted oauth.
-    for engine in ["claude", "codex"] {
+    for engine in ["claude", "codex", "grok"] {
         send_req(
             &mut client,
             "c3",
@@ -2953,6 +2953,22 @@ async fn profile_create_validates_the_kind_against_the_engines_declaration() {
         .await;
         let res = next_res(&mut client).await;
         assert!(res.ok, "{engine}: profile.create failed: {res:?}");
+    }
+
+    // grok declares both kinds, so each passes explicitly.
+    for (name, kind) in [("browser", ProfileKind::Oauth), ("keys", ProfileKind::Env)] {
+        send_req(
+            &mut client,
+            "c4",
+            &Request::ProfileCreate(ProfileCreate {
+                engine: "grok".into(),
+                name: name.into(),
+                kind: Some(kind),
+            }),
+        )
+        .await;
+        let res = next_res(&mut client).await;
+        assert!(res.ok, "grok {name}: profile.create failed: {res:?}");
     }
 }
 
@@ -2989,6 +3005,50 @@ async fn engine_login_on_an_oauth_less_engine_is_invalid_and_materializes_nothin
 }
 
 #[tokio::test]
+async fn engine_login_on_an_oauth_grok_profile_reaches_the_adapter() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    send_req(
+        &mut client,
+        "c1",
+        &Request::ProfileCreate(ProfileCreate {
+            engine: "grok".into(),
+            name: "work".into(),
+            kind: Some(ProfileKind::Oauth),
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "profile.create failed: {res:?}");
+
+    // The oauth kind gate passes and the request lands in the adapter,
+    // which rejects a method grok does not offer. The grok adapter
+    // supports only the device-auth login method.
+    send_req(
+        &mut client,
+        "c2",
+        &Request::EngineLogin(EngineLogin {
+            engine: "grok".into(),
+            profile: "work".into(),
+            method: "token".into(),
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert_eq!(error_code(&res), ErrorCode::Unsupported, "{res:?}");
+    assert!(
+        res.error
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("login method token"),
+        "{res:?}"
+    );
+}
+
+#[tokio::test]
 async fn engine_login_is_invalid_on_an_env_profile() {
     let d = core_daemon(FAST_SCRIPT).await;
     let mut client = connect(&d.socket).await;
@@ -2998,6 +3058,7 @@ async fn engine_login_is_invalid_on_an_env_profile() {
         ("claude", "oauth"),
         ("codex", "device-auth"),
         ("opencode", "oauth"),
+        ("grok", "device-auth"),
     ] {
         create_env_profile(&mut client, engine, "keys", &[]).await;
         send_req(
