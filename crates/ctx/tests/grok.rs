@@ -19,8 +19,10 @@ use ctx::profiles::ProfileKind;
 use ctx::sandbox::SandboxDriver;
 use ctx::wire::Event;
 use ctx_adapters::grok::{GrokEngine, GrokParser, run_login_flow};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -791,6 +793,79 @@ async fn a_cancelled_device_auth_flow_destroys_its_sandbox() {
         panic!("expected a cancelled login, got {result:?}");
     };
     assert!(message.contains("cancelled"), "detail: {message}");
+    assert_eq!(rig.driver.destroyed_ids().len(), 1, "the sandbox leaked");
+    assert_run_dir_cleaned(rig.state.path());
+}
+
+/// The running flow's proxy socket, found through its one run dir
+/// under `login/`.
+fn login_proxy_socket(state: &Path) -> PathBuf {
+    let mut dirs = fs::read_dir(state.join("login")).unwrap();
+    let run_dir = dirs.next().expect("one login run dir").unwrap().path();
+    assert!(dirs.next().is_none(), "one flow, one run dir");
+    run_dir.join("proxy.sock")
+}
+
+/// One CONNECT through the login proxy socket, returning the whole
+/// response; a refusal closes the connection after the head.
+async fn connect_response(socket: &Path, authority: &str) -> String {
+    let mut conn = UnixStream::connect(socket).await.unwrap();
+    conn.write_all(
+        format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut response = Vec::new();
+    conn.read_to_end(&mut response).await.unwrap();
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+#[tokio::test]
+async fn the_login_sandbox_egress_admits_the_auth_domain_alone() {
+    let mut rig = login_rig(DEVICE_SCRIPT_POLLING);
+
+    let flow = run_login_flow(
+        &rig.env,
+        Path::new("/nonexistent-bin"),
+        &rig.profile,
+        &rig.sink,
+        &rig.cancel,
+    );
+    let feeder = async {
+        let _ = timeout(LOGIN_WAIT, rig.prompts.recv())
+            .await
+            .expect("a prompt in time")
+            .expect("a prompt");
+        let socket = login_proxy_socket(rig.state.path());
+        // auth.x.ai is on the allowlist: a CONNECT off 443 is refused
+        // by port, never by domain, and no dial ever leaves the test.
+        let response = timeout(LOGIN_WAIT, connect_response(&socket, "auth.x.ai:8443"))
+            .await
+            .expect("a response in time");
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+        assert!(
+            response.contains("port 8443 on auth.x.ai is not in the egress allowlist"),
+            "{response}"
+        );
+        // The provider domains stay out of the login allowlist.
+        for host in ["cli-chat-proxy.grok.com", "api.x.ai"] {
+            let response = timeout(
+                LOGIN_WAIT,
+                connect_response(&socket, &format!("{host}:443")),
+            )
+            .await
+            .expect("a response in time");
+            assert!(response.starts_with("HTTP/1.1 403"), "{host}: {response}");
+            assert!(
+                response.contains(&format!("domain {host} is not in the egress allowlist")),
+                "{host}: {response}"
+            );
+        }
+        rig.cancel.cancel();
+    };
+    let (result, ()) = tokio::join!(flow, feeder);
+    result.expect_err("a cancelled login does not succeed");
     assert_eq!(rig.driver.destroyed_ids().len(), 1, "the sandbox leaked");
     assert_run_dir_cleaned(rig.state.path());
 }

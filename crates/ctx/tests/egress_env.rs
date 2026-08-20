@@ -8,7 +8,10 @@
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use ctx::engine::Engine;
+use ctx::engine::grok::GrokEngine;
 use ctx::harness::HarnessConfig;
 use ctx::profiles::{self, ProfileEnv, ProfileKind};
 use ctx::session::{ManagerConfig, SessionError};
@@ -162,6 +165,39 @@ async fn an_applied_profile_switch_swaps_the_derived_admissions() {
         policy.check_connect("old-proxy.example", 443).is_err(),
         "the old profile's admission must not linger"
     );
+}
+
+#[tokio::test]
+async fn a_grok_profile_base_url_derives_an_egress_admission() {
+    let rig = rig_with(
+        ScriptEngine::new(&[lines(&[EXIT_OK])]),
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    rig.manager
+        .register_engine(Arc::new(GrokEngine::new()) as Arc<dyn Engine>);
+    profiles::save_env(
+        rig.state_dir(),
+        "grok",
+        "work",
+        &ProfileEnv {
+            kind: ProfileKind::Env,
+            env: BTreeMap::from([(
+                "GROK_XAI_API_BASE_URL".to_owned(),
+                "https://xai-proxy.example".to_owned(),
+            )]),
+        },
+    )
+    .unwrap();
+    let mut spec = create_spec("do it");
+    spec.profiles.insert("grok".to_owned(), "work".to_owned());
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let policy = rig.manager.egress_policy(&sid).await.unwrap();
+    assert!(policy.check_connect("xai-proxy.example", 443).is_ok());
+    assert!(policy.check_connect("xai-proxy.example", 8443).is_err());
+    assert!(policy.check_connect("other.example", 443).is_err());
 }
 
 /// A rig whose fake engine authors codex session files, with one

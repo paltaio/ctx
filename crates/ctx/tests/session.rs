@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use ctx::engine::fake::SCRIPT_ENV;
+use ctx::engine::grok::GrokEngine;
 use ctx::engine::opencode::OpencodeEngine;
 use ctx::engine::{Engine, ExecSpec};
 use ctx::harness::HarnessConfig;
@@ -429,6 +430,36 @@ async fn a_registered_opencode_engine_seeds_its_provider_domain_into_every_polic
         "providers stay pinned to 443 in allowlist mode"
     );
     assert!(policy.check_connect("registry.npmjs.org", 443).is_err());
+}
+
+#[tokio::test]
+async fn a_registered_grok_engine_seeds_its_domain_union_into_every_policy() {
+    let rig = rig(&[]);
+    rig.manager
+        .register_engine(Arc::new(GrokEngine::new()) as Arc<dyn Engine>);
+
+    // A deny naming a provider domain is accepted but inert: the
+    // provider class is evaluated ahead of deny in every mode.
+    let mut spec = create_spec("do it");
+    spec.egress = Some(EgressSpec {
+        mode: None,
+        allow: Vec::new(),
+        deny: vec!["api.x.ai".to_owned()],
+    });
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    // The domain union over both credential kinds seeds every policy;
+    // the seeding takes no profile-kind input.
+    let policy = rig.manager.egress_policy(&sid).await.unwrap();
+    for domain in ["cli-chat-proxy.grok.com", "api.x.ai", "auth.x.ai"] {
+        assert!(policy.check_connect(domain, 443).is_ok(), "{domain}");
+        assert!(
+            policy.check_connect(domain, 8443).is_err(),
+            "{domain}: providers stay pinned to 443 in allowlist mode"
+        );
+    }
+    assert!(policy.check_connect("x.ai", 443).is_err());
 }
 
 #[tokio::test]

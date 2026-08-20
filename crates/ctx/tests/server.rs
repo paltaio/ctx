@@ -2524,6 +2524,57 @@ async fn opencode_profile_set_env_rejects_the_reserved_floor_and_accepts_the_aut
 }
 
 #[tokio::test]
+async fn grok_profile_set_env_rejects_the_reserved_floor_and_accepts_the_auth_key() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    send_req(
+        &mut client,
+        "c1",
+        &Request::ProfileCreate(ProfileCreate {
+            engine: "grok".into(),
+            name: "keys".into(),
+            kind: Some(ProfileKind::Env),
+        }),
+    )
+    .await;
+    assert!(next_res(&mut client).await.ok);
+
+    let set_env = |key: &str, value: &str| {
+        Request::ProfileSetEnv(ProfileSetEnv {
+            engine: "grok".into(),
+            name: "keys".into(),
+            env: BTreeMap::from([(key.to_owned(), value.to_owned())]),
+        })
+    };
+
+    // The adapter's own env floor, refused by name: the home pair the
+    // exec sets, the auth and config overlays, the log redirect, and
+    // the lowercase proxy leg the engine's HTTP stack reads.
+    for key in [
+        "HOME",
+        "GROK_HOME",
+        "GROK_AUTH",
+        "GROK_CONFIG",
+        "RUST_LOG",
+        "https_proxy",
+    ] {
+        send_req(&mut client, "c2", &set_env(key, "x")).await;
+        let res = next_res(&mut client).await;
+        assert_eq!(error_code(&res), ErrorCode::Invalid, "{key}: {res:?}");
+        assert!(
+            res.error.as_ref().unwrap().message.contains(key),
+            "rejection must name the key: {res:?}"
+        );
+    }
+
+    // The auth key env-kind profiles exist to set stays unreserved.
+    send_req(&mut client, "c3", &set_env("XAI_API_KEY", "xai-x")).await;
+    assert!(next_res(&mut client).await.ok);
+}
+
+#[tokio::test]
 async fn profile_env_is_not_found_on_a_missing_profile() {
     let d = core_daemon(FAST_SCRIPT).await;
     let mut client = connect(&d.socket).await;
@@ -3229,6 +3280,8 @@ async fn engine_status_reads_an_env_profiles_auth_from_its_env_map() {
             "",
             "unauthenticated",
         ),
+        ("grok", "primary", "XAI_API_KEY", "sk-test", "authenticated"),
+        ("grok", "blank", "XAI_API_KEY", "", "unauthenticated"),
     ];
     for (engine, name, key, value, status) in cases {
         create_env_profile(&mut client, engine, name, &[(key, value)]).await;
@@ -3324,6 +3377,65 @@ async fn engine_status_sweeps_env_profiles_beside_oauth_profiles() {
                 "subscribed_since": "2026-01-05T12:00:00.000Z",
             },
             {"name": "proxy", "status": "authenticated"},
+        ]})
+    );
+}
+
+#[tokio::test]
+async fn engine_status_reads_a_grok_oauth_profiles_artifact() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    // An oauth profile whose auth.json carries an unlapsed token, and
+    // one that never logged in.
+    for name in ["browser", "fresh"] {
+        send_req(
+            &mut client,
+            "c1",
+            &Request::ProfileCreate(ProfileCreate {
+                engine: "grok".into(),
+                name: name.into(),
+                kind: Some(ProfileKind::Oauth),
+            }),
+        )
+        .await;
+        assert!(next_res(&mut client).await.ok);
+    }
+    let scopes = json!({"https://auth.x.ai::placeholder-client-id": {
+        "key": "placeholder-access-token",
+        "expires_at": "2099-01-01T00:00:00.123456789Z",
+        "refresh_token": "placeholder-refresh",
+        "email": "dev@example.com",
+    }});
+    std::fs::write(
+        d.dir.path().join("state/profiles/grok/browser/auth.json"),
+        scopes.to_string(),
+    )
+    .unwrap();
+
+    send_req(
+        &mut client,
+        "c2",
+        &Request::EngineStatus(EngineStatus {
+            engine: "grok".into(),
+            profile: None,
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "engine.status failed: {res:?}");
+    // The account surface maps the scope entry's email and nothing
+    // else; a profile without the artifact reads unauthenticated.
+    assert_eq!(
+        res.data.unwrap(),
+        json!({"engine": "grok", "profiles": [
+            {
+                "name": "browser",
+                "status": "authenticated",
+                "email": "dev@example.com",
+            },
+            {"name": "fresh", "status": "unauthenticated"},
         ]})
     );
 }
