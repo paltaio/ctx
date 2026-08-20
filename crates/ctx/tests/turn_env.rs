@@ -10,6 +10,7 @@ use std::sync::Arc;
 use ctx::engine::claude::ClaudeEngine;
 use ctx::engine::codex::CodexEngine;
 use ctx::engine::fake::SCRIPT_ENV;
+use ctx::engine::grok::GrokEngine;
 use ctx::engine::opencode::OpencodeEngine;
 use ctx::engine::{Engine, ExecSpec};
 use ctx::profiles::{self, ProfileEnv};
@@ -263,5 +264,49 @@ async fn embedder_env_reaches_an_opencode_turn_exec() {
         "the adapter's inline config survives a colliding profile key: {}",
         env["OPENCODE_CONFIG_CONTENT"]
     );
+    assert!(!env[AGENT_TOKEN_ENV].is_empty());
+}
+
+#[tokio::test]
+async fn embedder_env_reaches_a_grok_turn_exec() {
+    let rig = rig(&[]);
+    rig.manager
+        .register_engine(Arc::new(GrokEngine::new()) as Arc<dyn Engine>);
+    // The auth key is the one env-kind profiles exist to set and stays
+    // unreserved; the home pair is adapter-owned.
+    write_profile_env(
+        &rig,
+        "grok",
+        BTreeMap::from([
+            ("APP_PROFILE".to_owned(), "p".to_owned()),
+            ("XAI_API_KEY".to_owned(), "xai-test".to_owned()),
+            ("HOME".to_owned(), "/tmp/hijack".to_owned()),
+            ("GROK_HOME".to_owned(), "/tmp/hijack".to_owned()),
+        ]),
+    );
+    let mut spec = create_spec("do it");
+    spec.engine = "grok".to_owned();
+    spec.model = Some("grok-4.5".to_owned());
+    spec.profiles = BTreeMap::from([("grok".to_owned(), "default".to_owned())]);
+    spec.env = BTreeMap::from([("APP_SESSION".to_owned(), "s".to_owned())]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    // No grok binary exists in the test bin dir, so the spawn fails
+    // after the spec is recorded; the recorded env is the assertion
+    // surface.
+    wait_until(&rig.store, &sid, |_| !rig.runner.specs().is_empty()).await;
+
+    let env = env_of(&rig.runner.specs()[0]);
+    assert_eq!(env["APP_PROFILE"], "p");
+    assert_eq!(env["APP_SESSION"], "s");
+    assert_eq!(
+        env["XAI_API_KEY"], "xai-test",
+        "the profile's auth key reaches the exec"
+    );
+    for key in ["HOME", "GROK_HOME"] {
+        assert_eq!(
+            env[key], "/ctx/profile/grok",
+            "the adapter's {key} survives a colliding profile key"
+        );
+    }
     assert!(!env[AGENT_TOKEN_ENV].is_empty());
 }

@@ -6,13 +6,15 @@
 //! engine delivery channel: claude rides `--append-system-prompt`,
 //! codex the session-authored `AGENTS.md` under `CODEX_HOME`, opencode
 //! the session-authored `prologue.md` its inline config's
-//! `instructions` key names by container-absolute path. The opencode
-//! arm's prompt walks its pin model through the prologue's entries by
-//! description; the command names still come from the file alone.
+//! `instructions` key names by container-absolute path, grok the
+//! per-exec `--rules` argv. The opencode arm's prompt walks its pin
+//! model through the prologue's entries by description; the command
+//! names still come from the file alone.
 //!
 //! Run explicitly (needs a logged-in host claude, a logged-in host
 //! codex - `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
-//! process env, and the sandbox image build context):
+//! process env, `GROK_LIVE_AUTH_FILE` naming a dedicated ctx-owned grok
+//! `auth.json` for the grok arm, and the sandbox image build context):
 //! `cargo test -p ctx --test prologue_live -- --ignored --test-threads 1`
 //!
 //! The test builds only the dedicated `ctx-sandbox-test:latest` tag,
@@ -35,6 +37,7 @@ use std::time::Duration;
 use ctx::egress::proxy::EgressProxy;
 use ctx::engine::claude::ClaudeEngine;
 use ctx::engine::codex::CodexEngine;
+use ctx::engine::grok::GrokEngine;
 use ctx::engine::opencode::OpencodeEngine;
 use ctx::harness::{HarnessConfig, HarnessServer};
 use ctx::sandbox::{DockerDriver, SandboxDriver, SandboxId};
@@ -145,6 +148,7 @@ async fn wire(engine: &LiveEngine) -> LiveRig {
     match engine.id {
         "claude" => manager.register_engine(Arc::new(ClaudeEngine::new())),
         "codex" => manager.register_engine(Arc::new(CodexEngine::new())),
+        "grok" => manager.register_engine(Arc::new(GrokEngine::new())),
         _ => manager.register_engine(Arc::new(OpencodeEngine::new())),
     }
     let harness = Arc::new(HarnessServer::new(
@@ -205,7 +209,7 @@ async fn prologue_drives_ask_and_result(engine: LiveEngine) {
         .create_session(SessionCreate {
             engine: engine.id.to_owned(),
             model: Some(engine.model.to_owned()),
-            effort: (engine.id == "codex").then(|| "low".to_owned()),
+            effort: matches!(engine.id, "codex" | "grok").then(|| "low".to_owned()),
             prompt: prompt.to_owned(),
             profiles: profile_map.clone(),
             env: BTreeMap::new(),
@@ -305,4 +309,13 @@ async fn the_codex_prologue_alone_drives_ask_and_result_through_the_sandbox() {
 #[ignore = "requires the local docker daemon and an OPENROUTER_API_KEY"]
 async fn the_opencode_prologue_alone_drives_ask_and_result_through_the_sandbox() {
     prologue_drives_ask_and_result(LiveEngine::opencode()).await;
+}
+
+/// The grok channel end to end: the prologue rides `--rules` on the
+/// turn exec, and the model runs the helper syntax only that flag
+/// carries.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and a GROK_LIVE_AUTH_FILE credential"]
+async fn the_grok_prologue_alone_drives_ask_and_result_through_the_sandbox() {
+    prologue_drives_ask_and_result(LiveEngine::grok()).await;
 }

@@ -216,6 +216,15 @@ impl ScriptEngine {
         self
     }
 
+    /// Delegates session-file authoring to the grok adapter, so rig
+    /// tests can watch the session-owned `config.toml` it authors; call
+    /// on a freshly built engine, before it is shared.
+    pub(crate) fn with_grok_session_files(mut self: Arc<Self>) -> Arc<Self> {
+        Arc::get_mut(&mut self).unwrap().files_adapter =
+            Some(Arc::new(ctx::engine::grok::GrokEngine::new()));
+        self
+    }
+
     /// Declares an engine-settings file with the given content, so a
     /// test can watch ladder-less execs author and load it; call on a
     /// freshly built engine, before it is shared.
@@ -296,6 +305,16 @@ impl ScriptEngine {
     pub(crate) fn opencode_parsed(scripts: &[String]) -> Arc<Self> {
         Arc::new(Self {
             parser: Some(|| Box::new(ctx::engine::opencode::OpencodeParser::default())),
+            ..Self::base(scripts)
+        })
+    }
+
+    /// An engine whose turns parse through the grok normalizer, so
+    /// grok stream and stderr shapes drive the session layer end to
+    /// end; the scripts must play grok-shaped output.
+    pub(crate) fn grok_parsed(scripts: &[String]) -> Arc<Self> {
+        Arc::new(Self {
+            parser: Some(|| Box::new(ctx::engine::grok::GrokParser::default())),
             ..Self::base(scripts)
         })
     }
@@ -624,7 +643,7 @@ impl RecordingRunner {
     }
 
     /// Makes the next spawn fail before a process exists, so that turn
-    /// ends `NotRun`; one-shot, later spawns run normally.
+    /// ends `NotRun`; it fires once, later spawns run normally.
     pub(crate) fn fail_next_spawn(&self) {
         self.fail_next.store(true, Ordering::SeqCst);
     }
@@ -899,7 +918,7 @@ impl FaultStore {
     }
 
     /// Truncates the next [`Store::events_after`] result to frames with
-    /// `seq <= max_seq`, then disarms. One-shot, so it caps only the read
+    /// `seq <= max_seq`, then disarms. It fires once, so it caps only the read
     /// that consumes it and leaves later reads unchanged.
     pub(crate) fn cap_next_backfill(&self, max_seq: u64) {
         *self.cap_next_events_after.lock().unwrap() = Some(max_seq);

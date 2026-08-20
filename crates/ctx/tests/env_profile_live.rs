@@ -6,14 +6,15 @@
 //! proxy host enters the session's egress allow set from the profile's
 //! base-URL env key alone; the tests set no egress fields of their
 //! own. opencode is env-kind only, so its arm is the engine's one auth
-//! path: the key alone, against its provider domain.
+//! path: the key alone, against its provider domain; the grok arm runs
+//! the same key-alone path on `XAI_API_KEY` against `api.x.ai`.
 //!
 //! Run explicitly (needs the local docker daemon, the sandbox image
 //! build context, a proxy speaking both provider protocols for the
-//! claude and codex arms, and `OPENROUTER_API_KEY` for the opencode
-//! arm):
+//! claude and codex arms, `OPENROUTER_API_KEY` for the opencode arm,
+//! and `XAI_API_KEY` for the grok arm):
 //! `CTX_LIVE_PROXY_ORIGIN=https://proxy.example CTX_LIVE_PROXY_KEY=... \
-//!  OPENROUTER_API_KEY=... \
+//!  OPENROUTER_API_KEY=... XAI_API_KEY=... \
 //!  cargo test -p ctx --test env_profile_live -- --ignored --test-threads 1`
 //!
 //! `CTX_LIVE_PROXY_ORIGIN` is the proxy's origin with no path: the
@@ -90,6 +91,11 @@ fn proxy_key() -> String {
 /// The openrouter API key, from the runner's env.
 fn openrouter_key() -> String {
     std::env::var("OPENROUTER_API_KEY").expect("OPENROUTER_API_KEY must carry the openrouter key")
+}
+
+/// The xAI API key, from the runner's env.
+fn xai_key() -> String {
+    std::env::var("XAI_API_KEY").expect("XAI_API_KEY must carry the xAI key")
 }
 
 /// Boots `ctx serve` on a fresh state dir seeded with the engine's
@@ -351,4 +357,50 @@ async fn an_env_profile_opencode_turn_authenticates_from_the_key_alone() {
         "every stream event carries the engine session id"
     );
     eprintln!("opencode engine session: {session:?}");
+}
+
+/// The grok turn authenticates from `XAI_API_KEY` alone: the key
+/// exists only as process env on the engine invocation, writes no
+/// credential artifact of any kind, and the session tree lands
+/// session-side through the shadow symlinks while the stream's `end`
+/// settles the ctx-minted session id and the turn's cost.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and an XAI_API_KEY"]
+async fn an_env_profile_grok_turn_authenticates_from_the_key_alone() {
+    let engine = LiveEngine::grok();
+    let env = BTreeMap::from([("XAI_API_KEY".to_owned(), xai_key())]);
+    let (state, sid) = env_profile_turn(&engine, Some("low"), env).await;
+
+    for artifact in ["auth.json", "auth.json.lock"] {
+        assert!(
+            !file_named_exists(state.path(), artifact),
+            "an env profile leaves no {artifact} anywhere in the state dir"
+        );
+    }
+
+    // The engine's own session tree landed session-side through the
+    // shadow symlinks, and the stream's end line settled the session
+    // and the cost.
+    let session_dir = state.path().join("sessions").join(&sid);
+    assert!(
+        file_named_exists(&session_dir.join("engine/grok/sessions"), "summary.json"),
+        "the session record lands in session-owned state"
+    );
+    let mut lines = Vec::new();
+    collect_json_lines(&session_dir.join("raw"), "", &mut lines);
+    let end = lines
+        .iter()
+        .find(|v| v.get("type").and_then(Value::as_str) == Some("end"))
+        .expect("the raw stream carries the end line");
+    assert!(
+        end["sessionId"].as_str().is_some_and(|id| !id.is_empty()),
+        "the end line carries the engine session id: {end}"
+    );
+    assert!(
+        end["total_cost_usd"]
+            .as_f64()
+            .is_some_and(|cost| cost > 0.0),
+        "the end line settles a paid turn's cost: {end}"
+    );
+    eprintln!("grok engine session: {:?}", end["sessionId"]);
 }

@@ -5,15 +5,16 @@
 //! one after a detach), and the session ends with a schema-validated
 //! `ctx result`. The claude demo runs twice - once through the public
 //! crate API, once through a JSONL wire client against the real
-//! `ctx serve` binary - and the codex and opencode demos re-run the
-//! same narrative through the crate API, phrased for their native tool
-//! names. The cross-engine tests: a claude root spawns a codex child,
-//! then an opencode child, and reads the file each wrote into the
-//! shared workspace.
+//! `ctx serve` binary - and the codex, opencode, and grok demos re-run
+//! the same narrative through the crate API, phrased for their native
+//! tool names. The cross-engine tests: a claude root spawns a codex
+//! child, then an opencode child, then a grok child, and reads the
+//! file each wrote into the shared workspace.
 //!
 //! Run explicitly (needs a logged-in host claude, a logged-in host
 //! codex - `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
-//! process env, and the sandbox image build context):
+//! process env, `GROK_LIVE_AUTH_FILE` naming a dedicated ctx-owned grok
+//! `auth.json` for the grok arms, and the sandbox image build context):
 //! `cargo test -p ctx --test milestone_live -- --ignored --test-threads 1`
 //!
 //! The tests build only the dedicated `ctx-sandbox-test:latest` tag and
@@ -78,8 +79,8 @@ const SHARED_PATH: &str = "/workspace/shared.txt";
 
 /// The engine-specific strings the shared demo is assembled from: every
 /// engine runs the same numbered narrative, phrased for its native tool
-/// names and pinning its cheap model (and, for codex, low effort) on
-/// both the root and the spawned child.
+/// names and pinning its cheap model (and, for codex and grok, low
+/// effort) on both the root and the spawned child.
 struct Demo {
     engine: &'static str,
     model: &'static str,
@@ -146,10 +147,26 @@ impl Demo {
         }
     }
 
+    fn grok() -> Self {
+        Self {
+            engine: "grok",
+            model: "grok-4.5",
+            effort: Some("low"),
+            write_tool: "write tool",
+            shell_tool: "terminal tool",
+            child_prompt: "First use your read tool to read /workspace/shared.txt, then use \
+                your search_replace tool to replace root-was-here with FIRST in that file. \
+                Then stop working. If any further message arrives later, reply with only the \
+                word acknowledged and run no tools.",
+            placeholder_rule: "",
+        }
+    }
+
     fn live(&self) -> LiveEngine {
         match self.engine {
             "claude" => LiveEngine::claude(),
             "codex" => LiveEngine::codex(),
+            "grok" => LiveEngine::grok(),
             _ => LiveEngine::opencode(),
         }
     }
@@ -612,6 +629,12 @@ async fn milestone_opencode_via_crate() {
     milestone_crate(&Demo::opencode()).await;
 }
 
+#[tokio::test]
+#[ignore = "requires the local docker daemon and a GROK_LIVE_AUTH_FILE credential"]
+async fn milestone_grok_via_crate() {
+    milestone_crate(&Demo::grok()).await;
+}
+
 async fn next_frame(client: &mut Client) -> Frame {
     common_wire::next_frame(client, STAGE_WAIT).await
 }
@@ -915,6 +938,12 @@ async fn cross_engine_spawn_via_crate() {
 #[ignore = "requires the local docker daemon, claude credentials, and an OPENROUTER_API_KEY"]
 async fn cross_engine_spawn_opencode_via_crate() {
     cross_engine_crate(&Demo::opencode()).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon, claude credentials, and a GROK_LIVE_AUTH_FILE credential"]
+async fn cross_engine_spawn_grok_via_crate() {
+    cross_engine_crate(&Demo::grok()).await;
 }
 
 // Named agent definitions, live: one spawn-by-name per engine.

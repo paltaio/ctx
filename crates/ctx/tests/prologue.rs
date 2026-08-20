@@ -472,6 +472,55 @@ async fn the_authored_opencode_prologue_file_carries_the_static_prologue() {
     );
 }
 
+/// The grok channel is per-exec argv: the prologue rides `--rules` on
+/// every turn, so the authored session-file set is the inoculated
+/// `config.toml` alone and no prologue text lands in a file.
+#[tokio::test]
+async fn the_grok_authored_set_is_the_config_alone_with_the_prologue_on_the_spec() {
+    let rig = rig_with(
+        ScriptEngine::new(&[lines(&[final_line("done"), EXIT_OK.to_owned()])])
+            .with_grok_session_files(),
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let sid = rig
+        .manager
+        .create_session(create_spec("do it"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let engine_dir = rig
+        .state_dir()
+        .join("sessions")
+        .join(&sid)
+        .join("engine/fake");
+    let authored: Vec<String> = std::fs::read_dir(&engine_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        authored,
+        ["config.toml"],
+        "the inoculated config is the whole authored set"
+    );
+    let config = std::fs::read_to_string(engine_dir.join("config.toml")).unwrap();
+    assert!(
+        config.contains("default_skills_installs_purged = true"),
+        "the authored config carries the bootstrap inoculation:\n{config}"
+    );
+    assert!(
+        !config.contains("`ctx "),
+        "no prologue text lands in the authored files:\n{config}"
+    );
+    let specs = rig.engine.specs();
+    let prologue = specs[0].prologue.as_deref().expect("a prologue is set");
+    assert!(
+        prologue.contains("`ctx ask"),
+        "the prologue still reaches the turn spec, the --rules channel: {prologue}"
+    );
+}
+
 #[tokio::test]
 async fn a_mounted_helpers_dir_is_announced_in_the_header() {
     let rig = rig_with(

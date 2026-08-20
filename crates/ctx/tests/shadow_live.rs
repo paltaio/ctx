@@ -4,11 +4,14 @@
 //! host by traveling through the profile's shadow symlinks - the claude
 //! transcript through `projects`, the codex rollout and sqlite state
 //! through the full `CODEX_HOME` shadow set, the opencode sqlite store
-//! through the nested data-root links under its `HOME`.
+//! through the nested data-root links under its `HOME`, the grok
+//! session tree through its home shadow set, resumed from a freshly
+//! created container off the same mounts.
 //!
 //! Run explicitly (needs a logged-in host claude, a logged-in host
 //! codex - `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
-//! process env, and the sandbox image build context):
+//! process env, `GROK_LIVE_AUTH_FILE` naming a dedicated ctx-owned grok
+//! `auth.json` for the grok arm, and the sandbox image build context):
 //! `cargo test -p ctx --test shadow_live -- --ignored --test-threads 1`
 //!
 //! The test builds only the dedicated `ctx-sandbox-test:latest` tag,
@@ -24,15 +27,19 @@
     reason = "build progress and probe observations go to the test log"
 )]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ctx::engine::codex::CodexEngine;
+use ctx::engine::grok::GrokEngine;
 use ctx::engine::opencode::OpencodeEngine;
 use ctx::engine::{Engine, ExecSpec, ProfileAuth, TurnEnd, TurnSpec, uuid_v4};
 use ctx::profiles::{ShadowKind, shadow_entries};
+use ctx::sandbox::{SandboxDriver, SandboxId};
+use futures_util::FutureExt;
 
 #[path = "common/credentials.rs"]
 mod common_credentials;
@@ -49,7 +56,10 @@ mod common_sandbox;
 #[path = "common/shim.rs"]
 mod common_shim;
 use common_exec::run;
-use common_live::{LiveEngine, profile_env, run_turn, run_turn_env, with_live_session};
+use common_live::{
+    LiveEngine, bridge_wait_exec, create_sandbox, profile_env, run_turn, run_turn_env,
+    with_live_session,
+};
 use common_shim::BRIDGE_PROXY_URL;
 
 const PROMPT: &str = "Reply with exactly: ok";
@@ -446,6 +456,160 @@ async fn an_opencode_turn_writes_its_state_through_the_shadow_home() {
                 "env-kind auth persists no {artifact} in the profile"
             );
         }
+    })
+    .await;
+}
+
+fn grok_turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
+    TurnSpec {
+        engine_session: engine_session.map(str::to_owned),
+        agent: "a1".to_owned(),
+        prompt: prompt.to_owned(),
+        model: LiveEngine::grok().model.to_owned(),
+        effort: Some("low".to_owned()),
+        max_turns: None,
+        max_budget_usd: None,
+        tool_timeout_s: 120,
+        prologue: None,
+        system_prompt_extra: None,
+        tools: None,
+        settings: None,
+        kit: None,
+        watched: false,
+    }
+}
+
+/// Authors the grok adapter's session-owned files and the turn's
+/// prompt file into the session's engine-state dir, as the session
+/// manager does before every exec, then runs the turn in the given
+/// sandbox.
+async fn run_grok_turn(
+    live: &common_live::LiveSession,
+    sandbox: &SandboxId,
+    engine: &GrokEngine,
+    spec: &TurnSpec,
+) -> ctx::engine::TurnOutcome {
+    let dir = live
+        .state
+        .path()
+        .join("sessions")
+        .join(&live.sid)
+        .join("engine/grok");
+    for file in engine.session_files(None, None, &ProfileAuth::default()) {
+        fs::write(dir.join(&file.name), file.content).unwrap();
+    }
+    for file in engine.turn_files(spec) {
+        fs::write(dir.join(&file.name), file.content).unwrap();
+    }
+    let (_, outcome) = run_turn(&live.driver, sandbox, engine, spec).await;
+    outcome
+}
+
+/// Whether a file name is grok session state: a session-dir record or
+/// the search index.
+fn is_grok_state(name: &str) -> bool {
+    name.starts_with("chat_history") || name.starts_with("session_search") || name == "summary.json"
+}
+
+const GROK_FACT_PROMPT: &str = "Remember this codeword for later in this session: \
+    ember-lantern-42\nDo not use any tools. Reply with exactly: noted";
+
+const GROK_RECALL_PROMPT: &str = "What is the codeword from earlier in this session? Do not \
+    use any tools. Reply with just the codeword.";
+
+/// A grok turn writes its session tree into session-owned state
+/// through the home shadow set, whose symlinks survive the run, and a
+/// freshly created container off the same mounts resumes the session
+/// locally - the shadow scheme, not the container, carries the state.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and a GROK_LIVE_AUTH_FILE credential"]
+async fn a_grok_turn_writes_its_state_through_the_shadow_home_and_survives_recreation() {
+    let live_engine = LiveEngine::grok();
+    with_live_session(&live_engine, GROK_FACT_PROMPT, async |live| {
+        let engine = GrokEngine::new();
+        let outcome = run_grok_turn(
+            live,
+            &live.sandbox,
+            &engine,
+            &grok_turn_spec(None, GROK_FACT_PROMPT),
+        )
+        .await;
+        assert_eq!(outcome.end, Some(TurnEnd::Completed), "turn 1 succeeds");
+        let session = outcome
+            .engine_session
+            .expect("end.sessionId settles the engine session");
+
+        assert_shadow_resolves("grok", live.state.path(), &live.sid, &live.profile_dir);
+
+        let engine_dir = live
+            .state
+            .path()
+            .join("sessions")
+            .join(&live.sid)
+            .join("engine/grok");
+        let summary = engine_dir
+            .join("sessions/%2Fworkspace")
+            .join(&session)
+            .join("summary.json");
+        assert!(
+            summary.is_file(),
+            "the session record should land at {}",
+            summary.display()
+        );
+        let leaked = real_session_state(&live.profile_dir, &is_grok_state);
+        assert!(
+            leaked.is_empty(),
+            "the profile mount should carry no session state: {leaked:?}"
+        );
+        eprintln!("turn 1 ok: session {session} landed session-side");
+
+        // Container recreation: a second sandbox over the same mounts
+        // resumes the stored session locally.
+        let profile_map = BTreeMap::from([("grok".to_owned(), "default".to_owned())]);
+        let second = create_sandbox(
+            &live_engine,
+            &live.driver,
+            live.state.path(),
+            &live.sid,
+            &profile_map,
+        )
+        .await;
+        let resumed = async {
+            let (code, _, _) = run(&live.driver, &second, &bridge_wait_exec()).await;
+            assert_eq!(code, 0, "the second sandbox's shim bridge should come up");
+            run_grok_turn(
+                live,
+                &second,
+                &engine,
+                &grok_turn_spec(Some(&session), GROK_RECALL_PROMPT),
+            )
+            .await
+        };
+        let resumed = std::panic::AssertUnwindSafe(resumed).catch_unwind().await;
+        let destroyed = live.driver.destroy(&second).await;
+        let outcome = match resumed {
+            Ok(outcome) => outcome,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
+        destroyed.expect("the second sandbox should be destroyed");
+
+        assert_eq!(
+            outcome.end,
+            Some(TurnEnd::Completed),
+            "the resumed turn completes in the recreated container"
+        );
+        assert_eq!(
+            outcome.engine_session.as_deref(),
+            Some(session.as_str()),
+            "the resumed turn keeps the engine session"
+        );
+        let answer = outcome.final_text.unwrap_or_default();
+        assert!(
+            answer.contains("ember-lantern-42"),
+            "the recreated container recalls the codeword: {answer:?}"
+        );
+        assert_shadow_resolves("grok", live.state.path(), &live.sid, &live.profile_dir);
+        eprintln!("recreation ok: session {session} resumed, answer {answer:?}");
     })
     .await;
 }

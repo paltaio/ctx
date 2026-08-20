@@ -5,12 +5,16 @@
 //! a fresh manager over the same state dir reconciles the container as
 //! orphaned, quiesces the leftover engine process, and resumes the
 //! engine session with a follow-up that must recall the first turn. One
-//! test per engine: claude, and opencode - whose stream reports a tool
+//! test per engine: claude, opencode - whose stream reports a tool
 //! call only after it finished, so the running command shows in the
-//! container's process list alone.
+//! container's process list alone - and grok, whose stream carries its
+//! session id only on the end line, so its arm settles the session with
+//! one trivial turn before the orphanable sleep.
 //!
 //! Run explicitly (needs a logged-in host claude, `OPENROUTER_API_KEY`
-//! in the test process env, and the sandbox image build context):
+//! in the test process env, `GROK_LIVE_AUTH_FILE` naming a dedicated
+//! ctx-owned grok `auth.json` for the grok arm, and the sandbox image
+//! build context):
 //! `cargo test -p ctx --test orphan_live -- --ignored --test-threads 1`
 //!
 //! The test builds only the dedicated `ctx-sandbox-test:latest` tag,
@@ -33,6 +37,7 @@ use std::time::Duration;
 
 use ctx::egress::proxy::EgressProxy;
 use ctx::engine::claude::ClaudeEngine;
+use ctx::engine::grok::GrokEngine;
 use ctx::engine::opencode::OpencodeEngine;
 use ctx::engine::{Engine, ExecSpec};
 use ctx::harness::{HarnessConfig, HarnessServer};
@@ -70,17 +75,34 @@ use common_live::{
     serve_proxy, session_result, wait_until,
 };
 
-const PROMPT: &str = "Use your Bash tool to run exactly this command in the foreground and \
-    wait for it to finish: `sleep 300 && echo finished-the-nap`. Run nothing else before it.";
+/// The root prompt, phrased for the engine's shell tool name; grok
+/// calls its shell the terminal tool.
+fn sleep_prompt(engine: &LiveEngine) -> String {
+    let tool = if engine.id == "grok" {
+        "terminal tool"
+    } else {
+        "Bash tool"
+    };
+    format!(
+        "Use your {tool} to run exactly this command in the foreground and wait for it \
+         to finish: `sleep 300 && echo finished-the-nap`. Run nothing else before it."
+    )
+}
 
 const FOLLOW_UP: &str = "Do not wait for that command and do not run any more tools. In one \
-    short sentence, state the exact shell command you were asked to run at the start of this \
+    short sentence, state the exact shell command you were asked to run earlier in this \
     session, then end your turn.";
+
+/// The grok settling turn: grok's stream carries its session id only on
+/// the end line, so the session must complete one turn before an
+/// orphanable one.
+const SETTLE_PROMPT: &str = "Reply with exactly: ok. Do not use any tools.";
 
 /// The engine's adapter, registered on every manager the test builds.
 fn adapter(engine: &LiveEngine) -> Arc<dyn Engine> {
     match engine.id {
         "claude" => Arc::new(ClaudeEngine::new()),
+        "grok" => Arc::new(GrokEngine::new()),
         _ => Arc::new(OpencodeEngine::new()),
     }
 }
@@ -154,6 +176,27 @@ fn orphan_recovery(engine: &LiveEngine) {
     destroyed.expect("the sandbox should be destroyed");
 }
 
+/// Waits out grok's settling turn, then reopens the session with the
+/// sleep prompt: grok's engine session id arrives only on the end line,
+/// so a turn must complete before an orphanable one can start. The
+/// reopening send keeps the session's pinned model and effort.
+async fn settle_then_sleep(
+    engine: &LiveEngine,
+    manager: &SessionManager,
+    store: &FsStore,
+    sid: &str,
+) {
+    wait_until(store, sid, Duration::from_mins(5), |e| {
+        e.iter()
+            .any(|ev| matches!(ev, Event::SessionState(s) if s.state == SessionState::Completed))
+    })
+    .await;
+    manager
+        .send(sid, None, &sleep_prompt(engine), None, None, None, true)
+        .await
+        .unwrap();
+}
+
 async fn start_severed_session(
     engine: &LiveEngine,
     profile_map: &BTreeMap<String, String>,
@@ -181,8 +224,12 @@ async fn start_severed_session(
         .create_session(SessionCreate {
             engine: engine.id.to_owned(),
             model: Some(engine.model.to_owned()),
-            effort: None,
-            prompt: PROMPT.to_owned(),
+            effort: (engine.id == "grok").then(|| "low".to_owned()),
+            prompt: if engine.id == "grok" {
+                SETTLE_PROMPT.to_owned()
+            } else {
+                sleep_prompt(engine)
+            },
             profiles: profile_map.clone(),
             env: BTreeMap::new(),
             workspace: None,
@@ -213,6 +260,10 @@ async fn start_severed_session(
                 sandbox.clone(),
             )) as Arc<dyn ProcessRunner>))
             .unwrap();
+
+        if engine.id == "grok" {
+            settle_then_sleep(engine, &manager, &store, &sid).await;
+        }
 
         // The sleep is a real process in the container - the process
         // list, not the stream, announces it for every engine - and the
@@ -297,6 +348,9 @@ async fn recover(engine: &LiveEngine, severed: &Severed) {
         severed.sandbox.as_str()
     );
 
+    // Only events the resume appends count: grok's settled first turn
+    // already put a completed state and a result on the log.
+    let seen = store.events_after(sid, 0).unwrap().len();
     manager
         .resume_orphaned(&registry, sid, FOLLOW_UP)
         .await
@@ -310,10 +364,11 @@ async fn recover(engine: &LiveEngine, severed: &Severed) {
 
     let events = wait_until(&store, sid, Duration::from_mins(5), |e| {
         e.iter()
+            .skip(seen)
             .any(|ev| matches!(ev, Event::SessionState(s) if s.state == SessionState::Completed))
     })
     .await;
-    let (answer, _) = session_result(&events).expect("a session.result event");
+    let (answer, _) = session_result(&events[seen..]).expect("a session.result event");
     eprintln!("resumed answer: {answer:?}");
     assert!(
         answer.contains("sleep 300"),
@@ -334,4 +389,10 @@ fn a_dead_managers_session_is_orphaned_quiesced_and_resumed() {
 #[ignore = "requires the local docker daemon and an OPENROUTER_API_KEY"]
 fn a_dead_managers_opencode_session_is_orphaned_quiesced_and_resumed() {
     orphan_recovery(&LiveEngine::opencode());
+}
+
+#[test]
+#[ignore = "requires the local docker daemon and a GROK_LIVE_AUTH_FILE credential"]
+fn a_dead_managers_grok_session_is_orphaned_quiesced_and_resumed() {
+    orphan_recovery(&LiveEngine::grok());
 }

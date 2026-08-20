@@ -1529,6 +1529,44 @@ fn a_bad_model_fails_offline_with_the_engine_message() {
 }
 
 #[test]
+fn a_bad_effort_fails_offline_with_the_engine_message() {
+    // Effort is engine-validated per model, so an invalid value is an
+    // ordinary failed turn, never a ctx-side rejection.
+    let (events, outcome) = parse_fixture("error-bad-effort.jsonl");
+
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(log.level, "error");
+    assert_eq!(
+        log.message,
+        "grok turn failed: --effort/--reasoning-effort: unknown effort level 'bogus'; \
+         use one of: xhigh, high, medium, low"
+    );
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert_eq!(outcome.usage, None);
+    assert_eq!(outcome.engine_session, None, "no end line carries an id");
+
+    // The stderr mirror surfaces line by line as warn logs.
+    let mut parser = GrokParser::default();
+    let mut events = Vec::new();
+    for line in
+        std::fs::read_to_string(common_turn::fixture_path("grok", "error-bad-effort.stderr"))
+            .unwrap()
+            .lines()
+    {
+        events.extend(parser.feed_stderr_line(line));
+    }
+    assert!(
+        events.iter().all(|e| matches!(
+            e, Event::Log(log) if log.level == "warn" && log.message.starts_with("grok stderr: ")
+        )),
+        "{events:?}"
+    );
+    assert!(!Box::new(parser).finish().lost_session);
+}
+
+#[test]
 fn a_truncated_stream_leaves_the_end_unclassified() {
     for (name, text) in [
         ("interrupt-sigterm.jsonl", "Running that exact command now."),

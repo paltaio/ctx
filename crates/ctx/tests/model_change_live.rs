@@ -3,12 +3,14 @@
 //! rebinds the agent, and the resumed turn runs on the new model while
 //! continuing the same conversation. Each engine's own record proves
 //! the switch: the verbatim claude stream names the model per turn, the
-//! codex rollout records one `turn_context` per turn, and opencode's
-//! sqlite store keeps each assistant message's model id.
+//! codex rollout records one `turn_context` per turn, opencode's
+//! sqlite store keeps each assistant message's model id, and grok's
+//! session-dir `summary.json` tracks `current_model_id`.
 //!
 //! Run explicitly (needs a logged-in host claude, a logged-in host
 //! codex - `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
-//! process env, and the sandbox image build context):
+//! process env, `GROK_LIVE_AUTH_FILE` naming a dedicated ctx-owned grok
+//! `auth.json` for the grok arm, and the sandbox image build context):
 //! `cargo test -p ctx --test model_change_live -- --ignored --test-threads 1`
 //!
 //! The tests build only the dedicated `ctx-sandbox-test:latest` tag and
@@ -455,6 +457,116 @@ async fn a_send_with_a_model_resumes_the_opencode_session_on_the_new_model() {
             "the resumed session recalls the codeword: {answer:?}"
         );
         eprintln!("live opencode model-change ok: answer {answer:?}");
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+}
+
+const GROK_FIRST_MODEL: &str = "grok-4.5";
+
+/// The second model a grok rebind lands on, the only other model in
+/// the pin's embedded catalog; the switch spends one minimal turn on
+/// it, the switch itself being the test subject.
+const GROK_SECOND_MODEL: &str = "grok-4.6";
+
+/// The `current_model_id` of the grok session's own `summary.json`,
+/// under the url-encoded cwd in the session-side engine state. The
+/// stream carries no served-model field, so this file is the
+/// engine-side record of the model the session currently runs.
+fn grok_current_model(state: &Path, sid: &str, native_id: &str) -> String {
+    let summary = state
+        .join("sessions")
+        .join(sid)
+        .join("engine/grok/sessions/%2Fworkspace")
+        .join(native_id)
+        .join("summary.json");
+    let record: Value = serde_json::from_str(&fs::read_to_string(&summary).unwrap()).unwrap();
+    record["current_model_id"]
+        .as_str()
+        .expect("summary.json carries current_model_id")
+        .to_owned()
+}
+
+/// The rebind rides the follow-up send: one `agent.model` fires with
+/// the new model, the resumed turn rides the stored session (`-r` with
+/// a new `-m`), and the session's own `summary.json` records
+/// `current_model_id` on the first model before the switch and on the
+/// second after it, the recalled codeword proving the same
+/// conversation continued. No stream event carries the served model,
+/// so the summary is the engine-side record.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and a GROK_LIVE_AUTH_FILE credential"]
+async fn a_send_with_a_model_resumes_the_grok_session_on_the_new_model() {
+    build_test_image().await;
+    let engine = LiveEngine::grok();
+    let (state, _profile_dir) = seed_state(&engine).await;
+    let config = Config {
+        state_dir: state.path().to_owned(),
+        sandbox: SandboxConfig {
+            image: TEST_TAG.to_owned(),
+            ..SandboxConfig::default()
+        },
+        ..Config::default()
+    };
+    let ctx = Ctx::builder().config(config).build().await.unwrap();
+    let sess = ctx
+        .create_session(SessionSpec {
+            engine: "grok".to_owned(),
+            model: Some(GROK_FIRST_MODEL.to_owned()),
+            effort: Some("low".to_owned()),
+            prompt: CODEX_FACT_PROMPT.to_owned(),
+            profiles: BTreeMap::from([("grok".to_owned(), "default".to_owned())]),
+            ..SessionSpec::default()
+        })
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("live grok model-change session {sid} created");
+
+    let reads = FsStore::open(state.path()).unwrap();
+    let outcome = AssertUnwindSafe(async {
+        wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
+        let session = root_engine_session(&reads, &sid, "grok");
+        assert_eq!(
+            grok_current_model(state.path(), &sid, &session),
+            GROK_FIRST_MODEL,
+            "turn 1's engine-side record runs the first model"
+        );
+        eprintln!("turn 1 done on {GROK_FIRST_MODEL}, stored session {session}");
+
+        sess.send_with_model(CODEX_RECALL_PROMPT, GROK_SECOND_MODEL, Some("low"))
+            .await
+            .unwrap();
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 2).await;
+
+        assert_eq!(
+            model_rebinds(&events),
+            vec![(GROK_SECOND_MODEL.to_owned(), Some("low".to_owned()))],
+            "one agent.model per accepted rebind, carrying the new model"
+        );
+        assert_eq!(
+            root_engine_session(&reads, &sid, "grok"),
+            session,
+            "the model rebind resumes the stored session"
+        );
+        assert_eq!(
+            grok_current_model(state.path(), &sid, &session),
+            GROK_SECOND_MODEL,
+            "the resumed turn's engine-side record moves to the second model"
+        );
+
+        let answer = last_result_text(&events);
+        assert!(
+            answer.contains(CODEX_CODEWORD),
+            "the resumed session recalls the codeword: {answer:?}"
+        );
+        eprintln!("live grok model-change ok: answer {answer:?}");
     })
     .catch_unwind()
     .await;

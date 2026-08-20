@@ -7,7 +7,8 @@
 //!
 //! Run explicitly (needs a logged-in host claude, a logged-in host
 //! codex - `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
-//! process env, and the sandbox image build context):
+//! process env, `GROK_LIVE_AUTH_FILE` naming a dedicated ctx-owned grok
+//! `auth.json` for the grok arm, and the sandbox image build context):
 //! `cargo test -p ctx --test effort_change_live -- --ignored --test-threads 1`
 //!
 //! The tests build only the dedicated `ctx-sandbox-test:latest` tag and
@@ -395,6 +396,99 @@ async fn an_effort_only_send_resumes_the_opencode_session_at_the_new_binding() {
             "the resumed session recalls the codeword: {answer:?}"
         );
         eprintln!("live opencode effort-change ok: rebind event carried, answer {answer:?}");
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+}
+
+const GROK_MODEL: &str = "grok-4.5";
+
+/// The `reasoning_effort` of the grok session's own `summary.json`,
+/// under the url-encoded cwd in the session-side engine state: the
+/// engine's record of the effort the session currently runs, since no
+/// stream event carries one.
+fn grok_session_effort(state: &Path, sid: &str, native_id: &str) -> String {
+    let summary = state
+        .join("sessions")
+        .join(sid)
+        .join("engine/grok/sessions/%2Fworkspace")
+        .join(native_id)
+        .join("summary.json");
+    let record: Value = serde_json::from_str(&fs::read_to_string(&summary).unwrap()).unwrap();
+    record["reasoning_effort"]
+        .as_str()
+        .expect("summary.json carries reasoning_effort")
+        .to_owned()
+}
+
+/// The rebind rides a send carrying the pinned model and a new effort;
+/// one `agent.model` fires with the unchanged model and the new effort,
+/// the resumed turn completes on the stored session, and the session's
+/// own `summary.json` records `reasoning_effort` at the initial value
+/// before the rebind and at the new one after it, the model unchanged.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and a GROK_LIVE_AUTH_FILE credential"]
+async fn an_effort_only_send_resumes_the_grok_session_at_the_new_effort() {
+    build_test_image().await;
+    let engine = LiveEngine::grok();
+    let (state, _profile_dir) = seed_state(&engine).await;
+    let ctx = Ctx::builder()
+        .config(test_config(state.path()))
+        .build()
+        .await
+        .unwrap();
+    let sess = ctx
+        .create_session(effort_spec(&engine, GROK_MODEL, "low"))
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("live grok effort-change session {sid} created");
+
+    let reads = FsStore::open(state.path()).unwrap();
+    let outcome = AssertUnwindSafe(async {
+        wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
+        let session = root_engine_session(&reads, &sid, "grok");
+        assert_eq!(
+            grok_session_effort(state.path(), &sid, &session),
+            "low",
+            "turn 1's engine-side record runs at the initial effort"
+        );
+        eprintln!("turn 1 done at effort low, stored session {session}");
+
+        // The effort-only rebind: same model, new effort.
+        sess.send_with_model(RECALL_PROMPT, GROK_MODEL, Some("medium"))
+            .await
+            .unwrap();
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 2).await;
+
+        assert_eq!(
+            model_rebinds(&events),
+            vec![(GROK_MODEL.to_owned(), Some("medium".to_owned()))],
+            "one agent.model per accepted rebind, unchanged model, new effort"
+        );
+        assert_eq!(
+            root_engine_session(&reads, &sid, "grok"),
+            session,
+            "the effort rebind resumes the stored session"
+        );
+        assert_eq!(
+            grok_session_effort(state.path(), &sid, &session),
+            "medium",
+            "the resumed turn's engine-side record moves to the new effort"
+        );
+
+        let answer = last_result_text(&events);
+        assert!(
+            answer.contains(CODEWORD),
+            "the resumed session recalls the codeword: {answer:?}"
+        );
+        eprintln!("live grok effort-change ok: rebind event carried, answer {answer:?}");
     })
     .catch_unwind()
     .await;

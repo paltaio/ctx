@@ -7,11 +7,13 @@
 //! edits the shared workspace; a claude root switches to opencode and
 //! back and into opencode again, proving the replay is sized at the
 //! configured window, the switch-back bridges, and the second switch
-//! resumes the stored opencode session.
+//! resumes the stored opencode session; a claude root runs the same
+//! choreography into grok, whose replay sizes at the catalog window.
 //!
 //! Run explicitly (needs a logged-in host claude, a logged-in host
 //! codex - `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
-//! process env, and the sandbox image build context):
+//! process env, `GROK_LIVE_AUTH_FILE` naming a dedicated ctx-owned grok
+//! `auth.json` for the grok arm, and the sandbox image build context):
 //! `cargo test -p ctx --test engine_switch_live -- --ignored --test-threads 1`
 //!
 //! The tests build only the dedicated `ctx-sandbox-test:latest` tag,
@@ -639,6 +641,149 @@ async fn a_claude_root_switches_into_opencode_and_back_with_a_configured_window(
         eprintln!(
             "opencode resume ok: session {opencode_id} resumed with a bridge, answer {answer:?}"
         );
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+}
+
+const GROK_MODEL: &str = "grok-4.5";
+
+/// The pin's catalog context window, the figure the grok adapter
+/// reports for every model.
+const GROK_WINDOW: u64 = 500_000;
+
+/// A claude root switches to grok - a fresh session whose prompt
+/// carries the full replay, sized at the catalog window with no
+/// fallback mark - and the recalled codeword proves the replay reached
+/// the model, grok's stream naming no prompt text. The switch back
+/// resumes the stored claude session with a bridge in its own
+/// transcript, and a second switch to grok resumes the stored grok
+/// session - same id re-harvested, a bridge-sized carry - recalling
+/// the codeword from its own resumed context. An engine rebind resets
+/// effort by design, so every send pins the model alone.
+#[tokio::test]
+#[ignore = "requires the local docker daemon, claude credentials, and a GROK_LIVE_AUTH_FILE credential"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one choreography drives the replay, bridge, and resume assertions"
+)]
+async fn a_claude_root_switches_into_grok_and_back_at_the_catalog_window() {
+    build_test_image().await;
+    let (state, _claude_profile) = seed_state(&LiveEngine::claude()).await;
+    seed_engine(state.path(), &LiveEngine::grok()).await;
+    let state_dir = state.path().to_owned();
+    let reads = FsStore::open(&state_dir).unwrap();
+
+    let ctx = Ctx::builder()
+        .config(test_config(&state_dir))
+        .build()
+        .await
+        .unwrap();
+    let sess = ctx
+        .create_session(switch_spec(
+            &["claude", "grok"],
+            "claude",
+            CLAUDE_MODEL,
+            None,
+            FACT_PROMPT,
+        ))
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("live grok switch session {sid} created");
+
+    let outcome = AssertUnwindSafe(async {
+        wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
+        let claude_id = root_engine_session(&reads, &sid, "claude");
+        eprintln!("turn 1 done on claude, stored session {claude_id}");
+
+        // The first switch: a fresh grok session whose prompt is the
+        // full replay of the claude turn, sized at the catalog window.
+        sess.send_with_engine(RECALL_PROMPT, "grok", Some(GROK_MODEL), None)
+            .await
+            .unwrap();
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 2).await;
+        let grok_id = root_engine_session(&reads, &sid, "grok");
+        let replay = carries(&events);
+        assert_eq!(replay.len(), 1, "one carry per switch: {replay:?}");
+        assert_eq!(replay[0].engine, "grok");
+        assert_eq!(
+            (replay[0].window, replay[0].fallback),
+            (GROK_WINDOW, false),
+            "the replay is sized at the catalog window, no fallback mark: {:?}",
+            replay[0]
+        );
+        assert!(
+            replay[0].tokens > 0 && replay[0].tokens <= replay[0].budget,
+            "the replay charges within its budget: {:?}",
+            replay[0]
+        );
+        let answer = last_result_text(&events);
+        assert!(
+            answer.contains(CODEWORD),
+            "the fresh grok session recalls the codeword only from the replay: {answer:?}"
+        );
+        eprintln!("fresh switch ok: grok session {grok_id} received the replay");
+
+        // The switch back resumes the stored claude session with a
+        // bridge over the interim grok turn.
+        sess.send_with_engine(INTERIM_PROMPT, "claude", Some(CLAUDE_MODEL), None)
+            .await
+            .unwrap();
+        wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 3).await;
+        assert_eq!(
+            root_engine_session(&reads, &sid, "claude"),
+            claude_id,
+            "the switch-back resumes the stored claude session"
+        );
+        let transcript = native_record(&state_dir, &sid, "claude", &claude_id);
+        assert!(
+            transcript.contains(BRIDGE_BEGIN),
+            "the switch-back turn's input carries the bridge marker"
+        );
+        assert!(
+            !transcript.contains(REPLAY_BEGIN),
+            "the resumed claude session never received a full replay"
+        );
+        eprintln!("switch-back ok: claude session {claude_id} resumed with a bridge");
+
+        // The second switch resumes the stored grok session with a
+        // bridge over the interim claude turn.
+        sess.send_with_engine(RECALL_PROMPT, "grok", Some(GROK_MODEL), None)
+            .await
+            .unwrap();
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 4).await;
+        assert_eq!(
+            root_engine_session(&reads, &sid, "grok"),
+            grok_id,
+            "the second switch resumes the stored grok session"
+        );
+        let deliveries = carries(&events);
+        assert_eq!(deliveries.len(), 3, "one carry per switch: {deliveries:?}");
+        let bridge = &deliveries[2];
+        assert_eq!(bridge.engine, "grok");
+        assert_eq!(
+            (bridge.window, bridge.fallback),
+            (GROK_WINDOW, false),
+            "the bridge is sized at the catalog window too: {bridge:?}"
+        );
+        let answer = last_result_text(&events);
+        assert!(
+            answer.contains(CODEWORD),
+            "the resumed grok session recalls the codeword: {answer:?}"
+        );
+        assert_eq!(
+            engine_switches(&events),
+            vec!["grok".to_owned(), "claude".to_owned(), "grok".to_owned()],
+            "one agent.engine per accepted rebind"
+        );
+        eprintln!("grok resume ok: session {grok_id} resumed with a bridge, answer {answer:?}");
     })
     .catch_unwind()
     .await;

@@ -1,9 +1,9 @@
 //! The stderr seam through the session layer: every stderr line reaches
 //! the raw turn log, parsers overriding the default stderr feed
 //! normalize meaningful lines into events (codex suppressing its benign
-//! lines, opencode stripping ANSI color from every line), and a codex
-//! lost-thread failure on a resume clears the stored engine session so
-//! the next attempt starts a fresh conversation.
+//! lines, opencode and grok stripping ANSI color from every line), and
+//! a codex lost-thread failure on a resume clears the stored engine
+//! session so the next attempt starts a fresh conversation.
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
@@ -200,6 +200,51 @@ async fn the_opencode_parser_strips_ansi_from_stderr_before_surfacing_it() {
     // The raw log keeps the line verbatim, color included.
     let raw = raw_log(&rig, &sid, "t0001-a1");
     assert!(raw.contains("\u{1b}[93m\u{1b}[1m! \u{1b}[0mpermission requested"));
+}
+
+fn grok_rig(scripts: &[String]) -> Rig {
+    common_fake::rig_with(
+        ScriptEngine::grok_parsed(scripts),
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    )
+}
+
+/// The failed-remote-restore line as it arrives ANSI-colored in the
+/// wild; a clean grok run keeps stderr empty, so the mirror shapes are
+/// the stderr surface.
+const GROK_COLORED_STDERR: &str = "#stderr \u{1b}[31mError: Failed to restore session from \
+                                   remote: boom 404 Not Found\u{1b}[0m";
+
+#[tokio::test]
+async fn the_grok_parser_strips_ansi_from_stderr_before_surfacing_it() {
+    let rig = grok_rig(&[lines(&[
+        r#"{"type":"text","data":"done"}"#.to_owned(),
+        GROK_COLORED_STDERR.to_owned(),
+        r#"{"type":"end","stopReason":"end_turn","sessionId":"a1b2","usage":{"input_tokens":3,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"num_turns":1,"total_cost_usd":0.001}"#.to_owned(),
+    ])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("do it"))
+        .await
+        .unwrap();
+    // The session completes: the restore-failure text never flags a
+    // lost session once stdout carried an owned event.
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let logs = logs(&events);
+    assert!(
+        logs.iter().any(|m| m
+            == "grok stderr: Error: Failed to restore session from remote: boom 404 Not Found"),
+        "the stderr line surfaces ANSI-stripped as a log event, got {logs:?}"
+    );
+    assert!(
+        !logs.iter().any(|m| m.contains('\u{1b}')),
+        "no escape sequence reaches an event, got {logs:?}"
+    );
+    // The raw log keeps the line verbatim, color included.
+    let raw = raw_log(&rig, &sid, "t0001-a1");
+    assert!(raw.contains("\u{1b}[31mError: Failed to restore session from remote"));
 }
 
 /// Waits until the session has completed `n` times.
