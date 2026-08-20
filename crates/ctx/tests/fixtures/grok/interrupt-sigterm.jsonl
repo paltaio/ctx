@@ -1,0 +1,38 @@
+{"type":"available_commands","tools":["run_terminal_command","read_file","search_replace","list_dir","grep","kill_command_or_subagent","todo_write","get_command_or_subagent_output","scheduler_create","scheduler_delete","scheduler_list","monitor","search_tool","use_tool","update_goal","enter_plan_mode","exit_plan_mode","ask_user_question","image_gen","image_edit","image_to_video","reference_to_video","write"],"commands":["compact","always-approve","context","session-info","goal","loop","build-with-ai","code-review","create-skill","create-workflow","design","execute-plan","bundled:imagine","implement","pr-babysit","resume-claude","resume-codex","resume-cursor","review","skill-design-principles"]}
+{"type":"available_commands","tools":["run_terminal_command","read_file","search_replace","list_dir","grep","kill_command_or_subagent","todo_write","get_command_or_subagent_output","scheduler_create","scheduler_delete","scheduler_list","monitor","search_tool","use_tool","update_goal","enter_plan_mode","exit_plan_mode","ask_user_question","image_gen","image_edit","image_to_video","reference_to_video","write"],"commands":["compact","always-approve","context","session-info","goal","loop","build-with-ai","code-review","create-skill","create-workflow","design","execute-plan","bundled:imagine","implement","pr-babysit","resume-claude","resume-codex","resume-cursor","review","skill-design-principles"]}
+{"type":"thought","data":"The"}
+{"type":"thought","data":" user"}
+{"type":"thought","data":" wants"}
+{"type":"thought","data":" me"}
+{"type":"thought","data":" to"}
+{"type":"thought","data":" run"}
+{"type":"thought","data":" a"}
+{"type":"thought","data":" specific"}
+{"type":"thought","data":" command"}
+{"type":"thought","data":" with"}
+{"type":"thought","data":" the"}
+{"type":"thought","data":" terminal"}
+{"type":"thought","data":" tool"}
+{"type":"thought","data":":"}
+{"type":"thought","data":" `"}
+{"type":"thought","data":"sleep"}
+{"type":"thought","data":" "}
+{"type":"thought","data":"30"}
+{"type":"thought","data":" &&"}
+{"type":"thought","data":" echo"}
+{"type":"thought","data":" done"}
+{"type":"thought","data":"-"}
+{"type":"thought","data":"sleep"}
+{"type":"thought","data":"ing"}
+{"type":"thought","data":"`\n"}
+{"type":"text","data":"Running"}
+{"type":"text","data":" that"}
+{"type":"text","data":" exact"}
+{"type":"text","data":" command"}
+{"type":"text","data":" now"}
+{"type":"text","data":"."}
+{"type":"available_commands","tools":["run_terminal_command","read_file","search_replace","list_dir","grep","kill_command_or_subagent","todo_write","get_command_or_subagent_output","scheduler_create","scheduler_delete","scheduler_list","monitor","search_tool","use_tool","update_goal","enter_plan_mode","exit_plan_mode","ask_user_question","image_gen","image_edit","image_to_video","reference_to_video","write"],"commands":["compact","always-approve","context","session-info","goal","loop","build-with-ai","code-review","create-skill","create-workflow","design","execute-plan","bundled:imagine","implement","pr-babysit","resume-claude","resume-codex","resume-cursor","review","skill-design-principles"]}
+{"type":"usage","usage":{"input_tokens":10909,"output_tokens":110,"cache_read_input_tokens":128,"cache_creation_input_tokens":0,"reasoning_tokens":61},"signature":"sig_REDACTED"}
+{"type":"tool_call","toolCallId":"call-093f11f5-226c-41ad-9441-f1c2c7ffc5b0-0","title":"run_terminal_command","kind":"execute","status":"pending","toolName":"run_terminal_command","rawInput":{"command":"sleep 30 && echo done-sleeping","description":"Sleep 30s then print done-sleeping","timeout":60000},"content":[],"locations":[]}
+{"type":"tool_call_update","toolCallId":"call-093f11f5-226c-41ad-9441-f1c2c7ffc5b0-0","status":null,"content":[{"type":"content","content":{"type":"text","text":"Sleep 30s then print done-sleeping"}}],"rawOutput":null,"locations":[]}
+{"type":"tool_call_update","toolCallId":"call-093f11f5-226c-41ad-9441-f1c2c7ffc5b0-0","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":""}}],"rawOutput":{"type":"Bash","output":[],"output_for_prompt":"","exit_code":0,"command":"sleep 30 && echo done-sleeping","truncated":false,"signal":null,"timed_out":false,"description":null,"current_dir":"/workspace","output_file":"","total_bytes":0},"locations":[]}

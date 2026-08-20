@@ -1,0 +1,44 @@
+{"type":"available_commands","tools":["run_terminal_command","read_file","search_replace","list_dir","grep","kill_command_or_subagent","todo_write","get_command_or_subagent_output","scheduler_create","scheduler_delete","scheduler_list","monitor","search_tool","use_tool","update_goal","enter_plan_mode","exit_plan_mode","ask_user_question","image_gen","image_edit","image_to_video","reference_to_video","write"],"commands":["compact","always-approve","context","session-info","goal","loop","build-with-ai","code-review","create-skill","create-workflow","design","execute-plan","bundled:imagine","implement","pr-babysit","resume-claude","resume-codex","resume-cursor","review","skill-design-principles"]}
+{"type":"available_commands","tools":["run_terminal_command","read_file","search_replace","list_dir","grep","kill_command_or_subagent","todo_write","get_command_or_subagent_output","scheduler_create","scheduler_delete","scheduler_list","monitor","search_tool","use_tool","update_goal","enter_plan_mode","exit_plan_mode","ask_user_question","image_gen","image_edit","image_to_video","reference_to_video","write"],"commands":["compact","always-approve","context","session-info","goal","loop","build-with-ai","code-review","create-skill","create-workflow","design","execute-plan","bundled:imagine","implement","pr-babysit","resume-claude","resume-codex","resume-cursor","review","skill-design-principles"]}
+{"type":"thought","data":"The"}
+{"type":"thought","data":" user"}
+{"type":"thought","data":" wants"}
+{"type":"thought","data":" me"}
+{"type":"thought","data":" to"}
+{"type":"thought","data":" say"}
+{"type":"thought","data":" hello"}
+{"type":"thought","data":" and"}
+{"type":"thought","data":" not"}
+{"type":"thought","data":" use"}
+{"type":"thought","data":" any"}
+{"type":"thought","data":" tools"}
+{"type":"thought","data":"."}
+{"type":"thought","data":" There's"}
+{"type":"thought","data":" also"}
+{"type":"thought","data":" a"}
+{"type":"thought","data":" human"}
+{"type":"thought","data":" rule"}
+{"type":"thought","data":" that"}
+{"type":"thought","data":" says"}
+{"type":"thought","data":" I"}
+{"type":"thought","data":" must"}
+{"type":"thought","data":" begin"}
+{"type":"thought","data":" my"}
+{"type":"thought","data":" reply"}
+{"type":"thought","data":" with"}
+{"type":"thought","data":" the"}
+{"type":"thought","data":" word"}
+{"type":"thought","data":" MARK"}
+{"type":"thought","data":"ER"}
+{"type":"thought","data":"-"}
+{"type":"thought","data":"77"}
+{"type":"thought","data":"."}
+{"type":"text","data":"MARKER"}
+{"type":"text","data":"-"}
+{"type":"text","data":"77"}
+{"type":"text","data":"\n"}
+{"type":"text","data":"Hello"}
+{"type":"text","data":"!"}
+{"type":"available_commands","tools":["run_terminal_command","read_file","search_replace","list_dir","grep","kill_command_or_subagent","todo_write","get_command_or_subagent_output","scheduler_create","scheduler_delete","scheduler_list","monitor","search_tool","use_tool","update_goal","enter_plan_mode","exit_plan_mode","ask_user_question","image_gen","image_edit","image_to_video","reference_to_video","write"],"commands":["compact","always-approve","context","session-info","goal","loop","build-with-ai","code-review","create-skill","create-workflow","design","execute-plan","bundled:imagine","implement","pr-babysit","resume-claude","resume-codex","resume-cursor","review","skill-design-principles"]}
+{"type":"usage","usage":{"input_tokens":10931,"output_tokens":39,"cache_read_input_tokens":128,"cache_creation_input_tokens":0,"reasoning_tokens":33},"signature":"sig_REDACTED"}
+{"type":"end","stopReason":"end_turn","sessionId":"127b2ee3-35ef-44bb-a6b9-601df9462a38","requestId":"req_REDACTED","usage":{"input_tokens":10931,"cache_read_input_tokens":128,"cache_creation_input_tokens":0,"output_tokens":39,"reasoning_tokens":33,"total_tokens":11098},"num_turns":1,"total_cost_usd":0.007525696,"total_cost_usd_ticks":75256960,"modelUsage":{"grok-4.5-build":{"inputTokens":10931,"outputTokens":39,"cacheReadInputTokens":128,"cacheCreationInputTokens":0,"modelCalls":1,"costUSD":0.007525696}}}

@@ -1,0 +1,57 @@
+{"type":"available_commands","tools":["run_terminal_command","read_file","search_replace","list_dir","grep","kill_command_or_subagent","todo_write","get_command_or_subagent_output","scheduler_create","scheduler_delete","scheduler_list","monitor","search_tool","use_tool","update_goal","enter_plan_mode","exit_plan_mode","ask_user_question","image_gen","image_edit","image_to_video","reference_to_video","write"],"commands":["compact","always-approve","context","session-info","goal","loop","build-with-ai","code-review","create-skill","create-workflow","design","execute-plan","bundled:imagine","implement","pr-babysit","resume-claude","resume-codex","resume-cursor","review","skill-design-principles"]}
+{"type":"available_commands","tools":["run_terminal_command","read_file","search_replace","list_dir","grep","kill_command_or_subagent","todo_write","get_command_or_subagent_output","scheduler_create","scheduler_delete","scheduler_list","monitor","search_tool","use_tool","update_goal","enter_plan_mode","exit_plan_mode","ask_user_question","image_gen","image_edit","image_to_video","reference_to_video","write"],"commands":["compact","always-approve","context","session-info","goal","loop","build-with-ai","code-review","create-skill","create-workflow","design","execute-plan","bundled:imagine","implement","pr-babysit","resume-claude","resume-codex","resume-cursor","review","skill-design-principles"]}
+{"type":"thought","data":"The"}
+{"type":"thought","data":" user"}
+{"type":"thought","data":" wants"}
+{"type":"thought","data":" me"}
+{"type":"thought","data":" to"}
+{"type":"thought","data":" change"}
+{"type":"thought","data":" \""}
+{"type":"thought","data":"hello"}
+{"type":"thought","data":"-"}
+{"type":"thought","data":"ctx"}
+{"type":"thought","data":"\""}
+{"type":"thought","data":" to"}
+{"type":"thought","data":" \""}
+{"type":"thought","data":"goodbye"}
+{"type":"thought","data":"-"}
+{"type":"thought","data":"ctx"}
+{"type":"thought","data":"\""}
+{"type":"thought","data":" in"}
+{"type":"thought","data":" probe"}
+{"type":"thought","data":".txt"}
+{"type":"thought","data":" using"}
+{"type":"thought","data":" the"}
+{"type":"thought","data":" search"}
+{"type":"thought","data":"_"}
+{"type":"thought","data":"replace"}
+{"type":"thought","data":" tool"}
+{"type":"thought","data":","}
+{"type":"thought","data":" then"}
+{"type":"thought","data":" reply"}
+{"type":"thought","data":" \""}
+{"type":"thought","data":"done"}
+{"type":"thought","data":"\"."}
+{"type":"available_commands","tools":["run_terminal_command","read_file","search_replace","list_dir","grep","kill_command_or_subagent","todo_write","get_command_or_subagent_output","scheduler_create","scheduler_delete","scheduler_list","monitor","search_tool","use_tool","update_goal","enter_plan_mode","exit_plan_mode","ask_user_question","image_gen","image_edit","image_to_video","reference_to_video","write"],"commands":["compact","always-approve","context","session-info","goal","loop","build-with-ai","code-review","create-skill","create-workflow","design","execute-plan","bundled:imagine","implement","pr-babysit","resume-claude","resume-codex","resume-cursor","review","skill-design-principles"]}
+{"type":"usage","usage":{"input_tokens":11047,"output_tokens":70,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"reasoning_tokens":32},"signature":"sig_REDACTED"}
+{"type":"tool_call","toolCallId":"call-d06e50f3-1c9e-46ad-a776-d2deec2b18ba-0","title":"search_replace","kind":"edit","status":"pending","toolName":"search_replace","rawInput":{"file_path":"/workspace/probe.txt","old_string":"hello-ctx","new_string":"goodbye-ctx"},"content":[],"locations":[]}
+{"type":"tool_call_update","toolCallId":"call-d06e50f3-1c9e-46ad-a776-d2deec2b18ba-0","status":null,"content":[{"type":"diff","path":"/workspace/probe.txt","oldText":"hello-ctx","newText":"goodbye-ctx","_meta":{"old_line":1,"new_line":1}}],"rawOutput":null,"locations":[{"path":"/workspace/probe.txt"}]}
+{"type":"tool_call_update","toolCallId":"call-d06e50f3-1c9e-46ad-a776-d2deec2b18ba-0","status":"completed","content":[{"type":"diff","path":"/workspace/probe.txt","oldText":"hello-ctx","newText":"goodbye-ctx","_meta":{"details":[{"old_string":"hello-ctx","old_line":1,"new_string":"goodbye-ctx","new_line":1,"context_before":"","context_after":"","line_prefix":""}]}}],"rawOutput":{"type":"SearchReplace","EditsApplied":{"old_string":"hello-ctx","new_string":"goodbye-ctx","tool_output_for_prompt":"The file /workspace/probe.txt has been updated successfully.","tool_output_for_prompt_concise":"The file /workspace/probe.txt has been updated.","absolute_path":"/workspace/probe.txt","edits":{"details":[{"old_string":"hello-ctx","old_line":1,"new_string":"goodbye-ctx","new_line":1,"context_before":"","context_after":"","line_prefix":""}]}}},"locations":[]}
+{"type":"thought","data":"The"}
+{"type":"thought","data":" change"}
+{"type":"thought","data":" was"}
+{"type":"thought","data":" successful"}
+{"type":"thought","data":"."}
+{"type":"thought","data":" I"}
+{"type":"thought","data":" should"}
+{"type":"thought","data":" reply"}
+{"type":"thought","data":" \""}
+{"type":"thought","data":"done"}
+{"type":"thought","data":"\""}
+{"type":"thought","data":" as"}
+{"type":"thought","data":" requested"}
+{"type":"thought","data":"."}
+{"type":"text","data":"done"}
+{"type":"available_commands","tools":["run_terminal_command","read_file","search_replace","list_dir","grep","kill_command_or_subagent","todo_write","get_command_or_subagent_output","scheduler_create","scheduler_delete","scheduler_list","monitor","search_tool","use_tool","update_goal","enter_plan_mode","exit_plan_mode","ask_user_question","image_gen","image_edit","image_to_video","reference_to_video","write"],"commands":["compact","always-approve","context","session-info","goal","loop","build-with-ai","code-review","create-skill","create-workflow","design","execute-plan","bundled:imagine","implement","pr-babysit","resume-claude","resume-codex","resume-cursor","review","skill-design-principles"]}
+{"type":"usage","usage":{"input_tokens":124,"output_tokens":15,"cache_read_input_tokens":11008,"cache_creation_input_tokens":0,"reasoning_tokens":14},"signature":"sig_REDACTED"}
+{"type":"end","stopReason":"end_turn","sessionId":"6059aac7-fd3a-42f1-9e37-4b0fe92add8b","requestId":"req_REDACTED","usage":{"input_tokens":11171,"cache_read_input_tokens":11008,"cache_creation_input_tokens":0,"output_tokens":85,"reasoning_tokens":46,"total_tokens":22264},"num_turns":2,"total_cost_usd":0.008892496,"total_cost_usd_ticks":88924960,"modelUsage":{"grok-4.5-build":{"inputTokens":11171,"outputTokens":85,"cacheReadInputTokens":11008,"cacheCreationInputTokens":0,"modelCalls":2,"costUSD":0.008892496}}}

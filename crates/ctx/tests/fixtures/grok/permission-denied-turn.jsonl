@@ -1,0 +1,30 @@
+{"type":"available_commands","tools":["run_terminal_command","read_file","search_replace","list_dir","grep","kill_command_or_subagent","todo_write","get_command_or_subagent_output","scheduler_create","scheduler_delete","scheduler_list","monitor","search_tool","use_tool","update_goal","enter_plan_mode","exit_plan_mode","ask_user_question","image_gen","image_edit","image_to_video","reference_to_video","write"],"commands":["compact","always-approve","context","session-info","goal","loop","build-with-ai","code-review","create-skill","create-workflow","design","execute-plan","bundled:imagine","implement","pr-babysit","resume-claude","resume-codex","resume-cursor","review","skill-design-principles"]}
+{"type":"available_commands","tools":["run_terminal_command","read_file","search_replace","list_dir","grep","kill_command_or_subagent","todo_write","get_command_or_subagent_output","scheduler_create","scheduler_delete","scheduler_list","monitor","search_tool","use_tool","update_goal","enter_plan_mode","exit_plan_mode","ask_user_question","image_gen","image_edit","image_to_video","reference_to_video","write"],"commands":["compact","always-approve","context","session-info","goal","loop","build-with-ai","code-review","create-skill","create-workflow","design","execute-plan","bundled:imagine","implement","pr-babysit","resume-claude","resume-codex","resume-cursor","review","skill-design-principles"]}
+{"type":"thought","data":"The"}
+{"type":"thought","data":" user"}
+{"type":"thought","data":" wants"}
+{"type":"thought","data":" me"}
+{"type":"thought","data":" to"}
+{"type":"thought","data":" run"}
+{"type":"thought","data":" exactly"}
+{"type":"thought","data":" the"}
+{"type":"thought","data":" shell"}
+{"type":"thought","data":" command"}
+{"type":"thought","data":" `"}
+{"type":"thought","data":"echo"}
+{"type":"thought","data":" perm"}
+{"type":"thought","data":"-"}
+{"type":"thought","data":"test"}
+{"type":"thought","data":"`"}
+{"type":"thought","data":" and"}
+{"type":"thought","data":" then"}
+{"type":"thought","data":" reply"}
+{"type":"thought","data":" \""}
+{"type":"thought","data":"done"}
+{"type":"thought","data":"\"."}
+{"type":"available_commands","tools":["run_terminal_command","read_file","search_replace","list_dir","grep","kill_command_or_subagent","todo_write","get_command_or_subagent_output","scheduler_create","scheduler_delete","scheduler_list","monitor","search_tool","use_tool","update_goal","enter_plan_mode","exit_plan_mode","ask_user_question","image_gen","image_edit","image_to_video","reference_to_video","write"],"commands":["compact","always-approve","context","session-info","goal","loop","build-with-ai","code-review","create-skill","create-workflow","design","execute-plan","bundled:imagine","implement","pr-babysit","resume-claude","resume-codex","resume-cursor","review","skill-design-principles"]}
+{"type":"usage","usage":{"input_tokens":10910,"output_tokens":51,"cache_read_input_tokens":128,"cache_creation_input_tokens":0,"reasoning_tokens":22},"signature":"sig_REDACTED"}
+{"type":"tool_call","toolCallId":"call-8ad7d16e-918f-4998-9e04-b55ce6185606-0","title":"run_terminal_command","kind":"execute","status":"pending","toolName":"run_terminal_command","rawInput":{"command":"echo perm-test","description":"Run exact echo perm-test command"},"content":[],"locations":[]}
+{"type":"tool_call_update","toolCallId":"call-8ad7d16e-918f-4998-9e04-b55ce6185606-0","status":null,"content":[{"type":"content","content":{"type":"text","text":"Run exact echo perm-test command"}}],"rawOutput":null,"locations":[]}
+{"type":"tool_call_update","toolCallId":"call-8ad7d16e-918f-4998-9e04-b55ce6185606-0","status":"failed","content":[{"type":"content","content":{"type":"text","text":"User cancelled the execution for tool `run_terminal_command`"}}],"rawOutput":null,"locations":[]}
+{"type":"end","stopReason":"cancelled","sessionId":"d6ed3bb5-f5ea-4d70-8e02-ef4948b5190d","requestId":"req_REDACTED","usage":{"input_tokens":10910,"cache_read_input_tokens":128,"cache_creation_input_tokens":0,"output_tokens":51,"reasoning_tokens":22,"total_tokens":11089},"num_turns":1,"total_cost_usd":0.007535896,"total_cost_usd_ticks":75358960,"modelUsage":{"grok-4.5-build":{"inputTokens":10910,"outputTokens":51,"cacheReadInputTokens":128,"cacheCreationInputTokens":0,"modelCalls":1,"costUSD":0.007535896}}}

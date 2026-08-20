@@ -1374,7 +1374,13 @@ fn a_max_turns_stop_completes_through_the_bare_marker() {
 
     // The stderr mirror surfaces as a log line and changes nothing.
     let mut parser = GrokParser::default();
-    let events = parser.feed_stderr_line("Error: max turns reached");
+    let mut events = Vec::new();
+    for line in std::fs::read_to_string(common_turn::fixture_path("grok", "max-turns.stderr"))
+        .unwrap()
+        .lines()
+    {
+        events.extend(parser.feed_stderr_line(line));
+    }
     let [Event::Log(log)] = events.as_slice() else {
         panic!("unexpected event shape: {events:?}");
     };
@@ -1500,6 +1506,23 @@ fn a_bad_model_fails_offline_with_the_engine_message() {
     assert_eq!(outcome.end, Some(TurnEnd::Failed));
     assert_eq!(outcome.usage, None);
     assert_eq!(outcome.engine_session, None, "no end line carries an id");
+
+    // The stderr mirror surfaces line by line as warn logs.
+    let mut parser = GrokParser::default();
+    let mut events = Vec::new();
+    for line in std::fs::read_to_string(common_turn::fixture_path("grok", "error-bad-model.stderr"))
+        .unwrap()
+        .lines()
+    {
+        events.extend(parser.feed_stderr_line(line));
+    }
+    assert!(
+        events.iter().all(|e| matches!(
+            e, Event::Log(log) if log.level == "warn" && log.message.starts_with("grok stderr: ")
+        )),
+        "{events:?}"
+    );
+    assert!(!Box::new(parser).finish().lost_session);
 }
 
 #[test]

@@ -1,0 +1,26 @@
+{"type":"available_commands","tools":["run_terminal_command","read_file","search_replace","list_dir","grep","kill_command_or_subagent","todo_write","get_command_or_subagent_output","scheduler_create","scheduler_delete","scheduler_list","monitor","search_tool","use_tool","update_goal","enter_plan_mode","exit_plan_mode","ask_user_question","image_gen","image_edit","image_to_video","reference_to_video","write"],"commands":["compact","always-approve","context","session-info","goal","loop"]}
+{"type":"available_commands","tools":["run_terminal_command","read_file","search_replace","list_dir","grep","kill_command_or_subagent","todo_write","get_command_or_subagent_output","scheduler_create","scheduler_delete","scheduler_list","monitor","search_tool","use_tool","update_goal","enter_plan_mode","exit_plan_mode","ask_user_question","image_gen","image_edit","image_to_video","reference_to_video","write"],"commands":["compact","always-approve","context","session-info","goal","loop"]}
+{"type":"thought","data":"The"}
+{"type":"thought","data":" user"}
+{"type":"thought","data":" wants"}
+{"type":"thought","data":" me"}
+{"type":"thought","data":" to"}
+{"type":"thought","data":" reply"}
+{"type":"thought","data":" with"}
+{"type":"thought","data":" exactly"}
+{"type":"thought","data":" the"}
+{"type":"thought","data":" word"}
+{"type":"thought","data":" \""}
+{"type":"thought","data":"ok"}
+{"type":"thought","data":"\""}
+{"type":"thought","data":" and"}
+{"type":"thought","data":" nothing"}
+{"type":"thought","data":" else"}
+{"type":"thought","data":"."}
+{"type":"thought","data":" No"}
+{"type":"thought","data":" tools"}
+{"type":"thought","data":"."}
+{"type":"text","data":"ok"}
+{"type":"available_commands","tools":["run_terminal_command","read_file","search_replace","list_dir","grep","kill_command_or_subagent","todo_write","get_command_or_subagent_output","scheduler_create","scheduler_delete","scheduler_list","monitor","search_tool","use_tool","update_goal","enter_plan_mode","exit_plan_mode","ask_user_question","image_gen","image_edit","image_to_video","reference_to_video","write"],"commands":["compact","always-approve","context","session-info","goal","loop"]}
+{"type":"usage","usage":{"input_tokens":9278,"output_tokens":21,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"reasoning_tokens":20},"signature":"sig_REDACTED"}
+{"type":"end","stopReason":"end_turn","sessionId":"d03fd187-880e-44c1-aad1-8e7a6856dcd9","requestId":"req_REDACTED","usage":{"input_tokens":9278,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":21,"reasoning_tokens":20,"total_tokens":9299},"num_turns":1,"total_cost_usd":0.018682,"total_cost_usd_ticks":186820000,"modelUsage":{"grok-4.5":{"inputTokens":9278,"outputTokens":21,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"modelCalls":1,"costUSD":0.018682}}}
