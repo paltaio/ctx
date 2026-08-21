@@ -482,7 +482,7 @@ pub(crate) async fn with_live_session(
     .await;
     let destroyed = live.driver.destroy(&live.sandbox).await;
     live.proxy.shutdown();
-    preserve_rotated_credentials(engine, live);
+    preserve_rotated_credentials(engine, live.state, &live.profile_dir);
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
     }
@@ -495,16 +495,20 @@ pub(crate) async fn with_live_session(
 /// source's refresh token, so the freshest copy must not die with the
 /// session's temp state dir. When the copy-back fails, the state dir
 /// is kept so the rotated file survives for manual recovery.
-fn preserve_rotated_credentials(engine: &LiveEngine, live: LiveSession) {
+pub(crate) fn preserve_rotated_credentials(
+    engine: &LiveEngine,
+    state: tempfile::TempDir,
+    profile_dir: &Path,
+) {
     let LiveLogin::File(login) = &engine.login else {
         return;
     };
-    if let Err(e) = write_back_credential_file(login, &live.profile_dir) {
-        let _ = live.state.keep();
+    if let Err(e) = write_back_credential_file(login, profile_dir) {
+        let _ = state.keep();
         eprintln!(
             "credential write-back onto {} failed: {e}; the rotated file is kept at {}",
             login.path_var,
-            live.profile_dir.join(login.file).display()
+            profile_dir.join(login.file).display()
         );
     }
 }

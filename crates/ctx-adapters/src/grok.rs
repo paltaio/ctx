@@ -19,11 +19,14 @@
 //!
 //! Watched turns run the ACP drive instead: `grok agent stdio`,
 //! spawned per turn and driven inside the parser (see
-//! [`GrokAcpParser`]), with the native subagent tool left enabled. A
-//! watched turn whose composed prompt exceeds the inline boundary, or
-//! whose prompt carries an engine-switch carry replay, demotes to the
-//! exec path ([`effective_watched`], the one predicate every watched
-//! seam branches on).
+//! [`GrokAcpParser`]), with the native subagent tool left enabled. The
+//! agent subcommand rejects `--rules` and `--disable-web-search`, so a
+//! watched turn's rules value rides `session/new._meta.rules` and its
+//! toolset keeps `web_search`. A watched turn whose composed prompt
+//! exceeds the inline boundary, whose prompt carries an engine-switch
+//! carry replay, or whose resume composes a rules value the drive
+//! cannot re-bind, demotes to the exec path ([`effective_watched`],
+//! the one predicate every watched seam branches on).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -176,6 +179,38 @@ const STEER_ID_BASE: u64 = 100;
 /// `_x.ai/interject` requests carrying injected text ride
 /// `INJECT_ID_BASE + n`; their acks carry no bookkeeping.
 const INJECT_ID_BASE: u64 = 1_000_000;
+
+/// The client-facing toolset of a fresh `grok agent stdio` session
+/// under the drive's env, which leaves `GROK_SUBAGENTS` unset. The
+/// drive checks `available_commands_update._meta.tools` against it,
+/// log-only.
+const WATCHED_TOOLSET: [&str; 25] = [
+    "run_terminal_command",
+    "read_file",
+    "search_replace",
+    "list_dir",
+    "grep",
+    "kill_command_or_subagent",
+    "todo_write",
+    "get_command_or_subagent_output",
+    "spawn_subagent",
+    "scheduler_create",
+    "scheduler_delete",
+    "scheduler_list",
+    "monitor",
+    "search_tool",
+    "use_tool",
+    "update_goal",
+    "enter_plan_mode",
+    "exit_plan_mode",
+    "ask_user_question",
+    "web_search",
+    "image_gen",
+    "image_edit",
+    "image_to_video",
+    "reference_to_video",
+    "write",
+];
 
 /// The context window of every catalog model, in tokens. Model strings
 /// are engine-validated against the embedded catalog - a bad `-m`
@@ -461,46 +496,34 @@ fn composed_prompt(t: &TurnSpec) -> &str {
 /// The one predicate every watched seam branches on: a turn runs the
 /// ACP drive only when it is watched, carries no engine-switch carry
 /// replay (the carry contract binds to the byte-exact exec channel),
-/// and its composed text block fits the inline boundary. A demoted
+/// its composed text block fits the inline boundary, and it is not a
+/// resume composing a rules value. Rules bind at `session/new` alone -
+/// `session/load` accepts a `_meta.rules` value and silently ignores
+/// it - so a resume composing a nonempty rules value runs the exec
+/// path, where `--rules` re-delivers on every exec. A demoted
 /// turn is an ordinary exec turn, prompt file, exec env, and exec
 /// parser included.
 fn effective_watched(t: &TurnSpec) -> bool {
-    t.watched && !t.carry && composed_prompt(t).len() <= ACP_PROMPT_MAX_BYTES
+    t.watched
+        && !t.carry
+        && composed_prompt(t).len() <= ACP_PROMPT_MAX_BYTES
+        && (t.engine_session.is_none() || rules_value(t).is_none())
 }
 
 /// The watched-turn exec: `grok agent stdio` with the pins on the
-/// agent flags, the `initialize` and session requests pipelined on
-/// stdin, and stdin held open for the drive. The model and effort ride
-/// the argv as the one authoritative channel; `session/new._meta` never
-/// carries them. The process does not exit at turn end on its own; the
-/// turn task shuts it down by closing stdin once the parser reports
-/// the turn over.
+/// agent flags, the `initialize` request on stdin, and stdin held open
+/// for the drive, which sends the session request once the
+/// `initialize` response lands ([`session_request`]). The model and
+/// effort ride the argv as the one authoritative channel;
+/// `session/new._meta` never carries them. The process does not exit
+/// at turn end on its own; the turn task shuts it down by closing
+/// stdin once the parser reports the turn over.
 fn agent_command(t: &TurnSpec) -> ExecSpec {
     let init = frame(
         Some(INIT_ID),
         "initialize",
         Some(json!({"protocolVersion": 1, "clientCapabilities": {}})),
     );
-    let session = match t.engine_session.as_deref() {
-        Some(session) => frame(
-            Some(SESSION_REQ_ID),
-            "session/load",
-            Some(json!({
-                "sessionId": session,
-                "cwd": "/workspace",
-                "mcpServers": [],
-            })),
-        ),
-        None => frame(
-            Some(SESSION_REQ_ID),
-            "session/new",
-            Some(json!({
-                "cwd": "/workspace",
-                "mcpServers": [],
-                "_meta": {"yoloMode": true},
-            })),
-        ),
-    };
     let mut argv = vec![
         BIN.to_owned(),
         "agent".to_owned(),
@@ -512,24 +535,57 @@ fn agent_command(t: &TurnSpec) -> ExecSpec {
         argv.push("--effort".to_owned());
         argv.push(effort.clone());
     }
-    if let Some(rules) = rules_value(t) {
-        argv.push("--rules".to_owned());
-        argv.push(rules);
-    }
-    argv.push("--disable-web-search".to_owned());
     argv.push("stdio".to_owned());
     ExecSpec::Sandbox {
         argv,
         env: grok_agent_env(),
         cwd: Some("/workspace".to_owned()),
-        stdin: Some(format!("{init}\n{session}\n")),
+        stdin: Some(format!("{init}\n")),
         interactive: true,
         tty: false,
     }
 }
 
-/// The `--rules` value: the definition's per-agent extra appends after
-/// the session's own prologue, which the flag already carries.
+/// The turn's session request: `session/load` on the stored id, else
+/// `session/new` whose `_meta` carries exactly the keys the engine
+/// binds - `yoloMode`, and `rules` with the same composed value the
+/// exec path passes to `--rules`, omitted when there is none. The
+/// drive writes it only after the `initialize` response: under the
+/// API-key kind the engine binds its auth method while answering
+/// `initialize`, and a session request it reads before that response
+/// is refused as unauthenticated.
+fn session_request(t: &TurnSpec) -> String {
+    if let Some(session) = t.engine_session.as_deref() {
+        return frame(
+            Some(SESSION_REQ_ID),
+            "session/load",
+            Some(json!({
+                "sessionId": session,
+                "cwd": "/workspace",
+                "mcpServers": [],
+            })),
+        );
+    }
+    let mut meta = Map::new();
+    meta.insert("yoloMode".to_owned(), Value::Bool(true));
+    if let Some(rules) = rules_value(t) {
+        meta.insert("rules".to_owned(), Value::String(rules));
+    }
+    frame(
+        Some(SESSION_REQ_ID),
+        "session/new",
+        Some(json!({
+            "cwd": "/workspace",
+            "mcpServers": [],
+            "_meta": meta,
+        })),
+    )
+}
+
+/// The composed rules value, byte-identical on its two channels - the
+/// exec `--rules` flag and the drive's `session/new._meta.rules`: the
+/// definition's per-agent extra appends after the session's own
+/// prologue.
 fn rules_value(t: &TurnSpec) -> Option<String> {
     match (&t.prologue, &t.system_prompt_extra) {
         (Some(prologue), Some(extra)) => Some(format!("{prologue}\n\n{extra}")),
@@ -1285,8 +1341,9 @@ impl GrokParser {
 /// The `grok agent stdio` drive for one watched turn: a stateful
 /// JSON-RPC client writing frames through `take_stdin`.
 ///
-/// The exec pipelines `initialize` and the session request on stdin.
-/// This parser answers the session response with `session/prompt`
+/// The exec writes `initialize` on stdin; this parser answers its
+/// response with the session request ([`session_request`]) and the
+/// session response with `session/prompt`
 /// carrying the composed text block; a resume pins the turn's model
 /// through `session/set_model` first, because a loaded session's
 /// stored model beats the `-m` flag. The turn settles solely on the
@@ -1392,6 +1449,8 @@ pub struct GrokAcpParser {
     model: String,
     /// The turn's effort pin, checked against `model_changed`.
     effort: Option<String>,
+    /// The session request, held until the `initialize` response.
+    session_request: Option<String>,
     /// Frames awaiting a stdin write, drained via `take_stdin`.
     pending_stdin: Vec<String>,
     /// The turn's streamed delta runs.
@@ -1463,6 +1522,7 @@ impl GrokAcpParser {
             prompt: composed_prompt(t).to_owned(),
             model: t.model.clone(),
             effort: t.effort.clone(),
+            session_request: Some(session_request(t)),
             pending_stdin: Vec::new(),
             runs: DeltaRuns::default(),
             occupancy: None,
@@ -1598,7 +1658,10 @@ impl GrokAcpParser {
             };
         }
         match id {
-            INIT_ID => Vec::new(),
+            INIT_ID => {
+                self.pending_stdin.extend(self.session_request.take());
+                Vec::new()
+            }
             SESSION_REQ_ID => {
                 // The loaded session's stored model beats the `-m`
                 // flag, so a resume pins the turn's model before the
@@ -2041,10 +2104,12 @@ impl GrokAcpParser {
                 Vec::new()
             }
             Some("retry_state") => self.on_retry_state(update),
-            // A constant tool and command inventory, no per-turn
-            // information.
+            // The session's toolset inventory: `_meta.tools` is checked
+            // against the watched baseline, log-only, before the frame's
+            // standing drop to log.
             Some("available_commands_update") => {
                 let mut events = self.flush();
+                events.extend(toolset_check(update));
                 let count = update
                     .get("availableCommands")
                     .and_then(Value::as_array)
@@ -2448,6 +2513,47 @@ fn answer_channel(answer: Option<&Value>) -> String {
         parts.push(other);
     }
     parts.join(", ")
+}
+
+/// Checks an `available_commands_update`'s `_meta.tools` inventory
+/// against [`WATCHED_TOOLSET`]: a divergence surfaces as one `log`
+/// warning naming the delta, and never classifies, fails, or delays a
+/// turn. An update without the inventory checks nothing.
+fn toolset_check(update: &Map<String, Value>) -> Option<Event> {
+    let tools: Vec<&str> = update
+        .get("_meta")
+        .and_then(|m| m.get("tools"))
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let missing: Vec<&str> = WATCHED_TOOLSET
+        .iter()
+        .copied()
+        .filter(|name| !tools.contains(name))
+        .collect();
+    let unexpected: Vec<&str> = tools
+        .iter()
+        .copied()
+        .filter(|name| !WATCHED_TOOLSET.contains(name))
+        .collect();
+    if missing.is_empty() && unexpected.is_empty() {
+        return None;
+    }
+    let mut delta = Vec::new();
+    if !missing.is_empty() {
+        delta.push(format!("missing {missing:?}"));
+    }
+    if !unexpected.is_empty() {
+        delta.push(format!("unexpected {unexpected:?}"));
+    }
+    Some(Event::Log(Log {
+        level: "warn".to_owned(),
+        message: format!(
+            "grok watched toolset diverges from the baseline: {}",
+            delta.join("; ")
+        ),
+    }))
 }
 
 /// Whether a frame is `session/load` replay traffic

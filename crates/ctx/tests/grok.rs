@@ -1711,10 +1711,14 @@ fn watched_spec(engine_session: Option<&str>) -> TurnSpec {
     }
 }
 
-/// Drives a fresh ACP parser through the pipelined handshake responses
-/// up to the queued `session/prompt`.
+/// Drives a fresh ACP parser through the handshake responses up to
+/// the queued `session/prompt`.
 fn started_acp_drive() -> GrokAcpParser {
     let mut parser = GrokAcpParser::new(&watched_spec(None));
+    assert!(
+        parser.take_stdin().is_empty(),
+        "nothing queues before the initialize response"
+    );
     assert!(
         parser
             .feed_line(
@@ -1722,10 +1726,15 @@ fn started_acp_drive() -> GrokAcpParser {
             )
             .is_empty()
     );
-    assert!(
-        parser.take_stdin().is_empty(),
-        "the session request rides the pipelined exec stdin"
+    let frames = parser.take_stdin();
+    assert_eq!(
+        frames.len(),
+        1,
+        "the initialize response triggers the session request"
     );
+    let new: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(new["method"], "session/new");
+    assert_eq!(new["id"], 2);
     assert!(
         parser
             .feed_line(
@@ -1751,7 +1760,7 @@ fn started_acp_drive() -> GrokAcpParser {
 }
 
 #[test]
-fn a_watched_first_turn_execs_the_agent_drive_with_the_handshake_pipelined() {
+fn a_watched_first_turn_execs_the_agent_drive_with_initialize_on_stdin() {
     let exec = GrokEngine::new().turn_command(&watched_spec(None));
     let ctx::engine::ExecSpec::Sandbox {
         argv,
@@ -1771,7 +1780,6 @@ fn a_watched_first_turn_execs_the_agent_drive_with_the_handshake_pipelined() {
             "--always-approve",
             "-m",
             MODEL,
-            "--disable-web-search",
             "stdio",
         ]
         .map(str::to_owned)
@@ -1783,15 +1791,38 @@ fn a_watched_first_turn_execs_the_agent_drive_with_the_handshake_pipelined() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(frames.len(), 2);
+    assert_eq!(
+        frames.len(),
+        1,
+        "only initialize rides the exec stdin; the session request \
+         waits for its response"
+    );
     assert_eq!(frames[0]["method"], "initialize");
     assert_eq!(frames[0]["id"], 1);
     assert_eq!(frames[0]["params"]["protocolVersion"], 1);
-    assert_eq!(frames[1]["method"], "session/new");
-    assert_eq!(frames[1]["id"], 2);
-    assert_eq!(frames[1]["params"]["cwd"], "/workspace");
-    assert_eq!(frames[1]["params"]["mcpServers"], serde_json::json!([]));
-    assert_eq!(frames[1]["params"]["_meta"]["yoloMode"], true);
+}
+
+#[test]
+fn the_session_request_waits_for_the_initialize_response() {
+    let mut parser = GrokAcpParser::new(&watched_spec(None));
+    assert!(parser.take_stdin().is_empty());
+    assert!(
+        parser
+            .feed_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#)
+            .is_empty()
+    );
+    let frames = parser.take_stdin();
+    assert_eq!(frames.len(), 1);
+    let new: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(new["method"], "session/new");
+    assert_eq!(new["id"], 2);
+    assert_eq!(new["params"]["cwd"], "/workspace");
+    assert_eq!(new["params"]["mcpServers"], serde_json::json!([]));
+    assert_eq!(
+        new["params"]["_meta"],
+        serde_json::json!({"yoloMode": true}),
+        "a rules-less turn sends exactly the yolo key"
+    );
 }
 
 #[test]
@@ -1813,9 +1844,6 @@ fn the_watched_argv_orders_agent_flags_before_the_mode() {
             MODEL,
             "--effort",
             "high",
-            "--rules",
-            "RULES\n\nEXTRA",
-            "--disable-web-search",
             "stdio",
         ]
         .map(str::to_owned)
@@ -1823,11 +1851,50 @@ fn the_watched_argv_orders_agent_flags_before_the_mode() {
 }
 
 #[test]
-fn a_watched_resume_pipelines_session_load() {
-    let stdin = sandbox_exec(GrokEngine::new().turn_command(&watched_spec(Some("s-9"))))
-        .stdin
-        .unwrap();
-    let load: serde_json::Value = serde_json::from_str(stdin.lines().nth(1).unwrap()).unwrap();
+fn the_session_new_meta_rules_matches_the_exec_composition() {
+    // The drive's rules channel carries byte-for-byte what the exec
+    // path passes to --rules: prologue with the per-agent extra
+    // appended, one string.
+    let engine = GrokEngine::new();
+    let watched = TurnSpec {
+        prologue: Some("harness instructions".to_owned()),
+        system_prompt_extra: Some("PER-AGENT EXTRA".to_owned()),
+        ..watched_spec(None)
+    };
+    let exec = TurnSpec {
+        watched: false,
+        ..watched.clone()
+    };
+    let exec_argv = sandbox_exec(engine.turn_command(&exec)).argv;
+    let exec_rules = flag_value(&exec_argv, "--rules").unwrap().to_owned();
+
+    let mut parser = GrokAcpParser::new(&watched);
+    let _ = parser.feed_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+    let frames = parser.take_stdin();
+    let new: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(new["method"], "session/new");
+    assert_eq!(
+        new["params"]["_meta"],
+        serde_json::json!({"yoloMode": true, "rules": exec_rules}),
+        "_meta carries exactly the yolo key and the exec-composed rules"
+    );
+    let argv = sandbox_exec(engine.turn_command(&watched)).argv;
+    assert!(
+        !argv
+            .iter()
+            .any(|a| a == "--rules" || a == "--disable-web-search"),
+        "the agent subcommand takes neither exec hardening flag: {argv:?}"
+    );
+}
+
+#[test]
+fn a_watched_resume_sends_session_load_after_the_initialize_response() {
+    let mut parser = GrokAcpParser::new(&watched_spec(Some("s-9")));
+    assert!(parser.take_stdin().is_empty());
+    let _ = parser.feed_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+    let frames = parser.take_stdin();
+    assert_eq!(frames.len(), 1);
+    let load: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
     assert_eq!(load["method"], "session/load");
     assert_eq!(load["id"], 2);
     assert_eq!(load["params"]["sessionId"], "s-9");
@@ -1919,6 +1986,48 @@ fn the_effective_watched_predicate_measures_the_composed_block() {
 
     // An unwatched turn is the exec path.
     assert!(!drive_mode(&spec(None)));
+}
+
+#[test]
+fn a_watched_resume_composing_rules_demotes_to_the_exec_path() {
+    // Rules bind at session/new alone; session/load cannot re-bind
+    // them. A resume composing a rules value runs the exec path, where
+    // --rules re-delivers the current value on every exec.
+    let engine = GrokEngine::new();
+    let stored = "8f2c1b8e-6d0f-4a4e-9b1c-2f3a4b5c6d7e";
+    let resume = TurnSpec {
+        prologue: Some("harness instructions".to_owned()),
+        ..watched_spec(Some(stored))
+    };
+    let TurnExec { argv, .. } = sandbox_exec(engine.turn_command(&resume));
+    assert_ne!(argv[1], "agent", "the drifted resume runs the exec path");
+    assert_eq!(flag_value(&argv, "--rules"), Some("harness instructions"));
+    assert_eq!(flag_value(&argv, "-r"), Some(stored));
+    assert_eq!(
+        engine.turn_files(&resume).len(),
+        1,
+        "the demoted resume writes its prompt file"
+    );
+
+    // The per-agent extra alone drifts the same way.
+    let extra = TurnSpec {
+        system_prompt_extra: Some("PER-AGENT EXTRA".to_owned()),
+        ..watched_spec(Some(stored))
+    };
+    let TurnExec { argv, .. } = sandbox_exec(engine.turn_command(&extra));
+    assert_ne!(argv[1], "agent");
+    assert_eq!(flag_value(&argv, "--rules"), Some("PER-AGENT EXTRA"));
+
+    // A fresh turn binds its rules at session/new and stays watched.
+    let fresh = TurnSpec {
+        prologue: Some("harness instructions".to_owned()),
+        ..watched_spec(None)
+    };
+    assert_eq!(sandbox_exec(engine.turn_command(&fresh)).argv[1], "agent");
+
+    // A resume composing no rules has nothing to re-bind.
+    let bare = watched_spec(Some(stored));
+    assert_eq!(sandbox_exec(engine.turn_command(&bare)).argv[1], "agent");
 }
 
 #[test]
@@ -2015,6 +2124,9 @@ fn a_resumed_drive_pins_the_model_after_the_load() {
             .feed_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#)
             .is_empty()
     );
+    let frames = parser.take_stdin();
+    assert_eq!(frames.len(), 1);
+    assert!(frames[0].contains("\"session/load\""));
     assert!(
         parser
             .feed_line(
@@ -2106,6 +2218,7 @@ fn a_fresh_session_error_result_fails_without_the_lost_flag() {
 fn a_set_model_error_result_fails_the_turn() {
     let mut parser = GrokAcpParser::new(&watched_spec(Some("s-9")));
     let _ = parser.feed_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+    let _ = parser.take_stdin();
     let _ = parser.feed_line(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#);
     let frames = parser.take_stdin();
     assert!(frames[0].contains("\"session/set_model\""));
@@ -2676,6 +2789,13 @@ fn an_acp_load_replay_stays_untyped_and_the_follow_up_settles() {
     assert!(
         run.stdin
             .first()
+            .is_some_and(|f| f.contains("\"session/load\"")),
+        "the initialize response triggers the load: {:?}",
+        run.stdin
+    );
+    assert!(
+        run.stdin
+            .get(1)
             .is_some_and(|f| f.contains("\"session/set_model\"")),
         "the load response pins the turn's model: {:?}",
         run.stdin
@@ -2715,7 +2835,7 @@ fn an_exec_minted_session_loads_over_acp_with_the_replay_untyped() {
 
     assert!(
         run.stdin
-            .first()
+            .get(1)
             .is_some_and(|f| f.contains("\"session/set_model\"")),
         "the load response pins the turn's model: {:?}",
         run.stdin
@@ -3411,6 +3531,95 @@ fn the_handshake_capture_binds_the_session_and_maps_nothing_typed() {
     assert_eq!(run.outcome.end, None, "no turn ran");
 }
 
+/// The watched baseline toolset: the default `grok-build-plan` list
+/// with `spawn_subagent`, present because the drive's env leaves
+/// `GROK_SUBAGENTS` unset.
+const WATCHED_TOOLSET: [&str; 25] = [
+    "run_terminal_command",
+    "read_file",
+    "search_replace",
+    "list_dir",
+    "grep",
+    "kill_command_or_subagent",
+    "todo_write",
+    "get_command_or_subagent_output",
+    "spawn_subagent",
+    "scheduler_create",
+    "scheduler_delete",
+    "scheduler_list",
+    "monitor",
+    "search_tool",
+    "use_tool",
+    "update_goal",
+    "enter_plan_mode",
+    "exit_plan_mode",
+    "ask_user_question",
+    "web_search",
+    "image_gen",
+    "image_edit",
+    "image_to_video",
+    "reference_to_video",
+    "write",
+];
+
+/// One `available_commands_update` frame carrying the given tool
+/// inventory in `_meta.tools`.
+fn commands_update_line(tools: &[&str]) -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s-1",
+            "update": {
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [],
+                "_meta": {"tools": tools},
+            },
+        },
+    })
+    .to_string()
+}
+
+#[test]
+fn the_baseline_toolset_inventory_stays_silent() {
+    let mut parser = started_acp_drive();
+    let events = parser.feed_line(&commands_update_line(&WATCHED_TOOLSET));
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("expected the standing inventory log alone, got {events:?}");
+    };
+    assert_eq!(log.level, "info");
+    assert!(
+        log.message.starts_with("grok available_commands_update:"),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn a_divergent_toolset_inventory_warns_naming_the_delta() {
+    let mut parser = started_acp_drive();
+    let mut tools: Vec<&str> = WATCHED_TOOLSET
+        .iter()
+        .copied()
+        .filter(|name| *name != "web_search")
+        .collect();
+    tools.push("chartreuse");
+    let events = parser.feed_line(&commands_update_line(&tools));
+    let [Event::Log(warn), Event::Log(info)] = events.as_slice() else {
+        panic!("expected the delta warning and the standing log, got {events:?}");
+    };
+    assert_eq!(warn.level, "warn");
+    assert!(
+        warn.message.contains("web_search") && warn.message.contains("chartreuse"),
+        "the warning names the delta: {}",
+        warn.message
+    );
+    assert_eq!(info.level, "info");
+    // Log-only: the divergence never classifies or ends the turn.
+    assert!(!parser.turn_over());
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, None);
+}
+
 #[test]
 fn the_flag_bound_handshake_never_re_pins_a_fresh_session() {
     // The model and effort ride the agent flags alone: session/new
@@ -3638,6 +3847,7 @@ fn a_steer_before_the_prompt_send_falls_back_to_the_queue() {
     assert!(!parser.steer_text("early"));
     assert!(!parser.steer(1, "early"));
     let _ = parser.feed_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+    let _ = parser.take_stdin();
     assert!(!parser.steer_text("still early"), "no prompt sent yet");
     let _ = parser.feed_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-1"}}"#);
     assert!(parser.steer_text("now"), "the prompt send opens the gate");
@@ -4134,9 +4344,13 @@ fn a_model_switch_capture_pins_set_model_and_settles_on_the_new_model() {
         false,
     );
 
-    let [set_model, prompt] = run.stdin.as_slice() else {
-        panic!("expected set_model then the prompt, got {:?}", run.stdin);
+    let [load, set_model, prompt] = run.stdin.as_slice() else {
+        panic!(
+            "expected the load, set_model, then the prompt, got {:?}",
+            run.stdin
+        );
     };
+    assert!(load.contains("\"session/load\""));
     let set_model: serde_json::Value = serde_json::from_str(set_model).unwrap();
     assert_eq!(set_model["method"], "session/set_model");
     assert_eq!(set_model["params"]["sessionId"], stored);

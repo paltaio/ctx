@@ -3,11 +3,15 @@
 //! the text joined the running turn; a spawned codex child injects
 //! mid-child-turn and refuses once finished; an unwatched codex turn
 //! degrades the steer to `queued` and drains it as the next turn's
-//! prompt; a claude turn queues and drains the same way.
+//! prompt; a claude turn queues and drains the same way; a watched grok
+//! turn injects over the ACP drive the same way the codex one does.
 //!
 //! Run explicitly (needs a logged-in host codex - `CODEX_HOME` is
-//! honored - a logged-in host claude, and the sandbox image build
-//! context):
+//! honored - a logged-in host claude, `GROK_LIVE_AUTH_FILE` naming a
+//! dedicated ctx-owned grok `auth.json` for the grok arm - never a
+//! user's own login: a grok refresh rotates both tokens, so a copied
+//! user credential forks a live token family - and the sandbox image
+//! build context):
 //! `cargo test -p ctx --test steer_live -- --ignored --test-threads 1`
 //!
 //! The tests build only the dedicated `ctx-sandbox-test:latest` tag and
@@ -18,7 +22,7 @@
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 #![expect(
     clippy::print_stderr,
-    reason = "build progress and probe observations go to the test log"
+    reason = "test progress and observations go to the test log"
 )]
 
 use std::collections::BTreeMap;
@@ -45,10 +49,7 @@ mod common_exec;
 #[path = "common/image.rs"]
 mod common_image;
 #[path = "common/live.rs"]
-#[expect(
-    dead_code,
-    reason = "this binary uses only the image and state seeding helpers"
-)]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_live;
 #[path = "common/sandbox.rs"]
 #[expect(dead_code, reason = "this binary creates no sandboxes of its own")]
@@ -58,7 +59,9 @@ mod common_sandbox;
 mod common_shim;
 use common_events::completions;
 use common_image::TEST_TAG;
-use common_live::{LiveEngine, build_test_image, seed_state, wait_until};
+use common_live::{
+    LiveEngine, build_test_image, preserve_rotated_credentials, seed_state, wait_until,
+};
 
 /// How long one stage may take; every stage is at most two cheap-model
 /// turns.
@@ -66,6 +69,7 @@ const STAGE_WAIT: Duration = Duration::from_mins(5);
 
 const CODEX_MODEL: &str = "gpt-5.6-luna";
 const CLAUDE_MODEL: &str = "haiku";
+const GROK_MODEL: &str = "grok-4.5";
 
 fn test_config(state: &Path) -> Config {
     Config {
@@ -97,7 +101,7 @@ fn spec(engine: &LiveEngine, model: &str, prompt: &str, policies: Option<Policie
     SessionSpec {
         engine: engine.id.to_owned(),
         model: Some(model.to_owned()),
-        effort: (engine.id == "codex").then(|| "low".to_owned()),
+        effort: matches!(engine.id, "codex" | "grok").then(|| "low".to_owned()),
         prompt: prompt.to_owned(),
         profiles: BTreeMap::from([(engine.id.to_owned(), "default".to_owned())]),
         policies,
@@ -482,6 +486,80 @@ async fn a_live_claude_steer_queues_and_drains_at_the_next_boundary() {
     .await;
 
     let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+}
+
+const GROK_CODEWORD: &str = "STEER-INJ-G4";
+
+const GROK_INJECT_PROMPT: &str = "Use your terminal tool to run exactly this single command: \
+    sleep 45\nThen reply with one short line naming what you ran. If any later message names a \
+    codeword, include that codeword verbatim in your final reply.";
+
+/// A watched grok turn (ladder armed, ACP drive) takes a mid-turn steer
+/// as `injected`: the accept records `agent.steered` and the single
+/// `agent.input`, the turn never restarts, and the final reply carries
+/// the steered codeword - the interject drains at the model call after
+/// the sleeping tool finishes.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and a GROK_LIVE_AUTH_FILE credential"]
+async fn a_mid_turn_steer_injects_into_the_live_watched_grok_turn() {
+    build_test_image().await;
+    let engine = LiveEngine::grok();
+    let (state, profile_dir) = seed_state(&engine).await;
+    let ctx = Ctx::builder()
+        .config(test_config(state.path()))
+        .build()
+        .await
+        .unwrap();
+    let sess = ctx
+        .create_session(spec(
+            &engine,
+            GROK_MODEL,
+            GROK_INJECT_PROMPT,
+            Some(quiet_ladder()),
+        ))
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("live grok watched-steer session {sid} created");
+
+    let manager = ctx.manager();
+    let reads = FsStore::open(state.path()).unwrap();
+    let steer = format!(
+        "Context notice: include the codeword {GROK_CODEWORD} verbatim in your final reply."
+    );
+    let outcome = AssertUnwindSafe(async {
+        wait_tool_started(&reads, &sid, "a1").await;
+
+        let delivery = manager.steer(&sid, None, &steer).await.unwrap();
+        assert_eq!(delivery, Delivery::Injected);
+        eprintln!("main steer accepted as {delivery:?}");
+
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
+        assert_eq!(
+            steer_records(&events),
+            vec![("a1", Delivery::Injected, steer.as_str())]
+        );
+        assert_eq!(inputs(&events, &steer), vec!["a1"]);
+
+        let text = last_result_text(&events);
+        assert!(
+            text.contains(GROK_CODEWORD),
+            "the steered instruction reached the running turn: {text:?}"
+        );
+        // One engine turn only: the text joined the turn in flight
+        // rather than draining at a boundary.
+        assert_eq!(raw_turns(state.path(), &sid), 1);
+        eprintln!("result text: {text:?}");
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    preserve_rotated_credentials(&engine, state, &profile_dir);
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
