@@ -39,10 +39,10 @@ use ctx_engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport,
     LOGIN_CREDENTIAL_POLL, LOGIN_EXIT_GRACE, LOGIN_SILENCE_TIMEOUT, LoginCtx, LoginEnv, LoginFlow,
     LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo, Profile, ProfileAuth, RateLimitSignal,
-    Sandbox, SessionFile, SilenceDeadline, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage,
-    UsageInfo, credentials_fresh, credentials_mtime, degraded, failed, nonempty, oauth_status,
-    proxy_env, read_credentials_json, remove_credentials_file, run_login_scaffold, unsupported,
-    uuid_v4,
+    Sandbox, SessionFile, SilenceDeadline, SteerAdvert, SteerClass, TurnEnd, TurnOutcome,
+    TurnParser, TurnSpec, TurnUsage, UsageInfo, credentials_fresh, credentials_mtime, degraded,
+    failed, nonempty, oauth_status, proxy_env, read_credentials_json, remove_credentials_file,
+    run_login_scaffold, unsupported, uuid_v4,
 };
 use ctx_sandbox::{ExecHandle, SandboxError, SandboxId};
 use ctx_wire::kits::ResolvedKit;
@@ -168,6 +168,14 @@ const SESSION_REQ_ID: u64 = 2;
 const SET_MODEL_REQ_ID: u64 = 3;
 const PROMPT_REQ_ID: u64 = 4;
 
+/// `_x.ai/interject` requests carrying a ladder step ride
+/// `STEER_ID_BASE + step`, so an ack maps back to the step it queued.
+const STEER_ID_BASE: u64 = 100;
+
+/// `_x.ai/interject` requests carrying injected text ride
+/// `INJECT_ID_BASE + n`; their acks carry no bookkeeping.
+const INJECT_ID_BASE: u64 = 1_000_000;
+
 /// The context window of every catalog model, in tokens. Model strings
 /// are engine-validated against the embedded catalog - a bad `-m`
 /// fails the exec before any turn - so any model that runs a turn is a
@@ -200,6 +208,28 @@ impl GrokEngine {
 impl Engine for GrokEngine {
     fn id(&self) -> EngineId {
         EngineId::new(ENGINE_ID)
+    }
+
+    fn steer_advert(&self) -> SteerAdvert {
+        // Steers of the main agent ride `_x.ai/interject` on the ACP
+        // drive and join the running turn at its next model call. A
+        // child-session interject is unprobed, so native steer stays
+        // off and native text is handed to the parent to relay.
+        SteerAdvert {
+            main: Some(SteerClass::Injected),
+            native: None,
+        }
+    }
+
+    fn turn_steer(&self, t: &TurnSpec) -> SteerAdvert {
+        // The interject channel exists only on the ACP drive; a
+        // demoted or exec turn has no mid-turn channel, so its steers
+        // degrade to the send queue.
+        if effective_watched(t) {
+            self.steer_advert()
+        } else {
+            SteerAdvert::default()
+        }
     }
 
     fn provider_domains(&self) -> Vec<String> {
@@ -1310,6 +1340,27 @@ impl GrokParser {
 /// stragglers, anything a late steer fabricates) never reopen the
 /// turn: replays and other sessions' frames stay untyped, everything
 /// else degrades to log and settles nothing.
+///
+/// Steers ride `_x.ai/interject {sessionId, text}`, acknowledged by
+/// the double-nested queued result and echoed back as the interjection
+/// notification; the engine holds the text for its next model call, so
+/// an in-flight tool finishes first and multiple interjects drain
+/// together in order. Delivery is gated: the gate opens at the
+/// `session/prompt` write and closes at the turn's first terminal
+/// announcement - `turn_completed`, `prompt_complete`, or the result,
+/// whichever lands first - because an interject outside a running turn
+/// fabricates a whole model turn under a synthetic prompt id. A steer
+/// refused at the gate falls back to the turn-boundary queue; a steer
+/// sent after what proves to be the turn's final `response_completed`
+/// never reached a model call and is logged undelivered at the gate
+/// close, never re-queued - the engine may still hold the text, and
+/// re-queueing risks duplicating it. `TurnParser::interrupt` sends the
+/// `session/cancel` notification (as a request it errors), whether or
+/// not an ask or permission request is outstanding - the cancel itself
+/// resolves a parked request - and repeats freely: cancels are
+/// idempotent and race-free engine-side. The `MidTurnAbort` terminal set
+/// then settles the turn interrupted; a process that ignores the
+/// cancel is the caller's kill escalation, not the drive's.
 #[derive(Debug)]
 pub struct GrokAcpParser {
     outcome: TurnOutcome,
@@ -1331,6 +1382,18 @@ pub struct GrokAcpParser {
     /// The turn totals `turn_completed` announced, cross-checked
     /// against the result.
     announced_usage: Option<Value>,
+    /// Whether the steer gate is open: from the `session/prompt` write
+    /// to the turn's first terminal announcement. Outside it steers
+    /// refuse and fall back to the turn-boundary queue.
+    gate_open: bool,
+    /// Interjects sent and not yet consumed by a model call, as
+    /// request id and label; whatever the gate close finds here is
+    /// logged undelivered.
+    pending_steers: Vec<(u64, String)>,
+    /// The highest ladder step the engine acknowledged queueing.
+    steered: u64,
+    /// Text interjects sent so far, numbering their request ids.
+    injects: u64,
     over: bool,
 }
 
@@ -1352,6 +1415,10 @@ impl GrokAcpParser {
             occupancy: None,
             announced_stop: None,
             announced_usage: None,
+            gate_open: false,
+            pending_steers: Vec::new(),
+            steered: 0,
+            injects: 0,
             over: false,
         }
     }
@@ -1363,9 +1430,12 @@ impl GrokAcpParser {
     }
 
     /// Ends the turn failed and over: the engine stays up after an
-    /// error result, so the caller still shuts it down.
+    /// error result, so the caller still shuts it down. A failed
+    /// turn's in-flight steers are moot and drop unlogged.
     fn fatal(&mut self, message: &str) -> Vec<Event> {
         self.over = true;
+        self.gate_open = false;
+        self.pending_steers.clear();
         self.outcome.end = Some(TurnEnd::Failed);
         vec![Event::Log(Log {
             level: "error".to_owned(),
@@ -1373,7 +1443,8 @@ impl GrokAcpParser {
         })]
     }
 
-    /// Queues the `session/prompt` request once a session is bound.
+    /// Queues the `session/prompt` request once a session is bound,
+    /// opening the steer gate.
     fn push_prompt(&mut self) {
         if let Some(session) = &self.outcome.engine_session {
             self.pending_stdin.push(frame(
@@ -1384,7 +1455,50 @@ impl GrokAcpParser {
                     "prompt": [{"type": "text", "text": self.prompt}],
                 })),
             ));
+            self.gate_open = true;
         }
+    }
+
+    /// Closes the steer gate at a terminal announcement and logs the
+    /// interjects no model call ever consumed: a steer sent after the
+    /// turn's final `response_completed` never reached one. Nothing
+    /// re-queues - the engine may still hold the text, and re-queueing
+    /// risks duplicating it - so the log line is the whole record, and
+    /// an undelivered ladder step counts steered even without its ack
+    /// so the turn-boundary fallback stays off too.
+    fn close_gate(&mut self) -> Vec<Event> {
+        self.gate_open = false;
+        let mut events = Vec::new();
+        for (id, label) in std::mem::take(&mut self.pending_steers) {
+            if (STEER_ID_BASE..INJECT_ID_BASE).contains(&id) {
+                self.steered = self.steered.max(id - STEER_ID_BASE);
+            }
+            events.push(Event::Log(Log {
+                level: "warn".to_owned(),
+                message: format!("grok steer undelivered: {label} never reached a model call"),
+            }));
+        }
+        events
+    }
+
+    /// Queues one `_x.ai/interject` frame carrying the text, recorded
+    /// in flight until a model call proves - or the gate close
+    /// disproves - its delivery. Refuses outside the gate: an idle
+    /// interject fabricates a whole model turn engine-side.
+    fn push_interject(&mut self, id: u64, text: &str, label: String) -> bool {
+        if !self.gate_open {
+            return false;
+        }
+        let Some(session) = self.outcome.engine_session.clone() else {
+            return false;
+        };
+        self.pending_steers.push((id, label));
+        self.pending_stdin.push(frame(
+            Some(id),
+            "_x.ai/interject",
+            Some(json!({"sessionId": session, "text": text})),
+        ));
+        true
     }
 
     /// One response to a drive-issued request, matched by the drive's
@@ -1396,6 +1510,17 @@ impl GrokAcpParser {
                 .and_then(Value::as_str)
                 .unwrap_or("unnamed engine error");
             return match id {
+                // A refused interject never queued: the entry leaves
+                // the in-flight set (nothing will drain it), a ladder
+                // step stays unacknowledged for the turn-boundary
+                // fallback, and the refusal surfaces.
+                id if id > STEER_ID_BASE => {
+                    self.pending_steers.retain(|(pending, _)| *pending != id);
+                    vec![Event::Log(Log {
+                        level: "warn".to_owned(),
+                        message: format!("grok interject rejected: {message}"),
+                    })]
+                }
                 // A load error after a successful initialize is the
                 // lost-session shape: the session layer clears the
                 // stored id and retries on a fresh conversation, so
@@ -1442,6 +1567,17 @@ impl GrokAcpParser {
                 Vec::new()
             }
             PROMPT_REQ_ID => self.on_prompt_result(record.get("result"), line),
+            // The double-nested queued ack of a text interject;
+            // delivery is judged on the stream, so the ack itself
+            // carries no bookkeeping.
+            id if id >= INJECT_ID_BASE => Vec::new(),
+            // The queued ack of a ladder step: the engine holds the
+            // text for its next model call, so the step never
+            // re-delivers at the turn boundary.
+            id if id > STEER_ID_BASE => {
+                self.steered = self.steered.max(id - STEER_ID_BASE);
+                Vec::new()
+            }
             _ => vec![degraded(line)],
         }
     }
@@ -1460,6 +1596,7 @@ impl GrokAcpParser {
     fn on_prompt_result(&mut self, result: Option<&Value>, line: &str) -> Vec<Event> {
         self.over = true;
         let mut events = self.flush();
+        events.extend(self.close_gate());
         let stop = result
             .and_then(|r| r.get("stopReason"))
             .and_then(Value::as_str)
@@ -1612,9 +1749,17 @@ impl GrokAcpParser {
                 self.on_update(update, line)
             }
             // The settle announcement ahead of the result, which alone
-            // settles, and the receipt echo of an interjection whose
-            // text ctx itself authored: both drive bookkeeping.
-            "_x.ai/session/prompt_complete" | "_x.ai/session/interjection" => Vec::new(),
+            // settles; when it is the turn's first terminal
+            // announcement it still closes the steer gate.
+            "_x.ai/session/prompt_complete" => {
+                if is_replay(params) || self.foreign_session(params) {
+                    return Vec::new();
+                }
+                self.close_gate()
+            }
+            // The receipt echo of an interjection whose text ctx
+            // itself authored: drive bookkeeping.
+            "_x.ai/session/interjection" => Vec::new(),
             _ => vec![degraded(line)],
         }
     }
@@ -1665,9 +1810,11 @@ impl GrokAcpParser {
             }
             // The occupancy carrier: one model call's snake_case
             // usage, whose input + cache-read sum is the conversation
-            // snapshot; latest wins.
+            // snapshot; latest wins. A completed model call consumed
+            // every interjection queued before it.
             Some("response_completed") => {
                 let mut events = self.flush();
+                self.pending_steers.clear();
                 match update.get("usage").and_then(Value::as_object) {
                     Some(usage) => {
                         let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
@@ -1679,13 +1826,15 @@ impl GrokAcpParser {
                 events
             }
             // A cross-check recorded for the settle; the result wins.
+            // As a terminal announcement it closes the steer gate.
             Some("turn_completed") => {
-                let events = self.flush();
+                let mut events = self.flush();
                 self.announced_stop = update
                     .get("stop_reason")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
                 self.announced_usage = update.get("usage").cloned();
+                events.extend(self.close_gate());
                 events
             }
             // Drive bookkeeping - the drive causes every firing, on
@@ -1825,6 +1974,47 @@ impl TurnParser for GrokAcpParser {
 
     fn occupancy(&self) -> Option<u64> {
         self.occupancy
+    }
+
+    fn steer(&mut self, step: u64, message: &str) -> bool {
+        self.push_interject(STEER_ID_BASE + step, message, format!("ladder step {step}"))
+    }
+
+    fn steered(&self) -> u64 {
+        self.steered
+    }
+
+    fn steer_text(&mut self, text: &str) -> bool {
+        if !self.gate_open {
+            return false;
+        }
+        self.injects += 1;
+        self.push_interject(
+            INJECT_ID_BASE + self.injects,
+            text,
+            "injected text".to_owned(),
+        )
+    }
+
+    fn interrupt(&mut self) -> bool {
+        // The cancel is a notification - as a request it errors - and
+        // goes whether or not an ask or permission request is
+        // outstanding: the cancel itself resolves a parked request,
+        // and no answer ever accompanies it. Repeats send again;
+        // cancels are idempotent and race-free engine-side, so the
+        // drive fires without checking turn state.
+        if self.over {
+            return false;
+        }
+        let Some(session) = self.outcome.engine_session.clone() else {
+            return false;
+        };
+        self.pending_stdin.push(frame(
+            None,
+            "session/cancel",
+            Some(json!({"sessionId": session})),
+        ));
+        true
     }
 
     fn take_stdin(&mut self) -> Vec<String> {

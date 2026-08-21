@@ -12,7 +12,7 @@ use std::fs;
 use ctx::engine::claude::is_uuid;
 use ctx::engine::{
     AccountInfo, AuthStatus, Engine, EngineError, ForkPrefix, LoginCtx, LoginInputs, LoginSink,
-    ProfileAuth, SteerAdvert, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
+    ProfileAuth, SteerAdvert, SteerClass, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
 };
 use ctx::kits::{KitManifest, ResolvedKit};
 use ctx::profiles::ProfileKind;
@@ -379,10 +379,27 @@ fn the_adapter_declares_cost_reporting() {
 }
 
 #[test]
-fn the_advert_carries_no_steer_channel_on_either_kind() {
+fn the_steer_advert_branches_on_the_effective_watched_predicate() {
     let engine = GrokEngine::new();
-    assert_eq!(engine.steer_advert(), SteerAdvert::default());
+    let injected = SteerAdvert {
+        main: Some(SteerClass::Injected),
+        native: None,
+    };
+    assert_eq!(engine.steer_advert(), injected);
+    assert_eq!(engine.turn_steer(&watched_spec(None)), injected);
+    // Exec turns and both demotions keep the no-channel advert, so
+    // their steers degrade to the send queue.
     assert_eq!(engine.turn_steer(&spec(None)), SteerAdvert::default());
+    let carry = TurnSpec {
+        carry: true,
+        ..watched_spec(None)
+    };
+    assert_eq!(engine.turn_steer(&carry), SteerAdvert::default());
+    let oversize = TurnSpec {
+        prompt: "p".repeat(24_577),
+        ..watched_spec(None)
+    };
+    assert_eq!(engine.turn_steer(&oversize), SteerAdvert::default());
 }
 
 #[test]
@@ -2238,7 +2255,18 @@ struct DrivenAcp {
     fed: usize,
     /// Lines in the capture.
     total: usize,
+    /// Each registered call's return, in registration order; `None`
+    /// when the feed ended before its line.
+    calls: Vec<Option<bool>>,
     outcome: TurnOutcome,
+}
+
+/// A mid-stream drive action, issued right before the 0-based numbered
+/// line feeds, as the turn driver would issue it between lines.
+enum DriveCall {
+    Steer(u64, &'static str),
+    SteerText(&'static str),
+    Interrupt,
 }
 
 /// Replays a captured `grok agent stdio` stream through the ACP drive.
@@ -2247,13 +2275,37 @@ struct DrivenAcp {
 /// other line feeds byte-exact, and responses outside the map exercise
 /// the degrade arm.
 fn drive_capture(t: &TurnSpec, name: &str, ids: &[(u64, u64)], through: bool) -> DrivenAcp {
+    drive_capture_calling(t, name, ids, through, &[])
+}
+
+/// [`drive_capture`] with steer and interrupt calls interleaved at
+/// fixed line positions.
+fn drive_capture_calling(
+    t: &TurnSpec,
+    name: &str,
+    ids: &[(u64, u64)],
+    through: bool,
+    calls: &[(usize, DriveCall)],
+) -> DrivenAcp {
     let mut parser = GrokAcpParser::new(t);
     let text = fs::read_to_string(common_turn::fixture_path("grok-acp", name)).unwrap();
     let mut events = Vec::new();
     let mut stdin = Vec::new();
     let mut gauge: Vec<u64> = Vec::new();
     let mut fed = 0;
+    let mut returned = vec![None; calls.len()];
     for line in text.lines() {
+        for (slot, (at, call)) in calls.iter().enumerate() {
+            if *at != fed {
+                continue;
+            }
+            returned[slot] = Some(match call {
+                DriveCall::Steer(step, message) => parser.steer(*step, message),
+                DriveCall::SteerText(text) => parser.steer_text(text),
+                DriveCall::Interrupt => parser.interrupt(),
+            });
+            stdin.extend(parser.take_stdin());
+        }
         let mut frame: serde_json::Value = serde_json::from_str(line).unwrap();
         let line = if frame.get("method").is_none()
             && let Some(id) = frame.get("id").and_then(serde_json::Value::as_u64)
@@ -2282,6 +2334,7 @@ fn drive_capture(t: &TurnSpec, name: &str, ids: &[(u64, u64)], through: bool) ->
         gauge,
         fed,
         total: text.lines().count(),
+        calls: returned,
         outcome: Box::new(parser).finish(),
     }
 }
@@ -2830,4 +2883,542 @@ fn unknown_drive_frames_degrade_to_log() {
         Some(TurnEnd::Completed),
         "degraded frames never fail a turn the engine settles"
     );
+}
+
+/// The `agent.text`-free log messages of a run's events.
+fn log_messages(events: &[Event]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Log(log) => Some(log.message.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_steer_before_the_prompt_send_falls_back_to_the_queue() {
+    let mut parser = GrokAcpParser::new(&watched_spec(None));
+    assert!(!parser.steer_text("early"));
+    assert!(!parser.steer(1, "early"));
+    let _ = parser.feed_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+    assert!(!parser.steer_text("still early"), "no prompt sent yet");
+    let _ = parser.feed_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-1"}}"#);
+    assert!(parser.steer_text("now"), "the prompt send opens the gate");
+    let frames = parser.take_stdin();
+    let [prompt, interject] = frames.as_slice() else {
+        panic!("expected the prompt then the interject, got {frames:?}");
+    };
+    assert!(prompt.contains("\"session/prompt\""));
+    let interject: serde_json::Value = serde_json::from_str(interject).unwrap();
+    assert_eq!(interject["method"], "_x.ai/interject");
+    assert_eq!(interject["id"], 1_000_001);
+    assert_eq!(interject["params"]["sessionId"], "s-1");
+    assert_eq!(interject["params"]["text"], "now");
+}
+
+#[test]
+fn a_ladder_step_rides_interject_and_the_queued_ack_marks_it_steered() {
+    let mut parser = started_acp_drive();
+    assert!(parser.steer(3, "wrap up"));
+    let frames = parser.take_stdin();
+    let [frame] = frames.as_slice() else {
+        panic!("expected one interject, got {frames:?}");
+    };
+    let frame: serde_json::Value = serde_json::from_str(frame).unwrap();
+    assert_eq!(frame["method"], "_x.ai/interject");
+    assert_eq!(frame["id"], 103, "the step numbers its own request id");
+    assert_eq!(frame["params"]["sessionId"], "s-1");
+    assert_eq!(frame["params"]["text"], "wrap up");
+    assert_eq!(parser.steered(), 0, "steered only once the engine acks");
+    assert!(
+        parser
+            .feed_line(r#"{"jsonrpc":"2.0","id":103,"result":{"result":{"status":"queued"}}}"#)
+            .is_empty(),
+        "the double-nested queued ack is consumed"
+    );
+    assert_eq!(parser.steered(), 3);
+}
+
+#[test]
+fn the_gate_closes_at_the_first_terminal_announcement_and_logs_undelivered() {
+    // turn_completed closes the gate: the steer no model call followed
+    // is logged undelivered, and later steers refuse.
+    let mut parser = started_acp_drive();
+    assert!(parser.steer_text("too late to drain"));
+    let events = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","stop_reason":"end_turn"}}}"#,
+    );
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("expected one undelivered warning, got {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert!(
+        log.message.contains("undelivered") && log.message.contains("injected text"),
+        "{}",
+        log.message
+    );
+    assert!(!parser.steer_text("after close"));
+    assert!(!parser.steer(1, "after close"));
+    let events = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"usage":{"inputTokens":1,"outputTokens":1,"costUsdTicks":0}}}}"#,
+    );
+    assert!(
+        !log_messages(&events)
+            .iter()
+            .any(|m| m.contains("undelivered")),
+        "the close logged each steer once: {events:?}"
+    );
+
+    // prompt_complete alone closes it too.
+    let mut parser = started_acp_drive();
+    assert!(parser.steer(2, "step"));
+    let events = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session/prompt_complete","params":{"sessionId":"s-1","promptId":"p-1","stopReason":"end_turn","agentResult":null}}"#,
+    );
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("expected one undelivered warning, got {events:?}");
+    };
+    assert!(
+        log.message.contains("undelivered") && log.message.contains("ladder step 2"),
+        "{}",
+        log.message
+    );
+    assert!(!parser.steer_text("after close"));
+    assert_eq!(
+        parser.steered(),
+        2,
+        "the log is the whole record; the boundary fallback stays off"
+    );
+
+    // And the result, when it lands first.
+    let mut parser = started_acp_drive();
+    assert!(parser.steer_text("never drained"));
+    let events = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"usage":{"inputTokens":1,"outputTokens":1,"costUsdTicks":0}}}}"#,
+    );
+    assert!(
+        log_messages(&events)
+            .iter()
+            .any(|m| m.contains("undelivered")),
+        "the settle closes an open gate: {events:?}"
+    );
+}
+
+#[test]
+fn a_steer_a_model_call_follows_counts_delivered() {
+    let mut parser = started_acp_drive();
+    assert!(parser.steer_text("focus"));
+    let _ = parser.take_stdin();
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"input_tokens":9000,"output_tokens":20,"cache_read_input_tokens":100}}}}"#,
+    );
+    let events = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","stop_reason":"end_turn"}}}"#,
+    );
+    assert!(
+        !log_messages(&events)
+            .iter()
+            .any(|m| m.contains("undelivered")),
+        "a completed model call consumed the interjection: {events:?}"
+    );
+}
+
+#[test]
+fn a_rejected_interject_logs_and_leaves_the_step_unacknowledged() {
+    let mut parser = started_acp_drive();
+    assert!(parser.steer(2, "step"));
+    let events = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":102,"error":{"code":-32601,"message":"Method not found"}}"#,
+    );
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("expected one rejection warning, got {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert!(
+        log.message.contains("interject rejected"),
+        "{}",
+        log.message
+    );
+    assert_eq!(parser.steered(), 0, "the step re-delivers at the boundary");
+    let events = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","stop_reason":"end_turn"}}}"#,
+    );
+    assert!(
+        !log_messages(&events)
+            .iter()
+            .any(|m| m.contains("undelivered")),
+        "a refused interject was never in flight: {events:?}"
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"usage":{"inputTokens":1,"outputTokens":1,"costUsdTicks":0}}}}"#,
+    );
+    assert_eq!(
+        Box::new(parser).finish().end,
+        Some(TurnEnd::Completed),
+        "the rejection never fails the turn"
+    );
+}
+
+#[test]
+fn an_interrupt_sends_the_cancel_notification_and_never_answers_an_ask() {
+    let mut parser = started_acp_drive();
+    // An outstanding native ask parks the engine turn; the drive
+    // leaves the request unanswered.
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":0,"method":"_x.ai/ask_user_question","params":{"sessionId":"s-1","toolCallId":"tc-1","questions":[{"question":"Proceed?","options":[],"multiSelect":false}]}}"#,
+    );
+    assert!(
+        parser.take_stdin().is_empty(),
+        "no answer for the parked ask"
+    );
+    assert!(parser.interrupt());
+    let frames = parser.take_stdin();
+    let [cancel] = frames.as_slice() else {
+        panic!("expected the cancel alone, got {frames:?}");
+    };
+    let cancel: serde_json::Value = serde_json::from_str(cancel).unwrap();
+    assert_eq!(
+        cancel,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": {"sessionId": "s-1"},
+        }),
+        "a notification - no id - with no answer riding along"
+    );
+    // Repeats fire without checking turn state; the engine treats
+    // cancels as idempotent.
+    assert!(parser.interrupt());
+    assert!(parser.interrupt());
+    assert_eq!(parser.take_stdin().len(), 2);
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled","_meta":{"cancellationCategory":"MidTurnAbort","usage":{"inputTokens":9000,"outputTokens":20,"costUsdTicks":100}}}}"#,
+    );
+    assert!(parser.turn_over());
+    assert!(
+        !parser.interrupt(),
+        "a settled turn ends through the caller"
+    );
+    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Interrupted));
+}
+
+#[test]
+fn an_interrupt_before_a_session_binds_falls_back_to_termination() {
+    let mut parser = GrokAcpParser::new(&watched_spec(None));
+    assert!(!parser.interrupt());
+    assert!(parser.take_stdin().is_empty());
+}
+
+#[test]
+fn model_auto_switched_degrades_to_log() {
+    let mut parser = started_acp_drive();
+    let events = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"model_auto_switched","model_id":"grok-4.6"}}}"#,
+    );
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("expected one log event, got {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert!(
+        log.message.contains("model_auto_switched"),
+        "{}",
+        log.message
+    );
+}
+
+#[test]
+fn a_mid_turn_steer_rides_interject_and_drains_at_the_next_model_call() {
+    // The capture's ack answers id 101; ladder step 1 rides
+    // STEER_ID_BASE + 1, so the ack maps without an id entry.
+    let run = drive_capture_calling(
+        &watched_spec(None),
+        "interject-midturn.jsonl",
+        &[(100, 2), (10, 4)],
+        false,
+        &[(
+            70,
+            DriveCall::Steer(1, "stop counting and reply exactly: interjected"),
+        )],
+    );
+
+    assert_eq!(run.calls, [Some(true)], "the steer fired and was accepted");
+    let interjects: Vec<serde_json::Value> = run
+        .stdin
+        .iter()
+        .filter(|f| f.contains("_x.ai/interject"))
+        .map(|f| serde_json::from_str(f).unwrap())
+        .collect();
+    let [interject] = interjects.as_slice() else {
+        panic!("expected one interject, got {:?}", run.stdin);
+    };
+    assert_eq!(interject["id"], 101);
+    assert_eq!(
+        interject["params"]["sessionId"],
+        "01a02139-7289-7393-a9a6-2ea02e82ba66"
+    );
+    let logs = log_messages(&run.events);
+    assert!(
+        !logs.iter().any(|m| m.contains("\"id\":101")),
+        "the queued ack is consumed, not degraded"
+    );
+    assert!(
+        !logs.iter().any(|m| m.contains("session/interjection")),
+        "the echo is drive bookkeeping"
+    );
+    assert!(
+        !logs.iter().any(|m| m.contains("undelivered")),
+        "the model call after the tool result drained it"
+    );
+    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(run.outcome.final_text.as_deref(), Some("interjected"));
+    assert_eq!(folded(&run.outcome), (22_745, 160));
+}
+
+#[test]
+fn double_interjects_ride_in_order_and_the_cancel_race_stays_outside() {
+    let turn = watched_spec(None);
+    let ids = [(100, 2), (12, 4)];
+    let calls = [
+        (69, DriveCall::Steer(1, "also remember the word plum")),
+        (71, DriveCall::Steer(2, "stop counting and reply")),
+    ];
+    let run = drive_capture_calling(
+        &turn,
+        "interject-double-then-cancel.jsonl",
+        &ids,
+        false,
+        &calls,
+    );
+
+    assert_eq!(
+        run.calls,
+        [Some(true), Some(true)],
+        "both steers fired and were accepted"
+    );
+    let steer_ids: Vec<u64> = run
+        .stdin
+        .iter()
+        .filter(|f| f.contains("_x.ai/interject"))
+        .map(|f| {
+            serde_json::from_str::<serde_json::Value>(f).unwrap()["id"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(steer_ids, [101, 102], "both queued, in send order");
+    assert!(
+        !log_messages(&run.events)
+            .iter()
+            .any(|m| m.contains("undelivered")),
+        "the drain model call followed both"
+    );
+    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(folded(&run.outcome), (22_788, 181));
+    assert!(
+        run.fed < run.total,
+        "the interject-vs-cancel session follows"
+    );
+
+    // Feeding to stream end crosses into the capture's second session -
+    // its interjection echo, MidTurnAbort terminal set, and result are
+    // foreign or post-settle and never reopen the turn.
+    let through = drive_capture_calling(
+        &turn,
+        "interject-double-then-cancel.jsonl",
+        &ids,
+        true,
+        &calls,
+    );
+    assert_eq!(through.calls, [Some(true), Some(true)]);
+    assert_eq!(through.outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(folded(&through.outcome), (22_788, 181));
+}
+
+#[test]
+fn steers_outside_a_running_turn_refuse_and_the_gate_holds_at_turn_end() {
+    // The capture is the idle-interject fabrication: an interject with
+    // no turn running made the engine run a whole model turn under a
+    // synthetic prompt id. The drive never sends one - steers refuse
+    // before the prompt and after the first terminal announcement.
+    let calls = [
+        (0, DriveCall::SteerText("before anything")),
+        (80, DriveCall::SteerText("after the turn ended")),
+    ];
+    let run = drive_capture_calling(
+        &watched_spec(None),
+        "interject-idle-fallback.jsonl",
+        &[(100, 2), (11, 4)],
+        false,
+        &calls,
+    );
+
+    assert_eq!(
+        run.calls,
+        [Some(false), Some(false)],
+        "both steers fired and refused"
+    );
+    assert!(
+        !run.stdin.iter().any(|f| f.contains("_x.ai/interject")),
+        "a refused steer queues nothing: {:?}",
+        run.stdin
+    );
+    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(folded(&run.outcome), (11_402, 35));
+}
+
+#[test]
+fn the_queue_steer_conversion_shape_stays_unreachable_and_degrades() {
+    let run = drive_capture(
+        &watched_spec(None),
+        "queue-steer-mode.jsonl",
+        &[(100, 2), (10, 4)],
+        false,
+    );
+
+    // The engine's steer-mode conversion of a queued prompt answers
+    // the queued request cancelled with no category and zero tokens;
+    // ctx never queues a second prompt, so the capture's converted
+    // response sits outside the drive's id space and degrades.
+    let logs = log_messages(&run.events);
+    assert!(
+        logs.iter().any(|m| m.contains("\"id\":11")),
+        "the converted prompt's response degrades: {logs:?}"
+    );
+    assert!(
+        !logs.iter().any(|m| m.contains("session/interjection")),
+        "the conversion's interjection echo is consumed"
+    );
+    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(folded(&run.outcome), (18_504, 120));
+}
+
+#[test]
+fn an_interrupt_mid_capture_settles_midturnabort_and_repeats_stay_idempotent() {
+    let turn = watched_spec(None);
+    let calls = [(40, DriveCall::Interrupt), (42, DriveCall::Interrupt)];
+    let run = drive_capture_calling(
+        &turn,
+        "cancel-repeat-race-idle.jsonl",
+        &[(10, 4)],
+        false,
+        &calls,
+    );
+
+    assert_eq!(
+        run.calls,
+        [Some(true), Some(true)],
+        "both interrupts fired and were accepted"
+    );
+    let cancels: Vec<serde_json::Value> = run
+        .stdin
+        .iter()
+        .filter(|f| f.contains("session/cancel"))
+        .map(|f| serde_json::from_str(f).unwrap())
+        .collect();
+    assert_eq!(cancels.len(), 2, "repeats fire without checking");
+    for cancel in &cancels {
+        assert_eq!(
+            *cancel,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": {"sessionId": "01a02134-d0d5-7f60-8601-476e823dbbd2"},
+            })
+        );
+    }
+    assert!(
+        !run.stdin.iter().any(|f| f.contains("outcome")),
+        "the pending interaction gets no answer: {:?}",
+        run.stdin
+    );
+    assert_eq!(run.outcome.end, Some(TurnEnd::Interrupted));
+    assert_eq!(folded(&run.outcome), (11_256, 63));
+    assert!(run.fed < run.total);
+
+    // The capture's idle re-cancels and follow-up turns stay outside
+    // the settled turn.
+    let through = drive_capture_calling(
+        &turn,
+        "cancel-repeat-race-idle.jsonl",
+        &[(10, 4)],
+        true,
+        &calls,
+    );
+    assert_eq!(through.calls, [Some(true), Some(true)]);
+    assert_eq!(through.outcome.end, Some(TurnEnd::Interrupted));
+    assert_eq!(folded(&through.outcome), (11_256, 63));
+}
+
+#[test]
+fn a_model_switch_capture_pins_set_model_and_settles_on_the_new_model() {
+    let stored = "01a02147-8588-7391-82ab-aff558388e7f";
+    let run = drive_capture(
+        &watched_spec(Some(stored)),
+        "model-switch-set-model.jsonl",
+        &[(3, 2), (507, 3), (512, 4)],
+        false,
+    );
+
+    let [set_model, prompt] = run.stdin.as_slice() else {
+        panic!("expected set_model then the prompt, got {:?}", run.stdin);
+    };
+    let set_model: serde_json::Value = serde_json::from_str(set_model).unwrap();
+    assert_eq!(set_model["method"], "session/set_model");
+    assert_eq!(set_model["params"]["sessionId"], stored);
+    assert_eq!(set_model["params"]["modelId"], MODEL);
+    assert!(prompt.contains("\"session/prompt\""));
+    let logs = log_messages(&run.events);
+    assert!(
+        !logs.iter().any(|m| m.contains("model_changed")),
+        "both firings are drive bookkeeping: {logs:?}"
+    );
+    assert!(
+        !logs.iter().any(|m| m.contains("effort")),
+        "no pinned effort, no mismatch: {logs:?}"
+    );
+    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(folded(&run.outcome), (12_474, 25));
+    assert!(run.fed < run.total);
+}
+
+#[test]
+fn a_load_restores_the_stored_model_and_the_drive_re_pins_the_flag_model() {
+    let stored = "01a02147-8588-7391-82ab-aff558388e7f";
+    let run = drive_capture(
+        &watched_spec(Some(stored)),
+        "model-bind-load-wins.jsonl",
+        &[(3, 2)],
+        false,
+    );
+
+    // The load's model_changed reports the restored grok-4.6; the
+    // drive answers with the turn's own pin.
+    let pins: Vec<serde_json::Value> = run
+        .stdin
+        .iter()
+        .filter(|f| f.contains("session/set_model"))
+        .map(|f| serde_json::from_str(f).unwrap())
+        .collect();
+    let [pin] = pins.as_slice() else {
+        panic!("expected one set_model, got {:?}", run.stdin);
+    };
+    assert_eq!(pin["params"]["modelId"], MODEL);
+    assert!(
+        !run.stdin.iter().any(|f| f.contains("session/prompt")),
+        "no prompt before the pin acks"
+    );
+    assert!(
+        run.events.iter().all(|e| matches!(e, Event::Log(_))),
+        "replayed turns map nothing typed: {:?}",
+        run.events
+    );
+    assert!(
+        !log_messages(&run.events)
+            .iter()
+            .any(|m| m.contains("model_changed")),
+        "the restored-model report is drive bookkeeping"
+    );
+    assert_eq!(run.fed, run.total);
+    assert_eq!(run.outcome.end, None);
 }
