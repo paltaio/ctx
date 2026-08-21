@@ -35,6 +35,11 @@
 //! - `{"native_close": {"key": "<k>", "status": "completed" | "failed" |
 //!   "orphaned", "message": "<text>"?}}` closes a native node; `failed`
 //!   requires a message.
+//! - `{"ask": {"id": "<id>", "prompt": "<text>", "options":
+//!   ["<label>", ...]?, "node": "<k>"?}}` surfaces one engine-asked
+//!   question form - freeform without options - attributed to the node
+//!   keyed `<k>` when named; the resolution comes back through the
+//!   parser's question seams.
 //!
 //! Anything else - unknown event types, unknown records, unparseable
 //! lines - degrades to a `log` event and never fails the turn.
@@ -62,10 +67,11 @@ use serde_json::Value;
 
 use ctx_engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, ForkPrefix, HealthReport,
-    LoginCtx, LoginFlow, LoginPromptDetail, ModelInfo, NativeEnd, NativeOp, Profile, Sandbox,
-    TurnOutcome, TurnParser, TurnSpec, UsageInfo, degraded, remove_credentials_file,
+    LoginCtx, LoginFlow, LoginPromptDetail, ModelInfo, NativeEnd, NativeOp, NativeQuestion,
+    Profile, Sandbox, TurnOutcome, TurnParser, TurnSpec, UsageInfo, degraded,
+    remove_credentials_file,
 };
-use ctx_wire::wire::Event;
+use ctx_wire::wire::{Event, QuestionOption, QuestionSpec};
 
 pub const ENGINE_ID: &str = "fake";
 
@@ -345,12 +351,96 @@ fn native_close(close: &Value) -> Option<NativeOp> {
     })
 }
 
+/// Builds an `ask` line's surfaced question: one form of one question,
+/// freeform without options, option labels with `allow_other` on.
+fn native_question(ask: &Value) -> Option<NativeQuestion> {
+    let id = ask.get("id").and_then(Value::as_str)?;
+    let prompt = ask.get("prompt").and_then(Value::as_str)?;
+    let options: Vec<QuestionOption> = ask
+        .get("options")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|label| QuestionOption {
+            label: label.to_owned(),
+            detail: None,
+        })
+        .collect();
+    let spec = if options.is_empty() {
+        QuestionSpec {
+            id: prompt.to_owned(),
+            prompt: prompt.to_owned(),
+            options: None,
+            freeform: Some(true),
+            multi: None,
+            allow_other: None,
+            notes: None,
+        }
+    } else {
+        QuestionSpec {
+            id: prompt.to_owned(),
+            prompt: prompt.to_owned(),
+            options: Some(options),
+            freeform: None,
+            multi: None,
+            allow_other: Some(true),
+            notes: None,
+        }
+    };
+    Some(NativeQuestion {
+        id: id.to_owned(),
+        node: ask.get("node").and_then(Value::as_str).map(str::to_owned),
+        questions: vec![spec],
+    })
+}
+
 /// The fake stream normalizer; one per turn.
 #[derive(Debug, Default)]
 pub struct FakeParser {
     outcome: TurnOutcome,
     occupancy: Option<u64>,
     native_ops: Vec<NativeOp>,
+    /// Questions surfaced by `ask` lines and not yet taken.
+    questions: Vec<NativeQuestion>,
+    /// Surfaced question ids still awaiting a resolution.
+    asked: Vec<String>,
+}
+
+impl FakeParser {
+    /// Handles the native-op and question records; `None` for any
+    /// other record.
+    fn native_line(
+        &mut self,
+        record: &serde_json::Map<String, Value>,
+        line: &str,
+    ) -> Option<Vec<Event>> {
+        let op = if let Some(open) = record.get("native_open") {
+            native_open(open)
+        } else if let Some(update) = record.get("native_update") {
+            native_update(update)
+        } else if let Some(close) = record.get("native_close") {
+            native_close(close)
+        } else if let Some(ask) = record.get("ask") {
+            return Some(match native_question(ask) {
+                Some(question) => {
+                    self.asked.push(question.id.clone());
+                    self.questions.push(question);
+                    Vec::new()
+                }
+                None => vec![degraded(line)],
+            });
+        } else {
+            return None;
+        };
+        Some(match op {
+            Some(op) => {
+                self.native_ops.push(op);
+                Vec::new()
+            }
+            None => vec![degraded(line)],
+        })
+    }
 }
 
 impl TurnParser for FakeParser {
@@ -409,32 +499,8 @@ impl TurnParser for FakeParser {
                 None => vec![degraded(line)],
             };
         }
-        if let Some(open) = record.get("native_open") {
-            return match native_open(open) {
-                Some(op) => {
-                    self.native_ops.push(op);
-                    Vec::new()
-                }
-                None => vec![degraded(line)],
-            };
-        }
-        if let Some(update) = record.get("native_update") {
-            return match native_update(update) {
-                Some(op) => {
-                    self.native_ops.push(op);
-                    Vec::new()
-                }
-                None => vec![degraded(line)],
-            };
-        }
-        if let Some(close) = record.get("native_close") {
-            return match native_close(close) {
-                Some(op) => {
-                    self.native_ops.push(op);
-                    Vec::new()
-                }
-                None => vec![degraded(line)],
-            };
+        if let Some(events) = self.native_line(&record, line) {
+            return events;
         }
         if let Some(signal) = record.get("rate_limit") {
             self.outcome.rate_limit = Some(ctx_engine::RateLimitSignal {
@@ -460,6 +526,22 @@ impl TurnParser for FakeParser {
 
     fn take_native_ops(&mut self) -> Vec<NativeOp> {
         std::mem::take(&mut self.native_ops)
+    }
+
+    fn take_questions(&mut self) -> Vec<NativeQuestion> {
+        std::mem::take(&mut self.questions)
+    }
+
+    fn answer_question(&mut self, id: &str, _answers: &Value) -> bool {
+        let known = self.asked.iter().any(|asked| asked == id);
+        self.asked.retain(|asked| asked != id);
+        known
+    }
+
+    fn expire_question(&mut self, id: &str) -> bool {
+        let known = self.asked.iter().any(|asked| asked == id);
+        self.asked.retain(|asked| asked != id);
+        known
     }
 
     fn feed_transcript_line(&mut self, _key: &str, line: &str) -> Vec<Event> {

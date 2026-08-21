@@ -2,13 +2,14 @@
 //! pending waits, caps accounting, and state, fed by manager commands and
 //! turn-task messages.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -28,13 +29,14 @@ use crate::store::{
     StoreError,
 };
 use ctx_engine::{
-    Compaction, Engine, ExecSpec, NativeEnd, NativeOp, ProfileAuth, RateLimitSignal, SessionFile,
-    SteerAdvert, SteerClass, TurnEnd, TurnOutcome, TurnParser, TurnSpec, rfc3339_utc,
+    Compaction, Engine, ExecSpec, NativeEnd, NativeOp, NativeQuestion, ProfileAuth,
+    RateLimitSignal, SessionFile, SteerAdvert, SteerClass, TurnEnd, TurnOutcome, TurnParser,
+    TurnSpec, rfc3339_utc,
 };
 use ctx_sandbox::{ExecStream, hostwrite};
 use ctx_wire::carry::{self, CarryFraming};
 use ctx_wire::egress::{EnvAdmission, admission_from_url};
-use ctx_wire::waits::Waits;
+use ctx_wire::waits::{Question, QuestionOutcome, Waits};
 use ctx_wire::wire::{
     AgentCarry, AgentCompacted, AgentDefinition, AgentEngine, AgentFinished, AgentInput,
     AgentModel, AgentSource, AgentStarted, AgentStatus, AgentSteered, ApprovalRequested, Caps,
@@ -383,6 +385,26 @@ enum TurnMsg {
         turn: u32,
         ops: Vec<NativeOp>,
     },
+    /// Questions the engine asked over the stream; the session registers
+    /// each on the ctx question surface and owns its deadline.
+    Questions {
+        agent: String,
+        turn: u32,
+        questions: Vec<NativeQuestion>,
+    },
+    /// A native question's answer arrived on the ctx question surface;
+    /// the running turn's parser delivers it to the engine.
+    QuestionAnswered {
+        agent: String,
+        turn: u32,
+        id: String,
+        answers: Value,
+    },
+    /// A native question's `ttl_s` deadline passed. The waiter is not a
+    /// turn task, so it carries no turn number; the expiry claim settles
+    /// its answer races, and a deadline for a question already settled
+    /// is a no-op.
+    QuestionDeadline { id: String },
     /// The turn's process ended.
     Ended {
         agent: String,
@@ -414,6 +436,17 @@ enum TurnCtl {
     InjectNative {
         key: String,
         text: String,
+    },
+    /// The resolved answers of a question the parser surfaced; the
+    /// parser replies to the engine.
+    AnswerQuestion {
+        id: String,
+        answers: Value,
+    },
+    /// A surfaced question's `ttl_s` lapsed; the parser resolves the
+    /// engine's request as declined and the turn runs on.
+    ExpireQuestion {
+        id: String,
     },
     Interrupt,
 }
@@ -761,6 +794,15 @@ struct Pending {
     detached: bool,
 }
 
+/// Routing state for one engine-asked question: the agent whose running
+/// turn delivers the resolution back to the engine, the turn it was
+/// asked on, and the waiter's cancel handle.
+struct NativeQuestionRoute {
+    owner: String,
+    turn: u32,
+    cancel: CancellationToken,
+}
+
 /// What an armed completion carries into `session.result`.
 #[derive(Debug, Default)]
 struct ArmedResult {
@@ -789,6 +831,11 @@ struct SessionTask {
     state: SessionState,
     agents: HashMap<String, Agent>,
     pendings: HashMap<String, Pending>,
+    /// Questions engines asked over their streams, keyed by question
+    /// id: which agent's running turn delivers the resolution, and the
+    /// waiter's cancel handle. The pending wait and the shared watch
+    /// carry the answer state; this map only routes it back.
+    native_questions: HashMap<String, NativeQuestionRoute>,
     /// Open agent joins, by target: `ctx wait` callers blocked on the
     /// target's terminal transition.
     joins: HashMap<String, Vec<oneshot::Sender<String>>>,
@@ -904,6 +951,7 @@ pub(super) async fn run(seed: SessionSeed) {
         state,
         agents: HashMap::new(),
         pendings: HashMap::new(),
+        native_questions: HashMap::new(),
         joins: HashMap::new(),
         locks: HashMap::new(),
         tools: BTreeMap::new(),
@@ -1281,6 +1329,21 @@ async fn forward_line(
     {
         return Err(None);
     }
+    // Engine-asked questions register on the ctx question surface;
+    // their node opens rode the ops batch above.
+    let questions = parser.take_questions();
+    if !questions.is_empty()
+        && tx
+            .send(TurnMsg::Questions {
+                agent: agent.to_owned(),
+                turn,
+                questions,
+            })
+            .await
+            .is_err()
+    {
+        return Err(None);
+    }
     // Compactions emit mid-turn at the marker line, one event per
     // observed marker.
     let compactions = parser.take_compactions();
@@ -1539,6 +1602,21 @@ async fn apply_ctl(
         }
         Some(TurnCtl::InjectNative { key, text }) => {
             if parser.steer_native_text(&key, &text) {
+                write_frames(process, parser).await;
+            }
+            CtlApplied::Streaming
+        }
+        // A resolution the parser no longer has a question for drops:
+        // the engine closed the request first, and a late answer
+        // targets a dead id.
+        Some(TurnCtl::AnswerQuestion { id, answers }) => {
+            if parser.answer_question(&id, &answers) {
+                write_frames(process, parser).await;
+            }
+            CtlApplied::Streaming
+        }
+        Some(TurnCtl::ExpireQuestion { id }) => {
+            if parser.expire_question(&id) {
                 write_frames(process, parser).await;
             }
             CtlApplied::Streaming
@@ -3819,6 +3897,281 @@ impl SessionTask {
         Some(PendingResolution::Injected)
     }
 
+    /// Registers one engine-asked question on the ctx question surface:
+    /// the pending wait, the shared answer watch, and the
+    /// `question.asked` event land in one step, attributed to the native
+    /// node that asked or to the reporting agent itself. A waiter task
+    /// owns the `ttl_s` deadline - the engine side has none - and routes
+    /// the answer or the expiry back into the reporting agent's running
+    /// turn, whose parser replies to the engine. A question that cannot
+    /// register resolves back to the parser as expired, so the engine
+    /// never parks on a wait that does not exist.
+    async fn register_native_question(
+        &mut self,
+        reporter: &str,
+        turn: u32,
+        question: NativeQuestion,
+    ) {
+        let attributed = question
+            .node
+            .as_deref()
+            .and_then(|key| {
+                self.agents
+                    .get(reporter)
+                    .and_then(|a| a.native_open.get(key))
+            })
+            .cloned()
+            .unwrap_or_else(|| reporter.to_owned());
+        let id = question.id;
+        if let Err(e) = self.register_wait(&attributed, PendingKind::Question, &id) {
+            self.emit(Event::Log(Log {
+                level: "warn".to_owned(),
+                message: format!("engine question {id} not registered ({e}); resolved as expired"),
+            }))
+            .await;
+            self.deliver_to_turn(reporter, TurnCtl::ExpireQuestion { id })
+                .await;
+            return;
+        }
+        // The watch map is shared across sessions and keyed by the
+        // engine-minted id, so a colliding registration must refuse
+        // instead of clobbering the watch already open under the key.
+        let (tx, mut rx) = watch::channel(None);
+        let collided = {
+            let mut questions = self.waits.questions();
+            match questions.entry(id.clone()) {
+                Entry::Occupied(_) => true,
+                Entry::Vacant(entry) => {
+                    entry.insert(Question {
+                        sid: self.sid.clone(),
+                        questions: question.questions.clone(),
+                        tx,
+                    });
+                    false
+                }
+            }
+        };
+        if collided {
+            self.pendings.remove(&id);
+            self.emit(Event::Log(Log {
+                level: "warn".to_owned(),
+                message: format!(
+                    "engine question {id} not registered (id already open); resolved as expired"
+                ),
+            }))
+            .await;
+            self.deliver_to_turn(reporter, TurnCtl::ExpireQuestion { id })
+                .await;
+            return;
+        }
+        self.emit(Event::QuestionAsked(QuestionAsked {
+            question_id: id.clone(),
+            agent_id: attributed,
+            questions: question.questions,
+        }))
+        .await;
+        self.recompute("question asked").await;
+        let cancel = CancellationToken::new();
+        self.native_questions.insert(
+            id.clone(),
+            NativeQuestionRoute {
+                owner: reporter.to_owned(),
+                turn,
+                cancel: cancel.clone(),
+            },
+        );
+        let ttl = self.question_ttl_s().map(Duration::from_secs);
+        let tx = self.turn_tx.clone();
+        let agent = reporter.to_owned();
+        self.turns.spawn(async move {
+            let deadline = ttl.map(|ttl| tokio::time::Instant::now() + ttl);
+            let resolved = tokio::select! {
+                () = cancel.cancelled() => return,
+                resolved = rx.wait_for(Option::is_some) => {
+                    let Ok(outcome) = resolved else { return };
+                    Some(outcome.clone())
+                }
+                () = tokio::time::sleep_until(
+                    deadline.unwrap_or_else(tokio::time::Instant::now),
+                ), if deadline.is_some() => None,
+            };
+            match resolved.flatten() {
+                // A switch-claimed expiry settles the session side
+                // itself, and the turn it would answer into is gone
+                // with the switch.
+                Some(QuestionOutcome::Answer(answers)) => {
+                    let _ = tx
+                        .send(TurnMsg::QuestionAnswered {
+                            agent,
+                            turn,
+                            id,
+                            answers,
+                        })
+                        .await;
+                }
+                Some(QuestionOutcome::Expired) => {}
+                None => {
+                    let _ = tx.send(TurnMsg::QuestionDeadline { id }).await;
+                }
+            }
+        });
+    }
+
+    /// Emits one output line's normalized events for a live agent,
+    /// stamped with its id, feeding written paths to the lock observer.
+    async fn on_turn_events(&mut self, agent: &str, events: Vec<Event>) {
+        if !self.agents.get(agent).is_some_and(Agent::live) {
+            return;
+        }
+        let deltas = self.meta.config.deltas.unwrap_or(false);
+        for event in events {
+            // Delta text frames are opt-in display data; without the
+            // opt-in only final snapshots reach the log.
+            if !deltas && matches!(&event, Event::AgentText(t) if t.r#final == Some(false)) {
+                continue;
+            }
+            let event = attribute(event, agent);
+            let written = locks::written_path(&event);
+            self.emit(event).await;
+            if let Some(path) = written {
+                self.observe_write(agent, path).await;
+            }
+        }
+    }
+
+    /// Registers a turn's batch of engine-asked questions.
+    async fn on_native_questions(
+        &mut self,
+        reporter: &str,
+        turn: u32,
+        questions: Vec<NativeQuestion>,
+    ) {
+        for question in questions {
+            self.register_native_question(reporter, turn, question)
+                .await;
+        }
+    }
+
+    /// A native question's answer arrived on the ctx question surface:
+    /// stand the waiter down and hand the answers object to the running
+    /// turn's parser, which replies to the engine.
+    async fn on_question_answered(&mut self, agent: &str, id: String, answers: Value) {
+        if let Some(route) = self.native_questions.remove(&id) {
+            route.cancel.cancel();
+        }
+        self.deliver_to_turn(agent, TurnCtl::AnswerQuestion { id, answers })
+            .await;
+    }
+
+    /// A native question's `ttl_s` deadline passed: claim the expiry,
+    /// settle the session side, and hand the declined resolution to the
+    /// parser so the engine's request completes and the turn runs on.
+    /// An answer that raced the deadline wins the claim, but the waiter
+    /// that would carry it exited on its deadline branch, so this path
+    /// reads the settled answer off the watch and delivers it itself. A
+    /// deadline for a question already swept or killed is a no-op.
+    async fn on_question_deadline(&mut self, id: &str) {
+        let Some(route) = self.native_questions.remove(id) else {
+            return;
+        };
+        route.cancel.cancel();
+        if self.state == SessionState::Killed {
+            return;
+        }
+        if !self.waits.claim_expiry(id) {
+            self.deliver_raced_answer(&route, id).await;
+            return;
+        }
+        if self.expire_question(id).await.is_some() {
+            self.recompute("question expired").await;
+        }
+        if self
+            .agents
+            .get(&route.owner)
+            .is_some_and(|a| a.turn == Some(route.turn))
+        {
+            self.deliver_to_turn(&route.owner, TurnCtl::ExpireQuestion { id: id.to_owned() })
+                .await;
+        }
+    }
+
+    /// Delivers a question's answer into the running turn after the
+    /// deadline lost the expiry claim: the waiter chose its deadline
+    /// branch before the answer claimed the watch, so no live path
+    /// carries the answer to the parser any more. A lost claim whose
+    /// watch holds no answer - an engine switch's expiry, a purged
+    /// watch - settles through its own path.
+    async fn deliver_raced_answer(&mut self, route: &NativeQuestionRoute, id: &str) {
+        let answers =
+            self.waits
+                .questions()
+                .get(id)
+                .and_then(|question| match &*question.tx.borrow() {
+                    Some(QuestionOutcome::Answer(answers)) => Some(answers.clone()),
+                    _ => None,
+                });
+        let Some(answers) = answers else {
+            return;
+        };
+        if self
+            .agents
+            .get(&route.owner)
+            .is_some_and(|a| a.turn == Some(route.turn))
+        {
+            self.deliver_to_turn(
+                &route.owner,
+                TurnCtl::AnswerQuestion {
+                    id: id.to_owned(),
+                    answers,
+                },
+            )
+            .await;
+        }
+    }
+
+    /// Expires the agent's engine-asked questions at its turn's end: the
+    /// parser dropped its records with the terminal set, so no answer
+    /// can reach the engine any more and a still-open wait would park
+    /// the surface forever. An answer that already claimed the watch
+    /// resolves the pending through its own path.
+    async fn expire_native_questions(&mut self, agent: &str) {
+        let ids: Vec<String> = self
+            .native_questions
+            .iter()
+            .filter(|(_, route)| route.owner == agent)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut expired = false;
+        for id in ids {
+            if let Some(route) = self.native_questions.remove(&id) {
+                route.cancel.cancel();
+            }
+            if self.waits.claim_expiry(&id) && self.expire_question(&id).await.is_some() {
+                expired = true;
+            }
+        }
+        if expired {
+            self.recompute("question expired").await;
+        }
+    }
+
+    /// Hands a control message to the agent's running turn; without a
+    /// live control channel the message drops with a trace of why.
+    async fn deliver_to_turn(&mut self, agent: &str, ctl: TurnCtl) {
+        let sent = self
+            .agents
+            .get(agent)
+            .and_then(|a| a.ctl.clone())
+            .is_some_and(|sender| sender.try_send(ctl).is_ok());
+        if !sent {
+            self.emit(Event::Log(Log {
+                level: "warn".to_owned(),
+                message: format!("agent {agent} has no running turn; question resolution dropped"),
+            }))
+            .await;
+        }
+    }
+
     /// Registers an approval's pending wait and emits `approval.requested`
     /// in one step, so the event and the wait can never diverge.
     async fn handle_request_approval(
@@ -4117,33 +4470,18 @@ impl SessionTask {
             | TurnMsg::Steered { agent, turn, .. }
             | TurnMsg::InjectRefused { agent, turn, .. }
             | TurnMsg::Native { agent, turn, .. }
+            | TurnMsg::Questions { agent, turn, .. }
+            | TurnMsg::QuestionAnswered { agent, turn, .. }
             | TurnMsg::Ended { agent, turn, .. } => {
                 if self.agents.get(agent).is_none_or(|a| a.turn != Some(*turn)) {
                     return;
                 }
             }
-            TurnMsg::RetryDue { .. } => {}
+            TurnMsg::RetryDue { .. } | TurnMsg::QuestionDeadline { .. } => {}
         }
         match msg {
             TurnMsg::Line { agent, events, .. } => {
-                if !self.agents.get(&agent).is_some_and(Agent::live) {
-                    return;
-                }
-                let deltas = self.meta.config.deltas.unwrap_or(false);
-                for event in events {
-                    // Delta text frames are opt-in display data; without
-                    // the opt-in only final snapshots reach the log.
-                    if !deltas && matches!(&event, Event::AgentText(t) if t.r#final == Some(false))
-                    {
-                        continue;
-                    }
-                    let event = attribute(event, &agent);
-                    let written = locks::written_path(&event);
-                    self.emit(event).await;
-                    if let Some(path) = written {
-                        self.observe_write(&agent, path).await;
-                    }
-                }
+                self.on_turn_events(&agent, events).await;
             }
             TurnMsg::Session { agent, session, .. } => {
                 let Some(entry) = self.agents.get_mut(&agent) else {
@@ -4194,7 +4532,23 @@ impl SessionTask {
             TurnMsg::Native { agent, ops, .. } => {
                 self.handle_native_ops(&agent, ops).await;
             }
+            TurnMsg::Questions {
+                agent,
+                turn,
+                questions,
+            } => {
+                self.on_native_questions(&agent, turn, questions).await;
+            }
+            TurnMsg::QuestionAnswered {
+                agent, id, answers, ..
+            } => {
+                self.on_question_answered(&agent, id, answers).await;
+            }
+            TurnMsg::QuestionDeadline { id } => {
+                self.on_question_deadline(&id).await;
+            }
             TurnMsg::Ended { agent, ended, .. } => {
+                self.expire_native_questions(&agent).await;
                 self.on_turn_ended(&agent, ended).await;
             }
             TurnMsg::RetryDue { agent } => {

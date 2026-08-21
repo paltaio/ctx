@@ -29,7 +29,7 @@ use ctx_sandbox::{
 use ctx_wire::egress::EgressPolicy;
 use ctx_wire::kits::ResolvedKit;
 use ctx_wire::profiles::ProfileKind;
-use ctx_wire::wire::{Event, Log, TaskUpdate, error_chain};
+use ctx_wire::wire::{Event, Log, QuestionSpec, TaskUpdate, error_chain};
 
 pub use ctx_sandbox::{ExecSpec, Sandbox};
 
@@ -577,6 +577,28 @@ pub enum NativeEnd {
     Orphaned,
 }
 
+/// One question form an engine asked over its own stream: the engine
+/// parks its turn until the question resolves. The session layer
+/// registers the form on the ctx question surface, emits
+/// `question.asked`, and owns the `ttl_s` deadline; the resolution
+/// comes back through [`TurnParser::answer_question`] or
+/// [`TurnParser::expire_question`], and the parser replies to the
+/// engine on its own channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeQuestion {
+    /// The parser-minted form id the resolution routes back through.
+    /// Derived from engine-minted identifiers, it is unique within the
+    /// turn's engine stream only; the session layer refuses a
+    /// registration whose id is already open on the question surface.
+    pub id: String,
+    /// The engine-side key of the native node that asked; absent, the
+    /// question attributes to the reporting agent itself.
+    pub node: Option<String>,
+    /// The validated form the `question.asked` event carries and
+    /// answers validate against.
+    pub questions: Vec<QuestionSpec>,
+}
+
 /// An engine-native compaction observed on an agent's stream: the
 /// engine shrank its conversation in place and reported the token
 /// pair. The session layer stamps the agent's window and emits the
@@ -691,6 +713,33 @@ pub trait TurnParser: Send {
     /// observed marker. Empty for engines that report none.
     fn take_compactions(&mut self) -> Vec<Compaction> {
         Vec::new()
+    }
+
+    /// Questions the engine asked over its stream and not yet taken;
+    /// drained after every fed line. Empty for engines whose question
+    /// surface is off or self-answered.
+    fn take_questions(&mut self) -> Vec<NativeQuestion> {
+        Vec::new()
+    }
+
+    /// Delivers the answers object that resolved a question surfaced
+    /// through [`TurnParser::take_questions`], keyed by the form's
+    /// question ids; the parser replies to the engine on its own
+    /// channel. `false` when no question with the id is outstanding -
+    /// the engine closed the request first, and the late answer drops.
+    fn answer_question(&mut self, id: &str, answers: &Value) -> bool {
+        let _ = (id, answers);
+        false
+    }
+
+    /// Expires a question surfaced through
+    /// [`TurnParser::take_questions`]: its `ttl_s` lapsed with no
+    /// answer, and the parser resolves the engine's request as
+    /// declined so the turn runs on. `false` when no question with the
+    /// id is outstanding.
+    fn expire_question(&mut self, id: &str) -> bool {
+        let _ = id;
+        false
     }
 
     /// Consumes one line of a native node's transcript source, keyed by

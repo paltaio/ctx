@@ -12,7 +12,8 @@ use std::fs;
 use ctx::engine::claude::is_uuid;
 use ctx::engine::{
     AccountInfo, AuthStatus, Engine, EngineError, ForkPrefix, LoginCtx, LoginInputs, LoginSink,
-    ProfileAuth, SteerAdvert, SteerClass, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
+    NativeEnd, NativeOp, NativeQuestion, ProfileAuth, SteerAdvert, SteerClass, TurnEnd,
+    TurnOutcome, TurnParser, TurnSpec,
 };
 use ctx::kits::{KitManifest, ResolvedKit};
 use ctx::profiles::ProfileKind;
@@ -2173,7 +2174,7 @@ fn a_permission_request_under_yolo_is_rejected_once_with_a_warning() {
 fn an_unexpected_client_request_degrades_to_log_unanswered() {
     let mut parser = started_acp_drive();
     let events = parser.feed_line(
-        r#"{"jsonrpc":"2.0","id":0,"method":"_x.ai/ask_user_question","params":{"sessionId":"s-1","toolCallId":"tc-1","questions":[{"question":"Proceed?","options":[],"multiSelect":false}]}}"#,
+        r#"{"jsonrpc":"2.0","id":0,"method":"_x.ai/request_credential","params":{"sessionId":"s-1"}}"#,
     );
     let [Event::Log(log)] = events.as_slice() else {
         panic!("expected one log event, got {events:?}");
@@ -2251,6 +2252,10 @@ struct DrivenAcp {
     stdin: Vec<String>,
     /// Every distinct occupancy value, in order of first appearance.
     gauge: Vec<u64>,
+    /// Native-node ops harvested across the feed, in order.
+    ops: Vec<NativeOp>,
+    /// Questions surfaced across the feed, in order.
+    questions: Vec<NativeQuestion>,
     /// Lines fed.
     fed: usize,
     /// Lines in the capture.
@@ -2266,6 +2271,8 @@ struct DrivenAcp {
 enum DriveCall {
     Steer(u64, &'static str),
     SteerText(&'static str),
+    Answer(&'static str, serde_json::Value),
+    Expire(&'static str),
     Interrupt,
 }
 
@@ -2292,6 +2299,8 @@ fn drive_capture_calling(
     let mut events = Vec::new();
     let mut stdin = Vec::new();
     let mut gauge: Vec<u64> = Vec::new();
+    let mut ops = Vec::new();
+    let mut questions = Vec::new();
     let mut fed = 0;
     let mut returned = vec![None; calls.len()];
     for line in text.lines() {
@@ -2302,6 +2311,8 @@ fn drive_capture_calling(
             returned[slot] = Some(match call {
                 DriveCall::Steer(step, message) => parser.steer(*step, message),
                 DriveCall::SteerText(text) => parser.steer_text(text),
+                DriveCall::Answer(id, answers) => parser.answer_question(id, answers),
+                DriveCall::Expire(id) => parser.expire_question(id),
                 DriveCall::Interrupt => parser.interrupt(),
             });
             stdin.extend(parser.take_stdin());
@@ -2318,6 +2329,8 @@ fn drive_capture_calling(
         };
         events.extend(parser.feed_line(&line));
         stdin.extend(parser.take_stdin());
+        ops.extend(parser.take_native_ops());
+        questions.extend(parser.take_questions());
         if let Some(tokens) = parser.occupancy()
             && gauge.last() != Some(&tokens)
         {
@@ -2332,11 +2345,23 @@ fn drive_capture_calling(
         events,
         stdin,
         gauge,
+        ops,
+        questions,
         fed,
         total: text.lines().count(),
         calls: returned,
         outcome: Box::new(parser).finish(),
     }
+}
+
+/// The engine-request replies among the drive's stdin frames: result
+/// frames answering a request the engine sent, parsed.
+fn reply_frames(stdin: &[String]) -> Vec<serde_json::Value> {
+    stdin
+        .iter()
+        .map(|frame| serde_json::from_str::<serde_json::Value>(frame).unwrap())
+        .filter(|frame| frame.get("result").is_some())
+        .collect()
 }
 
 /// The `agent.text` frames as `(text, final)` pairs.
@@ -2676,6 +2701,7 @@ fn a_queued_second_prompt_stays_outside_the_settled_turn() {
 
 #[test]
 fn a_subagent_turn_is_child_proof() {
+    const CHILD: &str = "01a02162-de51-7773-a36d-17fbb1114bfc";
     let run = drive_capture(
         &watched_spec(None),
         "subagent-turn.jsonl",
@@ -2713,10 +2739,404 @@ fn a_subagent_turn_is_child_proof() {
             !run.events.iter().any(|e| matches!(
                 e, Event::Log(log) if log.message.contains(name)
             )),
-            "{name} is consumed untyped, never degraded"
+            "{name} maps to native ops, never degraded"
         );
     }
+    // The lifecycle notifications map to native-node ops: the spawn
+    // opens the node keyed by the child session id, progress rides a
+    // node-attributed task update, and the finish closes it completed
+    // carrying the output.
+    let [open, started, progress, finished, close] = run.ops.as_slice() else {
+        panic!("expected the five lifecycle ops, got {:?}", run.ops);
+    };
+    let NativeOp::Open {
+        key,
+        parent,
+        name,
+        model,
+        turn_live,
+        ..
+    } = open
+    else {
+        panic!("expected the node open first, got {open:?}");
+    };
+    assert_eq!(key, CHILD);
+    assert_eq!(parent, &None);
+    assert_eq!(name.as_deref(), Some("Write sub.txt with done"));
+    assert_eq!(model.as_deref(), Some("grok-4.5"));
+    assert!(*turn_live, "the child runs from the spawn");
+    let NativeOp::Update { key, update } = started else {
+        panic!("expected the started update, got {started:?}");
+    };
+    assert_eq!(key, CHILD);
+    assert_eq!(update.phase, ctx::wire::TaskPhase::Started);
+    assert_eq!(update.status.as_deref(), Some("general-purpose"));
+    assert_eq!(
+        update.description.as_deref(),
+        Some("Write sub.txt with done")
+    );
+    let NativeOp::Update { update, .. } = progress else {
+        panic!("expected the progress update, got {progress:?}");
+    };
+    assert_eq!(update.phase, ctx::wire::TaskPhase::Updated);
+    let usage = update.usage.as_ref().unwrap();
+    assert_eq!(
+        (usage.tokens, usage.tool_uses, usage.duration_ms),
+        (5798, 1, 2031)
+    );
+    let NativeOp::Update { update, .. } = finished else {
+        panic!("expected the finished update, got {finished:?}");
+    };
+    assert_eq!(update.phase, ctx::wire::TaskPhase::Finished);
+    assert_eq!(update.status.as_deref(), Some("completed"));
+    assert_eq!(
+        update.summary.as_deref(),
+        Some("Created `/ws/wsub/sub.txt` with exactly: `done`")
+    );
+    let usage = update.usage.as_ref().unwrap();
+    assert_eq!(
+        (usage.tokens, usage.tool_uses, usage.duration_ms),
+        (5762, 1, 2600)
+    );
+    assert_eq!(
+        close,
+        &NativeOp::Close {
+            key: CHILD.to_owned(),
+            end: NativeEnd::Completed {
+                message: Some("Created `/ws/wsub/sub.txt` with exactly: `done`".to_owned()),
+            },
+        }
+    );
     assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+}
+
+#[test]
+fn the_depth_cap_keeps_the_tree_one_level_and_a_child_ask_carries_its_node() {
+    const CHILD: &str = "01a0216a-b535-7502-87d7-baf4422099d3";
+    let run = drive_capture(&watched_spec(None), "subagent-depth-cap.jsonl", &[], false);
+
+    assert_eq!(run.fed, run.total, "the capture ends without a settle");
+    let opens: Vec<&str> = run
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            NativeOp::Open { key, .. } => Some(key.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(opens, [CHILD], "depth caps at 1: no grandchild node opens");
+    assert!(
+        !run.ops
+            .iter()
+            .any(|op| matches!(op, NativeOp::Close { .. })),
+        "the truncated capture closes nothing; the session layer orphans the key"
+    );
+    // The child, denied its own spawn tool, asks through the same pipe
+    // with its own sessionId; the form carries the node key so the
+    // question attributes to the child's node, never the root.
+    let [question] = run.questions.as_slice() else {
+        panic!("expected the child's ask alone, got {:?}", run.questions);
+    };
+    assert_eq!(question.node.as_deref(), Some(CHILD));
+    assert_eq!(
+        question.id,
+        "call-0af40191-263c-47fe-a43d-c985d86ad788-12.0"
+    );
+    assert_eq!(
+        question.questions[0].prompt,
+        "spawn_subagent is not in my tool list (likely depth-limited). How should I proceed?"
+    );
+    assert_eq!(
+        run.outcome.end, None,
+        "no result arrived; the end stays unclassified for the truncation machinery"
+    );
+}
+
+#[test]
+fn an_answered_option_ask_surfaces_the_form_and_replies_the_label() {
+    let run = drive_capture_calling(
+        &watched_spec(None),
+        "ask-answered-option.jsonl",
+        &[(100, 4)],
+        false,
+        &[(
+            64,
+            DriveCall::Answer(
+                "call-5d48c4b0-c06b-425a-8770-320942749eb9-0.0",
+                serde_json::json!({
+                    "What color do you prefer?": {"selected": ["Blue"], "source": "operator"}
+                }),
+            ),
+        )],
+    );
+
+    assert_eq!(run.calls, [Some(true)]);
+    let [question] = run.questions.as_slice() else {
+        panic!("expected one question, got {:?}", run.questions);
+    };
+    assert_eq!(question.id, "call-5d48c4b0-c06b-425a-8770-320942749eb9-0.0");
+    assert_eq!(question.node, None, "the turn's own session asks");
+    let [spec] = question.questions.as_slice() else {
+        panic!("one entry, one form of one question");
+    };
+    assert_eq!(spec.prompt, "What color do you prefer?");
+    assert_eq!(spec.id, spec.prompt, "answers key on the question text");
+    let options = spec.options.as_ref().unwrap();
+    let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            "Blue (Recommended)",
+            "Red",
+            "Green",
+            "Yellow",
+            "Purple",
+            "Black",
+            "White"
+        ]
+    );
+    assert!(
+        options.iter().all(|o| o.detail.is_none()),
+        "option descriptions stay raw-log-only"
+    );
+    assert_eq!(spec.allow_other, Some(true), "free text rides one channel");
+    assert_eq!(spec.multi, None, "multiSelect null maps to absent");
+    assert_eq!(spec.freeform, None);
+    assert_eq!(
+        reply_frames(&run.stdin),
+        [serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "result": {"outcome": "accepted", "answers": {"What color do you prefer?": "Blue"}},
+        })],
+        "the answer map goes out verbatim, keyed by the question text"
+    );
+    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+}
+
+#[test]
+fn a_free_text_answer_rides_the_same_channel_as_the_labels() {
+    let run = drive_capture_calling(
+        &watched_spec(None),
+        "ask-answered-freetext.jsonl",
+        &[(100, 4)],
+        false,
+        &[(
+            56,
+            DriveCall::Answer(
+                "call-29d4539d-8ce1-4b43-8ea2-86c23ea1425a-0.0",
+                serde_json::json!({
+                    "What color do you prefer?": {
+                        "other": "chartreuse, and nothing else",
+                        "source": "operator",
+                    }
+                }),
+            ),
+        )],
+    );
+
+    assert_eq!(run.calls, [Some(true)]);
+    assert_eq!(
+        reply_frames(&run.stdin),
+        [serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "result": {
+                "outcome": "accepted",
+                "answers": {"What color do you prefer?": "chartreuse, and nothing else"},
+            },
+        })]
+    );
+    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+}
+
+#[test]
+fn an_expired_ask_replies_cancelled_and_the_turn_runs_on() {
+    let ask_id = "call-b2d572a8-18ee-4003-a032-8f9f864e8efe-0.0";
+    let run = drive_capture_calling(
+        &watched_spec(None),
+        "ask-outcome-cancelled.jsonl",
+        &[(100, 4)],
+        false,
+        &[
+            (56, DriveCall::Expire(ask_id)),
+            // The expiry dropped the record; a late resolution targets
+            // a dead id.
+            (60, DriveCall::Expire(ask_id)),
+        ],
+    );
+
+    assert_eq!(run.calls, [Some(true), Some(false)]);
+    assert_eq!(
+        reply_frames(&run.stdin),
+        [serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "result": {"outcome": "cancelled"},
+        })]
+    );
+    // The engine completes the tool with the declined message and runs
+    // to end_turn; the turn clock stood behind the park.
+    assert!(
+        run.events.iter().any(|e| matches!(
+            e,
+            Event::ToolFinished(f) if f.ok
+                && serde_json::to_string(f.result.as_ref().unwrap())
+                    .unwrap()
+                    .contains("User declined to answer")
+        )),
+        "the declined completion closes the ask's tool pair"
+    );
+    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+}
+
+#[test]
+fn the_engine_side_timeout_closes_the_ask_through_interaction_resolved() {
+    // The operator belt (GROK_ASK_USER_QUESTION_TIMEOUT_SECS) declined
+    // both asks engine-side: no cancellation for the outstanding
+    // request ever arrives - interaction_resolved is the only close
+    // signal - so a later resolution targets a dead id and drops.
+    let run = drive_capture_calling(
+        &watched_spec(None),
+        "ask-timeout-declined.jsonl",
+        &[(100, 4)],
+        false,
+        &[
+            (
+                60,
+                DriveCall::Answer(
+                    "call-8641c339-39f1-4831-b452-85a5308dbe88-0.0",
+                    serde_json::json!({"What color do you prefer?": {"selected": ["Blue"]}}),
+                ),
+            ),
+            (
+                124,
+                DriveCall::Answer(
+                    "call-2052972a-0f21-4b37-8148-2b7a594b164e-1.0",
+                    serde_json::json!({"Which color do you prefer?": {"selected": ["Blue"]}}),
+                ),
+            ),
+        ],
+    );
+
+    assert_eq!(run.calls, [Some(false), Some(false)]);
+    assert_eq!(run.questions.len(), 2, "both asks surfaced before closing");
+    assert!(
+        reply_frames(&run.stdin).is_empty(),
+        "nothing answers a closed request"
+    );
+    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+}
+
+#[test]
+fn an_interrupt_with_an_outstanding_ask_sends_the_cancel_and_no_answer() {
+    let run = drive_capture_calling(
+        &watched_spec(None),
+        "ask-unanswered-cancel.jsonl",
+        &[(100, 4)],
+        false,
+        &[(59, DriveCall::Interrupt)],
+    );
+
+    assert_eq!(run.calls, [Some(true)]);
+    assert_eq!(run.questions.len(), 1, "the parked ask surfaced");
+    assert!(
+        reply_frames(&run.stdin).is_empty(),
+        "no cancelled answer rides an interrupt; the cancel itself resolves the park"
+    );
+    assert!(
+        run.stdin.iter().any(|f| f.contains("\"session/cancel\"")),
+        "the interrupt is the bare cancel notification"
+    );
+    assert_eq!(run.outcome.end, Some(TurnEnd::Interrupted));
+}
+
+#[test]
+fn invalid_ask_replies_fail_the_tool_with_the_deserializer_text_and_the_turn_survives() {
+    let run = drive_capture(
+        &watched_spec(None),
+        "ask-invalid-response-variants.jsonl",
+        &[(100, 4)],
+        false,
+    );
+
+    assert_eq!(run.questions.len(), 3, "each retried ask surfaces again");
+    let failures: Vec<&str> = run
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolFinished(f) if !f.ok => f.error.as_deref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures.len(), 3, "each bad reply fails its tool call");
+    assert!(
+        failures
+            .iter()
+            .all(|error| error.contains("invalid response to user question")),
+        "the deserializer text reaches the model: {failures:?}"
+    );
+    assert_eq!(
+        run.outcome.end,
+        Some(TurnEnd::Completed),
+        "the turn survives every malformed reply"
+    );
+}
+
+#[test]
+fn the_perm_allow_capture_answers_the_drift_with_its_reject_once_option() {
+    let run = drive_capture(&watched_spec(None), "perm-allow.jsonl", &[(100, 4)], false);
+
+    assert_eq!(
+        reply_frames(&run.stdin),
+        [serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "result": {"outcome": {"outcome": "selected", "optionId": "reject-once"}},
+        })],
+        "the drift answer selects the capture's own reject_once option"
+    );
+    assert!(
+        run.events.iter().any(|e| matches!(
+            e,
+            Event::Log(log) if log.level == "warn" && log.message.contains("yolo posture")
+        )),
+        "the warning names the drift"
+    );
+    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+}
+
+#[test]
+fn the_perm_deny_capture_settles_completed_with_the_denial_visible() {
+    let run = drive_capture(&watched_spec(None), "perm-deny.jsonl", &[(100, 4)], false);
+
+    assert_eq!(
+        reply_frames(&run.stdin),
+        [serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "result": {"outcome": {"outcome": "selected", "optionId": "reject-once"}},
+        })]
+    );
+    // Rejection terminates the prompt: cancelled/PermissionRejected
+    // classifies completed, the denial visible on the stream.
+    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(folded(&run.outcome), (11_225, 59));
+}
+
+#[test]
+fn an_unanswered_permission_park_clears_through_the_cancel() {
+    let run = drive_capture(
+        &watched_spec(None),
+        "perm-unanswered-cancel.jsonl",
+        &[(100, 4)],
+        false,
+    );
+
+    // The drift answer still goes out; the capture's park was cleared
+    // by session/cancel, and MidTurnAbort settles interrupted.
+    assert_eq!(reply_frames(&run.stdin).len(), 1);
+    assert_eq!(run.outcome.end, Some(TurnEnd::Interrupted));
 }
 
 #[test]
@@ -3100,7 +3520,45 @@ fn an_interrupt_sends_the_cancel_notification_and_never_answers_an_ask() {
         !parser.interrupt(),
         "a settled turn ends through the caller"
     );
+    assert!(
+        !parser.expire_question("tc-1.0"),
+        "the terminal set dropped the outstanding record"
+    );
+    assert!(parser.take_stdin().is_empty());
     assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Interrupted));
+}
+
+#[test]
+fn a_child_sessions_interaction_resolved_closes_the_childs_ask() {
+    let mut parser = started_acp_drive();
+    // A child's ask rides the parent pipe under the child's own
+    // sessionId; the surfaced form carries the child's node key.
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":0,"method":"_x.ai/ask_user_question","params":{"sessionId":"s-child","toolCallId":"tc-child","questions":[{"question":"Proceed?","options":[],"multiSelect":false}]}}"#,
+    );
+    let questions = parser.take_questions();
+    let [question] = questions.as_slice() else {
+        panic!("expected the child's ask alone, got {questions:?}");
+    };
+    assert_eq!(question.id, "tc-child.0");
+    assert_eq!(question.node.as_deref(), Some("s-child"));
+    // The close rides the child's sessionId too: the record drops
+    // before the foreign-session consumption skips the frame.
+    let events = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-child","update":{"sessionUpdate":"interaction_resolved","tool_call_id":"tc-child"}}}"#,
+    );
+    assert!(
+        events.is_empty(),
+        "a child frame is consumed untyped: {events:?}"
+    );
+    assert!(
+        !parser.answer_question("tc-child.0", &serde_json::json!({"Proceed?": "yes"})),
+        "a resolution after the close targets a dead id"
+    );
+    assert!(
+        parser.take_stdin().is_empty(),
+        "nothing answers a closed request"
+    );
 }
 
 #[test]

@@ -38,16 +38,17 @@ use tokio_util::sync::CancellationToken;
 use ctx_engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport,
     LOGIN_CREDENTIAL_POLL, LOGIN_EXIT_GRACE, LOGIN_SILENCE_TIMEOUT, LoginCtx, LoginEnv, LoginFlow,
-    LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo, Profile, ProfileAuth, RateLimitSignal,
-    Sandbox, SessionFile, SilenceDeadline, SteerAdvert, SteerClass, TurnEnd, TurnOutcome,
-    TurnParser, TurnSpec, TurnUsage, UsageInfo, credentials_fresh, credentials_mtime, degraded,
-    failed, nonempty, oauth_status, proxy_env, read_credentials_json, remove_credentials_file,
-    run_login_scaffold, unsupported, uuid_v4,
+    LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo, NativeEnd, NativeOp, NativeQuestion,
+    Profile, ProfileAuth, RateLimitSignal, Sandbox, SessionFile, SilenceDeadline, SteerAdvert,
+    SteerClass, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
+    credentials_fresh, credentials_mtime, degraded, failed, nonempty, oauth_status, proxy_env,
+    read_credentials_json, remove_credentials_file, run_login_scaffold, unsupported, uuid_v4,
 };
 use ctx_sandbox::{ExecHandle, SandboxError, SandboxId};
 use ctx_wire::kits::ResolvedKit;
 use ctx_wire::wire::{
-    AgentReasoning, AgentText, Event, Log, ToolFinished, ToolStarted, error_chain,
+    AgentReasoning, AgentText, Event, Log, QuestionOption, QuestionSpec, TaskPhase, TaskUpdate,
+    TaskUsage, ToolFinished, ToolStarted, error_chain,
 };
 
 use crate::codex::{drain_lines, frame, now_unix_secs, strip_ansi, verification_url};
@@ -1326,10 +1327,17 @@ impl GrokParser {
 /// and turn totals as cross-checks the result wins over.
 /// `model_changed` is drive bookkeeping (the drive causes every
 /// firing), surfacing only an effort disagreeing with the turn's pin;
-/// `retry_state` maps to the rate-limit signal; the native-child
-/// lifecycle notifications and the interjection echo (ctx authored its
-/// text) are consumed untyped; everything else degrades to log under
-/// the standing rule. Usage settles from the result's `_meta.usage` in
+/// `retry_state` maps to the rate-limit signal; the `subagent_*`
+/// notifications map to native-node ops - the spawn opens the node
+/// keyed by the child session id, progress rides node-attributed task
+/// updates, the finish closes it, completed carrying the output and
+/// any other status closing it failed - while the child's own stream,
+/// riding the same pipe demuxed by `params.sessionId`, is consumed
+/// without degrade events and the parent `turn_completed` already
+/// includes the child's usage; the interaction brackets and the
+/// interjection echo (ctx authored its text) are consumed untyped;
+/// everything else degrades to log under the standing rule. Usage
+/// settles from the result's `_meta.usage` in
 /// camelCase: `inputTokens` already includes the cache read (the
 /// snake-case fold would double-count it), `outputTokens` rides alone
 /// with `reasoningTokens` a subset, cost is `costUsdTicks / 1e10`, and
@@ -1340,6 +1348,21 @@ impl GrokParser {
 /// stragglers, anything a late steer fabricates) never reopen the
 /// turn: replays and other sessions' frames stay untyped, everything
 /// else degrades to log and settles nothing.
+///
+/// Questions: `_x.ai/ask_user_question` parks the engine turn - the
+/// engine's default is no timeout at all - and routes to the ctx
+/// question surface through [`TurnParser::take_questions`], one form
+/// per entry. The resolution comes back through
+/// [`TurnParser::answer_question`], replied as the accepted map keyed
+/// by the request's own question texts, or through
+/// [`TurnParser::expire_question`] on the ctx-owned `ttl_s` deadline,
+/// replied `cancelled` - the tool completes with a declined message
+/// and the turn runs on. `interaction_resolved`, matched on
+/// `tool_call_id`, and the terminal set drop the outstanding record; a
+/// late resolution targets a dead id and drops, and an interrupt sends
+/// no answer at all. A child's request carries the child's sessionId
+/// and its forms attribute to the child's node; answering it is
+/// protocol plumbing on this same pipe.
 ///
 /// Steers ride `_x.ai/interject {sessionId, text}`, acknowledged by
 /// the double-nested queued result and echoed back as the interjection
@@ -1394,7 +1417,37 @@ pub struct GrokAcpParser {
     steered: u64,
     /// Text interjects sent so far, numbering their request ids.
     injects: u64,
+    /// Questions surfaced from `_x.ai/ask_user_question` and not yet
+    /// taken.
+    pending_questions: Vec<NativeQuestion>,
+    /// Native-node ops harvested from the `subagent_*` notifications
+    /// and not yet taken.
+    native_ops: Vec<NativeOp>,
+    /// Outstanding `_x.ai/ask_user_question` requests; a record drops
+    /// on `interaction_resolved` or the terminal set, and a resolution
+    /// after that targets a dead id and drops.
+    asks: Vec<OutstandingAsk>,
     over: bool,
+}
+
+/// One outstanding `_x.ai/ask_user_question` request: the request id
+/// the reply echoes, the `toolCallId` that `interaction_resolved`
+/// closes it by, and its question entries.
+#[derive(Debug)]
+struct OutstandingAsk {
+    request_id: Value,
+    tool_call_id: String,
+    entries: Vec<AskEntry>,
+}
+
+/// One question entry of an outstanding ask: the ctx-side question id
+/// its resolution routes back through, the engine-side question text
+/// keying the reply map, and the answer once one arrives.
+#[derive(Debug)]
+struct AskEntry {
+    question_id: String,
+    text: String,
+    answer: Option<String>,
 }
 
 impl GrokAcpParser {
@@ -1419,6 +1472,9 @@ impl GrokAcpParser {
             pending_steers: Vec::new(),
             steered: 0,
             injects: 0,
+            pending_questions: Vec::new(),
+            native_ops: Vec::new(),
+            asks: Vec::new(),
             over: false,
         }
     }
@@ -1436,6 +1492,7 @@ impl GrokAcpParser {
         self.over = true;
         self.gate_open = false;
         self.pending_steers.clear();
+        self.asks.clear();
         self.outcome.end = Some(TurnEnd::Failed);
         vec![Event::Log(Log {
             level: "error".to_owned(),
@@ -1468,6 +1525,10 @@ impl GrokAcpParser {
     /// so the turn-boundary fallback stays off too.
     fn close_gate(&mut self) -> Vec<Event> {
         self.gate_open = false;
+        // The terminal set drops the outstanding-ask records: no answer
+        // can reach the engine past the turn's end, and a late
+        // resolution targets a dead id.
+        self.asks.clear();
         let mut events = Vec::new();
         for (id, label) in std::mem::take(&mut self.pending_steers) {
             if (STEER_ID_BASE..INJECT_ID_BASE).contains(&id) {
@@ -1668,13 +1729,9 @@ impl GrokAcpParser {
         events
     }
 
-    /// A request from the engine to the client. The yolo posture
-    /// suppresses the permission round trip, so one arriving is drift:
-    /// it is answered with its own `reject_once` option - the turn then
-    /// settles as the completed-with-denial shape instead of parking -
-    /// and the warning names the drift so a posture regression is
-    /// diagnosable between pin bumps. Every other request degrades to
-    /// log unanswered.
+    /// A request from the engine to the client: the native ask routes
+    /// to the ctx question surface, a permission request is posture
+    /// drift, and every other request degrades to log unanswered.
     fn on_client_request(
         &mut self,
         id: &Value,
@@ -1682,9 +1739,130 @@ impl GrokAcpParser {
         method: &str,
         line: &str,
     ) -> Vec<Event> {
-        if method != "session/request_permission" {
+        match method {
+            "_x.ai/ask_user_question" => self.on_ask_request(id, params, line),
+            "session/request_permission" => self.on_permission_request(id, params),
+            _ => vec![degraded(line)],
+        }
+    }
+
+    /// A `_x.ai/ask_user_question` request: the engine parks its turn
+    /// until the reply. Each `questions` entry surfaces as one ctx
+    /// question form - the question text as the prompt, the option
+    /// labels as the options (descriptions stay raw-log-only), `multi`
+    /// from `multiSelect`, free text and option labels riding one
+    /// channel through `allow_other`; an entry without options is
+    /// freeform. A request from another session is a native child's -
+    /// its forms carry the node key so they attribute to the child's
+    /// node, and the reply rides this same pipe. The record drops on
+    /// `interaction_resolved` or the terminal set; ctx owns the
+    /// deadline, the engine's own default being no timeout at all.
+    fn on_ask_request(
+        &mut self,
+        id: &Value,
+        params: Option<&Map<String, Value>>,
+        line: &str,
+    ) -> Vec<Event> {
+        let Some(params) = params else {
+            return vec![degraded(line)];
+        };
+        let Some(tool_call_id) = params
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            return vec![degraded(line)];
+        };
+        let questions: Vec<&Map<String, Value>> = params
+            .get("questions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object)
+            .collect();
+        if questions.is_empty() {
             return vec![degraded(line)];
         }
+        let node = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|sid| {
+                self.outcome
+                    .engine_session
+                    .as_deref()
+                    .is_some_and(|own| own != *sid)
+            })
+            .map(str::to_owned);
+        let mut entries = Vec::with_capacity(questions.len());
+        for (index, question) in questions.iter().enumerate() {
+            let text = question
+                .get("question")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let options: Vec<QuestionOption> = question
+                .get("options")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|option| option.get("label").and_then(Value::as_str))
+                .filter(|label| !label.is_empty())
+                .map(|label| QuestionOption {
+                    label: label.to_owned(),
+                    detail: None,
+                })
+                .collect();
+            let spec = if options.is_empty() {
+                QuestionSpec {
+                    id: text.clone(),
+                    prompt: text.clone(),
+                    options: None,
+                    freeform: Some(true),
+                    multi: None,
+                    allow_other: None,
+                    notes: None,
+                }
+            } else {
+                QuestionSpec {
+                    id: text.clone(),
+                    prompt: text.clone(),
+                    options: Some(options),
+                    freeform: None,
+                    multi: question.get("multiSelect").and_then(Value::as_bool),
+                    allow_other: Some(true),
+                    notes: None,
+                }
+            };
+            let question_id = format!("{tool_call_id}.{index}");
+            self.pending_questions.push(NativeQuestion {
+                id: question_id.clone(),
+                node: node.clone(),
+                questions: vec![spec],
+            });
+            entries.push(AskEntry {
+                question_id,
+                text,
+                answer: None,
+            });
+        }
+        self.asks.push(OutstandingAsk {
+            request_id: id.clone(),
+            tool_call_id: tool_call_id.to_owned(),
+            entries,
+        });
+        Vec::new()
+    }
+
+    /// The yolo posture suppresses the permission round trip, so one
+    /// arriving is drift: it is answered with its own `reject_once`
+    /// option - the turn then settles as the completed-with-denial
+    /// shape instead of parking - and the warning names the drift so a
+    /// posture regression is diagnosable between pin bumps.
+    fn on_permission_request(
+        &mut self,
+        id: &Value,
+        params: Option<&Map<String, Value>>,
+    ) -> Vec<Event> {
         let reject = params
             .and_then(|p| p.get("options"))
             .and_then(Value::as_array)
@@ -1701,14 +1879,10 @@ impl GrokAcpParser {
                         .to_owned(),
             })];
         };
-        let mut reply = Map::new();
-        reply.insert("jsonrpc".to_owned(), json!("2.0"));
-        reply.insert("id".to_owned(), id.clone());
-        reply.insert(
-            "result".to_owned(),
+        self.pending_stdin.push(reply(
+            id,
             json!({"outcome": {"outcome": "selected", "optionId": option_id}}),
-        );
-        self.pending_stdin.push(Value::Object(reply).to_string());
+        ));
         vec![Event::Log(Log {
             level: "warn".to_owned(),
             message: "grok permission request arrived under the yolo posture; answered reject_once"
@@ -1733,6 +1907,11 @@ impl GrokAcpParser {
                 if is_replay(params) {
                     return Vec::new();
                 }
+                // `interaction_resolved` is the only close signal for
+                // an outstanding ask, and a child's rides the child's
+                // sessionId, so the bookkeeping runs ahead of the
+                // foreign-session consumption.
+                self.note_interaction_resolved(params);
                 // Another session's frame - a native child's stream
                 // rides the same pipe - is consumed without degrade
                 // events; the raw log keeps it. It never splits the
@@ -1781,16 +1960,22 @@ impl GrokAcpParser {
             }
             // Consumed untyped: the prompt echo carries nothing new,
             // streaming argument assembly rides the opening
-            // `tool_call`'s whole `rawInput`, and the native-child
-            // lifecycle notifications stay lifecycle bookkeeping on
-            // the parent stream; the raw log keeps them all.
+            // `tool_call`'s whole `rawInput`, and the interaction
+            // brackets are request bookkeeping handled at the
+            // notification layer; the raw log keeps them all.
             Some(
                 "user_message_chunk"
                 | "tool_call_delta_chunk"
-                | "subagent_spawned"
-                | "subagent_progress"
-                | "subagent_finished",
+                | "pending_interaction"
+                | "interaction_resolved",
             ) => Vec::new(),
+            // The native-child lifecycle notifications ride the parent
+            // stream and map to node ops: the spawn opens the node
+            // keyed by the child session id, progress rides
+            // node-attributed task updates, and the finish closes it.
+            Some("subagent_spawned") => self.on_subagent_spawned(update, line),
+            Some("subagent_progress") => self.on_subagent_progress(update, line),
+            Some("subagent_finished") => self.on_subagent_finished(update, line),
             Some("tool_call") => {
                 let mut events = self.flush();
                 match acp_tool_call_event(update) {
@@ -1902,6 +2087,131 @@ impl GrokAcpParser {
             level: "warn".to_owned(),
             message,
         })]
+    }
+
+    /// Drops the outstanding-ask record an `interaction_resolved`
+    /// update closes, matched on `tool_call_id`. The engine's own ask
+    /// timeout sends no cancellation for the outstanding request, so
+    /// this is the only close signal short of the terminal set; a
+    /// resolution arriving later targets a dead id and drops.
+    fn note_interaction_resolved(&mut self, params: Option<&Map<String, Value>>) {
+        let resolved = params
+            .and_then(|p| p.get("update"))
+            .filter(|u| {
+                u.get("sessionUpdate").and_then(Value::as_str) == Some("interaction_resolved")
+            })
+            .and_then(|u| u.get("tool_call_id"))
+            .and_then(Value::as_str);
+        if let Some(tool_call_id) = resolved {
+            self.asks.retain(|ask| ask.tool_call_id != tool_call_id);
+        }
+    }
+
+    /// A `subagent_spawned` notification: opens the native node keyed
+    /// by the child session id, named from `description`, with the
+    /// frame's `model`, and starts its task record with the
+    /// `subagent_type`. The child runs from the spawn, so the node
+    /// opens live.
+    fn on_subagent_spawned(&mut self, update: &Map<String, Value>, line: &str) -> Vec<Event> {
+        let Some(key) = subagent_key(update) else {
+            return vec![degraded(line)];
+        };
+        let text = |field: &str| {
+            update
+                .get(field)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        let description = text("description");
+        self.native_ops.push(NativeOp::Open {
+            key: key.clone(),
+            parent: None,
+            name: description.clone(),
+            model: text("model"),
+            phase_index: None,
+            phase_title: None,
+            transcript: None,
+            turn_live: true,
+        });
+        self.native_ops.push(NativeOp::Update {
+            key: key.clone(),
+            update: TaskUpdate {
+                agent_id: String::new(),
+                task_id: key,
+                phase: TaskPhase::Started,
+                call_id: None,
+                status: text("subagent_type"),
+                description,
+                summary: None,
+                usage: None,
+            },
+        });
+        Vec::new()
+    }
+
+    /// A `subagent_progress` notification: the child's token, tool,
+    /// and duration figures ride a node-attributed task update.
+    fn on_subagent_progress(&mut self, update: &Map<String, Value>, line: &str) -> Vec<Event> {
+        let Some(key) = subagent_key(update) else {
+            return vec![degraded(line)];
+        };
+        self.native_ops.push(NativeOp::Update {
+            key: key.clone(),
+            update: TaskUpdate {
+                agent_id: String::new(),
+                task_id: key,
+                phase: TaskPhase::Updated,
+                call_id: None,
+                status: None,
+                description: None,
+                summary: None,
+                usage: Some(subagent_usage(update, "tool_call_count")),
+            },
+        });
+        Vec::new()
+    }
+
+    /// A `subagent_finished` notification closes the node: `completed`
+    /// maps through carrying `output`, and any other status closes it
+    /// failed with the engine's status string.
+    fn on_subagent_finished(&mut self, update: &Map<String, Value>, line: &str) -> Vec<Event> {
+        let (Some(key), Some(status)) = (
+            subagent_key(update),
+            update
+                .get("status")
+                .and_then(Value::as_str)
+                .filter(|status| !status.is_empty()),
+        ) else {
+            return vec![degraded(line)];
+        };
+        let output = update
+            .get("output")
+            .and_then(Value::as_str)
+            .filter(|output| !output.is_empty())
+            .map(str::to_owned);
+        self.native_ops.push(NativeOp::Update {
+            key: key.clone(),
+            update: TaskUpdate {
+                agent_id: String::new(),
+                task_id: key.clone(),
+                phase: TaskPhase::Finished,
+                call_id: None,
+                status: Some(status.to_owned()),
+                description: None,
+                summary: output.clone(),
+                usage: Some(subagent_usage(update, "tool_calls")),
+            },
+        });
+        let end = if status == "completed" {
+            NativeEnd::Completed { message: output }
+        } else {
+            NativeEnd::Failed {
+                message: status.to_owned(),
+            }
+        };
+        self.native_ops.push(NativeOp::Close { key, end });
+        Vec::new()
     }
 
     /// A frame after the settled turn: teardown-window stragglers and
@@ -2021,6 +2331,62 @@ impl TurnParser for GrokAcpParser {
         std::mem::take(&mut self.pending_stdin)
     }
 
+    fn take_native_ops(&mut self) -> Vec<NativeOp> {
+        std::mem::take(&mut self.native_ops)
+    }
+
+    fn take_questions(&mut self) -> Vec<NativeQuestion> {
+        std::mem::take(&mut self.pending_questions)
+    }
+
+    fn answer_question(&mut self, id: &str, answers: &Value) -> bool {
+        let Some(index) = self
+            .asks
+            .iter()
+            .position(|ask| ask.entries.iter().any(|entry| entry.question_id == id))
+        else {
+            return false;
+        };
+        let ask = &mut self.asks[index];
+        for entry in &mut ask.entries {
+            if entry.question_id == id {
+                entry.answer = Some(answer_channel(answers.get(&entry.text)));
+            }
+        }
+        // The reply goes once every entry has resolved: one accepted
+        // frame, its map keyed by the request's own question texts -
+        // the engine validates neither keys nor values.
+        if ask.entries.iter().all(|entry| entry.answer.is_some()) {
+            let ask = self.asks.swap_remove(index);
+            let mut answers = Map::new();
+            for entry in ask.entries {
+                answers.insert(entry.text, Value::String(entry.answer.unwrap_or_default()));
+            }
+            self.pending_stdin.push(reply(
+                &ask.request_id,
+                json!({"outcome": "accepted", "answers": answers}),
+            ));
+        }
+        true
+    }
+
+    fn expire_question(&mut self, id: &str) -> bool {
+        let Some(index) = self
+            .asks
+            .iter()
+            .position(|ask| ask.entries.iter().any(|entry| entry.question_id == id))
+        else {
+            return false;
+        };
+        // One entry's expiry cancels the whole request: the reply
+        // completes the tool with a declined message and the turn runs
+        // on to `end_turn`.
+        let ask = self.asks.swap_remove(index);
+        self.pending_stdin
+            .push(reply(&ask.request_id, json!({"outcome": "cancelled"})));
+        true
+    }
+
     fn turn_over(&self) -> bool {
         self.over
     }
@@ -2028,6 +2394,60 @@ impl TurnParser for GrokAcpParser {
     fn finish(self: Box<Self>) -> TurnOutcome {
         self.outcome
     }
+}
+
+/// One JSON-RPC result frame answering an engine request, echoing its
+/// id verbatim.
+fn reply(id: &Value, result: Value) -> String {
+    let mut frame = Map::new();
+    frame.insert("jsonrpc".to_owned(), json!("2.0"));
+    frame.insert("id".to_owned(), id.clone());
+    frame.insert("result".to_owned(), result);
+    Value::Object(frame).to_string()
+}
+
+/// The node key of a `subagent_*` notification: `subagent_id`, which
+/// equals the child session id.
+fn subagent_key(update: &Map<String, Value>) -> Option<String> {
+    update
+        .get("subagent_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+/// The task-usage figures of a `subagent_*` notification; the tool
+/// counter's field name differs between progress and finish.
+fn subagent_usage(update: &Map<String, Value>, tools_field: &str) -> TaskUsage {
+    let count = |field: &str| update.get(field).and_then(Value::as_u64).unwrap_or(0);
+    TaskUsage {
+        tokens: count("tokens_used"),
+        tool_uses: count(tools_field),
+        duration_ms: count("duration_ms"),
+    }
+}
+
+/// The one channel an answer rides back to the engine: a freeform
+/// answer is its text, an option answer its selected labels - a
+/// multi-select still one string - with an `other` entry joining them.
+fn answer_channel(answer: Option<&Value>) -> String {
+    let Some(answer) = answer else {
+        return String::new();
+    };
+    if let Some(text) = answer.get("text").and_then(Value::as_str) {
+        return text.to_owned();
+    }
+    let mut parts: Vec<&str> = answer
+        .get("selected")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if let Some(other) = answer.get("other").and_then(Value::as_str) {
+        parts.push(other);
+    }
+    parts.join(", ")
 }
 
 /// Whether a frame is `session/load` replay traffic

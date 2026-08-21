@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -57,6 +57,9 @@ pub(crate) struct ScriptEngine {
     /// Texts the parsers' steer channels received; native texts record
     /// as `<key>:<text>`.
     steered_texts: Arc<Mutex<Vec<String>>>,
+    /// Question resolutions the parsers received: `<id>=<answers>` for
+    /// an answer, `<id>:expired` for a `ttl_s` expiry.
+    question_resolutions: Arc<Mutex<Vec<String>>>,
     /// Builds each turn's parser; `None` uses the fake parser.
     parser: Option<fn() -> Box<dyn TurnParser>>,
     /// Whether watched turns run the codex app-server drive: the engine
@@ -119,6 +122,7 @@ impl ScriptEngine {
             settings: None,
             steer_advert: SteerAdvert::default(),
             steered_texts: Arc::new(Mutex::new(Vec::new())),
+            question_resolutions: Arc::new(Mutex::new(Vec::new())),
             parser: None,
             app_server: false,
             runtime_window: false,
@@ -244,6 +248,11 @@ impl ScriptEngine {
     /// The texts the parsers' `steer_text` channel received so far.
     pub(crate) fn steered_texts(&self) -> Vec<String> {
         self.steered_texts.lock().unwrap().clone()
+    }
+
+    /// The question resolutions the parsers received, in order.
+    pub(crate) fn question_resolutions(&self) -> Vec<String> {
+        self.question_resolutions.lock().unwrap().clone()
     }
 
     /// Adds an adapter-declared reserved env key beyond [`SCRIPT_ENV`];
@@ -426,6 +435,7 @@ impl Engine for ScriptEngine {
             None => Box::new(SteerRecordingParser {
                 inner: FakeParser::default(),
                 steered: Arc::clone(&self.steered_texts),
+                resolutions: Arc::clone(&self.question_resolutions),
             }),
         }
     }
@@ -578,6 +588,7 @@ impl Engine for ScriptEngine {
 struct SteerRecordingParser {
     inner: FakeParser,
     steered: Arc<Mutex<Vec<String>>>,
+    resolutions: Arc<Mutex<Vec<String>>>,
 }
 
 impl TurnParser for SteerRecordingParser {
@@ -605,6 +616,32 @@ impl TurnParser for SteerRecordingParser {
 
     fn take_native_ops(&mut self) -> Vec<NativeOp> {
         self.inner.take_native_ops()
+    }
+
+    fn take_questions(&mut self) -> Vec<ctx::engine::NativeQuestion> {
+        self.inner.take_questions()
+    }
+
+    fn answer_question(&mut self, id: &str, answers: &serde_json::Value) -> bool {
+        let known = self.inner.answer_question(id, answers);
+        if known {
+            self.resolutions
+                .lock()
+                .unwrap()
+                .push(format!("{id}={answers}"));
+        }
+        known
+    }
+
+    fn expire_question(&mut self, id: &str) -> bool {
+        let known = self.inner.expire_question(id);
+        if known {
+            self.resolutions
+                .lock()
+                .unwrap()
+                .push(format!("{id}:expired"));
+        }
+        known
     }
 
     fn feed_transcript_line(&mut self, key: &str, line: &str) -> Vec<ctx::wire::Event> {
@@ -989,6 +1026,146 @@ impl Store for FaultStore {
 
     fn engine_state_dir(&self, sid: &str, engine: &str) -> Result<PathBuf, StoreError> {
         self.inner.engine_state_dir(sid, engine)
+    }
+}
+
+/// A [`Store`] decorator that parks the first append of a marked
+/// `agent.text` event until released, holding the session task inside
+/// that emit. The park happens on a blocking-pool thread, so the
+/// runtime keeps running: turn drivers feed on, timers fire, and the
+/// messages the session task would consume queue behind the park. Every
+/// other call delegates to the inner filesystem store.
+pub(crate) struct GateStore {
+    inner: Arc<FsStore>,
+    /// The `agent.text` content whose append parks.
+    gate_text: String,
+    armed: AtomicBool,
+    parked: AtomicBool,
+    release: (Mutex<bool>, Condvar),
+}
+
+impl GateStore {
+    pub(crate) fn new(inner: Arc<FsStore>, gate_text: &str) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            gate_text: gate_text.to_owned(),
+            armed: AtomicBool::new(true),
+            parked: AtomicBool::new(false),
+            release: (Mutex::new(false), Condvar::new()),
+        })
+    }
+
+    /// Whether the marked append has parked.
+    pub(crate) fn parked(&self) -> bool {
+        self.parked.load(Ordering::SeqCst)
+    }
+
+    /// Opens the gate; the parked append proceeds.
+    pub(crate) fn release(&self) {
+        let (open, cvar) = &self.release;
+        *open.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+}
+
+impl Store for GateStore {
+    fn create_session(&self, sid: &str, meta: &SessionMeta) -> Result<(), StoreError> {
+        self.inner.create_session(sid, meta)
+    }
+
+    fn read_meta(&self, sid: &str) -> Result<SessionMeta, StoreError> {
+        self.inner.read_meta(sid)
+    }
+
+    fn write_meta(&self, sid: &str, meta: &SessionMeta) -> Result<(), StoreError> {
+        self.inner.write_meta(sid, meta)
+    }
+
+    fn append_event(&self, sid: &str, event: &Event) -> Result<EventFrame, StoreError> {
+        if matches!(event, Event::AgentText(t) if t.text == self.gate_text)
+            && self.armed.swap(false, Ordering::SeqCst)
+        {
+            self.parked.store(true, Ordering::SeqCst);
+            let (open, cvar) = &self.release;
+            let mut open = open.lock().unwrap();
+            while !*open {
+                open = cvar.wait(open).unwrap();
+            }
+        }
+        self.inner.append_event(sid, event)
+    }
+
+    fn events_after(&self, sid: &str, after_seq: u64) -> Result<Vec<EventFrame>, StoreError> {
+        self.inner.events_after(sid, after_seq)
+    }
+
+    fn last_seq(&self, sid: &str) -> Result<u64, StoreError> {
+        self.inner.last_seq(sid)
+    }
+
+    fn list_sessions(&self) -> Result<SessionListing, StoreError> {
+        self.inner.list_sessions()
+    }
+
+    fn delete_session(&self, sid: &str) -> Result<(), StoreError> {
+        self.inner.delete_session(sid)
+    }
+
+    fn create_raw_turn(&self, sid: &str, turn: &str) -> Result<RawTurn, StoreError> {
+        self.inner.create_raw_turn(sid, turn)
+    }
+
+    fn raw_turn_count(&self, sid: &str) -> Result<u32, StoreError> {
+        self.inner.raw_turn_count(sid)
+    }
+
+    fn run_dir(&self, sid: &str) -> Result<PathBuf, StoreError> {
+        self.inner.run_dir(sid)
+    }
+
+    fn engine_state_dir(&self, sid: &str, engine: &str) -> Result<PathBuf, StoreError> {
+        self.inner.engine_state_dir(sid, engine)
+    }
+}
+
+/// A rig whose manager and harness share a [`GateStore`]; the inner
+/// [`FsStore`] is exposed for polling reads that pass the gate.
+pub(crate) struct GatedRig {
+    pub(crate) manager: Arc<SessionManager>,
+    pub(crate) harness: Arc<HarnessServer>,
+    pub(crate) store: Arc<FsStore>,
+    pub(crate) gate: Arc<GateStore>,
+    pub(crate) engine: Arc<ScriptEngine>,
+    _dir: tempfile::TempDir,
+}
+
+pub(crate) fn rig_gated(scripts: &[String], gate_text: &str) -> GatedRig {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+    let gate = GateStore::new(Arc::clone(&store), gate_text);
+    let runner = RecordingRunner::new();
+    let engine = ScriptEngine::new(scripts);
+    let mut config = ManagerConfig::default();
+    dir.path().clone_into(&mut config.state_dir);
+    let manager = Arc::new(SessionManager::new(
+        Arc::clone(&gate) as Arc<dyn Store>,
+        Arc::new(EventHub::default()),
+        Arc::clone(&runner) as Arc<dyn ProcessRunner>,
+        config,
+    ));
+    manager.register_engine(Arc::clone(&engine) as Arc<dyn Engine>);
+    let harness = Arc::new(HarnessServer::new(
+        Arc::clone(&manager),
+        Arc::clone(&gate) as Arc<dyn Store>,
+        HarnessConfig::default(),
+    ));
+    GatedRig {
+        manager,
+        harness,
+        store,
+        gate,
+        engine,
+        _dir: dir,
     }
 }
 

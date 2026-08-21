@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ctx::harness::HarnessConfig;
 use ctx::server::EventHub;
@@ -1089,4 +1090,54 @@ async fn a_re_driven_codex_child_reopens_a_fresh_node() {
     );
 
     assert_eq!(finished(&events, "a1").status, AgentStatus::Completed);
+}
+
+#[tokio::test]
+async fn a_native_nodes_question_attributes_to_the_node_and_answers_route_back() {
+    let rig = rig(&[lines(&[
+        native_open(json!({"key": "n1", "name": "child", "turn_live": true})),
+        json!({"ask": {"id": "nq-n1", "prompt": "Continue?", "options": ["Yes"], "node": "n1"}})
+            .to_string(),
+        sleep_line(4_000),
+        final_line("done"),
+        EXIT_OK.to_owned(),
+    ])]);
+    let sid = rig.manager.create_session(create_spec("go")).await.unwrap();
+
+    // The node's question attributes to the node's agent id, never the
+    // reporting root.
+    let events = wait_until(&rig.store, &sid, |events| {
+        events.iter().any(|e| matches!(e, Event::QuestionAsked(_)))
+    })
+    .await;
+    let asked = events
+        .iter()
+        .find_map(|e| match e {
+            Event::QuestionAsked(q) => Some(q),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(asked.agent_id, "a2", "the child's node carries the ask");
+    assert_eq!(asked.question_id, "nq-n1");
+
+    // Answering it is protocol plumbing through the reporting turn's
+    // parser, not a ctx surface driving the observe-only node.
+    rig.harness
+        .answer_question("nq-n1", json!({"Continue?": {"selected": ["Yes"]}}))
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rig.engine.question_resolutions().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the answer never reached the parser"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        rig.engine.question_resolutions()[0].starts_with("nq-n1="),
+        "got {:?}",
+        rig.engine.question_resolutions()
+    );
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
 }

@@ -14,7 +14,7 @@ use ctx::engine::fake::SCRIPT_ENV;
 use ctx::engine::grok::GrokEngine;
 use ctx::engine::opencode::OpencodeEngine;
 use ctx::engine::{Engine, ExecSpec};
-use ctx::harness::HarnessConfig;
+use ctx::harness::{AnswerError, HarnessConfig};
 use ctx::sandbox::{
     ExecChunk, ExecHandle, ExecStream, SandboxDriver, SandboxError, SandboxId, SandboxInfo,
     SandboxSpec,
@@ -26,8 +26,8 @@ use ctx::session::{
 };
 use ctx::store::{FsStore, Store};
 use ctx::wire::{
-    AgentStatus, Caps, EgressSpec, EngineDeathPolicy, Event, Policies, RateLimitAction,
-    RateLimitPolicy, RateLimitedAction, SessionState,
+    AgentStatus, Caps, EgressSpec, EngineDeathPolicy, Event, Policies, QuestionPolicy,
+    RateLimitAction, RateLimitPolicy, RateLimitedAction, SessionState,
 };
 use serde_json::json;
 
@@ -2966,4 +2966,304 @@ async fn a_turn_file_write_failure_settles_not_run_and_never_spawns() {
         "first prompt",
         "the stale file is never handed to an exec"
     );
+}
+
+/// The script line surfacing one engine-asked question.
+fn ask_line(id: &str, prompt: &str, options: &[&str]) -> String {
+    json!({"ask": {"id": id, "prompt": prompt, "options": options}}).to_string()
+}
+
+#[tokio::test]
+async fn an_engine_asked_question_routes_its_answer_into_the_running_turn() {
+    let rig = common_fake::rig(&[lines(&[
+        ask_line("nq-1", "Pick a color", &["Blue", "Red"]),
+        sleep_line(4_000),
+        final_line("done"),
+        EXIT_OK.to_owned(),
+    ])]);
+    let sid = rig.manager.create_session(create_spec("go")).await.unwrap();
+
+    // The engine's ask lands on the ctx question surface: the form
+    // registers and question.asked carries it, stamped with the asking
+    // agent.
+    let events = wait_until(&rig.store, &sid, |events| {
+        events.iter().any(|e| matches!(e, Event::QuestionAsked(_)))
+    })
+    .await;
+    let asked = events
+        .iter()
+        .find_map(|e| match e {
+            Event::QuestionAsked(q) => Some(q),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(asked.question_id, "nq-1");
+    assert_eq!(asked.agent_id, "a1");
+    assert_eq!(asked.questions[0].prompt, "Pick a color");
+
+    // The operator's answer validates against the stored form and
+    // rides back into the running turn's parser.
+    let resolution = rig
+        .harness
+        .answer_question("nq-1", json!({"Pick a color": {"selected": ["Blue"]}}))
+        .await
+        .unwrap();
+    assert_eq!(resolution, PendingResolution::Blocking);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rig.engine.question_resolutions().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the answer never reached the parser"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let delivered = rig.engine.question_resolutions();
+    assert!(
+        delivered[0].starts_with("nq-1=") && delivered[0].contains("\"Blue\""),
+        "got {delivered:?}"
+    );
+    assert!(
+        delivered[0].contains("\"source\":\"operator\""),
+        "the delivered object is source-stamped: {delivered:?}"
+    );
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::QuestionExpired(_))),
+        "an answered question never expires"
+    );
+}
+
+#[tokio::test]
+async fn an_engine_question_still_open_at_the_turn_end_expires_and_late_answers_read_stale() {
+    let rig = common_fake::rig(&[lines(&[
+        ask_line("nq-2", "Pick a color", &[]),
+        final_line("done"),
+        EXIT_OK.to_owned(),
+    ])]);
+    let sid = rig.manager.create_session(create_spec("go")).await.unwrap();
+
+    // The turn ends with the ask outstanding: no answer can reach the
+    // engine any more, so the wait expires instead of parking the
+    // session forever.
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::QuestionExpired(q) if q.question_id == "nq-2")),
+        "the turn's end expires the open question: {events:#?}"
+    );
+    let err = rig
+        .harness
+        .answer_question("nq-2", json!("blue"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AnswerError::Stale { .. }), "got {err:?}");
+    assert!(
+        rig.engine.question_resolutions().is_empty(),
+        "nothing delivers into a finished turn"
+    );
+}
+
+#[tokio::test]
+async fn a_question_ttl_expiry_resolves_the_engine_ask_mid_turn() {
+    let mut spec = create_spec("go");
+    spec.policies = Some(Policies {
+        question: Some(QuestionPolicy {
+            block_s: 120,
+            ttl_s: Some(1),
+        }),
+        ..Policies::default()
+    });
+    let rig = common_fake::rig(&[lines(&[
+        ask_line("nq-3", "Pick a color", &["Blue"]),
+        sleep_line(6_000),
+        final_line("done"),
+        EXIT_OK.to_owned(),
+    ])]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+
+    // ctx owns the deadline: the ttl lapses mid-turn, the expiry lands
+    // in the event log, and the parser resolves the engine's request
+    // as declined so the turn runs on.
+    let events = wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::QuestionExpired(q) if q.question_id == "nq-3"))
+    })
+    .await;
+    assert!(
+        events.iter().any(|e| matches!(e, Event::QuestionAsked(_))),
+        "the expiry follows the ask"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rig.engine.question_resolutions().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the expiry never reached the parser"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(rig.engine.question_resolutions(), ["nq-3:expired"]);
+    let err = rig
+        .harness
+        .answer_question("nq-3", json!({"Pick a color": {"selected": ["Blue"]}}))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AnswerError::Stale { .. }), "got {err:?}");
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+}
+
+#[tokio::test]
+async fn an_answer_racing_the_question_deadline_still_reaches_the_engine() {
+    // The narrow interleave: the waiter's ttl wins its select and it
+    // exits after sending the deadline message; the operator's answer
+    // claims the watch before the session task processes it. The lost
+    // expiry claim must deliver the settled answer itself - the waiter
+    // that would have carried it is gone. The gated store parks the
+    // session task inside the marked text append, so the deadline
+    // message queues behind the park while the answer claims.
+    let mut spec = create_spec("go");
+    spec.policies = Some(Policies {
+        question: Some(QuestionPolicy {
+            block_s: 120,
+            ttl_s: Some(1),
+        }),
+        ..Policies::default()
+    });
+    let rig = common_fake::rig_gated(
+        &[lines(&[
+            ask_line("nq-4", "Pick a color", &["Blue"]),
+            text_line("gate"),
+            sleep_line(8_000),
+            final_line("done"),
+            EXIT_OK.to_owned(),
+        ])],
+        "gate",
+    );
+    let sid = rig.manager.create_session(spec).await.unwrap();
+
+    // The question registers before the park: the ask and the marked
+    // text ride the same message channel in order.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !rig.gate.parked() {
+        assert!(Instant::now() < deadline, "the marked append never parked");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The ttl lapses against the parked consumer: the waiter sends the
+    // deadline message and exits.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // The answer claims the watch now; its manager half queues behind
+    // the park, so the call runs as its own task.
+    let harness = Arc::clone(&rig.harness);
+    let answer = tokio::spawn(async move {
+        harness
+            .answer_question("nq-4", json!({"Pick a color": {"selected": ["Blue"]}}))
+            .await
+    });
+    // The claim is synchronous and precedes the blocked manager call:
+    // once a probe reads stale, the answer owns the watch.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let probe = rig.harness.answer_question("nq-4", json!(42)).await;
+        if matches!(probe, Err(AnswerError::Stale { .. })) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the answer never claimed");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    rig.gate.release();
+
+    // The answerer is told the answer landed while the wait blocked.
+    let resolution = answer.await.unwrap().unwrap();
+    assert_eq!(resolution, PendingResolution::Blocking);
+    // The deadline message, processed after the claim, delivers the
+    // settled answer into the running turn.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rig.engine.question_resolutions().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the raced answer never reached the parser"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let delivered = rig.engine.question_resolutions();
+    assert!(
+        delivered[0].starts_with("nq-4=") && delivered[0].contains("\"Blue\""),
+        "got {delivered:?}"
+    );
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::QuestionExpired(_))),
+        "the answered question never expires"
+    );
+}
+
+#[tokio::test]
+async fn a_colliding_engine_question_id_never_clobbers_the_open_watch() {
+    let script = |prompt: &str| {
+        lines(&[
+            ask_line("nq-dup", prompt, &["Blue"]),
+            sleep_line(4_000),
+            final_line("done"),
+            EXIT_OK.to_owned(),
+        ])
+    };
+    let rig = common_fake::rig(&[script("Pick a color"), script("Pick a shape")]);
+    let first = rig.manager.create_session(create_spec("go")).await.unwrap();
+    wait_until(&rig.store, &first, |events| {
+        events.iter().any(|e| matches!(e, Event::QuestionAsked(_)))
+    })
+    .await;
+
+    // The second session reuses the id: its registration refuses
+    // instead of clobbering the open watch, and its parser resolves
+    // the ask as expired.
+    let second = rig.manager.create_session(create_spec("go")).await.unwrap();
+    wait_until(&rig.store, &second, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Log(l) if l.message.contains("not registered")))
+    })
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !rig
+        .engine
+        .question_resolutions()
+        .contains(&"nq-dup:expired".to_owned())
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the refused ask never resolved as expired"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // The first session's watch is intact: the answer still routes
+    // into its running turn.
+    let resolution = rig
+        .harness
+        .answer_question("nq-dup", json!({"Pick a color": {"selected": ["Blue"]}}))
+        .await
+        .unwrap();
+    assert_eq!(resolution, PendingResolution::Blocking);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !rig
+        .engine
+        .question_resolutions()
+        .iter()
+        .any(|r| r.starts_with("nq-dup=") && r.contains("\"Blue\""))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the answer never reached the first session's parser"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    wait_state(&rig.store, &first, SessionState::Completed).await;
+    wait_state(&rig.store, &second, SessionState::Completed).await;
 }
