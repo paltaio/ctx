@@ -196,6 +196,7 @@ fn codex_turn_spec(prompt: &str) -> TurnSpec {
         settings: None,
         kit: None,
         watched: false,
+        carry: false,
     }
 }
 
@@ -387,6 +388,7 @@ fn opencode_turn_spec(prompt: &str) -> TurnSpec {
         settings: None,
         kit: None,
         watched: false,
+        carry: false,
     }
 }
 
@@ -476,6 +478,7 @@ fn grok_turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
         settings: None,
         kit: None,
         watched: false,
+        carry: false,
     }
 }
 

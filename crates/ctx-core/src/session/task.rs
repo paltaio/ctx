@@ -5619,6 +5619,7 @@ impl SessionTask {
         // history to inherit gets it as a prompt prefix, sized here at
         // the boundary where the rebind applied.
         let carry = self.prepare_carry(id).await;
+        let carried = carry.is_some();
         let prompt = match &carry {
             Some((text, _)) => format!("{text}{BATCH_SEPARATOR}{prompt}"),
             None => prompt,
@@ -5643,7 +5644,7 @@ impl SessionTask {
             return;
         };
         let Some((exec, parser, turn_steer, files)) =
-            self.prepare_turn(id, prompt, &caps, prologue)
+            self.prepare_turn(id, prompt, carried, &caps, prologue)
         else {
             return;
         };
@@ -5940,6 +5941,7 @@ impl SessionTask {
         &mut self,
         id: &str,
         prompt: String,
+        carry: bool,
         caps: &Caps,
         prologue: String,
     ) -> Option<PreparedTurn> {
@@ -5971,6 +5973,7 @@ impl SessionTask {
                 .or_else(|| agent.settings.clone()),
             kit: self.meta.kit.clone(),
             watched: armed,
+            carry,
         };
         agent.turn_resumed = spec.engine_session.is_some();
         agent.turns_used += 1;

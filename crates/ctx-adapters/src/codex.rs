@@ -976,7 +976,8 @@ fn effective_prompt(t: &TurnSpec) -> String {
     }
 }
 
-fn frame(id: Option<u64>, method: &str, params: Option<Value>) -> String {
+/// One JSON-RPC frame as a wire line.
+pub(crate) fn frame(id: Option<u64>, method: &str, params: Option<Value>) -> String {
     let mut msg = Map::new();
     msg.insert("jsonrpc".to_owned(), json!("2.0"));
     if let Some(id) = id {

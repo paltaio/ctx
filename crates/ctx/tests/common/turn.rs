@@ -81,6 +81,7 @@ pub(crate) fn spec(model: &str, engine_session: Option<&str>) -> TurnSpec {
         settings: None,
         kit: None,
         watched: false,
+        carry: false,
     }
 }
 

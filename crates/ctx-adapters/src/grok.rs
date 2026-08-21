@@ -16,6 +16,14 @@
 //! `system_prompt_extra` appends after it inside the same value. Auth
 //! is a profile `auth.json` or the `XAI_API_KEY` env var on the exec
 //! env alone.
+//!
+//! Watched turns run the ACP drive instead: `grok agent stdio`,
+//! spawned per turn and driven inside the parser (see
+//! [`GrokAcpParser`]), with the native subagent tool left enabled. A
+//! watched turn whose composed prompt exceeds the inline boundary, or
+//! whose prompt carries an engine-switch carry replay, demotes to the
+//! exec path ([`effective_watched`], the one predicate every watched
+//! seam branches on).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -41,7 +49,7 @@ use ctx_wire::wire::{
     AgentReasoning, AgentText, Event, Log, ToolFinished, ToolStarted, error_chain,
 };
 
-use crate::codex::{drain_lines, now_unix_secs, strip_ansi, verification_url};
+use crate::codex::{drain_lines, frame, now_unix_secs, strip_ansi, verification_url};
 
 pub const ENGINE_ID: &str = "grok";
 
@@ -143,6 +151,22 @@ mcps = false
 default_skills_installs_purged = true
 ";
 
+/// The largest composed `session/prompt` text block a watched turn
+/// carries inline, in UTF-8 bytes. Above it grok spills the prompt to
+/// a session-dir file and hands the model a truncated pointer message
+/// instead, so bigger turns demote to the exec path; a block of
+/// exactly this size stays watched.
+const ACP_PROMPT_MAX_BYTES: usize = 24576;
+
+/// The ACP drive's own request ids. Incoming frames classify by
+/// direction, never id - the engine's request counter starts at 0 and
+/// collides with client-chosen ids - so these only need to be distinct
+/// from each other.
+const INIT_ID: u64 = 1;
+const SESSION_REQ_ID: u64 = 2;
+const SET_MODEL_REQ_ID: u64 = 3;
+const PROMPT_REQ_ID: u64 = 4;
+
 /// The context window of every catalog model, in tokens. Model strings
 /// are engine-validated against the embedded catalog - a bad `-m`
 /// fails the exec before any turn - so any model that runs a turn is a
@@ -188,6 +212,9 @@ impl Engine for GrokEngine {
     }
 
     fn turn_command(&self, t: &TurnSpec) -> ExecSpec {
+        if effective_watched(t) {
+            return agent_command(t);
+        }
         let mut argv = vec![BIN.to_owned(), "--prompt-file".to_owned()];
         argv.push(format!("{ENGINE_STATE_MOUNT}/{}", prompt_file_name(t)));
         argv.extend(
@@ -235,11 +262,15 @@ impl Engine for GrokEngine {
 
     /// The per-turn prompt file: the turn's prompt bytes verbatim, in
     /// the per-agent name the exec argv also derives from the spec.
-    /// `system_prompt_extra` never enters it; it rides `--rules`.
+    /// `system_prompt_extra` never enters it; it rides `--rules`. A
+    /// watched turn's prompt rides `session/prompt` and needs no file.
     fn turn_files(&self, t: &TurnSpec) -> Vec<SessionFile> {
+        if effective_watched(t) {
+            return Vec::new();
+        }
         vec![SessionFile {
             name: prompt_file_name(t),
-            content: t.prompt.clone(),
+            content: composed_prompt(t).to_owned(),
         }]
     }
 
@@ -248,6 +279,9 @@ impl Engine for GrokEngine {
     }
 
     fn turn_parser(&self, t: &TurnSpec) -> Box<dyn TurnParser> {
+        if effective_watched(t) {
+            return Box::new(GrokAcpParser::new(t));
+        }
         // A resume knows its engine session from the spec, so the
         // parser starts with the id `end.sessionId` is cross-checked
         // against; a fresh turn's minted `-s` id reaches the parser
@@ -384,6 +418,84 @@ fn prompt_file_name(t: &TurnSpec) -> String {
     format!("prompt-{}.txt", t.agent)
 }
 
+/// The turn's composed prompt text block: the bytes the exec path
+/// writes to the prompt file and the drive sends in `session/prompt`.
+/// Every prompt-side composition lands here alone, so the demotion
+/// predicate measures exactly what the wire carries.
+fn composed_prompt(t: &TurnSpec) -> &str {
+    &t.prompt
+}
+
+/// The one predicate every watched seam branches on: a turn runs the
+/// ACP drive only when it is watched, carries no engine-switch carry
+/// replay (the carry contract binds to the byte-exact exec channel),
+/// and its composed text block fits the inline boundary. A demoted
+/// turn is an ordinary exec turn, prompt file, exec env, and exec
+/// parser included.
+fn effective_watched(t: &TurnSpec) -> bool {
+    t.watched && !t.carry && composed_prompt(t).len() <= ACP_PROMPT_MAX_BYTES
+}
+
+/// The watched-turn exec: `grok agent stdio` with the pins on the
+/// agent flags, the `initialize` and session requests pipelined on
+/// stdin, and stdin held open for the drive. The model and effort ride
+/// the argv as the one authoritative channel; `session/new._meta` never
+/// carries them. The process does not exit at turn end on its own; the
+/// turn task shuts it down by closing stdin once the parser reports
+/// the turn over.
+fn agent_command(t: &TurnSpec) -> ExecSpec {
+    let init = frame(
+        Some(INIT_ID),
+        "initialize",
+        Some(json!({"protocolVersion": 1, "clientCapabilities": {}})),
+    );
+    let session = match t.engine_session.as_deref() {
+        Some(session) => frame(
+            Some(SESSION_REQ_ID),
+            "session/load",
+            Some(json!({
+                "sessionId": session,
+                "cwd": "/workspace",
+                "mcpServers": [],
+            })),
+        ),
+        None => frame(
+            Some(SESSION_REQ_ID),
+            "session/new",
+            Some(json!({
+                "cwd": "/workspace",
+                "mcpServers": [],
+                "_meta": {"yoloMode": true},
+            })),
+        ),
+    };
+    let mut argv = vec![
+        BIN.to_owned(),
+        "agent".to_owned(),
+        "--always-approve".to_owned(),
+        "-m".to_owned(),
+        t.model.clone(),
+    ];
+    if let Some(effort) = &t.effort {
+        argv.push("--effort".to_owned());
+        argv.push(effort.clone());
+    }
+    if let Some(rules) = rules_value(t) {
+        argv.push("--rules".to_owned());
+        argv.push(rules);
+    }
+    argv.push("--disable-web-search".to_owned());
+    argv.push("stdio".to_owned());
+    ExecSpec::Sandbox {
+        argv,
+        env: grok_agent_env(),
+        cwd: Some("/workspace".to_owned()),
+        stdin: Some(format!("{init}\n{session}\n")),
+        interactive: true,
+        tty: false,
+    }
+}
+
 /// The `--rules` value: the definition's per-agent extra appends after
 /// the session's own prologue, which the flag already carries.
 fn rules_value(t: &TurnSpec) -> Option<String> {
@@ -410,6 +522,16 @@ fn grok_env() -> Vec<(String, String)> {
     env.extend(PINNED_ENV.map(|(k, v)| (k.to_owned(), v.to_owned())));
     env.extend(proxy_env());
     extend_lowercase_proxy(&mut env);
+    env
+}
+
+/// The env a watched turn's drive gets: the exec set minus
+/// `GROK_SUBAGENTS`, leaving the native subagent tool available - a
+/// child's whole stream rides the same stdio pipe, so observation
+/// costs nothing. Exec and demoted turns keep the `=0` pin.
+fn grok_agent_env() -> Vec<(String, String)> {
+    let mut env = grok_env();
+    env.retain(|(key, _)| key != "GROK_SUBAGENTS");
     env
 }
 
@@ -1113,6 +1235,366 @@ impl GrokParser {
             level: "error".to_owned(),
             message: format!("{label}: {message}"),
         })]
+    }
+}
+
+/// The `grok agent stdio` drive for one watched turn: a stateful
+/// JSON-RPC client writing frames through `take_stdin`.
+///
+/// The exec pipelines `initialize` and the session request on stdin.
+/// This parser answers the session response with `session/prompt`
+/// carrying the composed text block; a resume pins the turn's model
+/// through `session/set_model` first, because a loaded session's
+/// stored model beats the `-m` flag. The turn settles solely on the
+/// `session/prompt` result: `end_turn` completes, `cancelled` splits
+/// on the cancellation category, and no error result ever settles a
+/// turn as completed. A `session/load` error result is the lost-
+/// session shape; every other error result to a drive request fails
+/// the turn. The `turn_completed` and `prompt_complete` announcements
+/// are cross-checks - a stop reason disagreeing with the result
+/// surfaces as a log warning and the result wins - and a stream ending
+/// without the result stays unclassified for the truncation machinery;
+/// exit codes never classify (stdin EOF mid-turn exits 0 with no
+/// terminal frames, the same silence as a kill).
+///
+/// Frame routing: direction, never id, classifies - the engine's
+/// request ids are a per-process counter from 0, colliding with
+/// client-chosen ids - so a frame carrying both `method` and `id` is a
+/// request to the client and a frame with `id` and `result`/`error` a
+/// response. Session demux rides `params.sessionId`: another session's
+/// frames (a native child's stream rides the same pipe) are consumed
+/// without degrade events, and `session/load` replay frames
+/// (`params._meta.isReplay`) never settle turns or emit typed events;
+/// the raw log keeps both. The update stream stays at the degrade
+/// floor here: frames the drive does not consume surface as log events
+/// under the standing rule.
+#[derive(Debug)]
+pub struct GrokAcpParser {
+    outcome: TurnOutcome,
+    /// The composed `session/prompt` text block.
+    prompt: String,
+    model: String,
+    /// Frames awaiting a stdin write, drained via `take_stdin`.
+    pending_stdin: Vec<String>,
+    /// The stop reason `turn_completed` announced, cross-checked
+    /// against the result.
+    announced_stop: Option<String>,
+    over: bool,
+}
+
+impl GrokAcpParser {
+    /// The drive for one watched turn: a resume starts on the engine
+    /// session ctx stored, a fresh turn takes the engine-minted id
+    /// from the `session/new` result.
+    pub fn new(t: &TurnSpec) -> Self {
+        Self {
+            outcome: TurnOutcome {
+                engine_session: t.engine_session.clone(),
+                ..TurnOutcome::default()
+            },
+            prompt: composed_prompt(t).to_owned(),
+            model: t.model.clone(),
+            pending_stdin: Vec::new(),
+            announced_stop: None,
+            over: false,
+        }
+    }
+
+    /// Ends the turn failed and over: the engine stays up after an
+    /// error result, so the caller still shuts it down.
+    fn fatal(&mut self, message: &str) -> Vec<Event> {
+        self.over = true;
+        self.outcome.end = Some(TurnEnd::Failed);
+        vec![Event::Log(Log {
+            level: "error".to_owned(),
+            message: format!("grok turn failed: {message}"),
+        })]
+    }
+
+    /// Queues the `session/prompt` request once a session is bound.
+    fn push_prompt(&mut self) {
+        if let Some(session) = &self.outcome.engine_session {
+            self.pending_stdin.push(frame(
+                Some(PROMPT_REQ_ID),
+                "session/prompt",
+                Some(json!({
+                    "sessionId": session,
+                    "prompt": [{"type": "text", "text": self.prompt}],
+                })),
+            ));
+        }
+    }
+
+    /// One response to a drive-issued request, matched by the drive's
+    /// deterministic id.
+    fn on_response(&mut self, id: u64, record: &Map<String, Value>, line: &str) -> Vec<Event> {
+        if let Some(error) = record.get("error") {
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unnamed engine error");
+            return match id {
+                // A load error after a successful initialize is the
+                // lost-session shape: the session layer clears the
+                // stored id and retries on a fresh conversation, so
+                // the drive needs no retry logic of its own.
+                SESSION_REQ_ID if self.outcome.engine_session.is_some() => {
+                    self.outcome.lost_session = true;
+                    self.fatal(&format!("session/load failed: {message}"))
+                }
+                INIT_ID => self.fatal(&format!("initialize failed: {message}")),
+                SESSION_REQ_ID => self.fatal(&format!("session/new failed: {message}")),
+                SET_MODEL_REQ_ID => self.fatal(&format!("session/set_model failed: {message}")),
+                PROMPT_REQ_ID => self.fatal(&format!("session/prompt failed: {message}")),
+                _ => vec![degraded(line)],
+            };
+        }
+        match id {
+            INIT_ID => Vec::new(),
+            SESSION_REQ_ID => {
+                // The loaded session's stored model beats the `-m`
+                // flag, so a resume pins the turn's model before the
+                // prompt.
+                if let Some(session) = self.outcome.engine_session.clone() {
+                    self.pending_stdin.push(frame(
+                        Some(SET_MODEL_REQ_ID),
+                        "session/set_model",
+                        Some(json!({"sessionId": session, "modelId": self.model})),
+                    ));
+                    return Vec::new();
+                }
+                let Some(session) = record
+                    .get("result")
+                    .and_then(|r| r.get("sessionId"))
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                else {
+                    return self.fatal("session/new response carried no session id");
+                };
+                self.outcome.engine_session = Some(session.to_owned());
+                self.push_prompt();
+                Vec::new()
+            }
+            SET_MODEL_REQ_ID => {
+                self.push_prompt();
+                Vec::new()
+            }
+            PROMPT_REQ_ID => self.on_prompt_result(record.get("result")),
+            _ => vec![degraded(line)],
+        }
+    }
+
+    /// The authoritative settle. `end_turn` is completed; `cancelled`
+    /// discriminates on the cancellation category - the drive's own
+    /// interrupt maps interrupted, a permission denial completes with
+    /// the denial visible as the tool's failed event, and any other
+    /// shape classifies completed with the value logged, the exec
+    /// path's default arm.
+    fn on_prompt_result(&mut self, result: Option<&Value>) -> Vec<Event> {
+        self.over = true;
+        let stop = result
+            .and_then(|r| r.get("stopReason"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let category = result
+            .and_then(|r| r.get("_meta"))
+            .and_then(|m| m.get("cancellationCategory"))
+            .and_then(Value::as_str);
+        let mut events = Vec::new();
+        if let Some(announced) = self.announced_stop.take()
+            && announced != stop
+        {
+            events.push(Event::Log(Log {
+                level: "warn".to_owned(),
+                message: format!(
+                    "grok turn_completed announced stop reason {announced:?}; the result's {stop:?} wins"
+                ),
+            }));
+        }
+        self.outcome.end = Some(match (stop, category) {
+            ("cancelled", Some("MidTurnAbort")) => TurnEnd::Interrupted,
+            _ => TurnEnd::Completed,
+        });
+        if !matches!(
+            (stop, category),
+            ("end_turn", _) | ("cancelled", Some("MidTurnAbort" | "PermissionRejected"))
+        ) {
+            events.push(Event::Log(Log {
+                level: "warn".to_owned(),
+                message: format!(
+                    "grok session/prompt result: unmatched stopReason {stop:?} classified completed"
+                ),
+            }));
+        }
+        events
+    }
+
+    /// A request from the engine to the client. The yolo posture
+    /// suppresses the permission round trip, so one arriving is drift:
+    /// it is answered with its own `reject_once` option - the turn then
+    /// settles as the completed-with-denial shape instead of parking -
+    /// and the warning names the drift so a posture regression is
+    /// diagnosable between pin bumps. Every other request degrades to
+    /// log unanswered.
+    fn on_client_request(
+        &mut self,
+        id: &Value,
+        params: Option<&Map<String, Value>>,
+        method: &str,
+        line: &str,
+    ) -> Vec<Event> {
+        if method != "session/request_permission" {
+            return vec![degraded(line)];
+        }
+        let reject = params
+            .and_then(|p| p.get("options"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|option| option.get("kind").and_then(Value::as_str) == Some("reject_once"))
+            .and_then(|option| option.get("optionId"))
+            .cloned();
+        let Some(option_id) = reject else {
+            return vec![Event::Log(Log {
+                level: "warn".to_owned(),
+                message:
+                    "grok permission request arrived under the yolo posture with no reject_once option; left unanswered"
+                        .to_owned(),
+            })];
+        };
+        let mut reply = Map::new();
+        reply.insert("jsonrpc".to_owned(), json!("2.0"));
+        reply.insert("id".to_owned(), id.clone());
+        reply.insert(
+            "result".to_owned(),
+            json!({"outcome": {"outcome": "selected", "optionId": option_id}}),
+        );
+        self.pending_stdin.push(Value::Object(reply).to_string());
+        vec![Event::Log(Log {
+            level: "warn".to_owned(),
+            message: "grok permission request arrived under the yolo posture; answered reject_once"
+                .to_owned(),
+        })]
+    }
+
+    /// One engine notification, routed but not yet mapped onto typed
+    /// events: the state machine consumes what it needs and everything
+    /// else degrades to log under the standing rule.
+    fn on_notification(
+        &mut self,
+        method: &str,
+        params: Option<&Map<String, Value>>,
+        line: &str,
+    ) -> Vec<Event> {
+        match method {
+            "session/update" | "_x.ai/session_notification" | "_x.ai/session/update" => {
+                // A load replay: consumed untyped, never settling a
+                // turn or emitting events.
+                if params
+                    .and_then(|p| p.get("_meta"))
+                    .and_then(|m| m.get("isReplay"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    return Vec::new();
+                }
+                // Another session's frame - a native child's stream
+                // rides the same pipe - is consumed without degrade
+                // events; the raw log keeps it.
+                if self.foreign_session(params) {
+                    return Vec::new();
+                }
+                let update = params
+                    .and_then(|p| p.get("update"))
+                    .and_then(Value::as_object);
+                match update
+                    .and_then(|u| u.get("sessionUpdate"))
+                    .and_then(Value::as_str)
+                {
+                    // A cross-check recorded for the settle; the
+                    // result wins.
+                    Some("turn_completed") => {
+                        self.announced_stop = update
+                            .and_then(|u| u.get("stop_reason"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        Vec::new()
+                    }
+                    // The prompt echo carries nothing new.
+                    Some("user_message_chunk") => Vec::new(),
+                    _ => vec![degraded(line)],
+                }
+            }
+            // The settle announcement ahead of the result; the result
+            // alone settles.
+            "_x.ai/session/prompt_complete" => Vec::new(),
+            _ => vec![degraded(line)],
+        }
+    }
+
+    /// Whether a frame belongs to a session other than the turn's own.
+    /// Frames arriving before a session is bound read as the turn's.
+    fn foreign_session(&self, params: Option<&Map<String, Value>>) -> bool {
+        let (Some(own), Some(session)) = (
+            self.outcome.engine_session.as_deref(),
+            params
+                .and_then(|p| p.get("sessionId"))
+                .and_then(Value::as_str),
+        ) else {
+            return false;
+        };
+        session != own
+    }
+}
+
+impl TurnParser for GrokAcpParser {
+    fn feed_line(&mut self, line: &str) -> Vec<Event> {
+        let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line) else {
+            return vec![degraded(line)];
+        };
+        let params = record.get("params").and_then(Value::as_object);
+        if let Some(method) = record.get("method").and_then(Value::as_str) {
+            // Direction, never id: both fields present make a request
+            // to the client.
+            return match record.get("id") {
+                Some(id) => self.on_client_request(id, params, method, line),
+                None => self.on_notification(method, params, line),
+            };
+        }
+        if let Some(id) = record.get("id").and_then(Value::as_u64) {
+            return self.on_response(id, &record, line);
+        }
+        vec![degraded(line)]
+    }
+
+    fn feed_stderr_line(&mut self, line: &str) -> Vec<Event> {
+        // The drive's stderr is a tracing channel, empty on almost
+        // every spawn: lines surface as log and never classify.
+        let stripped = strip_ansi(line);
+        let line = stripped.trim();
+        if line.is_empty() {
+            return Vec::new();
+        }
+        vec![Event::Log(Log {
+            level: "warn".to_owned(),
+            message: format!("grok stderr: {line}"),
+        })]
+    }
+
+    fn engine_session(&self) -> Option<String> {
+        self.outcome.engine_session.clone()
+    }
+
+    fn take_stdin(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_stdin)
+    }
+
+    fn turn_over(&self) -> bool {
+        self.over
+    }
+
+    fn finish(self: Box<Self>) -> TurnOutcome {
+        self.outcome
     }
 }
 

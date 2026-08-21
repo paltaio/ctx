@@ -18,7 +18,7 @@ use ctx::kits::{KitManifest, ResolvedKit};
 use ctx::profiles::ProfileKind;
 use ctx::sandbox::SandboxDriver;
 use ctx::wire::Event;
-use ctx_adapters::grok::{GrokEngine, GrokParser, run_login_flow};
+use ctx_adapters::grok::{GrokAcpParser, GrokEngine, GrokParser, run_login_flow};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1681,5 +1681,532 @@ fn unknown_lines_degrade_to_log_without_failing_the_turn() {
         outcome.end,
         Some(TurnEnd::Completed),
         "degraded lines never fail a turn the engine settles"
+    );
+}
+
+// The ACP drive for watched turns.
+
+fn watched_spec(engine_session: Option<&str>) -> TurnSpec {
+    TurnSpec {
+        watched: true,
+        ..spec(engine_session)
+    }
+}
+
+/// Drives a fresh ACP parser through the pipelined handshake responses
+/// up to the queued `session/prompt`.
+fn started_acp_drive() -> GrokAcpParser {
+    let mut parser = GrokAcpParser::new(&watched_spec(None));
+    assert!(
+        parser
+            .feed_line(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}"#
+            )
+            .is_empty()
+    );
+    assert!(
+        parser.take_stdin().is_empty(),
+        "the session request rides the pipelined exec stdin"
+    );
+    assert!(
+        parser
+            .feed_line(
+                r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-1","models":{"currentModelId":"grok-4.5"}}}"#
+            )
+            .is_empty()
+    );
+    assert_eq!(parser.engine_session().as_deref(), Some("s-1"));
+    let frames = parser.take_stdin();
+    assert_eq!(
+        frames.len(),
+        1,
+        "the session response triggers session/prompt"
+    );
+    let prompt: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(prompt["method"], "session/prompt");
+    assert_eq!(prompt["id"], 4);
+    assert_eq!(prompt["params"]["sessionId"], "s-1");
+    assert_eq!(prompt["params"]["prompt"][0]["type"], "text");
+    assert_eq!(prompt["params"]["prompt"][0]["text"], "do the thing");
+    assert!(!parser.turn_over());
+    parser
+}
+
+#[test]
+fn a_watched_first_turn_execs_the_agent_drive_with_the_handshake_pipelined() {
+    let exec = GrokEngine::new().turn_command(&watched_spec(None));
+    let ctx::engine::ExecSpec::Sandbox {
+        argv,
+        cwd,
+        stdin,
+        interactive,
+        ..
+    } = exec
+    else {
+        panic!("watched turns exec in the sandbox");
+    };
+    assert_eq!(
+        argv,
+        [
+            "/ctx/engine-bin/grok/grok",
+            "agent",
+            "--always-approve",
+            "-m",
+            MODEL,
+            "--disable-web-search",
+            "stdio",
+        ]
+        .map(str::to_owned)
+    );
+    assert_eq!(cwd.as_deref(), Some("/workspace"));
+    assert!(interactive, "the drive keeps stdin open");
+    let frames: Vec<serde_json::Value> = stdin
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0]["method"], "initialize");
+    assert_eq!(frames[0]["id"], 1);
+    assert_eq!(frames[0]["params"]["protocolVersion"], 1);
+    assert_eq!(frames[1]["method"], "session/new");
+    assert_eq!(frames[1]["id"], 2);
+    assert_eq!(frames[1]["params"]["cwd"], "/workspace");
+    assert_eq!(frames[1]["params"]["mcpServers"], serde_json::json!([]));
+    assert_eq!(frames[1]["params"]["_meta"]["yoloMode"], true);
+}
+
+#[test]
+fn the_watched_argv_orders_agent_flags_before_the_mode() {
+    let turn = TurnSpec {
+        effort: Some("high".to_owned()),
+        prologue: Some("RULES".to_owned()),
+        system_prompt_extra: Some("EXTRA".to_owned()),
+        ..watched_spec(None)
+    };
+    let TurnExec { argv, .. } = sandbox_exec(GrokEngine::new().turn_command(&turn));
+    assert_eq!(
+        argv,
+        [
+            "/ctx/engine-bin/grok/grok",
+            "agent",
+            "--always-approve",
+            "-m",
+            MODEL,
+            "--effort",
+            "high",
+            "--rules",
+            "RULES\n\nEXTRA",
+            "--disable-web-search",
+            "stdio",
+        ]
+        .map(str::to_owned)
+    );
+}
+
+#[test]
+fn a_watched_resume_pipelines_session_load() {
+    let stdin = sandbox_exec(GrokEngine::new().turn_command(&watched_spec(Some("s-9"))))
+        .stdin
+        .unwrap();
+    let load: serde_json::Value = serde_json::from_str(stdin.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(load["method"], "session/load");
+    assert_eq!(load["id"], 2);
+    assert_eq!(load["params"]["sessionId"], "s-9");
+    assert_eq!(load["params"]["cwd"], "/workspace");
+    assert_eq!(load["params"]["mcpServers"], serde_json::json!([]));
+    assert!(
+        load["params"].get("_meta").is_none(),
+        "the load carries no yolo meta: {load}"
+    );
+}
+
+#[test]
+fn the_watched_env_leaves_the_subagent_tool_enabled() {
+    let TurnExec { env, .. } = sandbox_exec(GrokEngine::new().turn_command(&watched_spec(None)));
+    assert!(
+        !env.iter().any(|(key, _)| key == "GROK_SUBAGENTS"),
+        "watched turns run without the subagent pin: {env:?}"
+    );
+    for pinned in [
+        ("HOME", "/ctx/profile/grok"),
+        ("GROK_HOME", "/ctx/profile/grok"),
+        ("GROK_WORKFLOWS", "0"),
+        ("GROK_FEEDBACK_ENABLED", "0"),
+        ("GROK_TELEMETRY_ENABLED", "0"),
+        ("GROK_TELEMETRY_TRACE_UPLOAD", "0"),
+        ("TERM", "dumb"),
+    ] {
+        assert!(
+            env.contains(&(pinned.0.to_owned(), pinned.1.to_owned())),
+            "missing {pinned:?} in {env:?}"
+        );
+    }
+    assert!(env.iter().any(|(key, _)| key == "https_proxy"));
+}
+
+#[test]
+fn a_watched_turn_declares_no_turn_files() {
+    let engine = GrokEngine::new();
+    assert!(engine.turn_files(&watched_spec(None)).is_empty());
+    assert!(engine.turn_files(&watched_spec(Some("s-9"))).is_empty());
+}
+
+#[test]
+fn the_effective_watched_predicate_measures_the_composed_block() {
+    let engine = GrokEngine::new();
+    let drive_mode = |t: &TurnSpec| {
+        let TurnExec { argv, .. } = sandbox_exec(engine.turn_command(t));
+        argv[1] == "agent"
+    };
+
+    // Exactly 24576 bytes stays watched, with no prompt file.
+    let at_limit = TurnSpec {
+        prompt: "x".repeat(24576),
+        ..watched_spec(None)
+    };
+    assert!(drive_mode(&at_limit));
+    assert!(engine.turn_files(&at_limit).is_empty());
+
+    // One byte over demotes to the exec path: prompt file, exec argv,
+    // and the exec env's subagent pin.
+    let over = TurnSpec {
+        prompt: "x".repeat(24577),
+        ..watched_spec(None)
+    };
+    assert!(!drive_mode(&over));
+    assert_eq!(engine.turn_files(&over).len(), 1);
+    let TurnExec { env, .. } = sandbox_exec(engine.turn_command(&over));
+    assert!(env.contains(&("GROK_SUBAGENTS".to_owned(), "0".to_owned())));
+
+    // The measure is UTF-8 bytes, not characters.
+    let multibyte_at_limit = TurnSpec {
+        prompt: "\u{e9}".repeat(12288),
+        ..watched_spec(None)
+    };
+    assert!(drive_mode(&multibyte_at_limit));
+    let multibyte_over = TurnSpec {
+        prompt: "\u{e9}".repeat(12289),
+        ..watched_spec(None)
+    };
+    assert!(!drive_mode(&multibyte_over));
+
+    // A carry replay demotes categorically, whatever its size.
+    let carry = TurnSpec {
+        carry: true,
+        ..watched_spec(None)
+    };
+    assert!(!drive_mode(&carry));
+    assert_eq!(engine.turn_files(&carry).len(), 1);
+
+    // An unwatched turn is the exec path.
+    assert!(!drive_mode(&spec(None)));
+}
+
+#[test]
+fn the_watched_parser_is_the_acp_drive() {
+    let engine = GrokEngine::new();
+    let mut parser = engine.turn_parser(&watched_spec(None));
+    // Only the drive answers the session response with a frame.
+    parser.feed_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-1"}}"#);
+    assert_eq!(parser.take_stdin().len(), 1);
+
+    let demoted = TurnSpec {
+        carry: true,
+        ..watched_spec(None)
+    };
+    let mut plain = engine.turn_parser(&demoted);
+    plain.feed_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-1"}}"#);
+    assert!(plain.take_stdin().is_empty());
+}
+
+#[test]
+fn the_drive_settles_completed_on_the_prompt_result() {
+    let mut parser = started_acp_drive();
+    // The two announcements are cross-checks and settle nothing.
+    assert!(
+        parser
+            .feed_line(
+                r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn","usage":{"inputTokens":9188,"outputTokens":19,"totalTokens":9207}}}}"#
+            )
+            .is_empty()
+    );
+    assert!(!parser.turn_over());
+    assert!(
+        parser
+            .feed_line(
+                r#"{"jsonrpc":"2.0","method":"_x.ai/session/prompt_complete","params":{"sessionId":"s-1","promptId":"p-1","stopReason":"end_turn","agentResult":null}}"#
+            )
+            .is_empty()
+    );
+    assert!(!parser.turn_over());
+    assert!(
+        parser
+            .feed_line(
+                r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","modelId":"grok-4.5","usage":{"inputTokens":9188,"outputTokens":19,"totalTokens":9207,"costUsdTicks":62126160}}}}"#
+            )
+            .is_empty()
+    );
+    assert!(
+        parser.turn_over(),
+        "the settled drive reports the turn over"
+    );
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.engine_session.as_deref(), Some("s-1"));
+    assert!(!outcome.lost_session);
+}
+
+#[test]
+fn a_resumed_drive_pins_the_model_after_the_load() {
+    let mut parser = GrokAcpParser::new(&watched_spec(Some("s-9")));
+    assert_eq!(parser.engine_session().as_deref(), Some("s-9"));
+    assert!(
+        parser
+            .feed_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#)
+            .is_empty()
+    );
+    assert!(
+        parser
+            .feed_line(
+                r#"{"jsonrpc":"2.0","id":2,"result":{"models":{"currentModelId":"grok-4.6"}}}"#
+            )
+            .is_empty()
+    );
+    let frames = parser.take_stdin();
+    assert_eq!(frames.len(), 1, "the load result triggers the model pin");
+    let pin: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(pin["method"], "session/set_model");
+    assert_eq!(pin["id"], 3);
+    assert_eq!(pin["params"]["sessionId"], "s-9");
+    assert_eq!(pin["params"]["modelId"], MODEL);
+    assert!(
+        parser
+            .feed_line(r#"{"jsonrpc":"2.0","id":3,"result":{}}"#)
+            .is_empty()
+    );
+    let frames = parser.take_stdin();
+    assert_eq!(frames.len(), 1);
+    let prompt: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(prompt["method"], "session/prompt");
+    assert_eq!(prompt["params"]["sessionId"], "s-9");
+    let _ = parser.feed_line(r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}"#);
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.engine_session.as_deref(), Some("s-9"));
+}
+
+#[test]
+fn an_initialize_error_result_fails_the_turn() {
+    let mut parser = GrokAcpParser::new(&watched_spec(None));
+    let events = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"unsupported protocol"}}"#,
+    );
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("expected one error log, got {events:?}");
+    };
+    assert_eq!(log.level, "error");
+    assert!(log.message.contains("initialize"), "{}", log.message);
+    assert!(
+        log.message.contains("unsupported protocol"),
+        "{}",
+        log.message
+    );
+    assert!(parser.turn_over());
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert!(!outcome.lost_session);
+}
+
+#[test]
+fn a_load_error_result_is_the_lost_session_shape() {
+    let mut parser = GrokAcpParser::new(&watched_spec(Some("s-9")));
+    let _ = parser.feed_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+    let events = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"session not found"}}"#,
+    );
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("expected one error log, got {events:?}");
+    };
+    assert!(log.message.contains("session/load"), "{}", log.message);
+    assert!(parser.turn_over());
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert!(
+        outcome.lost_session,
+        "a post-initialize load error maps to lost_session"
+    );
+}
+
+#[test]
+fn a_fresh_session_error_result_fails_without_the_lost_flag() {
+    let mut parser = GrokAcpParser::new(&watched_spec(None));
+    let _ = parser.feed_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+    let events =
+        parser.feed_line(r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"boom"}}"#);
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("expected one error log, got {events:?}");
+    };
+    assert!(log.message.contains("session/new"), "{}", log.message);
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert!(!outcome.lost_session);
+}
+
+#[test]
+fn a_stream_ending_without_the_prompt_result_stays_unclassified() {
+    let mut parser = started_acp_drive();
+    // Even a terminal announcement settles nothing alone: the stream
+    // ended without the result, so the truncation machinery owns it.
+    assert!(
+        parser
+            .feed_line(
+                r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","stop_reason":"end_turn"}}}"#
+            )
+            .is_empty()
+    );
+    assert!(!parser.turn_over());
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, None);
+}
+
+#[test]
+fn replay_and_child_frames_are_consumed_untyped() {
+    let mut parser = started_acp_drive();
+    // A load replay never emits events or settles anything.
+    assert!(
+        parser
+            .feed_line(
+                r#"{"jsonrpc":"2.0","method":"_x.ai/session/update","params":{"sessionId":"s-1","_meta":{"isReplay":true},"update":{"sessionUpdate":"turn_completed","stop_reason":"cancelled"}}}"#
+            )
+            .is_empty()
+    );
+    // Another session's frames ride the same pipe and stay silent.
+    assert!(
+        parser
+            .feed_line(
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}}"#
+            )
+            .is_empty()
+    );
+    // Neither poisoned the cross-check: the clean result stays quiet.
+    assert!(
+        parser
+            .feed_line(r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}"#)
+            .is_empty()
+    );
+    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Completed));
+}
+
+#[test]
+fn a_permission_request_under_yolo_is_rejected_once_with_a_warning() {
+    let mut parser = started_acp_drive();
+    let events = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"s-1","toolCall":{"toolCallId":"tc-1"},"options":[{"optionId":"allow-1","name":"Allow","kind":"allow_once"},{"optionId":"reject-1","name":"Reject","kind":"reject_once"}]}}"#,
+    );
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("expected one drift warning, got {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert!(log.message.contains("permission"), "{}", log.message);
+    assert!(log.message.contains("reject_once"), "{}", log.message);
+    let frames = parser.take_stdin();
+    assert_eq!(frames.len(), 1);
+    let reply: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(reply["id"], 0, "the reply echoes the engine's request id");
+    assert_eq!(reply["result"]["outcome"]["outcome"], "selected");
+    assert_eq!(reply["result"]["outcome"]["optionId"], "reject-1");
+    assert!(!parser.turn_over(), "the denial settles through the result");
+}
+
+#[test]
+fn an_unexpected_client_request_degrades_to_log_unanswered() {
+    let mut parser = started_acp_drive();
+    let events = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":0,"method":"_x.ai/ask_user_question","params":{"sessionId":"s-1","toolCallId":"tc-1","questions":[{"question":"Proceed?","options":[],"multiSelect":false}]}}"#,
+    );
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("expected one log event, got {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert!(
+        parser.take_stdin().is_empty(),
+        "nothing answers an unmapped request"
+    );
+    assert!(!parser.turn_over());
+}
+
+#[test]
+fn an_announced_stop_reason_disagreeing_with_the_result_logs_and_the_result_wins() {
+    let mut parser = started_acp_drive();
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","stop_reason":"cancelled"}}}"#,
+    );
+    let events = parser.feed_line(r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}"#);
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("expected one mismatch warning, got {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert!(log.message.contains("\"cancelled\""), "{}", log.message);
+    assert!(log.message.contains("\"end_turn\""), "{}", log.message);
+    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Completed));
+}
+
+#[test]
+fn a_cancelled_result_classifies_by_category() {
+    // The drive's own interrupt.
+    let mut parser = started_acp_drive();
+    assert!(
+        parser
+            .feed_line(
+                r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled","_meta":{"cancellationCategory":"MidTurnAbort"}}}"#
+            )
+            .is_empty()
+    );
+    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Interrupted));
+
+    // A permission denial completes; the denial is the tool's failure.
+    let mut parser = started_acp_drive();
+    assert!(
+        parser
+            .feed_line(
+                r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled","_meta":{"cancellationCategory":"PermissionRejected"}}}"#
+            )
+            .is_empty()
+    );
+    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Completed));
+
+    // A bare cancel is unreachable by construction and classifies
+    // completed with the shape logged, the exec default arm.
+    let mut parser = started_acp_drive();
+    let events =
+        parser.feed_line(r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled"}}"#);
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("expected one log event, got {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert!(log.message.contains("cancelled"), "{}", log.message);
+    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Completed));
+}
+
+#[test]
+fn unknown_drive_frames_degrade_to_log() {
+    let mut parser = started_acp_drive();
+    for line in [
+        r#"{"jsonrpc":"2.0","method":"_x.ai/settings/update","params":{"tips":null}}"#,
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"plan","entries":[]}}}"#,
+        "not json at all",
+    ] {
+        let events = parser.feed_line(line);
+        let [Event::Log(log)] = events.as_slice() else {
+            panic!("expected one log event for {line:?}, got {events:?}");
+        };
+        assert_eq!(log.level, "warn");
+    }
+    let _ = parser.feed_line(r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}"#);
+    assert_eq!(
+        Box::new(parser).finish().end,
+        Some(TurnEnd::Completed),
+        "degraded frames never fail a turn the engine settles"
     );
 }

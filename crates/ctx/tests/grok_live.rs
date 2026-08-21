@@ -82,6 +82,7 @@ fn turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
         settings: None,
         kit: None,
         watched: false,
+        carry: false,
     }
 }
 

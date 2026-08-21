@@ -427,6 +427,11 @@ pub struct TurnSpec {
     /// driven control surface run watched turns under it, so escalation
     /// steps and the kill backstop reach the turn mid-flight.
     pub watched: bool,
+    /// Whether the prompt opens with an engine-switch carry replay,
+    /// composed by the session layer at turn build. An engine whose
+    /// carry delivery is locked to one prompt channel branches on it;
+    /// the others ignore it and their turns are unchanged.
+    pub carry: bool,
 }
 
 /// A verified native-transcript prefix, staged for
