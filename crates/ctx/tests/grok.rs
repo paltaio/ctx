@@ -2103,6 +2103,52 @@ fn a_fresh_session_error_result_fails_without_the_lost_flag() {
 }
 
 #[test]
+fn a_set_model_error_result_fails_the_turn() {
+    let mut parser = GrokAcpParser::new(&watched_spec(Some("s-9")));
+    let _ = parser.feed_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+    let _ = parser.feed_line(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#);
+    let frames = parser.take_stdin();
+    assert!(frames[0].contains("\"session/set_model\""));
+    let events = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"unknown model id"}}"#,
+    );
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("expected one error log, got {events:?}");
+    };
+    assert_eq!(log.level, "error");
+    assert!(
+        log.message.contains("session/set_model") && log.message.contains("unknown model id"),
+        "{}",
+        log.message
+    );
+    assert!(parser.turn_over());
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert!(!outcome.lost_session);
+}
+
+#[test]
+fn a_prompt_error_result_fails_the_turn() {
+    let mut parser = started_acp_drive();
+    let events =
+        parser.feed_line(r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32603,"message":"boom"}}"#);
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("expected one error log, got {events:?}");
+    };
+    assert_eq!(log.level, "error");
+    assert!(
+        log.message.contains("session/prompt") && log.message.contains("boom"),
+        "{}",
+        log.message
+    );
+    assert!(parser.turn_over());
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert_eq!(outcome.usage, None, "no error result settles usage");
+    assert!(!outcome.lost_session);
+}
+
+#[test]
 fn a_stream_ending_without_the_prompt_result_stays_unclassified() {
     let mut parser = started_acp_drive();
     // Even a terminal announcement settles nothing alone: the stream
@@ -2239,6 +2285,36 @@ fn a_cancelled_result_classifies_by_category() {
     };
     assert_eq!(log.level, "warn");
     assert!(log.message.contains("cancelled"), "{}", log.message);
+    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Completed));
+}
+
+#[test]
+fn an_unknown_stop_reason_or_category_on_the_result_completes_and_logs() {
+    // Synthetic: no capture carries either shape.
+    let mut parser = started_acp_drive();
+    let events = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"aborted","_meta":{"usage":{"inputTokens":10,"outputTokens":2,"costUsdTicks":0}}}}"#,
+    );
+    assert!(
+        matches!(events.as_slice(), [Event::Log(log)]
+            if log.level == "warn" && log.message.contains("\"aborted\"")),
+        "{events:?}"
+    );
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(folded(&outcome), (10, 2));
+
+    // A cancelled with an unrecognized category is not the drive's
+    // interrupt and classifies completed with the shape logged.
+    let mut parser = started_acp_drive();
+    let events = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled","_meta":{"cancellationCategory":"SomethingNew"}}}"#,
+    );
+    assert!(
+        matches!(events.as_slice(), [Event::Log(log)]
+            if log.level == "warn" && log.message.contains("\"cancelled\"")),
+        "{events:?}"
+    );
     assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Completed));
 }
 
@@ -2626,6 +2702,51 @@ fn an_acp_load_replay_stays_untyped_and_the_follow_up_settles() {
 }
 
 #[test]
+fn an_exec_minted_session_loads_over_acp_with_the_replay_untyped() {
+    // Sessions interoperate within one home: a session the exec path
+    // minted with -s loads over the drive with live history.
+    let stored = "13e52871-333a-42df-b138-8d8796f09bd9";
+    let run = drive_capture(
+        &watched_spec(Some(stored)),
+        "load-replay-exec-session.jsonl",
+        &[(3, 4)],
+        false,
+    );
+
+    assert!(
+        run.stdin
+            .first()
+            .is_some_and(|f| f.contains("\"session/set_model\"")),
+        "the load response pins the turn's model: {:?}",
+        run.stdin
+    );
+    // The capture's own session/list response sits outside the
+    // drive's id space and degrades.
+    assert!(
+        log_messages(&run.events)
+            .iter()
+            .any(|m| m.contains("\"id\":9")),
+        "an unmapped response degrades: {:?}",
+        run.events
+    );
+    assert_eq!(
+        final_texts(&run.events),
+        ["alpha"],
+        "the replayed reply stays untyped; only the live turn emits text"
+    );
+    assert_eq!(
+        run.gauge,
+        [9165],
+        "replayed turn_completed frames never seed occupancy"
+    );
+    assert_eq!(run.outcome.engine_session.as_deref(), Some(stored));
+    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(folded(&run.outcome), (9165, 28));
+    let cost = run.outcome.usage.unwrap().cost_usd.unwrap();
+    assert!((cost - 0.006_289_32).abs() < 1e-12, "{cost}");
+}
+
+#[test]
 fn a_truncated_acp_stream_stays_unclassified() {
     for (name, occupancy, text) in [
         (
@@ -2696,6 +2817,68 @@ fn a_queued_second_prompt_stays_outside_the_settled_turn() {
             .iter()
             .any(|(text, _)| text.contains("bravo")),
         "the second prompt's chunks never map to typed events"
+    );
+}
+
+#[test]
+fn a_cancel_promoting_a_queued_prompt_stays_outside_the_settled_turn() {
+    // The capture queued a second prompt and cancelled: the cancel
+    // ended only the running entry and promoted the queued one. The
+    // drive never queues a second prompt, so its own turn settles
+    // interrupted at the cancelled result and the promoted turn's
+    // frames are post-settle noise.
+    let turn = watched_spec(None);
+    let ids = [(100, 2), (12, 4)];
+    let run = drive_capture(&turn, "queue-cancel-promotes.jsonl", &ids, false);
+
+    assert!(run.fed < run.total);
+    assert_eq!(run.outcome.end, Some(TurnEnd::Interrupted));
+    assert_eq!(started_tools(&run.events), ["bash"]);
+    assert!(
+        !run.events
+            .iter()
+            .any(|e| matches!(e, Event::ToolFinished(_))),
+        "the cancel outran the terminal update"
+    );
+    assert_eq!(
+        run.outcome.final_text, None,
+        "no text ran before the cancel"
+    );
+    assert_eq!(folded(&run.outcome), (11_256, 51));
+    let cost = run.outcome.usage.unwrap().cost_usd.unwrap();
+    assert!((cost - 0.002_505_256).abs() < 1e-12, "{cost}");
+    assert_eq!(run.gauge, [11_256]);
+    let prompts = run
+        .stdin
+        .iter()
+        .filter(|f| f.contains("\"session/prompt\""))
+        .count();
+    assert_eq!(prompts, 1, "one prompt per process, never a queue");
+    assert!(
+        !run.stdin.iter().any(|f| f.contains("session/cancel")),
+        "the capture's cancel was the probe's, not the drive's"
+    );
+
+    // Feeding to stream end crosses the promotion: the promoted
+    // turn's frames and result degrade and settle nothing.
+    let through = drive_capture(&turn, "queue-cancel-promotes.jsonl", &ids, true);
+    assert_eq!(through.outcome.end, Some(TurnEnd::Interrupted));
+    assert_eq!(folded(&through.outcome), (11_256, 51));
+    assert_eq!(
+        through.gauge, run.gauge,
+        "the promoted turn's response_completed never moves the gauge"
+    );
+    assert!(
+        log_messages(&through.events)
+            .iter()
+            .any(|m| m.contains("\"id\":13")),
+        "the promoted prompt's result degrades"
+    );
+    assert!(
+        !agent_texts(&through.events)
+            .iter()
+            .any(|(text, _)| text.contains("charlie")),
+        "the promoted turn's chunks never map to typed events"
     );
 }
 
@@ -3140,6 +3323,71 @@ fn an_unanswered_permission_park_clears_through_the_cancel() {
 }
 
 #[test]
+fn either_suppression_arm_alone_keeps_the_permission_round_trip_off() {
+    // One capture ran with --always-approve alone, the other with
+    // _meta.yoloMode alone: under either, no session/request_permission
+    // ever arrives - the tool runs straight through, bracketed only by
+    // the pending_interaction/interaction_resolved notifications the
+    // drive consumes untyped.
+    for (name, path, fold, cost_usd, gauge) in [
+        (
+            "perm-suppressed-flag.jsonl",
+            "/ws/wp/mode-flag.txt",
+            (22_533, 75),
+            0.010_444_528,
+            [11_225, 11_308],
+        ),
+        (
+            "perm-suppressed-yolo.jsonl",
+            "/ws/wp/mode-yolo.txt",
+            (22_522, 50),
+            0.015_268_992,
+            [11_226, 11_296],
+        ),
+    ] {
+        let run = drive_capture(&watched_spec(None), name, &[(100, 4)], false);
+
+        assert!(
+            reply_frames(&run.stdin).is_empty(),
+            "{name}: nothing answers a request that never arrives"
+        );
+        assert!(
+            !log_messages(&run.events)
+                .iter()
+                .any(|m| m.contains("yolo posture")),
+            "{name}: a suppressed round trip is no drift"
+        );
+        assert!(
+            !log_messages(&run.events)
+                .iter()
+                .any(|m| m.contains("pending_interaction") || m.contains("interaction_resolved")),
+            "{name}: the interaction brackets are consumed untyped"
+        );
+        let Some(Event::ToolStarted(started)) = run
+            .events
+            .iter()
+            .find(|e| matches!(e, Event::ToolStarted(_)))
+        else {
+            panic!("{name}: the tool ran unprompted: {:?}", run.events);
+        };
+        assert_eq!(started.tool, "write", "{name}");
+        assert_eq!(started.args["file_path"], path, "{name}");
+        assert!(
+            run.events
+                .iter()
+                .any(|e| matches!(e, Event::ToolFinished(f) if f.ok)),
+            "{name}: the tool completed without a round trip"
+        );
+        assert_eq!(run.outcome.end, Some(TurnEnd::Completed), "{name}");
+        assert_eq!(run.outcome.final_text.as_deref(), Some("done"), "{name}");
+        assert_eq!(folded(&run.outcome), fold, "{name}");
+        let cost = run.outcome.usage.unwrap().cost_usd.unwrap();
+        assert!((cost - cost_usd).abs() < 1e-12, "{name}: {cost}");
+        assert_eq!(run.gauge, gauge, "{name}");
+    }
+}
+
+#[test]
 fn the_handshake_capture_binds_the_session_and_maps_nothing_typed() {
     let run = drive_capture(&watched_spec(None), "handshake-default.jsonl", &[], false);
 
@@ -3161,6 +3409,74 @@ fn the_handshake_capture_binds_the_session_and_maps_nothing_typed() {
         "the constant inventory drops to a compact log"
     );
     assert_eq!(run.outcome.end, None, "no turn ran");
+}
+
+#[test]
+fn the_flag_bound_handshake_never_re_pins_a_fresh_session() {
+    // The model and effort ride the agent flags alone: session/new
+    // reports them bound, and the drive issues no set_model on a
+    // fresh session - the re-pin exists for loads only.
+    let run = drive_capture(
+        &watched_spec(None),
+        "handshake-flags-vs-meta.jsonl",
+        &[],
+        false,
+    );
+
+    assert_eq!(run.fed, run.total);
+    assert_eq!(
+        run.outcome.engine_session.as_deref(),
+        Some("01a02121-a252-78b1-b1f0-9de0dd232077")
+    );
+    assert!(
+        !run.stdin.iter().any(|f| f.contains("session/set_model")),
+        "a fresh session never re-pins: {:?}",
+        run.stdin
+    );
+    assert!(run.stdin.iter().any(|f| f.contains("\"session/prompt\"")));
+    assert!(
+        run.events.iter().all(|e| matches!(e, Event::Log(_))),
+        "the handshake maps nothing typed: {:?}",
+        run.events
+    );
+    assert_eq!(run.outcome.end, None, "no turn ran");
+}
+
+#[test]
+fn a_session_new_meta_model_stays_ignored_and_nothing_chases_it() {
+    // The capture's session/new carried a _meta model pin the engine
+    // ignored: the session came up on the process default grok-4.6
+    // and the turn ran and settled there. The drive sends no _meta
+    // model, issues no set_model on a fresh session, and no
+    // model_changed ever fires at session start.
+    let run = drive_capture(
+        &watched_spec(None),
+        "handshake-meta-model-ignored.jsonl",
+        &[(10, 4)],
+        false,
+    );
+
+    assert_eq!(
+        run.outcome.engine_session.as_deref(),
+        Some("01a02121-d32b-7710-8186-ed43e59c9776")
+    );
+    assert!(
+        !run.stdin.iter().any(|f| f.contains("session/set_model")),
+        "the argv is the one model channel: {:?}",
+        run.stdin
+    );
+    assert!(
+        !log_messages(&run.events)
+            .iter()
+            .any(|m| m.contains("model_changed")),
+        "no model_changed fires at session start"
+    );
+    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(run.outcome.final_text.as_deref(), Some("ok"));
+    assert_eq!(folded(&run.outcome), (12_213, 25));
+    let cost = run.outcome.usage.unwrap().cost_usd.unwrap();
+    assert!((cost - 0.004_177_92).abs() < 1e-12, "{cost}");
+    assert_eq!(run.gauge, [12_213]);
 }
 
 #[test]
