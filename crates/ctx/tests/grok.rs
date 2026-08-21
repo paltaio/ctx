@@ -1927,7 +1927,7 @@ fn the_drive_settles_completed_on_the_prompt_result() {
     assert!(
         parser
             .feed_line(
-                r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn","usage":{"inputTokens":9188,"outputTokens":19,"totalTokens":9207}}}}"#
+                r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn","usage":{"inputTokens":9188,"outputTokens":19,"totalTokens":9207,"costUsdTicks":62126160}}}}"#
             )
             .is_empty()
     );
@@ -1943,18 +1943,49 @@ fn the_drive_settles_completed_on_the_prompt_result() {
     assert!(
         parser
             .feed_line(
-                r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","modelId":"grok-4.5","usage":{"inputTokens":9188,"outputTokens":19,"totalTokens":9207,"costUsdTicks":62126160}}}}"#
+                r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","modelId":"grok-4.5","inputTokens":9188,"usage":{"inputTokens":9188,"outputTokens":19,"totalTokens":9207,"costUsdTicks":62126160}}}}"#
             )
-            .is_empty()
+            .is_empty(),
+        "an agreeing cross-check stays silent"
     );
     assert!(
         parser.turn_over(),
         "the settled drive reports the turn over"
     );
+    assert_eq!(
+        parser.occupancy(),
+        Some(9188),
+        "settled from _meta.inputTokens"
+    );
     let outcome = Box::new(parser).finish();
     assert_eq!(outcome.end, Some(TurnEnd::Completed));
     assert_eq!(outcome.engine_session.as_deref(), Some("s-1"));
+    // inputTokens folds alone - the cache read is already inside - and
+    // cost is the tick figure over 1e10.
+    assert_eq!(folded(&outcome), (9188, 19));
+    assert!((outcome.usage.unwrap().cost_usd.unwrap() - 0.006_212_616).abs() < 1e-12);
     assert!(!outcome.lost_session);
+}
+
+#[test]
+fn a_prompt_result_without_usage_settles_no_usage() {
+    // Synthetic: every capture's result carries _meta.usage.
+    let mut parser = started_acp_drive();
+    let line = r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}"#;
+    let events = parser.feed_line(line);
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert!(
+        log.message.contains("unrecognized engine output"),
+        "{log:?}"
+    );
+    assert!(parser.turn_over());
+    assert_eq!(parser.occupancy(), None, "no _meta.inputTokens to settle");
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.usage, None);
 }
 
 #[test]
@@ -2092,7 +2123,9 @@ fn replay_and_child_frames_are_consumed_untyped() {
     // Neither poisoned the cross-check: the clean result stays quiet.
     assert!(
         parser
-            .feed_line(r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}"#)
+            .feed_line(
+                r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"usage":{"inputTokens":1,"outputTokens":1,"costUsdTicks":0}}}}"#
+            )
             .is_empty()
     );
     assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Completed));
@@ -2142,7 +2175,9 @@ fn an_announced_stop_reason_disagreeing_with_the_result_logs_and_the_result_wins
     let _ = parser.feed_line(
         r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","stop_reason":"cancelled"}}}"#,
     );
-    let events = parser.feed_line(r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}"#);
+    let events = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"usage":{"inputTokens":1,"outputTokens":1,"costUsdTicks":0}}}}"#,
+    );
     let [Event::Log(log)] = events.as_slice() else {
         panic!("expected one mismatch warning, got {events:?}");
     };
@@ -2187,6 +2222,592 @@ fn a_cancelled_result_classifies_by_category() {
     assert_eq!(log.level, "warn");
     assert!(log.message.contains("cancelled"), "{}", log.message);
     assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Completed));
+}
+
+/// What one captured drive stream yields when replayed as the turn
+/// driver runs it: stdin drained after every line, occupancy sampled
+/// after every line, the feed stopping once the parser reports the
+/// turn over unless `through` keeps feeding to stream end.
+struct DrivenAcp {
+    events: Vec<Event>,
+    /// Frames the drive queued for stdin, in write order.
+    stdin: Vec<String>,
+    /// Every distinct occupancy value, in order of first appearance.
+    gauge: Vec<u64>,
+    /// Lines fed.
+    fed: usize,
+    /// Lines in the capture.
+    total: usize,
+    outcome: TurnOutcome,
+}
+
+/// Replays a captured `grok agent stdio` stream through the ACP drive.
+/// JSON-RPC request ids are client-chosen, so each capture's response
+/// ids map onto the drive's own fixed ids as the line feeds; every
+/// other line feeds byte-exact, and responses outside the map exercise
+/// the degrade arm.
+fn drive_capture(t: &TurnSpec, name: &str, ids: &[(u64, u64)], through: bool) -> DrivenAcp {
+    let mut parser = GrokAcpParser::new(t);
+    let text = fs::read_to_string(common_turn::fixture_path("grok-acp", name)).unwrap();
+    let mut events = Vec::new();
+    let mut stdin = Vec::new();
+    let mut gauge: Vec<u64> = Vec::new();
+    let mut fed = 0;
+    for line in text.lines() {
+        let mut frame: serde_json::Value = serde_json::from_str(line).unwrap();
+        let line = if frame.get("method").is_none()
+            && let Some(id) = frame.get("id").and_then(serde_json::Value::as_u64)
+            && let Some((_, mapped)) = ids.iter().find(|(from, _)| *from == id)
+        {
+            frame["id"] = serde_json::json!(mapped);
+            frame.to_string()
+        } else {
+            line.to_owned()
+        };
+        events.extend(parser.feed_line(&line));
+        stdin.extend(parser.take_stdin());
+        if let Some(tokens) = parser.occupancy()
+            && gauge.last() != Some(&tokens)
+        {
+            gauge.push(tokens);
+        }
+        fed += 1;
+        if !through && parser.turn_over() {
+            break;
+        }
+    }
+    DrivenAcp {
+        events,
+        stdin,
+        gauge,
+        fed,
+        total: text.lines().count(),
+        outcome: Box::new(parser).finish(),
+    }
+}
+
+/// The `agent.text` frames as `(text, final)` pairs.
+fn agent_texts(events: &[Event]) -> Vec<(&str, Option<bool>)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::AgentText(t) => Some((t.text.as_str(), t.r#final)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The final flushed text runs, in order.
+fn final_texts(events: &[Event]) -> Vec<&str> {
+    agent_texts(events)
+        .into_iter()
+        .filter_map(|(text, fin)| (fin == Some(true)).then_some(text))
+        .collect()
+}
+
+/// The started tools' normalized names, in order.
+fn started_tools(events: &[Event]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolStarted(t) => Some(t.tool.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_basic_acp_capture_maps_chunks_and_settles_from_the_result() {
+    let run = drive_capture(&watched_spec(None), "basic-turn.jsonl", &[(10, 4)], false);
+
+    assert_eq!(run.fed, run.total, "the result is the capture's last line");
+    assert!(
+        run.stdin.iter().any(|f| f.contains("\"session/prompt\"")),
+        "the session response queued the prompt: {:?}",
+        run.stdin
+    );
+
+    let reasoning: Vec<_> = run
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::AgentReasoning(r) => Some(r.summary.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reasoning,
+        ["The user wants me to reply with exactly \"ok\" and not use any tools."],
+        "thought chunks concatenate into one whole summary"
+    );
+    let texts = agent_texts(&run.events);
+    let deltas: String = texts
+        .iter()
+        .filter_map(|(text, fin)| (*fin == Some(false)).then_some(*text))
+        .collect();
+    assert_eq!(deltas, "ok.", "the deltas concatenate to the run");
+    assert_eq!(
+        final_texts(&run.events),
+        ["ok."],
+        "the run-ending line flushes the authoritative concatenation"
+    );
+    assert!(started_tools(&run.events).is_empty());
+
+    assert_eq!(
+        run.outcome.engine_session.as_deref(),
+        Some("01a02120-4beb-7313-a4ce-3a07b9940d94"),
+        "the drive binds the engine-minted id from the session/new result"
+    );
+    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(run.outcome.final_text.as_deref(), Some("ok."));
+    assert!(!run.outcome.lost_session);
+    // inputTokens folds alone - the cache read is already inside.
+    assert_eq!(folded(&run.outcome), (9188, 19));
+    let cost = run.outcome.usage.unwrap().cost_usd.unwrap();
+    assert!((cost - 0.006_212_616).abs() < 1e-12, "{cost}");
+    assert_eq!(
+        run.gauge,
+        [9188],
+        "input + cache_read of the one response, unchanged by the settle"
+    );
+}
+
+#[test]
+fn the_apikey_acp_capture_folds_cost_from_ticks() {
+    let run = drive_capture(
+        &watched_spec(None),
+        "basic-turn-apikey.jsonl",
+        &[(10, 4)],
+        false,
+    );
+
+    assert_eq!(
+        run.outcome.engine_session.as_deref(),
+        Some("01a02121-3488-7310-8343-c72e1f9fbf64")
+    );
+    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(run.outcome.final_text.as_deref(), Some("ok"));
+    assert_eq!(folded(&run.outcome), (9476, 18));
+    let cost = run.outcome.usage.unwrap().cost_usd.unwrap();
+    assert!((cost - 0.019_06).abs() < 1e-12, "{cost}");
+    assert_eq!(run.gauge, [9476]);
+}
+
+#[test]
+fn an_acp_file_write_pairs_the_tool_and_carries_the_lock_observer_path() {
+    let run = drive_capture(
+        &watched_spec(None),
+        "file-write-turn.jsonl",
+        &[(10, 4)],
+        false,
+    );
+
+    let started: Vec<_> = run
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolStarted(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    let finished: Vec<_> = run
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolFinished(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    let ([started], [finished]) = (started.as_slice(), finished.as_slice()) else {
+        panic!("one pair; delta chunks and intermediate updates put nothing typed");
+    };
+    assert_eq!(started.tool, "write", "write stays write");
+    assert_eq!(
+        started.call_id,
+        "call-5121a0c0-248f-419e-a158-86156f363fce-0"
+    );
+    assert_eq!(started.args["file_path"], "/ws/w1/acp-probe.txt");
+    assert_eq!(started.args["content"], "hello from acp.\n");
+    assert_eq!(finished.call_id, started.call_id);
+    assert!(finished.ok);
+
+    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(
+        run.outcome.final_text.as_deref(),
+        Some("Created `acp-probe.txt` with exactly:\n\n```\nhello from acp.\n```")
+    );
+    // The turn sum folds from inputTokens alone; cachedReadTokens
+    // rides beside it and never sums on top.
+    assert_eq!(folded(&run.outcome), (22_685, 129));
+    let cost = run.outcome.usage.unwrap().cost_usd.unwrap();
+    assert!((cost - 0.015_540_992).abs() < 1e-12, "{cost}");
+    assert_eq!(
+        run.gauge,
+        [11_287, 11_398],
+        "occupancy refreshes per response; the settle repeats the latest"
+    );
+}
+
+#[test]
+fn an_acp_cancel_settles_interrupted_with_the_billed_usage() {
+    let run = drive_capture(
+        &watched_spec(None),
+        "cancel-tool-turn.jsonl",
+        &[(10, 4)],
+        false,
+    );
+
+    assert_eq!(run.outcome.end, Some(TurnEnd::Interrupted));
+    assert_eq!(
+        started_tools(&run.events),
+        ["bash"],
+        "run_terminal_command normalizes"
+    );
+    assert!(
+        !run.events
+            .iter()
+            .any(|e| matches!(e, Event::ToolFinished(_))),
+        "the cancel outran the terminal update"
+    );
+    assert_eq!(
+        run.outcome.final_text.as_deref(),
+        Some("I'll run `sleep 20`, then reply exactly as requested.")
+    );
+    // The spent response is billed and reported even on a cancel.
+    assert_eq!(folded(&run.outcome), (9191, 64));
+    let cost = run.outcome.usage.unwrap().cost_usd.unwrap();
+    assert!((cost - 0.006_380_44).abs() < 1e-12, "{cost}");
+    assert_eq!(run.gauge, [9191]);
+}
+
+#[test]
+fn a_cancel_before_any_response_settles_no_usage_and_never_moves_the_gauge() {
+    let run = drive_capture(
+        &watched_spec(None),
+        "cancel-timing-sweep.jsonl",
+        &[(20, 4)],
+        false,
+    );
+
+    assert_eq!(run.outcome.end, Some(TurnEnd::Interrupted));
+    assert_eq!(
+        run.outcome.usage, None,
+        "no model response completed; nothing fabricates a zero settlement"
+    );
+    assert!(
+        run.gauge.is_empty(),
+        "the result's stale totalTokens never moves the gauge: {:?}",
+        run.gauge
+    );
+    assert!(
+        !run.events.iter().any(|e| matches!(
+            e, Event::Log(log) if log.message.contains("stopReason")
+        )),
+        "a MidTurnAbort cancel is a matched shape: {:?}",
+        run.events
+    );
+    assert!(run.fed < run.total);
+}
+
+#[test]
+fn an_acp_load_replay_stays_untyped_and_the_follow_up_settles() {
+    let stored = "01a02134-033c-7b80-a4df-a25625cc4fec";
+    let run = drive_capture(
+        &watched_spec(Some(stored)),
+        "cancel-load-replay.jsonl",
+        &[(3, 2), (20, 4)],
+        false,
+    );
+
+    assert!(
+        run.stdin
+            .first()
+            .is_some_and(|f| f.contains("\"session/set_model\"")),
+        "the load response pins the turn's model: {:?}",
+        run.stdin
+    );
+    assert!(
+        started_tools(&run.events).is_empty(),
+        "replayed tool calls stay untyped"
+    );
+    assert_eq!(
+        final_texts(&run.events),
+        ["No \u{2014} the `sleep 20` command was cancelled and never finished."],
+        "only the live follow-up turn emits text"
+    );
+    assert_eq!(
+        run.gauge,
+        [9459],
+        "replayed turn_completed frames never seed occupancy"
+    );
+    assert_eq!(run.outcome.engine_session.as_deref(), Some(stored));
+    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(folded(&run.outcome), (9459, 50));
+    let cost = run.outcome.usage.unwrap().cost_usd.unwrap();
+    assert!((cost - 0.001_281_256).abs() < 1e-12, "{cost}");
+}
+
+#[test]
+fn a_truncated_acp_stream_stays_unclassified() {
+    for (name, occupancy, text) in [
+        (
+            "interrupt-sigterm.jsonl",
+            9195,
+            "I'll run `sleep 30` now and reply with exactly `done` when it finishes.",
+        ),
+        (
+            "interrupt-sigkill.jsonl",
+            11_220,
+            "I'll run `sleep 30` now, then reply with exactly `done` when it finishes.",
+        ),
+        (
+            "interrupt-stdin-eof.jsonl",
+            11_220,
+            "I'll run `sleep 30` now and reply with exactly `done` when it finishes.",
+        ),
+    ] {
+        let run = drive_capture(&watched_spec(None), name, &[], false);
+        assert_eq!(run.fed, run.total, "{name}: no settle ever arrived");
+        assert_eq!(
+            run.outcome.end, None,
+            "{name}: truncation resolves through the interrupt/death machinery"
+        );
+        assert_eq!(run.outcome.usage, None, "{name}");
+        assert_eq!(started_tools(&run.events), ["bash"], "{name}");
+        assert!(
+            !run.events
+                .iter()
+                .any(|e| matches!(e, Event::ToolFinished(_))),
+            "{name}: no terminal update ever arrived"
+        );
+        assert_eq!(run.outcome.final_text.as_deref(), Some(text), "{name}");
+        assert_eq!(run.gauge, [occupancy], "{name}");
+        assert!(!run.outcome.lost_session, "{name}");
+    }
+}
+
+#[test]
+fn a_queued_second_prompt_stays_outside_the_settled_turn() {
+    let turn = watched_spec(None);
+    let ids = [(100, 2), (10, 4)];
+    let run = drive_capture(&turn, "queue-second-prompt.jsonl", &ids, false);
+
+    assert!(run.fed < run.total);
+    assert_eq!(folded(&run.outcome), (18_458, 77));
+    assert_eq!(run.outcome.final_text.as_deref(), Some("done"));
+    assert_eq!(run.gauge, [9191, 9267]);
+    assert!(
+        run.events.iter().any(|e| matches!(
+            e, Event::Log(log) if log.message.contains("_x.ai/queue/changed")
+        )),
+        "the queue frames the drive never causes degrade to log"
+    );
+
+    // Feeding to stream end crosses the settle: the second prompt's
+    // frames degrade and settle nothing.
+    let through = drive_capture(&turn, "queue-second-prompt.jsonl", &ids, true);
+    assert_eq!(through.outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(folded(&through.outcome), (18_458, 77));
+    assert_eq!(through.outcome.final_text.as_deref(), Some("done"));
+    assert_eq!(
+        through.gauge, run.gauge,
+        "a post-settle response_completed never moves the gauge"
+    );
+    assert!(
+        !agent_texts(&through.events)
+            .iter()
+            .any(|(text, _)| text.contains("bravo")),
+        "the second prompt's chunks never map to typed events"
+    );
+}
+
+#[test]
+fn a_subagent_turn_is_child_proof() {
+    let run = drive_capture(
+        &watched_spec(None),
+        "subagent-turn.jsonl",
+        &[(100, 4)],
+        false,
+    );
+
+    assert_eq!(
+        run.gauge,
+        [10_407, 10_670, 10_970],
+        "child response_completed frames never move the parent's gauge"
+    );
+    // The parent figure already includes the child; nothing sums the
+    // child's own turn_completed on top.
+    assert_eq!(folded(&run.outcome), (43_435, 350));
+    let cost = run.outcome.usage.unwrap().cost_usd.unwrap();
+    assert!((cost - 0.019_966_024).abs() < 1e-12, "{cost}");
+    assert_eq!(
+        started_tools(&run.events),
+        ["spawn_subagent", "get_command_or_subagent_output"],
+        "the child's own tool calls ride its session and stay untyped"
+    );
+    assert!(
+        !agent_texts(&run.events)
+            .iter()
+            .any(|(text, _)| text.contains("with exactly: `done`")),
+        "the child's chunks never map to the parent's text"
+    );
+    assert_eq!(
+        run.outcome.final_text.as_deref(),
+        Some("The subagent created `/ws/wsub/sub.txt` containing exactly `done`.")
+    );
+    for name in ["subagent_spawned", "subagent_progress", "subagent_finished"] {
+        assert!(
+            !run.events.iter().any(|e| matches!(
+                e, Event::Log(log) if log.message.contains(name)
+            )),
+            "{name} is consumed untyped, never degraded"
+        );
+    }
+    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+}
+
+#[test]
+fn the_handshake_capture_binds_the_session_and_maps_nothing_typed() {
+    let run = drive_capture(&watched_spec(None), "handshake-default.jsonl", &[], false);
+
+    assert_eq!(run.fed, run.total);
+    assert_eq!(
+        run.outcome.engine_session.as_deref(),
+        Some("01a02121-97a3-7832-bd6c-d2dae7ce426f")
+    );
+    assert!(run.stdin.iter().any(|f| f.contains("\"session/prompt\"")));
+    assert!(
+        run.events.iter().all(|e| matches!(e, Event::Log(_))),
+        "the handshake surface maps nothing typed: {:?}",
+        run.events
+    );
+    assert!(
+        run.events.iter().any(|e| matches!(
+            e, Event::Log(log) if log.message.starts_with("grok available_commands_update:")
+        )),
+        "the constant inventory drops to a compact log"
+    );
+    assert_eq!(run.outcome.end, None, "no turn ran");
+}
+
+#[test]
+fn a_resumed_multi_tool_capture_tracks_occupancy_per_response() {
+    let run = drive_capture(
+        &watched_spec(Some("01a02147-8588-7391-82ab-aff558388e7f")),
+        "usage-multi-tool-turn.jsonl",
+        &[(3, 2), (433, 4)],
+        false,
+    );
+
+    assert_eq!(
+        run.gauge,
+        [11_273, 11_346, 11_391],
+        "input + cache_read per response, monotonic, settled at the last"
+    );
+    // The camelCase turn sum folds from inputTokens alone: the 11392
+    // cachedReadTokens beside it are already inside.
+    assert_eq!(folded(&run.outcome), (34_010, 102));
+    let cost = run.outcome.usage.unwrap().cost_usd.unwrap();
+    assert!((cost - 0.016_750_304).abs() < 1e-12, "{cost}");
+    assert_eq!(started_tools(&run.events), ["bash", "bash"]);
+    assert_eq!(run.outcome.final_text.as_deref(), Some("beta"));
+    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+}
+
+#[test]
+fn retry_state_maps_to_the_rate_limit_signal() {
+    let mut parser = started_acp_drive();
+    // The shape is offline-derived; no capture carries a live one.
+    let events = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"retry_state","type":"rate_limit","attempt":2,"max_retries":10,"reason":"Rate limited by upstream"}}}"#,
+    );
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("expected one warning, got {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert_eq!(
+        log.message,
+        "grok rate limited: Rate limited by upstream (attempt 2 of 10)"
+    );
+    assert!(!parser.turn_over(), "the signal never classifies");
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"usage":{"inputTokens":1,"outputTokens":1,"costUsdTicks":0}}}}"#,
+    );
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(
+        outcome.rate_limit,
+        Some(ctx::engine::RateLimitSignal {
+            reset_unix: None,
+            detail: "Rate limited by upstream".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn an_interjection_echo_is_consumed_as_drive_bookkeeping() {
+    let mut parser = started_acp_drive();
+    assert!(
+        parser
+            .feed_line(
+                r#"{"jsonrpc":"2.0","method":"_x.ai/session/interjection","params":{"sessionId":"s-1","text":"switch to the other file"}}"#
+            )
+            .is_empty(),
+        "ctx authored the text; the echo maps nothing"
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"usage":{"inputTokens":1,"outputTokens":1,"costUsdTicks":0}}}}"#,
+    );
+    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Completed));
+}
+
+#[test]
+fn an_announced_usage_disagreeing_with_the_result_logs_and_the_result_wins() {
+    let mut parser = started_acp_drive();
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","stop_reason":"end_turn","usage":{"inputTokens":100,"outputTokens":1}}}}"#,
+    );
+    let events = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"usage":{"inputTokens":9188,"outputTokens":19,"costUsdTicks":62126160}}}}"#,
+    );
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("expected one mismatch warning, got {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert!(log.message.contains("the result wins"), "{}", log.message);
+    let outcome = Box::new(parser).finish();
+    assert_eq!(folded(&outcome), (9188, 19), "the result's figures settle");
+}
+
+#[test]
+fn a_model_changed_effort_mismatch_surfaces_as_a_warning() {
+    let turn = TurnSpec {
+        effort: Some("high".to_owned()),
+        ..watched_spec(Some("s-9"))
+    };
+    let mut parser = GrokAcpParser::new(&turn);
+    let _ = parser.feed_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+    let _ = parser.feed_line(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#);
+    let events = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-9","update":{"sessionUpdate":"model_changed","model_id":"grok-4.5","reasoning_effort":"low"}}}"#,
+    );
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("expected one effort warning, got {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert!(
+        log.message.contains("\"low\"") && log.message.contains("\"high\""),
+        "{}",
+        log.message
+    );
+    // An agreeing report is bookkeeping.
+    assert!(
+        parser
+            .feed_line(
+                r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-9","update":{"sessionUpdate":"model_changed","model_id":"grok-4.5","reasoning_effort":"high"}}}"#
+            )
+            .is_empty()
+    );
 }
 
 #[test]
