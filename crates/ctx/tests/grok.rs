@@ -3534,7 +3534,7 @@ fn the_handshake_capture_binds_the_session_and_maps_nothing_typed() {
 /// The watched baseline toolset: the default `grok-build-plan` list
 /// with `spawn_subagent`, present because the drive's env leaves
 /// `GROK_SUBAGENTS` unset.
-const WATCHED_TOOLSET: [&str; 25] = [
+const WATCHED_TOOLSET: [&str; 26] = [
     "run_terminal_command",
     "read_file",
     "search_replace",
@@ -3554,6 +3554,7 @@ const WATCHED_TOOLSET: [&str; 25] = [
     "enter_plan_mode",
     "exit_plan_mode",
     "ask_user_question",
+    "send_feedback",
     "web_search",
     "image_gen",
     "image_edit",

@@ -184,7 +184,7 @@ const INJECT_ID_BASE: u64 = 1_000_000;
 /// under the drive's env, which leaves `GROK_SUBAGENTS` unset. The
 /// drive checks `available_commands_update._meta.tools` against it,
 /// log-only.
-const WATCHED_TOOLSET: [&str; 25] = [
+const WATCHED_TOOLSET: [&str; 26] = [
     "run_terminal_command",
     "read_file",
     "search_replace",
@@ -204,6 +204,7 @@ const WATCHED_TOOLSET: [&str; 25] = [
     "enter_plan_mode",
     "exit_plan_mode",
     "ask_user_question",
+    "send_feedback",
     "web_search",
     "image_gen",
     "image_edit",
