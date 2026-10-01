@@ -38,6 +38,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::Path;
 
 use ctx::profiles::ProfileKind;
+use ctx::store::{FsStore, Store};
 use ctx::wire::{EngineStatus, ProfileCreate, ProfileSetEnv, Request, SessionCreate};
 use futures_util::FutureExt;
 use serde_json::{Value, json};
@@ -361,9 +362,9 @@ async fn an_env_profile_opencode_turn_authenticates_from_the_key_alone() {
 
 /// The grok turn authenticates from `XAI_API_KEY` alone: the key
 /// exists only as process env on the engine invocation, writes no
-/// credential artifact of any kind, and the session tree lands
-/// session-side through the shadow symlinks while the stream's `end`
-/// settles the ctx-minted session id and the turn's cost.
+/// credential artifact of any kind, the agent's stored engine session
+/// names the session tree that lands session-side through the shadow
+/// symlinks, and the turn's `usage` event settles its cost.
 #[tokio::test]
 #[ignore = "requires the local docker daemon and an XAI_API_KEY"]
 async fn an_env_profile_grok_turn_authenticates_from_the_key_alone() {
@@ -378,29 +379,39 @@ async fn an_env_profile_grok_turn_authenticates_from_the_key_alone() {
         );
     }
 
-    // The engine's own session tree landed session-side through the
-    // shadow symlinks, and the stream's end line settled the session
-    // and the cost.
+    // The agent table stored the engine session, and the engine's own
+    // tree for it landed session-side through the shadow symlinks.
+    let meta = FsStore::open(state.path())
+        .unwrap()
+        .read_meta(&sid)
+        .unwrap();
+    let native = meta.agents["a1"]
+        .engine_sessions
+        .get(engine.id)
+        .expect("the agent table holds the engine session")
+        .clone();
     let session_dir = state.path().join("sessions").join(&sid);
     assert!(
-        file_named_exists(&session_dir.join("engine/grok/sessions"), "summary.json"),
-        "the session record lands in session-owned state"
+        file_named_exists(
+            &session_dir
+                .join("engine/grok/sessions/%2Fworkspace")
+                .join(&native),
+            "summary.json"
+        ),
+        "the stored session's record lands in session-owned state"
     );
-    let mut lines = Vec::new();
-    collect_json_lines(&session_dir.join("raw"), "", &mut lines);
-    let end = lines
-        .iter()
-        .find(|v| v.get("type").and_then(Value::as_str) == Some("end"))
-        .expect("the raw stream carries the end line");
+
+    let usage = fs::read_to_string(session_dir.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|v| v["type"] == "usage")
+        .expect("the turn settles a usage event");
     assert!(
-        end["sessionId"].as_str().is_some_and(|id| !id.is_empty()),
-        "the end line carries the engine session id: {end}"
-    );
-    assert!(
-        end["total_cost_usd"]
+        usage["data"]["cost_usd"]
             .as_f64()
             .is_some_and(|cost| cost > 0.0),
-        "the end line settles a paid turn's cost: {end}"
+        "the usage event settles a paid turn's cost: {usage}"
     );
-    eprintln!("grok engine session: {:?}", end["sessionId"]);
+    eprintln!("grok engine session: {native}, usage: {}", usage["data"]);
 }
