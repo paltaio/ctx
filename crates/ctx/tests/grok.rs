@@ -117,6 +117,7 @@ fn a_first_turn_builds_the_headless_exec() {
         ("GROK_FEEDBACK_ENABLED", "0"),
         ("GROK_TELEMETRY_ENABLED", "0"),
         ("GROK_TELEMETRY_TRACE_UPLOAD", "0"),
+        ("GROK_TURN_SUMMARY", "0"),
         ("TERM", "dumb"),
         ("HTTP_PROXY", "http://127.0.0.1:18080"),
         ("HTTPS_PROXY", "http://127.0.0.1:18080"),
@@ -319,6 +320,7 @@ fn the_adapter_declares_its_env_key_vocabulary() {
         "GROK_FEEDBACK_ENABLED",
         "GROK_TELEMETRY_ENABLED",
         "GROK_TELEMETRY_TRACE_UPLOAD",
+        "GROK_TURN_SUMMARY",
         "TERM",
         "HTTP_PROXY",
         "HTTPS_PROXY",
@@ -331,12 +333,15 @@ fn the_adapter_declares_its_env_key_vocabulary() {
         "GROK_CONFIG",
         "GROK_CONFIG_PATH",
         "GROK_SANDBOX",
+        "GROK_SANDBOX_MODE",
         "GROK_CLI_CHAT_PROXY_BASE_URL",
         "GROK_MODELS_BASE_URL",
         "GROK_MODELS_LIST_URL",
         "GROK_TITLE_REFRESH",
         "GROK_LOG_FILE",
         "GROK_EXIT_TIMEOUT_SECS",
+        "GROK_PROMPT_ACK_TIMEOUT_SECS",
+        "GROK_TEST_PROMPT_BLACKHOLE",
         "RUST_LOG",
     ]
     .map(str::to_owned)
@@ -1920,6 +1925,7 @@ fn the_watched_env_leaves_the_subagent_tool_enabled() {
         ("GROK_FEEDBACK_ENABLED", "0"),
         ("GROK_TELEMETRY_ENABLED", "0"),
         ("GROK_TELEMETRY_TRACE_UPLOAD", "0"),
+        ("GROK_TURN_SUMMARY", "0"),
         ("TERM", "dumb"),
     ] {
         assert!(
@@ -2916,10 +2922,10 @@ fn a_queued_second_prompt_stays_outside_the_settled_turn() {
     assert_eq!(run.outcome.final_text.as_deref(), Some("done"));
     assert_eq!(run.gauge, [9191, 9267]);
     assert!(
-        run.events.iter().any(|e| matches!(
+        !run.events.iter().any(|e| matches!(
             e, Event::Log(log) if log.message.contains("_x.ai/queue/changed")
         )),
-        "the queue frames the drive never causes degrade to log"
+        "the queue frames stay silent"
     );
 
     // Feeding to stream end crosses the settle: the second prompt's
@@ -3619,6 +3625,184 @@ fn a_divergent_toolset_inventory_warns_naming_the_delta() {
     assert!(!parser.turn_over());
     let outcome = Box::new(parser).finish();
     assert_eq!(outcome.end, None);
+}
+
+/// One `agent_message_chunk` of the turn's own session.
+fn text_chunk_line(text: &str) -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": text},
+            },
+        },
+    })
+    .to_string()
+}
+
+/// The captured status frames, each rebound to the started drive's
+/// session id where it names one, so none reads as a foreign frame.
+fn status_chatter_frames() -> Vec<String> {
+    let text = fs::read_to_string(common_turn::fixture_path(
+        "grok-acp",
+        "status-chatter-frames.jsonl",
+    ))
+    .unwrap();
+    text.lines()
+        .map(|line| {
+            let mut frame: serde_json::Value = serde_json::from_str(line).unwrap();
+            if let Some(session) = frame.pointer_mut("/params/sessionId")
+                && session.is_string()
+            {
+                *session = serde_json::json!("s-1");
+            }
+            frame.to_string()
+        })
+        .collect()
+}
+
+/// Whether a captured status frame is the background task completion,
+/// the one status frame that still degrades.
+fn is_task_completed(frame: &str) -> bool {
+    frame.contains(r#""method":"_x.ai/task_completed""#)
+}
+
+#[test]
+fn status_chatter_stays_silent_inside_a_text_run_and_after_the_settle() {
+    let frames: Vec<String> = status_chatter_frames()
+        .into_iter()
+        .filter(|frame| !is_task_completed(frame))
+        .collect();
+    assert_eq!(frames.len(), 11);
+    for frame in &frames {
+        let mut parser = started_acp_drive();
+        let opened = parser.feed_line(&text_chunk_line("Hel"));
+        assert_eq!(agent_texts(&opened), [("Hel", Some(false))]);
+
+        let events = parser.feed_line(frame);
+        assert!(
+            events.is_empty(),
+            "the frame emits nothing and flushes no run: {frame} -> {events:?}"
+        );
+
+        let closed = parser.feed_line(&text_chunk_line("lo"));
+        assert_eq!(agent_texts(&closed), [("lo", Some(false))]);
+        let settled = parser.feed_line(
+            r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12,"costUsdTicks":100}}}}"#,
+        );
+        assert_eq!(
+            final_texts(&settled),
+            ["Hello"],
+            "the run spans the frame: {frame}"
+        );
+        assert!(parser.turn_over());
+
+        let late = parser.feed_line(frame);
+        assert!(
+            late.is_empty(),
+            "the frame stays silent after the settle: {frame} -> {late:?}"
+        );
+        let outcome = Box::new(parser).finish();
+        assert_eq!(outcome.end, Some(TurnEnd::Completed));
+        assert_eq!(outcome.final_text.as_deref(), Some("Hello"));
+    }
+}
+
+#[test]
+fn a_completed_background_task_degrades_to_log_without_splitting_the_run() {
+    let frames = status_chatter_frames();
+    let [frame] = frames
+        .iter()
+        .filter(|frame| is_task_completed(frame))
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("the capture holds one task_completed frame");
+    };
+    let mut parser = started_acp_drive();
+    let opened = parser.feed_line(&text_chunk_line("Hel"));
+    assert_eq!(agent_texts(&opened), [("Hel", Some(false))]);
+
+    let events = parser.feed_line(frame);
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("expected one log for the frame, got {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert!(
+        log.message.contains("_x.ai/task_completed") && log.message.contains("bg-done"),
+        "the log keeps the method and the command output: {}",
+        log.message
+    );
+
+    let closed = parser.feed_line(&text_chunk_line("lo"));
+    assert_eq!(agent_texts(&closed), [("lo", Some(false))]);
+    let settled = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12,"costUsdTicks":100}}}}"#,
+    );
+    assert_eq!(final_texts(&settled), ["Hello"]);
+    assert!(parser.turn_over());
+
+    let late = parser.feed_line(frame);
+    let [Event::Log(log)] = late.as_slice() else {
+        panic!("expected one log after the settle, got {late:?}");
+    };
+    assert_eq!(log.level, "warn");
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.final_text.as_deref(), Some("Hello"));
+}
+
+#[test]
+fn a_live_shell_turn_with_status_chatter_degrades_nothing() {
+    let run = drive_capture(
+        &watched_spec(None),
+        "shell-turn-status-chatter.jsonl",
+        &[],
+        true,
+    );
+
+    assert_eq!(run.fed, run.total);
+    let warnings: Vec<&str> = run
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Log(log) if log.level == "warn" => Some(log.message.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(warnings.is_empty(), "no frame degrades: {warnings:?}");
+    assert_eq!(
+        final_texts(&run.events),
+        ["Running the requested shell command.", "done"]
+    );
+    assert_eq!(started_tools(&run.events), ["bash"]);
+    assert_eq!(
+        run.outcome.engine_session.as_deref(),
+        Some("01a0f928-05f2-76a1-8bc6-aff3093a0d93")
+    );
+    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(run.outcome.final_text.as_deref(), Some("done"));
+}
+
+#[test]
+fn an_mcp_elicitation_request_is_answered_cancel() {
+    // Synthetic: no capture configures an MCP server that elicits.
+    let mut parser = started_acp_drive();
+    let events = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":7,"method":"_x.ai/mcp/elicit","params":{"sessionId":"s-1","serverName":"forms","message":"Pick a branch","requestedSchema":{"type":"object","properties":{"branch":{"type":"string"}}}}}"#,
+    );
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("expected one log, got {events:?}");
+    };
+    assert_eq!(log.level, "info");
+    let replies = reply_frames(&parser.take_stdin());
+    assert_eq!(
+        replies,
+        [serde_json::json!({"jsonrpc": "2.0", "id": 7, "result": {"action": "cancel"}})]
+    );
+    assert!(!parser.turn_over(), "the reply never settles the turn");
 }
 
 #[test]

@@ -92,35 +92,41 @@ const DEVICE_INSTRUCTIONS: &str = "Open the link and confirm the code in the bro
 
 /// The pinned env every turn exec carries beside the home pair: the
 /// native subagent and workflow tools removed from the tool schema,
-/// feedback and telemetry off, and a dumb terminal.
-const PINNED_ENV: [(&str, &str); 6] = [
+/// feedback and telemetry off, the post-turn summary request off, and
+/// a dumb terminal.
+const PINNED_ENV: [(&str, &str); 7] = [
     ("GROK_SUBAGENTS", "0"),
     ("GROK_WORKFLOWS", "0"),
     ("GROK_FEEDBACK_ENABLED", "0"),
     ("GROK_TELEMETRY_ENABLED", "0"),
     ("GROK_TELEMETRY_TRACE_UPLOAD", "0"),
+    ("GROK_TURN_SUMMARY", "0"),
     ("TERM", "dumb"),
 ];
 
 /// Reserved beyond the keys the exec env itself sets: the auth and
-/// config overlays, the engine's own sandbox, the base-URL redirects
-/// outside the declared seam, the title-refresh and exit-timeout
-/// levers, the log-file redirect, and `RUST_LOG`, whose debug output
+/// config overlays, the engine's own sandbox and its mode, the
+/// base-URL redirects outside the declared seam, the title-refresh,
+/// exit-timeout, and prompt-ack-timeout levers, the prompt-intake
+/// blackhole, the log-file redirect, and `RUST_LOG`, whose debug output
 /// breaks the empty-stderr contract. `XAI_API_KEY` stays unreserved -
 /// it is the auth surface env-kind profiles exist to set.
-const RESERVED_ENV_EXTRA: [&str; 13] = [
+const RESERVED_ENV_EXTRA: [&str; 16] = [
     "GROK_AUTH",
     "GROK_AUTH_PATH",
     "GROK_AUTH_EARLY_INVALIDATION_SECS",
     "GROK_CONFIG",
     "GROK_CONFIG_PATH",
     "GROK_SANDBOX",
+    "GROK_SANDBOX_MODE",
     "GROK_CLI_CHAT_PROXY_BASE_URL",
     "GROK_MODELS_BASE_URL",
     "GROK_MODELS_LIST_URL",
     "GROK_TITLE_REFRESH",
     "GROK_LOG_FILE",
     "GROK_EXIT_TIMEOUT_SECS",
+    "GROK_PROMPT_ACK_TIMEOUT_SECS",
+    "GROK_TEST_PROMPT_BLACKHOLE",
     "RUST_LOG",
 ];
 
@@ -179,6 +185,31 @@ const STEER_ID_BASE: u64 = 100;
 /// `_x.ai/interject` requests carrying injected text ride
 /// `INJECT_ID_BASE + n`; their acks carry no bookkeeping.
 const INJECT_ID_BASE: u64 = 1_000_000;
+
+/// Drive notification methods that carry engine-side status only:
+/// session setup phases, the prompt queue, the session list, MCP
+/// startup, and a command moving to the background. A background
+/// task's completion carries the command's output and exit code, so
+/// `_x.ai/task_completed` stays on the degrade path.
+const CHATTER_METHODS: [&str; 6] = [
+    "_x.ai/session/setup",
+    "_x.ai/queue/changed",
+    "_x.ai/sessions/changed",
+    "_x.ai/mcp_initialized",
+    "_x.ai/mcp/servers_updated",
+    "_x.ai/task_backgrounded",
+];
+
+/// Session update kinds that carry engine-side status only: the
+/// background task list, the config option menu, and the session
+/// title and summary lines.
+const CHATTER_UPDATES: [&str; 5] = [
+    "background_tasks",
+    "config_option_update",
+    "session_info_update",
+    "session_summary_generated",
+    "last_turn_summary",
+];
 
 /// The client-facing toolset of a fresh `grok agent stdio` session
 /// under the drive's env, which leaves `GROK_SUBAGENTS` unset. The
@@ -1795,7 +1826,8 @@ impl GrokAcpParser {
 
     /// A request from the engine to the client: the native ask routes
     /// to the ctx question surface, a permission request is posture
-    /// drift, and every other request degrades to log unanswered.
+    /// drift, an MCP server's elicitation is cancelled, and every other
+    /// request degrades to log unanswered.
     fn on_client_request(
         &mut self,
         id: &Value,
@@ -1806,8 +1838,22 @@ impl GrokAcpParser {
         match method {
             "_x.ai/ask_user_question" => self.on_ask_request(id, params, line),
             "session/request_permission" => self.on_permission_request(id, params),
+            "_x.ai/mcp/elicit" => self.on_elicit_request(id),
             _ => vec![degraded(line)],
         }
+    }
+
+    /// A `_x.ai/mcp/elicit` request: an MCP server configured in the
+    /// workspace or profile asks the user for input. ctx has no
+    /// surface for it, so the reply is the `cancel` action, leaving the
+    /// server to proceed without the input instead of waiting on it.
+    fn on_elicit_request(&mut self, id: &Value) -> Vec<Event> {
+        self.pending_stdin
+            .push(reply(id, json!({"action": "cancel"})));
+        vec![Event::Log(Log {
+            level: "info".to_owned(),
+            message: "grok MCP elicitation request answered cancel".to_owned(),
+        })]
     }
 
     /// A `_x.ai/ask_user_question` request: the engine parks its turn
@@ -2003,6 +2049,8 @@ impl GrokAcpParser {
             // The receipt echo of an interjection whose text ctx
             // itself authored: drive bookkeeping.
             "_x.ai/session/interjection" => Vec::new(),
+            // Engine-side status chatter; the raw log keeps it.
+            method if CHATTER_METHODS.contains(&method) => Vec::new(),
             _ => vec![degraded(line)],
         }
     }
@@ -2033,6 +2081,9 @@ impl GrokAcpParser {
                 | "pending_interaction"
                 | "interaction_resolved",
             ) => Vec::new(),
+            // Engine-side status chatter, consumed untyped without
+            // splitting the delta runs it may land inside.
+            Some(kind) if CHATTER_UPDATES.contains(&kind) => Vec::new(),
             // The native-child lifecycle notifications ride the parent
             // stream and map to node ops: the spawn opens the node
             // keyed by the child session id, progress rides
@@ -2281,12 +2332,12 @@ impl GrokAcpParser {
     }
 
     /// A frame after the settled turn: teardown-window stragglers and
-    /// anything a late steer fabricates never reopen it. Replays and
-    /// other sessions' frames stay untyped; everything else degrades
-    /// to log and settles nothing.
+    /// anything a late steer fabricates never reopen it. Replays,
+    /// other sessions' frames, and status chatter stay untyped;
+    /// everything else degrades to log and settles nothing.
     fn post_settle(&self, record: &Map<String, Value>, line: &str) -> Vec<Event> {
         let params = record.get("params").and_then(Value::as_object);
-        if is_replay(params) || self.foreign_session(params) {
+        if is_replay(params) || self.foreign_session(params) || is_chatter(record) {
             return Vec::new();
         }
         vec![degraded(line)]
@@ -2565,6 +2616,21 @@ fn is_replay(params: Option<&Map<String, Value>>) -> bool {
         .and_then(|m| m.get("isReplay"))
         .and_then(Value::as_bool)
         == Some(true)
+}
+
+/// Whether a drive frame is status chatter: a [`CHATTER_METHODS`]
+/// notification, or a session update of a [`CHATTER_UPDATES`] kind.
+fn is_chatter(record: &Map<String, Value>) -> bool {
+    match record.get("method").and_then(Value::as_str) {
+        Some("session/update" | "_x.ai/session_notification" | "_x.ai/session/update") => record
+            .get("params")
+            .and_then(|p| p.get("update"))
+            .and_then(|u| u.get("sessionUpdate"))
+            .and_then(Value::as_str)
+            .is_some_and(|kind| CHATTER_UPDATES.contains(&kind)),
+        Some(method) => CHATTER_METHODS.contains(&method),
+        None => false,
+    }
 }
 
 /// The text of one streamed chunk update (`content.text`).
