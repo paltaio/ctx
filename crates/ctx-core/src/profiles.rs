@@ -180,17 +180,18 @@ const OPENCODE_SHADOW: &[ShadowEntry] = &[
 
 /// Everything grok writes under its home besides the profile-owned
 /// artifacts (`agent_id`, `auth.json` and its `.lock`,
-/// `active_sessions.json`, `.metadata_version`, `.config-init.lock`,
-/// `managed_config.lock`, `README.md`, `docs/`, `models_cache.json`,
-/// `version.json`, `bundled/`).
+/// `.metadata_version`, `.config-init.lock`, `managed_config.lock`,
+/// `installed-plugins/registry.lock`, `README.md`, `docs/`,
+/// `models_cache.json`, `version.json`, `bundled/`).
 ///
-/// `active_sessions.json` gets no entry: grok rewrites it by temp-file
-/// rename on every run, replacing any planted symlink with a real file.
 /// The session search index (`sessions/session_search.sqlite`) rides
 /// the `sessions` dir symlink; sqlite creates its `-wal`/`-shm`
-/// sidecars next to the resolved file. Every target must exist before
-/// the engine runs: grok follows a dangling symlink into nothing
-/// silently, losing state with no error.
+/// sidecars next to the resolved file. The two `grove` dirs hold
+/// `pin_gc_orphans.json`, rewritten on every new session by temp-file
+/// rename, which would replace a file symlink with a real file, so
+/// the dirs carry the entries. Every target must exist before the
+/// engine runs: grok follows a dangling symlink into nothing silently,
+/// losing state with no error.
 const GROK_SHADOW: &[ShadowEntry] = &[
     dir("sessions"),
     dir("logs"),
@@ -200,9 +201,10 @@ const GROK_SHADOW: &[ShadowEntry] = &[
     dir("trace-exports"),
     dir("crash"),
     dir("debug"),
+    dir("grove"),
+    dir(".local/share/grove"),
     file("config.toml"),
     file("worktrees.db"),
-    file("active_sessions.lock"),
 ];
 
 /// The engine-home entries redirected into session-owned state; empty

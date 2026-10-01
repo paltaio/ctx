@@ -68,8 +68,10 @@ const GROK_DIRS: &[&str] = &[
     "trace-exports",
     "crash",
     "debug",
+    "grove",
+    ".local/share/grove",
 ];
-const GROK_FILES: &[&str] = &["config.toml", "worktrees.db", "active_sessions.lock"];
+const GROK_FILES: &[&str] = &["config.toml", "worktrees.db"];
 
 fn assert_shadow_link(profile_dir: &Path, engine: &str, entry: &str) {
     let link = profile_dir.join(entry);
@@ -112,30 +114,55 @@ fn ensure_plants_the_codex_shadow_home() {
     assert_eq!(planted, CODEX_DIRS.len() + CODEX_FILES.len());
 }
 
+/// Asserts the planted grok home: every shadow link, the real
+/// parents of the nested entry, and nothing else at the home root.
+fn assert_grok_home(dir: &Path) {
+    for entry in GROK_DIRS.iter().chain(GROK_FILES) {
+        assert_shadow_link(dir, "grok", entry);
+    }
+    // The nested entry's parents are real directories, never
+    // symlinks.
+    for parent in [".local", ".local/share"] {
+        let meta = fs::symlink_metadata(dir.join(parent)).unwrap();
+        assert!(meta.is_dir(), "{parent} should be a real directory");
+    }
+    // agent_id, auth.json, and installed-plugins/ stay real
+    // profile-owned entries, never planted: the home root holds the
+    // top-level links plus the real `.local` parent.
+    let mut planted: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    planted.sort();
+    let mut expected: Vec<&str> = GROK_DIRS
+        .iter()
+        .chain(GROK_FILES)
+        .map(|entry| entry.split('/').next().unwrap())
+        .collect();
+    expected.sort_unstable();
+    expected.dedup();
+    assert_eq!(planted, expected);
+}
+
 #[test]
 fn ensure_plants_the_grok_shadow_home() {
     let tmp = TempDir::new().unwrap();
     let profile = profiles::ensure(tmp.path(), "grok", "work").unwrap();
 
     assert_eq!(profile.dir, tmp.path().join("profiles/grok/work"));
-    for entry in GROK_DIRS.iter().chain(GROK_FILES) {
-        assert_shadow_link(&profile.dir, "grok", entry);
-    }
-    // agent_id, auth.json, and active_sessions.json stay real
-    // profile-owned files, never symlinked; grok rewrites
-    // active_sessions.json by temp-file rename, which would replace a
-    // planted symlink with a real file.
-    let planted = fs::read_dir(&profile.dir).unwrap().count();
-    assert_eq!(planted, GROK_DIRS.len() + GROK_FILES.len());
+    assert_grok_home(&profile.dir);
+
+    // A re-ensure over the materialized parents leaves the home as
+    // planted.
+    profiles::ensure(tmp.path(), "grok", "work").unwrap();
+    assert_grok_home(&profile.dir);
 }
 
-#[test]
-fn ensure_plants_the_opencode_shadow_home_with_real_parents() {
-    let tmp = TempDir::new().unwrap();
-    let profile = profiles::ensure(tmp.path(), "opencode", "default").unwrap();
-
+/// Asserts the planted opencode home: every shadow link, the real
+/// intermediate parents, and only the links in the data root.
+fn assert_opencode_home(dir: &Path) {
     for entry in OPENCODE_DIRS.iter().chain(OPENCODE_FILES) {
-        assert_shadow_link(&profile.dir, "opencode", entry);
+        assert_shadow_link(dir, "opencode", entry);
     }
     // Intermediate parents are real directories, never symlinks:
     // `.local/share/opencode` holds the profile-owned
@@ -146,18 +173,26 @@ fn ensure_plants_the_opencode_shadow_home_with_real_parents() {
         ".local/share/opencode",
         ".local/state",
     ] {
-        let meta = fs::symlink_metadata(profile.dir.join(parent)).unwrap();
+        let meta = fs::symlink_metadata(dir.join(parent)).unwrap();
         assert!(meta.is_dir(), "{parent} should be a real directory");
     }
     // The data root holds exactly the symlinked entries.
-    let planted = fs::read_dir(profile.dir.join(".local/share/opencode"))
+    let planted = fs::read_dir(dir.join(".local/share/opencode"))
         .unwrap()
         .count();
     assert_eq!(planted, 8);
+}
 
-    // A re-ensure over the materialized parents is a no-op.
-    let again = profiles::ensure(tmp.path(), "opencode", "default").unwrap();
-    assert_eq!(again, profile);
+#[test]
+fn ensure_plants_the_opencode_shadow_home_with_real_parents() {
+    let tmp = TempDir::new().unwrap();
+    let profile = profiles::ensure(tmp.path(), "opencode", "default").unwrap();
+    assert_opencode_home(&profile.dir);
+
+    // A re-ensure over the materialized parents leaves the home as
+    // planted.
+    profiles::ensure(tmp.path(), "opencode", "default").unwrap();
+    assert_opencode_home(&profile.dir);
 }
 
 #[test]
