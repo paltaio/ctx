@@ -927,6 +927,44 @@ fn the_permission_stall_classifies_completed_with_the_denial_on_the_wire() {
 }
 
 #[test]
+fn a_failed_task_carries_the_child_session_id() {
+    let (events, outcome) = parse_fixture("task-child-failed.jsonl");
+
+    let [
+        Event::ToolStarted(started),
+        Event::ToolFinished(finished),
+        Event::AgentText(_),
+    ] = events.as_slice()
+    else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(started.tool, "task");
+    assert_eq!(started.args["subagent_type"], "general");
+    assert_eq!(finished.call_id, started.call_id);
+    assert!(!finished.ok);
+    assert_eq!(
+        finished.error.as_deref(),
+        Some(
+            "Subagent failed (task_id: ses_f06fdc90bffe6GV80ZsRHf8VXX): \
+             mock provider rejected the child request"
+        )
+    );
+    let metadata = &finished.result.as_ref().unwrap()["metadata"];
+    assert_eq!(metadata["sessionId"], "ses_f06fdc90bffe6GV80ZsRHf8VXX");
+    assert_eq!(
+        metadata["parentSessionId"],
+        "ses_f06fdcbb2ffeu67T2nMz6q0sFn"
+    );
+    assert_eq!(metadata["model"]["modelID"], "openai/gpt-4.1-nano");
+
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(
+        outcome.engine_session.as_deref(),
+        Some("ses_f06fdcbb2ffeu67T2nMz6q0sFn")
+    );
+}
+
+#[test]
 fn an_in_cwd_bash_turn_normalizes_like_any_tool_turn() {
     let (events, outcome) = parse_fixture("bash-turn-no-auto-allowed.jsonl");
 

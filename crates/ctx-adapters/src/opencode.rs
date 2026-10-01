@@ -785,10 +785,14 @@ fn tool_pair(part: &Map<String, Value>) -> Option<Vec<Event>> {
             })),
             error: None,
         },
+        // A failed `task` keeps `state.metadata`, the child's
+        // `sessionId` included; a rejected call has none.
         Some("error") => ToolFinished {
             call_id: call_id.to_owned(),
             ok: false,
-            result: None,
+            result: state
+                .get("metadata")
+                .map(|metadata| json!({"metadata": metadata})),
             error: Some(
                 state
                     .get("error")
