@@ -3244,12 +3244,15 @@ fn is_lost_session(message: &str) -> bool {
 }
 
 /// Whether an engine error text carries the backend's usage-limit copy:
-/// the "You've hit your usage limit" family, the workspace
-/// credits/spend-cap variants, or a retry run exhausted by 429s.
+/// the "You've hit your usage limit" family with either apostrophe, the
+/// workspace credits/spend-cap variants, a quota-coded 429, or a retry
+/// run exhausted by 429s.
 fn is_rate_limit_text(error: &str) -> bool {
     error.contains("You've hit your usage limit")
+        || error.contains("You\u{2019}ve hit your usage limit")
         || error.contains("Your workspace is out of credits")
         || error.contains("You hit your spend cap")
+        || error.contains("Quota exceeded. Check your plan and billing details.")
         || error.contains("exceeded retry limit, last status: 429")
 }
 

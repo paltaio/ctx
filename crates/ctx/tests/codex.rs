@@ -985,6 +985,7 @@ fn no_fixture_line_degrades() {
         "file-change.jsonl",
         "interrupt.jsonl",
         "rate-limited-turn.jsonl",
+        "rate-limited-turn-typographic.jsonl",
         "reasoning.jsonl",
         "resume-after-interrupt.jsonl",
         "resume.jsonl",
@@ -1079,6 +1080,31 @@ fn usage_limit_failures_flag_the_turn_for_the_rate_limit_policy() {
     assert_eq!(signal.reset_unix, None);
     assert!(signal.detail.contains("usage limit"));
 
+    // Later engine versions spell the copy with a typographic apostrophe.
+    let (_, outcome) = parse_lines(&[
+        r#"{"type":"turn.started"}"#,
+        concat!(
+            r#"{"type":"turn.failed","error":{"message":"You"#,
+            "\u{2019}",
+            r#"ve hit your usage limit. Try again at 3:45 PM."}}"#
+        ),
+    ]);
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    let signal = outcome
+        .rate_limit
+        .expect("the typographic copy is the signal");
+    assert!(signal.detail.contains("usage limit"));
+
+    // A quota-coded 429 has its own copy.
+    let (_, outcome) = parse_lines(&[
+        r#"{"type":"turn.started"}"#,
+        r#"{"type":"error","message":"Quota exceeded. Check your plan and billing details."}"#,
+        r#"{"type":"turn.failed","error":{"message":"Quota exceeded. Check your plan and billing details."}}"#,
+    ]);
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    let signal = outcome.rate_limit.expect("the quota copy is the signal");
+    assert!(signal.detail.starts_with("Quota exceeded."));
+
     // A retry run exhausted by 429s classifies too.
     let (_, outcome) = parse_lines(&[
         r#"{"type":"turn.started"}"#,
@@ -1124,6 +1150,29 @@ fn a_usage_limited_turn_flags_the_rate_limit_and_logs_its_copy_once() {
             .detail
             .contains("try again at Aug 11th, 2026 3:28 AM")
     );
+}
+
+#[test]
+fn a_usage_limited_turn_with_the_typographic_apostrophe_flags_the_rate_limit() {
+    let (events, outcome) = parse_fixture("rate-limited-turn-typographic.jsonl");
+
+    let [Event::Log(fatal)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(fatal.level, "error");
+    assert!(
+        fatal
+            .message
+            .contains("You\u{2019}ve hit your usage limit. Upgrade to Pro")
+    );
+
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert!(!outcome.lost_session);
+    let signal = outcome
+        .rate_limit
+        .expect("the usage-limit copy is the signal");
+    assert_eq!(signal.reset_unix, None);
+    assert!(signal.detail.contains("try again at 9:33 PM"));
 }
 
 #[test]
@@ -2895,6 +2944,34 @@ fn a_transient_usage_limit_error_notification_flags_without_ending_the_turn() {
         .rate_limit
         .expect("the flag arms the rate-limit policy for a later death");
     assert!(signal.detail.contains("usage limit"));
+}
+
+#[test]
+fn a_transient_error_notification_flags_on_its_usage_limit_copy_alone() {
+    for message in [
+        "You\u{2019}ve hit your usage limit. Try again at 3:45 PM.",
+        "Quota exceeded. Check your plan and billing details.",
+    ] {
+        let mut parser = started_drive();
+        let line = serde_json::json!({
+            "method": "error",
+            "params": {
+                "error": {"message": message, "codexErrorInfo": "other"},
+                "willRetry": true,
+                "threadId": "th-1",
+                "turnId": "tu-1",
+            },
+        })
+        .to_string();
+        parser.feed_line(&line);
+        assert!(!parser.turn_over(), "a retried error does not end the turn");
+        let outcome = Box::new(parser).finish();
+        assert_eq!(outcome.end, None);
+        let signal = outcome
+            .rate_limit
+            .expect("the copy arms the rate-limit policy");
+        assert_eq!(signal.detail, message);
+    }
 }
 
 #[test]
