@@ -1128,6 +1128,9 @@ async fn a_watched_turn_reclobbers_tampered_session_files_and_skills() {
     let expected_config = "web_search = \"cached\"\n\
          model_reasoning_summary = \"detailed\"\n\
          \n\
+         [features]\n\
+         unbounded_connection_retries = false\n\
+         \n\
          [mcp_servers.search]\n\
          url = \"https://mcp.example.com/mcp\"\n\
          \n\

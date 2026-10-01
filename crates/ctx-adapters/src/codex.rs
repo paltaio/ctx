@@ -483,8 +483,8 @@ impl Engine for CodexEngine {
         argv.push("--model".to_owned());
         argv.push(t.model.clone());
         // `-c` values parse as TOML; the quotes pin a string value.
-        // Codex accepts none|minimal|low|medium|high|xhigh|max|ultra
-        // and passes any other string through as a custom effort.
+        // Codex accepts none|minimal|low|medium|high|xhigh|max|ultra|
+        // persistent and passes any other string through as a custom effort.
         if let Some(effort) = &t.effort {
             argv.push("-c".to_owned());
             argv.push(format!("model_reasoning_effort=\"{effort}\""));
@@ -707,7 +707,14 @@ impl Engine for CodexEngine {
             };
         }
         let result = match self.query_binary("usage").await {
-            Ok(bin) => app_server_query(&bin, &p.dir, "account/rateLimits/read", json!({})).await,
+            Ok(bin) => app_server_query(
+                &bin,
+                &p.dir,
+                "account/rateLimits/read",
+                json!({"excludeResetCreditDetails": true}),
+            )
+            .await
+            .map(without_account_fields),
             // Missing wiring is config absence, not a query outcome; it
             // is never memoized and keeps its variant on every call.
             Err(e @ EngineError::Unsupported { .. }) => return Err(e),
@@ -765,6 +772,16 @@ impl Engine for CodexEngine {
     }
 }
 
+/// A rate-limit reading with the backend's account id and upsell
+/// banner removed; neither reaches the usage surface.
+fn without_account_fields(mut detail: Value) -> Value {
+    if let Some(fields) = detail.as_object_mut() {
+        fields.remove("accountId");
+        fields.remove("rateLimitUpsell");
+    }
+    detail
+}
+
 /// The env every codex exec gets: the profile as home and the loopback
 /// proxy bridge.
 fn codex_env() -> Vec<(String, String)> {
@@ -813,7 +830,8 @@ fn provider_entry(
 /// `model_reasoning_summary` modes (the settings surface's, else the
 /// adapter defaults) and any settings-set top-level keys, the
 /// provider selection and its `[model_providers.ctx]` table for an
-/// env-kind profile, the settings surface's `[agents]` and `[tools]`
+/// env-kind profile, the `[features]` table bounding connection
+/// retries, the settings surface's `[agents]` and `[tools]`
 /// tables, then one `mcp_servers` table per kit MCP server in
 /// manifest order - the stdio shape (`command`/`args`/`env`) or the
 /// streamable-http shape (`url`/`http_headers`), matching codex's
@@ -850,6 +868,9 @@ fn config_toml(
         let _ = writeln!(out, "env_key = {}", toml_string(&provider.env_key));
         out.push_str("wire_api = \"responses\"\n");
     }
+    // Codex otherwise retries a failed model connection forever, so a
+    // turn behind an unreachable endpoint or a refused proxy never ends.
+    out.push_str("\n[features]\nunbounded_connection_retries = false\n");
     settings.write_tables(&mut out);
     let Some(kit) = kit else {
         return out;
@@ -1012,6 +1033,7 @@ fn app_server_command(t: &TurnSpec) -> ExecSpec {
                 "threadId": session,
                 "approvalPolicy": "never",
                 "sandbox": "danger-full-access",
+                "excludeTurns": true,
             })),
         ),
         None => frame(
@@ -1858,6 +1880,9 @@ pub struct CodexParser {
     /// Whether this turn's `agent.model_diverged` has fired; it fires
     /// once, on the turn's first engine-reported reroute.
     diverged_emitted: bool,
+    /// The latest async-delivery message, the turn's final text when no
+    /// other message completes.
+    async_text: Option<String>,
 }
 
 /// Which item envelope a line carried; `item.updated` reads as a
@@ -1956,11 +1981,19 @@ impl TurnParser for CodexParser {
     }
 
     fn finish(self: Box<Self>) -> TurnOutcome {
-        self.outcome
+        self.into_outcome()
     }
 }
 
 impl CodexParser {
+    fn into_outcome(self) -> TurnOutcome {
+        let mut outcome = self.outcome;
+        if outcome.final_text.is_none() {
+            outcome.final_text = self.async_text;
+        }
+        outcome
+    }
+
     /// Ends the turn failed on an engine-reported error: logs the decoded
     /// message once across the `error`/`turn.failed` pair, and flags a
     /// failure whose text names a lost engine session or a reached usage
@@ -1998,11 +2031,20 @@ impl CodexParser {
                 if text.is_empty() {
                     return Vec::new();
                 }
-                self.outcome.final_text = Some(text.to_owned());
+                // An app-server message with async delivery is posted to
+                // the user while the turn runs on; it stands as the answer
+                // only when the turn posts nothing else. The exec stream
+                // does not mark async delivery.
+                let interim = item.get("delivery").and_then(Value::as_str) == Some("async");
+                if interim {
+                    self.async_text = Some(text.to_owned());
+                } else {
+                    self.outcome.final_text = Some(text.to_owned());
+                }
                 vec![Event::AgentText(AgentText {
                     agent_id: String::new(),
                     text: text.to_owned(),
-                    r#final: Some(true),
+                    r#final: Some(!interim),
                 })]
             }
             Some("reasoning") => {
@@ -2049,10 +2091,14 @@ impl CodexParser {
                 let mut events =
                     self.start_tool(id, "web_search", json!({"query": query, "action": action}));
                 if phase == ItemPhase::Completed && !id.is_empty() {
+                    let mut result = json!({"query": query, "action": action});
+                    if let Some(results) = item.get("results").filter(|r| !r.is_null()) {
+                        result["results"] = results.clone();
+                    }
                     events.push(Event::ToolFinished(ToolFinished {
                         call_id: id.to_owned(),
                         ok: true,
-                        result: Some(json!({"query": query, "action": action})),
+                        result: Some(result),
                         error: None,
                     }));
                 }
@@ -2464,7 +2510,11 @@ impl CodexAppServerParser {
                     .and_then(|e| e.get("message"))
                     .and_then(Value::as_str)
                     .map(decode_error_message);
-                self.note_usage_limit(error, message.as_deref());
+                let will_retry = params
+                    .and_then(|p| p.get("willRetry"))
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                self.note_usage_limit(error, message.as_deref(), will_retry);
                 vec![degraded(line)]
             }
             "account/rateLimits/updated" => self.on_rate_limits(params),
@@ -2569,18 +2619,24 @@ impl CodexAppServerParser {
             .and_then(Value::as_str)
             .map(decode_error_message)
             .or(fallback);
-        self.note_usage_limit(error, message.as_deref());
+        self.note_usage_limit(error, message.as_deref(), false);
         self.fatal(message)
     }
 
     /// Flags the turn for the rate-limit policy when an error object
-    /// names a reached usage limit, by its typed `codexErrorInfo` of
-    /// `usageLimitExceeded` or its message copy.
-    fn note_usage_limit(&mut self, error: Option<&Value>, message: Option<&str>) {
-        let typed = error
+    /// names a reached usage or rate limit, by its typed `codexErrorInfo`
+    /// or its message copy. A `rateLimitExceeded` the server will retry
+    /// does not flag: the retry may succeed, and a later failure that
+    /// exhausts the retries reports it again.
+    fn note_usage_limit(&mut self, error: Option<&Value>, message: Option<&str>, will_retry: bool) {
+        let typed = match error
             .and_then(|e| e.get("codexErrorInfo"))
             .and_then(Value::as_str)
-            == Some("usageLimitExceeded");
+        {
+            Some("usageLimitExceeded") => true,
+            Some("rateLimitExceeded") => !will_retry,
+            _ => false,
+        };
         if typed || message.is_some_and(is_rate_limit_text) {
             let detail = message.map_or_else(|| "usage limit exceeded".to_owned(), str::to_owned);
             flag_rate_limit(&mut self.exec.outcome, detail);
@@ -3132,7 +3188,7 @@ impl TurnParser for CodexAppServerParser {
     }
 
     fn finish(self: Box<Self>) -> TurnOutcome {
-        self.exec.outcome
+        self.exec.into_outcome()
     }
 }
 
@@ -3156,6 +3212,7 @@ fn exec_shaped_item(item: &Map<String, Value>) -> Option<Map<String, Value>> {
     for (from, to) in [
         ("id", "id"),
         ("text", "text"),
+        ("delivery", "delivery"),
         ("command", "command"),
         ("aggregatedOutput", "aggregated_output"),
         ("exitCode", "exit_code"),
@@ -3163,6 +3220,7 @@ fn exec_shaped_item(item: &Map<String, Value>) -> Option<Map<String, Value>> {
         ("status", "status"),
         ("query", "query"),
         ("action", "action"),
+        ("results", "results"),
         ("path", "path"),
         ("message", "message"),
     ] {
@@ -3245,10 +3303,11 @@ fn is_lost_session(message: &str) -> bool {
 
 /// Whether an engine error text carries the backend's usage-limit copy:
 /// the "You've hit your usage limit" family with either apostrophe, the
-/// workspace credits/spend-cap variants, a quota-coded 429, or a retry
-/// run exhausted by 429s.
+/// workspace credits/spend-cap variants, a quota-coded 429, a
+/// provider rate-limit failure, or a retry run exhausted by 429s.
 fn is_rate_limit_text(error: &str) -> bool {
-    error.contains("You've hit your usage limit")
+    error.starts_with("rate limit exceeded: ")
+        || error.contains("You've hit your usage limit")
         || error.contains("You\u{2019}ve hit your usage limit")
         || error.contains("Your workspace is out of credits")
         || error.contains("You hit your spend cap")

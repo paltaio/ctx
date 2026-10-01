@@ -261,7 +261,11 @@ fn session_files_pin_settings_and_carry_the_prologue() {
     assert_eq!(config.name, "config.toml");
     assert_eq!(
         config.content,
-        "web_search = \"cached\"\nmodel_reasoning_summary = \"detailed\"\n"
+        "web_search = \"cached\"\n\
+         model_reasoning_summary = \"detailed\"\n\
+         \n\
+         [features]\n\
+         unbounded_connection_retries = false\n"
     );
     assert_eq!(agents.name, "AGENTS.md");
     assert_eq!(agents.content, "harness instructions\nwith lines");
@@ -323,6 +327,9 @@ fn kit_mcp_servers_author_native_stdio_and_http_tables() {
         "web_search = \"cached\"\n\
          model_reasoning_summary = \"detailed\"\n\
          \n\
+         [features]\n\
+         unbounded_connection_retries = false\n\
+         \n\
          [mcp_servers.context7]\n\
          command = \"npx\"\n\
          args = [\"-y\", \"@upstash/context7-mcp\"]\n\
@@ -351,7 +358,11 @@ fn a_kit_without_mcp_servers_authors_the_pinned_config_alone() {
     };
     assert_eq!(
         config.content,
-        "web_search = \"cached\"\nmodel_reasoning_summary = \"detailed\"\n"
+        "web_search = \"cached\"\n\
+         model_reasoning_summary = \"detailed\"\n\
+         \n\
+         [features]\n\
+         unbounded_connection_retries = false\n"
     );
 }
 
@@ -378,7 +389,11 @@ fn an_empty_settings_table_leaves_the_authored_config_unchanged() {
     let files = engine.session_files(None, None, &ProfileAuth::default());
     assert_eq!(
         files[0].content,
-        "web_search = \"cached\"\nmodel_reasoning_summary = \"detailed\"\n"
+        "web_search = \"cached\"\n\
+         model_reasoning_summary = \"detailed\"\n\
+         \n\
+         [features]\n\
+         unbounded_connection_retries = false\n"
     );
 }
 
@@ -392,6 +407,9 @@ fn settings_keys_render_into_the_authored_config() {
         "web_search = \"live\"\n\
          model_reasoning_summary = \"none\"\n\
          background_terminal_max_timeout = 60000\n\
+         \n\
+         [features]\n\
+         unbounded_connection_retries = false\n\
          \n\
          [agents]\n\
          enabled = false\n\
@@ -414,7 +432,11 @@ fn the_settings_web_search_mode_replaces_the_default_line() {
     let files = engine.session_files(None, None, &ProfileAuth::default());
     assert_eq!(
         files[0].content,
-        "web_search = \"disabled\"\nmodel_reasoning_summary = \"detailed\"\n"
+        "web_search = \"disabled\"\n\
+         model_reasoning_summary = \"detailed\"\n\
+         \n\
+         [features]\n\
+         unbounded_connection_retries = false\n"
     );
 }
 
@@ -428,7 +450,11 @@ fn the_settings_reasoning_summary_mode_replaces_the_default_line() {
     let files = engine.session_files(None, None, &ProfileAuth::default());
     assert_eq!(
         files[0].content,
-        "web_search = \"cached\"\nmodel_reasoning_summary = \"none\"\n"
+        "web_search = \"cached\"\n\
+         model_reasoning_summary = \"none\"\n\
+         \n\
+         [features]\n\
+         unbounded_connection_retries = false\n"
     );
 }
 
@@ -465,6 +491,9 @@ fn settings_tables_sit_between_the_provider_entry_and_kit_tables() {
          base_url = \"https://api.openai.com/v1\"\n\
          env_key = \"OPENAI_API_KEY\"\n\
          wire_api = \"responses\"\n\
+         \n\
+         [features]\n\
+         unbounded_connection_retries = false\n\
          \n\
          [agents]\n\
          enabled = false\n\
@@ -598,7 +627,10 @@ fn provider_config(env_key: &str, base_url: &str) -> String {
          name = \"ctx\"\n\
          base_url = \"{base_url}\"\n\
          env_key = \"{env_key}\"\n\
-         wire_api = \"responses\"\n"
+         wire_api = \"responses\"\n\
+         \n\
+         [features]\n\
+         unbounded_connection_retries = false\n"
     )
 }
 
@@ -676,7 +708,11 @@ fn an_oauth_profile_authors_no_provider_entry_even_with_a_base_url() {
     };
     assert_eq!(
         config_for(&auth),
-        "web_search = \"cached\"\nmodel_reasoning_summary = \"detailed\"\n"
+        "web_search = \"cached\"\n\
+         model_reasoning_summary = \"detailed\"\n\
+         \n\
+         [features]\n\
+         unbounded_connection_retries = false\n"
     );
 }
 
@@ -863,6 +899,32 @@ fn web_searches_map_to_paired_tool_events_with_queries() {
     assert_eq!(outcome.end, Some(TurnEnd::Completed));
     let usage = outcome.usage.unwrap();
     assert_eq!((usage.input_tokens, usage.output_tokens), (18430, 332));
+    assert!(
+        first_done.result.as_ref().unwrap().get("results").is_none(),
+        "a search without results carries none"
+    );
+
+    // Structured results, when the engine returns them, ride the
+    // finished event on both drives.
+    let results = serde_json::json!([
+        {"title": "Release rust-v0.159.3", "url": "https://github.com/openai/codex/releases/tag/rust-v0.159.3"}
+    ]);
+    let (events, _) = parse_lines(&[
+        r#"{"type":"item.completed","item":{"id":"ws_1","type":"web_search","query":"codex release","action":{"type":"search","query":"codex release","queries":null},"results":[{"title":"Release rust-v0.159.3","url":"https://github.com/openai/codex/releases/tag/rust-v0.159.3"}]}}"#,
+    ]);
+    let [Event::ToolStarted(_), Event::ToolFinished(done)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(done.result.as_ref().unwrap()["results"], results);
+
+    let mut parser = started_drive();
+    let events = parser.feed_line(
+        r#"{"method":"item/completed","params":{"threadId":"th-1","turnId":"tu-1","item":{"type":"webSearch","id":"ws_1","query":"codex release","action":{"type":"search","query":"codex release","queries":null},"results":[{"title":"Release rust-v0.159.3","url":"https://github.com/openai/codex/releases/tag/rust-v0.159.3"}]}}}"#,
+    );
+    let [Event::ToolStarted(_), Event::ToolFinished(done)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(done.result.as_ref().unwrap()["results"], results);
 }
 
 #[test]
@@ -1104,6 +1166,18 @@ fn usage_limit_failures_flag_the_turn_for_the_rate_limit_policy() {
     assert_eq!(outcome.end, Some(TurnEnd::Failed));
     let signal = outcome.rate_limit.expect("the quota copy is the signal");
     assert!(signal.detail.starts_with("Quota exceeded."));
+
+    // A provider rate limit the engine gave up retrying.
+    let (_, outcome) = parse_lines(&[
+        r#"{"type":"turn.started"}"#,
+        r#"{"type":"error","message":"rate limit exceeded: Rate limit reached for requests"}"#,
+        r#"{"type":"turn.failed","error":{"message":"rate limit exceeded: Rate limit reached for requests"}}"#,
+    ]);
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    let signal = outcome
+        .rate_limit
+        .expect("the rate-limit copy is the signal");
+    assert!(signal.detail.starts_with("rate limit exceeded: "));
 
     // A retry run exhausted by 429s classifies too.
     let (_, outcome) = parse_lines(&[
@@ -1412,7 +1486,7 @@ fn write_script(path: &Path, script: &str) -> std::path::PathBuf {
 const RATE_LIMITS_RESULT: &str = r#"{"rateLimits":{"limitId":"codex","limitName":null,"primary":{"usedPercent":12.5,"windowDurationMins":300,"resetsAt":1785600105},"secondary":null,"credits":{"hasCredits":true,"unlimited":false,"balance":"0"},"individualLimit":null,"planType":"plus","rateLimitReachedType":null},"rateLimitsByLimitId":{}}"#;
 
 #[tokio::test]
-async fn usage_queries_the_app_server_and_passes_the_payload_through() {
+async fn usage_queries_the_app_server_and_returns_the_reading() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("auth.json"), r#"{"OPENAI_API_KEY":"k"}"#).unwrap();
     let read_response = format!(r#"{{"id":2,"result":{RATE_LIMITS_RESULT}}}"#);
@@ -1456,6 +1530,37 @@ async fn usage_queries_the_app_server_and_passes_the_payload_through() {
     assert_eq!(
         methods,
         ["initialize", "initialized", "account/rateLimits/read"]
+    );
+}
+
+#[tokio::test]
+async fn usage_strips_the_account_id_and_upsell_banner() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("auth.json"), r#"{"OPENAI_API_KEY":"k"}"#).unwrap();
+    let mut reading: serde_json::Value = serde_json::from_str(RATE_LIMITS_RESULT).unwrap();
+    reading["ordinaryUsageAllowed"] = serde_json::json!(true);
+    let mut served = reading.clone();
+    served["accountId"] = serde_json::json!("acct-123");
+    served["rateLimitUpsell"] =
+        serde_json::json!({"title": "Upgrade", "cta_url": "https://example.com"});
+    let read_response = serde_json::json!({"id": 2, "result": served}).to_string();
+    let bin = fake_app_server(
+        dir.path(),
+        "",
+        &[r#"{"id":1,"result":{"userAgent":"codex"}}"#, &read_response],
+    );
+    let engine = CodexEngine::new().with_app_server_binary(bin);
+
+    let usage = engine.usage(&profile_in(dir.path())).await.unwrap();
+    assert_eq!(usage.detail, reading);
+
+    // The read asks the backend to skip the reset-credit detail lookup.
+    let stdin = fs::read_to_string(dir.path().join("seen-stdin")).unwrap();
+    let read: serde_json::Value = serde_json::from_str(stdin.lines().nth(2).unwrap()).unwrap();
+    assert_eq!(read["method"], "account/rateLimits/read");
+    assert_eq!(
+        read["params"],
+        serde_json::json!({"excludeResetCreditDetails": true})
     );
 }
 
@@ -2600,6 +2705,7 @@ fn a_watched_resume_pipelines_thread_resume() {
     assert_eq!(resume["params"]["threadId"], "th-9");
     assert_eq!(resume["params"]["approvalPolicy"], "never");
     assert_eq!(resume["params"]["sandbox"], "danger-full-access");
+    assert_eq!(resume["params"]["excludeTurns"], true);
 }
 
 #[test]
@@ -2972,6 +3078,89 @@ fn a_transient_error_notification_flags_on_its_usage_limit_copy_alone() {
             .expect("the copy arms the rate-limit policy");
         assert_eq!(signal.detail, message);
     }
+}
+
+const ASYNC_QUESTION: &str = r#"{"method":"item/completed","params":{"threadId":"th-1","turnId":"tu-1","item":{"type":"agentMessage","id":"msg-q","text":"Which color?\n- red\n- blue","phase":"final_answer","memoryCitation":null,"delivery":"async","questions":[{"title":"Which color?","options":["red","blue"]}]}}}"#;
+const ORDINARY_ANSWER: &str = r#"{"method":"item/completed","params":{"threadId":"th-1","turnId":"tu-1","item":{"type":"agentMessage","id":"msg-1","text":"done","phase":"final_answer","memoryCitation":null,"delivery":null,"questions":null}}}"#;
+const TURN_COMPLETED: &str =
+    r#"{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"completed"}}}"#;
+
+#[test]
+fn an_async_message_streams_as_interim_text() {
+    let mut parser = started_drive();
+    let events = parser.feed_line(ASYNC_QUESTION);
+    let [Event::AgentText(question)] = events.as_slice() else {
+        panic!("unexpected events {events:?}");
+    };
+    assert_eq!(question.text, "Which color?\n- red\n- blue");
+    assert_eq!(question.r#final, Some(false));
+
+    let events = parser.feed_line(ORDINARY_ANSWER);
+    let [Event::AgentText(answer)] = events.as_slice() else {
+        panic!("unexpected events {events:?}");
+    };
+    assert_eq!(answer.r#final, Some(true));
+}
+
+#[test]
+fn an_async_only_turn_takes_the_async_message_as_final_text() {
+    let mut parser = started_drive();
+    parser.feed_line(ASYNC_QUESTION);
+    parser.feed_line(TURN_COMPLETED);
+    assert_eq!(
+        Box::new(parser).finish().final_text.as_deref(),
+        Some("Which color?\n- red\n- blue")
+    );
+}
+
+#[test]
+fn an_ordinary_message_wins_over_an_async_one_in_either_order() {
+    for lines in [
+        [ASYNC_QUESTION, ORDINARY_ANSWER],
+        [ORDINARY_ANSWER, ASYNC_QUESTION],
+    ] {
+        let mut parser = started_drive();
+        for line in lines {
+            parser.feed_line(line);
+        }
+        parser.feed_line(TURN_COMPLETED);
+        assert_eq!(
+            Box::new(parser).finish().final_text.as_deref(),
+            Some("done")
+        );
+    }
+}
+
+#[test]
+fn a_retried_rate_limit_error_does_not_flag_the_turn() {
+    let mut parser = started_drive();
+    parser.feed_line(
+        r#"{"method":"error","params":{"error":{"message":"Some copy the classifier has never seen.","codexErrorInfo":"rateLimitExceeded"},"willRetry":true,"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    assert!(!parser.turn_over(), "a retried error does not end the turn");
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, None);
+    assert_eq!(
+        outcome.rate_limit, None,
+        "a retry that succeeds must not label a later failure"
+    );
+}
+
+#[test]
+fn a_typed_rate_limit_error_flags_a_turn_that_exhausts_its_retries() {
+    let mut parser = started_drive();
+    parser.feed_line(
+        r#"{"method":"error","params":{"error":{"message":"Some copy the classifier has never seen.","codexErrorInfo":"rateLimitExceeded"},"willRetry":true,"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"failed","error":{"message":"Other copy the classifier has never seen.","codexErrorInfo":"rateLimitExceeded"}}}}"#,
+    );
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    let signal = outcome
+        .rate_limit
+        .expect("the typed classification is the signal");
+    assert_eq!(signal.detail, "Other copy the classifier has never seen.");
 }
 
 #[test]

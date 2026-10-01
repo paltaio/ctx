@@ -1017,7 +1017,11 @@ async fn codex_session_files_land_at_creation_and_rewrite_on_tool_register() {
         .join("engine/codex");
     assert_eq!(
         std::fs::read_to_string(engine_dir.join("config.toml")).unwrap(),
-        "web_search = \"cached\"\nmodel_reasoning_summary = \"detailed\"\n"
+        "web_search = \"cached\"\n\
+         model_reasoning_summary = \"detailed\"\n\
+         \n\
+         [features]\n\
+         unbounded_connection_retries = false\n"
     );
     let agents = std::fs::read_to_string(engine_dir.join("AGENTS.md")).unwrap();
     assert!(
@@ -1177,6 +1181,9 @@ headers = { Authorization = "Bearer mcp-token" }
         std::fs::read_to_string(engine_dir.join("config.toml")).unwrap(),
         "web_search = \"cached\"\n\
          model_reasoning_summary = \"detailed\"\n\
+         \n\
+         [features]\n\
+         unbounded_connection_retries = false\n\
          \n\
          [mcp_servers.context7]\n\
          command = \"npx\"\n\

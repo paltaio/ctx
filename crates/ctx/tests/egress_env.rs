@@ -248,7 +248,10 @@ fn provider_config(env_key: &str, base_url: &str) -> String {
          name = \"ctx\"\n\
          base_url = \"{base_url}\"\n\
          env_key = \"{env_key}\"\n\
-         wire_api = \"responses\"\n"
+         wire_api = \"responses\"\n\
+         \n\
+         [features]\n\
+         unbounded_connection_retries = false\n"
     )
 }
 
