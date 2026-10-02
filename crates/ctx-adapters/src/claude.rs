@@ -1649,6 +1649,12 @@ impl TurnParser for ClaudeParser {
         let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line) else {
             return vec![degraded(line)];
         };
+        // A running tool's elapsed-time heartbeat. It can carry the tool's
+        // own id as `parent_tool_use_id`, so it is matched before the
+        // background-task tag below; the raw log keeps it.
+        if record.get("type").and_then(Value::as_str) == Some("tool_progress") {
+            return Vec::new();
+        }
         // A `parent_tool_use_id` tag marks a background task's interior
         // traffic streaming inline in the parent's stdout. It is not the
         // parent's conversation, so it feeds neither the text events nor
@@ -2738,6 +2744,32 @@ mod tests {
         );
         let seen = engine.cli_version.lock().expect("version lock").clone();
         assert_eq!(seen.as_deref(), Some("9.9.9"));
+    }
+
+    const TOOL_PROGRESS: &str = r#"{"type":"tool_progress","tool_use_id":"toolu_01BU6g8iW8iShRcSN9ZgHDQd-heartbeat-0","tool_name":"Bash","parent_tool_use_id":"toolu_01BU6g8iW8iShRcSN9ZgHDQd","elapsed_time_seconds":30,"heartbeat":true,"session_id":"a9ec905f-e716-402d-b852-c4a24621b9fe","uuid":"<redacted>"}"#;
+
+    #[test]
+    fn tool_progress_heartbeats_yield_nothing() {
+        let mut parser = ClaudeEngine::default().parser();
+        assert!(parser.feed_line(TOOL_PROGRESS).is_empty());
+        let untagged = r#"{"type":"tool_progress","tool_use_id":"toolu_01-heartbeat-1","tool_name":"Bash","parent_tool_use_id":null,"elapsed_time_seconds":60,"heartbeat":true}"#;
+        assert!(parser.feed_line(untagged).is_empty());
+        let bare = r#"{"type":"tool_progress","tool_use_id":"toolu_01-heartbeat-2","tool_name":"Bash","elapsed_time_seconds":90}"#;
+        assert!(parser.feed_line(bare).is_empty());
+    }
+
+    #[test]
+    fn parent_tagged_lines_around_a_heartbeat_still_degrade() {
+        let mut parser = ClaudeEngine::default().parser();
+        let assistant = r#"{"type":"assistant","parent_tool_use_id":"toolu_task","message":{"role":"assistant","content":[{"type":"text","text":"interior"}]}}"#;
+        let user = r#"{"type":"user","parent_tool_use_id":"toolu_task","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_inner","content":"ok"}]}}"#;
+        let is_degraded = |events: &[Event], line: &str| {
+            matches!(events, [Event::Log(log)]
+                if log.level == "warn" && log.message == format!("unrecognized engine output: {line}"))
+        };
+        assert!(is_degraded(&parser.feed_line(assistant), assistant));
+        assert!(parser.feed_line(TOOL_PROGRESS).is_empty());
+        assert!(is_degraded(&parser.feed_line(user), user));
     }
 
     #[test]
