@@ -3676,7 +3676,7 @@ fn status_chatter_stays_silent_inside_a_text_run_and_after_the_settle() {
         .into_iter()
         .filter(|frame| !is_task_completed(frame))
         .collect();
-    assert_eq!(frames.len(), 11);
+    assert_eq!(frames.len(), 13);
     for frame in &frames {
         let mut parser = started_acp_drive();
         let opened = parser.feed_line(&text_chunk_line("Hel"));
@@ -3709,6 +3709,104 @@ fn status_chatter_stays_silent_inside_a_text_run_and_after_the_settle() {
         assert_eq!(outcome.end, Some(TurnEnd::Completed));
         assert_eq!(outcome.final_text.as_deref(), Some("Hello"));
     }
+}
+
+#[test]
+fn status_chatter_stays_silent_before_the_session_binds() {
+    let frames: Vec<String> = status_chatter_frames()
+        .into_iter()
+        .filter(|frame| !is_task_completed(frame))
+        .collect();
+    for frame in &frames {
+        let mut parser = GrokAcpParser::new(&watched_spec(None));
+        assert!(
+            parser
+                .feed_line(
+                    r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}"#
+                )
+                .is_empty()
+        );
+        assert_eq!(parser.take_stdin().len(), 1);
+
+        let events = parser.feed_line(frame);
+        assert!(
+            events.is_empty(),
+            "the frame emits nothing before the session binds: {frame} -> {events:?}"
+        );
+
+        assert!(
+            parser
+                .feed_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-1"}}"#)
+                .is_empty()
+        );
+        assert_eq!(parser.engine_session().as_deref(), Some("s-1"));
+        let prompt: serde_json::Value = serde_json::from_str(&parser.take_stdin()[0]).unwrap();
+        assert_eq!(prompt["method"], "session/prompt", "{frame}");
+    }
+}
+
+/// The engine's answer to its own internal skills reload, captured
+/// mid-turn after a file write.
+const SKILLS_RELOAD_RESPONSE: &str =
+    r#"{"jsonrpc":"2.0","id":"skills-reload","result":{"result":{"reloaded":1}}}"#;
+
+#[test]
+fn a_response_to_an_engine_internal_request_stays_silent() {
+    let mut parser = started_acp_drive();
+    let opened = parser.feed_line(&text_chunk_line("Hel"));
+    assert_eq!(agent_texts(&opened), [("Hel", Some(false))]);
+
+    let events = parser.feed_line(SKILLS_RELOAD_RESPONSE);
+    assert!(
+        events.is_empty(),
+        "the response emits nothing and flushes no run: {events:?}"
+    );
+    let failed = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":"skills-reload","error":{"code":-32603,"message":"boom"}}"#,
+    );
+    assert!(failed.is_empty(), "{failed:?}");
+    assert!(!parser.turn_over());
+
+    let closed = parser.feed_line(&text_chunk_line("lo"));
+    assert_eq!(agent_texts(&closed), [("lo", Some(false))]);
+    let settled = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12,"costUsdTicks":100}}}}"#,
+    );
+    assert_eq!(final_texts(&settled), ["Hello"]);
+    assert!(parser.turn_over());
+
+    let late = parser.feed_line(SKILLS_RELOAD_RESPONSE);
+    assert!(
+        late.is_empty(),
+        "the response stays silent after the settle: {late:?}"
+    );
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.final_text.as_deref(), Some("Hello"));
+}
+
+#[test]
+fn integer_response_ids_still_route_past_an_engine_internal_response() {
+    let mut parser = started_acp_drive();
+    assert!(parser.feed_line(SKILLS_RELOAD_RESPONSE).is_empty());
+
+    let stray = parser.feed_line(r#"{"jsonrpc":"2.0","id":9,"result":{}}"#);
+    let [Event::Log(log)] = stray.as_slice() else {
+        panic!("an integer id the drive never issued degrades, got {stray:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert!(!parser.turn_over());
+
+    let events =
+        parser.feed_line(r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32603,"message":"boom"}}"#);
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("expected one error log, got {events:?}");
+    };
+    assert_eq!(log.level, "error");
+    assert!(log.message.contains("session/prompt"), "{}", log.message);
+    assert!(parser.turn_over());
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
 }
 
 #[test]
@@ -3997,7 +4095,7 @@ fn a_model_changed_effort_mismatch_surfaces_as_a_warning() {
 fn unknown_drive_frames_degrade_to_log() {
     let mut parser = started_acp_drive();
     for line in [
-        r#"{"jsonrpc":"2.0","method":"_x.ai/settings/update","params":{"tips":null}}"#,
+        r#"{"jsonrpc":"2.0","method":"_x.ai/unmapped/update","params":{"tips":null}}"#,
         r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"plan","entries":[]}}}"#,
         "not json at all",
     ] {

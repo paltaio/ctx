@@ -188,16 +188,19 @@ const INJECT_ID_BASE: u64 = 1_000_000;
 
 /// Drive notification methods that carry engine-side status only:
 /// session setup phases, the prompt queue, the session list, MCP
-/// startup, and a command moving to the background. A background
-/// task's completion carries the command's output and exit code, so
+/// startup, a command moving to the background, the client settings
+/// push, and the announcement feed. A background task's completion
+/// carries the command's output and exit code, so
 /// `_x.ai/task_completed` stays on the degrade path.
-const CHATTER_METHODS: [&str; 6] = [
+const CHATTER_METHODS: [&str; 8] = [
     "_x.ai/session/setup",
     "_x.ai/queue/changed",
     "_x.ai/sessions/changed",
     "_x.ai/mcp_initialized",
     "_x.ai/mcp/servers_updated",
     "_x.ai/task_backgrounded",
+    "_x.ai/settings/update",
+    "_x.ai/announcements/update",
 ];
 
 /// Session update kinds that carry engine-side status only: the
@@ -2337,7 +2340,11 @@ impl GrokAcpParser {
     /// everything else degrades to log and settles nothing.
     fn post_settle(&self, record: &Map<String, Value>, line: &str) -> Vec<Event> {
         let params = record.get("params").and_then(Value::as_object);
-        if is_replay(params) || self.foreign_session(params) || is_chatter(record) {
+        if is_replay(params)
+            || self.foreign_session(params)
+            || is_chatter(record)
+            || answers_engine_request(record)
+        {
             return Vec::new();
         }
         vec![degraded(line)]
@@ -2377,6 +2384,9 @@ impl TurnParser for GrokAcpParser {
         }
         if let Some(id) = record.get("id").and_then(Value::as_u64) {
             return self.on_response(id, &record, line);
+        }
+        if answers_engine_request(&record) {
+            return Vec::new();
         }
         vec![degraded(line)]
     }
@@ -2631,6 +2641,14 @@ fn is_chatter(record: &Map<String, Value>) -> bool {
         Some(method) => CHATTER_METHODS.contains(&method),
         None => false,
     }
+}
+
+/// Whether a frame is a response to a request the drive never issued.
+/// Drive requests carry integer ids, so a string id belongs to the
+/// engine's own internal traffic, such as `skills-reload`; the raw log
+/// keeps it.
+fn answers_engine_request(record: &Map<String, Value>) -> bool {
+    !record.contains_key("method") && record.get("id").is_some_and(Value::is_string)
 }
 
 /// The text of one streamed chunk update (`content.text`).
