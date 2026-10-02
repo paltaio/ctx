@@ -3131,12 +3131,12 @@ fn an_ordinary_message_wins_over_an_async_one_in_either_order() {
     }
 }
 
+const RETRIED_RATE_LIMIT: &str = r#"{"method":"error","params":{"error":{"message":"rate limit exceeded: Rate limit reached for requests","codexErrorInfo":"rateLimitExceeded"},"willRetry":true,"threadId":"th-1","turnId":"tu-1"}}"#;
+
 #[test]
 fn a_retried_rate_limit_error_does_not_flag_the_turn() {
     let mut parser = started_drive();
-    parser.feed_line(
-        r#"{"method":"error","params":{"error":{"message":"Some copy the classifier has never seen.","codexErrorInfo":"rateLimitExceeded"},"willRetry":true,"threadId":"th-1","turnId":"tu-1"}}"#,
-    );
+    parser.feed_line(RETRIED_RATE_LIMIT);
     assert!(!parser.turn_over(), "a retried error does not end the turn");
     let outcome = Box::new(parser).finish();
     assert_eq!(outcome.end, None);
@@ -3161,6 +3161,24 @@ fn a_typed_rate_limit_error_flags_a_turn_that_exhausts_its_retries() {
         .rate_limit
         .expect("the typed classification is the signal");
     assert_eq!(signal.detail, "Other copy the classifier has never seen.");
+}
+
+#[test]
+fn a_rate_limit_failure_flags_on_its_copy_once_the_retries_run_out() {
+    let mut parser = started_drive();
+    parser.feed_line(RETRIED_RATE_LIMIT);
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"failed","error":{"message":"rate limit exceeded: Rate limit reached for requests","codexErrorInfo":"rateLimitExceeded"}}}}"#,
+    );
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    let signal = outcome
+        .rate_limit
+        .expect("the terminal failure is the signal");
+    assert_eq!(
+        signal.detail,
+        "rate limit exceeded: Rate limit reached for requests"
+    );
 }
 
 #[test]

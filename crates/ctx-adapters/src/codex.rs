@@ -2640,8 +2640,9 @@ impl CodexAppServerParser {
     /// Flags the turn for the rate-limit policy when an error object
     /// names a reached usage or rate limit, by its typed `codexErrorInfo`
     /// or its message copy. A `rateLimitExceeded` the server will retry
-    /// does not flag: the retry may succeed, and a later failure that
-    /// exhausts the retries reports it again.
+    /// flags neither by type nor by its "rate limit exceeded: " copy: the
+    /// retry may succeed, and a later failure that exhausts the retries
+    /// reports it again.
     fn note_usage_limit(&mut self, error: Option<&Value>, message: Option<&str>, will_retry: bool) {
         let typed = match error
             .and_then(|e| e.get("codexErrorInfo"))
@@ -2651,7 +2652,10 @@ impl CodexAppServerParser {
             Some("rateLimitExceeded") => !will_retry,
             _ => false,
         };
-        if typed || message.is_some_and(is_rate_limit_text) {
+        let copy = message.is_some_and(|m| {
+            is_usage_limit_text(m) || (!will_retry && m.starts_with(RATE_LIMIT_EXCEEDED))
+        });
+        if typed || copy {
             let detail = message.map_or_else(|| "usage limit exceeded".to_owned(), str::to_owned);
             flag_rate_limit(&mut self.exec.outcome, detail);
         }
@@ -3390,13 +3394,21 @@ fn is_lost_session(message: &str) -> bool {
             .any(|needle| message.contains(needle))
 }
 
+/// The prefix of the engine's provider rate-limit failure copy.
+const RATE_LIMIT_EXCEEDED: &str = "rate limit exceeded: ";
+
+/// Whether an engine error text carries the backend's usage-limit copy
+/// or a provider rate-limit failure.
+fn is_rate_limit_text(error: &str) -> bool {
+    error.starts_with(RATE_LIMIT_EXCEEDED) || is_usage_limit_text(error)
+}
+
 /// Whether an engine error text carries the backend's usage-limit copy:
 /// the "You've hit your usage limit" family with either apostrophe, the
-/// workspace credits/spend-cap variants, a quota-coded 429, a
-/// provider rate-limit failure, or a retry run exhausted by 429s.
-fn is_rate_limit_text(error: &str) -> bool {
-    error.starts_with("rate limit exceeded: ")
-        || error.contains("You've hit your usage limit")
+/// workspace credits/spend-cap variants, a quota-coded 429, or a retry
+/// run exhausted by 429s.
+fn is_usage_limit_text(error: &str) -> bool {
+    error.contains("You've hit your usage limit")
         || error.contains("You\u{2019}ve hit your usage limit")
         || error.contains("Your workspace is out of credits")
         || error.contains("You hit your spend cap")
