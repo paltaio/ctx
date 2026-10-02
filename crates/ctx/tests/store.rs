@@ -6,7 +6,10 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use ctx::store::{AgentMeta, FsStore, PendingRebind, SessionMeta, Store, StoreError};
+use ctx::engine::TurnUsage;
+use ctx::store::{
+    AgentMeta, ForkAnchor, FsStore, PendingRebind, SessionMeta, Store, StoreError, UsageBaseline,
+};
 use ctx::wire::{Event, Log, SessionCreate, SessionState};
 use tempfile::TempDir;
 
@@ -146,6 +149,7 @@ fn meta_rewrite_on_state_change_is_atomic() {
             spent_usd: 0.25,
             native: None,
             anchors: Vec::new(),
+            usage_baselines: BTreeMap::new(),
         },
     );
     store.write_meta("s1", &updated).unwrap();
@@ -216,6 +220,7 @@ fn agent_meta_without_effort_deserializes_with_none() {
             spent_usd: 0.0,
             native: None,
             anchors: Vec::new(),
+            usage_baselines: BTreeMap::new(),
         },
     );
     store.create_session("s1", &meta).unwrap();
@@ -301,6 +306,7 @@ fn agent_meta(engine_sessions: BTreeMap<String, String>) -> AgentMeta {
         spent_usd: 0.0,
         native: None,
         anchors: Vec::new(),
+        usage_baselines: BTreeMap::new(),
     }
 }
 
@@ -371,6 +377,57 @@ fn engine_sessions_write_the_map_shape_and_roundtrip() {
     );
 
     assert_eq!(store.read_meta("s1").unwrap(), meta);
+}
+
+#[test]
+fn usage_baselines_round_trip_and_old_meta_without_them_loads_empty() {
+    let tmp = TempDir::new().unwrap();
+    let store = FsStore::open(tmp.path()).unwrap();
+    let totals = TurnUsage {
+        input_tokens: 2000,
+        output_tokens: 10,
+        cost_usd: Some(0.002_05),
+    };
+    let mut agent = agent_meta(BTreeMap::from([("claude".to_owned(), "c-1".to_owned())]));
+    agent.usage_baselines = BTreeMap::from([(
+        "claude".to_owned(),
+        UsageBaseline {
+            session: "c-1".to_owned(),
+            totals: totals.clone(),
+        },
+    )]);
+    agent.anchors = vec![ForkAnchor {
+        seq: 4,
+        engine: "claude".to_owned(),
+        model: "haiku".to_owned(),
+        native_session: Some("c-1".to_owned()),
+        path: Some("projects/workspace/c-1.jsonl".into()),
+        bytes: Some(12),
+        sha256: Some("beef".to_owned()),
+        usage_baseline: Some(totals),
+    }];
+    let mut meta = meta();
+    meta.agents.insert("a1".into(), agent);
+    store.create_session("s1", &meta).unwrap();
+    assert_eq!(store.read_meta("s1").unwrap(), meta);
+
+    let path = tmp.path().join("sessions/s1/meta.json");
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let row = value["agents"]["a1"].as_object_mut().unwrap();
+    assert!(row.remove("usage_baselines").is_some());
+    assert!(
+        row["anchors"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("usage_baseline")
+            .is_some()
+    );
+    fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+
+    let read = store.read_meta("s1").unwrap();
+    assert!(read.agents["a1"].usage_baselines.is_empty());
+    assert_eq!(read.agents["a1"].anchors[0].usage_baseline, None);
+    assert_eq!(read.agents["a1"].anchors[0].sha256.as_deref(), Some("beef"));
 }
 
 #[test]

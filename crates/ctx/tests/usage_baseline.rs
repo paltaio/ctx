@@ -1,0 +1,276 @@
+//! The engine-reported session totals each settled turn leaves behind:
+//! stored per engine and engine session id, handed back only to a turn
+//! resuming that same session, restored by adoption, untouched by a
+//! turn that settles none, and kept per engine across a switch away
+//! and back.
+
+#![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use ctx::harness::HarnessConfig;
+use ctx::session::ManagerConfig;
+use ctx::store::{AgentMeta, FsStore, SessionMeta, Store, UsageBaseline};
+use ctx::wire::{AgentInput, AgentText, Event, SessionState, TurnStarted};
+
+#[path = "common/events.rs"]
+mod common_events;
+#[path = "common/fake.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_fake;
+use common_events::completions;
+use common_fake::{
+    ALPHA_WINDOW, BETA_WINDOW, EXIT_OK, ScriptEngine, create_spec, final_line, lines, rig_with,
+    session_line, two_engine_rig, two_engine_spec, usage_line, usage_totals, wait_state,
+    wait_until,
+};
+
+fn baseline(session: &str, cost: f64) -> UsageBaseline {
+    UsageBaseline {
+        session: session.to_owned(),
+        totals: usage_totals(cost),
+    }
+}
+
+/// One clean turn on engine session `session` reporting `cost`.
+fn turn(session: &str, cost: f64) -> String {
+    lines(&[
+        session_line(session),
+        usage_line(cost),
+        final_line("ok"),
+        EXIT_OK.to_owned(),
+    ])
+}
+
+/// Polls the meta projection until the root agent's stored baselines
+/// equal `expected`; panics after ten seconds.
+async fn wait_baselines(store: &FsStore, sid: &str, expected: &BTreeMap<String, UsageBaseline>) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let stored = store.read_meta(sid).unwrap().agents["a1"]
+            .usage_baselines
+            .clone();
+        if &stored == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {expected:?}; got {stored:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn settled_totals_ride_only_the_next_turn_of_the_same_engine_session() {
+    let engine = ScriptEngine::new(&[
+        turn("es1", 0.01),
+        turn("es1", 0.03),
+        // A turn that moves to a new engine session and settles no
+        // totals: the stored baseline still names the old session.
+        lines(&[session_line("es2"), final_line("moved"), EXIT_OK.to_owned()]),
+        turn("es2", 0.02),
+    ])
+    .with_reported_totals();
+    let rig = rig_with(engine, ManagerConfig::default(), HarnessConfig::default());
+    let sid = rig.manager.create_session(create_spec("go")).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let expected = BTreeMap::from([("fake".to_owned(), baseline("es1", 0.01))]);
+    wait_baselines(&rig.store, &sid, &expected).await;
+
+    for (n, prompt) in [(2, "again"), (3, "move")] {
+        rig.manager
+            .send(&sid, None, prompt, None, None, None, true)
+            .await
+            .unwrap();
+        wait_until(&rig.store, &sid, |events| completions(events) == n).await;
+    }
+    let expected = BTreeMap::from([("fake".to_owned(), baseline("es1", 0.03))]);
+    wait_baselines(&rig.store, &sid, &expected).await;
+    rig.manager
+        .send(&sid, None, "after the move", None, None, None, true)
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| completions(events) == 4).await;
+
+    let specs = rig.engine.specs();
+    assert_eq!(specs[0].usage_baseline, None, "a fresh conversation");
+    assert_eq!(specs[1].engine_session.as_deref(), Some("es1"));
+    assert_eq!(specs[1].usage_baseline, Some(usage_totals(0.01)));
+    assert_eq!(specs[2].usage_baseline, Some(usage_totals(0.03)));
+    assert_eq!(specs[3].engine_session.as_deref(), Some("es2"));
+    assert_eq!(
+        specs[3].usage_baseline, None,
+        "the stored totals belong to es1, not the resumed es2"
+    );
+    let expected = BTreeMap::from([("fake".to_owned(), baseline("es2", 0.02))]);
+    wait_baselines(&rig.store, &sid, &expected).await;
+}
+
+#[tokio::test]
+async fn adoption_restores_the_stored_baseline_for_the_next_turn() {
+    let engine = ScriptEngine::new(&[lines(&[final_line("picked up"), EXIT_OK.to_owned()])])
+        .with_reported_totals();
+    let rig = rig_with(engine, ManagerConfig::default(), HarnessConfig::default());
+    let meta = SessionMeta {
+        owner: None,
+        lineage: None,
+        config: create_spec("adopt me"),
+        state: SessionState::Running,
+        agents: BTreeMap::from([(
+            "a1".to_owned(),
+            AgentMeta {
+                parent_id: None,
+                engine: "fake".to_owned(),
+                model: "fake-1".to_owned(),
+                effort: None,
+                definition: None,
+                tools: None,
+                max_turns: None,
+                system_prompt_extra: None,
+                depth: 0,
+                status: None,
+                engine_sessions: BTreeMap::from([("fake".to_owned(), "es-old".to_owned())]),
+                engine_marks: BTreeMap::new(),
+                pending_rebind: None,
+                turns_used: 1,
+                spent_usd: 0.05,
+                native: None,
+                anchors: Vec::new(),
+                usage_baselines: BTreeMap::from([("fake".to_owned(), baseline("es-old", 0.05))]),
+            },
+        )]),
+        pins: BTreeMap::new(),
+        kit: None,
+    };
+    rig.store.create_session("s-baseline", &meta).unwrap();
+    assert_eq!(rig.store.read_meta("s-baseline").unwrap(), meta);
+    for event in [
+        Event::AgentInput(AgentInput {
+            agent_id: "a1".to_owned(),
+            text: "old task".to_owned(),
+        }),
+        Event::TurnStarted(TurnStarted {
+            agent_id: "a1".to_owned(),
+        }),
+        Event::AgentText(AgentText {
+            agent_id: "a1".to_owned(),
+            text: "old work".to_owned(),
+            r#final: Some(true),
+        }),
+    ] {
+        rig.store.append_event("s-baseline", &event).unwrap();
+    }
+
+    rig.manager.adopt_session("s-baseline").await.unwrap();
+    rig.manager
+        .send("s-baseline", None, "carry on", None, None, None, true)
+        .await
+        .unwrap();
+    wait_state(&rig.store, "s-baseline", SessionState::Completed).await;
+
+    let specs = rig.engine.specs();
+    assert_eq!(specs[0].engine_session.as_deref(), Some("es-old"));
+    assert_eq!(specs[0].usage_baseline, Some(usage_totals(0.05)));
+}
+
+#[tokio::test]
+async fn a_turn_ending_without_a_settlement_leaves_the_baseline_unchanged() {
+    let engine = ScriptEngine::new(&[
+        turn("es1", 0.01),
+        // The stream names the session, then ends mid-turn: the turn is
+        // harvested with no totals and the engine death resumes es1.
+        lines(&[session_line("es1")]),
+        turn("es1", 0.04),
+    ])
+    .with_reported_totals();
+    let rig = rig_with(engine, ManagerConfig::default(), HarnessConfig::default());
+    let sid = rig.manager.create_session(create_spec("go")).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    rig.manager
+        .send(&sid, None, "long haul", None, None, None, true)
+        .await
+        .unwrap();
+    let events = wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+    let deaths: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::EngineDied(a) => Some(a.detail.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deaths, vec!["engine stream ended mid-turn"]);
+
+    let specs = rig.engine.specs();
+    assert_eq!(specs[2].engine_session.as_deref(), Some("es1"));
+    assert_eq!(
+        specs[2].usage_baseline,
+        Some(usage_totals(0.01)),
+        "the unsettled turn left the first turn's totals in place"
+    );
+    let expected = BTreeMap::from([("fake".to_owned(), baseline("es1", 0.04))]);
+    wait_baselines(&rig.store, &sid, &expected).await;
+}
+
+#[tokio::test]
+async fn a_switch_away_and_back_keeps_each_engines_baseline() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[turn("alpha-s1", 0.01), turn("alpha-s1", 0.05)],
+    )
+    .with_reported_totals();
+    let beta = ScriptEngine::configured_windowed("beta", BETA_WINDOW, &[turn("beta-s1", 0.02)])
+        .with_reported_totals();
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("start on alpha", "beta"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "over to beta",
+            Some("fake-2"),
+            None,
+            Some("beta"),
+            true,
+        )
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "back to alpha",
+            Some("fake-1"),
+            None,
+            Some("alpha"),
+            true,
+        )
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| completions(events) == 3).await;
+
+    assert_eq!(beta.specs()[0].usage_baseline, None);
+    let back = &alpha.specs()[1];
+    assert_eq!(back.engine_session.as_deref(), Some("alpha-s1"));
+    assert_eq!(back.usage_baseline, Some(usage_totals(0.01)));
+    let expected = BTreeMap::from([
+        ("alpha".to_owned(), baseline("alpha-s1", 0.05)),
+        ("beta".to_owned(), baseline("beta-s1", 0.02)),
+    ]);
+    wait_baselines(&rig.store, &sid, &expected).await;
+}

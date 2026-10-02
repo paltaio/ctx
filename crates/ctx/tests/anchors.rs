@@ -374,6 +374,7 @@ async fn anchors_survive_adoption_and_later_settles_append_to_them() {
         path: Some("transcripts/es-old.jsonl".into()),
         bytes: Some(7),
         sha256: Some("deadbeef".to_owned()),
+        usage_baseline: None,
     };
     let meta = SessionMeta {
         owner: None,
@@ -400,6 +401,7 @@ async fn anchors_survive_adoption_and_later_settles_append_to_them() {
                 spent_usd: 0.0,
                 native: None,
                 anchors: vec![stored.clone()],
+                usage_baselines: BTreeMap::new(),
             },
         )]),
         pins: BTreeMap::new(),

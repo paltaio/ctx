@@ -41,6 +41,7 @@ fn turn(engine_session: Option<&str>) -> TurnSpec {
         kit: None,
         watched: false,
         carry: false,
+        usage_baseline: None,
     }
 }
 

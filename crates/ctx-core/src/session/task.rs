@@ -26,7 +26,7 @@ use crate::kits::{self, ResolvedKit};
 use crate::profiles;
 use crate::store::{
     AgentMeta, ForkAnchor, NativeMeta, PendingRebind, RawTurn, SESSIONS_DIR, SessionMeta, Store,
-    StoreError,
+    StoreError, UsageBaseline,
 };
 use ctx_engine::{
     Compaction, Engine, ExecSpec, NativeEnd, NativeOp, NativeQuestion, ProfileAuth,
@@ -495,6 +495,10 @@ struct Agent {
     /// Engine-native session ids keyed by engine id; the agent's
     /// current engine's slot is what a turn resumes.
     engine_sessions: BTreeMap<String, String>,
+    /// The engine-reported session totals at each engine's last settled
+    /// turn, keyed by engine id; handed back on a turn resuming the
+    /// same engine session.
+    usage_baselines: BTreeMap<String, UsageBaseline>,
     /// The event-log seq at which each engine's last turn for this
     /// agent ended, keyed by engine id. A switch-back bridge renders
     /// the events past the target engine's mark; an agent whose marks
@@ -1949,6 +1953,7 @@ impl SessionTask {
             system_prompt_extra: None,
             token: self.tokens.mint(&self.sid, ROOT_AGENT),
             engine_sessions: BTreeMap::new(),
+            usage_baselines: BTreeMap::new(),
             engine_marks: BTreeMap::new(),
             anchors: Vec::new(),
             carry_dirty: false,
@@ -2069,6 +2074,7 @@ impl SessionTask {
                     system_prompt_extra: stored.system_prompt_extra.clone(),
                     token,
                     engine_sessions: stored.engine_sessions.clone(),
+                    usage_baselines: stored.usage_baselines.clone(),
                     engine_marks: stored.engine_marks.clone(),
                     anchors: stored.anchors.clone(),
                     // Whatever the previous process knew about the dirty
@@ -3056,6 +3062,7 @@ impl SessionTask {
             system_prompt_extra: spec.system_prompt_extra,
             token: self.tokens.mint(&self.sid, &id),
             engine_sessions: BTreeMap::new(),
+            usage_baselines: BTreeMap::new(),
             engine_marks: BTreeMap::new(),
             anchors: Vec::new(),
             carry_dirty: false,
@@ -3268,6 +3275,7 @@ impl SessionTask {
                 system_prompt_extra: None,
                 token: String::new(),
                 engine_sessions: BTreeMap::new(),
+                usage_baselines: BTreeMap::new(),
                 engine_marks: BTreeMap::new(),
                 anchors: Vec::new(),
                 carry_dirty: false,
@@ -5409,7 +5417,8 @@ impl SessionTask {
     }
 
     /// Records what a turn's stream reported: the engine session id, the
-    /// final text, and usage (emitted and counted against the budget).
+    /// final text, usage (emitted and counted against the budget), and
+    /// the engine's reported session totals as the next turn's baseline.
     async fn harvest(&mut self, id: &str, outcome: &TurnOutcome) {
         let usage = {
             let Some(agent) = self.agents.get_mut(id) else {
@@ -5425,6 +5434,17 @@ impl SessionTask {
             }
             if let Some(usage) = &outcome.usage {
                 agent.spent_usd += usage.cost_usd.unwrap_or(0.0);
+            }
+            if let (Some(session), Some(totals)) =
+                (&outcome.engine_session, &outcome.reported_totals)
+            {
+                agent.usage_baselines.insert(
+                    agent.engine_name.clone(),
+                    UsageBaseline {
+                        session: session.clone(),
+                        totals: totals.clone(),
+                    },
+                );
             }
             outcome.usage.clone()
         };
@@ -5470,10 +5490,16 @@ impl SessionTask {
             path: None,
             bytes: None,
             sha256: None,
+            usage_baseline: None,
         };
         if clean && let Some(native) = agent.engine_sessions.get(&agent.engine_name).cloned() {
             let engine = Arc::clone(&agent.engine);
             let engine_name = agent.engine_name.clone();
+            let baseline = agent
+                .usage_baselines
+                .get(&engine_name)
+                .filter(|b| b.session == native)
+                .map(|b| b.totals.clone());
             if let Some((path, bytes, sha256)) = self
                 .native_extension(engine, engine_name, native.clone())
                 .await
@@ -5482,6 +5508,7 @@ impl SessionTask {
                 anchor.path = Some(path);
                 anchor.bytes = Some(bytes);
                 anchor.sha256 = Some(sha256);
+                anchor.usage_baseline = baseline;
             }
         }
         if let Some(agent) = self.agents.get_mut(id) {
@@ -6305,8 +6332,16 @@ impl SessionTask {
             .ladder
             .as_ref()
             .is_some_and(|ladder| ladder.backstop == Backstop::Armed);
+        let engine_session = agent.engine_sessions.get(&agent.engine_name).cloned();
+        // The stored totals ride only a turn resuming the very session
+        // they were reported for; any other id gets none.
+        let usage_baseline = agent
+            .usage_baselines
+            .get(&agent.engine_name)
+            .filter(|b| engine_session.as_deref() == Some(b.session.as_str()))
+            .map(|b| b.totals.clone());
         let spec = TurnSpec {
-            engine_session: agent.engine_sessions.get(&agent.engine_name).cloned(),
+            engine_session,
             agent: id.to_owned(),
             prompt,
             model: agent.model.clone(),
@@ -6328,6 +6363,7 @@ impl SessionTask {
             kit: self.meta.kit.clone(),
             watched: armed,
             carry,
+            usage_baseline,
         };
         agent.turn_resumed = spec.engine_session.is_some();
         agent.turns_used += 1;
@@ -6746,6 +6782,7 @@ impl SessionTask {
                         depth: a.depth,
                         status: a.finished,
                         engine_sessions: a.engine_sessions.clone(),
+                        usage_baselines: a.usage_baselines.clone(),
                         engine_marks: a.engine_marks.clone(),
                         pending_rebind: a.rebind.as_ref().map(|r| PendingRebind {
                             engine: r.engine_name.clone(),

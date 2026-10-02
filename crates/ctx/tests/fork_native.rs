@@ -18,7 +18,7 @@ use std::time::Duration;
 use ctx::config::Config;
 use ctx::engine::Engine;
 use ctx::sandbox::SandboxDriver;
-use ctx::store::{ForkAnchor, FsStore, Store};
+use ctx::store::{ForkAnchor, FsStore, Store, UsageBaseline};
 use ctx::wire::{Event, ForkMechanism, ForkWorkspace, Log, SessionLineage};
 use ctx::{Ctx, ForkSpec};
 use tempfile::TempDir;
@@ -35,7 +35,8 @@ mod common_fake;
 use common_driver::FakeDriver;
 use common_events::completions;
 use common_fake::{
-    EXIT_OK, ScriptEngine, create_spec, final_line, lines, session_line, wait_until,
+    EXIT_OK, ScriptEngine, create_spec, final_line, lines, session_line, usage_line, usage_totals,
+    wait_until,
 };
 
 const REPLAY_BEGIN: &str = "=== begin inherited context ===";
@@ -219,6 +220,7 @@ async fn a_native_fork_plants_the_prefix_and_stamps_its_first_anchor_with_the_ex
             path: Some(PathBuf::from("transcripts/es1.jsonl")),
             bytes: Some(u64::try_from(PREFIX.len()).unwrap()),
             sha256: Some(sha256_hex(PREFIX)),
+            usage_baseline: None,
         }]
     );
 
@@ -343,4 +345,74 @@ async fn an_effective_override_rides_carry_and_naming_the_anchor_binding_stays_n
         .await
         .unwrap();
     assert_eq!(named.mechanism, ForkMechanism::Native);
+}
+
+/// One clean fake turn on engine session `es1` reporting `cost`.
+fn costed_turn(text: &str, cost: f64) -> String {
+    lines(&[
+        session_line("es1"),
+        usage_line(cost),
+        final_line(text),
+        EXIT_OK.to_owned(),
+    ])
+}
+
+#[tokio::test]
+async fn a_native_fork_inherits_the_anchors_usage_baseline_and_a_carry_fork_starts_bare() {
+    let engine = ScriptEngine::new(&[
+        costed_turn("one", 0.01),
+        costed_turn("two", 0.03),
+        costed_turn("fork answered", 0.04),
+    ])
+    .with_reported_totals();
+    let r = rig(&engine).await;
+    let (parent, anchors) = native_parent(&r).await;
+    // Only the boundary carrying the native extension carries the
+    // totals, as of its own native session.
+    assert_eq!(anchors[0].native_session, None);
+    assert_eq!(anchors[0].usage_baseline, None);
+    assert_eq!(anchors[1].usage_baseline, Some(usage_totals(0.03)));
+
+    let fork = r.ctx.fork_session(fork_spec(&parent)).await.unwrap();
+    assert_eq!(fork.mechanism, ForkMechanism::Native);
+    let sid = fork.session.id().to_owned();
+    let inherited = BTreeMap::from([(
+        "fake".to_owned(),
+        UsageBaseline {
+            session: "es1".to_owned(),
+            totals: usage_totals(0.03),
+        },
+    )]);
+    let root = r.store.read_meta(&sid).unwrap().agents["a1"].clone();
+    assert_eq!(root.usage_baselines, inherited);
+    assert_eq!(root.anchors[0].usage_baseline, Some(usage_totals(0.03)));
+
+    // Forking the fork before its own first turn inherits the same
+    // totals through the fork's first anchor.
+    let grandchild = r.ctx.fork_session(fork_spec(&sid)).await.unwrap();
+    assert_eq!(grandchild.mechanism, ForkMechanism::Native);
+    let grandchild_root = r.store.read_meta(grandchild.session.id()).unwrap().agents["a1"].clone();
+    assert_eq!(grandchild_root.usage_baselines, inherited);
+
+    // The fork's first turn resumes the planted id against them.
+    fork.session.send("what did we do").await.unwrap();
+    wait_until(&r.store, &sid, |events| completions(events) == 1).await;
+    let specs = engine.specs();
+    let first = specs.last().unwrap();
+    assert_eq!(first.engine_session.as_deref(), Some("es1"));
+    assert_eq!(first.usage_baseline, Some(usage_totals(0.03)));
+
+    // A carry fork starts a fresh conversation with no baseline.
+    let carry = r
+        .ctx
+        .fork_session(ForkSpec {
+            model: Some("fake-2".to_owned()),
+            ..fork_spec(&parent)
+        })
+        .await
+        .unwrap();
+    assert_eq!(carry.mechanism, ForkMechanism::Carry);
+    let carry_root = r.store.read_meta(carry.session.id()).unwrap().agents["a1"].clone();
+    assert!(carry_root.usage_baselines.is_empty());
+    assert_eq!(carry_root.anchors[0].usage_baseline, None);
 }

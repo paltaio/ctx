@@ -39,6 +39,7 @@ pub(crate) fn turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec 
         kit: None,
         watched: false,
         carry: false,
+        usage_baseline: None,
     }
 }
 

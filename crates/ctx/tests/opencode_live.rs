@@ -87,6 +87,7 @@ fn turn_spec_on(model: &str, engine_session: Option<&str>, prompt: &str) -> Turn
         kit: None,
         watched: false,
         carry: false,
+        usage_baseline: None,
     }
 }
 

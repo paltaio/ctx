@@ -25,7 +25,8 @@ use crate::fork::{self, FORK_PREFIX_FILE};
 use crate::hub::EventHub;
 use crate::kits::{self, KitError, ResolvedKit};
 use crate::store::{
-    AgentMeta, ForkAnchor, SESSIONS_DIR, SessionMeta, Store, StoreError, WORKSPACE_DIR,
+    AgentMeta, ForkAnchor, SESSIONS_DIR, SessionMeta, Store, StoreError, UsageBaseline,
+    WORKSPACE_DIR,
 };
 use ctx_engine::{CORE_RESERVED_ENV_KEYS, Engine, ForkPrefix, SteerClass, reserved_env_union};
 use ctx_image::cache::FetchError;
@@ -522,11 +523,15 @@ impl ForkStaging {
     /// inherited state. A native fork stores the planted id under
     /// `engine_sessions`, so its first turn execs the engine's ordinary
     /// resume, and its first anchor carries the planted transcript's
-    /// native extension; a carry fork's anchor is boundary-only.
+    /// native extension; a carry fork's anchor is boundary-only. A
+    /// native fork also inherits the anchor's usage baseline under the
+    /// planted id, since the planted prefix carries the parent's
+    /// engine-reported totals.
     fn root_row(&self, anchor_seq: u64, native: Option<&str>) -> AgentMeta {
         let engine = self.meta.config.engine.clone();
         let model = self.meta.config.model.clone().unwrap_or_default();
         let mut engine_sessions = BTreeMap::new();
+        let mut usage_baselines = BTreeMap::new();
         let mut anchor = ForkAnchor {
             seq: anchor_seq,
             engine: engine.clone(),
@@ -535,6 +540,7 @@ impl ForkStaging {
             path: None,
             bytes: None,
             sha256: None,
+            usage_baseline: None,
         };
         if let Some(id) = native {
             engine_sessions.insert(engine.clone(), id.to_owned());
@@ -542,6 +548,18 @@ impl ForkStaging {
             anchor.path.clone_from(&self.anchor.path);
             anchor.bytes = self.anchor.bytes;
             anchor.sha256.clone_from(&self.anchor.sha256);
+            anchor
+                .usage_baseline
+                .clone_from(&self.anchor.usage_baseline);
+            if let Some(totals) = &self.anchor.usage_baseline {
+                usage_baselines.insert(
+                    engine.clone(),
+                    UsageBaseline {
+                        session: id.to_owned(),
+                        totals: totals.clone(),
+                    },
+                );
+            }
         }
         AgentMeta {
             parent_id: None,
@@ -561,6 +579,7 @@ impl ForkStaging {
             spent_usd: 0.0,
             native: None,
             anchors: vec![anchor],
+            usage_baselines,
         }
     }
 

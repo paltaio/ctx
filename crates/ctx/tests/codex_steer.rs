@@ -208,6 +208,7 @@ fn the_per_turn_advert_follows_the_drive() {
         kit: None,
         watched: false,
         carry: false,
+        usage_baseline: None,
     };
     assert_eq!(engine.turn_steer(&unwatched), SteerAdvert::default());
     let watched = TurnSpec {

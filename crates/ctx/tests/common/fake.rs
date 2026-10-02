@@ -14,7 +14,7 @@ use ctx::engine::fake::{FakeParser, SCRIPT_ENV, plant_fork_prefix, resolve_fork_
 use ctx::engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, ForkPrefix, HealthReport,
     LoginCtx, LoginFlow, ModelInfo, NativeOp, Profile, ProfileAuth, Sandbox, SessionFile,
-    SteerAdvert, SteerFiles, ToolSurface, TurnOutcome, TurnParser, TurnSpec, UsageInfo,
+    SteerAdvert, SteerFiles, ToolSurface, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
 };
 use ctx::harness::{HarnessConfig, HarnessServer};
 use ctx::kits::ResolvedKit;
@@ -83,6 +83,10 @@ pub(crate) struct ScriptEngine {
     /// Whether the engine declares per-turn cost reporting; scripted
     /// usage may carry `cost_usd`, so the default declares it.
     reports_cost: bool,
+    /// Whether the fake parser returns each turn's scripted usage as the
+    /// engine's reported session totals too, standing in for an engine
+    /// whose report is cumulative across invocations.
+    reports_totals: bool,
     /// Reserved env keys the engine declares beyond [`SCRIPT_ENV`].
     extra_reserved: Vec<String>,
     /// Whether each turn declares one per-agent prompt file through
@@ -130,6 +134,7 @@ impl ScriptEngine {
             char_cap: None,
             shell_ceiling: None,
             reports_cost: true,
+            reports_totals: false,
             extra_reserved: Vec::new(),
             turn_files: false,
             base_urls: &[],
@@ -187,6 +192,13 @@ impl ScriptEngine {
     /// engine, before it is shared.
     pub(crate) fn without_cost_reporting(mut self: Arc<Self>) -> Arc<Self> {
         Arc::get_mut(&mut self).unwrap().reports_cost = false;
+        self
+    }
+
+    /// Returns each turn's scripted usage as the reported session totals
+    /// as well; call on a freshly built engine, before it is shared.
+    pub(crate) fn with_reported_totals(mut self: Arc<Self>) -> Arc<Self> {
+        Arc::get_mut(&mut self).unwrap().reports_totals = true;
         self
     }
 
@@ -436,6 +448,7 @@ impl Engine for ScriptEngine {
                 inner: FakeParser::default(),
                 steered: Arc::clone(&self.steered_texts),
                 resolutions: Arc::clone(&self.question_resolutions),
+                reports_totals: self.reports_totals,
             }),
         }
     }
@@ -589,6 +602,7 @@ struct SteerRecordingParser {
     inner: FakeParser,
     steered: Arc<Mutex<Vec<String>>>,
     resolutions: Arc<Mutex<Vec<String>>>,
+    reports_totals: bool,
 }
 
 impl TurnParser for SteerRecordingParser {
@@ -649,7 +663,11 @@ impl TurnParser for SteerRecordingParser {
     }
 
     fn finish(self: Box<Self>) -> TurnOutcome {
-        Box::new(self.inner).finish()
+        let mut outcome = Box::new(self.inner).finish();
+        if self.reports_totals {
+            outcome.reported_totals.clone_from(&outcome.usage);
+        }
+        outcome
     }
 }
 
@@ -1426,6 +1444,15 @@ pub(crate) fn rate_limit_line(reset_unix: Option<i64>, detail: &str) -> String {
 
 pub(crate) fn usage_line(cost: f64) -> String {
     format!(r#"{{"usage":{{"input_tokens":3,"output_tokens":2,"cost_usd":{cost}}}}}"#)
+}
+
+/// The usage the fake parser settles for a [`usage_line`] of `cost`.
+pub(crate) fn usage_totals(cost: f64) -> TurnUsage {
+    TurnUsage {
+        input_tokens: 3,
+        output_tokens: 2,
+        cost_usd: Some(cost),
+    }
 }
 
 pub(crate) fn unix_now() -> i64 {

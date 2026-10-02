@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -119,8 +119,9 @@ pub trait Engine: Send + Sync {
     fn parser(&self) -> Box<dyn TurnParser>;
 
     /// A fresh parser for one turn, built with the turn's spec. Engines
-    /// whose watched turns run under a driven control surface override
-    /// this to bind the drive's protocol state to the spec; the default
+    /// override this to bind per-turn state the spec carries to the
+    /// parser, such as a driven control surface's protocol state or the
+    /// usage baseline a cumulative report is diffed against; the default
     /// is the plain stream parser.
     fn turn_parser(&self, t: &TurnSpec) -> Box<dyn TurnParser> {
         let _ = t;
@@ -432,6 +433,12 @@ pub struct TurnSpec {
     /// carry delivery is locked to one prompt channel branches on it;
     /// the others ignore it and their turns are unchanged.
     pub carry: bool,
+    /// The engine-reported session-cumulative totals at the end of the
+    /// previous settled turn of `engine_session`, as the adapter
+    /// returned them in [`TurnOutcome::reported_totals`]. `None` on a
+    /// fresh conversation, for engines that report per-turn usage, and
+    /// when no baseline is stored for this exact session id.
+    pub usage_baseline: Option<TurnUsage>,
 }
 
 /// A verified native-transcript prefix, staged for
@@ -795,6 +802,11 @@ pub struct TurnOutcome {
     /// layer clears the stored id, retries on a fresh conversation, and
     /// logs the discontinuity.
     pub lost_session: bool,
+    /// The engine-reported session-cumulative totals at turn end, for
+    /// engines whose report is cumulative across invocations of one
+    /// engine session; `usage` stays the per-turn figure. `None` when
+    /// the stream carried no settlement.
+    pub reported_totals: Option<TurnUsage>,
 }
 
 /// An adapter-detected rate limit on the turn's engine and profile.
@@ -808,11 +820,11 @@ pub struct RateLimitSignal {
 
 /// Engine-reported token usage for one turn; cost only where the engine
 /// reports it.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TurnUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
 }
 

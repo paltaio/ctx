@@ -12,7 +12,7 @@ use ctx::config::EngineSettingsConfig;
 use ctx::engine::claude::{ClaudeEngine, ClaudeParser, ClaudeSettings, is_uuid, run_login_flow};
 use ctx::engine::{
     AccountInfo, Compaction, Engine, EngineError, NativeEnd, NativeOp, ProfileAuth, SteerClass,
-    TurnEnd, TurnOutcome, TurnParser, TurnSpec,
+    TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage,
 };
 use ctx::kits::{KitManifest, KitSkill, McpServer, McpTransport, ResolvedKit};
 use ctx::profiles::ProfileKind;
@@ -128,6 +128,8 @@ fn a_first_turn_builds_the_headless_exec() {
         "",
         "--thinking-display",
         "summarized",
+        "--system-prompt-snapshot",
+        "off",
         "--model",
         "haiku",
     ];
@@ -143,6 +145,7 @@ fn a_first_turn_builds_the_headless_exec() {
         ("DISABLE_AUTOUPDATER", "1"),
         ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
         ("CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH", "1"),
+        ("CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT", "1"),
         // Both variables at the spec's tool_timeout_s: the pair makes a
         // hard per-call ceiling, one alone does not.
         ("BASH_DEFAULT_TIMEOUT_MS", "120000"),
@@ -170,6 +173,7 @@ fn the_adapter_declares_its_env_key_vocabulary() {
         "DISABLE_AUTOUPDATER",
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
         "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH",
+        "CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT",
         "BASH_DEFAULT_TIMEOUT_MS",
         "BASH_MAX_TIMEOUT_MS",
     ]
@@ -195,6 +199,11 @@ fn a_resume_turn_resumes_the_stored_session() {
     let argv = sandbox_exec(ClaudeEngine::new().turn_command(&spec(Some(stored)))).argv;
     assert_eq!(flag_value(&argv, "--resume"), Some(stored));
     assert_eq!(flag_value(&argv, "--session-id"), None);
+    assert_eq!(
+        flag_value(&argv, "--system-prompt-snapshot"),
+        Some("off"),
+        "a resume rebuilds the system prompt from this exec's flags"
+    );
 }
 
 #[test]
@@ -617,11 +626,12 @@ fn steer_files_register_the_hook_with_container_paths_in_argv() {
 }
 
 /// The shipped default `permissions.deny` names.
-const DEFAULT_DENY: [&str; 11] = [
+const DEFAULT_DENY: [&str; 12] = [
     "EnterPlanMode",
     "ExitPlanMode",
     "AskUserQuestion",
     "SendMessage",
+    "ListAgents",
     "PushNotification",
     "RemoteTrigger",
     "ReportFindings",
@@ -1005,6 +1015,309 @@ fn resume_turns_keep_the_engine_session() {
     assert_eq!(second.final_text.as_deref(), Some("4271"));
 }
 
+/// The engine session of the cumulative-report fixtures.
+const CUMULATIVE_SESSION: &str = "7c1fd1da-e387-4e26-a3cf-92f82a9f3535";
+
+fn totals(input_tokens: u64, output_tokens: u64, cost_usd: f64) -> TurnUsage {
+    TurnUsage {
+        input_tokens,
+        output_tokens,
+        cost_usd: Some(cost_usd),
+    }
+}
+
+/// Asserts token counts exactly and cost to float tolerance.
+fn assert_usage(actual: Option<&TurnUsage>, expected: &TurnUsage) {
+    let actual = actual.expect("the turn reports usage");
+    assert_eq!(
+        (actual.input_tokens, actual.output_tokens),
+        (expected.input_tokens, expected.output_tokens),
+        "tokens: {actual:?}"
+    );
+    let (got, want) = (actual.cost_usd.unwrap(), expected.cost_usd.unwrap());
+    assert!((got - want).abs() < 1e-12, "cost {got} != {want}");
+}
+
+/// A turn parser built from a spec resuming `session` against
+/// `baseline`, the way the session layer builds it.
+fn baseline_parser(session: Option<&str>, baseline: Option<TurnUsage>) -> Box<dyn TurnParser> {
+    ClaudeEngine::new().turn_parser(&TurnSpec {
+        usage_baseline: baseline,
+        ..spec(session)
+    })
+}
+
+fn feed(mut parser: Box<dyn TurnParser>, lines: &[&str]) -> (Vec<Event>, TurnOutcome) {
+    let events = lines
+        .iter()
+        .flat_map(|line| parser.feed_line(line))
+        .collect();
+    (events, parser.finish())
+}
+
+fn feed_fixture(parser: Box<dyn TurnParser>, name: &str) -> (Vec<Event>, TurnOutcome) {
+    let text = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/claude")
+            .join(name),
+    )
+    .unwrap();
+    feed(parser, &text.lines().collect::<Vec<_>>())
+}
+
+fn warnings(events: &[Event]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Log(log) if log.level == "warn" => Some(log.message.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A `result` line reporting session totals for one model.
+fn cumulative_result(input: u64, output: u64, cost: f64, extra: &str) -> String {
+    format!(
+        r#"{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"ok","session_id":"{CUMULATIVE_SESSION}","total_cost_usd":{cost},"usage":{{"input_tokens":1000,"output_tokens":5}},"modelUsage":{{"claude-haiku-4-5-20251001":{{"inputTokens":{input},"outputTokens":{output},"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"costUSD":{cost},"contextWindow":200000}}}}{extra}}}"#
+    )
+}
+
+#[test]
+fn resumed_turns_report_the_difference_from_the_previous_totals() {
+    let (events, first) = feed_fixture(
+        baseline_parser(None, None),
+        "resume-cumulative-turn-1.jsonl",
+    );
+    assert!(
+        warnings(&events).is_empty(),
+        "a fresh turn has nothing to diff"
+    );
+    assert_usage(first.usage.as_ref(), &totals(1000, 5, 0.001_025));
+    assert_eq!(first.reported_totals, first.usage);
+
+    let (events, second) = feed_fixture(
+        baseline_parser(Some(CUMULATIVE_SESSION), first.reported_totals),
+        "resume-cumulative-turn-2.jsonl",
+    );
+    assert!(warnings(&events).is_empty(), "{events:?}");
+    assert_usage(second.usage.as_ref(), &totals(2000, 10, 0.002_05));
+    assert_usage(
+        second.reported_totals.as_ref(),
+        &totals(3000, 15, 0.003_075),
+    );
+    assert_eq!(second.engine_session.as_deref(), Some(CUMULATIVE_SESSION));
+}
+
+#[test]
+fn a_planted_forks_first_turn_reports_its_own_request_only() {
+    // The planted prefix carries the parent's five requests; the anchor
+    // hands their totals over as the fork's baseline.
+    let (_, outcome) = feed(
+        baseline_parser(Some(CUMULATIVE_SESSION), Some(totals(5000, 25, 0.005_125))),
+        &[&cumulative_result(6000, 30, 0.006_15, "")],
+    );
+    assert_usage(outcome.usage.as_ref(), &totals(1000, 5, 0.001_025));
+    assert_usage(
+        outcome.reported_totals.as_ref(),
+        &totals(6000, 30, 0.006_15),
+    );
+}
+
+/// The captured manual `compact_boundary` marker, moved onto the
+/// cumulative-report session.
+fn compact_marker() -> String {
+    let text = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude/compact-manual.jsonl"),
+    )
+    .unwrap();
+    text.lines()
+        .find(|line| line.contains(r#""subtype":"compact_boundary""#))
+        .unwrap()
+        .replace("ca924755-e947-4cb9-8a72-1d56012f9f0d", CUMULATIVE_SESSION)
+}
+
+#[test]
+fn a_compact_turn_and_the_turn_after_it_each_diff_against_the_prior_totals() {
+    let mut parser = baseline_parser(Some(CUMULATIVE_SESSION), Some(totals(4000, 20, 0.0041)));
+    let mut events = parser.feed_line(&compact_marker());
+    let compactions = parser.take_compactions();
+    events.extend(parser.feed_line(&cumulative_result(
+        5000,
+        25,
+        0.005_125,
+        r#","local_command":"compact""#,
+    )));
+    let compacted = parser.finish();
+    assert_eq!(
+        compactions,
+        vec![Compaction {
+            tokens_before: 25_699,
+            tokens_after: 1_485,
+            trigger: Some("manual".to_owned()),
+        }]
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Log(log)
+            if log.message.contains("unrecognized engine output"))),
+        "{events:?}"
+    );
+    assert_eq!(compacted.end, Some(TurnEnd::Completed));
+    assert_usage(compacted.usage.as_ref(), &totals(1000, 5, 0.001_025));
+    assert_usage(
+        compacted.reported_totals.as_ref(),
+        &totals(5000, 25, 0.005_125),
+    );
+
+    let (_, next) = feed(
+        baseline_parser(Some(CUMULATIVE_SESSION), compacted.reported_totals),
+        &[&cumulative_result(6000, 30, 0.006_15, "")],
+    );
+    assert_usage(next.usage.as_ref(), &totals(1000, 5, 0.001_025));
+}
+
+#[test]
+fn totals_below_the_baseline_start_a_new_baseline() {
+    let reported = totals(1000, 5, 0.001_025);
+    for baseline in [
+        totals(9000, 45, 0.009_225),
+        // One field lower is enough.
+        totals(1001, 4, 0.001),
+        totals(900, 6, 0.001),
+        totals(900, 4, 0.002),
+    ] {
+        let (_, outcome) = feed(
+            baseline_parser(Some(CUMULATIVE_SESSION), Some(baseline)),
+            &[&cumulative_result(1000, 5, 0.001_025, "")],
+        );
+        assert_usage(outcome.usage.as_ref(), &reported);
+        assert_usage(outcome.reported_totals.as_ref(), &reported);
+    }
+}
+
+#[test]
+fn a_cost_missing_on_one_side_is_never_diffed() {
+    let tokens_only = |input_tokens, output_tokens| TurnUsage {
+        input_tokens,
+        output_tokens,
+        cost_usd: None,
+    };
+
+    // The baseline has no cost: the reported cost is taken whole.
+    let (_, outcome) = feed(
+        baseline_parser(Some(CUMULATIVE_SESSION), Some(tokens_only(900, 4))),
+        &[&cumulative_result(1000, 5, 0.001_025, "")],
+    );
+    assert_usage(outcome.usage.as_ref(), &totals(100, 1, 0.001_025));
+    assert_usage(
+        outcome.reported_totals.as_ref(),
+        &totals(1000, 5, 0.001_025),
+    );
+
+    // The report has no cost: the turn has none either.
+    let costless =
+        cumulative_result(1000, 5, 0.001_025, "").replace(r#""total_cost_usd":0.001025,"#, "");
+    assert!(!costless.contains("total_cost_usd"));
+    let (_, outcome) = feed(
+        baseline_parser(Some(CUMULATIVE_SESSION), Some(totals(900, 4, 0.0009))),
+        &[&costless],
+    );
+    assert_eq!(outcome.usage, Some(tokens_only(100, 1)));
+    assert_eq!(outcome.reported_totals, Some(tokens_only(1000, 5)));
+}
+
+#[test]
+fn a_resume_without_a_baseline_takes_the_report_whole_and_warns_once() {
+    let result = cumulative_result(2000, 10, 0.002_05, "");
+    let (events, outcome) = feed(
+        baseline_parser(Some(CUMULATIVE_SESSION), None),
+        &[&result, &result],
+    );
+    assert_usage(outcome.usage.as_ref(), &totals(2000, 10, 0.002_05));
+    assert_eq!(outcome.reported_totals, outcome.usage);
+    let warned = warnings(&events);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(
+        warned[0].contains(CUMULATIVE_SESSION) && warned[0].contains("no stored usage baseline"),
+        "{warned:?}"
+    );
+}
+
+#[test]
+fn a_per_process_cli_reports_its_result_as_the_turn_usage() {
+    let report = totals(8 + 22_980 + 131, 97, 0.003_053);
+    for baseline in [Some(totals(1000, 10, 0.001)), None] {
+        let (events, outcome) = feed_fixture(
+            baseline_parser(Some("5dee42c4-1ea8-4927-b3f2-13edbb2bceb9"), baseline),
+            "resume-turn-2.jsonl",
+        );
+        assert_usage(outcome.usage.as_ref(), &report);
+        assert_eq!(outcome.reported_totals, None);
+        assert!(warnings(&events).is_empty(), "{events:?}");
+    }
+}
+
+/// A claude init line reporting `version` on the cumulative-report session.
+fn init_at(version: &str) -> String {
+    format!(
+        r#"{{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"{version}","session_id":"{CUMULATIVE_SESSION}"}}"#
+    )
+}
+
+#[test]
+fn results_are_diffed_from_cli_2_1_277_on() {
+    let baseline = totals(5000, 25, 0.005_125);
+    let report = totals(6000, 30, 0.006_15);
+    let result = cumulative_result(6000, 30, 0.006_15, "");
+
+    let (_, per_process) = feed(
+        baseline_parser(Some(CUMULATIVE_SESSION), Some(baseline.clone())),
+        &[&init_at("2.1.276"), &result],
+    );
+    assert_usage(per_process.usage.as_ref(), &report);
+    assert_eq!(per_process.reported_totals, None);
+
+    // An init-less result reads as cumulative.
+    for lines in [vec![init_at("2.1.277"), result.clone()], vec![result]] {
+        let (_, cumulative) = feed(
+            baseline_parser(Some(CUMULATIVE_SESSION), Some(baseline.clone())),
+            &lines.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        assert_usage(cumulative.usage.as_ref(), &totals(1000, 5, 0.001_025));
+        assert_usage(cumulative.reported_totals.as_ref(), &report);
+    }
+}
+
+#[test]
+fn a_multi_pair_stream_diffs_its_final_result_against_the_baseline() {
+    let session = "9049f8b3-22b2-449f-8f34-0cd7fe29e5cf";
+    let (_, outcome) = feed(
+        baseline_parser(Some(session), Some(totals(10_000, 100, 0.01))),
+        &[
+            r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.286","session_id":"9049f8b3-22b2-449f-8f34-0cd7fe29e5cf"}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"num_turns":2,"result":"working","session_id":"9049f8b3-22b2-449f-8f34-0cd7fe29e5cf","total_cost_usd":0.0346843,"modelUsage":{"claude-haiku-4-5-20251001":{"inputTokens":28,"outputTokens":344,"cacheReadInputTokens":41383,"cacheCreationInputTokens":18707,"costUSD":0.0346843}}}"#,
+            r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.286","session_id":"9049f8b3-22b2-449f-8f34-0cd7fe29e5cf"}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"done","session_id":"9049f8b3-22b2-449f-8f34-0cd7fe29e5cf","total_cost_usd":0.0388044,"modelUsage":{"claude-haiku-4-5-20251001":{"inputTokens":38,"outputTokens":503,"cacheReadInputTokens":65934,"cacheCreationInputTokens":19137,"costUSD":0.0388044}}}"#,
+        ],
+    );
+    assert_usage(
+        outcome.usage.as_ref(),
+        &totals(38 + 65_934 + 19_137 - 10_000, 503 - 100, 0.038_804_4 - 0.01),
+    );
+    assert_usage(
+        outcome.reported_totals.as_ref(),
+        &totals(38 + 65_934 + 19_137, 503, 0.038_804_4),
+    );
+}
+
+#[test]
+fn a_permission_denied_line_is_ignored() {
+    let mut parser = ClaudeParser::default();
+    let events = parser.feed_line(
+        r#"{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"toolu_01","decision_reason_type":"mode","message":"Permission to use Bash has been denied because Claude Code is running in don't ask mode.","session_id":"3b7c9e21-5d4f-4a8b-9c6e-0f2a1d8e7b54"}"#,
+    );
+    assert!(events.is_empty(), "no event, no degraded warn: {events:?}");
+}
+
 #[test]
 fn a_declined_turn_emits_one_divergence_and_harvests_the_served_window() {
     let (events, window, outcome) = parse_fixture_windowed("fallback-refusal.jsonl");
@@ -1149,6 +1462,8 @@ fn every_fixture_line_is_recognized() {
         "tool-use.jsonl",
         "resume-turn-1.jsonl",
         "resume-turn-2.jsonl",
+        "resume-cumulative-turn-1.jsonl",
+        "resume-cumulative-turn-2.jsonl",
         "fallback-refusal.jsonl",
         "fallback-baseline.jsonl",
         "fallback-sticky-1.jsonl",

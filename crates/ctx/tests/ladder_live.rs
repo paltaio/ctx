@@ -173,6 +173,16 @@ async fn a_threshold_message_reaches_the_live_agent_mid_turn() {
     killed.expect("the session sandbox should be destroyed");
 }
 
+/// Default-denied tools the CLI registers headless, so their absence
+/// from `system/init` tools proves the deny list applied.
+const HEADLESS_DENIED: [&str; 5] = [
+    "SendMessage",
+    "ListAgents",
+    "CronCreate",
+    "CronDelete",
+    "CronList",
+];
+
 /// The engine-settings surface live, with the shipped default deny list
 /// active (no `[engines.claude.settings]` in config) and every switch
 /// off: one real session proves a default-denied tool that is
@@ -253,7 +263,7 @@ async fn the_default_deny_rides_the_merged_file_and_the_ladder_still_fires() {
             .filter_map(|t| t.as_str())
             .collect();
         assert!(tools.contains(&"Bash"), "the tool list parsed: {tools:?}");
-        for denied in ["SendMessage", "CronCreate", "CronDelete", "CronList"] {
+        for denied in HEADLESS_DENIED {
             assert!(
                 !tools.contains(&denied),
                 "{denied} left init.tools under the default deny: {tools:?}"

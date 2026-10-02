@@ -1007,6 +1007,7 @@ async fn adoption_restores_engine_marks_and_the_bridge_slices_from_them() {
                 spent_usd: 0.0,
                 native: None,
                 anchors: Vec::new(),
+                usage_baselines: BTreeMap::new(),
             },
         )]),
         pins: BTreeMap::new(),
@@ -1090,6 +1091,10 @@ async fn adoption_restores_engine_marks_and_the_bridge_slices_from_them() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the stored agent row spells out every field"
+)]
 async fn an_adopted_agent_starts_dirty_so_a_due_bridge_still_delivers() {
     let alpha = ScriptEngine::configured_windowed(
         "alpha",
@@ -1131,6 +1136,7 @@ async fn an_adopted_agent_starts_dirty_so_a_due_bridge_still_delivers() {
                 spent_usd: 0.0,
                 native: None,
                 anchors: Vec::new(),
+                usage_baselines: BTreeMap::new(),
             },
         )]),
         pins: BTreeMap::new(),

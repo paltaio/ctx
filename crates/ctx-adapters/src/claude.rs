@@ -61,11 +61,12 @@ const DISALLOWED_TOOLS: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
 /// depend on a persistent or connected engine process the per-turn
 /// exec model never provides. A configured `deny` replaces it
 /// wholesale.
-const DEFAULT_DENY: [&str; 11] = [
+const DEFAULT_DENY: [&str; 12] = [
     "EnterPlanMode",
     "ExitPlanMode",
     "AskUserQuestion",
     "SendMessage",
+    "ListAgents",
     "PushNotification",
     "RemoteTrigger",
     "ReportFindings",
@@ -170,7 +171,12 @@ const MODELS_MAX_PAGES: usize = 16;
 /// rate-limited bucket that returns persistent 429s. The version is read
 /// from a turn's init line ([`ClaudeEngine::cli_version`]); this bootstrap
 /// value stands in only until the first turn reports the real one.
-const FALLBACK_CLI_VERSION: &str = "2.1.234";
+const FALLBACK_CLI_VERSION: &str = "2.1.286";
+
+/// The first claude CLI version whose `result` totals span the whole
+/// engine session; results from earlier versions cover their own process
+/// only.
+const CUMULATIVE_TOTALS_SINCE: (u64, u64, u64) = (2, 1, 277);
 
 /// Connect and total bounds on a usage request.
 const USAGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -791,6 +797,12 @@ impl Engine for ClaudeEngine {
                 // empty blocks would feed `agent.reasoning` nothing.
                 "--thinking-display",
                 "summarized",
+                // Rebuild the system prompt and tool definitions on every
+                // request; the CLI otherwise replays the first request's
+                // copy on resume, and the per-exec prologue and shell
+                // timeout would stop reaching the model.
+                "--system-prompt-snapshot",
+                "off",
                 "--model",
                 &t.model,
             ]
@@ -865,6 +877,16 @@ impl Engine for ClaudeEngine {
     fn parser(&self) -> Box<dyn TurnParser> {
         Box::new(ClaudeParser {
             version_sink: Some(Arc::clone(&self.cli_version)),
+            ..ClaudeParser::default()
+        })
+    }
+
+    fn turn_parser(&self, t: &TurnSpec) -> Box<dyn TurnParser> {
+        Box::new(ClaudeParser {
+            version_sink: Some(Arc::clone(&self.cli_version)),
+            usage_baseline: t.usage_baseline.clone(),
+            note_missing_baseline: t.usage_baseline.is_none()
+                && t.engine_session.as_deref().is_some_and(is_uuid),
             ..ClaudeParser::default()
         })
     }
@@ -1172,6 +1194,9 @@ async fn read_access_token(path: &Path) -> Result<String, EngineError> {
 /// proxy bridge, the CLI's disable switches, and the subagent depth
 /// pin: `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1` keeps native subagents
 /// one level under the turn's agent (a subagent cannot spawn its own).
+/// `CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT=1` lets a recursive `rm`
+/// on command-substitution output run: the CLI would otherwise ask for
+/// approval, which `dontAsk` turns into a denial.
 fn claude_env() -> Vec<(String, String)> {
     let mut env = vec![(
         "CLAUDE_CONFIG_DIR".to_owned(),
@@ -1183,6 +1208,7 @@ fn claude_env() -> Vec<(String, String)> {
             ("DISABLE_AUTOUPDATER", "1"),
             ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
             ("CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH", "1"),
+            ("CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT", "1"),
         ]
         .map(|(k, v)| (k.to_owned(), v.to_owned())),
     );
@@ -1580,6 +1606,17 @@ pub struct ClaudeParser {
     native_ops: Vec<NativeOp>,
     /// Per-node sidechain transcript state, keyed by the node key.
     sidechains: HashMap<String, SidechainState>,
+    /// The engine session's reported totals at its previous settled
+    /// turn; each `result`'s cumulative report is diffed against it.
+    usage_baseline: Option<TurnUsage>,
+    /// Set on a resumed turn with no stored baseline, until the first
+    /// `result` logs that its report is taken whole.
+    note_missing_baseline: bool,
+    /// The CLI version from the latest init line. Before
+    /// [`CUMULATIVE_TOTALS_SINCE`] its `result` totals cover that process
+    /// only, so they are the turn's usage and are never stored as a
+    /// baseline; an unknown version reads as cumulative.
+    cli_version: Option<(u64, u64, u64)>,
 }
 
 /// What kind of native node a task backs.
@@ -1738,6 +1775,9 @@ impl ClaudeParser {
             .get("claude_code_version")
             .and_then(Value::as_str)
             .unwrap_or("?");
+        if let Some(parsed) = parse_cli_version(version) {
+            self.cli_version = Some(parsed);
+        }
         if version != "?"
             && let Some(sink) = &self.version_sink
             && let Ok(mut slot) = sink.lock()
@@ -1756,9 +1796,13 @@ impl ClaudeParser {
             for entry in errors {
                 let plugin = entry.get("plugin").and_then(Value::as_str).unwrap_or("?");
                 let message = entry.get("message").and_then(Value::as_str).unwrap_or("?");
+                let mut text = format!("claude plugin {plugin} failed to load: {message}");
+                if let Some(path) = entry.get("path").and_then(Value::as_str) {
+                    let _ = write!(text, " ({path})");
+                }
                 events.push(Event::Log(Log {
                     level: "warn".to_owned(),
-                    message: format!("claude plugin {plugin} failed to load: {message}"),
+                    message: text,
                 }));
             }
         }
@@ -1811,9 +1855,11 @@ impl ClaudeParser {
                     detail,
                 })]
             }
-            // Request-cycle and thinking-budget telemetry, and
-            // background-task bookkeeping; the raw log keeps the
-            // payloads. `model_refusal_fallback` joins them but for a
+            // Request-cycle and thinking-budget telemetry,
+            // background-task bookkeeping, and tool permission denials,
+            // whose paired `tool_result` already reports the call as
+            // failed; the raw log keeps the payloads.
+            // `model_refusal_fallback` joins them but for a
             // stronger reason: it is deliberately suppressed from the
             // normalized wire so its claude-shaped refusal category,
             // explanation, and request id never leak onto an
@@ -1824,7 +1870,8 @@ impl ClaudeParser {
                 "status"
                 | "thinking_tokens"
                 | "background_tasks_changed"
-                | "model_refusal_fallback",
+                | "model_refusal_fallback"
+                | "permission_denied",
             ) => Vec::new(),
             // The engine compacted its conversation in place; the marker
             // can precede `system/init` (a manual `/compact` runs before
@@ -1955,8 +2002,32 @@ impl ClaudeParser {
         if let Some(text) = record.get("result").and_then(Value::as_str) {
             self.outcome.final_text = Some(text.to_owned());
         }
-        self.outcome.usage = result_usage(record);
-        let events = self.harvest_runtime_window(record);
+        let reported = result_usage(record);
+        let mut events = Vec::new();
+        if self
+            .cli_version
+            .is_some_and(|version| version < CUMULATIVE_TOTALS_SINCE)
+        {
+            self.outcome.usage = reported;
+            self.outcome.reported_totals = None;
+        } else {
+            self.outcome.usage = reported
+                .clone()
+                .map(|reported| turn_usage(reported, self.usage_baseline.as_ref()));
+            if reported.is_some() && self.note_missing_baseline {
+                self.note_missing_baseline = false;
+                let session = self.outcome.engine_session.as_deref().unwrap_or("?");
+                events.push(Event::Log(Log {
+                    level: "warn".to_owned(),
+                    message: format!(
+                        "claude engine session {session} has no stored usage baseline; \
+                         the reported session totals are taken as this turn's usage"
+                    ),
+                }));
+            }
+            self.outcome.reported_totals = reported;
+        }
+        events.extend(self.harvest_runtime_window(record));
         self.outcome.end = Some(classify_result(record));
         events
     }
@@ -2527,12 +2598,14 @@ fn classify_result(record: &Map<String, Value>) -> TurnEnd {
     TurnEnd::Failed
 }
 
-/// The turn's usage from the `result` line: tokens summed across the
-/// `modelUsage` entries, cost from `total_cost_usd`. `modelUsage` is
-/// cumulative across a stream's init/result pairs, so the final result
-/// carries the whole invocation; the result-level `usage` object is
-/// per-pair and never a turn-total source. The input side sums the
-/// prompt with cache reads and creation, the occupancy convention.
+/// The engine session's reported totals from the `result` line: tokens
+/// summed across the `modelUsage` entries, cost from `total_cost_usd`.
+/// `modelUsage` is cumulative across a stream's init/result pairs, and
+/// both are cumulative across every invocation of the engine session,
+/// a planted fork starting from its parent's totals; the result-level
+/// `usage` object is per-pair and never a turn-total source. The input
+/// side sums the prompt with cache reads and creation, the occupancy
+/// convention.
 fn result_usage(record: &Map<String, Value>) -> Option<TurnUsage> {
     let cost_usd = record.get("total_cost_usd").and_then(Value::as_f64);
     let tokens = record
@@ -2562,6 +2635,46 @@ fn result_usage(record: &Map<String, Value>) -> Option<TurnUsage> {
             cost_usd: Some(cost),
         }),
         (None, None) => None,
+    }
+}
+
+/// A `major.minor.patch` CLI version as numbers; `None` when any part is
+/// missing or not a number.
+fn parse_cli_version(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version.split('.').map(str::parse::<u64>);
+    let (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    Some((major, minor, patch))
+}
+
+/// One turn's usage from the session's reported totals and the totals
+/// at the previous settled turn: the field-wise difference. With no
+/// baseline, or when any reported figure is lower than the baseline's
+/// (the CLI restarted its count), the report is taken whole. A cost on
+/// the report with none on the baseline is taken whole too.
+fn turn_usage(reported: TurnUsage, baseline: Option<&TurnUsage>) -> TurnUsage {
+    let Some(base) = baseline else {
+        return reported;
+    };
+    let lower_cost = matches!(
+        (reported.cost_usd, base.cost_usd),
+        (Some(now), Some(before)) if now < before
+    );
+    if reported.input_tokens < base.input_tokens
+        || reported.output_tokens < base.output_tokens
+        || lower_cost
+    {
+        return reported;
+    }
+    TurnUsage {
+        input_tokens: reported.input_tokens - base.input_tokens,
+        output_tokens: reported.output_tokens - base.output_tokens,
+        cost_usd: reported
+            .cost_usd
+            .map(|now| now - base.cost_usd.unwrap_or(0.0)),
     }
 }
 
@@ -2654,6 +2767,29 @@ mod tests {
             [
                 "claude plugin tools failed to load: unsatisfied dependency version",
                 "claude plugin other failed to load: bad manifest",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_plugin_error_path_rides_its_warn_log() {
+        let engine = ClaudeEngine::default();
+        let mut parser = engine.parser();
+        let events = parser.feed_line(
+            r#"{"type":"system","subtype":"init","model":"haiku","plugin_errors":[{"plugin":"tools","type":"manifest","message":"invalid plugin manifest","path":"/ctx/engine/claude/plugins/tools/.claude-plugin/plugin.json"}]}"#,
+        );
+        let warnings: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Log(log) if log.level == "warn" => Some(log.message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            warnings,
+            [
+                "claude plugin tools failed to load: invalid plugin manifest \
+                 (/ctx/engine/claude/plugins/tools/.claude-plugin/plugin.json)"
             ]
         );
     }

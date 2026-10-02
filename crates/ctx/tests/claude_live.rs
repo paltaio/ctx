@@ -22,7 +22,7 @@
 use std::fs;
 
 use ctx::engine::claude::{ClaudeEngine, is_uuid};
-use ctx::engine::{TurnEnd, TurnSpec};
+use ctx::engine::{TurnEnd, TurnSpec, TurnUsage};
 use ctx::wire::Event;
 
 #[path = "common/credentials.rs"]
@@ -48,6 +48,10 @@ use common_live::{LiveEngine, RECALL_PROMPT, run_turn, with_live_session};
 const MARKER_PROMPT: &str = "Use your Write tool to create the file /workspace/marker.txt \
     containing exactly this single line: ctx-live-check\nThen reply with exactly: done";
 
+const FIRST_PROMPT: &str = "Do not run any tools. Reply with exactly: one";
+
+const SECOND_PROMPT: &str = "Do not run any tools. Reply with exactly: two";
+
 const THINKING_PROMPT: &str = "Think step by step before answering: a bat and a ball cost \
     $1.10 total, the bat costs $1.00 more than the ball, what does the ball cost? \
     Answer with just the number.";
@@ -69,6 +73,7 @@ fn turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
         kit: None,
         watched: false,
         carry: false,
+        usage_baseline: None,
     }
 }
 
@@ -190,6 +195,75 @@ async fn thinking_turns_stream_non_empty_reasoning() {
         eprintln!(
             "reasoning ok: {} summaries, first non-empty: {sample:?}",
             summaries.len()
+        );
+    })
+    .await;
+}
+
+/// The reported session totals of a resumed turn include every earlier
+/// invocation of the session; the settled usage is the reported totals
+/// minus the totals the previous turn left behind.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and claude credentials"]
+async fn a_resumed_turn_settles_its_own_usage_out_of_the_session_totals() {
+    with_live_session(&LiveEngine::claude(), FIRST_PROMPT, async |live| {
+        let engine = ClaudeEngine::new();
+        let (_, first) = run_turn(
+            &live.driver,
+            &live.sandbox,
+            &engine,
+            &turn_spec(None, FIRST_PROMPT),
+        )
+        .await;
+        assert_eq!(first.end, Some(TurnEnd::Completed), "turn 1 succeeds");
+        let session = first.engine_session.expect("turn 1 names its session");
+        let baseline = first.reported_totals.expect("turn 1 reports totals");
+        assert_eq!(
+            first.usage.as_ref(),
+            Some(&baseline),
+            "a fresh turn is whole"
+        );
+
+        let (events, second) = run_turn(
+            &live.driver,
+            &live.sandbox,
+            &engine,
+            &TurnSpec {
+                usage_baseline: Some(baseline.clone()),
+                ..turn_spec(Some(&session), SECOND_PROMPT)
+            },
+        )
+        .await;
+        assert_eq!(second.end, Some(TurnEnd::Completed), "turn 2 succeeds");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::Log(log) if log.level == "warn")),
+            "a resume with a baseline warns about nothing: {events:?}"
+        );
+        let reported = second.reported_totals.expect("turn 2 reports totals");
+        let settled = second.usage.expect("turn 2 settles usage");
+        let cost = |u: &TurnUsage| u.cost_usd.expect("claude reports cost");
+        eprintln!(
+            "turn 1 reported {baseline:?}; turn 2 reported {reported:?}, settled {settled:?}"
+        );
+
+        assert!(settled.input_tokens < reported.input_tokens);
+        assert!(settled.output_tokens < reported.output_tokens);
+        assert!(cost(&settled) < cost(&reported));
+        assert_eq!(
+            settled.input_tokens,
+            reported.input_tokens - baseline.input_tokens
+        );
+        assert_eq!(
+            settled.output_tokens,
+            reported.output_tokens - baseline.output_tokens
+        );
+        let diff = cost(&reported) - cost(&baseline);
+        assert!(
+            (cost(&settled) - diff).abs() < 1e-12,
+            "settled cost {} != {diff}",
+            cost(&settled)
         );
     })
     .await;

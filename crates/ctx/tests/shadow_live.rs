@@ -84,6 +84,8 @@ fn claude_exec(session_id: &str) -> ExecSpec {
         "",
         "--thinking-display",
         "summarized",
+        "--system-prompt-snapshot",
+        "off",
         "--model",
         "haiku",
     ];
@@ -197,6 +199,7 @@ fn codex_turn_spec(prompt: &str) -> TurnSpec {
         kit: None,
         watched: false,
         carry: false,
+        usage_baseline: None,
     }
 }
 
@@ -389,6 +392,7 @@ fn opencode_turn_spec(prompt: &str) -> TurnSpec {
         kit: None,
         watched: false,
         carry: false,
+        usage_baseline: None,
     }
 }
 
@@ -479,6 +483,7 @@ fn grok_turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
         kit: None,
         watched: false,
         carry: false,
+        usage_baseline: None,
     }
 }
 

@@ -478,6 +478,7 @@ async fn adoption_restores_the_definition_fields_for_later_execs() {
         spent_usd: 0.0,
         native: None,
         anchors: Vec::new(),
+        usage_baselines: BTreeMap::new(),
     };
     let meta = SessionMeta {
         owner: None,

@@ -63,6 +63,7 @@ fn stored_meta(state: SessionState, engine_session: Option<&str>) -> SessionMeta
                 spent_usd: 0.0,
                 native: None,
                 anchors: Vec::new(),
+                usage_baselines: BTreeMap::new(),
             },
         )]),
         pins: BTreeMap::new(),

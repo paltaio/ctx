@@ -12,6 +12,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use serde::{Deserialize, Serialize};
 
 use crate::kits::ResolvedKit;
+use ctx_engine::TurnUsage;
 use ctx_sandbox::grant_to_sandbox_user;
 use ctx_wire::wire::{AgentStatus, Event, EventFrame, Lineage, SessionCreate, SessionState};
 
@@ -155,12 +156,27 @@ pub struct AgentMeta {
     /// agent's row carries any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub anchors: Vec<ForkAnchor>,
+    /// The engine-reported session totals at the agent's last settled
+    /// turn, keyed by engine id like `engine_sessions`. Engine-opaque:
+    /// stored as the adapter returned it and handed back on the next
+    /// turn of the same engine session. Restored on adoption.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub usage_baselines: BTreeMap<String, UsageBaseline>,
+}
+
+/// An engine's reported session totals, bound to the engine-native
+/// session id they were reported for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageBaseline {
+    /// The engine-native session id.
+    pub session: String,
+    pub totals: TurnUsage,
 }
 
 /// One conversation boundary of the session's main conversation: a
 /// settled root-agent turn, stamped as the settle's last act so a fork
 /// can resolve to it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ForkAnchor {
     /// The last event-log seq the log held at the settle, at or past
     /// the turn's `usage` events.
@@ -185,6 +201,11 @@ pub struct ForkAnchor {
     /// The SHA-256 hex digest of exactly those bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    /// The engine-reported session totals as of `native_session` at the
+    /// settle, carried with the native extension so a native fork
+    /// starts from the totals its planted prefix already holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_baseline: Option<TurnUsage>,
 }
 
 /// What an observe-only native node carries beyond an ordinary agent
@@ -264,6 +285,8 @@ struct AgentMetaCompat {
     native: Option<NativeMeta>,
     #[serde(default)]
     anchors: Vec<ForkAnchor>,
+    #[serde(default)]
+    usage_baselines: BTreeMap<String, UsageBaseline>,
 }
 
 impl From<AgentMetaCompat> for AgentMeta {
@@ -291,6 +314,7 @@ impl From<AgentMetaCompat> for AgentMeta {
             spent_usd: raw.spent_usd,
             native: raw.native,
             anchors: raw.anchors,
+            usage_baselines: raw.usage_baselines,
         }
     }
 }

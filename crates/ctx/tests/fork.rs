@@ -703,6 +703,7 @@ async fn a_fork_opens_with_the_exact_event_sequence_and_exposes_lineage() {
             path: None,
             bytes: None,
             sha256: None,
+            usage_baseline: None,
         }]
     );
 

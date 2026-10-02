@@ -481,6 +481,7 @@ fn usage_boundaries(events: &[(u64, Event)], root: Option<&str>, after: u64) -> 
                     path: None,
                     bytes: None,
                     sha256: None,
+                    usage_baseline: None,
                 });
             }
             _ => {}
@@ -522,6 +523,7 @@ mod tests {
             path: None,
             bytes: None,
             sha256: None,
+            usage_baseline: None,
         }
     }
 
@@ -559,6 +561,7 @@ mod tests {
                     spent_usd: 0.0,
                     native: None,
                     anchors,
+                    usage_baselines: BTreeMap::new(),
                 },
             )]),
             pins: BTreeMap::new(),

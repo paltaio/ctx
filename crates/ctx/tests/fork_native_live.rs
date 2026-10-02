@@ -1,8 +1,9 @@
 //! Live native-fork tests, ignored by default: a two-turn parent forks
 //! at its newest boundary, the fork reports the native mechanism, and
 //! its first turn resumes the planted transcript carry-free - recalling
-//! prefix-only content without any replay delivery. One test per
-//! engine with a native path: claude and codex.
+//! prefix-only content without any replay delivery. One such test per
+//! engine with a native path, claude and codex; on claude a further
+//! test checks that the fork's first turn settles its own usage only.
 //!
 //! Run explicitly (needs a logged-in host engine and the sandbox image
 //! build context):
@@ -27,11 +28,13 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use ctx::config::{Config, SandboxConfig};
+use ctx::engine::TurnUsage;
 use ctx::sandbox::{DockerDriver, SandboxDriver, SandboxId};
 use ctx::store::{ForkAnchor, FsStore, Store};
 use ctx::wire::{Event, ForkMechanism, ForkWorkspace};
 use ctx::{Ctx, ForkSpec, Session, SessionSpec};
 use futures_util::FutureExt;
+use serde_json::Value;
 
 #[path = "common/credentials.rs"]
 mod common_credentials;
@@ -183,6 +186,60 @@ fn last_result_text(events: &[Event]) -> String {
         .expect("a completed session leaves a session.result")
 }
 
+/// The session totals the newest claude `result` line in a session's
+/// raw logs reports: input counts every input-side field of every
+/// `modelUsage` entry, cost is `total_cost_usd`.
+fn raw_reported_totals(state_dir: &Path, sid: &str) -> TurnUsage {
+    let dir = state_dir.join("sessions").join(sid).join("raw");
+    let mut turns: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    turns.sort();
+    let result = turns
+        .iter()
+        .flat_map(|path| {
+            fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|record| record["type"] == "result")
+                .collect::<Vec<_>>()
+        })
+        .last()
+        .expect("the raw log holds a result line");
+    let models = result["modelUsage"].as_object().unwrap().values();
+    let field = |entry: &Value, key: &str| entry[key].as_u64().unwrap_or(0);
+    TurnUsage {
+        input_tokens: models
+            .clone()
+            .map(|m| {
+                field(m, "inputTokens")
+                    + field(m, "cacheReadInputTokens")
+                    + field(m, "cacheCreationInputTokens")
+            })
+            .sum(),
+        output_tokens: models.map(|m| field(m, "outputTokens")).sum(),
+        cost_usd: result["total_cost_usd"].as_f64(),
+    }
+}
+
+/// The newest `usage` event the session's root agent settled.
+fn last_usage(events: &[Event]) -> TurnUsage {
+    events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::Usage(u) if u.agent_id == "a1" => Some(TurnUsage {
+                input_tokens: u.input_tokens,
+                output_tokens: u.output_tokens,
+                cost_usd: u.cost_usd,
+            }),
+            _ => None,
+        })
+        .expect("a settled turn leaves a usage event")
+}
+
 /// Destroys exactly the containers this test's core bound.
 async fn destroy_bound_sandboxes(bound: &Mutex<Vec<SandboxId>>) {
     let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
@@ -288,6 +345,96 @@ async fn a_native_fork_resumes_the_planted_transcript_carry_free() {
             "the fork recalls the parent's codeword: {answer:?}"
         );
         eprintln!("fork recalled the codeword over the resumed conversation");
+    })
+    .catch_unwind()
+    .await;
+
+    destroy_bound_sandboxes(&bound).await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// A native fork resumes a planted copy of the parent's conversation,
+/// so its first turn reports the parent's session totals plus its own
+/// request; the parent's totals at the anchor ride the fork as the
+/// baseline and the settled usage covers the fork's turn only.
+#[tokio::test]
+#[ignore = "requires the local docker daemon plus claude credentials"]
+async fn a_native_forks_first_turn_settles_its_own_usage_only() {
+    build_test_image().await;
+    let (state, _profile) = seed_state(&LiveEngine::claude()).await;
+    let state_dir = state.path().to_owned();
+    let reads = FsStore::open(&state_dir).unwrap();
+
+    let ctx = Ctx::builder()
+        .config(test_config(&state_dir))
+        .build()
+        .await
+        .unwrap();
+    let parent = ctx.create_session(claude_spec(FACT_PROMPT)).await.unwrap();
+    let parent_sid = parent.id().to_owned();
+    eprintln!("live fork parent {parent_sid} created");
+
+    let bound: Mutex<Vec<SandboxId>> = Mutex::new(Vec::new());
+
+    let outcome = AssertUnwindSafe(async {
+        let anchors = settle_two_turns(&ctx, &reads, &parent, &bound).await;
+        let parent_totals = anchors[1]
+            .usage_baseline
+            .clone()
+            .expect("the native anchor carries the parent's session totals");
+        assert_eq!(
+            parent_totals,
+            raw_reported_totals(&state_dir, &parent_sid),
+            "the anchor holds the totals the parent's last result reported"
+        );
+
+        let fork = ctx
+            .fork_session(ForkSpec {
+                session: parent_sid.clone(),
+                seq: None,
+                workspace: ForkWorkspace::Fresh,
+                engine: None,
+                model: None,
+                effort: None,
+                profiles: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(fork.mechanism, ForkMechanism::Native);
+        let fork_sid = fork.session.id().to_owned();
+
+        fork.session.send(INTERIM_PROMPT).await.unwrap();
+        track_binding(&ctx, &fork_sid, &bound).await;
+        let events = wait_until(&reads, &fork_sid, STAGE_WAIT, |events| {
+            completions(events) >= 1
+        })
+        .await;
+
+        let reported = raw_reported_totals(&state_dir, &fork_sid);
+        let settled = last_usage(&events);
+        let cost = |u: &TurnUsage| u.cost_usd.expect("claude reports cost");
+        eprintln!(
+            "parent totals {parent_totals:?}; fork reported {reported:?}, settled {settled:?}"
+        );
+
+        assert!(settled.input_tokens < parent_totals.input_tokens);
+        assert!(cost(&settled) < cost(&parent_totals));
+        assert_eq!(
+            settled.input_tokens,
+            reported.input_tokens - parent_totals.input_tokens
+        );
+        assert_eq!(
+            settled.output_tokens,
+            reported.output_tokens - parent_totals.output_tokens
+        );
+        let diff = cost(&reported) - cost(&parent_totals);
+        assert!(
+            (cost(&settled) - diff).abs() < 1e-12,
+            "settled cost {} != {diff}",
+            cost(&settled)
+        );
     })
     .catch_unwind()
     .await;

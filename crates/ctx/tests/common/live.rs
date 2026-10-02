@@ -50,7 +50,7 @@ pub(crate) const RECALL_PROMPT: &str = "What is the name of the file you created
     earlier in this session? Reply with just the file name.";
 
 /// Runs one adapter-built turn to completion and feeds its stream
-/// through a fresh parser.
+/// through the parser the engine builds for the spec.
 pub(crate) async fn run_turn(
     driver: &DockerDriver,
     id: &SandboxId,
@@ -62,7 +62,8 @@ pub(crate) async fn run_turn(
 
 /// Runs one adapter-built turn with extra env pairs on the exec, the
 /// seam the session manager uses to layer a profile's env map onto
-/// every turn, and feeds its stream through a fresh parser.
+/// every turn, and feeds its stream through the parser the engine
+/// builds for the spec.
 pub(crate) async fn run_turn_env(
     driver: &DockerDriver,
     id: &SandboxId,
@@ -79,7 +80,7 @@ pub(crate) async fn run_turn_env(
             .await
             .expect("the turn should finish within five minutes");
     assert_eq!(code, 0, "the engine should exit 0; stderr: {stderr}");
-    let mut parser = engine.parser();
+    let mut parser = engine.turn_parser(spec);
     let mut events = Vec::new();
     for line in stdout.lines() {
         events.extend(parser.feed_line(line));
