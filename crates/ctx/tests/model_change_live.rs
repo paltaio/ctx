@@ -144,7 +144,7 @@ async fn a_send_with_a_model_resumes_the_conversation_on_the_new_model() {
 }
 
 const CODEX_FIRST_MODEL: &str = "gpt-5.6-luna";
-const CODEX_SECOND_MODEL: &str = "gpt-5.4-mini";
+const CODEX_SECOND_MODEL: &str = "gpt-6-luna";
 
 const CODEX_CODEWORD: &str = "quartz-harbor-7";
 
