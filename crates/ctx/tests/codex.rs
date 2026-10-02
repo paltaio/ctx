@@ -3185,6 +3185,166 @@ fn a_config_warning_surfaces_its_summary_and_the_bubblewrap_one_is_dropped() {
 }
 
 #[test]
+fn a_runtime_warning_surfaces_its_message_as_a_warn_log() {
+    let mut parser = started_drive();
+    let events = parser.feed_line(
+        r#"{"method":"warning","params":{"threadId":"th-1","message":"Model metadata for `gpt-5.4-mini` not found. Defaulting to fallback metadata; this can degrade performance and cause issues."},"emittedAtMs":1790909618618}"#,
+    );
+    assert!(
+        matches!(&events[..], [Event::Log(l)]
+            if l.level == "warn"
+                && l.message == "Model metadata for `gpt-5.4-mini` not found. Defaulting to fallback metadata; this can degrade performance and cause issues."),
+        "the warning's message is the log text, got {events:?}"
+    );
+}
+
+#[test]
+fn reasoning_deltas_and_account_chatter_are_silent_beside_the_completed_item() {
+    let mut parser = started_drive();
+    for line in [
+        r#"{"method":"account/updated","params":{"authMode":"chatgpt","planType":"plus"},"emittedAtMs":1790908914988}"#,
+        r#"{"method":"item/started","params":{"item":{"type":"reasoning","id":"rs_0b64e94394fd2b4c016abf19fe4dd087d29546a9b519a0ad7a","summary":[],"content":[]},"threadId":"th-1","turnId":"tu-1","startedAtMs":1790908926335},"emittedAtMs":1790908926335}"#,
+        r#"{"method":"item/reasoning/summaryPartAdded","params":{"threadId":"th-1","turnId":"tu-1","itemId":"rs_0b64e94394fd2b4c016abf19fe4dd087d29546a9b519a0ad7a","summaryIndex":0},"emittedAtMs":1790908927049}"#,
+        r#"{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"th-1","turnId":"tu-1","itemId":"rs_0b64e94394fd2b4c016abf19fe4dd087d29546a9b519a0ad7a","delta":"**Planning patch application using workspace**","summaryIndex":0},"emittedAtMs":1790908927049}"#,
+        r#"{"method":"turn/diff/updated","params":{"threadId":"th-1","turnId":"tu-1","diff":"diff --git a/notes.txt b/notes.txt\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..8073164848008c4e29ff8fd80dd643e83bf3988c\n--- /dev/null\n+++ b/notes.txt\n@@ -0,0 +1 @@\n+alpha-1\n"},"emittedAtMs":1790908927464}"#,
+    ] {
+        assert_eq!(parser.feed_line(line), Vec::new(), "silent: {line}");
+    }
+
+    let reasoning = parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"reasoning","id":"rs_0b64e94394fd2b4c016abf19fe4dd087d29546a9b519a0ad7a","summary":["**Planning patch application using workspace**"],"content":[]},"threadId":"th-1","turnId":"tu-1","completedAtMs":1790908927155},"emittedAtMs":1790908927157}"#,
+    );
+    assert!(
+        matches!(&reasoning[..], [Event::AgentReasoning(r)]
+            if r.summary == "**Planning patch application using workspace**"),
+        "the completed item carries the delta's text, got {reasoning:?}"
+    );
+}
+
+#[test]
+fn command_output_deltas_stream_as_tool_output_between_start_and_finish() {
+    let mut parser = started_drive();
+    let early = parser.feed_line(
+        r#"{"method":"item/commandExecution/outputDelta","params":{"threadId":"th-1","turnId":"tu-1","itemId":"exec-unannounced","delta":"stray\n"},"emittedAtMs":1790909578000}"#,
+    );
+    assert_eq!(
+        early,
+        Vec::new(),
+        "a chunk for an unstarted call is dropped"
+    );
+
+    let mut events = parser.feed_line(
+        r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"exec-f2b583ec-e84a-41c8-99e1-05c5958b3c31","pluginId":null,"scriptPath":null,"command":"/bin/bash -lc 'ctx ask \"What is the second codeword?\" --block 5'","cwd":"/workspace","processId":"52281","source":"unifiedExecStartup","status":"inProgress","commandActions":[{"type":"unknown","command":"ctx ask \"What is the second codeword?\" --block 5"}],"aggregatedOutput":null,"exitCode":null,"durationMs":null},"threadId":"th-1","turnId":"tu-1","startedAtMs":1790909578878},"emittedAtMs":1790909578878}"#,
+    );
+    events.extend(parser.feed_line(
+        r#"{"method":"item/commandExecution/outputDelta","params":{"threadId":"th-1","turnId":"tu-1","itemId":"exec-f2b583ec-e84a-41c8-99e1-05c5958b3c31","delta":"detached: q2 (poll with ctx wait q2)\n"},"emittedAtMs":1790909583753}"#,
+    ));
+    events.extend(parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","id":"exec-f2b583ec-e84a-41c8-99e1-05c5958b3c31","pluginId":null,"scriptPath":null,"command":"/bin/bash -lc 'ctx ask \"What is the second codeword?\" --block 5'","cwd":"/workspace","processId":"52281","source":"unifiedExecStartup","status":"completed","commandActions":[{"type":"unknown","command":"ctx ask \"What is the second codeword?\" --block 5"}],"aggregatedOutput":"detached: q2 (poll with ctx wait q2)\n","exitCode":0,"durationMs":4874},"threadId":"th-1","turnId":"tu-1","completedAtMs":1790909583752},"emittedAtMs":1790909583757}"#,
+    ));
+    let [
+        Event::ToolStarted(start),
+        Event::ToolOutput(output),
+        Event::ToolFinished(finished),
+    ] = events.as_slice()
+    else {
+        panic!("started, output, finished in order, got {events:?}");
+    };
+    let call = "exec-f2b583ec-e84a-41c8-99e1-05c5958b3c31";
+    assert_eq!(
+        (start.call_id.as_str(), start.tool.as_str()),
+        (call, "bash")
+    );
+    assert_eq!(output.call_id, call);
+    assert_eq!(output.chunk, "detached: q2 (poll with ctx wait q2)\n");
+    assert_eq!(finished.call_id, call);
+    assert!(finished.ok);
+}
+
+#[test]
+fn an_mcp_tool_call_maps_to_paired_tool_events_named_by_server_and_tool() {
+    let mut parser = started_drive();
+    let started = parser.feed_line(
+        r#"{"method":"item/started","params":{"item":{"type":"mcpToolCall","id":"exec-61633d2a-8f82-4c91-a148-30124e0709a1","server":"docs","tool":"resolve-library-id","status":"inProgress","arguments":{"libraryName":"react","query":"react"},"appContext":null,"mcpAppUi":null,"pluginId":null,"readOnlyHint":true,"result":null,"error":null,"durationMs":null},"threadId":"th-1","turnId":"tu-1","startedAtMs":1790909539643},"emittedAtMs":1790909539643}"#,
+    );
+    let [Event::ToolStarted(start)] = started.as_slice() else {
+        panic!("the started item announces the call, got {started:?}");
+    };
+    assert_eq!(start.call_id, "exec-61633d2a-8f82-4c91-a148-30124e0709a1");
+    assert_eq!(start.tool, "mcp__docs__resolve-library-id");
+    assert_eq!(
+        start.args,
+        serde_json::json!({"libraryName": "react", "query": "react"})
+    );
+
+    let completed = parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":"exec-61633d2a-8f82-4c91-a148-30124e0709a1","server":"docs","tool":"resolve-library-id","status":"completed","arguments":{"libraryName":"react","query":"react"},"appContext":null,"mcpAppUi":null,"pluginId":null,"readOnlyHint":true,"result":{"content":[{"type":"text","text":"Available Libraries:\n\n- Title: React\n- Context7-compatible library ID: /reactjs/react.dev"}],"structuredContent":null,"_meta":null},"error":null,"durationMs":1887},"threadId":"th-1","turnId":"tu-1","completedAtMs":1790909541531},"emittedAtMs":1790909541532}"#,
+    );
+    let [Event::ToolFinished(finished)] = completed.as_slice() else {
+        panic!("the completed item closes the call alone, got {completed:?}");
+    };
+    assert_eq!(
+        finished.call_id,
+        "exec-61633d2a-8f82-4c91-a148-30124e0709a1"
+    );
+    assert!(finished.ok);
+    assert_eq!(finished.error, None);
+    assert_eq!(
+        finished.result.as_ref().unwrap()["content"][0]["text"],
+        "Available Libraries:\n\n- Title: React\n- Context7-compatible library ID: /reactjs/react.dev"
+    );
+}
+
+#[test]
+fn a_failed_mcp_tool_call_takes_its_error_from_the_result_text() {
+    let mut parser = started_drive();
+    let mut events = parser.feed_line(
+        r#"{"method":"item/started","params":{"item":{"type":"mcpToolCall","id":"exec-20901fbe-f084-41a7-be05-e0da1ff77179","server":"docs","tool":"resolve-library-id","status":"inProgress","arguments":{"libraryName":"react"},"appContext":null,"mcpAppUi":null,"pluginId":null,"readOnlyHint":true,"result":null,"error":null,"durationMs":null},"threadId":"th-1","turnId":"tu-1","startedAtMs":1790909534836},"emittedAtMs":1790909534839}"#,
+    );
+    events.extend(parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":"exec-20901fbe-f084-41a7-be05-e0da1ff77179","server":"docs","tool":"resolve-library-id","status":"failed","arguments":{"libraryName":"react"},"appContext":null,"mcpAppUi":null,"pluginId":null,"readOnlyHint":true,"result":{"content":[{"type":"text","text":"Input validation error: Invalid arguments for tool resolve-library-id: query: Invalid input: expected string, received undefined"}],"structuredContent":null,"_meta":null},"error":null,"durationMs":479},"threadId":"th-1","turnId":"tu-1","completedAtMs":1790909535316},"emittedAtMs":1790909535321}"#,
+    ));
+    let [Event::ToolStarted(_), Event::ToolFinished(finished)] = events.as_slice() else {
+        panic!("a failed call still pairs, got {events:?}");
+    };
+    assert!(!finished.ok);
+    assert_eq!(finished.result, None);
+    assert_eq!(
+        finished.error.as_deref(),
+        Some(
+            "Input validation error: Invalid arguments for tool resolve-library-id: query: Invalid input: expected string, received undefined"
+        )
+    );
+
+    let typed = parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":"call_mcp2","server":"docs","tool":"query-docs","status":"failed","arguments":{},"result":{"content":[{"type":"text","text":"partial page before the cut"}]},"error":{"message":"tool call timed out"}},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    assert!(
+        matches!(&typed[..], [Event::ToolStarted(_), Event::ToolFinished(f)]
+            if !f.ok && f.result.is_none() && f.error.as_deref() == Some("tool call timed out")),
+        "a typed error object wins over the result text, got {typed:?}"
+    );
+}
+
+#[test]
+fn a_failed_mcp_tool_call_without_error_text_keeps_its_result() {
+    let mut parser = started_drive();
+    let events = parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":"call_mcp3","server":"Kit","tool":"fetchPage","status":"failed","arguments":{},"result":{"content":[],"structuredContent":{"code":42}},"error":null},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    let [Event::ToolStarted(start), Event::ToolFinished(finished)] = events.as_slice() else {
+        panic!("a failed call still pairs, got {events:?}");
+    };
+    assert_eq!(start.tool, "mcp__kit__fetchpage", "the name lowercases");
+    assert!(!finished.ok);
+    assert_eq!(finished.error, None);
+    assert_eq!(
+        finished.result,
+        Some(serde_json::json!({"content": [], "structuredContent": {"code": 42}}))
+    );
+}
+
+#[test]
 fn an_image_view_item_maps_to_paired_tool_events_with_the_path() {
     let mut parser = started_drive();
     let mut events = parser.feed_line(

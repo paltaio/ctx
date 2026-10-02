@@ -48,7 +48,7 @@ use ctx_wire::kits::{McpServer, McpTransport, ResolvedKit};
 use ctx_wire::profiles::ProfileKind;
 use ctx_wire::wire::{
     AgentModelDiverged, AgentReasoning, AgentText, Event, Log, TaskPhase, TaskUpdate, TaskUsage,
-    ToolFinished, ToolStarted, error_chain,
+    ToolFinished, ToolOutput, ToolStarted, error_chain,
 };
 
 pub const ENGINE_ID: &str = "codex";
@@ -2518,33 +2518,47 @@ impl CodexAppServerParser {
                 vec![degraded(line)]
             }
             "account/rateLimits/updated" => self.on_rate_limits(params),
-            "configWarning" => {
-                let summary = params
-                    .and_then(|p| p.get("summary"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if summary.is_empty() {
-                    return vec![degraded(line)];
-                }
-                // The missing-bubblewrap complaint rides every startup;
-                // codex's own sandbox layer never engages under
-                // danger-full-access, so it carries nothing.
-                if summary.contains("bubblewrap") {
-                    return Vec::new();
-                }
-                vec![Event::Log(Log {
-                    level: "warn".to_owned(),
-                    message: summary.to_owned(),
-                })]
-            }
-            // Known chatter carrying nothing the session needs.
+            "configWarning" => warning_log(params, "summary", line),
+            "warning" => warning_log(params, "message", line),
+            "item/commandExecution/outputDelta" => self.on_output_delta(params),
+            // Known chatter carrying nothing the session needs. The
+            // reasoning-summary deltas stream text the completed item
+            // repeats whole.
             "thread/status/changed"
             | "thread/goal/updated"
             | "thread/goal/cleared"
             | "mcpServer/startupStatus/updated"
-            | "remoteControl/status/changed" => Vec::new(),
+            | "remoteControl/status/changed"
+            | "account/updated"
+            | "turn/diff/updated"
+            | "item/reasoning/summaryPartAdded"
+            | "item/reasoning/summaryTextDelta" => Vec::new(),
             _ => vec![degraded(line)],
         }
+    }
+
+    /// A running command's output chunk, streamed before the item
+    /// completes (an interrupted command never does). A chunk for a call
+    /// the stream has not started yet is dropped, so `tool.output` never
+    /// precedes its `tool.started`.
+    fn on_output_delta(&self, params: Option<&Map<String, Value>>) -> Vec<Event> {
+        let field = |key| {
+            params
+                .and_then(|p| p.get(key))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+        };
+        let (call_id, chunk) = (field("itemId"), field("delta"));
+        if call_id.is_empty()
+            || chunk.is_empty()
+            || !self.exec.tools_started.iter().any(|seen| seen == call_id)
+        {
+            return Vec::new();
+        }
+        vec![Event::ToolOutput(ToolOutput {
+            call_id: call_id.to_owned(),
+            chunk: chunk.to_owned(),
+        })]
     }
 
     /// An occupancy snapshot: the thread total is the conversation's
@@ -2684,12 +2698,65 @@ impl CodexAppServerParser {
             // The collaboration surface's tool item is app-server-only;
             // it never reaches the exec mapper.
             Some("collabAgentToolCall") => return self.on_collab_item(item, phase),
+            Some("mcpToolCall") => return self.on_mcp_item(item, phase),
             _ => {}
         }
         match exec_shaped_item(item) {
             Some(mapped) => self.exec.on_item(&mapped, line, phase),
             None => vec![degraded(line)],
         }
+    }
+
+    /// A kit MCP server's tool call, named `mcp__<server>__<tool>` in
+    /// lowercase. A failed call's `error` is often null with the
+    /// complaint in the result's text content, which then stands as the
+    /// error; a failure with no text anywhere keeps its result payload.
+    fn on_mcp_item(&mut self, item: &Map<String, Value>, phase: ItemPhase) -> Vec<Event> {
+        let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+        let server = item.get("server").and_then(Value::as_str).unwrap_or("");
+        let tool = item.get("tool").and_then(Value::as_str).unwrap_or("");
+        let args = item.get("arguments").cloned().unwrap_or(Value::Null);
+        let name = format!("mcp__{server}__{tool}").to_lowercase();
+        let mut events = self.exec.start_tool(id, &name, args);
+        if phase == ItemPhase::Started || id.is_empty() {
+            return events;
+        }
+        let result = item.get("result").filter(|r| !r.is_null());
+        let finished = if item.get("status").and_then(Value::as_str) == Some("completed") {
+            ToolFinished {
+                call_id: id.to_owned(),
+                ok: true,
+                result: result.cloned(),
+                error: None,
+            }
+        } else {
+            let error = item
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| {
+                    let text: Vec<&str> = result
+                        .and_then(|r| r.get("content"))
+                        .and_then(Value::as_array)?
+                        .iter()
+                        .filter_map(|block| block.get("text").and_then(Value::as_str))
+                        .collect();
+                    (!text.is_empty()).then(|| text.join("\n"))
+                });
+            ToolFinished {
+                call_id: id.to_owned(),
+                ok: false,
+                result: if error.is_some() {
+                    None
+                } else {
+                    result.cloned()
+                },
+                error,
+            }
+        };
+        events.push(Event::ToolFinished(finished));
+        events
     }
 
     /// The thread a frame belongs to, when it is not the watched one.
@@ -3237,6 +3304,28 @@ fn exec_shaped_item(item: &Map<String, Value>) -> Option<Map<String, Value>> {
         out.insert("text".to_owned(), json!(text));
     }
     Some(out)
+}
+
+/// A warning notification's text as a `warn` log; a frame without the
+/// text field degrades.
+fn warning_log(params: Option<&Map<String, Value>>, field: &str, line: &str) -> Vec<Event> {
+    let text = params
+        .and_then(|p| p.get(field))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if text.is_empty() {
+        return vec![degraded(line)];
+    }
+    // The missing-bubblewrap complaint rides every startup; codex's own
+    // sandbox layer never engages under danger-full-access, so it
+    // carries nothing.
+    if text.contains("bubblewrap") {
+        return Vec::new();
+    }
+    vec![Event::Log(Log {
+        level: "warn".to_owned(),
+        message: text.to_owned(),
+    })]
 }
 
 /// Joins an item's summary fragments - plain strings or `{text}`

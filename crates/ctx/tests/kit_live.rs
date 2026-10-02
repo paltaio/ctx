@@ -317,9 +317,9 @@ async fn a_claude_kit_turn_invokes_the_kit_skill() {
 /// The codex half: the kit server rides the authored `config.toml` as a
 /// native streamable-http `mcp_servers` entry, and the engine's MCP
 /// client reaches the auth-gated endpoint through the loopback proxy.
-/// The call is observed in the raw stream and the rollout; the
-/// normalized event stream has no MCP tool vocabulary, so the raw
-/// stream is the strongest observable.
+/// The turn runs on the app-server drive, which maps the raw
+/// `mcpToolCall` item to a `mcp__<server>__<tool>` call with an ok
+/// `tool.finished`.
 #[tokio::test]
 #[ignore = "requires the local docker daemon, codex credentials, CTX_LIVE_MCP_URL, and CTX_LIVE_MCP_AUTH"]
 async fn a_codex_kit_turn_calls_the_kit_mcp_tool_through_the_proxy() {
@@ -333,6 +333,28 @@ async fn a_codex_kit_turn_calls_the_kit_mcp_tool_through_the_proxy() {
         sids.push(sid.clone());
         let events = wait_completed(client, &sid).await;
         eprintln!("codex MCP result text: {:?}", result_text(&events));
+
+        let starts = tool_starts(&events);
+        let call = starts
+            .iter()
+            .find(|t| t.tool.starts_with(&format!("mcp__{SERVER}__")))
+            .unwrap_or_else(|| panic!("no mcp__{SERVER}__* call in the stream: {starts:#?}"));
+        let finish =
+            finish_of(&events, &call.call_id).expect("the MCP call closes with a tool.finished");
+        assert!(
+            finish.ok,
+            "the MCP call should succeed through the proxy: {finish:?}"
+        );
+        assert!(
+            finish.result.is_some(),
+            "the MCP tool.finished carries a result payload"
+        );
+        eprintln!(
+            "codex MCP call: {} args {} -> ok, result bytes {}",
+            call.tool,
+            call.args,
+            finish.result.as_ref().map_or(0, |r| r.to_string().len())
+        );
 
         let session_dir = rig.state.path().join("sessions").join(&sid);
         let config = fs::read_to_string(session_dir.join("engine/codex/config.toml")).unwrap();
