@@ -39,17 +39,17 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use ctx::carry::CarryFraming;
 use ctx::config::{Config, EngineConfig, SandboxConfig};
 use ctx::sandbox::{DockerDriver, SandboxDriver, SandboxId};
 use ctx::store::{FsStore, Store};
-use ctx::wire::{AgentCarry, Event};
+use ctx::wire::{AgentCarry, CarryDelivery, Event};
 use ctx::{Ctx, SessionSpec};
 use futures_util::FutureExt;
 
 #[path = "common/credentials.rs"]
 mod common_credentials;
 #[path = "common/events.rs"]
-#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_events;
 #[path = "common/exec.rs"]
 mod common_exec;
@@ -67,7 +67,7 @@ mod common_sandbox;
 #[path = "common/shim.rs"]
 #[expect(dead_code, reason = "this binary uses only the shim builder")]
 mod common_shim;
-use common_events::completions;
+use common_events::{assert_carry_follows_turn_started, completions};
 use common_image::TEST_TAG;
 use common_live::{LiveEngine, build_test_image, seed_engine, seed_state, wait_until};
 
@@ -129,6 +129,81 @@ fn carries(events: &[Event]) -> Vec<AgentCarry> {
             _ => None,
         })
         .collect()
+}
+
+/// The persisted log, each event beside its seq.
+fn seq_log(store: &FsStore, sid: &str) -> Vec<(u64, Event)> {
+    store
+        .events_after(sid, 0)
+        .unwrap()
+        .iter()
+        .map(|f| (f.seq, Event::decode(&f.r#type, &f.data).unwrap()))
+        .collect()
+}
+
+/// The root agent's stored mark for an engine: the log seq where that
+/// engine last ran for it.
+fn root_engine_mark(store: &FsStore, sid: &str, engine: &str) -> u64 {
+    let meta = store.read_meta(sid).unwrap();
+    *meta.agents["a1"]
+        .engine_marks
+        .get(engine)
+        .expect("the agent table holds the engine's mark")
+}
+
+/// Checks the nth `agent.carry` record: its framing and lower bound,
+/// a read range that ends before its turn started, prompt delivery
+/// with no fork prefix, and a seq after its turn's `turn.started` and
+/// ahead of that turn's first agent text.
+fn assert_carry_delivered(log: &[(u64, Event)], nth: usize, framing: CarryFraming, after: u64) {
+    let (seq, carry) = log
+        .iter()
+        .filter_map(|(seq, e)| match e {
+            Event::AgentCarry(c) => Some((*seq, c)),
+            _ => None,
+        })
+        .nth(nth)
+        .expect("the log holds the carry record");
+    if framing == CarryFraming::Bridge {
+        assert!(after > 0, "a bridge starts past a stored mark: {carry:?}");
+    }
+    assert_eq!(
+        (carry.framing, carry.after),
+        (Some(framing), Some(after)),
+        "carry {nth} framing and lower bound: {carry:?}"
+    );
+    assert_eq!(
+        (carry.delivery, carry.fork_prefix),
+        (Some(CarryDelivery::Prompt), false),
+        "carry {nth} rides the prompt with no fork prefix: {carry:?}"
+    );
+    let is_turn_start =
+        |e: &Event| matches!(e, Event::TurnStarted(t) if t.agent_id == carry.agent_id);
+    let started = log
+        .iter()
+        .filter(|(s, e)| *s < seq && is_turn_start(e))
+        .map(|(s, _)| *s)
+        .max()
+        .expect("the carrying turn started before its record");
+    let through = carry
+        .through
+        .expect("the carry names the last frame it read");
+    assert!(
+        after <= through && through < started,
+        "carry {nth} read through {through}, after {after}, ahead of its turn.started at {started}"
+    );
+    let first_text = log
+        .iter()
+        .find(|(s, e)| *s > seq && matches!(e, Event::AgentText(t) if t.agent_id == carry.agent_id))
+        .map(|(s, _)| *s);
+    let next_started = log
+        .iter()
+        .find(|(s, e)| *s > seq && is_turn_start(e))
+        .map(|(s, _)| *s);
+    assert!(
+        first_text.is_some_and(|text| next_started.is_none_or(|next| text < next)),
+        "carry {nth} at {seq} precedes its turn's first agent text: text {first_text:?}, next turn {next_started:?}"
+    );
 }
 
 /// The engines of the `agent.engine` rebind events, in order.
@@ -576,6 +651,8 @@ async fn a_claude_root_switches_into_opencode_and_back_with_a_configured_window(
             "the replay charges within its budget: {:?}",
             replay[0]
         );
+        assert_carry_delivered(&seq_log(&reads, &sid), 0, CarryFraming::Replay, 0);
+        let claude_mark = root_engine_mark(&reads, &sid, "claude");
         let answer = last_result_text(&events);
         assert!(
             answer.contains(CODEWORD),
@@ -603,6 +680,8 @@ async fn a_claude_root_switches_into_opencode_and_back_with_a_configured_window(
             !transcript.contains(REPLAY_BEGIN),
             "the resumed claude session never received a full replay"
         );
+        assert_carry_delivered(&seq_log(&reads, &sid), 1, CarryFraming::Bridge, claude_mark);
+        let opencode_mark = root_engine_mark(&reads, &sid, "opencode");
         eprintln!("switch-back ok: claude session {claude_id} resumed with a bridge");
 
         // The second switch resumes the stored opencode session with a
@@ -625,6 +704,13 @@ async fn a_claude_root_switches_into_opencode_and_back_with_a_configured_window(
             (OPENCODE_WINDOW, false),
             "the bridge is sized at the configured window too: {bridge:?}"
         );
+        assert_carry_delivered(
+            &seq_log(&reads, &sid),
+            2,
+            CarryFraming::Bridge,
+            opencode_mark,
+        );
+        assert_carry_follows_turn_started(&events);
         let answer = last_result_text(&events);
         assert!(
             answer.contains(CODEWORD),
@@ -725,6 +811,8 @@ async fn a_claude_root_switches_into_grok_and_back_at_the_catalog_window() {
             "the replay charges within its budget: {:?}",
             replay[0]
         );
+        assert_carry_delivered(&seq_log(&reads, &sid), 0, CarryFraming::Replay, 0);
+        let claude_mark = root_engine_mark(&reads, &sid, "claude");
         let answer = last_result_text(&events);
         assert!(
             answer.contains(CODEWORD),
@@ -752,6 +840,8 @@ async fn a_claude_root_switches_into_grok_and_back_at_the_catalog_window() {
             !transcript.contains(REPLAY_BEGIN),
             "the resumed claude session never received a full replay"
         );
+        assert_carry_delivered(&seq_log(&reads, &sid), 1, CarryFraming::Bridge, claude_mark);
+        let grok_mark = root_engine_mark(&reads, &sid, "grok");
         eprintln!("switch-back ok: claude session {claude_id} resumed with a bridge");
 
         // The second switch resumes the stored grok session with a
@@ -774,6 +864,8 @@ async fn a_claude_root_switches_into_grok_and_back_at_the_catalog_window() {
             (GROK_WINDOW, false),
             "the bridge is sized at the catalog window too: {bridge:?}"
         );
+        assert_carry_delivered(&seq_log(&reads, &sid), 2, CarryFraming::Bridge, grok_mark);
+        assert_carry_follows_turn_started(&events);
         let answer = last_result_text(&events);
         assert!(
             answer.contains(CODEWORD),
