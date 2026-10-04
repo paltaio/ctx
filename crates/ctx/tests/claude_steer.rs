@@ -79,7 +79,11 @@ async fn under_the_claude_advert_main_queues_and_native_is_unsupported() {
     .await;
 
     // native: null - steering the open native node has no path.
-    let err = rig.manager.steer(&sid, Some("a2"), "hi").await.unwrap_err();
+    let err = rig
+        .manager
+        .steer(&sid, Some("a2"), "hi", false)
+        .await
+        .unwrap_err();
     assert!(
         matches!(err, SessionError::SteerUnsupported { .. }),
         "got {err:?}"
@@ -92,9 +96,10 @@ async fn under_the_claude_advert_main_queues_and_native_is_unsupported() {
     wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
     let delivery = rig
         .manager
-        .steer(&sid, None, "pick it back up")
+        .steer(&sid, None, "pick it back up", false)
         .await
-        .unwrap();
+        .unwrap()
+        .delivery;
     assert_eq!(delivery, Delivery::Queued);
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
 

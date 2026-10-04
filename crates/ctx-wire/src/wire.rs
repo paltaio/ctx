@@ -101,8 +101,8 @@ pub use response::{
     FsEntryKind, FsListOk, FsReadOk, HelloOk, ImageFetchOk, ImageReport, ImageStatusOk,
     KeyCreateOk, KeyInfo, KeyListOk, KeySummary, KitListOk, KitRow, KitSurface, Lineage,
     McpSurface, ModelSummary, ProfileAuth, ProfileAuthState, ProfileEnvOk, ProfileListOk,
-    ProfileSummary, SessionAttachOk, SessionCreateOk, SessionForkOk, SessionListOk, SessionSteerOk,
-    SessionSummary, SkillSurface, SteerCapability,
+    ProfileSummary, SessionAttachOk, SessionCreateOk, SessionForkOk, SessionListOk, SessionSendOk,
+    SessionSteerOk, SessionSummary, SkillSurface, SteerCapability,
 };
 
 /// The protocol version carried in every frame's `v` field.

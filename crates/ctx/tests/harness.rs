@@ -25,12 +25,10 @@ mod common_fake;
 #[path = "common/helper.rs"]
 mod common_helper;
 use common_fake::{
-    BLOCK_UNIT, EXIT_OK, Rig, ScriptEngine, create_spec, decode, final_line, input_seq, lines,
-    listing, long_turn, root_turns, seq_log, sleep_line, spawn_spec, text_line, wait_state,
-    wait_until,
+    BLOCK_UNIT, EXIT_FAILED, EXIT_OK, Rig, ScriptEngine, create_spec, decode, final_line,
+    input_seq, lines, listing, long_turn, root_turns, seq_log, sleep_line, spawn_spec, text_line,
+    wait_state, wait_until,
 };
-
-const EXIT_FAILED: &str = r#"{"exit":"failed"}"#;
 
 fn rig(scripts: &[String]) -> Rig {
     common_fake::rig_with(
@@ -1365,7 +1363,7 @@ async fn harness_send_cannot_reopen_a_finished_session() {
 
     // The wire path still recovers it.
     rig.manager
-        .send(&sid, None, "recover", None, None, None, true)
+        .send(&sid, None, "recover", None, None, None, true, false)
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| {
@@ -2532,7 +2530,7 @@ async fn a_joined_notice_leaves_a_tombstone_the_next_draining_turn_lists() {
     // The reopen's turn lists the tombstone's seq and delivers no text
     // for it.
     rig.manager
-        .send(&sid, None, "next", None, None, None, true)
+        .send(&sid, None, "next", None, None, None, true, false)
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| {

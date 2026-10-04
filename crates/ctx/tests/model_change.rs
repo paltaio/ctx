@@ -80,6 +80,7 @@ async fn a_send_with_a_model_rebinds_it_and_rescales_the_idle_ladder() {
             None,
             None,
             true,
+            false,
         )
         .await
         .unwrap();
@@ -134,7 +135,7 @@ async fn a_send_without_a_model_leaves_the_model_and_ladder_untouched() {
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
     rig.manager
-        .send(&sid, None, "keep going", None, None, None, true)
+        .send(&sid, None, "keep going", None, None, None, true, false)
         .await
         .unwrap();
     let events = wait_until(&rig.store, &sid, |events| {
@@ -203,6 +204,7 @@ async fn a_model_send_during_a_running_turn_defers_the_rescale_to_the_boundary()
             Some("fake-2"),
             None,
             None,
+            false,
             false,
         )
         .await
@@ -301,7 +303,16 @@ async fn an_effort_only_send_rebinds_it_against_the_unchanged_model() {
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
     rig.manager
-        .send(&sid, None, "think hard", None, Some("high"), None, true)
+        .send(
+            &sid,
+            None,
+            "think hard",
+            None,
+            Some("high"),
+            None,
+            true,
+            false,
+        )
         .await
         .unwrap();
     let events = wait_until(&rig.store, &sid, |events| {
@@ -364,6 +375,7 @@ async fn an_idle_rebind_persists_in_the_agent_meta_without_a_turn() {
             Some("high"),
             None,
             true,
+            false,
         )
         .await
         .unwrap();
@@ -407,6 +419,7 @@ async fn a_send_with_model_and_effort_emits_one_agent_model_event() {
             Some("high"),
             None,
             true,
+            false,
         )
         .await
         .unwrap();
@@ -454,7 +467,16 @@ async fn an_effort_send_during_a_running_turn_lands_at_the_boundary() {
     .await;
 
     rig.manager
-        .send(&sid, None, "push harder", None, Some("high"), None, false)
+        .send(
+            &sid,
+            None,
+            "push harder",
+            None,
+            Some("high"),
+            None,
+            false,
+            false,
+        )
         .await
         .unwrap();
 

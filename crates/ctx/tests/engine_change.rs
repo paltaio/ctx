@@ -36,7 +36,7 @@ mod common_fake;
 mod common_helper;
 use common_events::completions;
 use common_fake::{
-    ALPHA_WINDOW, BETA_WINDOW, BLOCK_UNIT, EXIT_OK, ScriptEngine, final_line,
+    ALPHA_WINDOW, BETA_WINDOW, BLOCK_UNIT, EXIT_FAILED, EXIT_OK, ScriptEngine, final_line,
     holding_two_engine_rig, input_seq, lines, listing, long_turn, occupancy_line, rate_limit_line,
     root_turns, seq_log, session_line, sleep_line, text_line, two_engine_rig, two_engine_spec,
     unix_now, usage_line, wait_state, wait_until,
@@ -89,8 +89,6 @@ fn stored_meta(pending: Option<(&str, &str)>) -> SessionMeta {
         kit: None,
     }
 }
-
-const EXIT_FAILED: &str = r#"{"exit":"failed"}"#;
 
 /// The bridge carry's opening marker.
 const BRIDGE: &str = "=== begin interim context ===";
@@ -160,6 +158,7 @@ async fn an_engine_send_rebinds_an_idle_agent_onto_a_fresh_native_session() {
             None,
             Some("beta"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -249,6 +248,7 @@ async fn a_rebind_during_a_running_turn_defers_to_the_boundary() {
             Some("fake-2"),
             None,
             Some("beta"),
+            false,
             false,
         )
         .await
@@ -371,12 +371,22 @@ async fn switching_back_resumes_the_stored_native_session() {
             None,
             Some("beta"),
             true,
+            false,
         )
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
     rig.manager
-        .send(&sid, None, "back to alpha", None, None, Some("alpha"), true)
+        .send(
+            &sid,
+            None,
+            "back to alpha",
+            None,
+            None,
+            Some("alpha"),
+            true,
+            false,
+        )
         .await
         .unwrap();
     let events = wait_until(&rig.store, &sid, |events| completions(events) == 3).await;
@@ -456,6 +466,7 @@ async fn an_engine_naming_the_current_engine_is_plain_model_handling() {
             None,
             Some("alpha"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -507,7 +518,16 @@ async fn an_invalid_engine_rebind_fails_the_send() {
 
     let err = rig
         .manager
-        .send(&sid, None, "go", Some("fake-1"), None, Some("ghost"), true)
+        .send(
+            &sid,
+            None,
+            "go",
+            Some("fake-1"),
+            None,
+            Some("ghost"),
+            true,
+            false,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -516,7 +536,16 @@ async fn an_invalid_engine_rebind_fails_the_send() {
     );
     let err = rig
         .manager
-        .send(&sid, None, "go", Some("fake-2"), None, Some("beta"), true)
+        .send(
+            &sid,
+            None,
+            "go",
+            Some("fake-2"),
+            None,
+            Some("beta"),
+            true,
+            false,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -533,7 +562,7 @@ async fn an_invalid_engine_rebind_fails_the_send() {
     wait_state(&rig.store, &sid2, SessionState::Completed).await;
     let err = rig
         .manager
-        .send(&sid2, None, "go", None, None, Some("beta"), true)
+        .send(&sid2, None, "go", None, None, Some("beta"), true, false)
         .await
         .unwrap_err();
     assert!(
@@ -620,6 +649,7 @@ async fn a_rebind_expires_detached_questions_and_denies_detached_approvals() {
             Some("fake-2"),
             None,
             Some("beta"),
+            false,
             false,
         )
         .await
@@ -721,6 +751,7 @@ async fn answers_after_the_switch_expiry_are_stale_and_run_nothing() {
             None,
             Some("beta"),
             false,
+            false,
         )
         .await
         .unwrap();
@@ -803,6 +834,7 @@ async fn a_notice_driven_turns_input_rides_a_later_switch_replay() {
             None,
             Some("beta"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -889,6 +921,7 @@ async fn a_pending_detached_callback_survives_the_switch() {
             None,
             Some("beta"),
             false,
+            false,
         )
         .await
         .unwrap();
@@ -938,6 +971,7 @@ async fn a_switch_resets_the_engine_opaque_effort() {
             None,
             Some("beta"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -989,6 +1023,7 @@ async fn a_switch_carrying_an_effort_binds_it_on_the_new_engine() {
             Some("max"),
             Some("beta"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -1053,6 +1088,7 @@ async fn turns_used_carries_across_the_switch_so_the_cap_still_binds() {
             None,
             Some("beta"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -1064,7 +1100,7 @@ async fn turns_used_carries_across_the_switch_so_the_cap_still_binds() {
     );
 
     rig.manager
-        .send(&sid, None, "past the cap", None, None, None, true)
+        .send(&sid, None, "past the cap", None, None, None, true, false)
         .await
         .unwrap();
     let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
@@ -1118,6 +1154,7 @@ async fn spent_usd_carries_across_the_switch_so_the_budget_cap_still_binds() {
             None,
             Some("beta"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -1129,7 +1166,7 @@ async fn spent_usd_carries_across_the_switch_so_the_budget_cap_still_binds() {
     );
 
     rig.manager
-        .send(&sid, None, "past the cap", None, None, None, true)
+        .send(&sid, None, "past the cap", None, None, None, true, false)
         .await
         .unwrap();
     let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
@@ -1174,6 +1211,7 @@ async fn a_multi_message_run_accepts_one_rebind_and_drains_into_one_turn() {
             None,
             Some("beta"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -1278,6 +1316,7 @@ async fn a_model_send_behind_a_queued_switch_binds_against_the_tail() {
             None,
             Some("beta"),
             false,
+            false,
         )
         .await
         .unwrap();
@@ -1289,6 +1328,7 @@ async fn a_model_send_behind_a_queued_switch_binds_against_the_tail() {
             Some("fake-3"),
             None,
             None,
+            false,
             false,
         )
         .await
@@ -1365,6 +1405,7 @@ async fn an_effort_send_behind_a_queued_switch_keeps_the_tail_model() {
             None,
             Some("beta"),
             false,
+            false,
         )
         .await
         .unwrap();
@@ -1376,6 +1417,7 @@ async fn an_effort_send_behind_a_queued_switch_keeps_the_tail_model() {
             None,
             Some("high"),
             None,
+            false,
             false,
         )
         .await
@@ -1419,6 +1461,7 @@ async fn a_send_naming_the_tail_engine_is_not_a_second_switch() {
             None,
             Some("beta"),
             false,
+            false,
         )
         .await
         .unwrap();
@@ -1432,6 +1475,7 @@ async fn a_send_naming_the_tail_engine_is_not_a_second_switch() {
             Some("fake-3"),
             None,
             Some("beta"),
+            false,
             false,
         )
         .await
@@ -1495,11 +1539,21 @@ async fn a_model_less_switch_back_carries_the_agents_current_model() {
             None,
             Some("beta"),
             false,
+            false,
         )
         .await
         .unwrap();
     rig.manager
-        .send(&sid, None, "no, stay", None, None, Some("alpha"), false)
+        .send(
+            &sid,
+            None,
+            "no, stay",
+            None,
+            None,
+            Some("alpha"),
+            false,
+            false,
+        )
         .await
         .unwrap();
 
@@ -1553,7 +1607,7 @@ async fn a_stored_pending_rebind_migrates_to_a_binding_entry_at_adoption() {
 
     rig.manager.adopt_session("s-reb").await.unwrap();
     rig.manager
-        .send("s-reb", None, "carry on", None, None, None, true)
+        .send("s-reb", None, "carry on", None, None, None, true, false)
         .await
         .unwrap();
     let events = wait_until(&rig.store, "s-reb", |events| completions(events) == 1).await;
@@ -1599,7 +1653,7 @@ async fn adoption_restores_the_stored_agent_effort() {
 
     rig.manager.adopt_session("s-eff").await.unwrap();
     rig.manager
-        .send("s-eff", None, "carry on", None, None, None, true)
+        .send("s-eff", None, "carry on", None, None, None, true, false)
         .await
         .unwrap();
     wait_until(&rig.store, "s-eff", |_| !alpha.specs().is_empty()).await;
@@ -1663,7 +1717,7 @@ async fn queued_bindings_to_an_unregistered_engine_are_dropped_at_adoption() {
     );
 
     rig.manager
-        .send("s-ghost", None, "carry on", None, None, None, true)
+        .send("s-ghost", None, "carry on", None, None, None, true, false)
         .await
         .unwrap();
     wait_until(&rig.store, "s-ghost", |_| !alpha.specs().is_empty()).await;
@@ -1725,6 +1779,7 @@ async fn an_applied_rebind_escapes_a_scheduled_rate_limit_wait() {
             Some("fake-2"),
             None,
             Some("beta"),
+            false,
             false,
         )
         .await
@@ -1808,6 +1863,7 @@ async fn a_cancelled_turns_straggler_drops_after_a_reopen_rebinds_the_engine() {
             None,
             Some("beta"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -1905,6 +1961,7 @@ async fn differently_bound_sends_queued_behind_a_turn_run_in_order() {
             None,
             Some("beta"),
             false,
+            false,
         )
         .await
         .unwrap();
@@ -1918,6 +1975,7 @@ async fn differently_bound_sends_queued_behind_a_turn_run_in_order() {
             Some("fake-3"),
             None,
             Some("alpha"),
+            false,
             false,
         )
         .await
@@ -2031,11 +2089,20 @@ async fn sends_batch_by_binding_and_unbound_sends_ride_their_batch() {
     // [u0, a0(beta)]: an unbound entry ahead of a bound one rides its
     // batch.
     rig.manager
-        .send(&sid, None, "u0", None, None, None, false)
+        .send(&sid, None, "u0", None, None, None, false, false)
         .await
         .unwrap();
     rig.manager
-        .send(&sid, None, "a0", Some("fake-2"), None, Some("beta"), false)
+        .send(
+            &sid,
+            None,
+            "a0",
+            Some("fake-2"),
+            None,
+            Some("beta"),
+            false,
+            false,
+        )
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| {
@@ -2053,7 +2120,7 @@ async fn sends_batch_by_binding_and_unbound_sends_ride_their_batch() {
         ("c", Some("fake-1"), Some("alpha")),
     ] {
         rig.manager
-            .send(&sid, None, text, model, None, engine, false)
+            .send(&sid, None, text, model, None, engine, false, false)
             .await
             .unwrap();
     }
@@ -2117,7 +2184,16 @@ async fn a_binding_only_request_applies_at_once_on_an_idle_live_agent() {
     // An empty text is no input: the send is an empty batch carrying a
     // binding, which applies before the reply.
     rig.manager
-        .send(&sid, None, "", Some("fake-2"), Some("high"), None, false)
+        .send(
+            &sid,
+            None,
+            "",
+            Some("fake-2"),
+            Some("high"),
+            None,
+            false,
+            false,
+        )
         .await
         .unwrap();
     let after = seq_log(&rig.store, &sid);
@@ -2155,7 +2231,7 @@ async fn a_binding_only_request_on_a_busy_agent_binds_the_unbound_entries_of_its
     .await;
 
     rig.manager
-        .send(&sid, None, "u", None, None, None, false)
+        .send(&sid, None, "u", None, None, None, false, false)
         .await
         .unwrap();
     rig.manager
@@ -2166,6 +2242,7 @@ async fn a_binding_only_request_on_a_busy_agent_binds_the_unbound_entries_of_its
             Some("fake-2"),
             None,
             Some("beta"),
+            false,
             false,
         )
         .await
@@ -2233,7 +2310,16 @@ async fn a_completed_root_keeps_a_binding_entry_until_a_binding_only_request_app
     .await;
 
     rig.manager
-        .run(&sid, None, Vec::new(), Some("fake-2"), None, None, false)
+        .run(
+            &sid,
+            None,
+            Vec::new(),
+            Some("fake-2"),
+            None,
+            None,
+            false,
+            false,
+        )
         .await
         .unwrap();
     // A binding entry is not outstanding work: the root completes and
@@ -2248,7 +2334,16 @@ async fn a_completed_root_keeps_a_binding_entry_until_a_binding_only_request_app
     // applies at accept: the kept entry first, then its own, resolved
     // against the kept entry as the tail.
     rig.manager
-        .run(&sid, None, Vec::new(), None, Some("high"), None, true)
+        .run(
+            &sid,
+            None,
+            Vec::new(),
+            None,
+            Some("high"),
+            None,
+            true,
+            false,
+        )
         .await
         .unwrap();
     let events = common_fake::decode(&rig.store.events_after(&sid, 0).unwrap());
@@ -2310,6 +2405,7 @@ async fn a_nudge_turn_runs_on_the_current_binding_and_drains_nothing() {
             Some("fake-2"),
             None,
             Some("beta"),
+            false,
             false,
         )
         .await

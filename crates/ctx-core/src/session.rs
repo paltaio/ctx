@@ -39,7 +39,7 @@ use ctx_wire::wire::{
     AgentDefinition, AgentSource, AgentStarted, ApprovalTimeout, ContextBudgetPolicy, Delivery,
     ErrorCode, Event, EventFrame, ForkInitiator, ForkMechanism, ForkWorkspace, KitSurface, Lineage,
     Log, Policies, QuestionSpec, SessionCreate, SessionForked, SessionKit, SessionLineage,
-    SessionState, SessionStateChange, SteerCapability, ToolSpec, error_chain,
+    SessionState, SessionStateChange, SessionSteerOk, SteerCapability, ToolSpec, error_chain,
 };
 
 mod locks;
@@ -1496,7 +1496,9 @@ impl SessionManager {
         }
         registry.quiesce(sid).await?;
         self.adopt_session(sid).await?;
-        self.send(sid, None, text, None, None, None, false).await
+        self.send(sid, None, text, None, None, None, false, false)
+            .await
+            .map(|_| ())
     }
 
     /// Drops a session's task handle: the task winds down and later
@@ -1573,7 +1575,16 @@ impl SessionManager {
     /// resets effort otherwise. With `reopen`, a send to the root agent
     /// reopens a completed or failed session; reopening belongs to wire
     /// callers, so harness sends pass false and are refused on a
-    /// finished root agent.
+    /// finished root agent. With `restart`, once the message is queued
+    /// the agent's running turn or pending rate-limit retry is
+    /// interrupted as by [`Self::interrupt`] naming it, and the queue
+    /// drains once the turn settles; the message keeps its place behind
+    /// anything already queued. Returns whether the send issued the
+    /// cancel to a running turn whose cancel was not already requested,
+    /// or cancelled a pending retry; always false without `restart`.
+    /// How the turn settled is on the log: a `turn.interrupted`, or the
+    /// turn's normal end when its end report was already in flight, so
+    /// a turn that completed stays completed.
     ///
     /// # Errors
     ///
@@ -1595,7 +1606,8 @@ impl SessionManager {
         effort: Option<&str>,
         engine: Option<&str>,
         reopen: bool,
-    ) -> Result<(), SessionError> {
+        restart: bool,
+    ) -> Result<bool, SessionError> {
         tracing::debug!(
             sid,
             ?agent,
@@ -1603,6 +1615,7 @@ impl SessionManager {
             ?effort,
             ?engine,
             reopen,
+            restart,
             "user message queued"
         );
         self.command(sid, |reply| Cmd::Send {
@@ -1612,6 +1625,7 @@ impl SessionManager {
             effort: effort.map(str::to_owned),
             engine: engine.map(str::to_owned),
             reopen,
+            restart,
             reply,
         })
         .await
@@ -1623,8 +1637,10 @@ impl SessionManager {
     /// immediately when it is idle. An empty batch runs input already
     /// queued and is a no-op when there is none; carrying a binding, it
     /// queues a binding entry that applies when it reaches a drain, at
-    /// once on an agent with nothing to run. Binding, revival, and
-    /// `reopen` semantics match [`Self::send`].
+    /// once on an agent with nothing to run. Binding, revival, `reopen`,
+    /// and `restart` semantics match [`Self::send`]; an empty batch with
+    /// `restart` interrupts and then drains whatever is queued. The
+    /// return value reads as on [`Self::send`].
     ///
     /// # Errors
     ///
@@ -1644,7 +1660,8 @@ impl SessionManager {
         effort: Option<&str>,
         engine: Option<&str>,
         reopen: bool,
-    ) -> Result<(), SessionError> {
+        restart: bool,
+    ) -> Result<bool, SessionError> {
         tracing::debug!(
             sid,
             ?agent,
@@ -1653,6 +1670,7 @@ impl SessionManager {
             ?effort,
             ?engine,
             reopen,
+            restart,
             "user batch queued"
         );
         self.command(sid, |reply| Cmd::Send {
@@ -1662,6 +1680,7 @@ impl SessionManager {
             effort: effort.map(str::to_owned),
             engine: engine.map(str::to_owned),
             reopen,
+            restart,
             reply,
         })
         .await
@@ -1672,7 +1691,11 @@ impl SessionManager {
     /// into a running turn the target's engine can steer mid-flight,
     /// else `queued` on the target's ordinary send queue for its next
     /// turn boundary. Steer carries none of send's riders: no rebinds,
-    /// no reopen, no revival.
+    /// no reopen, no revival. With `restart`, a steer queued on an agent
+    /// with a running turn or a pending rate-limit retry interrupts it
+    /// as [`Self::send`] does, and the answer's `interrupted` reads as
+    /// the return value of [`Self::send`]; it is `None` without
+    /// `restart`.
     ///
     /// # Errors
     ///
@@ -1685,11 +1708,13 @@ impl SessionManager {
         sid: &str,
         agent: Option<&str>,
         text: &str,
-    ) -> Result<Delivery, SessionError> {
-        tracing::debug!(sid, ?agent, "steer requested");
+        restart: bool,
+    ) -> Result<SessionSteerOk, SessionError> {
+        tracing::debug!(sid, ?agent, restart, "steer requested");
         self.command(sid, |reply| Cmd::Steer {
             agent: agent.map(str::to_owned),
             text: text.to_owned(),
+            restart,
             reply,
         })
         .await

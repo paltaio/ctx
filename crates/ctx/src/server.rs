@@ -35,17 +35,17 @@ use crate::session::SessionError;
 use crate::store::{Store, StoreError};
 use crate::wire::{
     AccountAssign, AccountEntry, AccountIdentity, AccountListOk, AccountLogin, AccountLoginOk,
-    BridgeAnswer, BridgeData, BridgeResult, Delivery, EngineBinaryStatus, EngineLogin,
-    EngineLoginOk, EngineLogout, EngineModels, EngineModelsOk, EngineStatus, EngineStatusOk,
-    EngineUsage, EngineUsageOk, ErrorCode, Event, EventFrame, FetchedBinary, Frame, FrameCodec,
-    FrameReader, FrameWriter, FramingError, FsEntry, FsEntryKind, FsList, FsListOk, FsRead,
-    FsReadOk, Hello, HelloOk, ImageFetch, ImageFetchOk, ImageReport, ImageStatusOk, KeyCreate,
-    KeyCreateOk, KeyInfo, KeyListOk, KeySummary, KitListOk, KitRow, KitSurface, Lineage,
-    LoginCancel, LoginDone, LoginInput, LoginPrompt, ModelSummary, PROTO_VERSION, ProfileAuth,
-    ProfileAuthState, ProfileCreate, ProfileEnv, ProfileEnvOk, ProfileListOk, ProfileSetEnv,
-    ProfileSummary, RateLimitAction, RateLimitPolicy, ReqFrame, Request, ResFrame, SessionAttach,
-    SessionAttachOk, SessionBroken, SessionCreate, SessionCreateOk, SessionFork, SessionForkOk,
-    SessionListOk, SessionRun, SessionSend, SessionSetProfile, SessionState, SessionSteer,
+    BridgeAnswer, BridgeData, BridgeResult, EngineBinaryStatus, EngineLogin, EngineLoginOk,
+    EngineLogout, EngineModels, EngineModelsOk, EngineStatus, EngineStatusOk, EngineUsage,
+    EngineUsageOk, ErrorCode, Event, EventFrame, FetchedBinary, Frame, FrameCodec, FrameReader,
+    FrameWriter, FramingError, FsEntry, FsEntryKind, FsList, FsListOk, FsRead, FsReadOk, Hello,
+    HelloOk, ImageFetch, ImageFetchOk, ImageReport, ImageStatusOk, KeyCreate, KeyCreateOk, KeyInfo,
+    KeyListOk, KeySummary, KitListOk, KitRow, KitSurface, Lineage, LoginCancel, LoginDone,
+    LoginInput, LoginPrompt, ModelSummary, PROTO_VERSION, ProfileAuth, ProfileAuthState,
+    ProfileCreate, ProfileEnv, ProfileEnvOk, ProfileListOk, ProfileSetEnv, ProfileSummary,
+    RateLimitAction, RateLimitPolicy, ReqFrame, Request, ResFrame, SessionAttach, SessionAttachOk,
+    SessionBroken, SessionCreate, SessionCreateOk, SessionFork, SessionForkOk, SessionListOk,
+    SessionRun, SessionSend, SessionSendOk, SessionSetProfile, SessionState, SessionSteer,
     SessionSteerOk, SessionSummary, SteerCapability, ToolResult, ToolSpec, error_chain,
 };
 
@@ -1052,15 +1052,18 @@ impl Server {
     ) -> ResFrame {
         match request {
             Request::SessionSend(send) => match send_routed(core, &send).await {
-                Ok(()) => ResFrame::ok_empty(id),
+                Ok(interrupted) => send_res(id, send.restart, interrupted),
                 Err(e) => ctx_res(id, &e),
             },
-            Request::SessionRun(run) => match run_routed(core, run).await {
-                Ok(()) => ResFrame::ok_empty(id),
-                Err(e) => ctx_res(id, &e),
-            },
+            Request::SessionRun(run) => {
+                let restart = run.restart;
+                match run_routed(core, run).await {
+                    Ok(interrupted) => send_res(id, restart, interrupted),
+                    Err(e) => ctx_res(id, &e),
+                }
+            }
             Request::SessionSteer(steer) => match steer_routed(core, &steer).await {
-                Ok(delivery) => ok_res(id, &SessionSteerOk { delivery }),
+                Ok(ok) => ok_res(id, &ok),
                 Err(e) => ctx_res(id, &e),
             },
             Request::SessionInterrupt(interrupt) => {
@@ -1330,7 +1333,7 @@ struct StreamStart {
 /// stored session without one (orphaned, or written by an earlier
 /// process) is adopted first - quiesced, re-tasked, sockets re-bound -
 /// and then sent to.
-async fn send_routed(core: &Ctx, send: &SessionSend) -> Result<(), CtxError> {
+async fn send_routed(core: &Ctx, send: &SessionSend) -> Result<bool, CtxError> {
     let manager = core.manager();
     let sid = &send.session;
     let agent = send.agent.as_deref();
@@ -1338,31 +1341,43 @@ async fn send_routed(core: &Ctx, send: &SessionSend) -> Result<(), CtxError> {
     let model = send.model.as_deref();
     let effort = send.effort.as_deref();
     let engine = send.engine.as_deref();
+    let restart = send.restart;
     match manager
-        .send(sid, agent, text, model, effort, engine, true)
+        .send(sid, agent, text, model, effort, engine, true, restart)
         .await
     {
         Err(SessionError::NotFound { .. }) => {
             core.adopt_session(sid).await?;
             Ok(manager
-                .send(sid, agent, text, model, effort, engine, true)
+                .send(sid, agent, text, model, effort, engine, true, restart)
                 .await?)
         }
         result => Ok(result?),
     }
 }
 
+/// The ok reply to a send or run: no data, or with `restart` whether it
+/// cancelled a running turn or a pending retry.
+fn send_res(id: &str, restart: bool, interrupted: bool) -> ResFrame {
+    if restart {
+        ok_res(id, &SessionSendOk { interrupted })
+    } else {
+        ResFrame::ok_empty(id)
+    }
+}
+
 /// Routes a wire steer the same way as a send: adoption first when the
 /// session has no live task, then the manager classifies and performs
 /// the delivery.
-async fn steer_routed(core: &Ctx, steer: &SessionSteer) -> Result<Delivery, CtxError> {
+async fn steer_routed(core: &Ctx, steer: &SessionSteer) -> Result<SessionSteerOk, CtxError> {
     let manager = core.manager();
     let sid = &steer.session;
     let agent = steer.agent.as_deref();
-    match manager.steer(sid, agent, &steer.text).await {
+    let restart = steer.restart;
+    match manager.steer(sid, agent, &steer.text, restart).await {
         Err(SessionError::NotFound { .. }) => {
             core.adopt_session(sid).await?;
-            Ok(manager.steer(sid, agent, &steer.text).await?)
+            Ok(manager.steer(sid, agent, &steer.text, restart).await?)
         }
         result => Ok(result?),
     }
@@ -1371,13 +1386,14 @@ async fn steer_routed(core: &Ctx, steer: &SessionSteer) -> Result<Delivery, CtxE
 /// Routes a wire batch run the same way as a send: adoption first when
 /// the session has no live task, then the manager queues every message
 /// and starts a turn on the queued input when the agent is idle.
-async fn run_routed(core: &Ctx, run: SessionRun) -> Result<(), CtxError> {
+async fn run_routed(core: &Ctx, run: SessionRun) -> Result<bool, CtxError> {
     let manager = core.manager();
     let sid = &run.session;
     let agent = run.agent.as_deref();
     let model = run.model.as_deref();
     let effort = run.effort.as_deref();
     let engine = run.engine.as_deref();
+    let restart = run.restart;
     match manager
         .run(
             sid,
@@ -1387,13 +1403,23 @@ async fn run_routed(core: &Ctx, run: SessionRun) -> Result<(), CtxError> {
             effort,
             engine,
             true,
+            restart,
         )
         .await
     {
         Err(SessionError::NotFound { .. }) => {
             core.adopt_session(sid).await?;
             Ok(manager
-                .run(sid, agent, run.messages, model, effort, engine, true)
+                .run(
+                    sid,
+                    agent,
+                    run.messages,
+                    model,
+                    effort,
+                    engine,
+                    true,
+                    restart,
+                )
                 .await?)
         }
         result => Ok(result?),

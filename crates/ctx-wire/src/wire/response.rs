@@ -70,10 +70,26 @@ pub struct Lineage {
     pub initiator: ForkInitiator,
 }
 
+/// Successful `session.send` or `session.run` carrying `restart`. A
+/// request without `restart` answers with no data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSendOk {
+    /// Whether the request issued the cancel to a running turn whose
+    /// cancel was not already requested, or cancelled a pending
+    /// rate-limit retry. How the turn settled is on the log: a
+    /// `turn.interrupted`, or the turn's normal end when its end report
+    /// was already in flight, so a turn that completed stays completed.
+    pub interrupted: bool,
+}
+
 /// Successful `session.steer`: the delivery class achieved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSteerOk {
     pub delivery: Delivery,
+    /// Present when the steer carried `restart`, read as
+    /// [`SessionSendOk::interrupted`] reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted: Option<bool>,
 }
 
 /// Successful `session.list`.

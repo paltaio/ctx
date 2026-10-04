@@ -789,6 +789,7 @@ fn request_payload_round_trips() {
             model: Some("fake-2".into()),
             effort: Some("high".into()),
             engine: Some("beta".into()),
+            restart: true,
         }),
         Request::SessionSend(SessionSend {
             session: "s1".into(),
@@ -797,6 +798,7 @@ fn request_payload_round_trips() {
             model: None,
             effort: None,
             engine: None,
+            restart: false,
         }),
         Request::SessionRun(SessionRun {
             session: "s1".into(),
@@ -805,6 +807,7 @@ fn request_payload_round_trips() {
             model: Some("fake-2".into()),
             effort: Some("low".into()),
             engine: Some("beta".into()),
+            restart: true,
         }),
         Request::SessionRun(SessionRun {
             session: "s1".into(),
@@ -813,16 +816,19 @@ fn request_payload_round_trips() {
             model: None,
             effort: None,
             engine: None,
+            restart: false,
         }),
         Request::SessionSteer(SessionSteer {
             session: "s1".into(),
             agent: Some("a2".into()),
             text: "focus on the parser".into(),
+            restart: true,
         }),
         Request::SessionSteer(SessionSteer {
             session: "s1".into(),
             agent: None,
             text: "wrap up".into(),
+            restart: false,
         }),
         Request::Shutdown(ctx::wire::Shutdown {}),
     ];
@@ -946,6 +952,7 @@ fn a_send_and_a_run_carry_an_optional_engine() {
         model: None,
         effort: None,
         engine: None,
+        restart: false,
     });
     assert_eq!(bare.to_data().unwrap(), json!({"session":"s1","text":"hi"}));
 }
@@ -985,6 +992,7 @@ fn a_session_steer_carries_no_rider_fields() {
         session: "s1".into(),
         agent: None,
         text: "hi".into(),
+        restart: false,
     });
     assert_eq!(bare.wire_type(), "session.steer");
     assert_eq!(bare.to_data().unwrap(), json!({"session":"s1","text":"hi"}));
@@ -1006,9 +1014,19 @@ fn a_session_steer_carries_no_rider_fields() {
 fn a_session_steer_ok_carries_the_delivery_class() {
     let ok = SessionSteerOk {
         delivery: Delivery::Queued,
+        interrupted: None,
     };
     let value = serde_json::to_value(ok).unwrap();
     assert_eq!(value, json!({"delivery":"queued"}));
+    assert_eq!(serde_json::from_value::<SessionSteerOk>(value).unwrap(), ok);
+
+    // A restart steer's answer says whether it interrupted.
+    let ok = SessionSteerOk {
+        delivery: Delivery::Queued,
+        interrupted: Some(true),
+    };
+    let value = serde_json::to_value(ok).unwrap();
+    assert_eq!(value, json!({"delivery":"queued","interrupted":true}));
     assert_eq!(serde_json::from_value::<SessionSteerOk>(value).unwrap(), ok);
 }
 

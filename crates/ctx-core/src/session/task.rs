@@ -46,8 +46,8 @@ use ctx_wire::wire::{
     Delivery, EgressSpec, EngineAttempt, Event, EventFrame, KitSurface, LockConflict, Log, Notify,
     Policies, QuestionAsked, QuestionExpired, RateLimitAction, RateLimitPolicy, RateLimited,
     RateLimitedAction, SessionBroken, SessionCreate, SessionKit, SessionProfile, SessionResult,
-    SessionState, SessionStateChange, TaskUpdate, ToolCallback, ToolFinished, ToolSpec,
-    ToolStarted, TurnInterrupted, TurnStarted, Usage,
+    SessionState, SessionStateChange, SessionSteerOk, TaskUpdate, ToolCallback, ToolFinished,
+    ToolSpec, ToolStarted, TurnInterrupted, TurnStarted, Usage,
 };
 
 /// The root agent's id; agents are numbered in spawn order.
@@ -126,14 +126,20 @@ pub(super) enum Cmd {
         /// Whether a root send may reopen a completed or failed session;
         /// only the wire path passes true.
         reopen: bool,
-        reply: Reply<()>,
+        /// Whether to interrupt the agent's running turn or pending
+        /// rate-limit retry once the entries are queued; the reply
+        /// carries whether anything was cancelled.
+        restart: bool,
+        reply: Reply<bool>,
     },
     /// Deliver text into an agent mid-turn, best-effort; the reply
-    /// carries the delivery class achieved.
+    /// carries the delivery class achieved and, with `restart`, whether
+    /// a queued steer cancelled a running turn or pending retry.
     Steer {
         agent: Option<String>,
         text: String,
-        reply: Reply<Delivery>,
+        restart: bool,
+        reply: Reply<SessionSteerOk>,
     },
     Spawn {
         parent: String,
@@ -2344,15 +2350,29 @@ impl SessionTask {
                 effort,
                 engine,
                 reopen,
+                restart,
                 reply,
             } => {
                 let result = self
-                    .handle_send(agent.as_deref(), texts, model, effort, engine, reopen)
+                    .handle_send(
+                        agent.as_deref(),
+                        texts,
+                        model,
+                        effort,
+                        engine,
+                        reopen,
+                        restart,
+                    )
                     .await;
                 let _ = reply.send(result);
             }
-            Cmd::Steer { agent, text, reply } => {
-                let result = self.handle_steer(agent.as_deref(), text).await;
+            Cmd::Steer {
+                agent,
+                text,
+                restart,
+                reply,
+            } => {
+                let result = self.handle_steer(agent.as_deref(), text, restart).await;
                 let _ = reply.send(result);
             }
             Cmd::Spawn {
@@ -2599,8 +2619,7 @@ impl SessionTask {
             | Cmd::Definition { .. }
             | Cmd::ListAgents { .. }
             | Cmd::HistoryScope { .. }) => Some(cmd),
-            Cmd::Send { reply, .. }
-            | Cmd::Interrupt { reply, .. }
+            Cmd::Interrupt { reply, .. }
             | Cmd::SetProfile { reply, .. }
             | Cmd::SubmitResult { reply, .. }
             | Cmd::HelperToolStarted { reply, .. }
@@ -2613,6 +2632,7 @@ impl SessionTask {
             | Cmd::DetachPending { reply, .. }
             | Cmd::ConsumeNotice { reply, .. }
             | Cmd::SetTools { reply, .. } => deny(reply),
+            Cmd::Send { reply, .. } => deny(reply),
             Cmd::Steer { reply, .. } => deny(reply),
             Cmd::Spawn { reply, .. } => deny(reply),
             Cmd::Join { reply, .. } => deny(reply),
@@ -2621,6 +2641,15 @@ impl SessionTask {
         }
     }
 
+    /// Handles a `session.send` or `session.run`: queues the request's
+    /// entries and, with `restart`, interrupts the target's running turn
+    /// or pending rate-limit retry in the same step, before anything
+    /// drains, so the cancel can only land on work that was running
+    /// when the request arrived. Returns whether it cancelled anything.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the parameters mirror the wire request's fields"
+    )]
     async fn handle_send(
         &mut self,
         agent: Option<&str>,
@@ -2629,7 +2658,8 @@ impl SessionTask {
         effort: Option<String>,
         engine: Option<String>,
         reopen: bool,
-    ) -> Result<(), SessionError> {
+        restart: bool,
+    ) -> Result<bool, SessionError> {
         self.guard_killed()?;
         let target = agent.unwrap_or(ROOT_AGENT);
         let Some(entry) = self.agents.get(target) else {
@@ -2676,7 +2706,7 @@ impl SessionTask {
                     }
                     self.pump().await;
                     self.recompute("binding applied").await;
-                    return Ok(());
+                    return Ok(false);
                 }
                 let reason = if target == ROOT_AGENT {
                     "reopened by send"
@@ -2723,9 +2753,10 @@ impl SessionTask {
             self.set_state(SessionState::Running, "send queued to a live agent")
                 .await;
         }
+        let interrupted = restart && self.interrupt_agent(target).await;
         self.pump().await;
         self.recompute("message queued").await;
-        Ok(())
+        Ok(interrupted)
     }
 
     /// Handles a `session.steer`: classifies the delivery at accept
@@ -2736,11 +2767,21 @@ impl SessionTask {
     /// steer carries none of send's riders - no binding, no reopen, no
     /// revival - and a finished target answers invalid instead of
     /// reviving.
+    ///
+    /// `restart` acts only on the queued degrade: a target with a running
+    /// turn or a pending rate-limit retry is interrupted once the text is
+    /// queued, as [`Self::handle_send`] does. The reply's `interrupted`
+    /// is present exactly when `restart` is set.
     async fn handle_steer(
         &mut self,
         agent: Option<&str>,
         text: String,
-    ) -> Result<Delivery, SessionError> {
+        restart: bool,
+    ) -> Result<SessionSteerOk, SessionError> {
+        let answer = move |delivery, interrupted| SessionSteerOk {
+            delivery,
+            interrupted: restart.then_some(interrupted),
+        };
         self.guard_killed()?;
         let target = agent.unwrap_or(ROOT_AGENT);
         let not_steerable = |detail: &str| SessionError::NotSteerable {
@@ -2805,7 +2846,7 @@ impl SessionTask {
                 });
             }
             self.accept_steer(target, Delivery::Injected, &text).await;
-            return Ok(Delivery::Injected);
+            return Ok(answer(Delivery::Injected, false));
         }
         // A control slot reserved before the accept records land, so the
         // injection carries its row's seq and a refusal requeues it with
@@ -2821,7 +2862,7 @@ impl SessionTask {
                 return Err(broken_error());
             };
             permit.send(TurnCtl::Inject { text, seq });
-            return Ok(Delivery::Injected);
+            return Ok(answer(Delivery::Injected, false));
         }
         // The degrade: the target's ordinary send queue, drained at its
         // next turn boundary exactly as a send's entry would be, and
@@ -2838,9 +2879,10 @@ impl SessionTask {
             self.kick.push(target.to_owned());
         }
         self.sync_meta().await;
+        let interrupted = restart && self.interrupt_agent(target).await;
         self.pump().await;
         self.recompute("steer queued").await;
-        Ok(Delivery::Queued)
+        Ok(answer(Delivery::Queued, interrupted))
     }
 
     /// Records an accepted steer: `agent.steered` at accept time, then
@@ -3585,10 +3627,12 @@ impl SessionTask {
     /// cancelled retry has no turn task to report back, so it settles
     /// here: the up-front wait charge is refunded (the operator cut the
     /// wait short) and the interrupt lands as it would for a running
-    /// turn - nothing auto-resumes.
-    async fn interrupt_agent(&mut self, id: &str) {
+    /// turn - nothing auto-resumes. Returns whether this call cancelled
+    /// a turn or a retry; a turn whose cancel was already requested
+    /// does not count.
+    async fn interrupt_agent(&mut self, id: &str) -> bool {
         let Some(agent) = self.agents.get_mut(id) else {
-            return;
+            return false;
         };
         let retried = if let Some(retry) = agent.retry.take() {
             retry.token.cancel();
@@ -3598,9 +3642,14 @@ impl SessionTask {
             false
         };
         if let Some(token) = &agent.running {
+            let fresh = !token.is_cancelled();
             token.cancel();
-        } else if retried {
-            self.on_operator_interrupt(id).await;
+            fresh || retried
+        } else {
+            if retried {
+                self.on_operator_interrupt(id).await;
+            }
+            retried
         }
     }
 

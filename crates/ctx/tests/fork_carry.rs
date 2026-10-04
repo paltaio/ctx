@@ -36,6 +36,7 @@ use tempfile::TempDir;
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_driver;
 #[path = "common/events.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_events;
 #[path = "common/fake.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
@@ -609,9 +610,10 @@ async fn an_injected_steer_at_the_boundary_renders_in_the_fork_replay() {
     let delivery = r
         .ctx
         .manager()
-        .steer(&parent_sid, None, "steer toward tests")
+        .steer(&parent_sid, None, "steer toward tests", false)
         .await
-        .unwrap();
+        .unwrap()
+        .delivery;
     assert_eq!(delivery, Delivery::Injected);
     wait_until(&r.store, &parent_sid, |events| completions(events) == 1).await;
     wait_anchors(&r.store, &parent_sid, 1).await;
@@ -668,9 +670,10 @@ async fn a_queued_input_before_the_boundary_stays_out_of_the_fork_replay() {
     let delivery = r
         .ctx
         .manager()
-        .steer(&parent_sid, None, "queued midway")
+        .steer(&parent_sid, None, "queued midway", false)
         .await
-        .unwrap();
+        .unwrap()
+        .delivery;
     assert_eq!(delivery, Delivery::Queued);
     // The queued text drains straight into the second turn, so the
     // session completes once, after both turns.
@@ -751,9 +754,10 @@ async fn the_forks_own_unconsumed_send_stays_out_of_its_full_replay() {
     let delivery = r
         .ctx
         .manager()
-        .steer(&sid, None, "parting note")
+        .steer(&sid, None, "parting note", false)
         .await
-        .unwrap();
+        .unwrap()
+        .delivery;
     assert_eq!(delivery, Delivery::Queued);
     wait_until(&r.store, &sid, |events| completions(events) == 2).await;
 

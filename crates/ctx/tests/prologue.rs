@@ -607,7 +607,7 @@ async fn registered_tools_appear_in_later_prologues() {
         .await
         .unwrap();
     rig.manager
-        .send(&sid, None, "go on", None, None, None, true)
+        .send(&sid, None, "go on", None, None, None, true, false)
         .await
         .unwrap();
 
@@ -801,7 +801,16 @@ async fn the_bridge_section_comes_and_goes_with_the_attached_client() {
     let bridge = rig.manager.bridge_clients();
     bridge.attach(&sid, "conn1");
     rig.manager
-        .send(&sid, None, "now use my machine", None, None, None, true)
+        .send(
+            &sid,
+            None,
+            "now use my machine",
+            None,
+            None,
+            None,
+            true,
+            false,
+        )
         .await
         .unwrap();
     wait_specs(&rig.engine, 2).await;
@@ -809,7 +818,16 @@ async fn the_bridge_section_comes_and_goes_with_the_attached_client() {
 
     bridge.detach(&sid, "conn1");
     rig.manager
-        .send(&sid, None, "back to the sandbox", None, None, None, true)
+        .send(
+            &sid,
+            None,
+            "back to the sandbox",
+            None,
+            None,
+            None,
+            true,
+            false,
+        )
         .await
         .unwrap();
 

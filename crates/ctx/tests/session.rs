@@ -35,9 +35,9 @@ use serde_json::json;
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
 use common_fake::{
-    EXIT_OK, HoldingRunner, Rig, ScriptEngine, create_spec, decode, final_line, input_seq, lines,
-    listing, rate_limit_line, root_turns, seq_log, session_line, sleep_line, spawn_spec, text_line,
-    unix_now, usage_line, wait_state, wait_until, write_kit,
+    EXIT_FAILED, EXIT_OK, HoldingRunner, Rig, ScriptEngine, create_spec, decode, final_line,
+    input_seq, interrupts, lines, listing, rate_limit_line, root_turns, seq_log, session_line,
+    sleep_line, spawn_spec, text_line, unix_now, usage_line, wait_state, wait_until, write_kit,
 };
 #[path = "common/helper.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
@@ -103,8 +103,6 @@ fn fast_rate_config() -> ManagerConfig {
         ..ManagerConfig::default()
     }
 }
-
-const EXIT_FAILED: &str = r#"{"exit":"failed"}"#;
 
 const EXIT_INTERRUPTED: &str = r#"{"exit":"interrupted"}"#;
 
@@ -216,16 +214,6 @@ fn projected_queue(store: &FsStore, sid: &str) -> Vec<String> {
         .queue
         .iter()
         .map(|q| q.text.clone())
-        .collect()
-}
-
-fn interrupts(events: &[Event]) -> Vec<String> {
-    events
-        .iter()
-        .filter_map(|e| match e {
-            Event::TurnInterrupted(t) => Some(t.agent_id.clone()),
-            _ => None,
-        })
         .collect()
 }
 
@@ -569,7 +557,16 @@ async fn a_grok_resume_built_by_the_session_carries_the_prologue_and_runs_the_ex
     rig.store.create_session("s-grok-resume", &meta).unwrap();
     rig.manager.adopt_session("s-grok-resume").await.unwrap();
     rig.manager
-        .send("s-grok-resume", None, "carry on", None, None, None, true)
+        .send(
+            "s-grok-resume",
+            None,
+            "carry on",
+            None,
+            None,
+            None,
+            true,
+            false,
+        )
         .await
         .unwrap();
     wait_state(&rig.store, "s-grok-resume", SessionState::Failed).await;
@@ -608,7 +605,16 @@ async fn a_create_effort_binds_the_root_agent_and_survives_a_model_rebind() {
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
     rig.manager
-        .send(&sid, None, "keep going", Some("fake-2"), None, None, true)
+        .send(
+            &sid,
+            None,
+            "keep going",
+            Some("fake-2"),
+            None,
+            None,
+            true,
+            false,
+        )
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| {
@@ -903,7 +909,7 @@ async fn send_reopens_a_completed_session_and_the_latest_result_wins() {
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
     rig.manager
-        .send(&sid, None, "one more thing", None, None, None, true)
+        .send(&sid, None, "one more thing", None, None, None, true, false)
         .await
         .unwrap();
     let events = wait_until(&rig.store, &sid, |e| results(e).len() == 2).await;
@@ -959,7 +965,7 @@ async fn send_reopens_a_failed_session_through_the_stored_engine_session() {
     );
 
     rig.manager
-        .send(&sid, None, "try again", None, None, None, true)
+        .send(&sid, None, "try again", None, None, None, true, false)
         .await
         .unwrap();
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
@@ -995,7 +1001,7 @@ async fn kill_terminates_a_running_turn_and_later_sends_error() {
 
     let err = rig
         .manager
-        .send(&sid, None, "hello?", None, None, None, true)
+        .send(&sid, None, "hello?", None, None, None, true, false)
         .await
         .unwrap_err();
     assert!(matches!(err, SessionError::Killed { .. }), "got {err:?}");
@@ -1022,7 +1028,7 @@ async fn interrupt_cancels_the_running_turn_and_keeps_the_session_alive() {
 
     // The turn is cut and the session settles to waiting-input, alive.
     let events = wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
-    assert_eq!(interrupts(&events), vec!["a1".to_owned()]);
+    assert_eq!(interrupts(&events), vec!["a1"]);
     // The agent never finished and the session never went terminal.
     assert!(finishes(&events).is_empty());
     assert!(
@@ -1172,7 +1178,7 @@ async fn an_engine_interrupted_turn_with_queued_work_continues() {
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Running).await;
     rig.manager
-        .send(&sid, None, "keep going", None, None, None, true)
+        .send(&sid, None, "keep going", None, None, None, true, false)
         .await
         .unwrap();
 
@@ -1248,7 +1254,7 @@ async fn interrupt_then_send_steers_the_same_conversation() {
     wait_until(&rig.store, &sid, |e| !interrupts(e).is_empty()).await;
 
     rig.manager
-        .send(&sid, None, "new direction", None, None, None, true)
+        .send(&sid, None, "new direction", None, None, None, true, false)
         .await
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Completed).await;
@@ -1290,8 +1296,8 @@ async fn interrupt_all_live_agents_when_no_agent_named() {
 
     let events = wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
     let mut cut = interrupts(&events);
-    cut.sort();
-    assert_eq!(cut, vec!["a1".to_owned(), "a2".to_owned()]);
+    cut.sort_unstable();
+    assert_eq!(cut, vec!["a1", "a2"]);
     assert!(finishes(&events).is_empty(), "neither agent is finished");
     assert_eq!(
         states_only(&events).last(),
@@ -1339,11 +1345,11 @@ async fn sends_during_a_turn_batch_into_one_follow_up() {
     wait_state(&rig.store, &sid, SessionState::Running).await;
 
     rig.manager
-        .send(&sid, None, "alpha", None, None, None, true)
+        .send(&sid, None, "alpha", None, None, None, true, false)
         .await
         .unwrap();
     rig.manager
-        .send(&sid, None, "beta", None, None, None, true)
+        .send(&sid, None, "beta", None, None, None, true, false)
         .await
         .unwrap();
 
@@ -1375,6 +1381,7 @@ async fn session_run_enqueues_all_messages_and_runs_one_turn() {
             None,
             None,
             true,
+            false,
         )
         .await
         .unwrap();
@@ -1429,6 +1436,7 @@ async fn session_run_while_busy_defers_to_the_turn_boundary() {
             None,
             None,
             true,
+            false,
         )
         .await
         .unwrap();
@@ -1471,7 +1479,7 @@ async fn turn_started_fires_for_every_turn_and_persists() {
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
     rig.manager
-        .send(&sid, None, "one more", None, None, None, true)
+        .send(&sid, None, "one more", None, None, None, true, false)
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |e| results(e).len() == 2).await;
@@ -1497,7 +1505,7 @@ async fn session_run_with_empty_messages_is_a_noop_when_nothing_is_queued() {
     let before = rig.store.events_after(&sid, 0).unwrap().len();
 
     rig.manager
-        .run(&sid, None, vec![], None, None, None, true)
+        .run(&sid, None, vec![], None, None, None, true, false)
         .await
         .unwrap();
 
@@ -1529,6 +1537,7 @@ async fn session_run_reopens_a_completed_session_like_a_send() {
             None,
             None,
             true,
+            false,
         )
         .await
         .unwrap();
@@ -1694,12 +1703,12 @@ async fn turn_allowance_passes_through_and_exhaustion_finishes_the_agent() {
     let sid = rig.manager.create_session(spec).await.unwrap();
     wait_state(&rig.store, &sid, SessionState::Running).await;
     rig.manager
-        .send(&sid, None, "more", None, None, None, true)
+        .send(&sid, None, "more", None, None, None, true, false)
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |_| rig.engine.specs().len() == 2).await;
     rig.manager
-        .send(&sid, None, "even more", None, None, None, true)
+        .send(&sid, None, "even more", None, None, None, true, false)
         .await
         .unwrap();
 
@@ -1743,12 +1752,12 @@ async fn budget_allowance_passes_through_and_exhaustion_finishes_the_agent() {
     let sid = rig.manager.create_session(spec).await.unwrap();
     wait_state(&rig.store, &sid, SessionState::Running).await;
     rig.manager
-        .send(&sid, None, "more", None, None, None, true)
+        .send(&sid, None, "more", None, None, None, true, false)
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |_| rig.engine.specs().len() == 2).await;
     rig.manager
-        .send(&sid, None, "even more", None, None, None, true)
+        .send(&sid, None, "even more", None, None, None, true, false)
         .await
         .unwrap();
 
@@ -2001,7 +2010,7 @@ async fn an_interrupt_during_the_exit_wait_is_honored_promptly() {
         asked.elapsed() < Duration::from_secs(4),
         "the interrupt must not ride out the exit grace"
     );
-    assert_eq!(interrupts(&events), vec!["a1".to_owned()]);
+    assert_eq!(interrupts(&events), vec!["a1"]);
     assert!(
         finishes(&events).is_empty(),
         "the agent stays live after the interrupt"
@@ -2163,7 +2172,7 @@ async fn a_cut_execs_stream_never_lands_after_the_next_turn_starts() {
     // the session drains the cut turn's forwarded lines.
     let (rejected, reopened) = tokio::join!(
         manager.submit_result(&sid, "a1", json!({"nope": 1})),
-        manager.send(&sid, None, "carry on", None, None, None, true),
+        manager.send(&sid, None, "carry on", None, None, None, true, false),
     );
     assert!(
         matches!(rejected, Err(SessionError::ResultInvalid { .. })),
@@ -2314,7 +2323,7 @@ async fn failed_root_with_queued_inputs() -> (Rig, String) {
     let sid = rig.manager.create_session(spec).await.unwrap();
     wait_until(&rig.store, &sid, |events| turn_starts(events).len() == 1).await;
     rig.manager
-        .send(&sid, None, "queued send", None, None, None, true)
+        .send(&sid, None, "queued send", None, None, None, true, false)
         .await
         .unwrap();
     rig.manager
@@ -2326,6 +2335,7 @@ async fn failed_root_with_queued_inputs() -> (Rig, String) {
             None,
             None,
             true,
+            false,
         )
         .await
         .unwrap();
@@ -2376,7 +2386,16 @@ async fn a_failed_root_keeps_inputs_queued_behind_it_and_a_reopen_delivers_them_
     // A reopen revives the root on its stored engine session; the kept
     // messages run first, in accept order, in one turn with the new send.
     rig.manager
-        .send(&sid, None, "after the failure", None, None, None, true)
+        .send(
+            &sid,
+            None,
+            "after the failure",
+            None,
+            None,
+            None,
+            true,
+            false,
+        )
         .await
         .unwrap();
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
@@ -2409,6 +2428,7 @@ async fn a_bound_reopen_runs_the_unbound_kept_entries_on_its_binding() {
             None,
             None,
             true,
+            false,
         )
         .await
         .unwrap();
@@ -2451,7 +2471,7 @@ async fn an_empty_create_prompt_is_refused_before_anything_is_created() {
 async fn an_empty_run_revives_a_failed_root_holding_kept_input() {
     let (rig, sid) = failed_root_with_queued_inputs().await;
     rig.manager
-        .run(&sid, None, vec![], None, None, None, true)
+        .run(&sid, None, vec![], None, None, None, true, false)
         .await
         .unwrap();
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
@@ -2478,7 +2498,7 @@ async fn a_kill_drops_the_queue_behind_a_running_turn() {
         .unwrap();
     wait_until(&rig.store, &sid, |events| turn_starts(events).len() == 1).await;
     rig.manager
-        .send(&sid, None, "never runs", None, None, None, true)
+        .send(&sid, None, "never runs", None, None, None, true, false)
         .await
         .unwrap();
     assert_eq!(
@@ -2507,7 +2527,7 @@ async fn a_cap_exceeded_finish_drops_its_queue() {
     let sid = rig.manager.create_session(spec).await.unwrap();
     wait_until(&rig.store, &sid, |events| turn_starts(events).len() == 1).await;
     rig.manager
-        .send(&sid, None, "over the cap", None, None, None, true)
+        .send(&sid, None, "over the cap", None, None, None, true, false)
         .await
         .unwrap();
 
@@ -2557,7 +2577,16 @@ async fn a_failed_childs_kept_queue_leaves_the_session_quiet_and_rides_its_reviv
     })
     .await;
     rig.manager
-        .send(&sid, Some("a2"), "kept for later", None, None, None, true)
+        .send(
+            &sid,
+            Some("a2"),
+            "kept for later",
+            None,
+            None,
+            None,
+            true,
+            false,
+        )
         .await
         .unwrap();
 
@@ -2603,6 +2632,7 @@ async fn a_failed_childs_kept_queue_leaves_the_session_quiet_and_rides_its_reviv
             None,
             None,
             true,
+            false,
         )
         .await
         .unwrap();
@@ -2828,7 +2858,7 @@ async fn interrupt_cancels_a_pending_rate_limit_retry() {
     rig.manager.interrupt(&sid, None).await.unwrap();
 
     let events = wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
-    assert_eq!(interrupts(&events), vec!["a1".to_owned()]);
+    assert_eq!(interrupts(&events), vec!["a1"]);
     assert!(finishes(&events).is_empty(), "the agent stays live");
     assert!(
         !events.iter().any(|e| matches!(e, Event::EngineDied(_))),
@@ -2850,7 +2880,7 @@ async fn interrupt_cancels_a_pending_rate_limit_retry() {
     );
 
     rig.manager
-        .send(&sid, None, "carry on", None, None, None, true)
+        .send(&sid, None, "carry on", None, None, None, true, false)
         .await
         .unwrap();
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
@@ -2881,11 +2911,11 @@ async fn a_named_interrupt_cancels_that_agents_pending_retry() {
     rig.manager.interrupt(&sid, Some("a1")).await.unwrap();
 
     let events = wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
-    assert_eq!(interrupts(&events), vec!["a1".to_owned()]);
+    assert_eq!(interrupts(&events), vec!["a1"]);
     assert!(finishes(&events).is_empty(), "the agent stays live");
 
     rig.manager
-        .send(&sid, None, "carry on", None, None, None, true)
+        .send(&sid, None, "carry on", None, None, None, true, false)
         .await
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Completed).await;
@@ -2933,7 +2963,7 @@ async fn an_interrupt_racing_a_rate_limited_turn_leaves_no_retry() {
     rig.manager.interrupt(&sid, None).await.unwrap();
 
     let events = wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
-    assert_eq!(interrupts(&events), vec!["a1".to_owned()]);
+    assert_eq!(interrupts(&events), vec!["a1"]);
     assert!(
         rate_limited(&events).is_empty(),
         "the interrupt wins over the rate-limit signal: no action is taken"
@@ -2945,7 +2975,7 @@ async fn an_interrupt_racing_a_rate_limited_turn_leaves_no_retry() {
     assert!(finishes(&events).is_empty(), "the agent stays live");
 
     rig.manager
-        .send(&sid, None, "carry on", None, None, None, true)
+        .send(&sid, None, "carry on", None, None, None, true, false)
         .await
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Completed).await;
@@ -3006,7 +3036,7 @@ async fn a_send_is_persisted_as_agent_input_for_its_target_agent() {
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
     rig.manager
-        .send(&sid, None, "one more thing", None, None, None, true)
+        .send(&sid, None, "one more thing", None, None, None, true, false)
         .await
         .unwrap();
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
@@ -3505,7 +3535,7 @@ async fn turn_files_are_on_disk_complete_before_each_exec() {
     // starts, and that each exec overwrites the previous turn's file.
     rig.runner.probe_file_at_spawn(path.clone());
     rig.manager
-        .send(&sid, None, "second prompt", None, None, None, true)
+        .send(&sid, None, "second prompt", None, None, None, true, false)
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| {
@@ -3536,7 +3566,7 @@ async fn a_turn_file_write_failure_settles_not_run_and_never_spawns() {
     let dir = rig.store.engine_state_dir(&sid, "fake").unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
     rig.manager
-        .send(&sid, None, "second prompt", None, None, None, true)
+        .send(&sid, None, "second prompt", None, None, None, true, false)
         .await
         .unwrap();
     let events = wait_state(&rig.store, &sid, SessionState::Failed).await;

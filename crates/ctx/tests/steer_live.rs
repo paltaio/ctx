@@ -4,7 +4,9 @@
 //! mid-child-turn and refuses once finished; an unwatched codex turn
 //! degrades the steer to `queued` and drains it as the next turn's
 //! prompt; a claude turn queues and drains the same way; a watched grok
-//! turn injects over the ACP drive the same way the codex one does.
+//! turn injects over the ACP drive the same way the codex one does; a
+//! `restart` steer on an unwatched codex turn or a claude turn queues,
+//! interrupts the turn, and runs as the next turn.
 //!
 //! Run explicitly (needs a logged-in host codex - `CODEX_HOME` is
 //! honored - a logged-in host claude, `GROK_LIVE_AUTH_FILE` naming a
@@ -58,7 +60,7 @@ mod common_sandbox;
 #[path = "common/shim.rs"]
 #[expect(dead_code, reason = "this binary uses only the shim builder")]
 mod common_shim;
-use common_events::completions;
+use common_events::{completions, nth_turn_start};
 use common_image::TEST_TAG;
 use common_live::{
     LiveEngine, build_test_image, preserve_rotated_credentials, seed_state, wait_until,
@@ -203,7 +205,11 @@ async fn a_mid_turn_steer_injects_into_the_live_watched_codex_turn() {
     let outcome = AssertUnwindSafe(async {
         wait_tool_started(&reads, &sid, "a1").await;
 
-        let delivery = manager.steer(&sid, None, &steer).await.unwrap();
+        let delivery = manager
+            .steer(&sid, None, &steer, false)
+            .await
+            .unwrap()
+            .delivery;
         assert_eq!(delivery, Delivery::Injected);
         eprintln!("main steer accepted as {delivery:?}");
 
@@ -298,8 +304,8 @@ async fn a_live_codex_child_injects_mid_turn_and_refuses_once_finished() {
         // invalid; once the turn is in flight the same target injects.
         let deadline = tokio::time::Instant::now() + Duration::from_mins(3);
         let delivery = loop {
-            match manager.steer(&sid, Some(&child), CHILD_STEER).await {
-                Ok(delivery) => break delivery,
+            match manager.steer(&sid, Some(&child), CHILD_STEER, false).await {
+                Ok(ok) => break ok.delivery,
                 Err(err) => {
                     assert!(
                         matches!(err, SessionError::NotSteerable { .. }),
@@ -336,7 +342,7 @@ async fn a_live_codex_child_injects_mid_turn_and_refuses_once_finished() {
         })
         .await;
         let err = manager
-            .steer(&sid, Some(&child), "too late")
+            .steer(&sid, Some(&child), "too late", false)
             .await
             .unwrap_err();
         assert!(
@@ -399,7 +405,11 @@ async fn an_unwatched_live_codex_steer_queues_and_drains_at_the_boundary() {
     let outcome = AssertUnwindSafe(async {
         wait_tool_started(&reads, &sid, "a1").await;
 
-        let delivery = manager.steer(&sid, None, &steer).await.unwrap();
+        let delivery = manager
+            .steer(&sid, None, &steer, false)
+            .await
+            .unwrap()
+            .delivery;
         assert_eq!(delivery, Delivery::Queued, "the honest degrade");
         eprintln!("main steer accepted as {delivery:?}");
 
@@ -429,6 +439,103 @@ async fn an_unwatched_live_codex_steer_queues_and_drains_at_the_boundary() {
         std::panic::resume_unwind(panic);
     }
     killed.expect("the session sandbox should be destroyed");
+}
+
+const RESTART_CODEWORD: &str = "basalt-finch-3";
+
+/// A `restart` steer on a turn that takes no mid-turn input queues and
+/// interrupts it: the reply says so, the turn settles as
+/// `turn.interrupted`, and the next turn, resuming the engine's native
+/// session, answers the steered text.
+async fn restart_steer_interrupts_the_turn(
+    engine: &LiveEngine,
+    model: &str,
+    prompt: &str,
+    policies: Option<Policies>,
+) {
+    build_test_image().await;
+    let (state, _profile_dir) = seed_state(engine).await;
+    let ctx = Ctx::builder()
+        .config(test_config(state.path()))
+        .build()
+        .await
+        .unwrap();
+    let sess = ctx
+        .create_session(spec(engine, model, prompt, policies))
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("live {} restart-steer session {sid} created", engine.id);
+
+    let manager = ctx.manager();
+    let reads = FsStore::open(state.path()).unwrap();
+    let steer = format!("Reply with exactly this single word: {RESTART_CODEWORD}");
+    let outcome = AssertUnwindSafe(async {
+        wait_tool_started(&reads, &sid, "a1").await;
+
+        let ok = manager.steer(&sid, None, &steer, true).await.unwrap();
+        assert_eq!(ok.delivery, Delivery::Queued);
+        assert_eq!(ok.interrupted, Some(true), "the running turn was cut");
+        eprintln!("restart steer accepted as {ok:?}");
+
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
+        let interrupted = events
+            .iter()
+            .position(|e| matches!(e, Event::TurnInterrupted(t) if t.agent_id == "a1"))
+            .expect("the slow turn settles as interrupted");
+        let next = nth_turn_start(&events, "a1", 1).expect("the steer runs a turn of its own");
+        assert!(interrupted < next);
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::EngineDied(_))),
+            "the interrupt is not an engine death"
+        );
+        assert_eq!(
+            steer_records(&events),
+            vec![("a1", Delivery::Queued, steer.as_str())]
+        );
+        assert_eq!(raw_turns(state.path(), &sid), 2);
+        let text = last_result_text(&events);
+        assert!(
+            text.contains(RESTART_CODEWORD),
+            "the next turn answers the steered text: {text:?}"
+        );
+        eprintln!("restart turn result: {text:?}");
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+}
+
+/// An unwatched codex turn (context budget off, `codex exec`) takes no
+/// mid-turn input, so a `restart` steer interrupts it.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and codex credentials"]
+async fn a_live_codex_restart_steer_interrupts_the_unwatched_turn() {
+    let policies = Policies {
+        context_budget: Some(ContextBudgetPolicy::Off),
+        ..Policies::default()
+    };
+    restart_steer_interrupts_the_turn(
+        &LiveEngine::codex(),
+        CODEX_MODEL,
+        SLOW_DONE_PROMPT,
+        Some(policies),
+    )
+    .await;
+}
+
+/// A claude turn never takes mid-turn input, so a `restart` steer
+/// interrupts it and the next turn resumes the claude session.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and claude credentials"]
+async fn a_live_claude_restart_steer_interrupts_the_turn() {
+    restart_steer_interrupts_the_turn(&LiveEngine::claude(), CLAUDE_MODEL, CLAUDE_PROMPT, None)
+        .await;
 }
 
 const CLAUDE_CODEWORD: &str = "lantern-oak-4";
@@ -462,7 +569,11 @@ async fn a_live_claude_steer_queues_and_drains_at_the_next_boundary() {
     let outcome = AssertUnwindSafe(async {
         wait_tool_started(&reads, &sid, "a1").await;
 
-        let delivery = manager.steer(&sid, None, &steer).await.unwrap();
+        let delivery = manager
+            .steer(&sid, None, &steer, false)
+            .await
+            .unwrap()
+            .delivery;
         assert_eq!(delivery, Delivery::Queued);
         eprintln!("main steer accepted as {delivery:?}");
 
@@ -535,7 +646,11 @@ async fn a_mid_turn_steer_injects_into_the_live_watched_grok_turn() {
     let outcome = AssertUnwindSafe(async {
         wait_tool_started(&reads, &sid, "a1").await;
 
-        let delivery = manager.steer(&sid, None, &steer).await.unwrap();
+        let delivery = manager
+            .steer(&sid, None, &steer, false)
+            .await
+            .unwrap()
+            .delivery;
         assert_eq!(delivery, Delivery::Injected);
         eprintln!("main steer accepted as {delivery:?}");
 

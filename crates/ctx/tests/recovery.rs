@@ -191,7 +191,7 @@ async fn resuming_an_orphaned_session_quiesces_the_container_first() {
     assert_eq!(orphaned, vec!["s-orph".to_owned()]);
     // Without adoption there is no session task to send to.
     let err = manager
-        .send("s-orph", None, "hello?", None, None, None, true)
+        .send("s-orph", None, "hello?", None, None, None, true, false)
         .await
         .unwrap_err();
     assert!(matches!(err, SessionError::NotFound { .. }), "got {err:?}");
@@ -320,7 +320,7 @@ async fn adoption_restores_cap_accounting() {
     // The stored turn count already exhausts the cap, so the send must
     // finish the agent instead of re-arming the allowance.
     manager
-        .send("s-cap", None, "one more", None, None, None, true)
+        .send("s-cap", None, "one more", None, None, None, true, false)
         .await
         .unwrap();
     wait_until(&store, "s-cap", |events| {
@@ -389,7 +389,7 @@ async fn a_failed_roots_queue_survives_a_daemon_restart_and_drains_on_the_reopen
     .await;
     for text in ["queued one", "queued two"] {
         first
-            .send(&sid, None, text, None, None, None, true)
+            .send(&sid, None, text, None, None, None, true, false)
             .await
             .unwrap();
     }
@@ -415,7 +415,16 @@ async fn a_failed_roots_queue_survives_a_daemon_restart_and_drains_on_the_reopen
     // The reopen delivers the restored queue ahead of its own text, in
     // one turn on the stored engine session.
     second
-        .send(&sid, None, "after the restart", None, None, None, true)
+        .send(
+            &sid,
+            None,
+            "after the restart",
+            None,
+            None,
+            None,
+            true,
+            false,
+        )
         .await
         .unwrap();
     wait_state(&store, &sid, SessionState::Completed).await;
@@ -458,7 +467,7 @@ async fn a_live_agents_restored_queue_starts_with_the_first_request_after_adopti
 
     // A send to the root starts the restored child alongside it.
     manager
-        .send("s-live", None, "root work", None, None, None, true)
+        .send("s-live", None, "root work", None, None, None, true, false)
         .await
         .unwrap();
     let mut prompts: Vec<(String, String, Option<String>)> = engine
@@ -540,7 +549,7 @@ async fn the_idle_reaper_destroys_the_sandbox_and_the_next_turn_recreates_it() {
 
     // The next turn lazily provisions a fresh container.
     manager
-        .send(&sid, None, "more work", None, None, None, true)
+        .send(&sid, None, "more work", None, None, None, true, false)
         .await
         .unwrap();
     wait_until(&store, &sid, |events| {

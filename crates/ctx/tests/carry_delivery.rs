@@ -33,6 +33,7 @@ use ctx::wire::{
 use serde_json::json;
 
 #[path = "common/events.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_events;
 #[path = "common/fake.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
@@ -82,6 +83,7 @@ async fn run_history_then_switch(rig: &Rig, sid: &str, turns: usize) -> Vec<Even
                 None,
                 None,
                 true,
+                false,
             )
             .await
             .unwrap();
@@ -96,6 +98,7 @@ async fn run_history_then_switch(rig: &Rig, sid: &str, turns: usize) -> Vec<Even
             None,
             Some("beta"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -210,6 +213,7 @@ async fn a_switch_back_bridges_the_interim_events_onto_the_stored_session() {
             None,
             Some("beta"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -223,12 +227,13 @@ async fn a_switch_back_bridges_the_interim_events_onto_the_stored_session() {
             None,
             Some("alpha"),
             true,
+            false,
         )
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| completions(events) == 3).await;
     rig.manager
-        .send(&sid, None, "one more thing", None, None, None, true)
+        .send(&sid, None, "one more thing", None, None, None, true, false)
         .await
         .unwrap();
     let events = wait_until(&rig.store, &sid, |events| completions(events) == 4).await;
@@ -359,6 +364,7 @@ async fn a_switch_back_with_no_interim_turns_resumes_untouched() {
             None,
             Some("beta"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -371,11 +377,12 @@ async fn a_switch_back_with_no_interim_turns_resumes_untouched() {
             None,
             Some("alpha"),
             true,
+            false,
         )
         .await
         .unwrap();
     rig.manager
-        .send(&sid, None, "carry on", None, None, None, true)
+        .send(&sid, None, "carry on", None, None, None, true, false)
         .await
         .unwrap();
     let events = wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
@@ -435,7 +442,7 @@ async fn a_steady_no_carry_turn_start_never_reads_the_event_log() {
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Completed).await;
     rig.manager
-        .send(&sid, None, "still on alpha", None, None, None, true)
+        .send(&sid, None, "still on alpha", None, None, None, true, false)
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
@@ -454,6 +461,7 @@ async fn a_steady_no_carry_turn_start_never_reads_the_event_log() {
             None,
             Some("beta"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -465,7 +473,7 @@ async fn a_steady_no_carry_turn_start_never_reads_the_event_log() {
     );
 
     rig.manager
-        .send(&sid, None, "steady on beta", None, None, None, true)
+        .send(&sid, None, "steady on beta", None, None, None, true, false)
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| completions(events) == 4).await;
@@ -484,6 +492,7 @@ async fn a_steady_no_carry_turn_start_never_reads_the_event_log() {
             None,
             Some("alpha"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -504,7 +513,7 @@ async fn a_steady_no_carry_turn_start_never_reads_the_event_log() {
     assert!(rest.ends_with("back to alpha"), "got {rest}");
 
     rig.manager
-        .send(&sid, None, "steady on alpha", None, None, None, true)
+        .send(&sid, None, "steady on alpha", None, None, None, true, false)
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| completions(events) == 6).await;
@@ -555,6 +564,7 @@ async fn a_first_switch_to_a_new_engine_starts_fresh_with_a_full_replay() {
             None,
             Some("beta"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -614,9 +624,10 @@ async fn an_injected_steer_renders_in_the_switch_replay() {
     wait_state(&rig.store, &sid, SessionState::Running).await;
     let delivery = rig
         .manager
-        .steer(&sid, None, "focus the map on auth")
+        .steer(&sid, None, "focus the map on auth", false)
         .await
-        .unwrap();
+        .unwrap()
+        .delivery;
     assert_eq!(delivery, Delivery::Injected);
     wait_until(&rig.store, &sid, |events| completions(events) == 1).await;
 
@@ -629,6 +640,7 @@ async fn an_injected_steer_renders_in_the_switch_replay() {
             None,
             Some("beta"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -701,6 +713,7 @@ async fn a_lost_stored_session_at_switch_back_retries_with_a_full_replay() {
             None,
             Some("beta"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -714,6 +727,7 @@ async fn a_lost_stored_session_at_switch_back_retries_with_a_full_replay() {
             None,
             Some("alpha"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -782,7 +796,16 @@ async fn the_carry_budget_clamps_under_the_engines_input_char_cap() {
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
     rig.manager
-        .send(&sid, None, "go", Some("fake-2"), None, Some("gamma"), true)
+        .send(
+            &sid,
+            None,
+            "go",
+            Some("fake-2"),
+            None,
+            Some("gamma"),
+            true,
+            false,
+        )
         .await
         .unwrap();
     let events = wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
@@ -829,7 +852,16 @@ async fn an_oversized_message_delivers_trimmed_with_the_elision_on_the_record() 
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
     rig.manager
-        .send(&sid, None, "go", Some("fake-2"), None, Some("beta"), true)
+        .send(
+            &sid,
+            None,
+            "go",
+            Some("fake-2"),
+            None,
+            Some("beta"),
+            true,
+            false,
+        )
         .await
         .unwrap();
     let events = wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
@@ -982,7 +1014,16 @@ async fn a_pathological_carry_budget_delivers_the_structural_floor() {
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
     rig.manager
-        .send(&sid, None, "go", Some("fake-2"), None, Some("beta"), true)
+        .send(
+            &sid,
+            None,
+            "go",
+            Some("fake-2"),
+            None,
+            Some("beta"),
+            true,
+            false,
+        )
         .await
         .unwrap();
     let events = wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
@@ -1120,6 +1161,7 @@ async fn adoption_restores_engine_marks_and_the_bridge_slices_from_them() {
             None,
             Some("beta"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -1213,7 +1255,7 @@ async fn an_adopted_agent_starts_dirty_so_a_due_bridge_still_delivers() {
 
     rig.manager.adopt_session("s-dirty").await.unwrap();
     rig.manager
-        .send("s-dirty", None, "carry on", None, None, None, true)
+        .send("s-dirty", None, "carry on", None, None, None, true, false)
         .await
         .unwrap();
     wait_state(&rig.store, "s-dirty", SessionState::Completed).await;
@@ -1289,6 +1331,7 @@ async fn a_spawn_failure_retry_re_renders_the_same_bridge_slice() {
             None,
             Some("beta"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -1305,6 +1348,7 @@ async fn a_spawn_failure_retry_re_renders_the_same_bridge_slice() {
             None,
             Some("alpha"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -1411,6 +1455,7 @@ async fn a_cancel_during_provisioning_records_no_carry_and_the_retry_bridges_fro
             None,
             Some("beta"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -1427,6 +1472,7 @@ async fn a_cancel_during_provisioning_records_no_carry_and_the_retry_bridges_fro
             None,
             Some("alpha"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -1452,7 +1498,7 @@ async fn a_cancel_during_provisioning_records_no_carry_and_the_retry_bridges_fro
     );
 
     rig.manager
-        .send(&sid, None, "try again", None, None, None, true)
+        .send(&sid, None, "try again", None, None, None, true, false)
         .await
         .unwrap();
     let events = wait_until(&rig.store, &sid, |events| completions(events) == 3).await;
@@ -1524,6 +1570,7 @@ async fn a_delivered_bridge_is_not_carried_again_after_its_turn_dies() {
             None,
             Some("beta"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -1537,6 +1584,7 @@ async fn a_delivered_bridge_is_not_carried_again_after_its_turn_dies() {
             None,
             Some("alpha"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -1606,6 +1654,7 @@ async fn a_delivery_moves_the_engine_mark_before_the_turn_ends() {
             None,
             Some("beta"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -1690,6 +1739,7 @@ async fn a_codex_replay_whose_turn_start_is_rejected_drops_its_thread_and_replay
             None,
             Some("beta"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -1786,6 +1836,7 @@ async fn a_codex_replay_thread_reaches_the_projection_only_with_its_delivery() {
             None,
             Some("beta"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -1887,6 +1938,7 @@ async fn a_failed_command_carries_its_last_lines_under_the_default_output_policy
             None,
             Some("beta"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -2005,6 +2057,7 @@ async fn a_session_stored_without_an_output_policy_carries_no_command_output() {
             None,
             Some("beta"),
             true,
+            false,
         )
         .await
         .unwrap();

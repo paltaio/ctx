@@ -26,11 +26,9 @@ mod common_events;
 mod common_fake;
 use common_events::completions;
 use common_fake::{
-    EXIT_OK, ScriptEngine, create_spec, final_line, lines, rig, session_line, sleep_line,
-    text_line, usage_line, wait_state, wait_until,
+    EXIT_FAILED, EXIT_OK, ScriptEngine, create_spec, final_line, lines, rig, session_line,
+    sleep_line, text_line, usage_line, wait_state, wait_until,
 };
-
-const EXIT_FAILED: &str = r#"{"exit":"failed"}"#;
 
 const EXIT_INTERRUPTED: &str = r#"{"exit":"interrupted"}"#;
 
@@ -132,7 +130,7 @@ async fn clean_settles_stamp_anchors_and_the_native_extension_when_resolvable() 
     let content = b"{\"role\":\"user\"}\n{\"role\":\"assistant\"}\n";
     write_transcript(&rig.store, &sid, "es1", content);
     rig.manager
-        .send(&sid, None, "again", None, None, None, true)
+        .send(&sid, None, "again", None, None, None, true, false)
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
@@ -158,7 +156,16 @@ async fn clean_settles_stamp_anchors_and_the_native_extension_when_resolvable() 
     // A model rebind lands at the boundary; the third turn's anchor
     // records the binding that actually ran it.
     rig.manager
-        .send(&sid, None, "rebound", Some("fake-2"), None, None, true)
+        .send(
+            &sid,
+            None,
+            "rebound",
+            Some("fake-2"),
+            None,
+            None,
+            true,
+            false,
+        )
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| completions(events) == 3).await;
@@ -196,7 +203,16 @@ async fn a_model_rebind_accepted_mid_turn_leaves_the_running_turns_anchor_on_the
     })
     .await;
     rig.manager
-        .send(&sid, None, "rebound", Some("fake-2"), None, None, true)
+        .send(
+            &sid,
+            None,
+            "rebound",
+            Some("fake-2"),
+            None,
+            None,
+            true,
+            false,
+        )
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| completions(events) == 1).await;
@@ -228,7 +244,7 @@ async fn an_unclean_exit_stamps_a_boundary_only_anchor_despite_a_resolvable_tran
     write_transcript(&rig.store, &sid, "es1", b"prefix\n");
 
     rig.manager
-        .send(&sid, None, "die", None, None, None, true)
+        .send(&sid, None, "die", None, None, None, true, false)
         .await
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Failed).await;
@@ -317,7 +333,7 @@ async fn an_engine_interrupted_settle_with_queued_work_stamps_a_boundary_only_an
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Running).await;
     rig.manager
-        .send(&sid, None, "keep going", None, None, None, true)
+        .send(&sid, None, "keep going", None, None, None, true, false)
         .await
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Completed).await;
@@ -391,7 +407,7 @@ async fn a_turn_that_never_ran_stamps_no_anchor() {
     // runs the turn for real.
     rig.runner.fail_next_spawn();
     rig.manager
-        .send(&sid, None, "again", None, None, None, true)
+        .send(&sid, None, "again", None, None, None, true, false)
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
@@ -474,7 +490,7 @@ async fn anchors_survive_adoption_and_later_settles_append_to_them() {
 
     rig.manager.adopt_session("s-anchors").await.unwrap();
     rig.manager
-        .send("s-anchors", None, "carry on", None, None, None, true)
+        .send("s-anchors", None, "carry on", None, None, None, true, false)
         .await
         .unwrap();
     wait_state(&rig.store, "s-anchors", SessionState::Completed).await;

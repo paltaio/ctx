@@ -241,6 +241,12 @@ pub struct SessionSend {
     /// is not a switch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
+    /// After queueing, interrupt the agent's running turn or pending
+    /// rate-limit retry as `session.interrupt` would, so the queue
+    /// drains once the interrupted turn settles. The reply then carries
+    /// [`SessionSendOk`](super::SessionSendOk).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restart: bool,
 }
 
 /// Delivers text into an agent mid-turn, best-effort; the root agent
@@ -253,6 +259,11 @@ pub struct SessionSteer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     pub text: String,
+    /// When the steer is queued on an agent with a running turn or a
+    /// pending rate-limit retry, interrupt it as `session.interrupt`
+    /// would. No effect on an injected steer or an idle agent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restart: bool,
 }
 
 /// Queues a batch of user turns for one agent, one queue entry per
@@ -280,6 +291,9 @@ pub struct SessionRun {
     /// [`SessionSend`]; one binding per accepted request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
+    /// As on [`SessionSend`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restart: bool,
 }
 
 /// Cancels a running turn while keeping the session, sandbox, and

@@ -633,6 +633,7 @@ fn parse_session_send(
         model,
         effort,
         engine: None,
+        restart: false,
     }))
 }
 

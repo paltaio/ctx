@@ -266,6 +266,7 @@ async fn a_read_key_lists_but_touches_nothing_else() {
                 model: None,
                 effort: None,
                 engine: None,
+                restart: false,
             }),
         ),
         (
@@ -338,6 +339,7 @@ async fn tenants_see_and_reach_exactly_their_own_sessions() {
             model: None,
             effort: None,
             engine: None,
+            restart: false,
         }),
     )
     .await;
@@ -373,6 +375,7 @@ async fn tenants_see_and_reach_exactly_their_own_sessions() {
             model: None,
             effort: None,
             engine: None,
+            restart: false,
         }),
     )
     .await;

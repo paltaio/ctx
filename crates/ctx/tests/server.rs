@@ -22,8 +22,8 @@ use ctx::wire::{
     Event, EventFrame, Frame, FrameCodec, Hello, ImageBuild, ImageFetch, KitList, Log, LoginCancel,
     LoginInput, ProfileCreate, ProfileDelete, ProfileEnv, ProfileList, ProfileSetEnv,
     QuestionAnswer, ReqFrame, Request, ResFrame, SessionAttach, SessionCreate, SessionDelete,
-    SessionDetach, SessionList, SessionRun, SessionSend, SessionSetProfile, SessionState, Shutdown,
-    ToolRegister, ToolResult, ToolSpec,
+    SessionDetach, SessionList, SessionRun, SessionSend, SessionSetProfile, SessionState,
+    SessionSteer, Shutdown, ToolRegister, ToolResult, ToolSpec,
 };
 use ctx::{Ctx, SessionSpec};
 use futures_util::{SinkExt, StreamExt};
@@ -460,6 +460,7 @@ async fn unknown_and_unimplemented_ops_are_unsupported() {
             model: None,
             effort: None,
             engine: None,
+            restart: false,
         }),
     )
     .await;
@@ -1322,6 +1323,7 @@ async fn send_reopens_a_completed_session() {
             model: None,
             effort: None,
             engine: None,
+            restart: false,
         }),
     )
     .await;
@@ -1332,6 +1334,71 @@ async fn send_reopens_a_completed_session() {
     // The session runs a fresh turn and completes again.
     wait_state_frame(&mut client, "running").await;
     wait_state_frame(&mut client, "completed").await;
+}
+
+#[tokio::test]
+async fn restart_requests_answer_whether_they_interrupted() {
+    let d = core_daemon(SLOW_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+    let sid = create_session(&mut client).await;
+    let reads = FsStore::open(d.dir.path().join("state")).unwrap();
+    let turns = |events: &[Event]| {
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::TurnStarted(_)))
+            .count()
+    };
+    common_fake::wait_until(&reads, &sid, |events| turns(events) == 1).await;
+    let send = |text: &str, restart: bool| {
+        Request::SessionSend(SessionSend {
+            session: sid.clone(),
+            text: text.into(),
+            agent: None,
+            model: None,
+            effort: None,
+            engine: None,
+            restart,
+        })
+    };
+
+    // Without restart the reply carries no data.
+    send_req(&mut client, "c2", &send("queued behind", false)).await;
+    let mut events = Vec::new();
+    let res = next_res_collecting(&mut client, &mut events).await;
+    assert!(res.ok, "send failed: {res:?}");
+    assert_eq!(res.data, None);
+
+    send_req(&mut client, "c3", &send("restart now", true)).await;
+    let res = next_res_collecting(&mut client, &mut events).await;
+    assert!(res.ok, "restart send failed: {res:?}");
+    assert_eq!(res.data, Some(json!({"interrupted": true})));
+    common_fake::wait_until(&reads, &sid, |events| {
+        common_fake::interrupts(events).len() == 1 && turns(events) == 2
+    })
+    .await;
+
+    send_req(
+        &mut client,
+        "c4",
+        &Request::SessionSteer(SessionSteer {
+            session: sid.clone(),
+            agent: None,
+            text: "steer now".into(),
+            restart: true,
+        }),
+    )
+    .await;
+    let res = next_res_collecting(&mut client, &mut events).await;
+    assert!(res.ok, "restart steer failed: {res:?}");
+    assert_eq!(
+        res.data,
+        Some(json!({"delivery": "queued", "interrupted": true}))
+    );
+    common_fake::wait_until(&reads, &sid, |events| {
+        common_fake::interrupts(events).len() == 2 && turns(events) == 3
+    })
+    .await;
 }
 
 /// The collected `agent.engine` frame, or the next one on the stream.
@@ -1346,6 +1413,10 @@ async fn rebind_frame<T: AsyncRead + AsyncWrite + Unpin>(
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one choreography drives the send, the run, and their rebind assertions"
+)]
 async fn a_send_and_a_run_rebind_the_engine_over_the_wire() {
     let alpha = common_fake::ScriptEngine::configured(
         "alpha",
@@ -1400,6 +1471,7 @@ async fn a_send_and_a_run_rebind_the_engine_over_the_wire() {
             model: Some("fake-2".into()),
             effort: None,
             engine: Some("beta".into()),
+            restart: false,
         }),
     )
     .await;
@@ -1429,6 +1501,7 @@ async fn a_send_and_a_run_rebind_the_engine_over_the_wire() {
             model: Some("fake-1".into()),
             effort: None,
             engine: Some("alpha".into()),
+            restart: false,
         }),
     )
     .await;
@@ -1481,6 +1554,7 @@ async fn attach_to_a_broken_session_replays_backfill_then_the_seq_zero_broken_fr
             model: None,
             effort: None,
             engine: None,
+            restart: false,
         }),
     )
     .await;
@@ -1597,6 +1671,7 @@ async fn a_break_while_attached_delivers_the_seq_zero_broken_frame_live() {
             model: None,
             effort: None,
             engine: None,
+            restart: false,
         }),
     )
     .await;
@@ -1634,6 +1709,7 @@ async fn attach_to_a_broken_session_replays_the_full_log_past_a_stale_snapshot()
                 model: None,
                 effort: None,
                 engine: None,
+                restart: false,
             }),
         )
         .await;
@@ -1652,6 +1728,7 @@ async fn attach_to_a_broken_session_replays_the_full_log_past_a_stale_snapshot()
             model: None,
             effort: None,
             engine: None,
+            restart: false,
         }),
     )
     .await;
@@ -1883,6 +1960,7 @@ async fn send_resumes_an_orphaned_session_and_rebinds_its_sockets() {
             model: None,
             effort: None,
             engine: None,
+            restart: false,
         }),
     )
     .await;
@@ -3796,6 +3874,7 @@ async fn set_profile_switches_the_mount_and_resumes_the_same_conversation() {
             model: None,
             effort: None,
             engine: None,
+            restart: false,
         }),
     )
     .await;

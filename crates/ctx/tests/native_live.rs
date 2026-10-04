@@ -102,7 +102,7 @@ fn test_config(state: &Path) -> Config {
 /// Asserts the drive ops naming an observe-only node answer invalid.
 async fn assert_observe_only(manager: &SessionManager, sid: &str, agent: &str) {
     let err = manager
-        .send(sid, Some(agent), "hello", None, None, None, true)
+        .send(sid, Some(agent), "hello", None, None, None, true, false)
         .await
         .unwrap_err();
     assert!(

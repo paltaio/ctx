@@ -19,8 +19,9 @@ use serde_json::json;
 mod common_fake;
 
 use common_fake::{
-    EXIT_OK, ScriptEngine, create_spec, decode, final_line, input_seq, lines, listing, rig,
-    rig_with, root_turns, seq_log, session_line, sleep_line, wait_state, wait_until,
+    EXIT_OK, ScriptEngine, create_spec, decode, final_line, held_turn, input_seq, interrupts,
+    lines, listing, rig, rig_with, root_turns, seq_log, session_line, sleep_line, wait_state,
+    wait_text, wait_until,
 };
 
 fn steer_texts(events: &[Event]) -> Vec<(&str, Delivery, &str)> {
@@ -67,12 +68,13 @@ async fn a_steer_on_an_idle_agent_queues_and_drains_at_the_next_boundary() {
 
     // No injected advertisement: the steer degrades to the send queue,
     // and the idle agent picks it up at once.
-    let delivery = rig
+    let ok = rig
         .manager
-        .steer(&sid, None, "pick it back up")
+        .steer(&sid, None, "pick it back up", false)
         .await
         .unwrap();
-    assert_eq!(delivery, Delivery::Queued);
+    assert_eq!(ok.delivery, Delivery::Queued);
+    assert_eq!(ok.interrupted, None);
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
 
     // The queued text drains as the next turn's prompt, with none of
@@ -103,7 +105,7 @@ async fn a_steer_on_an_idle_agent_queues_and_drains_at_the_next_boundary() {
     // A finished root stays invalid: steer never reopens a session.
     let err = rig
         .manager
-        .steer(&sid, None, "one more thing")
+        .steer(&sid, None, "one more thing", false)
         .await
         .unwrap_err();
     assert!(
@@ -145,9 +147,10 @@ async fn an_injected_steer_joins_the_running_turn() {
 
     let delivery = rig
         .manager
-        .steer(&sid, None, "focus on the tests")
+        .steer(&sid, None, "focus on the tests", false)
         .await
-        .unwrap();
+        .unwrap()
+        .delivery;
     assert_eq!(delivery, Delivery::Injected);
 
     // The text reaches the engine seam through the parser channel, and
@@ -199,9 +202,10 @@ async fn a_refused_injection_requeues_with_its_row_and_the_delivering_turn_lists
     // injected; its parser then refuses the text.
     let delivery = rig
         .manager
-        .steer(&sid, None, "focus on the tests")
+        .steer(&sid, None, "focus on the tests", false)
         .await
-        .unwrap();
+        .unwrap()
+        .delivery;
     assert_eq!(delivery, Delivery::Injected);
     wait_until(&rig.store, &sid, |events| {
         events
@@ -238,7 +242,7 @@ async fn an_empty_steer_is_invalid_and_records_nothing() {
     wait_state(&rig.store, &sid, SessionState::Running).await;
     let before = seq_log(&rig.store, &sid).len();
 
-    let err = rig.manager.steer(&sid, None, "").await.unwrap_err();
+    let err = rig.manager.steer(&sid, None, "", false).await.unwrap_err();
     assert!(
         matches!(&err, SessionError::NotSteerable { detail, .. } if detail == "empty text"),
         "got {err:?}"
@@ -261,7 +265,11 @@ async fn a_steer_of_an_unknown_agent_is_invalid() {
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Running).await;
 
-    let err = rig.manager.steer(&sid, Some("a9"), "hi").await.unwrap_err();
+    let err = rig
+        .manager
+        .steer(&sid, Some("a9"), "hi", false)
+        .await
+        .unwrap_err();
     assert!(
         matches!(err, SessionError::NotSteerable { .. }),
         "got {err:?}"
@@ -295,7 +303,11 @@ async fn a_native_advert_short_of_injected_is_unsupported() {
     })
     .await;
 
-    let err = rig.manager.steer(&sid, Some("a2"), "hi").await.unwrap_err();
+    let err = rig
+        .manager
+        .steer(&sid, Some("a2"), "hi", false)
+        .await
+        .unwrap_err();
     assert!(
         matches!(err, SessionError::SteerUnsupported { .. }),
         "got {err:?}"
@@ -332,7 +344,7 @@ async fn a_native_node_steers_only_while_its_turn_is_in_flight() {
 
     let err = rig
         .manager
-        .steer(&sid, Some("a2"), "not yet")
+        .steer(&sid, Some("a2"), "not yet", false)
         .await
         .unwrap_err();
     assert!(
@@ -341,7 +353,12 @@ async fn a_native_node_steers_only_while_its_turn_is_in_flight() {
     );
     assert_eq!(err.wire_code(), ErrorCode::Invalid);
 
-    let delivery = rig.manager.steer(&sid, Some("a3"), "go now").await.unwrap();
+    let delivery = rig
+        .manager
+        .steer(&sid, Some("a3"), "go now", false)
+        .await
+        .unwrap()
+        .delivery;
     assert_eq!(delivery, Delivery::Injected);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while rig.engine.steered_texts().is_empty() {
@@ -383,7 +400,11 @@ async fn a_native_target_without_an_advertisement_is_unsupported() {
     })
     .await;
 
-    let err = rig.manager.steer(&sid, Some("a2"), "hi").await.unwrap_err();
+    let err = rig
+        .manager
+        .steer(&sid, Some("a2"), "hi", false)
+        .await
+        .unwrap_err();
     assert!(
         matches!(err, SessionError::SteerUnsupported { .. }),
         "got {err:?}"
@@ -400,10 +421,122 @@ async fn a_native_target_without_an_advertisement_is_unsupported() {
         })
     })
     .await;
-    let err = rig.manager.steer(&sid, Some("a2"), "hi").await.unwrap_err();
+    let err = rig
+        .manager
+        .steer(&sid, Some("a2"), "hi", false)
+        .await
+        .unwrap_err();
     assert!(
         matches!(err, SessionError::NotSteerable { .. }),
         "got {err:?}"
     );
     assert_eq!(err.wire_code(), ErrorCode::Invalid);
+}
+
+#[tokio::test]
+async fn a_restart_steer_on_a_turn_without_mid_turn_input_queues_and_interrupts() {
+    let rig = rig(&[
+        held_turn("es1", "working"),
+        lines(&[final_line("steered"), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("long haul"))
+        .await
+        .unwrap();
+    wait_text(&rig.store, &sid, "working").await;
+
+    let ok = rig
+        .manager
+        .steer(&sid, None, "stop and test", true)
+        .await
+        .unwrap();
+    assert_eq!(ok.delivery, Delivery::Queued);
+    assert_eq!(ok.interrupted, Some(true));
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(interrupts(&events).len(), 1);
+    assert_eq!(
+        steer_texts(&events),
+        vec![("a1", Delivery::Queued, "stop and test")]
+    );
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[1].prompt, "stop and test");
+    assert_eq!(specs[1].engine_session.as_deref(), Some("es1"));
+    assert_eq!(rebind_events(&events), 0);
+}
+
+#[tokio::test]
+async fn a_restart_steer_the_turn_takes_is_injected_without_an_interrupt() {
+    let engine = ScriptEngine::new(&[lines(&[
+        sleep_line(1500),
+        final_line("done"),
+        EXIT_OK.to_owned(),
+    ])])
+    .with_steer_advert(SteerAdvert {
+        main: Some(SteerClass::Injected),
+        native: None,
+    });
+    let rig = rig_with(engine, ManagerConfig::default(), HarnessConfig::default());
+    let sid = rig
+        .manager
+        .create_session(create_spec("stay on it"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+
+    let ok = rig
+        .manager
+        .steer(&sid, None, "focus on the tests", true)
+        .await
+        .unwrap();
+    assert_eq!(ok.delivery, Delivery::Injected);
+    assert_eq!(ok.interrupted, Some(false));
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert!(interrupts(&events).is_empty());
+    assert_eq!(rig.engine.specs().len(), 1);
+    assert_eq!(rig.engine.steered_texts(), vec!["focus on the tests"]);
+}
+
+#[tokio::test]
+async fn a_restart_steer_on_an_idle_agent_queues_without_an_interrupt() {
+    let rig = rig(&[
+        held_turn("es1", "working"),
+        lines(&[final_line("resumed"), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("long haul"))
+        .await
+        .unwrap();
+    wait_text(&rig.store, &sid, "working").await;
+    rig.manager.interrupt(&sid, None).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
+
+    let ok = rig
+        .manager
+        .steer(&sid, None, "pick it back up", true)
+        .await
+        .unwrap();
+    assert_eq!(ok.delivery, Delivery::Queued);
+    assert_eq!(ok.interrupted, Some(false));
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(interrupts(&events).len(), 1, "only the earlier interrupt");
+    assert_eq!(rig.engine.specs()[1].prompt, "pick it back up");
+
+    // A finished target stays invalid, restart or not.
+    let err = rig
+        .manager
+        .steer(&sid, None, "one more thing", true)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SessionError::NotSteerable { .. }),
+        "got {err:?}"
+    );
+    assert_eq!(err.wire_code(), ErrorCode::Invalid);
+    assert_eq!(rig.engine.specs().len(), 2, "no turn started");
 }

@@ -289,7 +289,7 @@ async fn an_applied_profile_switch_reauthors_the_session_files() {
     // An unwatched next turn runs against the re-authored config as
     // is: nothing rewrites it back to the old profile's entry.
     rig.manager
-        .send(&sid, None, "again", None, None, None, true)
+        .send(&sid, None, "again", None, None, None, true, false)
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| {

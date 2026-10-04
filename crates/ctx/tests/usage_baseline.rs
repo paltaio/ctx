@@ -82,7 +82,7 @@ async fn settled_totals_ride_only_the_next_turn_of_the_same_engine_session() {
 
     for (n, prompt) in [(2, "again"), (3, "move")] {
         rig.manager
-            .send(&sid, None, prompt, None, None, None, true)
+            .send(&sid, None, prompt, None, None, None, true, false)
             .await
             .unwrap();
         wait_until(&rig.store, &sid, |events| completions(events) == n).await;
@@ -90,7 +90,7 @@ async fn settled_totals_ride_only_the_next_turn_of_the_same_engine_session() {
     let expected = BTreeMap::from([("fake".to_owned(), baseline("es1", 0.03))]);
     wait_baselines(&rig.store, &sid, &expected).await;
     rig.manager
-        .send(&sid, None, "after the move", None, None, None, true)
+        .send(&sid, None, "after the move", None, None, None, true, false)
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| completions(events) == 4).await;
@@ -169,7 +169,16 @@ async fn adoption_restores_the_stored_baseline_for_the_next_turn() {
 
     rig.manager.adopt_session("s-baseline").await.unwrap();
     rig.manager
-        .send("s-baseline", None, "carry on", None, None, None, true)
+        .send(
+            "s-baseline",
+            None,
+            "carry on",
+            None,
+            None,
+            None,
+            true,
+            false,
+        )
         .await
         .unwrap();
     wait_state(&rig.store, "s-baseline", SessionState::Completed).await;
@@ -194,7 +203,7 @@ async fn a_turn_ending_without_a_settlement_leaves_the_baseline_unchanged() {
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
     rig.manager
-        .send(&sid, None, "long haul", None, None, None, true)
+        .send(&sid, None, "long haul", None, None, None, true, false)
         .await
         .unwrap();
     let events = wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
@@ -250,6 +259,7 @@ async fn a_switch_away_and_back_keeps_each_engines_baseline() {
             None,
             Some("beta"),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -263,6 +273,7 @@ async fn a_switch_away_and_back_keeps_each_engines_baseline() {
             None,
             Some("alpha"),
             true,
+            false,
         )
         .await
         .unwrap();

@@ -74,7 +74,7 @@ async fn broken_session(rig: &FaultRig) -> String {
     rig.fault.fail_appends();
     let err = rig
         .manager
-        .send(&sid, None, "trigger", None, None, None, true)
+        .send(&sid, None, "trigger", None, None, None, true, false)
         .await
         .unwrap_err();
     assert!(matches!(err, SessionError::Internal { .. }), "got {err:?}");
@@ -103,7 +103,7 @@ async fn a_failed_event_append_breaks_the_session_and_signals_broken() {
     rig.fault.fail_appends();
     let err = rig
         .manager
-        .send(&sid, None, "another", None, None, None, true)
+        .send(&sid, None, "another", None, None, None, true, false)
         .await
         .unwrap_err();
     assert!(matches!(err, SessionError::Internal { .. }), "got {err:?}");
@@ -146,7 +146,7 @@ async fn a_broken_session_rejects_wire_mutations_with_internal() {
     // code the carve-out requires.
     let err = rig
         .manager
-        .send(&sid, None, "again", None, None, None, true)
+        .send(&sid, None, "again", None, None, None, true, false)
         .await
         .unwrap_err();
     assert!(
@@ -222,7 +222,7 @@ async fn a_raw_log_open_failure_at_turn_start_breaks_the_session() {
     // before any TurnStarted is emitted.
     rig.fault.fail_raw_turns();
     rig.manager
-        .send(&sid, None, "again", None, None, None, true)
+        .send(&sid, None, "again", None, None, None, true, false)
         .await
         .unwrap();
 
@@ -282,6 +282,7 @@ async fn a_batch_whose_turn_never_starts_stays_at_the_head_of_the_queue() {
             None,
             None,
             true,
+            false,
         )
         .await
         .unwrap();

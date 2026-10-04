@@ -1461,6 +1461,8 @@ pub(crate) fn spawn_spec(prompt: &str) -> SpawnSpec {
 
 pub(crate) const EXIT_OK: &str = r#"{"exit":"completed"}"#;
 
+pub(crate) const EXIT_FAILED: &str = r#"{"exit":"failed"}"#;
+
 pub(crate) fn lines<T: AsRef<str>>(parts: &[T]) -> String {
     let mut script = parts
         .iter()
@@ -1525,6 +1527,17 @@ pub(crate) fn unix_now() -> i64 {
             .as_secs(),
     )
     .unwrap()
+}
+
+/// A turn that announces its engine session, emits `mark` as agent
+/// text, then idles until something cuts it.
+pub(crate) fn held_turn(session: &str, mark: &str) -> String {
+    lines(&[
+        session_line(session),
+        text_line(mark),
+        sleep_line(30_000),
+        EXIT_OK.to_owned(),
+    ])
 }
 
 pub(crate) fn long_turn() -> String {
@@ -1599,6 +1612,29 @@ pub(crate) async fn wait_until(
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+/// The agent of every `turn.interrupted`, in log order.
+pub(crate) fn interrupts(events: &[Event]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::TurnInterrupted(t) => Some(t.agent_id.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Polls the log until some agent text equals `mark`: the turn that
+/// emits it is running and its earlier lines, the engine session
+/// included, have been recorded.
+pub(crate) async fn wait_text(store: &FsStore, sid: &str, mark: &str) -> Vec<Event> {
+    wait_until(store, sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentText(t) if t.text == mark))
+    })
+    .await
 }
 
 pub(crate) async fn wait_state(store: &FsStore, sid: &str, state: SessionState) -> Vec<Event> {

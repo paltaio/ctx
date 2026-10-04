@@ -12,6 +12,16 @@ pub(crate) fn completions(events: &[Event]) -> usize {
         .count()
 }
 
+/// The log index of the agent's `n`th `turn.started`, counting from 0.
+pub(crate) fn nth_turn_start(events: &[Event], agent: &str, n: usize) -> Option<usize> {
+    events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e, Event::TurnStarted(t) if t.agent_id == agent))
+        .nth(n)
+        .map(|(i, _)| i)
+}
+
 /// Every `agent.carry` lands after its turn's `turn.started` and before
 /// that turn's content: the agent's last turn or content event before
 /// the record is the turn start.

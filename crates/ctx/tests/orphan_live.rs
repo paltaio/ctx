@@ -192,7 +192,16 @@ async fn settle_then_sleep(
     })
     .await;
     manager
-        .send(sid, None, &sleep_prompt(engine), None, None, None, true)
+        .send(
+            sid,
+            None,
+            &sleep_prompt(engine),
+            None,
+            None,
+            None,
+            true,
+            false,
+        )
         .await
         .unwrap();
 }

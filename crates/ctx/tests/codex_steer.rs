@@ -113,15 +113,17 @@ async fn mid_turn_steers_inject_into_the_child_and_the_main_agent() {
 
     let delivery = rig
         .manager
-        .steer(&sid, Some("a2"), "focus the child")
+        .steer(&sid, Some("a2"), "focus the child", false)
         .await
-        .unwrap();
+        .unwrap()
+        .delivery;
     assert_eq!(delivery, Delivery::Injected);
     let delivery = rig
         .manager
-        .steer(&sid, None, "focus the main")
+        .steer(&sid, None, "focus the main", false)
         .await
-        .unwrap();
+        .unwrap()
+        .delivery;
     assert_eq!(delivery, Delivery::Injected);
 
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
@@ -170,7 +172,7 @@ async fn an_idle_child_answers_invalid() {
 
     let err = rig
         .manager
-        .steer(&sid, Some("a2"), "too late")
+        .steer(&sid, Some("a2"), "too late", false)
         .await
         .unwrap_err();
     assert!(
@@ -243,9 +245,10 @@ async fn an_unwatched_turn_degrades_a_mid_turn_steer_to_the_queue() {
 
     let delivery = rig
         .manager
-        .steer(&sid, None, "sharpen focus")
+        .steer(&sid, None, "sharpen focus", false)
         .await
-        .unwrap();
+        .unwrap()
+        .delivery;
     assert_eq!(delivery, Delivery::Queued);
 
     // The queued text drains as the next turn's prompt.
@@ -296,7 +299,7 @@ async fn an_announced_child_answers_invalid_until_its_turn_starts() {
 
     let err = rig
         .manager
-        .steer(&sid, Some("a2"), "not yet")
+        .steer(&sid, Some("a2"), "not yet", false)
         .await
         .unwrap_err();
     assert!(
@@ -311,8 +314,8 @@ async fn an_announced_child_answers_invalid_until_its_turn_starts() {
     // Once the child's turn/started lands, the same target injects.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let delivery = loop {
-        if let Ok(delivery) = rig.manager.steer(&sid, Some("a2"), "go now").await {
-            break delivery;
+        if let Ok(ok) = rig.manager.steer(&sid, Some("a2"), "go now", false).await {
+            break ok.delivery;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -370,7 +373,12 @@ async fn a_handshake_window_steer_lands_at_the_next_boundary() {
 
     // Accept-time truth: the watched turn advertises the channel, so
     // the answer is injected even though delivery is still pending.
-    let delivery = rig.manager.steer(&sid, None, "focus").await.unwrap();
+    let delivery = rig
+        .manager
+        .steer(&sid, None, "focus", false)
+        .await
+        .unwrap()
+        .delivery;
     assert_eq!(delivery, Delivery::Injected);
 
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;

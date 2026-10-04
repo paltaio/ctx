@@ -15,7 +15,9 @@
 //! is read back by codex through the `ctx history` command the carry
 //! names; two differently bound sends queued behind a running codex turn
 //! run in order, one on opencode and one back on codex, each turn listing
-//! exactly its own input.
+//! exactly its own input; a send with `restart` interrupts a running
+//! codex turn and runs next on opencode, and the same from claude to
+//! codex.
 //!
 //! Run explicitly (needs a logged-in host claude, a logged-in host
 //! codex - `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
@@ -74,7 +76,7 @@ mod common_sandbox;
 #[path = "common/shim.rs"]
 #[expect(dead_code, reason = "this binary uses only the shim builder")]
 mod common_shim;
-use common_events::{assert_carry_follows_turn_started, completions};
+use common_events::{assert_carry_follows_turn_started, completions, nth_turn_start};
 use common_image::TEST_TAG;
 use common_live::{LiveEngine, build_test_image, seed_engine, seed_state, wait_until};
 
@@ -1254,6 +1256,16 @@ fn root_turn_engines(log: &[(u64, Event)]) -> Vec<(String, Option<Vec<u64>>)> {
     turns
 }
 
+/// The seq of the root's `agent.input` row carrying the text.
+fn input_row(log: &[(u64, Event)], text: &str) -> u64 {
+    log.iter()
+        .find_map(|(seq, e)| match e {
+            Event::AgentInput(i) if i.agent_id == "a1" && i.text == text => Some(*seq),
+            _ => None,
+        })
+        .unwrap()
+}
+
 /// A codex root runs a slow command while two sends queue behind it, the
 /// first bound to opencode and the second back to codex: the sends run
 /// in accept order, one turn each on its own engine, every turn listing
@@ -1333,20 +1345,18 @@ async fn differently_bound_sends_behind_a_codex_turn_run_on_their_own_engines() 
             "one completion for the three turns"
         );
         let log = seq_log(&reads, &sid);
-        let row = |text: &str| {
-            log.iter()
-                .find_map(|(seq, e)| match e {
-                    Event::AgentInput(i) if i.agent_id == "a1" && i.text == text => Some(*seq),
-                    _ => None,
-                })
-                .unwrap()
-        };
         assert_eq!(
             root_turn_engines(&log),
             vec![
-                ("codex".to_owned(), Some(vec![row(SLOW_PROMPT)])),
-                ("opencode".to_owned(), Some(vec![row(ALPHA_PROMPT)])),
-                ("codex".to_owned(), Some(vec![row(BRAVO_PROMPT)])),
+                ("codex".to_owned(), Some(vec![input_row(&log, SLOW_PROMPT)])),
+                (
+                    "opencode".to_owned(),
+                    Some(vec![input_row(&log, ALPHA_PROMPT)])
+                ),
+                (
+                    "codex".to_owned(),
+                    Some(vec![input_row(&log, BRAVO_PROMPT)])
+                ),
             ],
             "each send runs its own turn on its own engine, listing its own row"
         );
@@ -1421,4 +1431,159 @@ async fn differently_bound_sends_behind_a_codex_turn_run_on_their_own_engines() 
         std::panic::resume_unwind(panic);
     }
     killed.expect("the session sandbox should be destroyed");
+}
+
+/// The root runs a slow command on `from`, and a send bound to `to`
+/// with `restart` switches mid-turn: the running turn settles as
+/// interrupted, `agent.engine` names `to` before the next
+/// `turn.started`, the replay carry is delivered, the new turn lists
+/// only the restart send, and `to` answers it.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one choreography drives the restart, turn order, carry, and answer assertions"
+)]
+async fn restart_switches_the_running_turn(
+    (from, from_model, from_effort): (&LiveEngine, &str, Option<&str>),
+    (to, to_model, to_effort): (&LiveEngine, &str, Option<&str>),
+    slow_prompt: &str,
+) {
+    build_test_image().await;
+    let (state, _from_profile) = seed_state(from).await;
+    seed_engine(state.path(), to).await;
+    let state_dir = state.path().to_owned();
+    let reads = FsStore::open(&state_dir).unwrap();
+
+    let mut config = test_config(&state_dir);
+    if to.id == "opencode" {
+        config.engines.insert(
+            "opencode".to_owned(),
+            EngineConfig {
+                windows: BTreeMap::from([(OPENCODE_MODEL.to_owned(), OPENCODE_WINDOW)]),
+                ..EngineConfig::default()
+            },
+        );
+    }
+    let ctx = Ctx::builder().config(config).build().await.unwrap();
+    let sess = ctx
+        .create_session(switch_spec(
+            &[from.id, to.id],
+            from.id,
+            from_model,
+            from_effort,
+            slow_prompt,
+        ))
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!(
+        "live {} -> {} restart-switch session {sid} created",
+        from.id, to.id
+    );
+
+    let outcome = AssertUnwindSafe(async {
+        wait_until(&reads, &sid, STAGE_WAIT, |events| {
+            events
+                .iter()
+                .any(|e| matches!(e, Event::ToolStarted(t) if t.agent_id == "a1"))
+        })
+        .await;
+        let interrupted = ctx
+            .manager()
+            .send(
+                &sid,
+                None,
+                ALPHA_PROMPT,
+                Some(to_model),
+                to_effort,
+                Some(to.id),
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(interrupted, "the running turn was cut");
+
+        // The session completes once, when the restart turn ends with
+        // nothing queued.
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| {
+            nth_turn_start(events, "a1", 1).is_some_and(|next| completions(&events[next..]) >= 1)
+        })
+        .await;
+        let next = nth_turn_start(&events, "a1", 1).unwrap();
+        assert_eq!(
+            completions(&events),
+            1,
+            "the interrupted turn completes nothing"
+        );
+        let cut = events
+            .iter()
+            .position(|e| matches!(e, Event::TurnInterrupted(t) if t.agent_id == "a1"))
+            .expect("the running turn settles as interrupted");
+        let switched = events
+            .iter()
+            .position(|e| matches!(e, Event::AgentEngine(s) if s.engine == to.id))
+            .expect("the binding applies at the drain");
+        assert!(
+            cut < switched && switched < next,
+            "interrupt {cut}, switch {switched}, next turn {next}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::EngineDied(_))),
+            "the interrupt is not an engine death"
+        );
+        assert_eq!(engine_switches(&events), vec![to.id.to_owned()]);
+
+        let log = seq_log(&reads, &sid);
+        assert_carry_delivered(&log, 0, CarryFraming::Replay, 0);
+        assert_eq!(
+            root_turn_engines(&log),
+            vec![
+                (from.id.to_owned(), Some(vec![input_row(&log, slow_prompt)])),
+                (to.id.to_owned(), Some(vec![input_row(&log, ALPHA_PROMPT)])),
+            ],
+            "the interrupted input stays consumed by its own turn"
+        );
+        let answer = last_result_text(&events);
+        assert!(
+            answer.to_lowercase().contains("alpha"),
+            "{} answers the restart send: {answer:?}",
+            to.id
+        );
+        eprintln!("restart switch ok: answer {answer:?}");
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+}
+
+/// A running codex turn switches to opencode through a restart send.
+#[tokio::test]
+#[ignore = "requires the local docker daemon, codex credentials, and an OPENROUTER_API_KEY"]
+async fn a_restart_send_switches_a_running_codex_turn_to_opencode() {
+    restart_switches_the_running_turn(
+        (&LiveEngine::codex(), CODEX_MODEL, Some("low")),
+        (&LiveEngine::opencode(), OPENCODE_MODEL, None),
+        SLOW_PROMPT,
+    )
+    .await;
+}
+
+const CLAUDE_SLOW_PROMPT: &str = "Use the Bash tool to run exactly this one command: sleep 20\n\
+    Do not run anything else. Then reply with exactly one word: done";
+
+/// A running claude turn switches to codex through a restart send.
+#[tokio::test]
+#[ignore = "requires the local docker daemon plus claude and codex credentials"]
+async fn a_restart_send_switches_a_running_claude_turn_to_codex() {
+    restart_switches_the_running_turn(
+        (&LiveEngine::claude(), CLAUDE_MODEL, None),
+        (&LiveEngine::codex(), CODEX_MODEL, Some("low")),
+        CLAUDE_SLOW_PROMPT,
+    )
+    .await;
 }

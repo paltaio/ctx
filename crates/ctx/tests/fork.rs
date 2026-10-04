@@ -50,8 +50,8 @@ mod common_wire;
 use common_driver::FakeDriver;
 use common_events::completions;
 use common_fake::{
-    EXIT_OK, ScriptEngine, create_spec, final_line, lines, rig, sleep_line, text_line, usage_line,
-    wait_state, wait_until, write_kit,
+    EXIT_FAILED, EXIT_OK, ScriptEngine, create_spec, final_line, lines, rig, sleep_line, text_line,
+    usage_line, wait_state, wait_until, write_kit,
 };
 use common_wire::{Client, connect};
 
@@ -59,8 +59,6 @@ const WAIT: Duration = Duration::from_secs(10);
 
 /// One fake turn that finishes immediately.
 const FAST_SCRIPT: &str = "{\"final\":\"done\"}\n{\"exit\":\"completed\"}\n";
-
-const EXIT_FAILED: &str = r#"{"exit":"failed"}"#;
 
 // Daemon scaffolding, shared with the scope tests' shape: a full core
 // with the fake engine plus a second adapter, on a unix socket.
@@ -814,6 +812,7 @@ async fn the_parent_records_the_fork_and_a_live_turn_completes_unaffected() {
             model: None,
             effort: None,
             engine: None,
+            restart: false,
         }),
     )
     .await;
@@ -874,6 +873,7 @@ async fn the_fork_prefix_snapshot_filters_the_prefix_and_a_fork_of_fork_flattens
             model: None,
             effort: None,
             engine: None,
+            restart: false,
         }),
     )
     .await;
@@ -1172,7 +1172,7 @@ async fn a_fork_at_a_mid_turn_inputs_seq_inherits_the_running_turns_exchange() {
     wait_until(&rig.store, &sid, |events| completions(events) == 1).await;
 
     rig.manager
-        .send(&sid, None, "keep going", None, None, None, true)
+        .send(&sid, None, "keep going", None, None, None, true, false)
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| {
@@ -1186,7 +1186,7 @@ async fn a_fork_at_a_mid_turn_inputs_seq_inherits_the_running_turns_exchange() {
     // The second turn is sleeping; this input is accepted mid-turn and
     // consumed by the third.
     rig.manager
-        .send(&sid, None, "edited", None, None, None, true)
+        .send(&sid, None, "edited", None, None, None, true, false)
         .await
         .unwrap();
     // The queued edit keeps the session running across the second
@@ -1239,12 +1239,12 @@ async fn anchor_and_usage_rules_resolve_identical_inherited_history() {
     let sid = rig.manager.create_session(spec).await.unwrap();
     wait_until(&rig.store, &sid, |events| completions(events) == 1).await;
     rig.manager
-        .send(&sid, None, "fail", None, None, None, true)
+        .send(&sid, None, "fail", None, None, None, true, false)
         .await
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Failed).await;
     rig.manager
-        .send(&sid, None, "recover", None, None, None, true)
+        .send(&sid, None, "recover", None, None, None, true, false)
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
@@ -1284,7 +1284,7 @@ async fn lost_newest_anchors_degrade_to_usage_scanned_boundaries() {
     wait_until(&rig.store, &sid, |events| completions(events) == 1).await;
     for (n, text) in [(2, "again"), (3, "once more")] {
         rig.manager
-            .send(&sid, None, text, None, None, None, true)
+            .send(&sid, None, text, None, None, None, true, false)
             .await
             .unwrap();
         wait_until(&rig.store, &sid, |events| completions(events) == n).await;

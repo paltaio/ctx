@@ -204,6 +204,7 @@ async fn a_model_rebind_rearms_the_window_from_the_windows_map() {
             None,
             None,
             true,
+            false,
         )
         .await
         .unwrap();
@@ -253,6 +254,7 @@ async fn a_rebind_to_a_model_the_map_misses_arms_the_default_window() {
             None,
             None,
             true,
+            false,
         )
         .await
         .unwrap();
@@ -436,7 +438,7 @@ async fn a_reopened_root_adopted_after_restart_rearms_the_ladder() {
     rig.store.create_session(sid, &meta).unwrap();
     rig.manager.adopt_session(sid).await.unwrap();
     rig.manager
-        .send(sid, None, "go again", None, None, None, true)
+        .send(sid, None, "go again", None, None, None, true, false)
         .await
         .unwrap();
 
@@ -1162,7 +1164,7 @@ async fn a_watched_turn_reclobbers_tampered_session_files_and_skills() {
     std::fs::remove_dir_all(engine_dir.join("skills/guide")).unwrap();
 
     rig.manager
-        .send(&sid, None, "go again", None, None, None, true)
+        .send(&sid, None, "go again", None, None, None, true, false)
         .await
         .unwrap();
     wait_completions(&rig, &sid, 2).await;
@@ -1256,7 +1258,7 @@ async fn a_watched_turn_reclobbers_the_tampered_mcp_config_and_plugin() {
     std::fs::remove_dir_all(plugin.join("skills/guide")).unwrap();
 
     rig.manager
-        .send(&sid, None, "go again", None, None, None, true)
+        .send(&sid, None, "go again", None, None, None, true, false)
         .await
         .unwrap();
     wait_completions(&rig, &sid, 2).await;
@@ -1326,7 +1328,7 @@ async fn a_watched_turn_replaces_symlinks_planted_over_the_skills_dir_and_config
     std::os::unix::fs::symlink(&canary, engine_dir.join("config.toml.tmp")).unwrap();
 
     rig.manager
-        .send(&sid, None, "go again", None, None, None, true)
+        .send(&sid, None, "go again", None, None, None, true, false)
         .await
         .unwrap();
     wait_completions(&rig, &sid, 2).await;
@@ -1396,7 +1398,7 @@ async fn a_watched_turn_repairs_directories_planted_at_the_temp_and_dest_paths()
     std::fs::write(engine_dir.join("AGENTS.md/planted"), "x").unwrap();
 
     rig.manager
-        .send(&sid, None, "go again", None, None, None, true)
+        .send(&sid, None, "go again", None, None, None, true, false)
         .await
         .unwrap();
     wait_completions(&rig, &sid, 2).await;

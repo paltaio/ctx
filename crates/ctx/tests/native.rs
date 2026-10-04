@@ -776,7 +776,7 @@ async fn wire_requests_naming_a_native_node_fail_invalid() {
 
     let err = rig
         .manager
-        .send(&sid, Some("a2"), "hello", None, None, None, true)
+        .send(&sid, Some("a2"), "hello", None, None, None, true, false)
         .await
         .unwrap_err();
     assert!(
@@ -794,6 +794,7 @@ async fn wire_requests_naming_a_native_node_fail_invalid() {
             None,
             None,
             true,
+            false,
         )
         .await
         .unwrap_err();
@@ -992,7 +993,7 @@ async fn driving_a_codex_opened_child_node_fails_observe_only() {
 
     let err = rig
         .manager
-        .send(&sid, Some("a2"), "hello", None, None, None, true)
+        .send(&sid, Some("a2"), "hello", None, None, None, true, false)
         .await
         .unwrap_err();
     assert!(
@@ -1009,6 +1010,7 @@ async fn driving_a_codex_opened_child_node_fails_observe_only() {
             None,
             None,
             true,
+            false,
         )
         .await
         .unwrap_err();
