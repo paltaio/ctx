@@ -4,12 +4,12 @@
 //! the turn task does - parser-queued frames to stdin, stream lines
 //! back through the parser. Covered: the end-to-end handshake with a
 //! `session/new._meta.rules` prologue the model echoes, tool events with the
-//! lock-observer field, a resume through `session/load` plus the
-//! `session/set_model` pin, a mid-turn steer over `_x.ai/interject`, an
-//! interrupt over `session/cancel` that leaves the process alive and
-//! the session resumable, the grok-4.6 rebind, exec and
-//! watched turns interoperating on one engine session, an env-kind twin
-//! settling cost, and a native ask answered through the question seam.
+//! lock-observer field, watched resumes demoting to the exec path, a
+//! mid-turn steer over `_x.ai/interject`, an interrupt over
+//! `session/cancel` that leaves the process alive and the session
+//! resumable, a drive-created session resuming under exec `-r`, an
+//! env-kind twin settling cost, and a native ask answered through the
+//! question seam.
 //!
 //! Run explicitly (the oauth tests need `GROK_LIVE_AUTH_FILE` naming a
 //! dedicated ctx-owned grok `auth.json` - never a user's own login: a
@@ -30,7 +30,6 @@
     reason = "test progress and observations go to the test log"
 )]
 
-use std::fs;
 use std::time::Duration;
 
 use ctx::engine::claude::is_uuid;
@@ -62,15 +61,10 @@ mod common_sandbox;
 mod common_shim;
 use common_exec::run;
 use common_grok::{
-    MARKER_PROMPT, MODEL, assert_config_inoculated, assert_marker_landed, assert_no_leftover,
-    author_session_files, engine_state, run_grok_turn, turn_spec, write_turn_files,
+    MARKER_PROMPT, assert_config_inoculated, assert_marker_landed, assert_no_leftover,
+    author_session_files, run_grok_turn, turn_spec, write_turn_files,
 };
 use common_live::{LiveEngine, LiveSession, RECALL_PROMPT, profile_env, with_live_session};
-
-/// The one second-model turn: the only other model in the
-/// pin's embedded catalog, spent on a single minimal turn whose subject
-/// is the switch itself.
-const SECOND_MODEL: &str = "grok-4.6";
 
 const RULES_CODEWORD: &str = "rules-echo-7";
 
@@ -85,8 +79,6 @@ const STEER_SLEEP_PROMPT: &str = "Use your terminal tool to run exactly this sin
 
 const INTERRUPT_SLEEP_PROMPT: &str = "Use your terminal tool to run exactly this single \
     command: touch /workspace/started && sleep 60\nThen reply with exactly: done";
-
-const MEMORY_CODEWORD: &str = "cobalt-fern-2";
 
 const ASK_CODEWORD: &str = "amber-signal-3";
 
@@ -106,15 +98,12 @@ fn watched_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
 /// One driven watched turn's observable record.
 struct WatchedTurn {
     events: Vec<Event>,
-    /// The raw stdout frames, in order; the drive-bookkeeping frames
-    /// the parser consumes without events are asserted on here.
-    raw: Vec<String>,
     occupancy: Option<u64>,
     outcome: TurnOutcome,
     /// The drive's exit code after the settle closed its stdin.
     exit_code: i64,
     /// Whether the handshake bound the engine session before any typed
-    /// stream event arrived; trivially true on a resume.
+    /// stream event arrived.
     bound_pre_turn: bool,
 }
 
@@ -166,6 +155,10 @@ async fn run_watched_turn(
     extra_env: &[(String, String)],
     mut act: impl FnMut(&mut dyn TurnParser, &[Event]),
 ) -> WatchedTurn {
+    assert!(
+        spec.engine_session.is_none(),
+        "a resume runs the exec path; drive it with run_grok_turn"
+    );
     write_turn_files(live, engine, spec);
     let mut exec = engine.turn_command(spec);
     if let ExecSpec::Sandbox { env, .. } = &mut exec {
@@ -179,13 +172,12 @@ async fn run_watched_turn(
     let mut parser = engine.turn_parser(spec);
     let mut turn = WatchedTurn {
         events: Vec::new(),
-        raw: Vec::new(),
         occupancy: None,
         outcome: TurnOutcome::default(),
         exit_code: -1,
-        bound_pre_turn: spec.engine_session.is_some(),
+        bound_pre_turn: false,
     };
-    let mut bound = spec.engine_session.is_some();
+    let mut bound = false;
     let mut buffers: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
     let deadline = tokio::time::Instant::now() + Duration::from_mins(5);
     while !parser.turn_over() {
@@ -214,7 +206,6 @@ async fn run_watched_turn(
             let events = if stderr {
                 parser.feed_stderr_line(&frame)
             } else {
-                turn.raw.push(frame.clone());
                 parser.feed_line(&frame)
             };
             if !bound && parser.engine_session().is_some() {
@@ -239,20 +230,33 @@ async fn run_watched_turn(
 /// A hook for turns that need no mid-turn action.
 fn no_act(_: &mut dyn TurnParser, _: &[Event]) {}
 
-/// The `current_model_id` of the engine's own session record, under
-/// the url-encoded cwd in the session-side engine state: the stream
-/// carries no served-model field, so this file is the engine-side
-/// record of the model the session currently runs.
-fn current_model(live: &LiveSession, native_id: &str) -> String {
-    let summary = engine_state(live)
-        .join("sessions/%2Fworkspace")
-        .join(native_id)
-        .join("summary.json");
-    let record: Value = serde_json::from_str(&fs::read_to_string(&summary).unwrap()).unwrap();
-    record["current_model_id"]
-        .as_str()
-        .expect("summary.json carries current_model_id")
-        .to_owned()
+/// Asserts a resume demotes to the exec path: the prompt-file argv on
+/// `-r` of the stored session with the spec's prologue on `--rules`,
+/// never the agent subcommand.
+fn assert_demoted(engine: &GrokEngine, spec: &TurnSpec, session: &str) {
+    let exec = engine.turn_command(spec);
+    let argv: &[String] = if let ExecSpec::Sandbox { argv, .. } = &exec {
+        argv
+    } else {
+        &[]
+    };
+    assert_eq!(
+        argv.get(1).map(String::as_str),
+        Some("--prompt-file"),
+        "the resume runs the exec path: {argv:?}"
+    );
+    let resumed = argv
+        .array_windows()
+        .any(|[flag, value]| flag == "-r" && value == session);
+    assert!(resumed, "the exec resumes the stored session: {argv:?}");
+    let rules = argv
+        .array_windows()
+        .find_map(|[flag, value]| (flag == "--rules").then_some(value.as_str()));
+    assert_eq!(
+        rules,
+        spec.prologue.as_deref(),
+        "the prologue rides --rules: {argv:?}"
+    );
 }
 
 /// Every process command line in the session's container.
@@ -320,12 +324,11 @@ fn assert_write_pair(events: &[Event]) -> String {
     path.to_owned()
 }
 
-/// The three watched stages of one oauth session: a fresh turn on the
-/// composed agent argv whose `session/new._meta.rules` prologue
-/// demonstrably reaches the model, a tool turn with the lock-observer
-/// field live, and a resume through `session/load` plus the
-/// `session/set_model` pin, with the config inoculation holding
-/// throughout.
+/// Two watched turns of one oauth session: a fresh turn on the composed
+/// agent argv whose `session/new._meta.rules` prologue demonstrably
+/// reaches the model, then a watched resume carrying the same prologue
+/// that demotes to the exec path and keeps it reaching the model over
+/// `--rules`, with the config inoculation holding throughout.
 #[tokio::test]
 #[ignore = "requires the local docker daemon and a GROK_LIVE_AUTH_FILE credential"]
 async fn watched_turns_drive_the_session_end_to_end() {
@@ -367,59 +370,25 @@ async fn watched_turns_drive_the_session_end_to_end() {
             usage.input_tokens, usage.output_tokens
         );
 
-        // Turn 2: a tool turn on the same session; the write pair
-        // carries the absolute rawInput.file_path the lock observer
-        // reads.
-        let turn = run_watched_turn(
-            live,
-            &engine,
-            &watched_spec(Some(&session), MARKER_PROMPT),
-            &[],
-            no_act,
-        )
-        .await;
-        assert_settled(&turn, "turn 2");
-        assert_marker_landed(live, &turn.events);
-        let path = assert_write_pair(&turn.events);
-        eprintln!("turn 2 ok: write at {path}");
-
-        // Turn 3: a resume; session/load restores the stored model and
-        // the drive re-pins it with session/set_model, the model_changed
-        // bookkeeping visible on the raw stream. The engine's own
-        // session record proves the turn ran on the pin.
-        let recall = format!("{RECALL_PROMPT} Do not use any tools.");
-        let turn = run_watched_turn(
-            live,
-            &engine,
-            &watched_spec(Some(&session), &recall),
-            &[],
-            no_act,
-        )
-        .await;
-        assert_settled(&turn, "turn 3");
+        // Turn 2: a resume carrying the same prologue demotes to the
+        // exec path, keeps the engine session, and the prologue still
+        // reaches the model over --rules.
+        let mut resume = watched_spec(Some(&session), RULES_PROMPT);
+        resume.prologue = spec.prologue.clone();
+        assert_demoted(&engine, &resume, &session);
+        let (_, _, outcome) = run_grok_turn(live, &engine, &resume, &[]).await;
+        assert_eq!(outcome.end, Some(TurnEnd::Completed), "turn 2 completes");
         assert_eq!(
-            turn.outcome.engine_session.as_deref(),
+            outcome.engine_session.as_deref(),
             Some(session.as_str()),
             "the resumed turn keeps the engine session"
         );
-        let answer = turn.outcome.final_text.unwrap_or_default();
+        let reply = outcome.final_text.unwrap_or_default();
         assert!(
-            answer.contains("marker.txt"),
-            "the resumed turn remembers the file: {answer}"
+            reply.contains(RULES_CODEWORD),
+            "the rules prologue reached the model over --rules: {reply:?}"
         );
-        assert!(
-            turn.raw.iter().any(|line| line.contains("model_changed")),
-            "the load and the set_model pin announce model_changed"
-        );
-        assert_eq!(
-            current_model(live, &session),
-            MODEL,
-            "the resumed turn runs on the pinned model despite the stored one"
-        );
-        for log in warn_logs(&turn.events, "effort") {
-            eprintln!("effort observation: {log}");
-        }
-        eprintln!("turn 3 ok: answer {answer:?}");
+        eprintln!("turn 2 ok: reply {reply:?}");
 
         assert_config_inoculated(live, &engine);
     })
@@ -472,8 +441,8 @@ async fn a_mid_turn_steer_rides_interject_and_reaches_the_model() {
 /// `session/cancel` interrupts a sleeping tool turn: the turn settles
 /// interrupted off the `MidTurnAbort` result, the drive exits 0 on stdin
 /// close because the cancel left the process alive, the cancel reaps
-/// the tool subtree, and the session resumes cleanly on the next
-/// watched turn with no kill anywhere.
+/// the tool subtree, and the session resumes cleanly on the next turn,
+/// which demotes to the exec path, with no kill anywhere.
 #[tokio::test]
 #[ignore = "requires the local docker daemon and a GROK_LIVE_AUTH_FILE credential"]
 async fn an_interrupt_settles_the_turn_and_the_session_resumes_without_kill() {
@@ -532,90 +501,34 @@ async fn an_interrupt_settles_the_turn_and_the_session_resumes_without_kill() {
         }
         eprintln!("interrupt ok: session {session} settled interrupted, tool subtree reaped");
 
-        // The engine session loads again on the next watched turn.
-        let turn = run_watched_turn(
-            live,
-            &engine,
-            &watched_spec(Some(&session), NO_TOOLS_OK),
-            &[],
-            no_act,
-        )
-        .await;
-        assert_settled(&turn, "the resumed turn");
+        // The engine session resumes on the next watched turn, which
+        // runs the exec path.
+        let spec = watched_spec(Some(&session), NO_TOOLS_OK);
+        assert_demoted(&engine, &spec, &session);
+        let (_, _, outcome) = run_grok_turn(live, &engine, &spec, &[]).await;
         assert_eq!(
-            turn.outcome.engine_session.as_deref(),
+            outcome.end,
+            Some(TurnEnd::Completed),
+            "the resumed turn completes"
+        );
+        assert_eq!(
+            outcome.engine_session.as_deref(),
             Some(session.as_str()),
             "the resumed turn keeps the engine session"
         );
         eprintln!(
             "resume after interrupt ok: answer {:?}",
-            turn.outcome.final_text.unwrap_or_default()
+            outcome.final_text.unwrap_or_default()
         );
-    })
-    .await;
-    assert_no_leftover(&sid).await;
-}
-
-/// The divergence arm: a watched resume pinning grok-4.6 rebinds the
-/// loaded session through `session/set_model` - the bookkeeping
-/// visible as `model_changed` frames naming the new model - and the
-/// engine's own session record moves to it, the recalled codeword
-/// proving the same conversation continued. One minimal turn on the
-/// second model, the switch itself the subject.
-#[tokio::test]
-#[ignore = "requires the local docker daemon and a GROK_LIVE_AUTH_FILE credential"]
-async fn a_watched_resume_rebinds_the_session_to_the_second_model() {
-    let mut sid = String::new();
-    let memory = format!(
-        "Remember the codeword {MEMORY_CODEWORD}. Do not use any tools. Reply with exactly: ok"
-    );
-    with_live_session(&LiveEngine::grok(), &memory, async |live| {
-        sid = live.sid.clone();
-        let engine = GrokEngine::new();
-        author_session_files(live, &engine);
-
-        let turn = run_watched_turn(live, &engine, &watched_spec(None, &memory), &[], no_act).await;
-        let session = assert_settled(&turn, "turn 1");
-        assert_eq!(
-            current_model(live, &session),
-            MODEL,
-            "turn 1's engine-side record runs the first model"
-        );
-
-        let mut spec = watched_spec(
-            Some(&session),
-            "What is the codeword you were told earlier in this session? \
-             Do not use any tools. Reply with just the codeword.",
-        );
-        spec.model = SECOND_MODEL.to_owned();
-        let turn = run_watched_turn(live, &engine, &spec, &[], no_act).await;
-        assert_settled(&turn, "the rebind turn");
-        let answer = turn.outcome.final_text.unwrap_or_default();
-        assert!(
-            answer.contains(MEMORY_CODEWORD),
-            "the rebound session recalls the codeword: {answer:?}"
-        );
-        assert!(
-            turn.raw
-                .iter()
-                .any(|line| line.contains("model_changed") && line.contains(SECOND_MODEL)),
-            "session/set_model answers with model_changed naming the new model"
-        );
-        assert_eq!(
-            current_model(live, &session),
-            SECOND_MODEL,
-            "the engine-side record moves to the second model"
-        );
-        eprintln!("rebind ok: answer {answer:?}");
     })
     .await;
     assert_no_leftover(&sid).await;
 }
 
 /// Exec and watched turns interoperate on one engine session within
-/// one home: the drive-created session resumes under exec `-r`, and
-/// the exec-touched session loads back over the drive with live
-/// history, recall proving both crossings.
+/// one home: a drive tool turn carries the lock-observer field, and the
+/// drive-created session resumes under exec `-r`, recall proving the
+/// crossing.
 #[tokio::test]
 #[ignore = "requires the local docker daemon and a GROK_LIVE_AUTH_FILE credential"]
 async fn exec_and_watched_turns_interoperate_on_one_engine_session() {
@@ -635,6 +548,8 @@ async fn exec_and_watched_turns_interoperate_on_one_engine_session() {
         .await;
         let session = assert_settled(&turn, "the watched first turn");
         assert_marker_landed(live, &turn.events);
+        let path = assert_write_pair(&turn.events);
+        eprintln!("watched tool turn ok: write at {path}");
 
         // The drive-created session resumes under exec -r.
         let recall = format!("{RECALL_PROMPT} Do not use any tools.");
@@ -656,23 +571,6 @@ async fn exec_and_watched_turns_interoperate_on_one_engine_session() {
             "the exec resume recalls across the boundary: {answer}"
         );
         eprintln!("exec resume ok: answer {answer:?}");
-
-        // The exec-touched session loads back over the drive.
-        let turn = run_watched_turn(
-            live,
-            &engine,
-            &watched_spec(Some(&session), &recall),
-            &[],
-            no_act,
-        )
-        .await;
-        assert_settled(&turn, "the watched resume");
-        let answer = turn.outcome.final_text.unwrap_or_default();
-        assert!(
-            answer.contains("marker.txt"),
-            "the watched resume recalls across the boundary: {answer}"
-        );
-        eprintln!("watched resume ok: answer {answer:?}");
 
         assert_config_inoculated(live, &engine);
     })

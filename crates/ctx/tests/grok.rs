@@ -1893,25 +1893,6 @@ fn the_session_new_meta_rules_matches_the_exec_composition() {
 }
 
 #[test]
-fn a_watched_resume_sends_session_load_after_the_initialize_response() {
-    let mut parser = GrokAcpParser::new(&watched_spec(Some("s-9")));
-    assert!(parser.take_stdin().is_empty());
-    let _ = parser.feed_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
-    let frames = parser.take_stdin();
-    assert_eq!(frames.len(), 1);
-    let load: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
-    assert_eq!(load["method"], "session/load");
-    assert_eq!(load["id"], 2);
-    assert_eq!(load["params"]["sessionId"], "s-9");
-    assert_eq!(load["params"]["cwd"], "/workspace");
-    assert_eq!(load["params"]["mcpServers"], serde_json::json!([]));
-    assert!(
-        load["params"].get("_meta").is_none(),
-        "the load carries no yolo meta: {load}"
-    );
-}
-
-#[test]
 fn the_watched_env_leaves_the_subagent_tool_enabled() {
     let TurnExec { env, .. } = sandbox_exec(GrokEngine::new().turn_command(&watched_spec(None)));
     assert!(
@@ -1940,7 +1921,6 @@ fn the_watched_env_leaves_the_subagent_tool_enabled() {
 fn a_watched_turn_declares_no_turn_files() {
     let engine = GrokEngine::new();
     assert!(engine.turn_files(&watched_spec(None)).is_empty());
-    assert!(engine.turn_files(&watched_spec(Some("s-9"))).is_empty());
 }
 
 #[test]
@@ -1995,10 +1975,10 @@ fn the_effective_watched_predicate_measures_the_composed_block() {
 }
 
 #[test]
-fn a_watched_resume_composing_rules_demotes_to_the_exec_path() {
-    // Rules bind at session/new alone; session/load cannot re-bind
-    // them. A resume composing a rules value runs the exec path, where
-    // --rules re-delivers the current value on every exec.
+fn every_watched_resume_demotes_to_the_exec_path() {
+    // Rules bind at session/new alone; session/load ignores them. A
+    // resume runs the exec path, where --rules re-delivers the current
+    // value on every exec.
     let engine = GrokEngine::new();
     let stored = "8f2c1b8e-6d0f-4a4e-9b1c-2f3a4b5c6d7e";
     let resume = TurnSpec {
@@ -2006,7 +1986,7 @@ fn a_watched_resume_composing_rules_demotes_to_the_exec_path() {
         ..watched_spec(Some(stored))
     };
     let TurnExec { argv, .. } = sandbox_exec(engine.turn_command(&resume));
-    assert_ne!(argv[1], "agent", "the drifted resume runs the exec path");
+    assert_ne!(argv[1], "agent", "the resume runs the exec path");
     assert_eq!(flag_value(&argv, "--rules"), Some("harness instructions"));
     assert_eq!(flag_value(&argv, "-r"), Some(stored));
     assert_eq!(
@@ -2015,7 +1995,7 @@ fn a_watched_resume_composing_rules_demotes_to_the_exec_path() {
         "the demoted resume writes its prompt file"
     );
 
-    // The per-agent extra alone drifts the same way.
+    // The per-agent extra alone rides --rules the same way.
     let extra = TurnSpec {
         system_prompt_extra: Some("PER-AGENT EXTRA".to_owned()),
         ..watched_spec(Some(stored))
@@ -2031,9 +2011,27 @@ fn a_watched_resume_composing_rules_demotes_to_the_exec_path() {
     };
     assert_eq!(sandbox_exec(engine.turn_command(&fresh)).argv[1], "agent");
 
-    // A resume composing no rules has nothing to re-bind.
+    // A resume composing no rules runs the exec path too.
     let bare = watched_spec(Some(stored));
-    assert_eq!(sandbox_exec(engine.turn_command(&bare)).argv[1], "agent");
+    let TurnExec { argv, .. } = sandbox_exec(engine.turn_command(&bare));
+    assert_eq!(argv[1], "--prompt-file");
+    assert_eq!(flag_value(&argv, "-r"), Some(stored));
+    assert_eq!(flag_value(&argv, "--rules"), None);
+    assert_eq!(engine.turn_files(&bare).len(), 1);
+
+    // Both resume shapes run the exec parser: no held stdin, no steer
+    // advert, and nothing written back after the engine answers.
+    let init = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#;
+    for resume in [&resume, &bare] {
+        assert_eq!(sandbox_exec(engine.turn_command(resume)).stdin, None);
+        assert_eq!(engine.turn_steer(resume), SteerAdvert::default());
+        let mut parser = engine.turn_parser(resume);
+        parser.feed_line(init);
+        assert!(
+            parser.take_stdin().is_empty(),
+            "the exec parser writes nothing"
+        );
+    }
 }
 
 #[test]
@@ -2122,48 +2120,6 @@ fn a_prompt_result_without_usage_settles_no_usage() {
 }
 
 #[test]
-fn a_resumed_drive_pins_the_model_after_the_load() {
-    let mut parser = GrokAcpParser::new(&watched_spec(Some("s-9")));
-    assert_eq!(parser.engine_session().as_deref(), Some("s-9"));
-    assert!(
-        parser
-            .feed_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#)
-            .is_empty()
-    );
-    let frames = parser.take_stdin();
-    assert_eq!(frames.len(), 1);
-    assert!(frames[0].contains("\"session/load\""));
-    assert!(
-        parser
-            .feed_line(
-                r#"{"jsonrpc":"2.0","id":2,"result":{"models":{"currentModelId":"grok-4.6"}}}"#
-            )
-            .is_empty()
-    );
-    let frames = parser.take_stdin();
-    assert_eq!(frames.len(), 1, "the load result triggers the model pin");
-    let pin: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
-    assert_eq!(pin["method"], "session/set_model");
-    assert_eq!(pin["id"], 3);
-    assert_eq!(pin["params"]["sessionId"], "s-9");
-    assert_eq!(pin["params"]["modelId"], MODEL);
-    assert!(
-        parser
-            .feed_line(r#"{"jsonrpc":"2.0","id":3,"result":{}}"#)
-            .is_empty()
-    );
-    let frames = parser.take_stdin();
-    assert_eq!(frames.len(), 1);
-    let prompt: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
-    assert_eq!(prompt["method"], "session/prompt");
-    assert_eq!(prompt["params"]["sessionId"], "s-9");
-    let _ = parser.feed_line(r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}"#);
-    let outcome = Box::new(parser).finish();
-    assert_eq!(outcome.end, Some(TurnEnd::Completed));
-    assert_eq!(outcome.engine_session.as_deref(), Some("s-9"));
-}
-
-#[test]
 fn an_initialize_error_result_fails_the_turn() {
     let mut parser = GrokAcpParser::new(&watched_spec(None));
     let events = parser.feed_line(
@@ -2186,26 +2142,6 @@ fn an_initialize_error_result_fails_the_turn() {
 }
 
 #[test]
-fn a_load_error_result_is_the_lost_session_shape() {
-    let mut parser = GrokAcpParser::new(&watched_spec(Some("s-9")));
-    let _ = parser.feed_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
-    let events = parser.feed_line(
-        r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"session not found"}}"#,
-    );
-    let [Event::Log(log)] = events.as_slice() else {
-        panic!("expected one error log, got {events:?}");
-    };
-    assert!(log.message.contains("session/load"), "{}", log.message);
-    assert!(parser.turn_over());
-    let outcome = Box::new(parser).finish();
-    assert_eq!(outcome.end, Some(TurnEnd::Failed));
-    assert!(
-        outcome.lost_session,
-        "a post-initialize load error maps to lost_session"
-    );
-}
-
-#[test]
 fn a_fresh_session_error_result_fails_without_the_lost_flag() {
     let mut parser = GrokAcpParser::new(&watched_spec(None));
     let _ = parser.feed_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
@@ -2215,32 +2151,6 @@ fn a_fresh_session_error_result_fails_without_the_lost_flag() {
         panic!("expected one error log, got {events:?}");
     };
     assert!(log.message.contains("session/new"), "{}", log.message);
-    let outcome = Box::new(parser).finish();
-    assert_eq!(outcome.end, Some(TurnEnd::Failed));
-    assert!(!outcome.lost_session);
-}
-
-#[test]
-fn a_set_model_error_result_fails_the_turn() {
-    let mut parser = GrokAcpParser::new(&watched_spec(Some("s-9")));
-    let _ = parser.feed_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
-    let _ = parser.take_stdin();
-    let _ = parser.feed_line(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#);
-    let frames = parser.take_stdin();
-    assert!(frames[0].contains("\"session/set_model\""));
-    let events = parser.feed_line(
-        r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"unknown model id"}}"#,
-    );
-    let [Event::Log(log)] = events.as_slice() else {
-        panic!("expected one error log, got {events:?}");
-    };
-    assert_eq!(log.level, "error");
-    assert!(
-        log.message.contains("session/set_model") && log.message.contains("unknown model id"),
-        "{}",
-        log.message
-    );
-    assert!(parser.turn_over());
     let outcome = Box::new(parser).finish();
     assert_eq!(outcome.end, Some(TurnEnd::Failed));
     assert!(!outcome.lost_session);
@@ -2285,16 +2195,8 @@ fn a_stream_ending_without_the_prompt_result_stays_unclassified() {
 }
 
 #[test]
-fn replay_and_child_frames_are_consumed_untyped() {
+fn child_frames_are_consumed_untyped() {
     let mut parser = started_acp_drive();
-    // A load replay never emits events or settles anything.
-    assert!(
-        parser
-            .feed_line(
-                r#"{"jsonrpc":"2.0","method":"_x.ai/session/update","params":{"sessionId":"s-1","_meta":{"isReplay":true},"update":{"sessionUpdate":"turn_completed","stop_reason":"cancelled"}}}"#
-            )
-            .is_empty()
-    );
     // Another session's frames ride the same pipe and stay silent.
     assert!(
         parser
@@ -2303,7 +2205,7 @@ fn replay_and_child_frames_are_consumed_untyped() {
             )
             .is_empty()
     );
-    // Neither poisoned the cross-check: the clean result stays quiet.
+    // It never poisoned the cross-check: the clean result stays quiet.
     assert!(
         parser
             .feed_line(
@@ -2780,96 +2682,6 @@ fn a_cancel_before_any_response_settles_no_usage_and_never_moves_the_gauge() {
         run.events
     );
     assert!(run.fed < run.total);
-}
-
-#[test]
-fn an_acp_load_replay_stays_untyped_and_the_follow_up_settles() {
-    let stored = "01a02134-033c-7b80-a4df-a25625cc4fec";
-    let run = drive_capture(
-        &watched_spec(Some(stored)),
-        "cancel-load-replay.jsonl",
-        &[(3, 2), (20, 4)],
-        false,
-    );
-
-    assert!(
-        run.stdin
-            .first()
-            .is_some_and(|f| f.contains("\"session/load\"")),
-        "the initialize response triggers the load: {:?}",
-        run.stdin
-    );
-    assert!(
-        run.stdin
-            .get(1)
-            .is_some_and(|f| f.contains("\"session/set_model\"")),
-        "the load response pins the turn's model: {:?}",
-        run.stdin
-    );
-    assert!(
-        started_tools(&run.events).is_empty(),
-        "replayed tool calls stay untyped"
-    );
-    assert_eq!(
-        final_texts(&run.events),
-        ["No \u{2014} the `sleep 20` command was cancelled and never finished."],
-        "only the live follow-up turn emits text"
-    );
-    assert_eq!(
-        run.gauge,
-        [9459],
-        "replayed turn_completed frames never seed occupancy"
-    );
-    assert_eq!(run.outcome.engine_session.as_deref(), Some(stored));
-    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
-    assert_eq!(folded(&run.outcome), (9459, 50));
-    let cost = run.outcome.usage.unwrap().cost_usd.unwrap();
-    assert!((cost - 0.001_281_256).abs() < 1e-12, "{cost}");
-}
-
-#[test]
-fn an_exec_minted_session_loads_over_acp_with_the_replay_untyped() {
-    // Sessions interoperate within one home: a session the exec path
-    // minted with -s loads over the drive with live history.
-    let stored = "13e52871-333a-42df-b138-8d8796f09bd9";
-    let run = drive_capture(
-        &watched_spec(Some(stored)),
-        "load-replay-exec-session.jsonl",
-        &[(3, 4)],
-        false,
-    );
-
-    assert!(
-        run.stdin
-            .get(1)
-            .is_some_and(|f| f.contains("\"session/set_model\"")),
-        "the load response pins the turn's model: {:?}",
-        run.stdin
-    );
-    // The capture's own session/list response sits outside the
-    // drive's id space and degrades.
-    assert!(
-        log_messages(&run.events)
-            .iter()
-            .any(|m| m.contains("\"id\":9")),
-        "an unmapped response degrades: {:?}",
-        run.events
-    );
-    assert_eq!(
-        final_texts(&run.events),
-        ["alpha"],
-        "the replayed reply stays untyped; only the live turn emits text"
-    );
-    assert_eq!(
-        run.gauge,
-        [9165],
-        "replayed turn_completed frames never seed occupancy"
-    );
-    assert_eq!(run.outcome.engine_session.as_deref(), Some(stored));
-    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
-    assert_eq!(folded(&run.outcome), (9165, 28));
-    let cost = run.outcome.usage.unwrap().cost_usd.unwrap();
-    assert!((cost - 0.006_289_32).abs() < 1e-12, "{cost}");
 }
 
 #[test]
@@ -3904,10 +3716,9 @@ fn an_mcp_elicitation_request_is_answered_cancel() {
 }
 
 #[test]
-fn the_flag_bound_handshake_never_re_pins_a_fresh_session() {
+fn the_flag_bound_handshake_sends_no_model_pin() {
     // The model and effort ride the agent flags alone: session/new
-    // reports them bound, and the drive issues no set_model on a
-    // fresh session - the re-pin exists for loads only.
+    // reports them bound, and the drive issues no set_model.
     let run = drive_capture(
         &watched_spec(None),
         "handshake-flags-vs-meta.jsonl",
@@ -3922,7 +3733,7 @@ fn the_flag_bound_handshake_never_re_pins_a_fresh_session() {
     );
     assert!(
         !run.stdin.iter().any(|f| f.contains("session/set_model")),
-        "a fresh session never re-pins: {:?}",
+        "the argv is the one model channel: {:?}",
         run.stdin
     );
     assert!(run.stdin.iter().any(|f| f.contains("\"session/prompt\"")));
@@ -3969,30 +3780,6 @@ fn a_session_new_meta_model_stays_ignored_and_nothing_chases_it() {
     let cost = run.outcome.usage.unwrap().cost_usd.unwrap();
     assert!((cost - 0.004_177_92).abs() < 1e-12, "{cost}");
     assert_eq!(run.gauge, [12_213]);
-}
-
-#[test]
-fn a_resumed_multi_tool_capture_tracks_occupancy_per_response() {
-    let run = drive_capture(
-        &watched_spec(Some("01a02147-8588-7391-82ab-aff558388e7f")),
-        "usage-multi-tool-turn.jsonl",
-        &[(3, 2), (433, 4)],
-        false,
-    );
-
-    assert_eq!(
-        run.gauge,
-        [11_273, 11_346, 11_391],
-        "input + cache_read per response, monotonic, settled at the last"
-    );
-    // The camelCase turn sum folds from inputTokens alone: the 11392
-    // cachedReadTokens beside it are already inside.
-    assert_eq!(folded(&run.outcome), (34_010, 102));
-    let cost = run.outcome.usage.unwrap().cost_usd.unwrap();
-    assert!((cost - 0.016_750_304).abs() < 1e-12, "{cost}");
-    assert_eq!(started_tools(&run.events), ["bash", "bash"]);
-    assert_eq!(run.outcome.final_text.as_deref(), Some("beta"));
-    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
 }
 
 #[test]
@@ -4058,37 +3845,6 @@ fn an_announced_usage_disagreeing_with_the_result_logs_and_the_result_wins() {
     assert!(log.message.contains("the result wins"), "{}", log.message);
     let outcome = Box::new(parser).finish();
     assert_eq!(folded(&outcome), (9188, 19), "the result's figures settle");
-}
-
-#[test]
-fn a_model_changed_effort_mismatch_surfaces_as_a_warning() {
-    let turn = TurnSpec {
-        effort: Some("high".to_owned()),
-        ..watched_spec(Some("s-9"))
-    };
-    let mut parser = GrokAcpParser::new(&turn);
-    let _ = parser.feed_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
-    let _ = parser.feed_line(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#);
-    let events = parser.feed_line(
-        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-9","update":{"sessionUpdate":"model_changed","model_id":"grok-4.5","reasoning_effort":"low"}}}"#,
-    );
-    let [Event::Log(log)] = events.as_slice() else {
-        panic!("expected one effort warning, got {events:?}");
-    };
-    assert_eq!(log.level, "warn");
-    assert!(
-        log.message.contains("\"low\"") && log.message.contains("\"high\""),
-        "{}",
-        log.message
-    );
-    // An agreeing report is bookkeeping.
-    assert!(
-        parser
-            .feed_line(
-                r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-9","update":{"sessionUpdate":"model_changed","model_id":"grok-4.5","reasoning_effort":"high"}}}"#
-            )
-            .is_empty()
-    );
 }
 
 #[test]
@@ -4615,81 +4371,4 @@ fn an_interrupt_mid_capture_settles_midturnabort_and_repeats_stay_idempotent() {
     assert_eq!(through.calls, [Some(true), Some(true)]);
     assert_eq!(through.outcome.end, Some(TurnEnd::Interrupted));
     assert_eq!(folded(&through.outcome), (11_256, 63));
-}
-
-#[test]
-fn a_model_switch_capture_pins_set_model_and_settles_on_the_new_model() {
-    let stored = "01a02147-8588-7391-82ab-aff558388e7f";
-    let run = drive_capture(
-        &watched_spec(Some(stored)),
-        "model-switch-set-model.jsonl",
-        &[(3, 2), (507, 3), (512, 4)],
-        false,
-    );
-
-    let [load, set_model, prompt] = run.stdin.as_slice() else {
-        panic!(
-            "expected the load, set_model, then the prompt, got {:?}",
-            run.stdin
-        );
-    };
-    assert!(load.contains("\"session/load\""));
-    let set_model: serde_json::Value = serde_json::from_str(set_model).unwrap();
-    assert_eq!(set_model["method"], "session/set_model");
-    assert_eq!(set_model["params"]["sessionId"], stored);
-    assert_eq!(set_model["params"]["modelId"], MODEL);
-    assert!(prompt.contains("\"session/prompt\""));
-    let logs = log_messages(&run.events);
-    assert!(
-        !logs.iter().any(|m| m.contains("model_changed")),
-        "both firings are drive bookkeeping: {logs:?}"
-    );
-    assert!(
-        !logs.iter().any(|m| m.contains("effort")),
-        "no pinned effort, no mismatch: {logs:?}"
-    );
-    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
-    assert_eq!(folded(&run.outcome), (12_474, 25));
-    assert!(run.fed < run.total);
-}
-
-#[test]
-fn a_load_restores_the_stored_model_and_the_drive_re_pins_the_flag_model() {
-    let stored = "01a02147-8588-7391-82ab-aff558388e7f";
-    let run = drive_capture(
-        &watched_spec(Some(stored)),
-        "model-bind-load-wins.jsonl",
-        &[(3, 2)],
-        false,
-    );
-
-    // The load's model_changed reports the restored grok-4.6; the
-    // drive answers with the turn's own pin.
-    let pins: Vec<serde_json::Value> = run
-        .stdin
-        .iter()
-        .filter(|f| f.contains("session/set_model"))
-        .map(|f| serde_json::from_str(f).unwrap())
-        .collect();
-    let [pin] = pins.as_slice() else {
-        panic!("expected one set_model, got {:?}", run.stdin);
-    };
-    assert_eq!(pin["params"]["modelId"], MODEL);
-    assert!(
-        !run.stdin.iter().any(|f| f.contains("session/prompt")),
-        "no prompt before the pin acks"
-    );
-    assert!(
-        run.events.iter().all(|e| matches!(e, Event::Log(_))),
-        "replayed turns map nothing typed: {:?}",
-        run.events
-    );
-    assert!(
-        !log_messages(&run.events)
-            .iter()
-            .any(|m| m.contains("model_changed")),
-        "the restored-model report is drive bookkeeping"
-    );
-    assert_eq!(run.fed, run.total);
-    assert_eq!(run.outcome.end, None);
 }

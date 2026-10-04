@@ -24,9 +24,9 @@
 //! watched turn's rules value rides `session/new._meta.rules` and its
 //! toolset keeps `web_search`. A watched turn whose composed prompt
 //! exceeds the inline boundary, whose prompt carries an engine-switch
-//! carry replay, or whose resume composes a rules value the drive
-//! cannot re-bind, demotes to the exec path ([`effective_watched`],
-//! the one predicate every watched seam branches on).
+//! carry replay, or that resumes a stored session, demotes to the exec
+//! path ([`effective_watched`], the one predicate every watched seam
+//! branches on).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -175,7 +175,6 @@ const ACP_PROMPT_MAX_BYTES: usize = 24576;
 /// from each other.
 const INIT_ID: u64 = 1;
 const SESSION_REQ_ID: u64 = 2;
-const SET_MODEL_REQ_ID: u64 = 3;
 const PROMPT_REQ_ID: u64 = 4;
 
 /// `_x.ai/interject` requests carrying a ladder step ride
@@ -531,18 +530,18 @@ fn composed_prompt(t: &TurnSpec) -> &str {
 /// The one predicate every watched seam branches on: a turn runs the
 /// ACP drive only when it is watched, carries no engine-switch carry
 /// replay (the carry contract binds to the byte-exact exec channel),
-/// its composed text block fits the inline boundary, and it is not a
-/// resume composing a rules value. Rules bind at `session/new` alone -
-/// `session/load` accepts a `_meta.rules` value and silently ignores
-/// it - so a resume composing a nonempty rules value runs the exec
-/// path, where `--rules` re-delivers on every exec. A demoted
-/// turn is an ordinary exec turn, prompt file, exec env, and exec
-/// parser included.
+/// its composed text block fits the inline boundary, and it starts a
+/// fresh engine session. Every session turn composes the harness
+/// prologue, and rules bind at `session/new` alone - `session/load`
+/// accepts a `_meta.rules` value and silently ignores it - so every
+/// resume runs the exec path, where `--rules` re-delivers
+/// the current value on every exec. A demoted turn is an ordinary exec
+/// turn, prompt file, exec env, and exec parser included.
 fn effective_watched(t: &TurnSpec) -> bool {
     t.watched
         && !t.carry
         && composed_prompt(t).len() <= ACP_PROMPT_MAX_BYTES
-        && (t.engine_session.is_none() || rules_value(t).is_none())
+        && t.engine_session.is_none()
 }
 
 /// The watched-turn exec: `grok agent stdio` with the pins on the
@@ -581,26 +580,14 @@ fn agent_command(t: &TurnSpec) -> ExecSpec {
     }
 }
 
-/// The turn's session request: `session/load` on the stored id, else
-/// `session/new` whose `_meta` carries exactly the keys the engine
-/// binds - `yoloMode`, and `rules` with the same composed value the
-/// exec path passes to `--rules`, omitted when there is none. The
-/// drive writes it only after the `initialize` response: under the
-/// API-key kind the engine binds its auth method while answering
-/// `initialize`, and a session request it reads before that response
-/// is refused as unauthenticated.
+/// The turn's session request: `session/new` whose `_meta` carries
+/// exactly the keys the engine binds - `yoloMode`, and `rules` with the
+/// same composed value the exec path passes to `--rules`, omitted when
+/// there is none. The drive writes it only after the `initialize`
+/// response: under the API-key kind the engine binds its auth method
+/// while answering `initialize`, and a session request it reads before
+/// that response is refused as unauthenticated.
 fn session_request(t: &TurnSpec) -> String {
-    if let Some(session) = t.engine_session.as_deref() {
-        return frame(
-            Some(SESSION_REQ_ID),
-            "session/load",
-            Some(json!({
-                "sessionId": session,
-                "cwd": "/workspace",
-                "mcpServers": [],
-            })),
-        );
-    }
     let mut meta = Map::new();
     meta.insert("yoloMode".to_owned(), Value::Bool(true));
     if let Some(rules) = rules_value(t) {
@@ -1378,15 +1365,13 @@ impl GrokParser {
 ///
 /// The exec writes `initialize` on stdin; this parser answers its
 /// response with the session request ([`session_request`]) and the
-/// session response with `session/prompt`
-/// carrying the composed text block; a resume pins the turn's model
-/// through `session/set_model` first, because a loaded session's
-/// stored model beats the `-m` flag. The turn settles solely on the
-/// `session/prompt` result: `end_turn` completes, `cancelled` splits
-/// on the cancellation category, and no error result ever settles a
-/// turn as completed. A `session/load` error result is the lost-
-/// session shape; every other error result to a drive request fails
-/// the turn. The `turn_completed` and `prompt_complete` announcements
+/// session response with `session/prompt` carrying the composed text
+/// block. The turn settles solely on the `session/prompt` result:
+/// `end_turn` completes, `cancelled` splits on the cancellation
+/// category, and no error result ever settles a turn as completed: an
+/// error result to `initialize`, `session/new`, or `session/prompt`
+/// fails the turn, and a refused interject logs a warning. The
+/// `turn_completed` and `prompt_complete` announcements
 /// are cross-checks - a stop reason disagreeing with the result
 /// surfaces as a log warning and the result wins - and a stream ending
 /// without the result stays unclassified for the truncation machinery;
@@ -1399,9 +1384,7 @@ impl GrokParser {
 /// request to the client and a frame with `id` and `result`/`error` a
 /// response. Session demux rides `params.sessionId`: another session's
 /// frames (a native child's stream rides the same pipe) are consumed
-/// without degrade events, and `session/load` replay frames
-/// (`params._meta.isReplay`) never settle turns or emit typed events;
-/// the raw log keeps both.
+/// without degrade events; the raw log keeps them.
 ///
 /// The turn's own updates map onto the exec vocabulary:
 /// `agent_message_chunk` and `agent_thought_chunk` are delta runs
@@ -1417,8 +1400,6 @@ impl GrokParser {
 /// own-session one, settled from the result's `_meta.inputTokens` -
 /// the same number. `turn_completed` records the announced stop reason
 /// and turn totals as cross-checks the result wins over.
-/// `model_changed` is drive bookkeeping (the drive causes every
-/// firing), surfacing only an effort disagreeing with the turn's pin;
 /// `retry_state` maps to the rate-limit signal; the `subagent_*`
 /// notifications map to native-node ops - the spawn opens the node
 /// keyed by the child session id, progress rides node-attributed task
@@ -1438,8 +1419,8 @@ impl GrokParser {
 /// cancelled before any model response, whose stale `_meta.totalTokens`
 /// never moves the occupancy gauge. Frames after the settle (teardown
 /// stragglers, anything a late steer fabricates) never reopen the
-/// turn: replays and other sessions' frames stay untyped, everything
-/// else degrades to log and settles nothing.
+/// turn: other sessions' frames stay untyped, everything else
+/// degrades to log and settles nothing.
 ///
 /// Questions: `_x.ai/ask_user_question` parks the engine turn - the
 /// engine's default is no timeout at all - and routes to the ctx
@@ -1481,9 +1462,6 @@ pub struct GrokAcpParser {
     outcome: TurnOutcome,
     /// The composed `session/prompt` text block.
     prompt: String,
-    model: String,
-    /// The turn's effort pin, checked against `model_changed`.
-    effort: Option<String>,
     /// The session request, held until the `initialize` response.
     session_request: Option<String>,
     /// Frames awaiting a stdin write, drained via `take_stdin`.
@@ -1545,18 +1523,13 @@ struct AskEntry {
 }
 
 impl GrokAcpParser {
-    /// The drive for one watched turn: a resume starts on the engine
-    /// session ctx stored, a fresh turn takes the engine-minted id
-    /// from the `session/new` result.
+    /// The drive for one watched turn, which always opens a fresh
+    /// engine session and takes the engine-minted id from the
+    /// `session/new` result.
     pub fn new(t: &TurnSpec) -> Self {
         Self {
-            outcome: TurnOutcome {
-                engine_session: t.engine_session.clone(),
-                ..TurnOutcome::default()
-            },
+            outcome: TurnOutcome::default(),
             prompt: composed_prompt(t).to_owned(),
-            model: t.model.clone(),
-            effort: t.effort.clone(),
             session_request: Some(session_request(t)),
             pending_stdin: Vec::new(),
             runs: DeltaRuns::default(),
@@ -1677,17 +1650,8 @@ impl GrokAcpParser {
                         message: format!("grok interject rejected: {message}"),
                     })]
                 }
-                // A load error after a successful initialize is the
-                // lost-session shape: the session layer clears the
-                // stored id and retries on a fresh conversation, so
-                // the drive needs no retry logic of its own.
-                SESSION_REQ_ID if self.outcome.engine_session.is_some() => {
-                    self.outcome.lost_session = true;
-                    self.fatal(&format!("session/load failed: {message}"))
-                }
                 INIT_ID => self.fatal(&format!("initialize failed: {message}")),
                 SESSION_REQ_ID => self.fatal(&format!("session/new failed: {message}")),
-                SET_MODEL_REQ_ID => self.fatal(&format!("session/set_model failed: {message}")),
                 PROMPT_REQ_ID => self.fatal(&format!("session/prompt failed: {message}")),
                 _ => vec![degraded(line)],
             };
@@ -1698,17 +1662,6 @@ impl GrokAcpParser {
                 Vec::new()
             }
             SESSION_REQ_ID => {
-                // The loaded session's stored model beats the `-m`
-                // flag, so a resume pins the turn's model before the
-                // prompt.
-                if let Some(session) = self.outcome.engine_session.clone() {
-                    self.pending_stdin.push(frame(
-                        Some(SET_MODEL_REQ_ID),
-                        "session/set_model",
-                        Some(json!({"sessionId": session, "modelId": self.model})),
-                    ));
-                    return Vec::new();
-                }
                 let Some(session) = record
                     .get("result")
                     .and_then(|r| r.get("sessionId"))
@@ -1718,10 +1671,6 @@ impl GrokAcpParser {
                     return self.fatal("session/new response carried no session id");
                 };
                 self.outcome.engine_session = Some(session.to_owned());
-                self.push_prompt();
-                Vec::new()
-            }
-            SET_MODEL_REQ_ID => {
                 self.push_prompt();
                 Vec::new()
             }
@@ -2004,9 +1953,8 @@ impl GrokAcpParser {
     }
 
     /// One engine notification. The turn's own updates map onto the
-    /// exec vocabulary; replays and other sessions' frames stay
-    /// untyped; everything unmapped degrades to log under the standing
-    /// rule.
+    /// exec vocabulary; other sessions' frames stay untyped; everything
+    /// unmapped degrades to log under the standing rule.
     fn on_notification(
         &mut self,
         method: &str,
@@ -2015,11 +1963,6 @@ impl GrokAcpParser {
     ) -> Vec<Event> {
         match method {
             "session/update" | "_x.ai/session_notification" | "_x.ai/session/update" => {
-                // A load replay: consumed untyped, never settling a
-                // turn, emitting events, or moving occupancy.
-                if is_replay(params) {
-                    return Vec::new();
-                }
                 // `interaction_resolved` is the only close signal for
                 // an outstanding ask, and a child's rides the child's
                 // sessionId, so the bookkeeping runs ahead of the
@@ -2044,7 +1987,7 @@ impl GrokAcpParser {
             // settles; when it is the turn's first terminal
             // announcement it still closes the steer gate.
             "_x.ai/session/prompt_complete" => {
-                if is_replay(params) || self.foreign_session(params) {
+                if self.foreign_session(params) {
                     return Vec::new();
                 }
                 self.close_gate()
@@ -2139,24 +2082,6 @@ impl GrokAcpParser {
                 self.announced_usage = update.get("usage").cloned();
                 events.extend(self.close_gate());
                 events
-            }
-            // Drive bookkeeping - the drive causes every firing, on
-            // `session/load` and `session/set_model` - except an
-            // effort disagreeing with the turn's pin, which surfaces:
-            // a loaded session's stored effort may outlive the flag.
-            Some("model_changed") => {
-                if let Some(pinned) = self.effort.as_deref()
-                    && let Some(reported) = update.get("reasoning_effort").and_then(Value::as_str)
-                    && pinned != reported
-                {
-                    return vec![Event::Log(Log {
-                        level: "warn".to_owned(),
-                        message: format!(
-                            "grok model_changed reports effort {reported:?}; the turn pinned {pinned:?}"
-                        ),
-                    })];
-                }
-                Vec::new()
             }
             Some("retry_state") => self.on_retry_state(update),
             // The session's toolset inventory: `_meta.tools` is checked
@@ -2335,16 +2260,12 @@ impl GrokAcpParser {
     }
 
     /// A frame after the settled turn: teardown-window stragglers and
-    /// anything a late steer fabricates never reopen it. Replays,
-    /// other sessions' frames, and status chatter stay untyped;
-    /// everything else degrades to log and settles nothing.
+    /// anything a late steer fabricates never reopen it. Other
+    /// sessions' frames and status chatter stay untyped; everything
+    /// else degrades to log and settles nothing.
     fn post_settle(&self, record: &Map<String, Value>, line: &str) -> Vec<Event> {
         let params = record.get("params").and_then(Value::as_object);
-        if is_replay(params)
-            || self.foreign_session(params)
-            || is_chatter(record)
-            || answers_engine_request(record)
-        {
+        if self.foreign_session(params) || is_chatter(record) || answers_engine_request(record) {
             return Vec::new();
         }
         vec![degraded(line)]
@@ -2616,16 +2537,6 @@ fn toolset_check(update: &Map<String, Value>) -> Option<Event> {
             delta.join("; ")
         ),
     }))
-}
-
-/// Whether a frame is `session/load` replay traffic
-/// (`params._meta.isReplay`).
-fn is_replay(params: Option<&Map<String, Value>>) -> bool {
-    params
-        .and_then(|p| p.get("_meta"))
-        .and_then(|m| m.get("isReplay"))
-        .and_then(Value::as_bool)
-        == Some(true)
 }
 
 /// Whether a drive frame is status chatter: a [`CHATTER_METHODS`]
