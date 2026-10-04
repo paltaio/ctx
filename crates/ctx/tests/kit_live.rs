@@ -66,7 +66,7 @@ mod common_shim;
 #[path = "common/wire.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_wire;
-use common_live::{LiveEngine, build_test_image, seed_engine};
+use common_live::{LiveEngine, build_test_image, claude_proxied, seed_engine};
 use common_rig::{
     Client, collect_json_lines, hello, request, result_text, spawn_daemon, teardown, wait_completed,
 };
@@ -233,9 +233,11 @@ async fn with_rig(
 /// The claude half: the kit MCP server registers from the authored
 /// config, the per-server allowlist admits the call under `dontAsk`,
 /// the engine's MCP client reaches the auth-gated endpoint through the
-/// loopback proxy, and the stream carries the deferred-tool two-step -
-/// a `ToolSearch` select, then the real `mcp__<server>__<tool>` call,
-/// labeled with a display name, with an ok `tool_result`.
+/// loopback proxy, and the stream carries the real
+/// `mcp__<server>__<tool>` call, labeled with a display name, with an ok
+/// `tool_result`. On the host login the call follows a `ToolSearch`
+/// select of the deferred tool; through a claude proxy, where claude
+/// turns tool search off, no `ToolSearch` call appears.
 #[tokio::test]
 #[ignore = "requires the local docker daemon, claude credentials, CTX_LIVE_MCP_URL, and CTX_LIVE_MCP_AUTH"]
 async fn a_claude_kit_turn_calls_the_kit_mcp_tool_through_the_proxy() {
@@ -250,19 +252,31 @@ async fn a_claude_kit_turn_calls_the_kit_mcp_tool_through_the_proxy() {
         let events = wait_completed(client, &sid).await;
 
         let starts = tool_starts(&events);
-        let select = starts
-            .iter()
-            .find(|t| {
-                t.tool == "toolsearch" && t.args.to_string().contains(&format!("mcp__{SERVER}__"))
-            })
-            .unwrap_or_else(|| panic!("no ToolSearch select for the deferred tool: {starts:#?}"));
-        let select_finish = finish_of(&events, &select.call_id)
-            .expect("the ToolSearch call closes with a tool.finished");
-        assert!(select_finish.ok, "ToolSearch failed: {select_finish:?}");
-        eprintln!(
-            "claude ToolSearch: args {} -> result {:?}",
-            select.args, select_finish.result
-        );
+        if claude_proxied() {
+            // claude turns tool search off under a custom
+            // `ANTHROPIC_BASE_URL`, so the MCP tool is called directly.
+            assert!(
+                !starts.iter().any(|t| t.tool == "toolsearch"),
+                "no ToolSearch call on the proxy route: {starts:#?}"
+            );
+        } else {
+            let select = starts
+                .iter()
+                .find(|t| {
+                    t.tool == "toolsearch"
+                        && t.args.to_string().contains(&format!("mcp__{SERVER}__"))
+                })
+                .unwrap_or_else(|| {
+                    panic!("no ToolSearch select for the deferred tool: {starts:#?}")
+                });
+            let select_finish = finish_of(&events, &select.call_id)
+                .expect("the ToolSearch call closes with a tool.finished");
+            assert!(select_finish.ok, "ToolSearch failed: {select_finish:?}");
+            eprintln!(
+                "claude ToolSearch: args {} -> result {:?}",
+                select.args, select_finish.result
+            );
+        }
 
         let call = starts
             .iter()

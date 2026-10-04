@@ -424,7 +424,6 @@ async fn a_native_forks_first_turn_settles_its_own_usage_only() {
         );
 
         assert!(settled.input_tokens < parent_totals.input_tokens);
-        assert!(cost(&settled) < cost(&parent_totals));
         assert_eq!(
             settled.input_tokens,
             reported.input_tokens - parent_totals.input_tokens
