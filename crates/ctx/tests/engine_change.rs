@@ -1,18 +1,17 @@
-//! A `session.send` that carries an engine rebinds the target agent's
-//! engine at its next turn boundary across two registered fake engines:
-//! an idle agent switches at accept onto a fresh native session, a
-//! running turn finishes on the old engine first, a switch-back resumes
-//! the old engine's stored session, the send validates the target
-//! engine and resolves its model, the rebind expires the agent's
-//! pending detached waits (answers after the apply moment are stale,
-//! callbacks ride across), effort resets unless the switching send
-//! supplies one, the turn allowance carries, and a model or effort
-//! send landing behind a pending rebind lands in its slot. While a
-//! rebind is pending the effective engine is its target: naming it
-//! again is plain model handling against the slot, naming the actual
-//! engine is a switch-back accept whose apply is inert. A deferred
-//! rebind survives a daemon restart through the meta projection, and
-//! an applied switch escapes a scheduled rate-limit wait.
+//! A `session.send` that carries an engine binds its queued input to
+//! that engine, applied when the turn draining the input starts, across
+//! two registered fake engines: an idle agent switches at once onto a
+//! fresh native session, a running turn finishes on the old engine
+//! first, a switch-back resumes the old engine's stored session, the
+//! send validates the target engine and resolves its model, the switch
+//! expires the agent's pending detached waits (answers after the apply
+//! moment are stale, callbacks ride across), effort resets unless the
+//! switching send supplies one, and the turn allowance carries. Bound
+//! sends queued behind a running turn resolve against the tail binding
+//! and run in order, one turn per binding. Queued bindings survive a
+//! daemon restart through the meta projection, a stored rebind slot
+//! migrates to a binding entry, and an applied switch escapes a
+//! scheduled rate-limit wait.
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
@@ -20,7 +19,7 @@ use std::collections::BTreeMap;
 
 use ctx::harness::{AnswerError, HarnessConfig};
 use ctx::session::{ManagerConfig, PendingResolution, SessionError};
-use ctx::store::{AgentMeta, PendingRebind, SessionMeta, Store};
+use ctx::store::{AgentMeta, Binding, QueuedInput, SessionMeta, Store};
 use ctx::wire::{
     AgentStatus, ApprovalMode, ApprovalPolicy, ApprovalTimeout, Caps, Event, Policies,
     QuestionPolicy, RateLimitedAction, SessionState, ToolSpec,
@@ -38,14 +37,14 @@ mod common_helper;
 use common_events::completions;
 use common_fake::{
     ALPHA_WINDOW, BETA_WINDOW, BLOCK_UNIT, EXIT_OK, ScriptEngine, final_line,
-    holding_two_engine_rig, lines, long_turn, occupancy_line, rate_limit_line, session_line,
-    sleep_line, text_line, two_engine_rig, two_engine_spec, unix_now, usage_line, wait_state,
-    wait_until,
+    holding_two_engine_rig, input_seq, lines, listing, long_turn, occupancy_line, rate_limit_line,
+    root_turns, seq_log, session_line, sleep_line, text_line, two_engine_rig, two_engine_spec,
+    unix_now, usage_line, wait_state, wait_until,
 };
 use common_helper::{call, request, single_freeform};
 
 /// A stored two-engine session with a live root on alpha, optionally
-/// carrying a pending engine rebind.
+/// carrying a queued binding entry.
 fn stored_meta(pending: Option<(&str, &str)>) -> SessionMeta {
     SessionMeta {
         owner: None,
@@ -67,17 +66,23 @@ fn stored_meta(pending: Option<(&str, &str)>) -> SessionMeta {
                 status: None,
                 engine_sessions: BTreeMap::new(),
                 engine_marks: BTreeMap::new(),
-                pending_rebind: pending.map(|(engine, model)| PendingRebind {
-                    engine: engine.to_owned(),
-                    model: model.to_owned(),
-                    effort: None,
-                }),
                 turns_used: 0,
                 spent_usd: 0.0,
                 native: None,
                 anchors: Vec::new(),
                 usage_baselines: BTreeMap::new(),
-                queue: Vec::new(),
+                queue: pending
+                    .map(|(engine, model)| {
+                        vec![QueuedInput {
+                            binding: Some(Binding {
+                                engine: engine.to_owned(),
+                                model: model.to_owned(),
+                                effort: None,
+                            }),
+                            ..QueuedInput::default()
+                        }]
+                    })
+                    .unwrap_or_default(),
             },
         )]),
         pins: BTreeMap::new(),
@@ -86,6 +91,9 @@ fn stored_meta(pending: Option<(&str, &str)>) -> SessionMeta {
 }
 
 const EXIT_FAILED: &str = r#"{"exit":"failed"}"#;
+
+/// The bridge carry's opening marker.
+const BRIDGE: &str = "=== begin interim context ===";
 
 /// The `agent.engine` events as `(agent_id, engine, model, effort)`.
 fn engine_rebinds(events: &[Event]) -> Vec<(String, String, String, Option<String>)> {
@@ -193,6 +201,10 @@ async fn an_engine_send_rebinds_an_idle_agent_onto_a_fresh_native_session() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one flow: the running turn, the apply, and the bound turn"
+)]
 async fn a_rebind_during_a_running_turn_defers_to_the_boundary() {
     let alpha = ScriptEngine::configured_windowed(
         "alpha",
@@ -251,7 +263,37 @@ async fn a_rebind_during_a_running_turn_defers_to_the_boundary() {
             "fake-2".to_owned(),
             None
         )],
-        "the rebind is accepted while the turn still runs"
+        "one agent.engine, at the apply"
+    );
+    let position = |pred: &dyn Fn(&Event) -> bool| events.iter().position(pred).unwrap();
+    let applied = position(&|e| matches!(e, Event::AgentEngine(_)));
+    let alpha_done = position(&|e| matches!(e, Event::ContextUsage(u) if u.tokens == 150));
+    let beta_turn = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e, Event::TurnStarted(_)))
+        .map(|(i, _)| i)
+        .nth(1)
+        .unwrap();
+    assert!(
+        alpha_done < applied && applied < beta_turn,
+        "agent.engine lands at the drain that starts the bound turn, not at accept"
+    );
+    let row = events
+        .iter()
+        .find_map(|e| match e {
+            Event::AgentInput(i) if i.text == "switch mid-turn" => Some(i),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        (
+            row.engine.as_deref(),
+            row.model.as_deref(),
+            row.effort.as_deref()
+        ),
+        (Some("beta"), Some("fake-2"), None),
+        "the bound row records the binding resolved at accept"
     );
     assert_eq!(
         alpha.specs().len(),
@@ -505,8 +547,15 @@ async fn an_invalid_engine_rebind_fails_the_send() {
             engine_rebinds(&events).is_empty(),
             "a refused rebind emits nothing"
         );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::AgentInput(i) if i.text == "go")),
+            "a refused request appends no input row"
+        );
         let meta = rig.store.read_meta(session).unwrap();
         assert_eq!(meta.agents["a1"].engine, "alpha");
+        assert!(meta.agents["a1"].queue.is_empty(), "and queues nothing");
     }
 }
 
@@ -597,6 +646,10 @@ async fn a_rebind_expires_detached_questions_and_denies_detached_approvals() {
     assert!(
         prompt.contains("carry on"),
         "the send's own text rides the same turn: {prompt}"
+    );
+    assert!(
+        prompt.find("carry on") < prompt.find(&format!("Question {question} expired")),
+        "the switch-expiry notices join the batch after its entries: {prompt}"
     );
     assert!(
         !events.iter().any(|e| matches!(e, Event::Notify(_))),
@@ -1158,25 +1211,54 @@ async fn a_multi_message_run_accepts_one_rebind_and_drains_into_one_turn() {
     assert_eq!(alpha.specs().len(), 1, "nothing runs on alpha again");
 }
 
-#[tokio::test]
-async fn a_model_send_behind_a_pending_rebind_lands_in_its_slot() {
+/// The `agent.model` events as `(model, effort)`.
+fn model_changes(events: &[Event]) -> Vec<(String, Option<String>)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::AgentModel(m) if m.agent_id == "a1" => Some((m.model.clone(), m.effort.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// An alpha root whose first turn runs long enough for sends to queue
+/// behind it, and a beta engine with `beta_turns` quick turns.
+fn long_alpha_rig(
+    beta_turns: usize,
+) -> (
+    std::sync::Arc<ScriptEngine>,
+    std::sync::Arc<ScriptEngine>,
+    common_fake::Rig,
+) {
     let alpha = ScriptEngine::configured_windowed(
         "alpha",
         ALPHA_WINDOW,
         &[lines(&[
+            session_line("alpha-s1"),
             occupancy_line(100),
             sleep_line(800),
             final_line("phase one"),
             EXIT_OK.to_owned(),
         ])],
     );
-    let beta = ScriptEngine::configured_windowed("beta", BETA_WINDOW, &[lines(&[EXIT_OK])]);
+    let beta = ScriptEngine::configured_windowed(
+        "beta",
+        BETA_WINDOW,
+        &vec![lines(&[session_line("beta-s1"), EXIT_OK.to_owned()]); beta_turns],
+    );
     let rig = two_engine_rig(
         &alpha,
         &beta,
         ManagerConfig::default(),
         HarnessConfig::default(),
     );
+    (alpha, beta, rig)
+}
+
+#[tokio::test]
+async fn a_model_send_behind_a_queued_switch_binds_against_the_tail() {
+    let (alpha, beta, rig) = long_alpha_rig(2);
     let sid = rig
         .manager
         .create_session(two_engine_spec("run long on alpha", "beta"))
@@ -1211,15 +1293,27 @@ async fn a_model_send_behind_a_pending_rebind_lands_in_its_slot() {
         )
         .await
         .unwrap();
-    // The turn still runs, so the deferred rebind - with the model send
-    // that landed in its slot - rides the meta projection.
-    assert_eq!(
-        rig.store.read_meta(&sid).unwrap().agents["a1"].pending_rebind,
-        Some(PendingRebind {
+    // The turn still runs: the agent keeps its binding, and both bound
+    // entries ride the meta projection in accept order.
+    let meta = rig.store.read_meta(&sid).unwrap();
+    assert_eq!(meta.agents["a1"].engine, "alpha");
+    assert_eq!(meta.agents["a1"].model, "fake-1");
+    let bindings: Vec<Option<Binding>> = meta.agents["a1"]
+        .queue
+        .iter()
+        .map(|q| q.binding.clone())
+        .collect();
+    let bound = |model: &str| {
+        Some(Binding {
             engine: "beta".to_owned(),
-            model: "fake-3".to_owned(),
+            model: model.to_owned(),
             effort: None,
         })
+    };
+    assert_eq!(
+        bindings,
+        vec![bound("fake-2"), bound("fake-3")],
+        "the model-only send resolves against the queued switch, not the agent"
     );
 
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
@@ -1232,47 +1326,26 @@ async fn a_model_send_behind_a_pending_rebind_lands_in_its_slot() {
             None
         )]
     );
-    let models: Vec<&str> = events
-        .iter()
-        .filter_map(|e| match e {
-            Event::AgentModel(m) if m.agent_id == "a1" => Some(m.model.as_str()),
-            _ => None,
-        })
-        .collect();
     assert_eq!(
-        models,
-        vec!["fake-3"],
-        "the model accept is logged once, against the pending rebind"
+        model_changes(&events),
+        vec![("fake-3".to_owned(), None)],
+        "the second binding applies at its own drain"
     );
-    assert_eq!(
-        beta.specs()[0].model,
-        "fake-3",
-        "the boundary applies the last accepted model"
-    );
+    let b = beta.specs();
+    assert_eq!(b.len(), 2, "differently bound sends never share a turn");
+    assert_eq!(b[0].model, "fake-2");
+    assert!(b[0].prompt.ends_with("switch"), "got {}", b[0].prompt);
+    assert_eq!(b[1].model, "fake-3");
+    assert_eq!(b[1].prompt, "and a newer model");
+    assert_eq!(alpha.specs().len(), 1);
     let meta = rig.store.read_meta(&sid).unwrap();
     assert_eq!(meta.agents["a1"].engine, "beta");
     assert_eq!(meta.agents["a1"].model, "fake-3");
 }
 
 #[tokio::test]
-async fn an_effort_send_behind_a_pending_rebind_lands_in_its_slot() {
-    let alpha = ScriptEngine::configured_windowed(
-        "alpha",
-        ALPHA_WINDOW,
-        &[lines(&[
-            occupancy_line(100),
-            sleep_line(800),
-            final_line("phase one"),
-            EXIT_OK.to_owned(),
-        ])],
-    );
-    let beta = ScriptEngine::configured_windowed("beta", BETA_WINDOW, &[lines(&[EXIT_OK])]);
-    let rig = two_engine_rig(
-        &alpha,
-        &beta,
-        ManagerConfig::default(),
-        HarnessConfig::default(),
-    );
+async fn an_effort_send_behind_a_queued_switch_keeps_the_tail_model() {
+    let (_alpha, beta, rig) = long_alpha_rig(2);
     let sid = rig
         .manager
         .create_session(two_engine_spec("run long on alpha", "beta"))
@@ -1307,68 +1380,26 @@ async fn an_effort_send_behind_a_pending_rebind_lands_in_its_slot() {
         )
         .await
         .unwrap();
-    // The turn still runs, so the deferred rebind - with the effort send
-    // that landed in its slot - rides the meta projection.
-    assert_eq!(
-        rig.store.read_meta(&sid).unwrap().agents["a1"].pending_rebind,
-        Some(PendingRebind {
-            engine: "beta".to_owned(),
-            model: "fake-2".to_owned(),
-            effort: Some("high".to_owned()),
-        })
-    );
 
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
     assert_eq!(
-        engine_rebinds(&events),
-        vec![(
-            "a1".to_owned(),
-            "beta".to_owned(),
-            "fake-2".to_owned(),
-            None
-        )]
-    );
-    let accepts: Vec<(String, Option<String>)> = events
-        .iter()
-        .filter_map(|e| match e {
-            Event::AgentModel(m) if m.agent_id == "a1" => Some((m.model.clone(), m.effort.clone())),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        accepts,
+        model_changes(&events),
         vec![("fake-2".to_owned(), Some("high".to_owned()))],
-        "the effort accept is logged once against the slot's binding"
+        "the effort-only binding applies with the tail's model"
     );
-    assert_eq!(
-        beta.specs()[0].effort.as_deref(),
-        Some("high"),
-        "the boundary applies the slot's effort"
-    );
+    let b = beta.specs();
+    assert_eq!(b.len(), 2);
+    assert_eq!(b[0].effort, None, "the switch resets effort");
+    assert_eq!(b[1].model, "fake-2");
+    assert_eq!(b[1].effort.as_deref(), Some("high"));
     let meta = rig.store.read_meta(&sid).unwrap();
     assert_eq!(meta.agents["a1"].engine, "beta");
     assert_eq!(meta.agents["a1"].effort.as_deref(), Some("high"));
 }
 
 #[tokio::test]
-async fn a_send_naming_the_pending_target_updates_its_slot() {
-    let alpha = ScriptEngine::configured_windowed(
-        "alpha",
-        ALPHA_WINDOW,
-        &[lines(&[
-            occupancy_line(100),
-            sleep_line(800),
-            final_line("phase one"),
-            EXIT_OK.to_owned(),
-        ])],
-    );
-    let beta = ScriptEngine::configured_windowed("beta", BETA_WINDOW, &[lines(&[EXIT_OK])]);
-    let rig = two_engine_rig(
-        &alpha,
-        &beta,
-        ManagerConfig::default(),
-        HarnessConfig::default(),
-    );
+async fn a_send_naming_the_tail_engine_is_not_a_second_switch() {
+    let (_alpha, beta, rig) = long_alpha_rig(2);
     let sid = rig
         .manager
         .create_session(two_engine_spec("run long on alpha", "beta"))
@@ -1391,8 +1422,8 @@ async fn a_send_naming_the_pending_target_updates_its_slot() {
         )
         .await
         .unwrap();
-    // Naming the pending target again is same-engine: plain model
-    // handling against the slot, not a second switch.
+    // Naming the queued switch's engine again binds against the tail:
+    // no default-model resolution, and its own model wins.
     rig.manager
         .send(
             &sid,
@@ -1415,149 +1446,15 @@ async fn a_send_naming_the_pending_target_updates_its_slot() {
             "fake-2".to_owned(),
             None
         )],
-        "the send naming the pending target emits no second agent.engine"
+        "the send naming the tail engine emits no second agent.engine"
     );
-    let models: Vec<&str> = events
-        .iter()
-        .filter_map(|e| match e {
-            Event::AgentModel(m) if m.agent_id == "a1" => Some(m.model.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(models, vec!["fake-3"], "the model accept rides agent.model");
-    assert_eq!(
-        beta.specs()[0].model,
-        "fake-3",
-        "the boundary applies the slot's last model"
-    );
+    assert_eq!(model_changes(&events), vec![("fake-3".to_owned(), None)]);
+    let b = beta.specs();
+    assert_eq!(b.len(), 2);
+    assert_eq!(b[0].model, "fake-2");
+    assert_eq!(b[1].model, "fake-3");
     let meta = rig.store.read_meta(&sid).unwrap();
-    assert_eq!(meta.agents["a1"].engine, "beta");
     assert_eq!(meta.agents["a1"].model, "fake-3");
-}
-
-#[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one flow: pending switch, switch-back accept, inert apply"
-)]
-async fn a_switch_back_send_while_a_rebind_is_pending_is_an_accept() {
-    let alpha = ScriptEngine::configured_windowed(
-        "alpha",
-        ALPHA_WINDOW,
-        &[lines(&[
-            session_line("alpha-s1"),
-            occupancy_line(100),
-            sleep_line(800),
-            final_line("phase one"),
-            EXIT_OK.to_owned(),
-        ])],
-    );
-    let beta = ScriptEngine::configured_windowed("beta", BETA_WINDOW, &[]);
-    let rig = two_engine_rig(
-        &alpha,
-        &beta,
-        ManagerConfig::default(),
-        HarnessConfig {
-            block_unit: BLOCK_UNIT,
-            ..HarnessConfig::default()
-        },
-    );
-    let mut spec = two_engine_spec("run long on alpha", "beta");
-    spec.effort = Some("high".to_owned());
-    spec.policies = Some(Policies {
-        question: Some(QuestionPolicy {
-            block_s: 2,
-            ttl_s: None,
-        }),
-        ..Policies::default()
-    });
-    let (sid, socket, token) = rig.start(spec).await;
-    wait_until(&rig.store, &sid, |events| {
-        usage_windows(events).contains(&(100, ALPHA_WINDOW))
-    })
-    .await;
-    // A detached question is open across the switch-back; an inert apply
-    // must not expire it.
-    let response = call(socket, request("ask", &token, single_freeform("Go?"))).await;
-    let question = response["detached"].as_str().unwrap().to_owned();
-
-    rig.manager
-        .send(
-            &sid,
-            None,
-            "over to beta",
-            Some("fake-2"),
-            None,
-            Some("beta"),
-            false,
-        )
-        .await
-        .unwrap();
-    // Naming the actual engine while the rebind to beta is pending is a
-    // switch-back accept, not plain model handling.
-    rig.manager
-        .send(
-            &sid,
-            None,
-            "no, stay",
-            Some("fake-3"),
-            None,
-            Some("alpha"),
-            false,
-        )
-        .await
-        .unwrap();
-    let events = wait_until(&rig.store, &sid, |_| alpha.specs().len() == 2).await;
-
-    assert_eq!(
-        engine_rebinds(&events),
-        vec![
-            (
-                "a1".to_owned(),
-                "beta".to_owned(),
-                "fake-2".to_owned(),
-                None
-            ),
-            (
-                "a1".to_owned(),
-                "alpha".to_owned(),
-                "fake-3".to_owned(),
-                Some("high".to_owned()),
-            ),
-        ],
-        "the switch-back accept emits agent.engine with the carried effort"
-    );
-    assert!(
-        !events.iter().any(|e| matches!(e, Event::AgentModel(_))),
-        "agent.engine is the only event each send emits"
-    );
-    let a = alpha.specs();
-    assert_eq!(a[1].model, "fake-3", "the switch-back's model lands");
-    assert_eq!(
-        a[1].engine_session.as_deref(),
-        Some("alpha-s1"),
-        "the inert apply ends no native session"
-    );
-    assert_eq!(
-        a[1].effort.as_deref(),
-        Some("high"),
-        "the inert apply keeps the bound effort"
-    );
-    assert!(beta.specs().is_empty(), "no turn ever runs on beta");
-    assert!(
-        !events
-            .iter()
-            .any(|e| matches!(e, Event::QuestionExpired(_))),
-        "the inert apply expires no waits"
-    );
-    rig.harness
-        .answer_question(&question, json!("yes"))
-        .await
-        .expect("the question survives the switch-back");
-    let meta = rig.store.read_meta(&sid).unwrap();
-    assert_eq!(meta.agents["a1"].engine, "alpha");
-    assert_eq!(meta.agents["a1"].model, "fake-3");
-    assert_eq!(meta.agents["a1"].pending_rebind, None);
 }
 
 #[tokio::test]
@@ -1565,15 +1462,12 @@ async fn a_model_less_switch_back_carries_the_agents_current_model() {
     let alpha = ScriptEngine::configured_windowed(
         "alpha",
         ALPHA_WINDOW,
-        &[lines(&[
-            session_line("alpha-s1"),
-            occupancy_line(100),
-            sleep_line(800),
-            final_line("phase one"),
-            EXIT_OK.to_owned(),
-        ])],
+        &[
+            lines(&[occupancy_line(100), sleep_line(800), EXIT_OK.to_owned()]),
+            lines(&[EXIT_OK]),
+        ],
     );
-    let beta = ScriptEngine::configured_windowed("beta", BETA_WINDOW, &[]);
+    let beta = ScriptEngine::configured_windowed("beta", BETA_WINDOW, &[lines(&[EXIT_OK])]);
     // No default models anywhere: the switch-back's model can only come
     // from the agent itself.
     let rig = two_engine_rig(
@@ -1628,15 +1522,11 @@ async fn a_model_less_switch_back_carries_the_agents_current_model() {
         ],
         "the model-less switch-back carries the agent's current model"
     );
-    let a = alpha.specs();
-    assert_eq!(a.len(), 2);
-    assert_eq!(a[1].model, "fake-1");
-    assert_eq!(a[1].engine_session.as_deref(), Some("alpha-s1"));
-    assert!(beta.specs().is_empty());
+    assert_eq!(alpha.specs()[1].model, "fake-1");
 }
 
 #[tokio::test]
-async fn adoption_re_arms_a_stored_pending_rebind() {
+async fn a_stored_pending_rebind_migrates_to_a_binding_entry_at_adoption() {
     let alpha = ScriptEngine::configured_windowed("alpha", ALPHA_WINDOW, &[]);
     let beta = ScriptEngine::configured_windowed(
         "beta",
@@ -1649,35 +1539,44 @@ async fn adoption_re_arms_a_stored_pending_rebind() {
         ManagerConfig::default(),
         HarnessConfig::default(),
     );
-    let mut stored = stored_meta(Some(("beta", "fake-2")));
-    stored.agents.get_mut("a1").unwrap().pending_rebind = Some(PendingRebind {
-        engine: "beta".to_owned(),
-        model: "fake-2".to_owned(),
-        effort: Some("high".to_owned()),
-    });
-    rig.store.create_session("s-reb", &stored).unwrap();
+    rig.store
+        .create_session("s-reb", &stored_meta(None))
+        .unwrap();
+    // A meta written with the single rebind slot, as before queue entries
+    // carried bindings.
+    let path = rig.state_dir().join("sessions/s-reb/meta.json");
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    raw["agents"]["a1"]["pending_rebind"] =
+        json!({"engine": "beta", "model": "fake-2", "effort": "high"});
+    std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
 
     rig.manager.adopt_session("s-reb").await.unwrap();
     rig.manager
         .send("s-reb", None, "carry on", None, None, None, true)
         .await
         .unwrap();
-    wait_until(&rig.store, "s-reb", |_| !beta.specs().is_empty()).await;
+    let events = wait_until(&rig.store, "s-reb", |events| completions(events) == 1).await;
 
     let b = beta.specs();
-    assert_eq!(b.len(), 1, "the next turn runs on the rebind's target");
+    assert_eq!(b.len(), 1, "the next turn runs on the migrated binding");
     assert_eq!(b[0].model, "fake-2");
-    assert_eq!(
-        b[0].effort.as_deref(),
-        Some("high"),
-        "the re-armed rebind restores the slot's effort"
-    );
-    assert_eq!(b[0].prompt, "carry on");
+    assert_eq!(b[0].effort.as_deref(), Some("high"));
+    assert_eq!(b[0].prompt, "carry on", "the unbound send rides its batch");
     assert!(alpha.specs().is_empty());
+    assert_eq!(
+        engine_rebinds(&events),
+        vec![(
+            "a1".to_owned(),
+            "beta".to_owned(),
+            "fake-2".to_owned(),
+            Some("high".to_owned()),
+        )]
+    );
     let meta = rig.store.read_meta("s-reb").unwrap();
     assert_eq!(meta.agents["a1"].engine, "beta");
     assert_eq!(meta.agents["a1"].effort.as_deref(), Some("high"));
-    assert_eq!(meta.agents["a1"].pending_rebind, None);
+    assert!(meta.agents["a1"].queue.is_empty());
 }
 
 #[tokio::test]
@@ -1713,7 +1612,7 @@ async fn adoption_restores_the_stored_agent_effort() {
 }
 
 #[tokio::test]
-async fn a_pending_rebind_to_an_unregistered_engine_drops_at_adoption() {
+async fn queued_bindings_to_an_unregistered_engine_are_dropped_at_adoption() {
     let alpha = ScriptEngine::configured_windowed(
         "alpha",
         ALPHA_WINDOW,
@@ -1726,22 +1625,42 @@ async fn a_pending_rebind_to_an_unregistered_engine_drops_at_adoption() {
         ManagerConfig::default(),
         HarnessConfig::default(),
     );
-    // The rebind's engine was profiled at creation but is not registered
-    // in this process.
+    // The bindings' engine was profiled at creation but is not registered
+    // in this process: a bound input entry, then a binding entry.
     let mut meta = stored_meta(Some(("ghost", "g-1")));
     meta.config
         .profiles
         .insert("ghost".to_owned(), "default".to_owned());
+    let queue = &mut meta.agents.get_mut("a1").unwrap().queue;
+    queue.insert(
+        0,
+        QueuedInput {
+            text: "kept input".to_owned(),
+            seq: Some(3),
+            binding: Some(Binding {
+                engine: "ghost".to_owned(),
+                model: "g-1".to_owned(),
+                effort: None,
+            }),
+        },
+    );
     rig.store.create_session("s-ghost", &meta).unwrap();
 
     rig.manager.adopt_session("s-ghost").await.unwrap();
-    wait_until(&rig.store, "s-ghost", |events| {
+    let events = wait_until(&rig.store, "s-ghost", |events| {
         events.iter().any(|e| {
             matches!(e, Event::Log(l) if l.level == "warn"
-                && l.message.contains("rebind to ghost dropped"))
+                && l.message.contains("queued binding to ghost dropped"))
         })
     })
     .await;
+    assert!(
+        events.iter().any(|e| {
+            matches!(e, Event::Log(l) if l.level == "warn"
+                && l.message.contains("bound to ghost stays queued unbound"))
+        }),
+        "the bound entry loses its binding with a warning"
+    );
 
     rig.manager
         .send("s-ghost", None, "carry on", None, None, None, true)
@@ -1750,6 +1669,10 @@ async fn a_pending_rebind_to_an_unregistered_engine_drops_at_adoption() {
     wait_until(&rig.store, "s-ghost", |_| !alpha.specs().is_empty()).await;
     let a = alpha.specs();
     assert_eq!(a[0].model, "fake-1", "the agent stays on its old engine");
+    assert_eq!(
+        a[0].prompt, "kept input\n\ncarry on",
+        "the unbound entry stays queued ahead of the send"
+    );
     assert!(beta.specs().is_empty());
     let meta = rig.store.read_meta("s-ghost").unwrap();
     assert_eq!(meta.agents["a1"].engine, "alpha");
@@ -1929,4 +1852,503 @@ async fn a_cancelled_turns_straggler_drops_after_a_reopen_rebinds_the_engine() {
         1,
         "the cancelled alpha turn filed nothing: {sessions:?}"
     );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one flow: two queued bindings, their turns, and the bridge back"
+)]
+async fn differently_bound_sends_queued_behind_a_turn_run_in_order() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[
+            lines(&[
+                session_line("alpha-s1"),
+                occupancy_line(100),
+                sleep_line(800),
+                EXIT_OK.to_owned(),
+            ]),
+            lines(&[EXIT_OK]),
+        ],
+    );
+    let beta = ScriptEngine::configured_windowed(
+        "beta",
+        BETA_WINDOW,
+        &[lines(&[
+            session_line("beta-s1"),
+            text_line("beta did it"),
+            EXIT_OK.to_owned(),
+        ])],
+    );
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let mut spec = two_engine_spec("run long on alpha", "beta");
+    spec.effort = Some("high".to_owned());
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        usage_windows(events).contains(&(100, ALPHA_WINDOW))
+    })
+    .await;
+
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "to beta",
+            Some("fake-2"),
+            None,
+            Some("beta"),
+            false,
+        )
+        .await
+        .unwrap();
+    // Naming the agent's own engine behind the queued switch is itself a
+    // switch from the tail, carrying the agent's current effort.
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "back on alpha",
+            Some("fake-3"),
+            None,
+            Some("alpha"),
+            false,
+        )
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let log = seq_log(&rig.store, &sid);
+    let first = input_seq(&log, "run long on alpha");
+    let a = input_seq(&log, "to beta");
+    let b = input_seq(&log, "back on alpha");
+    assert_eq!(
+        root_turns(&log),
+        vec![listing(&[first]), listing(&[a]), listing(&[b])],
+        "each turn lists exactly the row it drains"
+    );
+    assert_eq!(
+        engine_rebinds(&events),
+        vec![
+            (
+                "a1".to_owned(),
+                "beta".to_owned(),
+                "fake-2".to_owned(),
+                None
+            ),
+            (
+                "a1".to_owned(),
+                "alpha".to_owned(),
+                "fake-3".to_owned(),
+                Some("high".to_owned()),
+            ),
+        ],
+        "each binding applies at its own drain, in accept order"
+    );
+    assert!(model_changes(&events).is_empty());
+    let on_beta = &beta.specs()[0].prompt;
+    assert!(on_beta.ends_with("to beta"), "got {on_beta}");
+    assert_eq!(on_beta.matches("to beta").count(), 1, "got {on_beta}");
+    assert!(
+        !on_beta.contains("back on alpha"),
+        "the second send waits for its own turn: {on_beta}"
+    );
+    let a_specs = alpha.specs();
+    assert_eq!(a_specs.len(), 2);
+    assert_eq!(a_specs[1].model, "fake-3");
+    assert_eq!(a_specs[1].effort.as_deref(), Some("high"));
+    assert_eq!(
+        a_specs[1].engine_session.as_deref(),
+        Some("alpha-s1"),
+        "the switch back resumes alpha's stored session"
+    );
+    // Both rows sit before alpha's mark; the bridge still carries the
+    // one beta's turn consumed, with that turn's reply.
+    let on_alpha = &a_specs[1].prompt;
+    assert!(on_alpha.contains(BRIDGE), "got {on_alpha}");
+    assert!(
+        on_alpha.contains("[input]\nto beta\n\n[assistant]\nbeta did it"),
+        "the bridge carries the beta turn's input with its reply: {on_alpha}"
+    );
+    assert!(on_alpha.ends_with("back on alpha"), "got {on_alpha}");
+    assert_eq!(
+        on_alpha.matches("back on alpha").count(),
+        1,
+        "the carry never reads the turn's own input as prior work: {on_alpha}"
+    );
+}
+
+#[tokio::test]
+async fn sends_batch_by_binding_and_unbound_sends_ride_their_batch() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[
+            lines(&[
+                session_line("alpha-s1"),
+                occupancy_line(100),
+                sleep_line(800),
+                EXIT_OK.to_owned(),
+            ]),
+            lines(&[EXIT_OK]),
+        ],
+    );
+    let beta = ScriptEngine::configured_windowed(
+        "beta",
+        BETA_WINDOW,
+        &[
+            lines(&[
+                session_line("beta-s1"),
+                occupancy_line(300),
+                sleep_line(800),
+                EXIT_OK.to_owned(),
+            ]),
+            lines(&[session_line("beta-s1"), EXIT_OK.to_owned()]),
+        ],
+    );
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("run long on alpha", "beta"))
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        usage_windows(events).contains(&(100, ALPHA_WINDOW))
+    })
+    .await;
+
+    // [u0, a0(beta)]: an unbound entry ahead of a bound one rides its
+    // batch.
+    rig.manager
+        .send(&sid, None, "u0", None, None, None, false)
+        .await
+        .unwrap();
+    rig.manager
+        .send(&sid, None, "a0", Some("fake-2"), None, Some("beta"), false)
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        usage_windows(events).contains(&(300, BETA_WINDOW))
+    })
+    .await;
+
+    // [a(B), a2(B), u, c(C)] behind the beta turn: same-bound entries
+    // share a turn, the unbound one joins them, and the change to C is a
+    // hard boundary.
+    for (text, model, engine) in [
+        ("a", Some("fake-3"), None),
+        ("a2", Some("fake-3"), None),
+        ("u", None, None),
+        ("c", Some("fake-1"), Some("alpha")),
+    ] {
+        rig.manager
+            .send(&sid, None, text, model, None, engine, false)
+            .await
+            .unwrap();
+    }
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let log = seq_log(&rig.store, &sid);
+    let seq = |text: &str| input_seq(&log, text);
+    assert_eq!(
+        root_turns(&log),
+        vec![
+            listing(&[seq("run long on alpha")]),
+            listing(&[seq("u0"), seq("a0")]),
+            listing(&[seq("a"), seq("a2"), seq("u")]),
+            listing(&[seq("c")]),
+        ]
+    );
+    let b = beta.specs();
+    assert_eq!(b.len(), 2);
+    assert_eq!(b[0].model, "fake-2");
+    assert!(b[0].prompt.ends_with("u0\n\na0"), "got {}", b[0].prompt);
+    assert_eq!(b[1].model, "fake-3");
+    assert_eq!(b[1].prompt, "a\n\na2\n\nu");
+    let a = alpha.specs();
+    assert_eq!(a.len(), 2);
+    assert_eq!(a[1].model, "fake-1");
+    assert_eq!(a[1].engine_session.as_deref(), Some("alpha-s1"));
+    assert!(a[1].prompt.ends_with("\n\nc"), "got {}", a[1].prompt);
+}
+
+#[tokio::test]
+async fn a_binding_only_request_applies_at_once_on_an_idle_live_agent() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[lines(&[sleep_line(500), EXIT_OK.to_owned()])],
+    );
+    let beta = ScriptEngine::configured_windowed("beta", BETA_WINDOW, &[]);
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig {
+            block_unit: BLOCK_UNIT,
+            ..HarnessConfig::default()
+        },
+    );
+    let mut spec = two_engine_spec("ask and wait", "beta");
+    spec.policies = Some(Policies {
+        question: Some(QuestionPolicy {
+            block_s: 2,
+            ttl_s: None,
+        }),
+        ..Policies::default()
+    });
+    let (sid, socket, token) = rig.start(spec).await;
+    call(socket, request("ask", &token, single_freeform("Go?"))).await;
+    // The root's turn ends on the detached question: live and idle.
+    wait_state(&rig.store, &sid, SessionState::Suspended).await;
+    let before = seq_log(&rig.store, &sid);
+
+    // An empty text is no input: the send is an empty batch carrying a
+    // binding, which applies before the reply.
+    rig.manager
+        .send(&sid, None, "", Some("fake-2"), Some("high"), None, false)
+        .await
+        .unwrap();
+    let after = seq_log(&rig.store, &sid);
+    let new: Vec<Event> = after[before.len()..]
+        .iter()
+        .map(|(_, e)| e.clone())
+        .collect();
+    assert_eq!(
+        model_changes(&new),
+        vec![("fake-2".to_owned(), Some("high".to_owned()))]
+    );
+    assert!(
+        !new.iter()
+            .any(|e| matches!(e, Event::AgentInput(_) | Event::TurnStarted(_))),
+        "no row and no turn: {new:?}"
+    );
+    let meta = rig.store.read_meta(&sid).unwrap();
+    assert_eq!(meta.agents["a1"].model, "fake-2");
+    assert_eq!(meta.agents["a1"].effort.as_deref(), Some("high"));
+    assert!(meta.agents["a1"].queue.is_empty());
+    assert_eq!(alpha.specs().len(), 1);
+}
+
+#[tokio::test]
+async fn a_binding_only_request_on_a_busy_agent_binds_the_unbound_entries_of_its_batch() {
+    let (alpha, beta, rig) = long_alpha_rig(1);
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("run long on alpha", "beta"))
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        usage_windows(events).contains(&(100, ALPHA_WINDOW))
+    })
+    .await;
+
+    rig.manager
+        .send(&sid, None, "u", None, None, None, false)
+        .await
+        .unwrap();
+    rig.manager
+        .run(
+            &sid,
+            None,
+            vec![String::new()],
+            Some("fake-2"),
+            None,
+            Some("beta"),
+            false,
+        )
+        .await
+        .unwrap();
+    // While the turn runs the binding waits as its own entry, with no row
+    // and no event.
+    let meta = rig.store.read_meta(&sid).unwrap();
+    assert_eq!(meta.agents["a1"].engine, "alpha");
+    let queue = &meta.agents["a1"].queue;
+    assert_eq!(queue.len(), 2);
+    assert_eq!(queue[0].text, "u");
+    assert_eq!(queue[0].binding, None);
+    assert_eq!(
+        queue[1],
+        QueuedInput {
+            binding: Some(Binding {
+                engine: "beta".to_owned(),
+                model: "fake-2".to_owned(),
+                effort: None,
+            }),
+            ..QueuedInput::default()
+        }
+    );
+    assert!(
+        engine_rebinds(&common_fake::decode(
+            &rig.store.events_after(&sid, 0).unwrap()
+        ))
+        .is_empty()
+    );
+
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let log = seq_log(&rig.store, &sid);
+    assert_eq!(
+        log.iter()
+            .filter(|(_, e)| matches!(e, Event::AgentInput(_)))
+            .count(),
+        2,
+        "the empty message records no row"
+    );
+    assert_eq!(
+        root_turns(&log),
+        vec![
+            listing(&[input_seq(&log, "run long on alpha")]),
+            listing(&[input_seq(&log, "u")]),
+        ]
+    );
+    let b = beta.specs();
+    assert_eq!(b.len(), 1, "the unbound send rides the binding's batch");
+    assert_eq!(b[0].model, "fake-2");
+    assert!(b[0].prompt.ends_with("\n\nu"), "got {}", b[0].prompt);
+    assert_eq!(alpha.specs().len(), 1);
+}
+
+#[tokio::test]
+async fn a_completed_root_keeps_a_binding_entry_until_a_binding_only_request_applies_it() {
+    let (alpha, _beta, rig) = long_alpha_rig(0);
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("run long on alpha", "beta"))
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        usage_windows(events).contains(&(100, ALPHA_WINDOW))
+    })
+    .await;
+
+    rig.manager
+        .run(&sid, None, Vec::new(), Some("fake-2"), None, None, false)
+        .await
+        .unwrap();
+    // A binding entry is not outstanding work: the root completes and
+    // keeps it for its next life.
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert!(model_changes(&events).is_empty());
+    let meta = rig.store.read_meta(&sid).unwrap();
+    assert_eq!(meta.agents["a1"].model, "fake-1");
+    assert_eq!(meta.agents["a1"].queue.len(), 1);
+
+    // A binding-only request to the finished root with no queued work
+    // applies at accept: the kept entry first, then its own, resolved
+    // against the kept entry as the tail.
+    rig.manager
+        .run(&sid, None, Vec::new(), None, Some("high"), None, true)
+        .await
+        .unwrap();
+    let events = common_fake::decode(&rig.store.events_after(&sid, 0).unwrap());
+    assert_eq!(
+        model_changes(&events),
+        vec![
+            ("fake-2".to_owned(), None),
+            ("fake-2".to_owned(), Some("high".to_owned())),
+        ]
+    );
+    let meta = rig.store.read_meta(&sid).unwrap();
+    assert_eq!(meta.state, SessionState::Completed, "nothing revives");
+    assert_eq!(meta.agents["a1"].model, "fake-2");
+    assert_eq!(meta.agents["a1"].effort.as_deref(), Some("high"));
+    assert!(meta.agents["a1"].queue.is_empty());
+    assert_eq!(alpha.specs().len(), 1);
+}
+
+#[tokio::test]
+async fn a_nudge_turn_runs_on_the_current_binding_and_drains_nothing() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[
+            lines(&[
+                session_line("alpha-s1"),
+                occupancy_line(100),
+                sleep_line(800),
+                EXIT_FAILED.to_owned(),
+            ]),
+            lines(&[EXIT_OK]),
+        ],
+    );
+    let beta = ScriptEngine::configured_windowed(
+        "beta",
+        BETA_WINDOW,
+        &[lines(&[session_line("beta-s1"), EXIT_OK.to_owned()])],
+    );
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("die on alpha", "beta"))
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        usage_windows(events).contains(&(100, ALPHA_WINDOW))
+    })
+    .await;
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "to beta",
+            Some("fake-2"),
+            None,
+            Some("beta"),
+            false,
+        )
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let log = seq_log(&rig.store, &sid);
+    assert_eq!(
+        root_turns(&log),
+        vec![
+            listing(&[input_seq(&log, "die on alpha")]),
+            (true, None),
+            listing(&[input_seq(&log, "to beta")]),
+        ],
+        "the nudge drains nothing; the bound send drains after it"
+    );
+    let a = alpha.specs();
+    assert_eq!(a.len(), 2, "the continuation resumes on alpha");
+    assert!(
+        a[1].prompt.contains("Continue the task"),
+        "got {}",
+        a[1].prompt
+    );
+    assert!(!a[1].prompt.contains("to beta"));
+    assert_eq!(a[1].model, "fake-1");
+    assert_eq!(a[1].engine_session.as_deref(), Some("alpha-s1"));
+    let nudge_at = log
+        .iter()
+        .position(|(_, e)| matches!(e, Event::TurnStarted(t) if t.nudge))
+        .unwrap();
+    let applied_at = log
+        .iter()
+        .position(|(_, e)| matches!(e, Event::AgentEngine(_)))
+        .unwrap();
+    assert!(
+        nudge_at < applied_at,
+        "the queued binding applies only at the drain after the nudge"
+    );
+    let b = beta.specs();
+    assert_eq!(b.len(), 1);
+    assert!(b[0].prompt.ends_with("to beta"), "got {}", b[0].prompt);
 }

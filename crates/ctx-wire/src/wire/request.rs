@@ -84,8 +84,8 @@ pub struct SessionCreate {
     pub engine: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// The root agent's engine-opaque reasoning effort; `session.send`
-    /// rebinds it as it rebinds the model.
+    /// The root agent's engine-opaque reasoning effort; a `session.send`
+    /// binds it as it binds the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     pub prompt: String,
@@ -213,34 +213,39 @@ pub enum ForkWorkspace {
     Copy,
 }
 
-/// Queues a user turn; the root agent unless `agent` names another.
+/// Queues a user turn; the root agent unless `agent` names another. An
+/// empty `text` queues no input: the request is an empty
+/// [`SessionRun`] batch. Any of `model`, `effort`, `engine` binds the
+/// queued input to one binding, resolved at accept against the tail
+/// binding - the last bound entry in the agent's queue, else the agent's
+/// current binding - and applied when the turn that drains the input
+/// starts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSend {
     pub session: String,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
-    /// Rebinds the target agent's model, taking effect at its next turn
-    /// boundary. Omitting it keeps the agent's current model.
+    /// The model the queued input runs on. Omitting it keeps the tail
+    /// binding's model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Rebinds the target agent's engine-opaque reasoning effort at the
-    /// same boundary. Omitting it keeps the agent's current effort,
-    /// except across an engine switch, which resets it.
+    /// The engine-opaque reasoning effort the queued input runs on.
+    /// Omitting it keeps the tail binding's effort, except across an
+    /// engine switch, which resets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// Rebinds the target agent's engine at the same boundary, running
-    /// the send's model, the agent's current model when the effective
-    /// engine (a pending rebind's target, else the actual one) is
-    /// unchanged, else the target engine's default. Omitting it keeps
-    /// the agent's current engine.
+    /// The engine the queued input runs on, with the send's model, the
+    /// agent's current model when it names the engine the agent runs
+    /// now, else the engine's default. Naming the tail binding's engine
+    /// is not a switch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
 }
 
 /// Delivers text into an agent mid-turn, best-effort; the root agent
 /// unless `agent` names another. The response's `delivery` reports the
-/// class achieved. Steer carries none of send's rebind riders: no
+/// class achieved. Steer carries none of send's binding riders: no
 /// model, effort, or engine fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSteer {
@@ -251,29 +256,28 @@ pub struct SessionSteer {
 }
 
 /// Queues a batch of user turns for one agent, one queue entry per
-/// message, and starts a turn on the queued input when the agent is
-/// idle; an empty batch runs input already queued.
+/// message (empty messages skipped), and starts a turn on the queued
+/// input when the agent is idle; an empty batch runs input already
+/// queued. The binding fields bind every entry the request queues, as on
+/// [`SessionSend`]; an empty batch carrying one queues a binding entry,
+/// applied when it reaches a drain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRun {
     pub session: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     pub messages: Vec<String>,
-    /// Rebinds the target agent's model, taking effect at its next turn
-    /// boundary. Omitting it keeps the agent's current model.
+    /// The model the queued input runs on. Omitting it keeps the tail
+    /// binding's model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Rebinds the target agent's engine-opaque reasoning effort at the
-    /// same boundary. Omitting it keeps the agent's current effort,
-    /// except across an engine switch, which resets it.
+    /// The engine-opaque reasoning effort the queued input runs on.
+    /// Omitting it keeps the tail binding's effort, except across an
+    /// engine switch, which resets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// Rebinds the target agent's engine at the same boundary, running
-    /// the run's model, the agent's current model when the effective
-    /// engine (a pending rebind's target, else the actual one) is
-    /// unchanged, else the target engine's default; one rebind per
-    /// accepted request, an empty batch carrying it still records and
-    /// applies. Omitting it keeps the agent's current engine.
+    /// The engine the queued input runs on, resolved as on
+    /// [`SessionSend`]; one binding per accepted request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
 }

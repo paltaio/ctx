@@ -199,11 +199,19 @@ pub enum AgentSource {
 /// External input accepted into an agent's turn queue: the session's
 /// create prompt, an operator or agent `send`, or a child's spawn
 /// prompt. The input counterpart to [`AgentText`]; synthetic engine
-/// nudges are not reported.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// nudges are not reported. A send carrying a binding records on its row
+/// the engine, model, and effort its input runs on, resolved at accept;
+/// all three are absent on unbound input.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentInput {
     pub agent_id: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 /// How a `session.steer` delivered its text.
@@ -231,12 +239,11 @@ pub struct AgentSteered {
     pub text: String,
 }
 
-/// A send rebound an agent's model, its effort, or both; the payload is
-/// the agent's resulting (model, effort) binding, so an effort-only
-/// rebind carries the unchanged model. The agent's next turn runs on
-/// the binding, while a turn already running keeps its built one. Never
-/// emitted by a send that switches the engine; [`AgentEngine`] carries
-/// the resolved binding then.
+/// An agent's model, its effort, or both changed: a queued binding on the
+/// same engine applied at the drain that starts its batch, before that
+/// turn's [`AgentCarry`] and [`TurnStarted`]. The payload is the agent's
+/// resulting (model, effort) binding, so an effort-only change carries
+/// the unchanged model. One per change, never alongside [`AgentEngine`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentModel {
     pub agent_id: String,
@@ -245,11 +252,11 @@ pub struct AgentModel {
     pub effort: Option<String>,
 }
 
-/// A send rebound an agent's engine, carrying the model resolved for
-/// the new engine and the effort the new binding runs (the send's own,
-/// as the switch resets the engine-opaque effort otherwise); the rebind
-/// takes effect at the agent's next turn boundary, where a turn already
-/// running first finishes on the old engine.
+/// An agent's engine changed: a queued binding naming another engine
+/// applied at the drain that starts its batch, before that turn's
+/// [`AgentCarry`] and [`TurnStarted`]. It carries the binding the agent
+/// now runs: the engine, the model resolved for it, and the effort (the
+/// send's own, as the switch resets the engine-opaque effort otherwise).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentEngine {
     pub agent_id: String,
@@ -267,7 +274,7 @@ pub struct AgentEngine {
 /// when they match.
 /// `requested` and `served` are the engine's own resolved stream ids,
 /// never the ctx exec pin. Observational and ctx-agent-only: it never
-/// touches [`AgentModel`], the rebind slot, or engine marks, and a
+/// touches [`AgentModel`], queued bindings, or engine marks, and a
 /// native node, having no requested pin, never emits it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentModelDiverged {
@@ -278,16 +285,23 @@ pub struct AgentModelDiverged {
 
 /// An agent's turn began: queued input drained into one prompt and the
 /// engine invocation is underway. The consume counterpart to
-/// [`AgentInput`]: a turn without `nudge` consumes every earlier
-/// unconsumed input of its agent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// [`AgentInput`]: a draining turn lists the seqs of the inputs it
+/// consumes, and a turn carrying neither `inputs` nor `nudge` consumes
+/// every earlier unconsumed input of its agent (see
+/// [`crate::consume`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnStarted {
     pub agent_id: String,
     /// A synthetic nudge turn (an engine-death or rate-limit resume, or
     /// the result demand): it drains nothing and consumes no input.
-    /// Omitted on draining turns; an event without it consumes.
+    /// Omitted on draining turns.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub nudge: bool,
+    /// The seqs of the `agent.input` rows a draining turn consumes, in
+    /// queue order. Omitted on nudge turns and on a drained batch holding
+    /// an entry queued before entries recorded their row's seq.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<Vec<u64>>,
 }
 
 /// An engine-switch carry was delivered to an agent's engine: exactly

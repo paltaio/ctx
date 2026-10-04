@@ -85,6 +85,8 @@ pub enum SessionError {
     NoModel { engine: String },
     #[error("invalid engine rebind: {detail}")]
     RebindInvalid { detail: String },
+    #[error("invalid prompt: empty")]
+    EmptyPrompt,
     #[error("agent {agent} not found")]
     AgentNotFound { agent: String },
     #[error("no agent definition {name}")]
@@ -191,6 +193,7 @@ impl SessionError {
             | Self::InvalidAgents { .. }
             | Self::EngineUnnamed
             | Self::RebindInvalid { .. }
+            | Self::EmptyPrompt
             | Self::ObserveOnly { .. }
             | Self::NotSteerable { .. }
             | Self::ToolsUnsupported { .. }
@@ -585,7 +588,6 @@ impl ForkStaging {
             status: None,
             engine_sessions,
             engine_marks: BTreeMap::new(),
-            pending_rebind: None,
             turns_used: 0,
             spent_usd: 0.0,
             native: None,
@@ -853,8 +855,9 @@ impl SessionManager {
     ///
     /// # Errors
     ///
-    /// Returns an error when the engine is unknown, no profile or model is
-    /// named for it, or the store rejects the session.
+    /// Returns an error for an empty prompt, when the engine is unknown,
+    /// no profile or model is named for it, or the store rejects the
+    /// session.
     pub async fn create_session(&self, spec: SessionCreate) -> Result<String, SessionError> {
         self.create_session_owned(spec, None).await
     }
@@ -871,6 +874,9 @@ impl SessionManager {
         mut spec: SessionCreate,
         owner: Option<String>,
     ) -> Result<String, SessionError> {
+        if spec.prompt.is_empty() {
+            return Err(SessionError::EmptyPrompt);
+        }
         validate_policies(&spec)?;
         // The resolved output policy is stored with the session: a stored
         // config without one reads as `none`.
@@ -1553,19 +1559,21 @@ impl SessionManager {
     }
 
     /// Queues a user message for an agent (the root agent by default),
-    /// delivered at the agent's next turn boundary. A send to a
-    /// completed or failed child revives it: the message becomes the
-    /// input of a resume turn on its stored engine session. With
-    /// `model`, the target agent's model is rebound at that boundary;
-    /// with `effort`, its engine-opaque reasoning effort is; with
-    /// `engine`, its engine is, running the send's model, the agent's
-    /// current model when the effective engine (a pending rebind's
-    /// target, else the actual one) is unchanged, else the target
-    /// engine's default, and the send's effort when given, as the
-    /// switch resets effort otherwise. With `reopen`, a send to the
-    /// root agent reopens a completed or failed session; reopening
-    /// belongs to wire callers, so harness sends pass false and are
-    /// refused on a finished root agent.
+    /// delivered at the agent's next turn boundary; an empty `text`
+    /// queues none. A send to a completed or failed child revives it:
+    /// the message becomes the input of a resume turn on its stored
+    /// engine session. Any of `model`, `effort`, `engine` binds the
+    /// queued message to one binding, resolved against the agent's tail
+    /// binding - the last bound entry in its queue, else its own - and
+    /// applied when the turn draining the message starts: the send's
+    /// model and effort, each defaulting to the tail's; with an `engine`
+    /// other than the tail's, the send's model, else the agent's current
+    /// model when it names the engine the agent runs now, else the
+    /// engine's default, and the send's effort when given, as the switch
+    /// resets effort otherwise. With `reopen`, a send to the root agent
+    /// reopens a completed or failed session; reopening belongs to wire
+    /// callers, so harness sends pass false and are refused on a
+    /// finished root agent.
     ///
     /// # Errors
     ///
@@ -1610,11 +1618,13 @@ impl SessionManager {
     }
 
     /// Queues a batch of user messages for an agent (the root agent by
-    /// default), one queue entry per message; they batch into one turn
-    /// at the agent's next turn boundary, immediately when it is idle.
-    /// An empty batch runs input already queued and is a no-op when
-    /// there is none. Revival and `reopen` semantics match
-    /// [`Self::send`].
+    /// default), one queue entry per message, empty messages skipped;
+    /// they batch into one turn at the agent's next turn boundary,
+    /// immediately when it is idle. An empty batch runs input already
+    /// queued and is a no-op when there is none; carrying a binding, it
+    /// queues a binding entry that applies when it reaches a drain, at
+    /// once on an agent with nothing to run. Binding, revival, and
+    /// `reopen` semantics match [`Self::send`].
     ///
     /// # Errors
     ///
@@ -1666,8 +1676,8 @@ impl SessionManager {
     ///
     /// # Errors
     ///
-    /// Returns an error for a missing or killed session, an unknown
-    /// agent, a finished target, a native target whose engine
+    /// Returns an error for a missing or killed session, an empty text,
+    /// an unknown agent, a finished target, a native target whose engine
     /// advertises no native steer path, or a native target with no
     /// in-flight turn.
     pub async fn steer(
@@ -1717,16 +1727,19 @@ impl SessionManager {
     ///
     /// # Errors
     ///
-    /// Returns a distinct error per violated spawn cap, and errors for a
-    /// missing or finished parent, an unknown engine or definition, a
-    /// spawn naming no engine, a definition `tools` list the effective
-    /// engine cannot honor, or a missing profile or model.
+    /// Returns a distinct error per violated spawn cap, and errors for an
+    /// empty prompt, a missing or finished parent, an unknown engine or
+    /// definition, a spawn naming no engine, a definition `tools` list
+    /// the effective engine cannot honor, or a missing profile or model.
     pub async fn spawn_agent(
         &self,
         sid: &str,
         parent: &str,
         spec: SpawnSpec,
     ) -> Result<String, SessionError> {
+        if spec.prompt.is_empty() {
+            return Err(SessionError::EmptyPrompt);
+        }
         let spec = self.resolve_spawn(sid, spec).await?;
         let engine = {
             let engines = self.engines_lock();

@@ -133,11 +133,6 @@ pub struct AgentMeta {
     /// still bridges correctly.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub engine_marks: BTreeMap<String, u64>,
-    /// An accepted engine rebind still waiting for the agent's next
-    /// turn boundary; re-armed on adoption so it survives a daemon
-    /// restart.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_rebind: Option<PendingRebind>,
     /// Engine invocations used, counted against `max_turns_per_agent`;
     /// restored on adoption so the cap survives a daemon restart.
     #[serde(default)]
@@ -166,16 +161,38 @@ pub struct AgentMeta {
     pub usage_baselines: BTreeMap<String, UsageBaseline>,
     /// Accepted input not yet drained into a turn, in accept order. A
     /// completed or failed agent keeps it for its next life; restored on
-    /// adoption so it survives a daemon restart.
+    /// adoption so it survives a daemon restart. A row stored with a
+    /// `pending_rebind`, the single rebind slot older metas carry, reads
+    /// it as a binding entry at the tail; it is never written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queue: Vec<QueuedInput>,
 }
 
-/// One queued input: the text verbatim, any `[ctx] ` harness prefix
-/// included.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One queue entry. Its text is verbatim, any `[ctx] ` harness prefix
+/// included, and the entry is queued input exactly when the text is
+/// non-empty. Two entries carry no input: a binding entry, empty text
+/// with a `binding`, queued by a request that carried a binding and no
+/// text; and a join tombstone, empty text with a `seq`, left where a
+/// join consumed a queued terminal notice.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedInput {
     pub text: String,
+    /// The event-log seq of the entry's `agent.input` row; absent on
+    /// binding entries and on entries from metas written without seqs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    /// The binding the entry's turn runs on, resolved at accept; absent
+    /// means the entry runs on whatever binding its batch runs on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<Binding>,
+}
+
+impl QueuedInput {
+    /// Whether the entry is queued input, as opposed to a binding entry
+    /// or a join tombstone.
+    pub fn is_work(&self) -> bool {
+        !self.text.is_empty()
+    }
 }
 
 /// An engine's reported session totals, bound to the engine-native
@@ -238,10 +255,9 @@ pub struct NativeMeta {
     pub phase_title: Option<String>,
 }
 
-/// An agent row's pending engine rebind: the target engine and the
-/// (model, effort) binding resolved for it at accept time.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PendingRebind {
+/// An engine, model, and effort an agent's turn runs on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Binding {
     pub engine: String,
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -290,7 +306,7 @@ struct AgentMetaCompat {
     #[serde(default)]
     engine_marks: BTreeMap<String, u64>,
     #[serde(default)]
-    pending_rebind: Option<PendingRebind>,
+    pending_rebind: Option<Binding>,
     #[serde(default)]
     turns_used: u32,
     #[serde(default)]
@@ -312,6 +328,13 @@ impl From<AgentMetaCompat> for AgentMeta {
             EngineSessionsCompat::Scalar(Some(id)) => BTreeMap::from([(raw.engine.clone(), id)]),
             EngineSessionsCompat::Scalar(None) => BTreeMap::new(),
         };
+        let mut queue = raw.queue;
+        if let Some(binding) = raw.pending_rebind {
+            queue.push(QueuedInput {
+                binding: Some(binding),
+                ..QueuedInput::default()
+            });
+        }
         Self {
             parent_id: raw.parent_id,
             engine: raw.engine,
@@ -325,13 +348,12 @@ impl From<AgentMetaCompat> for AgentMeta {
             status: raw.status,
             engine_sessions,
             engine_marks: raw.engine_marks,
-            pending_rebind: raw.pending_rebind,
             turns_used: raw.turns_used,
             spent_usd: raw.spent_usd,
             native: raw.native,
             anchors: raw.anchors,
             usage_baselines: raw.usage_baselines,
-            queue: raw.queue,
+            queue,
         }
     }
 }

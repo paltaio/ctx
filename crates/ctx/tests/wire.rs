@@ -10,19 +10,20 @@ use ctx::carry::{CarryFraming, CarryOutput};
 use ctx::egress::EgressMode;
 use ctx::kits::{KitManifest, ResolvedKit};
 use ctx::wire::{
-    AgentCarry, AgentCompacted, AgentDefinition, AgentEngine, AgentFinished, AgentModel,
-    AgentSource, AgentStarted, AgentStatus, AgentSteered, AgentText, ApprovalMode, ApprovalPolicy,
-    ApprovalTimeout, Caps, CarryDelivery, CarryElision, ContextBudget, ContextBudgetPolicy,
-    ContextStep, DecodeError, Delivery, EgressSpec, EngineBinaryStatus, EngineDeathPolicy,
-    ErrorCode, Event, EventFrame, ForkInitiator, ForkMechanism, ForkWorkspace, Frame, FrameCodec,
-    FrameReader, FrameWriter, Hello, ImageReport, ImageStatusOk, KitList, KitListOk, KitRow,
-    KitSurface, Lineage, Policies, ProfileAuth, ProfileAuthState, QuestionAsked, QuestionExpired,
-    QuestionOption, QuestionPolicy, QuestionSpec, RateLimitAction, RateLimitPolicy, RateLimited,
-    RateLimitedAction, ReqFrame, Request, ResFrame, SessionAttachOk, SessionBroken, SessionCreate,
-    SessionCreateOk, SessionFork, SessionForkOk, SessionForked, SessionInterrupt, SessionKit,
-    SessionLineage, SessionListOk, SessionRun, SessionSend, SessionState, SessionStateChange,
-    SessionSteer, SessionSteerOk, SteerCapability, TaskPhase, TaskUpdate, TaskUsage, ToolRegister,
-    ToolSpec, ToolStarted, TurnInterrupted, TurnStarted, TurnUsage, Usage,
+    AgentCarry, AgentCompacted, AgentDefinition, AgentEngine, AgentFinished, AgentInput,
+    AgentModel, AgentSource, AgentStarted, AgentStatus, AgentSteered, AgentText, ApprovalMode,
+    ApprovalPolicy, ApprovalTimeout, Caps, CarryDelivery, CarryElision, ContextBudget,
+    ContextBudgetPolicy, ContextStep, DecodeError, Delivery, EgressSpec, EngineBinaryStatus,
+    EngineDeathPolicy, ErrorCode, Event, EventFrame, ForkInitiator, ForkMechanism, ForkWorkspace,
+    Frame, FrameCodec, FrameReader, FrameWriter, Hello, ImageReport, ImageStatusOk, KitList,
+    KitListOk, KitRow, KitSurface, Lineage, Policies, ProfileAuth, ProfileAuthState, QuestionAsked,
+    QuestionExpired, QuestionOption, QuestionPolicy, QuestionSpec, RateLimitAction,
+    RateLimitPolicy, RateLimited, RateLimitedAction, ReqFrame, Request, ResFrame, SessionAttachOk,
+    SessionBroken, SessionCreate, SessionCreateOk, SessionFork, SessionForkOk, SessionForked,
+    SessionInterrupt, SessionKit, SessionLineage, SessionListOk, SessionRun, SessionSend,
+    SessionState, SessionStateChange, SessionSteer, SessionSteerOk, SteerCapability, TaskPhase,
+    TaskUpdate, TaskUsage, ToolRegister, ToolSpec, ToolStarted, TurnInterrupted, TurnStarted,
+    TurnUsage, Usage,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -1505,6 +1506,7 @@ fn turn_started_carries_nudge_only_on_nudge_turns() {
     let draining = Event::TurnStarted(TurnStarted {
         agent_id: "a1".into(),
         nudge: false,
+        inputs: None,
     });
     let frame = EventFrame::new("s1", 4, &draining).unwrap();
     assert_eq!(frame.data, json!({"agent_id": "a1"}));
@@ -1512,6 +1514,7 @@ fn turn_started_carries_nudge_only_on_nudge_turns() {
     let nudge = Event::TurnStarted(TurnStarted {
         agent_id: "a1".into(),
         nudge: true,
+        inputs: None,
     });
     let frame = EventFrame::new("s1", 5, &nudge).unwrap();
     assert_eq!(frame.data, json!({"agent_id": "a1", "nudge": true}));
@@ -1525,6 +1528,51 @@ fn turn_started_carries_nudge_only_on_nudge_turns() {
         panic!("expected an event frame");
     };
     assert_eq!(Event::decode(&frame.r#type, &frame.data).unwrap(), draining);
+}
+
+#[test]
+fn a_draining_turn_started_lists_the_input_seqs_it_consumes() {
+    let listing = Event::TurnStarted(TurnStarted {
+        agent_id: "a1".into(),
+        nudge: false,
+        inputs: Some(vec![3, 9]),
+    });
+    let frame = EventFrame::new("s1", 10, &listing).unwrap();
+    assert_eq!(frame.data, json!({"agent_id": "a1", "inputs": [3, 9]}));
+    assert_eq!(Event::decode(&frame.r#type, &frame.data).unwrap(), listing);
+}
+
+#[test]
+fn an_agent_input_carries_a_binding_only_when_bound() {
+    let bound = Event::AgentInput(AgentInput {
+        agent_id: "a1".into(),
+        text: "over to beta".into(),
+        engine: Some("beta".into()),
+        model: Some("fake-2".into()),
+        effort: None,
+    });
+    let frame = EventFrame::new("s1", 4, &bound).unwrap();
+    assert_eq!(
+        frame.data,
+        json!({"agent_id": "a1", "text": "over to beta", "engine": "beta", "model": "fake-2"})
+    );
+    assert_eq!(Event::decode(&frame.r#type, &frame.data).unwrap(), bound);
+
+    // An unbound row, and every row written before the fields existed,
+    // carries neither.
+    let line = r#"{"v":3,"kind":"event","sid":"s1","seq":5,"type":"agent.input",
+        "data":{"agent_id":"a1","text":"hi"}}"#;
+    let Frame::Event(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
+        panic!("expected an event frame");
+    };
+    let unbound = Event::AgentInput(AgentInput {
+        agent_id: "a1".into(),
+        text: "hi".into(),
+        ..AgentInput::default()
+    });
+    assert_eq!(Event::decode(&frame.r#type, &frame.data).unwrap(), unbound);
+    let frame = EventFrame::new("s1", 5, &unbound).unwrap();
+    assert_eq!(frame.data, json!({"agent_id": "a1", "text": "hi"}));
 }
 
 #[test]

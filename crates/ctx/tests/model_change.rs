@@ -1,16 +1,17 @@
-//! A `session.send` that carries a model rebinds the target agent's model
-//! at its next turn boundary against the fake engine: the rescale of the
-//! window-scaled ladder is immediate when the agent is idle and deferred
-//! to the boundary when a turn is running, and a send without a model
-//! leaves both untouched. A send's effort rebinds the same way: alone it
-//! emits one `agent.model` carrying the unchanged model, beside a model
-//! it rides the same single event, and it never touches the ladder.
+//! A `session.send` that carries a model binds its queued input to that
+//! model against the fake engine, applied when the turn draining the
+//! input starts: the window-scaled ladder rescales at that drain, a send
+//! accepted while a turn runs changes nothing until the turn ends, and a
+//! send without a model leaves both untouched. A send's effort binds the
+//! same way: alone it applies as one `agent.model` carrying the
+//! unchanged model, beside a model it rides the same single event, and it
+//! never touches the ladder.
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
 use ctx::harness::HarnessConfig;
 use ctx::session::ManagerConfig;
-use ctx::store::Store;
+use ctx::store::{Binding, Store};
 use ctx::wire::{Event, SessionState};
 
 #[path = "common/fake.rs"]
@@ -159,6 +160,10 @@ async fn a_send_without_a_model_leaves_the_model_and_ladder_untouched() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one flow: the accept, the running turn, and the apply"
+)]
 async fn a_model_send_during_a_running_turn_defers_the_rescale_to_the_boundary() {
     // The first turn emits a snapshot, then idles long enough for a
     // mid-turn model send to land, then emits a second snapshot. The
@@ -202,8 +207,60 @@ async fn a_model_send_during_a_running_turn_defers_the_rescale_to_the_boundary()
         )
         .await
         .unwrap();
+    // At accept nothing about the agent changes: no agent.model, the
+    // meta keeps fake-1, and the binding rides the queued entry.
+    let accepted = common_fake::decode(&rig.store.events_after(&sid, 0).unwrap());
+    assert!(
+        !accepted.iter().any(|e| matches!(e, Event::AgentModel(_))),
+        "no agent.model at accept"
+    );
+    let meta = rig.store.read_meta(&sid).unwrap();
+    assert_eq!(meta.agents["a1"].model, "fake-1");
+    assert_eq!(
+        meta.agents["a1"].queue[0].binding,
+        Some(Binding {
+            engine: "fake".to_owned(),
+            model: "fake-2".to_owned(),
+            effort: None,
+        })
+    );
 
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let row = events
+        .iter()
+        .find_map(|e| match e {
+            Event::AgentInput(i) if i.text == "switch mid-turn" => Some(i),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        (
+            row.engine.as_deref(),
+            row.model.as_deref(),
+            row.effort.as_deref()
+        ),
+        (Some("fake"), Some("fake-2"), None),
+        "the bound row records the binding resolved at accept"
+    );
+    let applied = events
+        .iter()
+        .position(|e| matches!(e, Event::AgentModel(_)))
+        .unwrap();
+    let running_snapshot = events
+        .iter()
+        .position(|e| matches!(e, Event::ContextUsage(u) if u.tokens == 150))
+        .unwrap();
+    let next_turn = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e, Event::TurnStarted(_)))
+        .map(|(i, _)| i)
+        .nth(1)
+        .unwrap();
+    assert!(
+        running_snapshot < applied && applied < next_turn,
+        "agent.model lands after the running turn and before the bound turn starts"
+    );
     let windows = usage_windows(&events);
     assert!(
         windows.contains(&(150, W1)),
@@ -223,12 +280,7 @@ async fn a_model_send_during_a_running_turn_defers_the_rescale_to_the_boundary()
         specs[1].model, "fake-2",
         "the rebind takes effect at the next turn"
     );
-    assert!(
-        events.iter().any(
-            |e| matches!(e, Event::AgentModel(m) if m.agent_id == "a1" && m.model == "fake-2")
-        ),
-        "the mid-turn rebind is logged as an agent.model event"
-    );
+    assert_eq!(model_rebinds(&events), vec![("fake-2".to_owned(), None)]);
 }
 
 #[tokio::test]
@@ -301,7 +353,8 @@ async fn an_idle_rebind_persists_in_the_agent_meta_without_a_turn() {
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
-    // An empty batch records the rebind and runs nothing.
+    // An empty batch to the completed root applies its binding at accept
+    // and runs nothing.
     rig.manager
         .run(
             &sid,
@@ -409,7 +462,7 @@ async fn an_effort_send_during_a_running_turn_lands_at_the_boundary() {
     assert_eq!(
         model_rebinds(&events),
         vec![("fake-1".to_owned(), Some("high".to_owned()))],
-        "the mid-turn accept is logged against the unchanged model"
+        "the binding applies against the unchanged model"
     );
     let specs = rig.engine.specs();
     assert_eq!(specs.len(), 2);

@@ -473,7 +473,6 @@ async fn adoption_restores_the_definition_fields_for_later_execs() {
             .map(|_| BTreeMap::from([("fake".to_owned(), "es-2".to_owned())]))
             .unwrap_or_default(),
         engine_marks: BTreeMap::new(),
-        pending_rebind: None,
         turns_used: u32::from(definition.is_some()),
         spent_usd: 0.0,
         native: None,

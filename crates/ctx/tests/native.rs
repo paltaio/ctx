@@ -690,7 +690,6 @@ async fn adoption_orphans_surviving_open_native_nodes() {
         status: None,
         engine_sessions: BTreeMap::new(),
         engine_marks: BTreeMap::new(),
-        pending_rebind: None,
         turns_used: 0,
         spent_usd: 0.0,
         native,

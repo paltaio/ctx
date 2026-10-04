@@ -134,7 +134,6 @@ async fn adoption_restores_the_stored_baseline_for_the_next_turn() {
                 status: None,
                 engine_sessions: BTreeMap::from([("fake".to_owned(), "es-old".to_owned())]),
                 engine_marks: BTreeMap::new(),
-                pending_rebind: None,
                 turns_used: 1,
                 spent_usd: 0.05,
                 native: None,
@@ -152,10 +151,12 @@ async fn adoption_restores_the_stored_baseline_for_the_next_turn() {
         Event::AgentInput(AgentInput {
             agent_id: "a1".to_owned(),
             text: "old task".to_owned(),
+            ..AgentInput::default()
         }),
         Event::TurnStarted(TurnStarted {
             agent_id: "a1".to_owned(),
             nudge: false,
+            inputs: None,
         }),
         Event::AgentText(AgentText {
             agent_id: "a1".to_owned(),

@@ -30,7 +30,12 @@ fn carry_render(
     framing: CarryFraming,
     output: CarryOutput,
 ) -> Carry {
-    carry::render(events, agent, budget, framing, output, RANGE)
+    carry::render(&numbered(events), agent, budget, framing, output, RANGE)
+}
+
+/// The events with log seqs from 1, in order.
+fn numbered(events: &[Event]) -> Vec<(u64, Event)> {
+    (1..).zip(events.iter().cloned()).collect()
 }
 
 /// Renders the agent's history under the `none` output policy.
@@ -60,6 +65,7 @@ fn input(text: &str) -> Event {
     Event::AgentInput(AgentInput {
         agent_id: AGENT.to_owned(),
         text: text.to_owned(),
+        ..AgentInput::default()
     })
 }
 
@@ -75,6 +81,7 @@ fn turn_started() -> Event {
     Event::TurnStarted(TurnStarted {
         agent_id: AGENT.to_owned(),
         nudge: false,
+        inputs: None,
     })
 }
 
@@ -82,6 +89,7 @@ fn nudge_started() -> Event {
     Event::TurnStarted(TurnStarted {
         agent_id: AGENT.to_owned(),
         nudge: true,
+        inputs: None,
     })
 }
 
@@ -254,6 +262,7 @@ fn other_agents_events_are_skipped() {
     events.push(Event::AgentInput(AgentInput {
         agent_id: "b2".to_owned(),
         text: "OTHER-INPUT".to_owned(),
+        ..AgentInput::default()
     }));
     events.push(Event::AgentText(AgentText {
         agent_id: "b2".to_owned(),
@@ -460,6 +469,7 @@ fn irrelevant_events_shuffled_into_the_log_change_nothing() {
         Event::TurnStarted(TurnStarted {
             agent_id: "b2".to_owned(),
             nudge: false,
+            inputs: None,
         }),
         Event::TurnInterrupted(TurnInterrupted {
             agent_id: AGENT.to_owned(),
@@ -1171,7 +1181,7 @@ fn a_fork_carry_points_at_the_prefix_then_its_own_range() {
         fork_prefix: true,
     };
     let carry = carry::render(
-        &events,
+        &numbered(&events),
         AGENT,
         100,
         CarryFraming::Replay,
@@ -1188,7 +1198,7 @@ fn a_fork_carry_points_at_the_prefix_then_its_own_range() {
         carry.text
     );
     let bridge = carry::render(
-        &events,
+        &numbered(&events),
         AGENT,
         100,
         CarryFraming::Bridge,

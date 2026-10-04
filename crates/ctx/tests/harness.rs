@@ -13,8 +13,8 @@ use ctx::harness::{AnswerError, HarnessConfig};
 use ctx::session::{AGENT_TOKEN_ENV, ManagerConfig, PendingResolution, SessionError, SpawnSpec};
 use ctx::store::Store;
 use ctx::wire::{
-    ApprovalMode, ApprovalPolicy, ApprovalRequested, ApprovalTimeout, EngineDeathPolicy, Event,
-    Policies, QuestionPolicy, RESERVED_TOOL_NAMES, SessionState, ToolCallback, ToolSpec,
+    ApprovalMode, ApprovalPolicy, ApprovalRequested, ApprovalTimeout, EngineDeathPolicy, ErrorCode,
+    Event, Policies, QuestionPolicy, RESERVED_TOOL_NAMES, SessionState, ToolCallback, ToolSpec,
 };
 use serde_json::{Value, json};
 use tokio::net::UnixStream;
@@ -25,8 +25,9 @@ mod common_fake;
 #[path = "common/helper.rs"]
 mod common_helper;
 use common_fake::{
-    BLOCK_UNIT, EXIT_OK, Rig, ScriptEngine, create_spec, decode, final_line, lines, long_turn,
-    sleep_line, spawn_spec, text_line, wait_state, wait_until,
+    BLOCK_UNIT, EXIT_OK, Rig, ScriptEngine, create_spec, decode, final_line, input_seq, lines,
+    listing, long_turn, root_turns, seq_log, sleep_line, spawn_spec, text_line, wait_state,
+    wait_until,
 };
 
 const EXIT_FAILED: &str = r#"{"exit":"failed"}"#;
@@ -2484,6 +2485,105 @@ async fn wait_joins_a_child_and_consumes_its_terminal_notice() {
         e,
         Event::ToolFinished(f) if f.call_id == call_id && f.ok
     )));
+}
+
+#[tokio::test]
+async fn a_joined_notice_leaves_a_tombstone_the_next_draining_turn_lists() {
+    let rig = rig(&[
+        lines(&[
+            sleep_line(1200),
+            final_line("root done"),
+            EXIT_OK.to_owned(),
+        ]),
+        lines(&[
+            sleep_line(300),
+            final_line("child done"),
+            EXIT_OK.to_owned(),
+        ]),
+        lines(&[final_line("next done"), EXIT_OK.to_owned()]),
+    ]);
+    let (sid, socket, token) = rig.start(create_spec("orchestrate")).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("help out"))
+        .await
+        .unwrap();
+    let response = call(socket, request("wait", &token, json!({"ids": ["a2"]}))).await;
+    assert!(is_ok(&response), "got {response}");
+
+    // The join consumed the queued notice: a tombstone keeps the row's
+    // seq in its place, and a tombstone-only queue starts no turn.
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(rig.engine.specs().len(), 2);
+    let notice = input_seq(
+        &seq_log(&rig.store, &sid),
+        "[ctx] Agent a2 completed: child done",
+    );
+    let queue = &rig.store.read_meta(&sid).unwrap().agents["a1"].queue;
+    assert_eq!(queue.len(), 1);
+    assert_eq!(
+        (
+            queue[0].text.as_str(),
+            queue[0].seq,
+            queue[0].binding.as_ref()
+        ),
+        ("", Some(notice), None)
+    );
+
+    // The reopen's turn lists the tombstone's seq and delivers no text
+    // for it.
+    rig.manager
+        .send(&sid, None, "next", None, None, None, true)
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed))
+            .count()
+            == 2
+    })
+    .await;
+    let specs = rig.engine.specs();
+    assert_eq!(specs[2].prompt, "next");
+    let log = seq_log(&rig.store, &sid);
+    assert_eq!(
+        root_turns(&log).last(),
+        Some(&listing(&[notice, input_seq(&log, "next")]))
+    );
+    assert!(
+        rig.store.read_meta(&sid).unwrap().agents["a1"]
+            .queue
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn an_empty_spawn_prompt_is_refused_before_anything_is_recorded() {
+    let rig = rig(&[long_turn()]);
+    let (sid, socket, token) = rig.start(create_spec("orchestrate")).await;
+    let before = seq_log(&rig.store, &sid).len();
+
+    let err = rig
+        .manager
+        .spawn_agent(&sid, "a1", spawn_spec(""))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SessionError::EmptyPrompt), "got {err:?}");
+    assert_eq!(err.wire_code(), ErrorCode::Invalid);
+
+    let response = call(
+        socket,
+        request("spawn", &token, json!({"engine": "fake", "prompt": ""})),
+    )
+    .await;
+    assert_eq!(err_code(&response), "invalid");
+
+    assert_eq!(
+        seq_log(&rig.store, &sid).len(),
+        before,
+        "neither refusal appended anything"
+    );
+    assert_eq!(rig.engine.specs().len(), 1);
 }
 
 #[tokio::test]

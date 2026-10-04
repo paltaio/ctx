@@ -19,8 +19,8 @@ use serde_json::json;
 mod common_fake;
 
 use common_fake::{
-    EXIT_OK, ScriptEngine, create_spec, decode, final_line, lines, rig, rig_with, session_line,
-    sleep_line, wait_state, wait_until,
+    EXIT_OK, ScriptEngine, create_spec, decode, final_line, input_seq, lines, listing, rig,
+    rig_with, root_turns, seq_log, session_line, sleep_line, wait_state, wait_until,
 };
 
 fn steer_texts(events: &[Event]) -> Vec<(&str, Delivery, &str)> {
@@ -174,6 +174,81 @@ async fn an_injected_steer_joins_the_running_turn() {
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
     assert_eq!(rig.engine.specs().len(), 1);
     assert_eq!(inputs(&events, "focus on the tests"), vec!["a1"]);
+}
+
+#[tokio::test]
+async fn a_refused_injection_requeues_with_its_row_and_the_delivering_turn_lists_it() {
+    let engine = ScriptEngine::new(&[
+        lines(&[sleep_line(1500), EXIT_OK.to_owned()]),
+        lines(&[final_line("done"), EXIT_OK.to_owned()]),
+    ])
+    .with_steer_advert(SteerAdvert {
+        main: Some(SteerClass::Injected),
+        native: None,
+    })
+    .refusing_steer();
+    let rig = rig_with(engine, ManagerConfig::default(), HarnessConfig::default());
+    let sid = rig
+        .manager
+        .create_session(create_spec("stay on it"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+
+    // The running turn advertises the channel, so the steer is answered
+    // injected; its parser then refuses the text.
+    let delivery = rig
+        .manager
+        .steer(&sid, None, "focus on the tests")
+        .await
+        .unwrap();
+    assert_eq!(delivery, Delivery::Injected);
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::TurnStarted(_)))
+            .count()
+            == 2
+    })
+    .await;
+
+    let log = seq_log(&rig.store, &sid);
+    assert_eq!(
+        root_turns(&log)[1],
+        listing(&[input_seq(&log, "focus on the tests")]),
+        "the turn that delivers the refused injection lists its row"
+    );
+    assert_eq!(rig.engine.specs()[1].prompt, "focus on the tests");
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(
+        inputs(&events, "focus on the tests"),
+        vec!["a1"],
+        "the requeue records no second input"
+    );
+}
+
+#[tokio::test]
+async fn an_empty_steer_is_invalid_and_records_nothing() {
+    let rig = rig(&[lines(&[sleep_line(30_000), EXIT_OK.to_owned()])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("busy"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+    let before = seq_log(&rig.store, &sid).len();
+
+    let err = rig.manager.steer(&sid, None, "").await.unwrap_err();
+    assert!(
+        matches!(&err, SessionError::NotSteerable { detail, .. } if detail == "empty text"),
+        "got {err:?}"
+    );
+    assert_eq!(err.wire_code(), ErrorCode::Invalid);
+    assert_eq!(
+        seq_log(&rig.store, &sid).len(),
+        before,
+        "no agent.steered and no agent.input"
+    );
 }
 
 #[tokio::test]

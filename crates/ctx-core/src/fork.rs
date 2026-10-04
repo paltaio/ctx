@@ -12,7 +12,8 @@ use std::io;
 use std::path::Path;
 
 use ctx_sandbox::grant_to_sandbox_user;
-use ctx_wire::wire::{AgentSource, Delivery, Event, EventFrame, ForkMechanism};
+use ctx_wire::consume::{self, Consumer};
+use ctx_wire::wire::{AgentSource, Event, EventFrame, ForkMechanism};
 
 use crate::store::{ForkAnchor, SessionMeta};
 
@@ -183,12 +184,13 @@ pub fn mechanism(anchor: &ForkAnchor, overrides: &ForkOverrides) -> ForkMechanis
 /// Filters a parent log through the resolved boundary to the frames
 /// the carry renderer consumes for the root agent: its inputs, its
 /// final texts, its tool starts with their output and finishes, and its
-/// turn starts. Inputs the boundary turn left unconsumed - accepted after
-/// the last consuming (non-nudge) turn start and not injected into the
-/// running turn - are resolved out here, where the `agent.steered`
-/// records are in view:
-/// the parent's model never saw a queued-unconsumed input, while an
-/// injected steer is consumed conversation the replay must render.
+/// turn starts. Inputs not consumed at the boundary - by the consume rule
+/// in [`ctx_wire::consume`], read over the whole log - are resolved out
+/// here, where the `agent.steered` records and later turns' input lists
+/// are in view: the parent's model never saw a queued-unconsumed input,
+/// while an injected steer is consumed conversation the replay must
+/// render. An injected input keeps its `agent.steered` record too, so
+/// the replay still reads it as joining the turn it was injected into.
 pub fn prefix_frames(frames: &[EventFrame], boundary: u64) -> Vec<EventFrame> {
     let events: Vec<(u64, Event)> = frames
         .iter()
@@ -201,25 +203,31 @@ pub fn prefix_frames(frames: &[EventFrame], boundary: u64) -> Vec<EventFrame> {
     let Some(root) = root_agent(&events) else {
         return Vec::new();
     };
-    let last_turn = events
-        .iter()
-        .rev()
-        .find(|(seq, event)| {
-            *seq <= boundary
-                && matches!(event, Event::TurnStarted(turn) if turn.agent_id == root && !turn.nudge)
-        })
-        .map(|(seq, _)| *seq);
+    let consumers = consume::consumers(&events, root);
     let mut calls: BTreeSet<&str> = BTreeSet::new();
     let mut keep: BTreeSet<u64> = BTreeSet::new();
-    for (seq, event) in &events {
+    // The root's latest `agent.steered` since its last input: the accept
+    // record an input pairs with.
+    let mut steer: Option<u64> = None;
+    for (index, (seq, event)) in events.iter().enumerate() {
         if *seq > boundary {
             break;
         }
         let kept = match event {
-            Event::AgentInput(e) => {
-                e.agent_id == root
-                    && (last_turn.is_some_and(|turn| turn > *seq)
-                        || injected(&events, root, *seq, &e.text))
+            Event::AgentSteered(e) if e.agent_id == root => {
+                steer = Some(*seq);
+                false
+            }
+            Event::AgentInput(e) if e.agent_id == root => {
+                let paired = steer.take();
+                match consumers[index] {
+                    Some(Consumer::Turn(turn)) => events[turn].0 <= boundary,
+                    Some(Consumer::Injected) => {
+                        keep.extend(paired);
+                        true
+                    }
+                    Some(Consumer::Queued) | None => false,
+                }
             }
             Event::TurnStarted(e) => e.agent_id == root,
             Event::AgentText(e) => e.agent_id == root && e.r#final != Some(false),
@@ -389,63 +397,22 @@ fn root_agent(events: &[(u64, Event)]) -> Option<&str> {
 
 /// The seq resolution aims at. A seq naming a root `agent.input` moves
 /// to just before the turn that consumed the input: the turn running at
-/// accept for an injected steer, else the next root turn to start that
-/// is not a nudge - the log tail when none has started yet, since the
+/// accept for an injected steer no later turn lists, else the input's
+/// consuming turn - the log tail when none has started yet, since the
 /// eventual consumer sits past every boundary known now. Any other seq
 /// is its own target.
 fn boundary_target(events: &[(u64, Event)], root: Option<&str>, seq: u64, tail: u64) -> u64 {
     let Some(root) = root else {
         return seq;
     };
-    let Some((_, Event::AgentInput(input))) = events.iter().find(|(s, _)| *s == seq) else {
+    let Some(index) = events.iter().position(|(s, _)| *s == seq) else {
         return seq;
     };
-    if input.agent_id != root || injected(events, root, seq, &input.text) {
-        return seq;
+    match consume::consumers(events, root)[index] {
+        Some(Consumer::Turn(turn)) => events[turn].0 - 1,
+        Some(Consumer::Queued) => tail,
+        Some(Consumer::Injected) | None => seq,
     }
-    events
-        .iter()
-        .find(|(s, event)| {
-            *s > seq
-                && matches!(event, Event::TurnStarted(turn) if turn.agent_id == root && !turn.nudge)
-        })
-        .map_or(tail, |(s, _)| *s - 1)
-}
-
-/// Whether the input at `seq` was injected into a running turn: its
-/// steer accept record - the closest preceding root `agent.steered`
-/// with no other root input between - carries the injected delivery.
-fn injected(events: &[(u64, Event)], root: &str, seq: u64, text: &str) -> bool {
-    injected_steer(
-        events
-            .iter()
-            .rev()
-            .filter(|(s, _)| *s < seq)
-            .map(|(_, event)| event),
-        root,
-        text,
-    )
-}
-
-/// Whether an input of `agent` with `text` was injected into a running
-/// turn: its steer accept record - the closest preceding `agent.steered`
-/// of the agent with no other input of the agent between - carries the
-/// injected delivery. `preceding` yields the events before the input,
-/// newest first.
-pub(crate) fn injected_steer<'a>(
-    mut preceding: impl Iterator<Item = &'a Event>,
-    agent: &str,
-    text: &str,
-) -> bool {
-    preceding
-        .find_map(|event| match event {
-            Event::AgentInput(input) if input.agent_id == agent => Some(false),
-            Event::AgentSteered(steer) if steer.agent_id == agent => {
-                Some(steer.text == text && steer.delivery == Delivery::Injected)
-            }
-            _ => None,
-        })
-        .unwrap_or(false)
 }
 
 /// Best-effort boundaries scanned from the log: each root `usage` event
@@ -506,8 +473,8 @@ mod tests {
     use serde_json::json;
 
     use ctx_wire::wire::{
-        AgentInput, AgentModel, AgentStarted, AgentSteered, AgentText, SessionCreate, SessionState,
-        ToolFinished, ToolOutput, ToolStarted, TurnStarted, Usage,
+        AgentInput, AgentModel, AgentStarted, AgentSteered, AgentText, Delivery, SessionCreate,
+        SessionState, ToolFinished, ToolOutput, ToolStarted, TurnStarted, Usage,
     };
 
     use super::*;
@@ -563,7 +530,6 @@ mod tests {
                     status: None,
                     engine_sessions: BTreeMap::new(),
                     engine_marks: BTreeMap::new(),
-                    pending_rebind: None,
                     turns_used: 0,
                     spent_usd: 0.0,
                     native: None,
@@ -599,13 +565,22 @@ mod tests {
         Event::AgentInput(AgentInput {
             agent_id: "a1".to_owned(),
             text: text.to_owned(),
+            ..AgentInput::default()
         })
     }
 
     fn turn() -> Event {
         Event::TurnStarted(TurnStarted {
             agent_id: "a1".to_owned(),
+            ..TurnStarted::default()
+        })
+    }
+
+    fn listing(inputs: &[u64]) -> Event {
+        Event::TurnStarted(TurnStarted {
+            agent_id: "a1".to_owned(),
             nudge: false,
+            inputs: Some(inputs.to_vec()),
         })
     }
 
@@ -613,6 +588,7 @@ mod tests {
         Event::TurnStarted(TurnStarted {
             agent_id: "a1".to_owned(),
             nudge: true,
+            inputs: None,
         })
     }
 
@@ -932,7 +908,42 @@ mod tests {
             usage(),
         ]);
         let kept: Vec<u64> = prefix_frames(&log, 9).iter().map(|f| f.seq).collect();
-        assert_eq!(kept, vec![2, 3, 5, 8]);
+        assert_eq!(
+            kept,
+            vec![2, 3, 4, 5, 8],
+            "the injected input keeps its steer record; the queued one keeps neither"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_keeps_an_injected_input_with_the_turn_it_joined() {
+        // started(1) input(2) turn[2](3) steered-injected(4) input(5)
+        // usage(6) input(7) turn[7](8) usage(9): the steer joined the
+        // first turn; the later turn lists only its own input.
+        let log = frames(&[
+            started(),
+            input("one"),
+            listing(&[2]),
+            steered(Delivery::Injected, "join in"),
+            input("join in"),
+            usage(),
+            input("two"),
+            listing(&[7]),
+            usage(),
+        ]);
+        let snapshot: Vec<(u64, Event)> = prefix_frames(&log, 9)
+            .iter()
+            .map(|f| (f.seq, Event::decode(&f.r#type, &f.data).unwrap()))
+            .collect();
+        let seqs: Vec<u64> = snapshot.iter().map(|(seq, _)| *seq).collect();
+        assert_eq!(seqs, vec![2, 3, 4, 5, 7, 8]);
+        let consumers = consume::consumers(&snapshot, "a1");
+        assert_eq!(
+            consumers[3],
+            Some(Consumer::Injected),
+            "the replay tags the steer with the turn it joined, not a turn of its own"
+        );
+        assert_eq!(consumers[4], Some(Consumer::Turn(5)));
     }
 
     #[test]
@@ -963,6 +974,59 @@ mod tests {
             6,
             "the consumer is the draining turn at 8, so the nudge boundary precedes it"
         );
+    }
+
+    #[test]
+    fn a_listing_turn_consumes_only_its_listed_inputs_at_the_boundary() {
+        // started(1) input(2) turn[2](3) input-a(4) input-b(5) usage(6)
+        // turn[4](7) usage(8) turn[5](9) usage(10): a and b were queued
+        // behind the first turn and drained by different turns.
+        let log = frames(&[
+            started(),
+            input("one"),
+            listing(&[2]),
+            input("a"),
+            input("b"),
+            usage(),
+            listing(&[4]),
+            usage(),
+            listing(&[5]),
+            usage(),
+        ]);
+        let kept: Vec<u64> = prefix_frames(&log, 8).iter().map(|f| f.seq).collect();
+        assert_eq!(
+            kept,
+            vec![2, 3, 4, 7],
+            "b is listed only by the turn past the boundary, so it is still queued there"
+        );
+        let meta = meta_with(vec![anchor(6), anchor(8), anchor(10)]);
+        assert_eq!(resolve(&meta, &log, Some(4)).unwrap().seq, 6);
+        assert_eq!(
+            resolve(&meta, &log, Some(5)).unwrap().seq,
+            8,
+            "b resolves before the turn that lists it, not the first turn after it"
+        );
+    }
+
+    #[test]
+    fn a_refused_injection_belongs_to_the_turn_that_lists_it() {
+        // started(1) input(2) turn[2](3) steered-injected(4) input(5)
+        // usage(6) turn[5](7) usage(8): the running turn refused the
+        // injection and the next turn delivered it.
+        let log = frames(&[
+            started(),
+            input("one"),
+            listing(&[2]),
+            steered(Delivery::Injected, "join in"),
+            input("join in"),
+            usage(),
+            listing(&[5]),
+            usage(),
+        ]);
+        let kept: Vec<u64> = prefix_frames(&log, 6).iter().map(|f| f.seq).collect();
+        assert_eq!(kept, vec![2, 3]);
+        let meta = meta_with(vec![anchor(6), anchor(8)]);
+        assert_eq!(resolve(&meta, &log, Some(5)).unwrap().seq, 6);
     }
 
     #[test]

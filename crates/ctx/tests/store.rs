@@ -8,7 +8,7 @@ use std::path::Path;
 
 use ctx::engine::TurnUsage;
 use ctx::store::{
-    AgentMeta, ForkAnchor, FsStore, PendingRebind, QueuedInput, SessionMeta, Store, StoreError,
+    AgentMeta, Binding, ForkAnchor, FsStore, QueuedInput, SessionMeta, Store, StoreError,
     UsageBaseline,
 };
 use ctx::wire::{Event, Log, SessionCreate, SessionState};
@@ -145,7 +145,6 @@ fn meta_rewrite_on_state_change_is_atomic() {
                 "11111111-2222-3333-4444-555555555555".into(),
             )]),
             engine_marks: BTreeMap::new(),
-            pending_rebind: None,
             turns_used: 2,
             spent_usd: 0.25,
             native: None,
@@ -217,7 +216,6 @@ fn agent_meta_without_effort_deserializes_with_none() {
             status: None,
             engine_sessions: BTreeMap::new(),
             engine_marks: BTreeMap::new(),
-            pending_rebind: None,
             turns_used: 0,
             spent_usd: 0.0,
             native: None,
@@ -240,54 +238,119 @@ fn agent_meta_without_effort_deserializes_with_none() {
 }
 
 #[test]
-fn a_pending_rebind_round_trips_its_effort() {
+fn queue_entries_round_trip_their_seq_and_binding() {
     let tmp = TempDir::new().unwrap();
     let store = FsStore::open(tmp.path()).unwrap();
     let mut meta = meta();
     let mut agent = agent_meta(BTreeMap::new());
-    agent.pending_rebind = Some(PendingRebind {
+    let codex = Binding {
         engine: "codex".into(),
         model: "gpt-5.4-mini".into(),
         effort: Some("low".into()),
-    });
-    meta.agents.insert("a1".into(), agent.clone());
+    };
+    let claude = Binding {
+        engine: "claude".into(),
+        model: "haiku".into(),
+        effort: None,
+    };
+    agent.queue = vec![
+        QueuedInput {
+            text: "bound".into(),
+            seq: Some(7),
+            binding: Some(codex.clone()),
+        },
+        QueuedInput {
+            binding: Some(claude.clone()),
+            ..QueuedInput::default()
+        },
+        QueuedInput {
+            seq: Some(9),
+            ..QueuedInput::default()
+        },
+        QueuedInput {
+            text: "unbound".into(),
+            seq: Some(10),
+            binding: None,
+        },
+    ];
+    meta.agents.insert("a1".into(), agent);
     store.create_session("s1", &meta).unwrap();
+    assert_eq!(store.read_meta("s1").unwrap(), meta);
 
+    let path = tmp.path().join("sessions/s1/meta.json");
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(
-        store.read_meta("s1").unwrap().agents["a1"].pending_rebind,
-        agent.pending_rebind
+        value["agents"]["a1"]["queue"],
+        serde_json::json!([
+            {"text": "bound", "seq": 7,
+             "binding": {"engine": "codex", "model": "gpt-5.4-mini", "effort": "low"}},
+            {"text": "", "binding": {"engine": "claude", "model": "haiku"}},
+            {"text": "", "seq": 9},
+            {"text": "unbound", "seq": 10},
+        ]),
+        "absent fields never serialize: a binding entry, a tombstone, an unbound entry"
     );
 }
 
 #[test]
-fn a_pending_rebind_without_effort_deserializes_with_none() {
+fn a_stored_pending_rebind_loads_as_a_tail_binding_entry_and_is_never_written() {
     let tmp = TempDir::new().unwrap();
     let store = FsStore::open(tmp.path()).unwrap();
     let mut meta = meta();
-    let mut agent = agent_meta(BTreeMap::new());
-    agent.pending_rebind = Some(PendingRebind {
-        engine: "codex".into(),
-        model: "gpt-5.4-mini".into(),
-        effort: None,
-    });
-    meta.agents.insert("a1".into(), agent);
+    meta.agents.insert("a1".into(), agent_meta(BTreeMap::new()));
+    meta.agents.insert("a2".into(), agent_meta(BTreeMap::new()));
     store.create_session("s1", &meta).unwrap();
 
+    // a1 is stored by a daemon with kept queues and the rebind slot, a2
+    // by one predating kept queues.
     let path = tmp.path().join("sessions/s1/meta.json");
-    let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert!(
-        !value["agents"]["a1"]["pending_rebind"]
-            .as_object()
-            .unwrap()
-            .contains_key("effort"),
-        "an absent effort never serializes"
-    );
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    value["agents"]["a1"]["queue"] = serde_json::json!([{"text": "kept"}]);
+    value["agents"]["a1"]["pending_rebind"] =
+        serde_json::json!({"engine": "codex", "model": "gpt-5.4-mini", "effort": "low"});
+    value["agents"]["a2"]["pending_rebind"] =
+        serde_json::json!({"engine": "codex", "model": "gpt-5.4-mini"});
+    fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
 
     let read = store.read_meta("s1").unwrap();
     assert_eq!(
-        read.agents["a1"].pending_rebind.as_ref().unwrap().effort,
-        None
+        read.agents["a1"].queue,
+        vec![
+            QueuedInput {
+                text: "kept".into(),
+                ..QueuedInput::default()
+            },
+            QueuedInput {
+                binding: Some(Binding {
+                    engine: "codex".into(),
+                    model: "gpt-5.4-mini".into(),
+                    effort: Some("low".into()),
+                }),
+                ..QueuedInput::default()
+            },
+        ]
     );
+    assert_eq!(
+        read.agents["a2"].queue,
+        vec![QueuedInput {
+            binding: Some(Binding {
+                engine: "codex".into(),
+                model: "gpt-5.4-mini".into(),
+                effort: None,
+            }),
+            ..QueuedInput::default()
+        }]
+    );
+
+    store.write_meta("s1", &read).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for agent in ["a1", "a2"] {
+        assert!(
+            value["agents"][agent].get("pending_rebind").is_none(),
+            "{agent}: the slot is read, never written"
+        );
+    }
+    assert_eq!(store.read_meta("s1").unwrap(), read);
 }
 
 fn agent_meta(engine_sessions: BTreeMap<String, String>) -> AgentMeta {
@@ -304,7 +367,6 @@ fn agent_meta(engine_sessions: BTreeMap<String, String>) -> AgentMeta {
         status: None,
         engine_sessions,
         engine_marks: BTreeMap::new(),
-        pending_rebind: None,
         turns_used: 0,
         spent_usd: 0.0,
         native: None,
@@ -443,6 +505,7 @@ fn a_queue_round_trips_in_accept_order_and_old_meta_without_it_loads_empty() {
         .into_iter()
         .map(|text| QueuedInput {
             text: text.to_owned(),
+            ..QueuedInput::default()
         })
         .collect();
     let mut meta = meta();

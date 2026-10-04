@@ -59,7 +59,6 @@ fn stored_meta(state: SessionState, engine_session: Option<&str>) -> SessionMeta
                     .map(|s| BTreeMap::from([("fake".to_owned(), s.to_owned())]))
                     .unwrap_or_default(),
                 engine_marks: BTreeMap::new(),
-                pending_rebind: None,
                 turns_used: 0,
                 spent_usd: 0.0,
                 native: None,
@@ -441,6 +440,7 @@ async fn a_live_agents_restored_queue_starts_with_the_first_request_after_adopti
     child.engine_sessions = BTreeMap::from([("fake".to_owned(), "es-child".to_owned())]);
     child.queue = vec![ctx::store::QueuedInput {
         text: "child work".to_owned(),
+        ..ctx::store::QueuedInput::default()
     }];
     meta.agents.insert("a2".to_owned(), child);
     store.create_session("s-live", &meta).unwrap();

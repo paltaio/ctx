@@ -26,8 +26,8 @@ use crate::hub::EventHub;
 use crate::kits::{self, ResolvedKit};
 use crate::profiles;
 use crate::store::{
-    AgentMeta, ForkAnchor, NativeMeta, PendingRebind, QueuedInput, RawTurn, SESSIONS_DIR,
-    SessionMeta, Store, StoreError, UsageBaseline,
+    AgentMeta, Binding, ForkAnchor, NativeMeta, QueuedInput, RawTurn, SESSIONS_DIR, SessionMeta,
+    Store, StoreError, UsageBaseline,
 };
 use ctx_engine::{
     Compaction, Engine, ExecSpec, NativeEnd, NativeOp, NativeQuestion, ProfileAuth,
@@ -36,6 +36,7 @@ use ctx_engine::{
 };
 use ctx_sandbox::{ExecStream, hostwrite};
 use ctx_wire::carry::{self, CarryFraming, CarryOutput, CarryRange};
+use ctx_wire::consume::{self, Consumer};
 use ctx_wire::egress::{EnvAdmission, admission_from_url};
 use ctx_wire::waits::{Question, QuestionOutcome, Waits};
 use ctx_wire::wire::{
@@ -111,20 +112,16 @@ type Reply<T> = oneshot::Sender<Result<T, SessionError>>;
 pub(super) enum Cmd {
     Send {
         agent: Option<String>,
-        /// The messages to queue, each its own queue entry; they batch
-        /// into one turn at the boundary. Empty runs input already
-        /// queued.
+        /// The messages to queue, each its own queue entry; empty
+        /// strings are skipped. Same-bound entries batch into one turn
+        /// at the boundary. Empty runs input already queued.
         texts: Vec<String>,
-        /// Rebinds the target agent's model when set, taking effect at
-        /// its next turn boundary.
+        /// Any of `model`, `effort`, `engine` binds every entry the
+        /// request queues to one binding, resolved at accept against the
+        /// agent's tail binding and applied when the turn that drains
+        /// the entries starts.
         model: Option<String>,
-        /// Rebinds the target agent's engine-opaque reasoning effort
-        /// when set, at the same boundary.
         effort: Option<String>,
-        /// Rebinds the target agent's engine when set, validated at
-        /// accept and applied at its next turn boundary; the send's
-        /// model and effort (or the target engine's default model and a
-        /// reset effort) ride the rebind.
         engine: Option<String>,
         /// Whether a root send may reopen a completed or failed session;
         /// only the wire path passes true.
@@ -392,11 +389,13 @@ enum TurnMsg {
         delivery: CarryDelivery,
     },
     /// An accepted `session.steer` inject found no parser channel; the
-    /// text requeues at the agent's next turn boundary.
+    /// text requeues at the back of the agent's queue with the seq of
+    /// the steer's `agent.input` row.
     InjectRefused {
         agent: String,
         turn: u32,
         text: String,
+        seq: u64,
     },
     /// Native-node lifecycle operations harvested from the stream.
     Native {
@@ -446,9 +445,11 @@ enum TurnCtl {
         step: u64,
         message: String,
     },
-    /// A `session.steer` text to inject into the running turn.
+    /// A `session.steer` text to inject into the running turn, with the
+    /// seq of its `agent.input` row.
     Inject {
         text: String,
+        seq: u64,
     },
     /// A `session.steer` text to inject into a native node's in-flight
     /// turn, keyed by the node's engine-side key.
@@ -552,11 +553,12 @@ struct Agent {
     /// turn reports its delivery and the record lands on the log. Still
     /// held at the turn's end, the carry was never delivered.
     held_carry: Option<HeldCarry>,
-    /// Messages waiting for the next turn boundary, in accept order;
+    /// Entries waiting for the next turn boundary, in accept order;
     /// projected into the meta on every change. A completed or failed
     /// agent keeps them for its next life, but only a live agent's queue
-    /// starts a turn or counts as outstanding work.
-    queue: VecDeque<String>,
+    /// starts a turn, and only its queued work - entries with text -
+    /// counts as outstanding.
+    queue: VecDeque<QueuedInput>,
     /// The session turn number of the turn whose messages the agent
     /// accepts; anything a [`TurnMsg`] carries from another turn drops
     /// at the loop head. Stamped as the turn task spawns and kept
@@ -591,10 +593,6 @@ struct Agent {
     /// set as each turn starts: only a resume can honor a lost-session
     /// signal.
     turn_resumed: bool,
-    /// The model the agent's latest turn was built with, set as each
-    /// turn starts. A model rebind accepted mid-turn moves `model` but
-    /// not this, so the turn's anchor records the model it ran on.
-    turn_model: Option<String>,
     /// The raw log name of the agent's latest turn.
     last_raw: Option<String>,
     /// The agent's last final message.
@@ -608,16 +606,6 @@ struct Agent {
     /// The agent's context-budget ladder, when the policy is armed and
     /// the engine reports a window for its model.
     ladder: Option<Ladder>,
-    /// Set when a model rebind arrives while a turn is running: the live
-    /// ladder still tracks the running turn, so its rescale to the new
-    /// model's window is deferred to the next turn boundary.
-    ladder_stale: bool,
-    /// An accepted engine rebind waiting for the agent's next turn
-    /// boundary. The agent's engine fields never mutate while a turn
-    /// runs - turn messages resolve the engine-session slot through
-    /// them - so a running turn finishes on the old engine and the
-    /// rebind lands at its boundary.
-    rebind: Option<EngineRebind>,
     finished: Option<AgentStatus>,
     /// The terminal notice recorded when the agent finished: the payload
     /// a resolved join prints, and the text of the injection queued to
@@ -641,6 +629,49 @@ struct Agent {
 impl Agent {
     fn live(&self) -> bool {
         self.finished.is_none()
+    }
+
+    /// Whether the queue holds input, as opposed to only binding entries
+    /// and join tombstones, which never hold an agent open.
+    fn queued_work(&self) -> bool {
+        self.queue.iter().any(QueuedInput::is_work)
+    }
+
+    /// The engine, model, and effort the agent runs now.
+    fn binding(&self) -> Binding {
+        Binding {
+            engine: self.engine_name.clone(),
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+        }
+    }
+
+    /// The binding a bound send resolves against: the last bound entry's
+    /// in the queue, else the agent's own.
+    fn tail_binding(&self) -> Binding {
+        self.queue
+            .iter()
+            .rev()
+            .find_map(|q| q.binding.clone())
+            .unwrap_or_else(|| self.binding())
+    }
+
+    /// The head batch: the length of the longest queue prefix whose
+    /// bound entries share one binding, and that binding when the prefix
+    /// holds a bound entry. Unbound entries join the batch they sit in.
+    fn head_batch(&self) -> (usize, Option<Binding>) {
+        let mut shared: Option<&Binding> = None;
+        let mut len = 0;
+        for entry in &self.queue {
+            if let Some(binding) = &entry.binding {
+                match shared {
+                    Some(seen) if seen != binding => break,
+                    _ => shared = Some(binding),
+                }
+            }
+            len += 1;
+        }
+        (len, shared.cloned())
     }
 
     fn is_native(&self) -> bool {
@@ -689,22 +720,18 @@ struct HeldCarry {
     session: Option<String>,
 }
 
-/// An accepted engine rebind: the adapter it swaps in and the (model,
-/// effort) binding resolved for it at accept time.
-struct EngineRebind {
-    engine: Arc<dyn Engine>,
-    engine_name: String,
-    model: String,
-    effort: Option<String>,
-}
-
 /// What a turn delivers to the engine.
 enum TurnInput {
-    /// The agent's first `len` queued messages, joined into `prompt`.
-    /// They leave the queue only once the turn's `turn.started` is on
-    /// the log, so a turn that bails before that leaves them at the head
-    /// of the queue, in order.
-    Queued { prompt: String, len: usize },
+    /// The agent's first `len` queue entries, their texts joined into
+    /// `prompt`, and the seqs of their `agent.input` rows - `None` when
+    /// an entry has none. They leave the queue only once the turn's
+    /// `turn.started` is on the log, so a turn that bails before that
+    /// leaves them at the head of the queue, in order.
+    Queued {
+        prompt: String,
+        len: usize,
+        inputs: Option<Vec<u64>>,
+    },
     /// A synthetic nudge prompt. The queue stays untouched, and the
     /// turn's `turn.started` carries `nudge` so no reader takes it as
     /// consuming queued input.
@@ -1218,39 +1245,65 @@ fn attribute(event: Event, agent: &str) -> Event {
 }
 
 /// Removes the agent's queued-but-unconsumed `agent.input` events from a
-/// carry render slice: an input with no later consuming (non-nudge)
-/// `turn.started` of the agent is still queued - what a draining
-/// boundary turn delivers after the replay rather than inside it. An
-/// injected steer's input also sits past the last turn start - the
-/// running turn consumed it mid-flight - so its `agent.steered` accept
-/// record keeps it in the render.
-fn drop_unconsumed_inputs(events: &mut Vec<Event>, agent: &str) {
-    let consumed_until = events
-        .iter()
-        .rposition(|e| matches!(e, Event::TurnStarted(t) if t.agent_id == agent && !t.nudge));
-    let dropped: Vec<bool> = events
-        .iter()
-        .enumerate()
-        .map(|(index, event)| {
-            matches!(event, Event::AgentInput(input)
-                if input.agent_id == agent
-                    && consumed_until.is_none_or(|last| index > last)
-                    && !fork::injected_steer(events[..index].iter().rev(), agent, &input.text))
-        })
-        .collect();
+/// carry render slice: an input no `turn.started` of the slice consumes
+/// is still queued - what a draining boundary turn delivers after the
+/// replay rather than inside it. An injected steer's input was consumed
+/// by the turn it joined, so it stays in the render.
+fn drop_unconsumed_inputs(events: &mut Vec<(u64, Event)>, agent: &str) {
+    let consumers = consume::consumers(events, agent);
     let mut index = 0usize;
     events.retain(|_| {
-        let keep = !dropped[index];
+        let keep = consumers[index] != Some(Consumer::Queued);
         index += 1;
         keep
     });
 }
 
+/// The lowest seq at or below `after` that a `turn.started` of the agent
+/// in the slice lists: an input accepted before a bridge's mark but
+/// consumed by a turn past it.
+fn listed_before(events: &[(u64, Event)], agent: &str, after: u64) -> Option<u64> {
+    events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Event::TurnStarted(t) if t.agent_id == agent => t.inputs.as_ref(),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .filter(|seq| *seq <= after)
+        .min()
+}
+
+/// Narrows a bridge slice read from before its mark back to the events
+/// past `after`, keeping the agent's earlier `agent.input` rows that a
+/// turn past `after` consumes.
+fn bridge_slice(events: Vec<(u64, Event)>, agent: &str, after: u64) -> Vec<(u64, Event)> {
+    let consumers = consume::consumers(&events, agent);
+    let keep: Vec<bool> = events
+        .iter()
+        .enumerate()
+        .map(|(index, (seq, event))| {
+            *seq > after
+                || matches!(
+                    (event, consumers[index]),
+                    (Event::AgentInput(input), Some(Consumer::Turn(turn)))
+                        if input.agent_id == agent && events[turn].0 > after
+                )
+        })
+        .collect();
+    events
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(event, keep)| keep.then_some(event))
+        .collect()
+}
+
 /// Whether a carry slice holds anything the renderer would show for the
 /// agent - a consumed input, a final text, a tool line. A switch-back
 /// slice without content resumes the stored session untouched.
-fn carry_content(events: &[Event], agent: &str) -> bool {
-    events.iter().any(|e| match e {
+fn carry_content(events: &[(u64, Event)], agent: &str) -> bool {
+    events.iter().any(|(_, e)| match e {
         Event::AgentInput(i) => i.agent_id == agent,
         Event::AgentText(t) => t.agent_id == agent && t.r#final != Some(false),
         Event::ToolStarted(t) => t.agent_id == agent,
@@ -1666,7 +1719,7 @@ enum CtlApplied {
     Streaming,
     /// The parser had no channel for an accepted inject; the session
     /// requeues the text at the target's next turn boundary.
-    InjectRefused { text: String },
+    InjectRefused { text: String, seq: u64 },
     /// The control channel closed; stop polling it.
     Closed,
     /// The interrupt had no engine-level channel; terminate the process.
@@ -1689,12 +1742,12 @@ async fn apply_ctl(
             }
             CtlApplied::Streaming
         }
-        Some(TurnCtl::Inject { text }) => {
+        Some(TurnCtl::Inject { text, seq }) => {
             if parser.steer_text(&text) {
                 write_frames(process, parser).await;
                 CtlApplied::Streaming
             } else {
-                CtlApplied::InjectRefused { text }
+                CtlApplied::InjectRefused { text, seq }
             }
         }
         Some(TurnCtl::InjectNative { key, text }) => {
@@ -1863,11 +1916,12 @@ async fn run_turn(job: TurnJob) {
                     // Sent before any end report on the same channel, so
                     // the session requeues the text while the turn is
                     // still its current one.
-                    CtlApplied::InjectRefused { text } => {
+                    CtlApplied::InjectRefused { text, seq } => {
                         let _ = tx.send(TurnMsg::InjectRefused {
                             agent: agent.clone(),
                             turn,
                             text,
+                            seq,
                         }).await;
                     }
                     CtlApplied::Closed => ctl_open = false,
@@ -2080,14 +2134,11 @@ impl SessionTask {
             rate_waited_s: 0,
             retry: None,
             turn_resumed: false,
-            turn_model: None,
             last_raw: None,
             last_text: None,
             settings: None,
             settings_ready: false,
             ladder,
-            ladder_stale: false,
-            rebind: None,
             finished: None,
             notice: None,
             native: None,
@@ -2112,15 +2163,14 @@ impl SessionTask {
         // The create prompt is external input to the root agent, so it
         // rides the timeline like any send, before the first turn's
         // output.
-        self.emit(Event::AgentInput(AgentInput {
-            agent_id: ROOT_AGENT.to_owned(),
-            text: prompt.clone(),
-        }))
-        .await;
-        if !self.broken
+        if let Some(seq) = self.record_input(ROOT_AGENT, &prompt, None).await
             && let Some(root) = self.agents.get_mut(ROOT_AGENT)
         {
-            root.queue.push_back(prompt);
+            root.queue.push_back(QueuedInput {
+                text: prompt,
+                seq: Some(seq),
+                binding: None,
+            });
             self.kick.push(ROOT_AGENT.to_owned());
         }
         self.pump().await;
@@ -2129,39 +2179,39 @@ impl SessionTask {
 
     /// Rebuilds the agent tree from stored meta. Live agents get fresh
     /// harness tokens, their stored engine session ids (so the next
-    /// message resumes their conversations), their persisted cap
-    /// accounting, and their pending engine rebind re-armed (a rebind
-    /// whose engine is no longer registered drops with a `log` warning);
-    /// pending waits from the previous process are gone. Every agent's
-    /// queue is restored; a live agent holding restored input is kicked
-    /// but starts nothing until the next request pumps, and a completed
-    /// or failed agent's input waits for its revival.
+    /// message resumes their conversations), and their persisted cap
+    /// accounting; pending waits from the previous process are gone.
+    /// Every agent's queue is restored, each binding validated against
+    /// the registered adapters: an entry whose engine is gone loses its
+    /// binding and stays queued unbound, a binding entry whose engine is
+    /// gone is dropped, each with a `log` warning. A live agent with a
+    /// restored queue is kicked but starts nothing until the next request
+    /// pumps, and a completed or failed agent's entries wait for its
+    /// revival.
     #[expect(
         clippy::too_many_lines,
         reason = "one pass over the stored agent table; splitting scatters it"
     )]
     async fn adopt(&mut self, meta: &SessionMeta, engines: &HashMap<String, Arc<dyn Engine>>) {
         let mut highest = 1;
-        let mut dropped: Vec<(String, String)> = Vec::new();
+        let mut dropped: Vec<(String, String, bool)> = Vec::new();
         for (id, stored) in &meta.agents {
             let Some(engine) = engines.get(&stored.engine) else {
                 continue;
             };
-            // The stored rebind re-arms against the registered adapters
-            // (the profiled set its accept validated against); an engine
-            // gone missing at restart drops it.
-            let mut rebind = None;
-            if let Some(pending) = &stored.pending_rebind {
-                if let Some(adapter) = self.profile_engines.get(&pending.engine) {
-                    rebind = Some(EngineRebind {
-                        engine: Arc::clone(adapter),
-                        engine_name: pending.engine.clone(),
-                        model: pending.model.clone(),
-                        effort: pending.effort.clone(),
-                    });
-                } else {
-                    dropped.push((id.clone(), pending.engine.clone()));
+            let mut queue = VecDeque::with_capacity(stored.queue.len());
+            for entry in &stored.queue {
+                let mut entry = entry.clone();
+                if let Some(binding) = &entry.binding
+                    && !self.profile_engines.contains_key(&binding.engine)
+                {
+                    dropped.push((id.clone(), binding.engine.clone(), entry.is_work()));
+                    if !entry.is_work() {
+                        continue;
+                    }
+                    entry.binding = None;
                 }
+                queue.push_back(entry);
             }
             if let Ok(n) = id[1..].parse::<u32>() {
                 highest = highest.max(n);
@@ -2202,7 +2252,7 @@ impl SessionTask {
                     // bit is gone; unknown starts set.
                     carry_dirty: true,
                     held_carry: None,
-                    queue: stored.queue.iter().map(|q| q.text.clone()).collect(),
+                    queue,
                     turn: None,
                     running: None,
                     ctl: None,
@@ -2213,14 +2263,11 @@ impl SessionTask {
                     rate_waited_s: 0,
                     retry: None,
                     turn_resumed: false,
-                    turn_model: None,
                     last_raw: None,
                     last_text: None,
                     settings: None,
                     settings_ready: false,
                     ladder,
-                    ladder_stale: false,
-                    rebind,
                     finished: stored.status,
                     notice: None,
                     native: stored.native.clone(),
@@ -2242,13 +2289,21 @@ impl SessionTask {
                 .saturating_sub(1),
         )
         .unwrap_or(u32::MAX);
-        for (agent, engine) in dropped {
+        for (agent, engine, work) in dropped {
+            let message = if work {
+                format!(
+                    "agent {agent}: queued input bound to {engine} stays queued unbound: \
+                     the engine is not registered"
+                )
+            } else {
+                format!(
+                    "agent {agent}: queued binding to {engine} dropped: \
+                     the engine is not registered"
+                )
+            };
             self.emit(Event::Log(Log {
                 level: "warn".to_owned(),
-                message: format!(
-                    "agent {agent}: pending engine rebind to {engine} dropped: \
-                     the engine is not registered"
-                ),
+                message,
             }))
             .await;
         }
@@ -2587,39 +2642,14 @@ impl SessionTask {
                 agent: target.to_owned(),
             });
         }
-        // An engine naming the target's effective engine - the pending
-        // rebind's target when one exists, the actual engine otherwise -
-        // is not a switch: the send reduces to plain model and effort
-        // handling. Any other engine, including the actual one while a
-        // rebind is pending, is a switch accept: it validates and
-        // resolves its model now, before anything mutates, so a refused
-        // rebind leaves no side effects; the model and effort ride the
-        // rebind instead of the plain binding path, and `agent.engine`
-        // is the only event the send emits.
-        let mut model = model;
-        let mut effort = effort;
-        let effective = entry
-            .rebind
-            .as_ref()
-            .map_or(entry.engine_name.as_str(), |r| r.engine_name.as_str());
-        let rebind = match &engine {
-            Some(name) if *name != effective => {
-                // Model names and effort are engine-opaque, so the
-                // agent's current ones ride the accept only when the
-                // target is the engine the agent actually runs (a
-                // switch-back); any other switch resets effort unless
-                // the send supplies one.
-                let carry = (entry.engine_name == *name).then(|| entry.model.clone());
-                let effort_carry = (entry.engine_name == *name)
-                    .then(|| entry.effort.clone())
-                    .flatten();
-                Some(self.prepare_rebind(
-                    name,
-                    model.take().or(carry),
-                    effort.take().or(effort_carry),
-                )?)
-            }
-            _ => None,
+        let texts: Vec<String> = texts.into_iter().filter(|t| !t.is_empty()).collect();
+        // A request carrying any binding field binds every entry it
+        // queues to one binding, resolved and validated now, before
+        // anything mutates, so a refused request leaves no side effects.
+        let binding = if model.is_some() || effort.is_some() || engine.is_some() {
+            Some(self.resolve_binding(entry, engine, model, effort)?)
+        } else {
+            None
         };
         match entry.finished {
             // Terminal agents never revive; the send is refused rather
@@ -2638,13 +2668,14 @@ impl SessionTask {
                     });
                 }
                 // An empty batch revives only an agent holding kept
-                // input; with none it has nothing to run, and the send's
-                // rebinds still record and apply, ready for a later
-                // revival.
-                if texts.is_empty() && entry.queue.is_empty() {
-                    self.accept_rebinds(target, rebind, model, effort).await;
+                // input. With none, a binding it carries applies at once,
+                // after any binding entries already queued.
+                if texts.is_empty() && !entry.queued_work() {
+                    if let Some(binding) = binding {
+                        self.apply_at_accept(target, binding).await;
+                    }
                     self.pump().await;
-                    self.recompute("rebind recorded").await;
+                    self.recompute("binding applied").await;
                     return Ok(());
                 }
                 let reason = if target == ROOT_AGENT {
@@ -2656,29 +2687,33 @@ impl SessionTask {
             }
             None => {}
         }
-        // The rebinds are recorded after any revival, so a just-revived
-        // agent switches too and picks up the new model over the
-        // old-model ladder revive built; recorded before the queueing,
-        // the switch-expiry notices ride ahead of the send's own texts
-        // into the first post-switch turn.
-        self.accept_rebinds(target, rebind, model, effort).await;
-        // One `agent.input` row per message, appended before the queue
-        // takes the texts and projected before the reply, so a persisted
-        // entry always has its row. A row append that breaks the store
-        // queues nothing and answers the send with the broken-session
-        // error.
-        for text in &texts {
-            self.emit(Event::AgentInput(AgentInput {
-                agent_id: target.to_owned(),
-                text: text.clone(),
-            }))
-            .await;
+        // One `agent.input` row per message, appended before its entry is
+        // queued so the entry records the row's seq, and projected before
+        // the reply. A row append that breaks the store queues nothing
+        // and answers the send with the broken-session error.
+        let mut entries = Vec::with_capacity(texts.len());
+        for text in texts {
+            let Some(seq) = self.record_input(target, &text, binding.as_ref()).await else {
+                return Err(broken_error());
+            };
+            entries.push(QueuedInput {
+                text,
+                seq: Some(seq),
+                binding: binding.clone(),
+            });
         }
-        if self.broken {
-            return Err(broken_error());
+        // A binding with no input queues a binding entry: no row and no
+        // turn of its own.
+        if entries.is_empty()
+            && let Some(binding) = binding
+        {
+            entries.push(QueuedInput {
+                binding: Some(binding),
+                ..QueuedInput::default()
+            });
         }
         if let Some(entry) = self.agents.get_mut(target) {
-            entry.queue.extend(texts);
+            entry.queue.extend(entries);
             self.kick.push(target.to_owned());
         }
         self.sync_meta().await;
@@ -2698,7 +2733,7 @@ impl SessionTask {
     /// steer advert, and turn state, then emits `agent.steered` plus
     /// the single `agent.input` record on every accept. Deliberately
     /// separate from [`Self::handle_send`]:
-    /// steer carries none of send's riders - no rebinds, no reopen, no
+    /// steer carries none of send's riders - no binding, no reopen, no
     /// revival - and a finished target answers invalid instead of
     /// reviving.
     async fn handle_steer(
@@ -2712,6 +2747,9 @@ impl SessionTask {
             agent: target.to_owned(),
             detail: detail.to_owned(),
         };
+        if text.is_empty() {
+            return Err(not_steerable("empty text"));
+        }
         let Some(entry) = self.agents.get(target) else {
             return Err(not_steerable("unknown agent"));
         };
@@ -2766,100 +2804,83 @@ impl SessionTask {
                     }
                 });
             }
-            return self.accept_steer(target, Delivery::Injected, text).await;
+            self.accept_steer(target, Delivery::Injected, &text).await;
+            return Ok(Delivery::Injected);
         }
+        // A control slot reserved before the accept records land, so the
+        // injection carries its row's seq and a refusal requeues it with
+        // that seq.
         if entry
             .turn_steer
             .is_some_and(|t| t.main == Some(SteerClass::Injected))
             && entry.running.is_some()
             && let Some(ctl) = entry.ctl.clone()
-            && ctl.try_send(TurnCtl::Inject { text: text.clone() }).is_ok()
+            && let Ok(permit) = ctl.try_reserve_owned()
         {
-            return self.accept_steer(target, Delivery::Injected, text).await;
+            let Some(seq) = self.accept_steer(target, Delivery::Injected, &text).await else {
+                return Err(broken_error());
+            };
+            permit.send(TurnCtl::Inject { text, seq });
+            return Ok(Delivery::Injected);
         }
         // The degrade: the target's ordinary send queue, drained at its
         // next turn boundary exactly as a send's entry would be, and
         // projected like one once its records land.
-        let accepted = self
-            .accept_steer(target, Delivery::Queued, text.clone())
-            .await;
-        if self.broken {
+        let Some(seq) = self.accept_steer(target, Delivery::Queued, &text).await else {
             return Err(broken_error());
-        }
+        };
         if let Some(entry) = self.agents.get_mut(target) {
-            entry.queue.push_back(text);
+            entry.queue.push_back(QueuedInput {
+                text,
+                seq: Some(seq),
+                binding: None,
+            });
             self.kick.push(target.to_owned());
         }
         self.sync_meta().await;
         self.pump().await;
         self.recompute("steer queued").await;
-        accepted
+        Ok(Delivery::Queued)
     }
 
     /// Records an accepted steer: `agent.steered` at accept time, then
     /// the text's single `agent.input` record - at injection on the
-    /// injected path, at queue time on the queued path.
-    async fn accept_steer(
-        &mut self,
-        target: &str,
-        delivery: Delivery,
-        text: String,
-    ) -> Result<Delivery, SessionError> {
+    /// injected path, at queue time on the queued path. Returns the
+    /// input row's seq, `None` once the session is broken.
+    async fn accept_steer(&mut self, target: &str, delivery: Delivery, text: &str) -> Option<u64> {
         self.emit(Event::AgentSteered(AgentSteered {
             agent_id: target.to_owned(),
             delivery,
-            text: text.clone(),
+            text: text.to_owned(),
         }))
         .await;
-        self.emit(Event::AgentInput(AgentInput {
-            agent_id: target.to_owned(),
-            text,
-        }))
-        .await;
-        Ok(delivery)
+        self.record_input(target, text, None).await
     }
 
-    /// Records a send's accepted rebinds against the target: an engine
-    /// rebind emits `agent.engine`, lands in the agent's rebind slot,
-    /// and applies at once when no turn runs; a plain model or effort
-    /// rebind rides [`Self::rebind_binding`]. A send carries at most
-    /// one of the two - an engine rebind consumes the send's model and
-    /// effort.
-    async fn accept_rebinds(
+    /// Appends an `agent.input` row, carrying the binding of a bound
+    /// entry, and returns its seq; `None` once the session is broken and
+    /// nothing was recorded.
+    async fn record_input(
         &mut self,
-        target: &str,
-        rebind: Option<EngineRebind>,
-        model: Option<String>,
-        effort: Option<String>,
-    ) {
-        if let Some(rebind) = rebind {
-            self.emit(Event::AgentEngine(AgentEngine {
-                agent_id: target.to_owned(),
-                engine: rebind.engine_name.clone(),
-                model: rebind.model.clone(),
-                effort: rebind.effort.clone(),
-            }))
-            .await;
-            if let Some(entry) = self.agents.get_mut(target) {
-                entry.rebind = Some(rebind);
-            }
-            self.maybe_apply_rebind(target).await;
-            // A rebind deferred behind a running turn rides the meta
-            // projection so it survives a daemon restart; an applied one
-            // was persisted by the apply.
-            if self.agents.get(target).is_some_and(|a| a.rebind.is_some()) {
-                self.sync_meta().await;
-            }
-        }
-        if model.is_some() || effort.is_some() {
-            self.rebind_binding(target, model, effort).await;
-        }
+        id: &str,
+        text: &str,
+        binding: Option<&Binding>,
+    ) -> Option<u64> {
+        self.emit(Event::AgentInput(AgentInput {
+            agent_id: id.to_owned(),
+            text: text.to_owned(),
+            engine: binding.map(|b| b.engine.clone()),
+            model: binding.map(|b| b.model.clone()),
+            effort: binding.and_then(|b| b.effort.clone()),
+        }))
+        .await;
+        (!self.broken).then_some(self.last_seq)
     }
 
     /// Brings a completed or failed agent back to life: its queue - kept
-    /// input first, then whatever the reviving request adds - becomes
-    /// the input of a resume turn on its stored engine session, with
-    /// cumulative caps still binding. The agent gets a
+    /// input first, then whatever the reviving request adds - drains
+    /// into resume turns on its stored engine session, with cumulative
+    /// caps still binding. The agent gets a
     /// fresh helper token (its old one was dropped when it finished);
     /// for the root, completion re-arms with fresh retries and a later
     /// result supersedes the previous one. A revival while the session
@@ -2896,195 +2917,160 @@ impl SessionTask {
         }
     }
 
-    /// Rebinds the target's model, effort, or both when they differ,
-    /// emitting one `agent.model` carrying the resulting (model,
-    /// effort) binding - an effort-only rebind carries the unchanged
-    /// model. The next [`TurnSpec`] reads the binding fresh, so a
-    /// running turn keeps its already-built one and only the next turn
-    /// switches. While an engine rebind is pending the binding rides
-    /// its slot instead. The ladder is window-scaled by model: rebuilt
-    /// now when the model changes on an idle target, or rescaled at the
-    /// next turn boundary when a turn is running so the live ladder is
-    /// not dropped mid-flight; effort never touches it.
-    async fn rebind_binding(
-        &mut self,
-        target: &str,
-        model: Option<String>,
-        effort: Option<String>,
-    ) {
-        // A pending engine rebind owns the boundary: the binding lands
-        // in its slot, not on the agent, so the boundary applies the
-        // last accepted one. The event still marks the accept.
-        if let Some(rebind) = self.agents.get_mut(target).and_then(|a| a.rebind.as_mut()) {
-            let model = model.filter(|m| rebind.model != *m);
-            let effort = effort.filter(|e| rebind.effort.as_deref() != Some(e.as_str()));
-            if model.is_none() && effort.is_none() {
-                return;
-            }
-            if let Some(model) = model {
-                rebind.model = model;
-            }
-            if effort.is_some() {
-                rebind.effort = effort;
-            }
-            let (model, effort) = (rebind.model.clone(), rebind.effort.clone());
-            self.emit(Event::AgentModel(AgentModel {
-                agent_id: target.to_owned(),
-                model,
-                effort,
-            }))
-            .await;
-            // The persisted pending rebind carries the slot's binding.
-            self.sync_meta().await;
-            return;
-        }
-        let Some(agent) = self.agents.get(target) else {
-            return;
-        };
-        let model = model.filter(|m| agent.model != *m);
-        let effort = effort.filter(|e| agent.effort.as_deref() != Some(e.as_str()));
-        if model.is_none() && effort.is_none() {
-            return;
-        }
-        let running = agent.running.is_some();
-        if let Some(new_model) = model {
-            let rebuilt = if running {
-                None
-            } else {
-                let engine = Arc::clone(&agent.engine);
-                self.build_ladder(engine.as_ref(), &new_model)
-            };
-            if let Some(entry) = self.agents.get_mut(target) {
-                entry.model = new_model;
-                if running {
-                    entry.ladder_stale = true;
-                } else {
-                    entry.ladder = rebuilt;
-                    entry.ladder_stale = false;
-                }
-            }
-        }
-        if effort.is_some()
-            && let Some(entry) = self.agents.get_mut(target)
-        {
-            entry.effort = effort;
-        }
-        let Some(agent) = self.agents.get(target) else {
-            return;
-        };
-        self.emit(Event::AgentModel(AgentModel {
-            agent_id: target.to_owned(),
-            model: agent.model.clone(),
-            effort: agent.effort.clone(),
-        }))
-        .await;
-        // The rebound binding must survive a daemon restart from this
-        // moment, not from the next turn's projection write.
-        self.sync_meta().await;
-    }
-
-    /// Validates a send's engine rebind and resolves the binding the
-    /// new engine will run: the model the caller resolved (the send's
-    /// explicit model, or the agent's current one on a switch-back),
-    /// else the target engine's default, and the effort the caller
-    /// resolved the same way - `None` is the switch's reset. The target
+    /// Resolves the binding a send's `engine`, `model`, and `effort` bind
+    /// its entries to, against the agent's tail binding (see
+    /// [`Agent::tail_binding`]). With `engine` absent or naming the tail
+    /// engine, it is the tail engine with the send's model and effort,
+    /// each defaulting to the tail's. Any other engine is a switch: the
     /// engine must be registered and have had its profile named at
     /// session creation - engine sessions and credential mounts exist
-    /// per profiled engine only.
-    fn prepare_rebind(
+    /// per profiled engine only - and since model names and effort are
+    /// engine-opaque, the agent's current ones carry only when the send
+    /// names the engine the agent runs now. Otherwise the model is the
+    /// send's, else the engine's default, else the send is refused, and
+    /// the effort is the send's or none.
+    fn resolve_binding(
         &self,
-        engine: &str,
+        agent: &Agent,
+        engine: Option<String>,
         model: Option<String>,
         effort: Option<String>,
-    ) -> Result<EngineRebind, SessionError> {
-        if !self.meta.config.profiles.contains_key(engine) {
+    ) -> Result<Binding, SessionError> {
+        let tail = agent.tail_binding();
+        let engine = match engine {
+            Some(engine) if engine != tail.engine => engine,
+            _ => {
+                return Ok(Binding {
+                    engine: tail.engine,
+                    model: model.unwrap_or(tail.model),
+                    effort: effort.or(tail.effort),
+                });
+            }
+        };
+        if !self.meta.config.profiles.contains_key(&engine) {
             return Err(SessionError::RebindInvalid {
                 detail: format!("no profile for engine {engine} was named at session creation"),
             });
         }
-        let Some(adapter) = self.profile_engines.get(engine) else {
+        if !self.profile_engines.contains_key(&engine) {
             return Err(SessionError::RebindInvalid {
                 detail: format!("engine {engine} is not registered"),
             });
-        };
-        let Some(model) = model.or_else(|| self.manager.default_models.get(engine).cloned()) else {
+        }
+        let current = agent.engine_name == engine;
+        let model = model
+            .or_else(|| current.then(|| agent.model.clone()))
+            .or_else(|| self.manager.default_models.get(&engine).cloned());
+        let Some(model) = model else {
             return Err(SessionError::RebindInvalid {
                 detail: format!(
                     "no model: the send names none and engine {engine} has no default model"
                 ),
             });
         };
-        Ok(EngineRebind {
-            engine: Arc::clone(adapter),
-            engine_name: engine.to_owned(),
+        let effort = effort.or_else(|| current.then(|| agent.effort.clone()).flatten());
+        Ok(Binding {
+            engine,
             model,
             effort,
         })
     }
 
-    /// Applies a pending engine rebind once the agent has no running
-    /// turn. A slot naming an engine other than the agent's swaps the
-    /// engine and its resolved (model, effort) binding - the
-    /// engine-opaque effort resets unless the slot carries one -
-    /// rescales the ladder to the new model's window, expires the
-    /// agent's pending waits, and fires a scheduled rate-limit retry at
-    /// once - the new engine is not rate-limited, so its sleeper is
-    /// cancelled, the charged wait refunded, and the continuation nudge
-    /// rides a zero-wait retry. A slot naming the agent's own engine (a
-    /// switch-back accepted while the first rebind was still pending) is
-    /// inert: its binding lands and the ladder rescales when the model
-    /// changed, but no native session ends - waits and any scheduled
-    /// retry stay untouched. The agent row persists either way, and the
-    /// next turn resolves its engine session from the current engine's
-    /// slot - a stored session resumes, none starts fresh. A no-op
-    /// while a turn runs; every turn boundary calls back in.
-    async fn maybe_apply_rebind(&mut self, id: &str) {
-        let (inert, escaped_retry) = {
+    /// Applies a binding-only request to a completed or failed agent with
+    /// no queued work: the binding entries already queued apply first,
+    /// in order, then the request's. Switch-expiry notices revive the
+    /// agent as [`Self::inject`] does.
+    async fn apply_at_accept(&mut self, id: &str, binding: Binding) {
+        let mut bindings = Vec::new();
+        if let Some(agent) = self.agents.get_mut(id) {
+            agent.queue.retain(|entry| match &entry.binding {
+                Some(queued) if !entry.is_work() => {
+                    bindings.push(queued.clone());
+                    false
+                }
+                _ => true,
+            });
+        }
+        bindings.push(binding);
+        for binding in bindings {
+            self.apply_binding(id, binding).await;
+        }
+        self.sync_meta().await;
+    }
+
+    /// Applies a binding to an agent with no running turn, at the drain
+    /// that starts its batch (or at accept on a finished agent). A
+    /// binding equal to the agent's own is a no-op. Otherwise it emits
+    /// exactly one event - `agent.engine` when the engine changes,
+    /// `agent.model` when only the model or effort does - and rescales
+    /// the ladder to the new model's window. An engine change also swaps
+    /// the adapter, expires the agent's pending waits, resets its
+    /// settings surface, and fires a scheduled rate-limit retry at once:
+    /// the new engine is not rate-limited, so the sleeper is cancelled,
+    /// the charged wait refunded, and the continuation nudge rides a
+    /// zero-wait retry. The agent row persists, and the next turn
+    /// resolves its engine session from the current engine's slot - a
+    /// stored session resumes, none starts fresh.
+    async fn apply_binding(&mut self, id: &str, binding: Binding) {
+        let (switched, rescale, escaped_retry) = {
             let Some(agent) = self.agents.get_mut(id) else {
                 return;
             };
-            if agent.running.is_some() {
+            if agent.binding() == binding {
                 return;
             }
-            let Some(rebind) = agent.rebind.take() else {
-                return;
-            };
-            if rebind.engine_name == agent.engine_name {
-                if rebind.model != agent.model {
-                    agent.model = rebind.model;
-                    agent.ladder_stale = true;
-                }
-                agent.effort = rebind.effort;
-                (true, false)
-            } else {
-                agent.engine = rebind.engine;
-                agent.engine_name = rebind.engine_name;
-                agent.model = rebind.model;
-                // Effort is engine-opaque; it never carries across
-                // engines, so the slot's effort is the send's own or
-                // the reset.
-                agent.effort = rebind.effort;
+            let switched = agent.engine_name != binding.engine;
+            let mut escaped = false;
+            if switched {
+                let Some(adapter) = self.profile_engines.get(&binding.engine) else {
+                    tracing::warn!(
+                        sid = %self.sid,
+                        agent = id,
+                        engine = binding.engine,
+                        "queued binding names an unregistered engine; not applied"
+                    );
+                    return;
+                };
+                agent.engine = Arc::clone(adapter);
+                agent.engine_name.clone_from(&binding.engine);
                 // The swap changes which engine's mark is current, and
                 // interim events may sit past it: the next resume must
                 // read the log to decide its bridge.
                 agent.carry_dirty = true;
-                agent.ladder_stale = true;
                 // The settings surface is the adapter's; the new
                 // engine's file is authored at the next turn boundary.
                 agent.settings = None;
                 agent.settings_ready = false;
-                let escaped = if let Some(retry) = agent.retry.take() {
+                if let Some(retry) = agent.retry.take() {
                     retry.token.cancel();
                     agent.rate_waited_s = agent.rate_waited_s.saturating_sub(retry.wait_s);
-                    true
-                } else {
-                    false
-                };
-                (false, escaped)
+                    escaped = true;
+                }
             }
+            let rescale = switched || agent.model != binding.model;
+            agent.model.clone_from(&binding.model);
+            agent.effort.clone_from(&binding.effort);
+            (switched, rescale, escaped)
         };
-        self.rescale_ladder_if_stale(id);
-        if !inert {
+        let event = if switched {
+            Event::AgentEngine(AgentEngine {
+                agent_id: id.to_owned(),
+                engine: binding.engine,
+                model: binding.model,
+                effort: binding.effort,
+            })
+        } else {
+            Event::AgentModel(AgentModel {
+                agent_id: id.to_owned(),
+                model: binding.model,
+                effort: binding.effort,
+            })
+        };
+        self.emit(event).await;
+        if rescale {
+            self.rescale_ladder(id);
+        }
+        if switched {
             self.expire_waits_for_switch(id).await;
         }
         if escaped_retry {
@@ -3094,7 +3080,7 @@ impl SessionTask {
     }
 
     /// Settles the agent's pending question and approval waits as an
-    /// engine rebind applies - they address a native session that is
+    /// engine switch applies - they address a native session that is
     /// ending. Each wait's harness watch is claimed first, under the
     /// same locks the ttl and timeout clocks claim theirs, so both
     /// sides settle together: an answer that raced in first is honored
@@ -3221,14 +3207,11 @@ impl SessionTask {
             rate_waited_s: 0,
             retry: None,
             turn_resumed: false,
-            turn_model: None,
             last_raw: None,
             last_text: None,
             settings: None,
             settings_ready: false,
             ladder,
-            ladder_stale: false,
-            rebind: None,
             finished: None,
             notice: None,
             native: None,
@@ -3252,15 +3235,14 @@ impl SessionTask {
         .await;
         // The spawn prompt is the child's opening instruction, external
         // input to its first turn.
-        self.emit(Event::AgentInput(AgentInput {
-            agent_id: id.clone(),
-            text: spec.prompt.clone(),
-        }))
-        .await;
-        if !self.broken
+        if let Some(seq) = self.record_input(&id, &spec.prompt, None).await
             && let Some(child) = self.agents.get_mut(&id)
         {
-            child.queue.push_back(spec.prompt);
+            child.queue.push_back(QueuedInput {
+                text: spec.prompt,
+                seq: Some(seq),
+                binding: None,
+            });
             self.kick.push(id.clone());
         }
         self.pump().await;
@@ -3441,14 +3423,11 @@ impl SessionTask {
                 rate_waited_s: 0,
                 retry: None,
                 turn_resumed: false,
-                turn_model: None,
                 last_raw: None,
                 last_text: None,
                 settings: None,
                 settings_ready: false,
                 ladder: None,
-                ladder_stale: false,
-                rebind: None,
                 finished: None,
                 notice: None,
                 native: Some(native.clone()),
@@ -4599,7 +4578,9 @@ impl SessionTask {
     /// Removes an agent's still-queued copy of a notice, so a resolved
     /// join delivers it exactly once; whether a copy was removed. The
     /// queued copy carries the harness prefix the injection added; the
-    /// stored notice does not.
+    /// stored notice does not. The notice's row stays on the log, so a
+    /// tombstone keeping its seq takes the entry's place, and the agent's
+    /// next draining turn lists the seq without delivering any text.
     fn consume_queued(&mut self, agent: &str, notice: &str) -> bool {
         let Some(agent) = self.agents.get_mut(agent) else {
             return false;
@@ -4607,11 +4588,21 @@ impl SessionTask {
         let Some(at) = agent
             .queue
             .iter()
-            .position(|queued| queued.strip_prefix(HARNESS_PREFIX) == Some(notice))
+            .position(|queued| queued.text.strip_prefix(HARNESS_PREFIX) == Some(notice))
         else {
             return false;
         };
-        agent.queue.remove(at);
+        match agent.queue[at].seq {
+            Some(seq) => {
+                agent.queue[at] = QueuedInput {
+                    seq: Some(seq),
+                    ..QueuedInput::default()
+                };
+            }
+            None => {
+                agent.queue.remove(at);
+            }
+        }
         true
     }
 
@@ -4729,17 +4720,10 @@ impl SessionTask {
             } => {
                 self.on_carry_delivered(&agent, delivery).await;
             }
-            TurnMsg::InjectRefused { agent, text, .. } => {
-                // The steer was answered injected and its agent.input
-                // recorded at accept; the text lands at the next turn
-                // boundary instead, and the queue drain records no
-                // second input.
-                if let Some(entry) = self.agents.get_mut(&agent) {
-                    entry.queue.push_back(text);
-                    self.kick.push(agent);
-                }
-                self.sync_meta().await;
-                self.pump().await;
+            TurnMsg::InjectRefused {
+                agent, text, seq, ..
+            } => {
+                self.on_inject_refused(agent, text, seq).await;
             }
             TurnMsg::Native { agent, ops, .. } => {
                 self.handle_native_ops(&agent, ops).await;
@@ -4769,6 +4753,23 @@ impl SessionTask {
         }
     }
 
+    /// Requeues a steer the running turn refused after it was answered
+    /// injected. Its `agent.input` was recorded at accept, so the text
+    /// queues at the back carrying that row's seq - the turn that
+    /// delivers it lists it - and the drain records no second input.
+    async fn on_inject_refused(&mut self, agent: String, text: String, seq: u64) {
+        if let Some(entry) = self.agents.get_mut(&agent) {
+            entry.queue.push_back(QueuedInput {
+                text,
+                seq: Some(seq),
+                binding: None,
+            });
+            self.kick.push(agent);
+        }
+        self.sync_meta().await;
+        self.pump().await;
+    }
+
     /// A scheduled rate-limit retry came due: resume the engine session
     /// with the continuation nudge, unless the agent is gone or busy. A
     /// due message with no pending retry lost the race against a cancel
@@ -4788,17 +4789,14 @@ impl SessionTask {
         self.sync_meta().await;
     }
 
-    /// Rescales a stale ladder to the agent's current (rebound) model at a
-    /// turn boundary. Carries the conversation's current occupancy across
-    /// the resize so context tracking continues, while re-arming the steps
+    /// Rescales the ladder to the agent's current model once a binding
+    /// applies. Carries the conversation's current occupancy across the
+    /// resize so context tracking continues, while re-arming the steps
     /// and backstop against the new window.
-    fn rescale_ladder_if_stale(&mut self, id: &str) {
+    fn rescale_ladder(&mut self, id: &str) {
         let Some(agent) = self.agents.get(id) else {
             return;
         };
-        if !agent.ladder_stale {
-            return;
-        }
         let engine = Arc::clone(&agent.engine);
         let model = agent.model.clone();
         let occupancy = agent.ladder.as_ref().and_then(|l| l.occupancy);
@@ -4808,7 +4806,6 @@ impl SessionTask {
         }
         if let Some(agent) = self.agents.get_mut(id) {
             agent.ladder = rebuilt;
-            agent.ladder_stale = false;
         }
     }
 
@@ -5374,7 +5371,7 @@ impl SessionTask {
         // agent; a later switch-back bridge starts past it, and the
         // cleared dirty bit records that nothing renderable sits beyond
         // it. The engine fields never mutate while a turn runs, so this
-        // is the engine that ran the turn even with a rebind pending. A
+        // is the engine that ran the turn even with a binding queued. A
         // turn that never ran, or that owed a carry it never delivered,
         // handed the engine nothing it can be credited with and stamps
         // no mark - a retry re-renders from the same lower bound - so it
@@ -5525,7 +5522,7 @@ impl SessionTask {
                             // against the engine's own report; the stop
                             // order still stands.
                             self.on_operator_interrupt(id).await;
-                        } else if self.agents.get(id).is_some_and(|a| !a.queue.is_empty()) {
+                        } else if self.agents.get(id).is_some_and(Agent::queued_work) {
                             self.kick.push(id.to_owned());
                             self.pump().await;
                             self.recompute("turn interrupted").await;
@@ -5555,10 +5552,20 @@ impl SessionTask {
                 }
             }
         }
-        // An engine rebind requested mid-turn applies now the turn has
-        // ended, even when nothing is queued; the switch-expiry notices
-        // it injects start the next turn.
-        self.maybe_apply_rebind(id).await;
+        // An idle live agent drains its queue at the turn end even with
+        // no queued work, so a binding entry queued during the turn
+        // applies now. A pending rate-limit retry keeps the queue waiting
+        // for its nudge, which runs on the binding of the turn that died,
+        // unless the head batch switches engines and so escapes the wait.
+        if self.agents.get(id).is_some_and(|a| {
+            a.live()
+                && a.running.is_none()
+                && !a.queue.is_empty()
+                && (a.retry.is_none()
+                    || a.head_batch().1.is_some_and(|b| b.engine != a.engine_name))
+        }) {
+            self.kick.push(id.to_owned());
+        }
         self.pump().await;
         // A switch requested mid-turn applies now the turn has ended, so
         // a session that goes quiet without more queued work still lands
@@ -5588,10 +5595,7 @@ impl SessionTask {
         if self.state == SessionState::Running
             && !self.agents.values().any(|a| a.running.is_some())
             && self.pendings.is_empty()
-            && self
-                .agents
-                .values()
-                .all(|a| !a.live() || a.queue.is_empty())
+            && self.agents.values().all(|a| !a.live() || !a.queued_work())
         {
             self.set_state(SessionState::WaitingInput, "turn interrupted")
                 .await;
@@ -5704,10 +5708,7 @@ impl SessionTask {
         let mut anchor = ForkAnchor {
             seq: self.last_seq,
             engine: agent.engine_name.clone(),
-            model: agent
-                .turn_model
-                .clone()
-                .unwrap_or_else(|| agent.model.clone()),
+            model: agent.model.clone(),
             native_session: None,
             path: None,
             bytes: None,
@@ -5886,7 +5887,7 @@ impl SessionTask {
                 return;
             };
             (
-                !agent.queue.is_empty(),
+                agent.queued_work(),
                 self.pendings.values().any(|p| p.agent == id && !p.detached),
             )
         };
@@ -6152,40 +6153,86 @@ impl SessionTask {
         }
     }
 
-    /// Starts a turn for an idle agent with queued work, or finishes it as
-    /// cap-exceeded when its allowance is spent.
+    /// Drains an idle live agent's head batch (see [`Agent::head_batch`]):
+    /// the batch's binding applies when it differs from the agent's, the
+    /// switch-expiry notices it raises joining the batch after its
+    /// entries; the batch's binding entries leave the queue; and its
+    /// queued work starts one turn, or finishes the agent as cap-exceeded
+    /// when its allowance is spent. A batch without queued work starts
+    /// nothing and leaves its tombstones at the head, and the next batch
+    /// drains at once.
     async fn try_start(&mut self, id: &str) {
-        let startable = {
-            let Some(agent) = self.agents.get(id) else {
-                return;
+        loop {
+            let (mut len, binding) = {
+                let Some(agent) = self.agents.get(id) else {
+                    return;
+                };
+                if !agent.live() || agent.running.is_some() || agent.queue.is_empty() {
+                    return;
+                }
+                agent.head_batch()
             };
-            agent.live() && agent.running.is_none() && !agent.queue.is_empty()
-        };
-        if !startable {
-            return;
-        }
-        // A pending engine rebind lands before the queue drains, so the
-        // switch-expiry notices it injects join the batch this turn runs.
-        self.maybe_apply_rebind(id).await;
-        if let Some(what) = self.exhausted_cap(id) {
-            self.finish_cap(id, what).await;
-            return;
-        }
-        let input = {
-            let Some(agent) = self.agents.get(id) else {
-                return;
-            };
-            TurnInput::Queued {
-                prompt: agent
-                    .queue
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .join(BATCH_SEPARATOR),
-                len: agent.queue.len(),
+            if let Some(binding) = binding {
+                let before = self.agents.get(id).map_or(0, |a| a.queue.len());
+                self.apply_binding(id, binding).await;
+                let Some(agent) = self.agents.get_mut(id) else {
+                    return;
+                };
+                // The apply only appends switch-expiry notices; they join
+                // this batch, after its entries.
+                let raised: Vec<QueuedInput> = agent.queue.drain(before..).collect();
+                for notice in raised {
+                    agent.queue.insert(len, notice);
+                    len += 1;
+                }
             }
-        };
-        self.start_turn(id, input).await;
+            let Some(agent) = self.agents.get_mut(id) else {
+                return;
+            };
+            // The batch's binding entries leave the queue; the rest of
+            // the batch stays at its head.
+            let kept: Vec<QueuedInput> = agent
+                .queue
+                .drain(..len)
+                .filter(|entry| entry.is_work() || entry.binding.is_none())
+                .collect();
+            let removed = len - kept.len();
+            len = kept.len();
+            for entry in kept.into_iter().rev() {
+                agent.queue.push_front(entry);
+            }
+            let batch = || agent.queue.iter().take(len);
+            let work = batch().any(QueuedInput::is_work);
+            let prompt = batch()
+                .filter(|entry| entry.is_work())
+                .map(|entry| entry.text.as_str())
+                .collect::<Vec<_>>()
+                .join(BATCH_SEPARATOR);
+            let inputs: Option<Vec<u64>> = batch().map(|entry| entry.seq).collect();
+            let more = agent.queue.len() > len;
+            if removed > 0 {
+                self.sync_meta().await;
+            }
+            if work {
+                if let Some(what) = self.exhausted_cap(id) {
+                    self.finish_cap(id, what).await;
+                    return;
+                }
+                self.start_turn(
+                    id,
+                    TurnInput::Queued {
+                        prompt,
+                        len,
+                        inputs,
+                    },
+                )
+                .await;
+                return;
+            }
+            if removed == 0 || !more {
+                return;
+            }
+        }
     }
 
     /// Which cap the agent has exhausted, if any.
@@ -6260,24 +6307,20 @@ impl SessionTask {
             // turn it could never record.
             return;
         }
-        // No turn is running at this boundary, so a pending engine
-        // rebind lands before the turn's spec is built against the
-        // agent's engine.
-        self.maybe_apply_rebind(id).await;
         // No turn is running at this boundary, so a pending profile
         // switch lands before this turn provisions its sandbox.
         self.maybe_switch_profile().await;
-        // A model rebind that arrived mid-turn deferred its ladder rescale
-        // to this boundary; rebuild for the new window before steer files
-        // are authored against it.
-        self.rescale_ladder_if_stale(id);
         // The engine-switch carry: the first turn on an engine that has
         // history to inherit gets it as a prompt prefix, sized here at
-        // the boundary where the rebind applied.
+        // the boundary where the binding applied.
         let carry = self.prepare_carry(id).await;
-        let (prompt, drained, nudge) = match input {
-            TurnInput::Queued { prompt, len } => (prompt, len, false),
-            TurnInput::Nudge(prompt) => (prompt.to_owned(), 0, true),
+        let (prompt, drained, inputs, nudge) = match input {
+            TurnInput::Queued {
+                prompt,
+                len,
+                inputs,
+            } => (prompt, len, inputs, false),
+            TurnInput::Nudge(prompt) => (prompt.to_owned(), 0, None, true),
         };
         let (prompt, carry, held) = match carry {
             Some((text, record)) => (
@@ -6358,11 +6401,12 @@ impl SessionTask {
             ctl: ctl_rx,
         };
         self.turns.spawn(run_turn(job));
-        // The consume signal for a draining turn; a nudge turn carries
-        // `nudge` and consumes nothing.
+        // The consume signal for a draining turn, listing the rows it
+        // consumes; a nudge turn carries `nudge` and consumes nothing.
         self.emit(Event::TurnStarted(TurnStarted {
             agent_id: id.to_owned(),
             nudge,
+            inputs,
         }))
         .await;
         if drained > 0
@@ -6390,7 +6434,7 @@ impl SessionTask {
     /// inherited history lives in the prefix snapshot staged at fork
     /// time, so its full replays render the snapshot followed by its
     /// own history, while its bridges stay own-log-only.
-    /// The budget chain runs here, at the boundary where a rebind applies:
+    /// The budget chain runs here, at the boundary where a binding applies:
     /// the session's `carry_budget` fraction of the adapter's
     /// `usable_window` answer, clamped under the engine's input-channel
     /// character cap.
@@ -6451,10 +6495,32 @@ impl SessionTask {
         // The range names what was read: other writers append to the
         // log too, so the head is the last frame read, not `last_seq`.
         let through = frames.last().map_or(after, |f| f.seq);
-        let mut events: Vec<Event> = frames
-            .iter()
-            .filter_map(|f| Event::decode(&f.r#type, &f.data).ok())
-            .collect();
+        let decode = |frames: &[EventFrame]| -> Vec<(u64, Event)> {
+            frames
+                .iter()
+                .filter(|f| f.seq <= through)
+                .filter_map(|f| Event::decode(&f.r#type, &f.data).ok().map(|e| (f.seq, e)))
+                .collect()
+        };
+        let mut events = decode(&frames);
+        // A bridge also carries the inputs accepted before its mark that
+        // a turn past the mark consumed: their rows sit below `after`, so
+        // the slice is re-read from the earliest one. The range stays at
+        // the mark; a log whose turns list no inputs past it is read as
+        // is.
+        if framing == CarryFraming::Bridge
+            && let Some(first) = listed_before(&events, id, after)
+        {
+            let store = Arc::clone(&self.store);
+            let sid = self.sid.clone();
+            let wider = tokio::task::spawn_blocking(move || {
+                store.events_after(&sid, first.saturating_sub(1))
+            })
+            .await;
+            if let Ok(Ok(wider)) = wider {
+                events = bridge_slice(decode(&wider), id, after);
+            }
+        }
         // The queue's undrained messages are this very turn's input,
         // delivered after the replay rather than inside it; their
         // agent.input events leave the render slice. The drop covers
@@ -6545,10 +6611,11 @@ impl SessionTask {
     }
 
     /// The fork root's inherited history, decoded from the prefix
-    /// snapshot in file order. The flattened snapshot spans source
-    /// sessions with seqs restarting at every hop, so file order is the
-    /// only order consulted. `None` when the snapshot cannot be read.
-    async fn fork_prefix_events(&self) -> Option<Vec<Event>> {
+    /// snapshot in file order, each event with its source log's seq. The
+    /// flattened snapshot spans source sessions with seqs restarting at
+    /// every hop, so file order is the only order consulted. `None` when
+    /// the snapshot cannot be read.
+    async fn fork_prefix_events(&self) -> Option<Vec<(u64, Event)>> {
         let path = self
             .manager
             .state_dir
@@ -6562,7 +6629,7 @@ impl SessionTask {
             Ok(frames) => Some(
                 frames
                     .iter()
-                    .filter_map(|f| Event::decode(&f.r#type, &f.data).ok())
+                    .filter_map(|f| Event::decode(&f.r#type, &f.data).ok().map(|e| (f.seq, e)))
                     .collect(),
             ),
             Err(e) => {
@@ -6695,7 +6762,6 @@ impl SessionTask {
             usage_baseline,
         };
         agent.turn_resumed = spec.engine_session.is_some();
-        agent.turn_model = Some(spec.model.clone());
         agent.turns_used += 1;
         let mut exec = agent.engine.turn_command(&spec);
         let parser = agent.engine.turn_parser(&spec);
@@ -6820,10 +6886,7 @@ impl SessionTask {
             .agents
             .iter()
             .all(|(id, a)| id == ROOT_AGENT || !a.live() || a.is_native());
-        let queues_empty = self
-            .agents
-            .values()
-            .all(|a| !a.live() || a.queue.is_empty());
+        let queues_empty = self.agents.values().all(|a| !a.live() || !a.queued_work());
         descendants_done && queues_empty && self.pendings.is_empty()
     }
 
@@ -6905,7 +6968,7 @@ impl SessionTask {
             let dropped = if matches!(status, AgentStatus::Completed | AgentStatus::Failed) {
                 0
             } else {
-                let dropped = agent.queue.len();
+                let dropped = agent.queue.iter().filter(|q| q.is_work()).count();
                 agent.queue.clear();
                 dropped
             };
@@ -6979,15 +7042,14 @@ impl SessionTask {
         }
         // An injected message is external input to the agent's next
         // turn, recorded at queue time like a send's.
-        self.emit(Event::AgentInput(AgentInput {
-            agent_id: id.to_owned(),
-            text: message.clone(),
-        }))
-        .await;
-        if !self.broken
+        if let Some(seq) = self.record_input(id, &message, None).await
             && let Some(agent) = self.agents.get_mut(id)
         {
-            agent.queue.push_back(message);
+            agent.queue.push_back(QueuedInput {
+                text: message,
+                seq: Some(seq),
+                binding: None,
+            });
             self.kick.push(id.to_owned());
         }
         self.sync_meta().await;
@@ -7021,11 +7083,7 @@ impl SessionTask {
                     Some(SessionState::Running)
                 } else if !self.pendings.is_empty() {
                     Some(SessionState::Suspended)
-                } else if self
-                    .agents
-                    .values()
-                    .any(|a| a.live() && !a.queue.is_empty())
-                {
+                } else if self.agents.values().any(|a| a.live() && a.queued_work()) {
                     None
                 } else {
                     match self.agents.get(ROOT_AGENT).and_then(|a| a.finished) {
@@ -7146,20 +7204,11 @@ impl SessionTask {
                         engine_sessions: a.engine_sessions.clone(),
                         usage_baselines: a.usage_baselines.clone(),
                         engine_marks: a.engine_marks.clone(),
-                        pending_rebind: a.rebind.as_ref().map(|r| PendingRebind {
-                            engine: r.engine_name.clone(),
-                            model: r.model.clone(),
-                            effort: r.effort.clone(),
-                        }),
                         turns_used: a.turns_used,
                         spent_usd: a.spent_usd,
                         native: a.native.clone(),
                         anchors: a.anchors.clone(),
-                        queue: a
-                            .queue
-                            .iter()
-                            .map(|text| QueuedInput { text: text.clone() })
-                            .collect(),
+                        queue: a.queue.iter().cloned().collect(),
                     },
                 )
             })

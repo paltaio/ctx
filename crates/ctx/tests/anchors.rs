@@ -439,7 +439,6 @@ async fn anchors_survive_adoption_and_later_settles_append_to_them() {
                 status: None,
                 engine_sessions: BTreeMap::from([("fake".to_owned(), "es-old".to_owned())]),
                 engine_marks: BTreeMap::new(),
-                pending_rebind: None,
                 turns_used: 1,
                 spent_usd: 0.0,
                 native: None,
@@ -456,10 +455,12 @@ async fn anchors_survive_adoption_and_later_settles_append_to_them() {
         Event::AgentInput(AgentInput {
             agent_id: "a1".to_owned(),
             text: "old task".to_owned(),
+            ..AgentInput::default()
         }),
         Event::TurnStarted(TurnStarted {
             agent_id: "a1".to_owned(),
             nudge: false,
+            inputs: None,
         }),
         Event::AgentText(AgentText {
             agent_id: "a1".to_owned(),

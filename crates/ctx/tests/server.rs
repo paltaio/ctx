@@ -1416,8 +1416,9 @@ async fn a_send_and_a_run_rebind_the_engine_over_the_wire() {
     assert_eq!(b.len(), 1, "the revival turn runs on beta");
     assert_eq!(b[0].model, "fake-2");
 
-    // An empty-batch run is the minimal rebind carrier: no turn runs,
-    // but the switch-back records, emits agent.engine, and applies.
+    // An empty-batch run is the minimal binding carrier: no turn runs,
+    // and on the completed root the switch-back applies at accept,
+    // emitting agent.engine.
     send_req(
         &mut client,
         "c3",
@@ -1439,13 +1440,13 @@ async fn a_send_and_a_run_rebind_the_engine_over_the_wire() {
     assert_eq!(rebind.data["engine"], json!("alpha"));
     assert_eq!(rebind.data["model"], json!("fake-1"));
 
-    // The rebind applied at accept: the meta projection lands on alpha
-    // with no pending slot, and the empty batch started no turn.
+    // The binding applied at accept: the meta projection lands on alpha
+    // with nothing queued, and the empty batch started no turn.
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
         let meta = d.ctx.store().read_meta(&sid).unwrap();
         let agent = &meta.agents["a1"];
-        if agent.engine == "alpha" && agent.pending_rebind.is_none() {
+        if agent.engine == "alpha" && agent.queue.is_empty() {
             assert_eq!(agent.model, "fake-1");
             break;
         }
@@ -1831,7 +1832,6 @@ async fn send_resumes_an_orphaned_session_and_rebinds_its_sockets() {
                 status: None,
                 engine_sessions: BTreeMap::from([("fake".into(), "es-orph".into())]),
                 engine_marks: BTreeMap::new(),
-                pending_rebind: None,
                 turns_used: 0,
                 spent_usd: 0.0,
                 native: None,
@@ -1983,7 +1983,6 @@ async fn tool_register_adopts_a_stored_session() {
                 status: None,
                 engine_sessions: BTreeMap::from([("fake".into(), "es-reg".into())]),
                 engine_marks: BTreeMap::new(),
-                pending_rebind: None,
                 turns_used: 0,
                 spent_usd: 0.0,
                 native: None,
@@ -2065,7 +2064,6 @@ async fn adoption_never_binds_another_deployments_container() {
                 status: None,
                 engine_sessions: BTreeMap::from([("fake".into(), "es-foreign".into())]),
                 engine_marks: BTreeMap::new(),
-                pending_rebind: None,
                 turns_used: 0,
                 spent_usd: 0.0,
                 native: None,

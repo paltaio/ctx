@@ -1036,7 +1036,6 @@ fn stored_meta(config: SessionCreate, engine_sessions: &[(&str, &str)]) -> Sessi
                     .map(|&(engine, session)| (engine.to_owned(), session.to_owned()))
                     .collect(),
                 engine_marks: BTreeMap::new(),
-                pending_rebind: None,
                 turns_used: 0,
                 spent_usd: 0.0,
                 native: None,
@@ -1075,10 +1074,12 @@ async fn adoption_restores_engine_marks_and_the_bridge_slices_from_them() {
         Event::AgentInput(AgentInput {
             agent_id: "a1".to_owned(),
             text: "beta era task".to_owned(),
+            ..AgentInput::default()
         }),
         Event::TurnStarted(TurnStarted {
             agent_id: "a1".to_owned(),
             nudge: false,
+            inputs: None,
         }),
         Event::AgentText(AgentText {
             agent_id: "a1".to_owned(),
@@ -1088,10 +1089,12 @@ async fn adoption_restores_engine_marks_and_the_bridge_slices_from_them() {
         Event::AgentInput(AgentInput {
             agent_id: "a1".to_owned(),
             text: "alpha era task".to_owned(),
+            ..AgentInput::default()
         }),
         Event::TurnStarted(TurnStarted {
             agent_id: "a1".to_owned(),
             nudge: false,
+            inputs: None,
         }),
         Event::AgentText(AgentText {
             agent_id: "a1".to_owned(),
@@ -1172,10 +1175,12 @@ async fn an_adopted_agent_starts_dirty_so_a_due_bridge_still_delivers() {
         Event::AgentInput(AgentInput {
             agent_id: "a1".to_owned(),
             text: "alpha era task".to_owned(),
+            ..AgentInput::default()
         }),
         Event::TurnStarted(TurnStarted {
             agent_id: "a1".to_owned(),
             nudge: false,
+            inputs: None,
         }),
         Event::AgentText(AgentText {
             agent_id: "a1".to_owned(),
@@ -1185,10 +1190,12 @@ async fn an_adopted_agent_starts_dirty_so_a_due_bridge_still_delivers() {
         Event::AgentInput(AgentInput {
             agent_id: "a1".to_owned(),
             text: "beta era task".to_owned(),
+            ..AgentInput::default()
         }),
         Event::TurnStarted(TurnStarted {
             agent_id: "a1".to_owned(),
             nudge: false,
+            inputs: None,
         }),
         Event::AgentText(AgentText {
             agent_id: "a1".to_owned(),
@@ -1956,10 +1963,12 @@ async fn a_session_stored_without_an_output_policy_carries_no_command_output() {
         Event::AgentInput(AgentInput {
             agent_id: "a1".to_owned(),
             text: "legacy task".to_owned(),
+            ..AgentInput::default()
         }),
         Event::TurnStarted(TurnStarted {
             agent_id: "a1".to_owned(),
             nudge: false,
+            inputs: None,
         }),
         Event::ToolStarted(ToolStarted {
             agent_id: "a1".to_owned(),

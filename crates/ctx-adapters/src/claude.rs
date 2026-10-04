@@ -2281,6 +2281,7 @@ fn sidechain_user_events(
             vec![Event::AgentInput(AgentInput {
                 agent_id: String::new(),
                 text: text.clone(),
+                ..AgentInput::default()
             })]
         }
         Some(Value::Array(blocks)) => {
@@ -2295,6 +2296,7 @@ fn sidechain_user_events(
                 events.push(Event::AgentInput(AgentInput {
                     agent_id: String::new(),
                     text,
+                    ..AgentInput::default()
                 }));
             }
             events.extend(

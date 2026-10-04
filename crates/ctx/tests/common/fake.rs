@@ -57,6 +57,9 @@ pub(crate) struct ScriptEngine {
     /// Texts the parsers' steer channels received; native texts record
     /// as `<key>:<text>`.
     steered_texts: Arc<Mutex<Vec<String>>>,
+    /// Whether the parsers' `steer_text` channel refuses every text, as
+    /// a turn whose engine cannot take input mid-turn after all.
+    refuses_steer: bool,
     /// Question resolutions the parsers received: `<id>=<answers>` for
     /// an answer, `<id>:expired` for a `ttl_s` expiry.
     question_resolutions: Arc<Mutex<Vec<String>>>,
@@ -126,6 +129,7 @@ impl ScriptEngine {
             settings: None,
             steer_advert: SteerAdvert::default(),
             steered_texts: Arc::new(Mutex::new(Vec::new())),
+            refuses_steer: false,
             question_resolutions: Arc::new(Mutex::new(Vec::new())),
             parser: None,
             app_server: false,
@@ -254,6 +258,13 @@ impl ScriptEngine {
     /// `steer_text` channel land in [`ScriptEngine::steered_texts`].
     pub(crate) fn with_steer_advert(mut self: Arc<Self>, advert: SteerAdvert) -> Arc<Self> {
         Arc::get_mut(&mut self).unwrap().steer_advert = advert;
+        self
+    }
+
+    /// Makes the parsers' `steer_text` channel refuse every text; call
+    /// on a freshly built engine, before it is shared.
+    pub(crate) fn refusing_steer(mut self: Arc<Self>) -> Arc<Self> {
+        Arc::get_mut(&mut self).unwrap().refuses_steer = true;
         self
     }
 
@@ -457,6 +468,7 @@ impl Engine for ScriptEngine {
             None => Box::new(SteerRecordingParser {
                 inner: FakeParser::default(),
                 steered: Arc::clone(&self.steered_texts),
+                refuses: self.refuses_steer,
                 resolutions: Arc::clone(&self.question_resolutions),
                 reports_totals: self.reports_totals,
             }),
@@ -611,6 +623,7 @@ impl Engine for ScriptEngine {
 struct SteerRecordingParser {
     inner: FakeParser,
     steered: Arc<Mutex<Vec<String>>>,
+    refuses: bool,
     resolutions: Arc<Mutex<Vec<String>>>,
     reports_totals: bool,
 }
@@ -629,6 +642,9 @@ impl TurnParser for SteerRecordingParser {
     }
 
     fn steer_text(&mut self, text: &str) -> bool {
+        if self.refuses {
+            return false;
+        }
         self.steered.lock().unwrap().push(text.to_owned());
         true
     }
@@ -1527,6 +1543,41 @@ pub(crate) fn decode(frames: &[EventFrame]) -> Vec<Event> {
         .iter()
         .map(|f| Event::decode(&f.r#type, &f.data).unwrap())
         .collect()
+}
+
+/// The persisted log, each event beside its seq.
+pub(crate) fn seq_log(store: &FsStore, sid: &str) -> Vec<(u64, Event)> {
+    store
+        .events_after(sid, 0)
+        .unwrap()
+        .iter()
+        .map(|f| (f.seq, Event::decode(&f.r#type, &f.data).unwrap()))
+        .collect()
+}
+
+/// The seq of the root agent's `agent.input` row with this text.
+pub(crate) fn input_seq(log: &[(u64, Event)], text: &str) -> u64 {
+    log.iter()
+        .find_map(|(seq, e)| match e {
+            Event::AgentInput(i) if i.agent_id == "a1" && i.text == text => Some(*seq),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// Each root `turn.started` as `(nudge, inputs)`, in log order.
+pub(crate) fn root_turns(log: &[(u64, Event)]) -> Vec<(bool, Option<Vec<u64>>)> {
+    log.iter()
+        .filter_map(|(_, e)| match e {
+            Event::TurnStarted(t) if t.agent_id == "a1" => Some((t.nudge, t.inputs.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A draining turn's `(nudge, inputs)` as [`root_turns`] reports it.
+pub(crate) fn listing(inputs: &[u64]) -> (bool, Option<Vec<u64>>) {
+    (false, Some(inputs.to_vec()))
 }
 
 /// Polls the persisted log until the predicate holds, returning the

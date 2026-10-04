@@ -1148,6 +1148,11 @@ impl HarnessServer {
             Ok(args) => args,
             Err(response) => return response,
         };
+        // An empty prompt is refused before the approval gate records
+        // anything.
+        if args.prompt.is_empty() {
+            return session_err(&SessionError::EmptyPrompt);
+        }
         let spec = SpawnSpec {
             engine: args.engine,
             model: args.model,

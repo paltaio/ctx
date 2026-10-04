@@ -552,6 +552,7 @@ impl TurnParser for FakeParser {
             return vec![Event::AgentInput(ctx_wire::wire::AgentInput {
                 agent_id: String::new(),
                 text: text.to_owned(),
+                ..ctx_wire::wire::AgentInput::default()
             })];
         }
         if let Some(text) = record.get("text").and_then(Value::as_str) {

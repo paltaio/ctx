@@ -26,7 +26,7 @@ use ctx::session::{
 };
 use ctx::store::{AgentMeta, FsStore, SessionMeta, Store};
 use ctx::wire::{
-    AgentStatus, Caps, EgressSpec, EngineDeathPolicy, Event, Policies, QuestionPolicy,
+    AgentStatus, Caps, EgressSpec, EngineDeathPolicy, ErrorCode, Event, Policies, QuestionPolicy,
     RateLimitAction, RateLimitPolicy, RateLimitedAction, SessionState,
 };
 use serde_json::json;
@@ -35,9 +35,9 @@ use serde_json::json;
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
 use common_fake::{
-    EXIT_OK, HoldingRunner, Rig, ScriptEngine, create_spec, decode, final_line, lines,
-    rate_limit_line, session_line, sleep_line, spawn_spec, text_line, unix_now, usage_line,
-    wait_state, wait_until, write_kit,
+    EXIT_OK, HoldingRunner, Rig, ScriptEngine, create_spec, decode, final_line, input_seq, lines,
+    listing, rate_limit_line, root_turns, seq_log, session_line, sleep_line, spawn_spec, text_line,
+    unix_now, usage_line, wait_state, wait_until, write_kit,
 };
 #[path = "common/helper.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
@@ -555,7 +555,6 @@ async fn a_grok_resume_built_by_the_session_carries_the_prologue_and_runs_the_ex
                 status: None,
                 engine_sessions: BTreeMap::from([("grok".to_owned(), stored.to_owned())]),
                 engine_marks: BTreeMap::new(),
-                pending_rebind: None,
                 turns_used: 1,
                 spent_usd: 0.0,
                 native: None,
@@ -2396,6 +2395,56 @@ async fn a_failed_root_keeps_inputs_queued_behind_it_and_a_reopen_delivers_them_
     );
     assert_eq!(results(&events), vec![("back on track".to_owned(), None)]);
     assert!(projected_queue(&rig.store, &sid).is_empty());
+}
+
+#[tokio::test]
+async fn a_bound_reopen_runs_the_unbound_kept_entries_on_its_binding() {
+    let (rig, sid) = failed_root_with_queued_inputs().await;
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "after the failure",
+            Some("fake-2"),
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 3);
+    assert_eq!(
+        specs[2].model, "fake-2",
+        "the kept entries ride the reopen's binding"
+    );
+    assert_eq!(
+        specs[2].prompt,
+        "queued send\n\nbatch one\n\nbatch two\n\nafter the failure"
+    );
+
+    // The reopen's turn lists every row it drains, the kept ones first.
+    let log = seq_log(&rig.store, &sid);
+    let rows: Vec<u64> = ["queued send", "batch one", "batch two", "after the failure"]
+        .iter()
+        .map(|text| input_seq(&log, text))
+        .collect();
+    assert_eq!(root_turns(&log).last(), Some(&listing(&rows)));
+}
+
+#[tokio::test]
+async fn an_empty_create_prompt_is_refused_before_anything_is_created() {
+    let rig = rig(&[]);
+    let err = rig
+        .manager
+        .create_session(create_spec(""))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SessionError::EmptyPrompt), "got {err:?}");
+    assert_eq!(err.wire_code(), ErrorCode::Invalid);
+    assert!(rig.store.list_sessions().unwrap().sessions.is_empty());
+    assert!(rig.engine.specs().is_empty());
 }
 
 #[tokio::test]

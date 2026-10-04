@@ -6,8 +6,7 @@
 //! of everything elided. Turns are delimited by the agent's `turn.started`
 //! events: each one opens the next turn for the agent's subsequent text and
 //! tool events, and each queued `agent.input` belongs to the turn that
-//! consumes it - the next `turn.started` after it in the log that is not
-//! a nudge. Per turn it
+//! consumes it under the rule in [`crate::consume`]. Per turn it
 //! renders the inputs (`agent.input`), the assistant's final text (final
 //! `agent.text` snapshots), and one line per tool call. Under the session's
 //! [`CarryOutput`] policy a `bash` line also carries the last lines of the
@@ -33,6 +32,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::consume::{self, Consumer};
 use crate::wire::{Event, ToolFinished};
 
 /// Once the degradation ladder reaches tool lines, they survive only in
@@ -292,17 +292,17 @@ pub struct Carry {
 }
 
 /// Renders the given agent's history into a replay fitting the token
-/// budget. `events` is the session log slice to render - the whole log
-/// for a full replay, or only the events since the target engine last
-/// ran for a bridge; events of other agents and kinds the renderer does
-/// not consume are skipped. `output` selects the command output tails
-/// the render carries. A render that does not fit whole opens, right
+/// budget. `events` is the session log slice to render, each event with
+/// its log seq - the whole log for a full replay, or only the events
+/// since the target engine last ran for a bridge; events of other agents
+/// and kinds the renderer does not consume are skipped. `output` selects
+/// the command output tails the render carries. A render that does not fit whole opens, right
 /// after its preamble, with a line pointing at `range` through `ctx
 /// history`; the line belongs to the structural floor and counts
 /// against the budget. Output is deterministic: identical events,
 /// budget, policy, and range render byte-identical text.
 pub fn render(
-    events: &[Event],
+    events: &[(u64, Event)],
     agent_id: &str,
     budget: u64,
     framing: CarryFraming,
@@ -453,43 +453,45 @@ fn salient(tool: &str, args: &Value) -> String {
 /// agent's `turn.started` events delimit turns: each opens the next turn
 /// for the agent's subsequent text and tool events, and events before
 /// the slice's first `turn.started` form the leading turn. `agent.input`
-/// events are queued input: each belongs to the turn that consumes it -
-/// the next matching `turn.started` after it in the log that is not a
-/// nudge - so a mid-turn send tags forward past any nudge turn, and
-/// inputs trailing the last consuming `turn.started` form a final turn
-/// of their own. Messages keep log order; only the turn tags
+/// events are queued input: each belongs to the turn that consumes it
+/// (see [`crate::consume`]) - so a mid-turn send tags forward past any
+/// nudge turn and any turn that does not list it, an injected steer
+/// stays with the turn it joined, and inputs no turn consumed form a
+/// final turn of their own. Messages keep log order; only the turn tags
 /// differ. `tool.output` and `tool.finished` pair by call id with the
 /// most recent `tool.started` of that id, whichever agent made it, so a
 /// later call reusing an id never rewrites an older line; an unpaired
 /// start keeps its unknown outcome. Under an output policy other than
 /// `none`, each `bash` line gets the tail its policy and output allow.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one pass over the log whose arms share the turn and call state"
-)]
-fn collect(events: &[Event], agent_id: &str, output: CarryOutput) -> Vec<Msg> {
+fn collect(events: &[(u64, Event)], agent_id: &str, output: CarryOutput) -> Vec<Msg> {
+    let consumers = consume::consumers(events, agent_id);
+    // The turn number each index sits in: the count of the agent's
+    // `turn.started` events up to and including it.
+    let mut turns_at = Vec::with_capacity(events.len());
+    let mut started = 0;
+    for (_, event) in events {
+        if matches!(event, Event::TurnStarted(e) if e.agent_id == agent_id) {
+            started += 1;
+        }
+        turns_at.push(started);
+    }
     let mut msgs: Vec<Msg> = Vec::new();
     let mut calls: HashMap<String, usize> = HashMap::new();
     let mut outputs: HashMap<usize, CallOutput<'_>> = HashMap::new();
     let mut turn = 0;
-    let mut queued: Vec<usize> = Vec::new();
-    for event in events {
+    for (index, (_, event)) in events.iter().enumerate() {
         match event {
             Event::TurnStarted(e) if e.agent_id == agent_id => {
                 turn += 1;
-                if e.nudge {
-                    continue;
-                }
-                for i in queued.drain(..) {
-                    if let Some(msg) = msgs.get_mut(i) {
-                        msg.turn = turn;
-                    }
-                }
             }
             Event::AgentInput(e) if e.agent_id == agent_id => {
-                queued.push(msgs.len());
+                let tagged = match consumers[index] {
+                    Some(Consumer::Turn(at)) => turns_at[at],
+                    Some(Consumer::Injected) => turn,
+                    _ => started + 1,
+                };
                 msgs.push(Msg {
-                    turn,
+                    turn: tagged,
                     kind: Kind::Input,
                     body: format!("[input]\n{}", e.text),
                     tool: None,
@@ -556,11 +558,6 @@ fn collect(events: &[Event], agent_id: &str, output: CarryOutput) -> Vec<Msg> {
                 }
             }
             _ => {}
-        }
-    }
-    for i in queued {
-        if let Some(msg) = msgs.get_mut(i) {
-            msg.turn = turn + 1;
         }
     }
     for (idx, call) in outputs {
@@ -917,5 +914,72 @@ impl Fitter {
             tokens: total,
             elision: self.elision,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::{AgentInput, AgentSteered, Delivery, TurnStarted};
+
+    fn input(text: &str) -> Event {
+        Event::AgentInput(AgentInput {
+            agent_id: "a1".to_owned(),
+            text: text.to_owned(),
+            ..AgentInput::default()
+        })
+    }
+
+    fn listing(inputs: &[u64]) -> Event {
+        Event::TurnStarted(TurnStarted {
+            agent_id: "a1".to_owned(),
+            nudge: false,
+            inputs: Some(inputs.to_vec()),
+        })
+    }
+
+    /// The turn tag of each input message, by text.
+    fn input_turns(events: &[(u64, Event)]) -> Vec<(String, usize)> {
+        collect(events, "a1", CarryOutput::None)
+            .into_iter()
+            .filter(|m| m.kind == Kind::Input)
+            .map(|m| (m.body.trim_start_matches("[input]\n").to_owned(), m.turn))
+            .collect()
+    }
+
+    #[test]
+    fn an_injected_steer_is_tagged_with_the_turn_it_joined() {
+        // A fork-prefix snapshot's shape: input(2) turn[2](3)
+        // steered-injected(4) input(5) input(7) turn[7](8).
+        let with_steer = vec![
+            (2, input("one")),
+            (3, listing(&[2])),
+            (
+                4,
+                Event::AgentSteered(AgentSteered {
+                    agent_id: "a1".to_owned(),
+                    delivery: Delivery::Injected,
+                    text: "join in".to_owned(),
+                }),
+            ),
+            (5, input("join in")),
+            (7, input("two")),
+            (8, listing(&[7])),
+        ];
+        assert_eq!(
+            input_turns(&with_steer),
+            vec![
+                ("one".to_owned(), 1),
+                ("join in".to_owned(), 1),
+                ("two".to_owned(), 2),
+            ]
+        );
+        // Without its accept record the same input reads as never
+        // consumed and forms a trailing turn of its own.
+        let without: Vec<(u64, Event)> = with_steer
+            .into_iter()
+            .filter(|(_, e)| !matches!(e, Event::AgentSteered(_)))
+            .collect();
+        assert_eq!(input_turns(&without)[1], ("join in".to_owned(), 3));
     }
 }

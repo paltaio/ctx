@@ -620,6 +620,23 @@ async fn a_reserved_tool_name_fails_crate_registration() {
 }
 
 #[tokio::test]
+async fn an_empty_prompt_fails_crate_creation_before_anything_is_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    let ctx = build_ctx(dir.path(), &driver).await;
+    let created = ctx.create_session(spec("")).await;
+    assert!(
+        matches!(created, Err(CtxError::Session(SessionError::EmptyPrompt))),
+        "an empty prompt is refused"
+    );
+    assert!(ctx.store().list_sessions().unwrap().sessions.is_empty());
+    assert!(
+        !dir.path().join("profiles").exists(),
+        "no profile directory was created"
+    );
+}
+
+#[tokio::test]
 async fn kill_drops_crate_registered_tool_handlers() {
     let dir = tempfile::tempdir().unwrap();
     let driver = Arc::new(FakeDriver::new());

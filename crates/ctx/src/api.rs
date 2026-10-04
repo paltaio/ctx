@@ -936,6 +936,9 @@ impl Ctx {
         mut spec: SessionSpec,
         owner: Option<String>,
     ) -> Result<Session, CtxError> {
+        if spec.prompt.is_empty() {
+            return Err(SessionError::EmptyPrompt.into());
+        }
         if spec.caps.is_none() {
             spec.caps = Some(self.inner.defaults.caps.clone());
         }
@@ -1371,9 +1374,9 @@ impl Session {
         Ok(())
     }
 
-    /// Like [`Session::send`], with a model override: the root agent is
-    /// rebound to `model` - and to `effort` when given - at its next
-    /// turn boundary, so the queued message runs on the new binding.
+    /// Like [`Session::send`], with a model override: the queued message
+    /// runs on `model` - and on `effort` when given - applied when the
+    /// turn draining it starts.
     ///
     /// # Errors
     ///
@@ -1392,19 +1395,19 @@ impl Session {
         Ok(())
     }
 
-    /// Like [`Session::send`], with an engine rebind: the root agent
-    /// switches to `engine` at its next turn boundary, running `model`
-    /// when given, its current model when the effective engine (a
-    /// pending rebind's target, else the actual one) is unchanged, else
-    /// the engine's default model, so the queued message runs on it.
-    /// The switch resets the engine-opaque effort unless `effort`
-    /// supplies one.
+    /// Like [`Session::send`], with an engine override: the queued
+    /// message runs on `engine`, applied when the turn draining it
+    /// starts, with `model` when given. Without one, naming the engine
+    /// of the root's tail binding keeps that binding's model, naming the
+    /// engine the root runs now keeps its current model, and any other
+    /// engine runs its default model. A switch resets the engine-opaque
+    /// effort unless `effort` supplies one.
     ///
     /// # Errors
     ///
     /// Returns an error for a killed session or one without a live task
     /// in this process, an engine that is not registered or has no
-    /// profile named at creation, or a rebind that resolves no model.
+    /// profile named at creation, or an engine that resolves no model.
     pub async fn send_with_engine(
         &self,
         text: &str,

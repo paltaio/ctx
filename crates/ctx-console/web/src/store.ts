@@ -322,6 +322,9 @@ export interface Timeline {
   lineage?: LineageInfo;
   // forks taken from this session, in event order
   forks: ForkMark[];
+  // each agent's latest agent.steered since its last agent.input: the
+  // accept record the next input pairs with
+  steers: Record<string, { text: string; injected: boolean }>;
 }
 
 export function emptyTimeline(sid: string): Timeline {
@@ -342,6 +345,7 @@ export function emptyTimeline(sid: string): Timeline {
     totals: { input: 0, output: 0, cost: 0 },
     liveTurns: {},
     forks: [],
+    steers: {},
   };
 }
 
@@ -449,12 +453,20 @@ function parseQuestions(v: unknown): QuestionSpec[] {
   return out;
 }
 
-// A consuming turn takes every input still pending for its agent. `t.items`
-// is the caller's fresh copy, so it is updated in place.
-function consumePendingInputs(t: Timeline, agentId: string): void {
+// A turn with `inputs` takes the pending inputs whose seqs it lists; a turn
+// without it takes every input still pending for its agent. An injected
+// steer's input enters consumed, but a turn listing its seq still claims
+// it. `t.items` is the caller's fresh copy, so it is updated in place.
+function consumePendingInputs(t: Timeline, agentId: string, listed?: number[]): void {
+  const seqs = listed === undefined ? undefined : new Set(listed);
   for (let i = 0; i < t.items.length; i++) {
     const it = t.items[i];
-    if (it && it.kind === "input" && it.agentId === agentId && it.pending) {
+    if (
+      it &&
+      it.kind === "input" &&
+      it.agentId === agentId &&
+      (seqs === undefined ? it.pending : seqs.has(it.seq))
+    ) {
       t.items[i] = { ...it, pending: false };
     }
   }
@@ -467,6 +479,13 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
   const d = ev.data ?? {};
   const agentId = str(d.agent_id);
   const depth = t.agents[agentId]?.depth ?? 0;
+
+  if (ev.type === "agent.steered") {
+    t.steers = {
+      ...t.steers,
+      [agentId]: { text: str(d.text), injected: d.delivery === "injected" },
+    };
+  }
 
   switch (ev.type) {
     case "session.state": {
@@ -786,17 +805,32 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
       break;
     }
     case "agent.input": {
-      // Inputs enqueue; the agent's next turn.started without `nudge` marks
-      // them consumed.
-      // Native nodes never emit turn.started - their inputs arrive already
+      // Inputs enqueue; the turn.started that lists an input's seq, or the
+      // agent's next one carrying neither `inputs` nor `nudge`, marks it
       // consumed.
-      const pending = t.agents[agentId]?.source !== "native";
-      t.items.push({ kind: "input", seq: ev.seq, agentId, depth, text: str(d.text), pending });
+      // Native nodes never emit turn.started - their inputs arrive already
+      // consumed, as does an input injected into the running turn: the one
+      // paired with the agent's preceding injected agent.steered.
+      const text = str(d.text);
+      const steer = t.steers[agentId];
+      if (steer !== undefined) {
+        const rest = { ...t.steers };
+        delete rest[agentId];
+        t.steers = rest;
+      }
+      const injected = steer !== undefined && steer.injected && steer.text === text;
+      const pending = t.agents[agentId]?.source !== "native" && !injected;
+      t.items.push({ kind: "input", seq: ev.seq, agentId, depth, text, pending });
       break;
     }
     case "turn.started": {
       // a nudge turn consumes no input
-      if (d.nudge !== true) consumePendingInputs(t, agentId);
+      if (d.nudge !== true) {
+        const listed = Array.isArray(d.inputs)
+          ? d.inputs.filter((x): x is number => typeof x === "number")
+          : undefined;
+        consumePendingInputs(t, agentId, listed);
+      }
       // a new turn begins: restart the live readout for this agent
       t.liveTurns = { ...t.liveTurns, [agentId]: { input: 0, outputChars: 0, running: true } };
       break;
