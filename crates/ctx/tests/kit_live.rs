@@ -229,8 +229,8 @@ async fn with_rig(
 /// config, the per-server allowlist admits the call under `dontAsk`,
 /// the engine's MCP client reaches the auth-gated endpoint through the
 /// loopback proxy, and the stream carries the deferred-tool two-step -
-/// a `ToolSearch` select, then the real `mcp__<server>__<tool>` call
-/// with an ok `tool_result`.
+/// a `ToolSearch` select, then the real `mcp__<server>__<tool>` call,
+/// labeled with a display name, with an ok `tool_result`.
 #[tokio::test]
 #[ignore = "requires the local docker daemon, claude credentials, CTX_LIVE_MCP_URL, and CTX_LIVE_MCP_AUTH"]
 async fn a_claude_kit_turn_calls_the_kit_mcp_tool_through_the_proxy() {
@@ -263,6 +263,13 @@ async fn a_claude_kit_turn_calls_the_kit_mcp_tool_through_the_proxy() {
             .iter()
             .find(|t| t.tool.starts_with(&format!("mcp__{SERVER}__")))
             .unwrap_or_else(|| panic!("no mcp__{SERVER}__* tool_use in the stream: {starts:#?}"));
+        // The label's text depends on the server's tool metadata, so only
+        // its presence is fixed.
+        let display_name = call
+            .display_name
+            .as_deref()
+            .unwrap_or_else(|| panic!("the MCP tool.started carries a display name: {call:#?}"));
+        eprintln!("claude MCP display name: {display_name:?}");
         let finish =
             finish_of(&events, &call.call_id).expect("the MCP call closes with a tool.finished");
         assert!(
