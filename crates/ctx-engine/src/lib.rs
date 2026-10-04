@@ -29,7 +29,7 @@ use ctx_sandbox::{
 use ctx_wire::egress::EgressPolicy;
 use ctx_wire::kits::ResolvedKit;
 use ctx_wire::profiles::ProfileKind;
-use ctx_wire::wire::{Event, Log, QuestionSpec, TaskUpdate, error_chain};
+use ctx_wire::wire::{CarryDelivery, Event, Log, QuestionSpec, TaskUpdate, error_chain};
 
 pub use ctx_sandbox::{ExecSpec, Sandbox};
 
@@ -391,7 +391,9 @@ pub struct TurnSpec {
     /// build; adapters with per-agent turn files derive their names
     /// from it.
     pub agent: String,
-    /// The prompt or follow-up going in.
+    /// The prompt or follow-up going in: on a turn owing a carry, the
+    /// session-composed carry text, the batch separator, and the send
+    /// text.
     pub prompt: String,
     pub model: String,
     /// The engine's reasoning-effort knob, where it has one.
@@ -428,17 +430,28 @@ pub struct TurnSpec {
     /// driven control surface run watched turns under it, so escalation
     /// steps and the kill backstop reach the turn mid-flight.
     pub watched: bool,
-    /// Whether the prompt opens with an engine-switch carry replay,
-    /// composed by the session layer at turn build. An engine whose
-    /// carry delivery is locked to one prompt channel branches on it;
-    /// the others ignore it and their turns are unchanged.
-    pub carry: bool,
+    /// The engine-switch carry this turn owes, already composed into
+    /// `prompt`; `None` when it owes none. A parser that reports the
+    /// carry's delivery itself ([`TurnParser::reports_carry`]) reads it;
+    /// an engine whose carry delivery is locked to one prompt channel
+    /// branches on its presence.
+    pub carry: Option<TurnCarry>,
     /// The engine-reported session-cumulative totals at the end of the
     /// previous settled turn of `engine_session`, as the adapter
     /// returned them in [`TurnOutcome::reported_totals`]. `None` on a
     /// fresh conversation, for engines that report per-turn usage, and
     /// when no baseline is stored for this exact session id.
     pub usage_baseline: Option<TurnUsage>,
+}
+
+/// The two halves of a carrying turn's prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnCarry {
+    /// The rendered carry, markers and preamble included; the prompt's
+    /// prefix.
+    pub text: String,
+    /// The send text alone; the prompt's suffix after the separator.
+    pub send: String,
 }
 
 /// A verified native-transcript prefix, staged for
@@ -775,6 +788,20 @@ pub trait TurnParser: Send {
     /// then shuts the process down, closing its stdin first.
     fn turn_over(&self) -> bool {
         false
+    }
+
+    /// Whether this parser reports the delivery of the turn's carry
+    /// ([`TurnSpec::carry`]) itself. When false, the caller records
+    /// prompt delivery as soon as the engine process has spawned.
+    fn reports_carry(&self) -> bool {
+        false
+    }
+
+    /// The channel that delivered the turn's carry, once the engine
+    /// accepted it; polled after every fed line and reported once. A
+    /// turn whose parser never reports delivered no carry.
+    fn take_carry_delivery(&mut self) -> Option<CarryDelivery> {
+        None
     }
 
     /// Ends the turn at stream EOF and returns the collected metadata.

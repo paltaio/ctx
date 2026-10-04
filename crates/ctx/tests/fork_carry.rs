@@ -17,8 +17,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ctx::carry::CarryFraming;
 use ctx::config::Config;
 use ctx::engine::{Engine, SteerAdvert, SteerClass};
+use ctx::fork::{FORK_PREFIX_FILE, read_prefix_snapshot};
 use ctx::sandbox::SandboxDriver;
 use ctx::store::{ForkAnchor, FsStore, Store};
 use ctx::wire::{
@@ -38,7 +40,7 @@ mod common_events;
 mod common_fake;
 
 use common_driver::FakeDriver;
-use common_events::completions;
+use common_events::{assert_carry_follows_turn_started, completions};
 use common_fake::{
     ALPHA_WINDOW, BETA_WINDOW, CountingStore, EXIT_OK, ScriptEngine, final_line, lines,
     session_line, sleep_line, text_line, two_engine_spec, wait_state, wait_until,
@@ -147,20 +149,6 @@ fn inputs(events: &[Event]) -> Vec<String> {
         .collect()
 }
 
-/// Every `agent.carry` must be the event immediately before its turn's
-/// `turn.started`.
-fn assert_carry_precedes_turn_started(events: &[Event]) {
-    for (i, event) in events.iter().enumerate() {
-        if matches!(event, Event::AgentCarry(_)) {
-            assert!(
-                matches!(events.get(i + 1), Some(Event::TurnStarted(_))),
-                "agent.carry must immediately precede turn.started, got {:?}",
-                events.get(i + 1)
-            );
-        }
-    }
-}
-
 #[tokio::test]
 async fn a_carry_forks_first_turn_replays_the_snapshot() {
     let alpha = ScriptEngine::configured_windowed(
@@ -169,6 +157,9 @@ async fn a_carry_forks_first_turn_replays_the_snapshot() {
         &[
             lines(&[
                 session_line("alpha-p1"),
+                r#"{"emit":{"type":"tool.started","data":{"agent_id":"x","call_id":"c1","tool":"bash","args":{"command":"cargo test"}}}}"#.to_owned(),
+                r#"{"emit":{"type":"tool.output","data":{"call_id":"c1","chunk":"test result: FAILED"}}}"#.to_owned(),
+                r#"{"emit":{"type":"tool.finished","data":{"call_id":"c1","ok":false,"result":{"exit_code":101}}}}"#.to_owned(),
                 text_line("parent groundwork"),
                 final_line("phase one"),
                 EXIT_OK.to_owned(),
@@ -203,7 +194,25 @@ async fn a_carry_forks_first_turn_replays_the_snapshot() {
     assert_eq!(carried[0].agent_id, "a1");
     assert_eq!(carried[0].engine, "alpha");
     assert!(carried[0].tokens > 0 && carried[0].tokens <= carried[0].budget);
-    assert_carry_precedes_turn_started(&events);
+    assert_eq!(carried[0].framing, Some(CarryFraming::Replay));
+    assert_eq!(carried[0].after, Some(0));
+    assert!(
+        carried[0].fork_prefix,
+        "the replay opened with the snapshot"
+    );
+    assert_carry_follows_turn_started(&events);
+    // The snapshot keeps the parent's command output beside the call.
+    let snapshot = read_prefix_snapshot(
+        &r.state_dir
+            .join("sessions")
+            .join(&sid)
+            .join(FORK_PREFIX_FILE),
+    )
+    .unwrap();
+    assert!(
+        snapshot.iter().any(|f| f.r#type == "tool.output"),
+        "got {snapshot:#?}"
+    );
     // The replay is recorded on no event: the fork's inputs stay its
     // own sends alone.
     assert_eq!(inputs(&events), vec!["what did we do"]);
@@ -265,6 +274,14 @@ async fn a_corrupt_snapshot_degrades_to_own_history_with_a_warn_event() {
         a[1].prompt.ends_with("what did we do"),
         "got {}",
         a[1].prompt
+    );
+
+    let carried = carries(&events);
+    assert_eq!(carried.len(), 1);
+    assert_eq!(carried[0].framing, Some(CarryFraming::Replay));
+    assert!(
+        !carried[0].fork_prefix,
+        "an unreadable snapshot replays without the flag"
     );
 
     // The degrade is announced on the fork's log at warn level.
@@ -389,7 +406,7 @@ async fn a_lost_session_restart_on_a_fork_replays_snapshot_plus_own_history() {
     assert_eq!(carried.len(), 2);
     assert_eq!(carried[0].engine, "alpha");
     assert_eq!(carried[1].engine, "alpha");
-    assert_carry_precedes_turn_started(&events);
+    assert_carry_follows_turn_started(&events);
 }
 
 #[tokio::test]
@@ -439,7 +456,7 @@ async fn a_first_engine_switch_on_a_fork_replays_snapshot_plus_own_history() {
     let carried = carries(&events);
     assert_eq!(carried.len(), 2, "the first fork turn and the switch");
     assert_eq!(carried[1].engine, "beta");
-    assert_carry_precedes_turn_started(&events);
+    assert_carry_follows_turn_started(&events);
 }
 
 #[tokio::test]
@@ -811,5 +828,5 @@ async fn a_stray_snapshot_on_a_non_fork_session_changes_nothing() {
     assert_eq!(carried[0].window, BETA_WINDOW);
     assert_eq!(carried[0].budget, BETA_WINDOW / 4);
     assert!(!carried[0].fallback);
-    assert_carry_precedes_turn_started(&events);
+    assert_carry_follows_turn_started(&events);
 }

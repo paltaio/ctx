@@ -125,10 +125,12 @@ pub struct AgentMeta {
     /// resumable session.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub engine_sessions: BTreeMap<String, String>,
-    /// The event-log seq at which each engine's last turn for this
-    /// agent ended, keyed by engine id; a switch carry bridges the
-    /// events past the target engine's mark. Restored on adoption so a
-    /// switch-back after a daemon restart still bridges correctly.
+    /// The event-log seq through which each engine's native session
+    /// holds this agent's history - a delivered carry's range end or a
+    /// crediting turn end, whichever is later - keyed by engine id; a
+    /// switch carry bridges the events past the target engine's mark.
+    /// Restored on adoption so a switch-back after a daemon restart
+    /// still bridges correctly.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub engine_marks: BTreeMap<String, u64>,
     /// An accepted engine rebind still waiting for the agent's next

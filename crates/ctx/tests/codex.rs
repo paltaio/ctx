@@ -18,12 +18,12 @@ use ctx::engine::codex::{
 };
 use ctx::engine::{
     AccountInfo, AuthStatus, Engine, EngineError, ExecSpec, LoginCtx, LoginInputs, LoginSink,
-    NativeEnd, NativeOp, ProfileAuth, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
+    NativeEnd, NativeOp, ProfileAuth, TurnCarry, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
 };
 use ctx::kits::{KitManifest, McpServer, McpTransport, ResolvedKit};
 use ctx::profiles::ProfileKind;
 use ctx::sandbox::SandboxDriver;
-use ctx::wire::{Event, TaskPhase, TaskUsage};
+use ctx::wire::{CarryDelivery, Event, TaskPhase, TaskUsage};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -2651,6 +2651,79 @@ fn started_drive() -> CodexAppServerParser {
             .is_empty()
     );
     parser
+}
+
+/// A watched first turn owing a carry, its prompt composed the way the
+/// session layer composes it.
+fn carrying_drive() -> CodexAppServerParser {
+    let carrying = TurnSpec {
+        prompt: "=== carried ===\n\ndo the thing".to_owned(),
+        watched: true,
+        carry: Some(TurnCarry {
+            text: "=== carried ===".to_owned(),
+            send: "do the thing".to_owned(),
+        }),
+        ..spec(None)
+    };
+    let mut parser = CodexAppServerParser::new(&carrying);
+    assert!(parser.reports_carry());
+    parser.feed_line(r#"{"id":1,"result":{"userAgent":"codex"}}"#);
+    parser.feed_line(r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#);
+    assert_eq!(
+        parser.take_carry_delivery(),
+        None,
+        "an open thread has not accepted the input"
+    );
+    let frames = parser.take_stdin();
+    let start: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(
+        start["params"]["input"][0]["text"], "=== carried ===\n\ndo the thing",
+        "the carry rides the composed prompt"
+    );
+    parser
+}
+
+#[test]
+fn the_drive_reports_prompt_delivery_at_the_turn_start_acknowledgment() {
+    let mut parser = carrying_drive();
+    parser.feed_line(r#"{"id":3,"result":{"turn":{"id":"tu-1","status":"inProgress"}}}"#);
+    assert_eq!(parser.take_carry_delivery(), Some(CarryDelivery::Prompt));
+    parser.feed_line(
+        r#"{"method":"turn/started","params":{"turn":{"id":"tu-1","status":"inProgress"}}}"#,
+    );
+    assert_eq!(parser.take_carry_delivery(), None, "reported once");
+}
+
+#[test]
+fn a_turn_started_ahead_of_the_acknowledgment_reports_the_delivery() {
+    let mut parser = carrying_drive();
+    // A child thread's turn says nothing about the watched input.
+    parser.feed_line(
+        r#"{"method":"turn/started","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"inProgress"}}}"#,
+    );
+    assert_eq!(parser.take_carry_delivery(), None);
+    parser.feed_line(
+        r#"{"method":"turn/started","params":{"turn":{"id":"tu-1","status":"inProgress"}}}"#,
+    );
+    assert_eq!(parser.take_carry_delivery(), Some(CarryDelivery::Prompt));
+    parser.feed_line(r#"{"id":3,"result":{"turn":{"id":"tu-1","status":"inProgress"}}}"#);
+    assert_eq!(parser.take_carry_delivery(), None, "reported once");
+}
+
+#[test]
+fn a_rejected_turn_start_reports_no_delivery() {
+    let mut parser = carrying_drive();
+    parser.feed_line(r#"{"id":3,"error":{"code":-32600,"message":"input rejected"}}"#);
+    assert!(parser.turn_over());
+    assert_eq!(parser.take_carry_delivery(), None);
+}
+
+#[test]
+fn turns_owing_no_carry_and_the_exec_parser_report_nothing() {
+    let mut parser = started_drive();
+    assert!(!parser.reports_carry());
+    assert_eq!(parser.take_carry_delivery(), None);
+    assert!(!CodexParser::default().reports_carry());
 }
 
 #[test]

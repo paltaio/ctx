@@ -39,6 +39,7 @@ use tokio::task::JoinHandle;
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_driver;
 #[path = "common/events.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_events;
 #[path = "common/fake.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]

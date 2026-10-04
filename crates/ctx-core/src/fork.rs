@@ -182,8 +182,8 @@ pub fn mechanism(anchor: &ForkAnchor, overrides: &ForkOverrides) -> ForkMechanis
 
 /// Filters a parent log through the resolved boundary to the frames
 /// the carry renderer consumes for the root agent: its inputs, its
-/// final texts, its tool starts with their finishes, and its turn
-/// starts. Inputs the boundary turn left unconsumed - accepted after
+/// final texts, its tool starts with their output and finishes, and its
+/// turn starts. Inputs the boundary turn left unconsumed - accepted after
 /// the last consuming (non-nudge) turn start and not injected into the
 /// running turn - are resolved out here, where the `agent.steered`
 /// records are in view:
@@ -229,6 +229,7 @@ pub fn prefix_frames(frames: &[EventFrame], boundary: u64) -> Vec<EventFrame> {
                 }
                 e.agent_id == root
             }
+            Event::ToolOutput(e) => calls.contains(e.call_id.as_str()),
             Event::ToolFinished(e) => calls.contains(e.call_id.as_str()),
             _ => false,
         };
@@ -504,7 +505,7 @@ mod tests {
 
     use ctx_wire::wire::{
         AgentInput, AgentModel, AgentStarted, AgentSteered, AgentText, SessionCreate, SessionState,
-        ToolFinished, ToolStarted, TurnStarted, Usage,
+        ToolFinished, ToolOutput, ToolStarted, TurnStarted, Usage,
     };
 
     use super::*;
@@ -834,6 +835,40 @@ mod tests {
         ]);
         let kept: Vec<u64> = prefix_frames(&log, 10).iter().map(|f| f.seq).collect();
         assert_eq!(kept, vec![2, 3, 5, 8, 9]);
+    }
+
+    #[test]
+    fn the_prefix_filter_keeps_the_output_of_the_calls_it_keeps() {
+        let tool_started = |agent: &str, call: &str| {
+            Event::ToolStarted(ToolStarted {
+                agent_id: agent.to_owned(),
+                call_id: call.to_owned(),
+                tool: "bash".to_owned(),
+                args: json!({"command": "cargo test"}),
+            })
+        };
+        let tool_output = |call: &str| {
+            Event::ToolOutput(ToolOutput {
+                call_id: call.to_owned(),
+                chunk: "test result: FAILED\n".to_owned(),
+            })
+        };
+        // 1 started, 2 input, 3 turn, 4 root tool start, 5 child tool
+        // start, 6 root output, 7 child output, 8 usage, 9 root output
+        // past the boundary.
+        let log = frames(&[
+            started(),
+            input("go"),
+            turn(),
+            tool_started("a1", "c1"),
+            tool_started("a2", "c2"),
+            tool_output("c1"),
+            tool_output("c2"),
+            usage(),
+            tool_output("c1"),
+        ]);
+        let kept: Vec<u64> = prefix_frames(&log, 8).iter().map(|f| f.seq).collect();
+        assert_eq!(kept, vec![2, 3, 4, 6]);
     }
 
     #[test]

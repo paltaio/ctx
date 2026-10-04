@@ -47,8 +47,8 @@ use ctx_sandbox::{ExecHandle, SandboxError, SandboxId, hostwrite};
 use ctx_wire::kits::{McpServer, McpTransport, ResolvedKit};
 use ctx_wire::profiles::ProfileKind;
 use ctx_wire::wire::{
-    AgentModelDiverged, AgentReasoning, AgentText, Event, Log, TaskPhase, TaskUpdate, TaskUsage,
-    ToolFinished, ToolOutput, ToolStarted, error_chain,
+    AgentModelDiverged, AgentReasoning, AgentText, CarryDelivery, Event, Log, TaskPhase,
+    TaskUpdate, TaskUsage, ToolFinished, ToolOutput, ToolStarted, error_chain,
 };
 
 pub const ENGINE_ID: &str = "codex";
@@ -2288,6 +2288,15 @@ pub struct CodexAppServerParser {
     children: HashMap<String, ChildThread>,
     /// Native-node lifecycle ops harvested and not yet taken.
     native_ops: Vec<NativeOp>,
+    /// Whether the turn owes a carry, which rides the `turn/start`
+    /// input.
+    reports_carry: bool,
+    /// The owed carry awaits the engine's acceptance of the turn input:
+    /// the `turn/start` acknowledgment or the watched thread's
+    /// `turn/started`, whichever lands first.
+    carry_pending: bool,
+    /// The accepted carry's delivery, until taken.
+    carry_delivery: Option<CarryDelivery>,
 }
 
 /// One observed collaboration child thread.
@@ -2321,6 +2330,17 @@ impl CodexAppServerParser {
             over: false,
             children: HashMap::new(),
             native_ops: Vec::new(),
+            reports_carry: t.carry.is_some(),
+            carry_pending: t.carry.is_some(),
+            carry_delivery: None,
+        }
+    }
+
+    /// The engine accepted the turn input: an owed carry, which rides
+    /// that input, is delivered.
+    fn input_accepted(&mut self) {
+        if std::mem::take(&mut self.carry_pending) {
+            self.carry_delivery = Some(CarryDelivery::Prompt);
         }
     }
 
@@ -2399,6 +2419,7 @@ impl CodexAppServerParser {
                 Vec::new()
             }
             TURN_REQ_ID => {
+                self.input_accepted();
                 if let Some(turn) = result
                     .and_then(|r| r.get("turn"))
                     .and_then(|t| t.get("id"))
@@ -2447,6 +2468,7 @@ impl CodexAppServerParser {
                 Vec::new()
             }
             "turn/started" => {
+                self.input_accepted();
                 if let Some(turn) = params
                     .and_then(|p| p.get("turn"))
                     .and_then(|t| t.get("id"))
@@ -3256,6 +3278,14 @@ impl TurnParser for CodexAppServerParser {
 
     fn turn_over(&self) -> bool {
         self.over
+    }
+
+    fn reports_carry(&self) -> bool {
+        self.reports_carry
+    }
+
+    fn take_carry_delivery(&mut self) -> Option<CarryDelivery> {
+        self.carry_delivery.take()
     }
 
     fn finish(self: Box<Self>) -> TurnOutcome {

@@ -2,26 +2,33 @@
 //! switched engine gets the inherited history as a prompt prefix - a
 //! bridge over the interim events when the target's stored native
 //! session resumes, a full replay when it starts fresh (the lost-session
-//! retry included) - the `agent.carry` record rides immediately before
-//! that turn's `turn.started`, the budget chain keys off the adapter's
+//! retry included) - the `agent.carry` record lands at delivery, after
+//! that turn's `turn.started` and before its content, carrying the
+//! framing, the log range it rendered, and the delivery channel; the
+//! budget chain keys off the adapter's
 //! usable-window answer and clamps under its input-channel cap, and the
 //! machinery is completely inert off the switch path. The degradation
 //! tiers and the structural floor are reachable through this real
 //! delivery path, adoption restores the per-engine marks a switch-back
-//! bridge slices from, and a spawn-failure retry re-renders the same
-//! bridge because the turn that never ran stamps no mark.
+//! bridge slices from, and a turn that never delivered its carry - a
+//! spawn failure, a cancel during provisioning, a codex `turn/start`
+//! rejection - records nothing and stamps no mark, so the retry
+//! re-renders from the same lower bound, while a delivered carry moves
+//! the mark at once and is never carried again. The engine session a
+//! replay's turn opens reaches the projection only with that mark.
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
 use std::collections::BTreeMap;
 
+use ctx::carry::CarryFraming;
 use ctx::engine::{SteerAdvert, SteerClass};
 use ctx::harness::HarnessConfig;
 use ctx::session::ManagerConfig;
 use ctx::store::{AgentMeta, SessionMeta, Store};
 use ctx::wire::{
-    AgentCarry, AgentInput, AgentText, CarryElision, Delivery, Event, Policies, SessionState,
-    TurnStarted,
+    AgentCarry, AgentInput, AgentText, CarryDelivery, CarryElision, Delivery, Event, EventFrame,
+    Log, Policies, SessionState, TurnStarted,
 };
 
 #[path = "common/events.rs"]
@@ -29,7 +36,7 @@ mod common_events;
 #[path = "common/fake.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
-use common_events::completions;
+use common_events::{assert_carry_follows_turn_started, completions};
 use common_fake::{
     ALPHA_WINDOW, BETA_WINDOW, EXIT_OK, Rig, ScriptEngine, counting_two_engine_rig, decode,
     final_line, lines, session_line, sleep_line, text_line, two_engine_rig, two_engine_spec,
@@ -114,18 +121,36 @@ fn inputs(events: &[Event]) -> Vec<String> {
         .collect()
 }
 
-/// Every `agent.carry` must be the event immediately before its turn's
-/// `turn.started`.
-fn assert_carry_precedes_turn_started(events: &[Event]) {
-    for (i, event) in events.iter().enumerate() {
-        if matches!(event, Event::AgentCarry(_)) {
-            assert!(
-                matches!(events.get(i + 1), Some(Event::TurnStarted(_))),
-                "agent.carry must immediately precede turn.started, got {:?}",
-                events.get(i + 1)
-            );
-        }
-    }
+/// The seq and decoded record of each `agent.carry` frame.
+fn carry_frames(frames: &[EventFrame]) -> Vec<(u64, AgentCarry)> {
+    decode(frames)
+        .into_iter()
+        .zip(frames)
+        .filter_map(|(event, frame)| match event {
+            Event::AgentCarry(c) => Some((frame.seq, c)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The seqs of every `turn.started` frame.
+fn turn_seqs(frames: &[EventFrame]) -> Vec<u64> {
+    decode(frames)
+        .into_iter()
+        .zip(frames)
+        .filter_map(|(event, frame)| matches!(event, Event::TurnStarted(_)).then_some(frame.seq))
+        .collect()
+}
+
+/// The seq of the `agent.input` frame with the given text.
+fn input_seq(frames: &[EventFrame], text: &str) -> u64 {
+    decode(frames)
+        .into_iter()
+        .zip(frames)
+        .find_map(|(event, frame)| {
+            matches!(event, Event::AgentInput(ref i) if i.text == text).then_some(frame.seq)
+        })
+        .unwrap()
 }
 
 const BRIDGE_BEGIN: &str = "=== begin interim context ===";
@@ -255,8 +280,31 @@ async fn a_switch_back_bridges_the_interim_events_onto_the_stored_session() {
             CarryElision::default(),
             "the record fires with an empty elision when everything fit"
         );
+        assert_eq!(carry.delivery, Some(CarryDelivery::Prompt));
+        assert!(!carry.fork_prefix);
     }
-    assert_carry_precedes_turn_started(&events);
+    assert_carry_follows_turn_started(&events);
+
+    // The replay covers the whole log up to the read; the bridge covers
+    // the slice past alpha's mark, which sits before the switch. Each
+    // range ends at a frame read before its turn started, past the
+    // send its turn drains.
+    let frames = rig.store.events_after(&sid, 0).unwrap();
+    let recorded = carry_frames(&frames);
+    let turns = turn_seqs(&frames);
+    let (replay, bridge) = (&carried[0], &carried[1]);
+    assert_eq!(replay.framing, Some(CarryFraming::Replay));
+    assert_eq!(replay.after, Some(0));
+    let through = replay.through.unwrap();
+    assert!(through >= input_seq(&frames, "over to beta") && through < turns[1]);
+    assert!(recorded[0].0 > turns[1] && recorded[0].0 < turns[2]);
+    assert_eq!(bridge.framing, Some(CarryFraming::Bridge));
+    let after = bridge.after.unwrap();
+    assert!(after > input_seq(&frames, "start the task"));
+    assert!(after < input_seq(&frames, "over to beta"));
+    let through = bridge.through.unwrap();
+    assert!(through >= input_seq(&frames, "back to alpha") && through < turns[2]);
+    assert!(recorded[1].0 > turns[2] && recorded[1].0 < turns[3]);
 
     // The replay is recorded on no event: agent.input stays the sends'
     // texts alone.
@@ -530,7 +578,7 @@ async fn a_first_switch_to_a_new_engine_starts_fresh_with_a_full_replay() {
     assert_eq!(carried[0].budget, 32_000);
     assert!(carried[0].tokens > 0 && carried[0].tokens <= carried[0].budget);
     assert_eq!(carried[0].elision, CarryElision::default());
-    assert_carry_precedes_turn_started(&events);
+    assert_carry_follows_turn_started(&events);
 }
 
 #[tokio::test]
@@ -694,7 +742,7 @@ async fn a_lost_stored_session_at_switch_back_retries_with_a_full_replay() {
     assert_eq!(carried[0].engine, "beta");
     assert_eq!(carried[1].engine, "alpha");
     assert_eq!(carried[2].engine, "alpha");
-    assert_carry_precedes_turn_started(&events);
+    assert_carry_follows_turn_started(&events);
 
     let meta = rig.store.read_meta(&sid).unwrap();
     assert_eq!(
@@ -958,7 +1006,7 @@ async fn a_pathological_carry_budget_delivers_the_structural_floor() {
         "protected messages survive as marked remnants: {replay}"
     );
     assert!(rest.ends_with("go"), "the send's text still delivers");
-    assert_carry_precedes_turn_started(&events);
+    assert_carry_follows_turn_started(&events);
 }
 
 #[tokio::test]
@@ -1212,6 +1260,10 @@ async fn an_adopted_agent_starts_dirty_so_a_due_bridge_still_delivers() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one choreography drives the switch, the failed attempt, and its retry"
+)]
 async fn a_spawn_failure_retry_re_renders_the_same_bridge_slice() {
     let alpha = ScriptEngine::configured_windowed(
         "alpha",
@@ -1263,6 +1315,7 @@ async fn a_spawn_failure_retry_re_renders_the_same_bridge_slice() {
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+    let alpha_mark = rig.store.read_meta(&sid).unwrap().agents["a1"].engine_marks["alpha"];
 
     rig.runner.fail_next_spawn();
     rig.manager
@@ -1308,12 +1361,493 @@ async fn a_spawn_failure_retry_re_renders_the_same_bridge_slice() {
         rest.ends_with("Continue the task from where it stopped."),
         "the continuation nudge follows the bridge: {rest}"
     );
+    // The attempt that never ran delivered nothing and records nothing;
+    // the retry's bridge starts at the same mark and reads through the
+    // failed turn's consumed send.
     let carried = carries(&events);
     assert_eq!(
         carried.len(),
-        3,
-        "one record per delivery: beta's replay, the failed bridge, the retry's bridge"
+        2,
+        "one record per delivery: beta's replay and the retry's bridge"
     );
     assert_eq!(carried[1].engine, "alpha");
-    assert_eq!(carried[2].engine, "alpha");
+    assert_eq!(carried[1].framing, Some(CarryFraming::Bridge));
+    assert_eq!(carried[1].after, Some(alpha_mark));
+    let frames = rig.store.events_after(&sid, 0).unwrap();
+    let turns = turn_seqs(&frames);
+    assert_eq!(turns.len(), 4);
+    assert!(carried[1].through.unwrap() > turns[2]);
+    assert!(carry_frames(&frames)[1].0 > turns[3]);
+    assert_carry_follows_turn_started(&events);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one choreography drives the switch, the cancelled attempt, and its retry"
+)]
+async fn a_cancel_during_provisioning_records_no_carry_and_the_retry_bridges_from_the_same_mark() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[
+            lines(&[
+                session_line("alpha-s1"),
+                text_line("alpha groundwork"),
+                final_line("phase one"),
+                EXIT_OK.to_owned(),
+            ]),
+            // Popped by the switch-back turn whose spawn parks; never
+            // played.
+            lines(&[EXIT_OK]),
+            lines(&[final_line("recovered"), EXIT_OK.to_owned()]),
+        ],
+    );
+    let beta = ScriptEngine::configured_windowed(
+        "beta",
+        BETA_WINDOW,
+        &[lines(&[
+            session_line("beta-s1"),
+            text_line("beta interim work"),
+            EXIT_OK.to_owned(),
+        ])],
+    );
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("kick off", "beta"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "over to beta",
+            Some("fake-2"),
+            None,
+            Some("beta"),
+            true,
+        )
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+    let alpha_mark = rig.store.read_meta(&sid).unwrap().agents["a1"].engine_marks["alpha"];
+
+    rig.runner.park_next_spawn();
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "back to alpha",
+            Some("fake-1"),
+            None,
+            Some("alpha"),
+            true,
+        )
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while rig.runner.specs().len() < 3 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the spawn never parked"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    rig.manager.interrupt(&sid, None).await.unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::TurnInterrupted(_)))
+    })
+    .await;
+    // The cancelled turn credited alpha with nothing.
+    assert_eq!(
+        rig.store.read_meta(&sid).unwrap().agents["a1"].engine_marks["alpha"],
+        alpha_mark
+    );
+
+    rig.manager
+        .send(&sid, None, "try again", None, None, None, true)
+        .await
+        .unwrap();
+    let events = wait_until(&rig.store, &sid, |events| completions(events) == 3).await;
+
+    let a = alpha.specs();
+    assert_eq!(a.len(), 3);
+    let (bridge, rest) = a[2].prompt.split_once(BRIDGE_END).unwrap();
+    assert!(bridge.contains("beta interim work"), "got {bridge}");
+    assert!(
+        bridge.contains("back to alpha"),
+        "the cancelled turn's consumed send renders in the retry's bridge: {bridge}"
+    );
+    assert!(rest.ends_with("try again"), "got {rest}");
+    let carried = carries(&events);
+    assert_eq!(
+        carried.len(),
+        2,
+        "beta's replay and the retry's bridge; the cancelled attempt records nothing"
+    );
+    assert_eq!(carried[1].engine, "alpha");
+    assert_eq!(carried[1].after, Some(alpha_mark));
+    assert_carry_follows_turn_started(&events);
+}
+
+#[tokio::test]
+async fn a_delivered_bridge_is_not_carried_again_after_its_turn_dies() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[
+            lines(&[
+                session_line("alpha-s1"),
+                text_line("alpha groundwork"),
+                final_line("phase one"),
+                EXIT_OK.to_owned(),
+            ]),
+            // The switch-back turn takes its bridge, then dies.
+            lines(&[text_line("half done"), "#exit 1".to_owned()]),
+            lines(&[final_line("recovered"), EXIT_OK.to_owned()]),
+        ],
+    );
+    let beta = ScriptEngine::configured_windowed(
+        "beta",
+        BETA_WINDOW,
+        &[lines(&[
+            session_line("beta-s1"),
+            text_line("beta interim work"),
+            EXIT_OK.to_owned(),
+        ])],
+    );
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("kick off", "beta"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "over to beta",
+            Some("fake-2"),
+            None,
+            Some("beta"),
+            true,
+        )
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "back to alpha",
+            Some("fake-1"),
+            None,
+            Some("alpha"),
+            true,
+        )
+        .await
+        .unwrap();
+    let events = wait_until(&rig.store, &sid, |events| completions(events) == 3).await;
+
+    assert!(
+        events.iter().any(|e| matches!(e, Event::EngineDied(_))),
+        "the switch-back turn died"
+    );
+    let a = alpha.specs();
+    assert_eq!(a.len(), 3);
+    assert!(a[1].prompt.contains(BRIDGE_BEGIN), "got {}", a[1].prompt);
+    // The resume nudge after the death resumes the same session with no
+    // second bridge: the dead turn credited alpha.
+    assert_eq!(a[2].engine_session.as_deref(), Some("alpha-s1"));
+    assert!(!a[2].prompt.contains(BRIDGE_BEGIN), "got {}", a[2].prompt);
+    assert!(
+        a[2].prompt
+            .ends_with("Continue the task from where it stopped."),
+        "got {}",
+        a[2].prompt
+    );
+    let carried = carries(&events);
+    assert_eq!(carried.len(), 2, "beta's replay and the one bridge");
+    assert_eq!(carried[1].framing, Some(CarryFraming::Bridge));
+}
+
+#[tokio::test]
+async fn a_delivery_moves_the_engine_mark_before_the_turn_ends() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[lines(&[
+            session_line("alpha-s1"),
+            final_line("phase one"),
+            EXIT_OK.to_owned(),
+        ])],
+    );
+    let beta = ScriptEngine::configured_windowed(
+        "beta",
+        BETA_WINDOW,
+        &[lines(&[
+            session_line("beta-s1"),
+            sleep_line(3000),
+            final_line("late"),
+            EXIT_OK.to_owned(),
+        ])],
+    );
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("kick off", "beta"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "over to beta",
+            Some("fake-2"),
+            None,
+            Some("beta"),
+            true,
+        )
+        .await
+        .unwrap();
+    let events = wait_until(&rig.store, &sid, |events| !carries(events).is_empty()).await;
+    let through = carries(&events)[0].through.unwrap();
+
+    // The projection holds the delivered range while the turn still
+    // runs, so a restart now would never re-deliver it.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mark = loop {
+        let meta = rig.store.read_meta(&sid).unwrap();
+        if let Some(mark) = meta.agents["a1"].engine_marks.get("beta") {
+            break *mark;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no beta mark");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    };
+    assert_eq!(mark, through);
+    let events = decode(&rig.store.events_after(&sid, 0).unwrap());
+    assert_eq!(
+        completions(&events),
+        1,
+        "the carrying turn is still running"
+    );
+
+    // The turn end then stamps the head past it.
+    wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+    let meta = rig.store.read_meta(&sid).unwrap();
+    assert!(meta.agents["a1"].engine_marks["beta"] > through);
+}
+
+#[tokio::test]
+async fn a_codex_replay_whose_turn_start_is_rejected_drops_its_thread_and_replays_again() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[lines(&[
+            session_line("alpha-s1"),
+            text_line("alpha history"),
+            final_line("phase one"),
+            EXIT_OK.to_owned(),
+        ])],
+    );
+    let beta = ScriptEngine::app_server_named(
+        "beta",
+        &[
+            // The thread opens, then the input is refused.
+            lines(&[
+                r#"{"id":1,"result":{"userAgent":"codex"}}"#,
+                r#"{"id":2,"result":{"thread":{"id":"th-empty"}}}"#,
+                r#"{"id":3,"error":{"code":-32600,"message":"input rejected"}}"#,
+                EXIT_OK,
+            ]),
+            lines(&[
+                r#"{"id":1,"result":{"userAgent":"codex"}}"#,
+                r#"{"id":2,"result":{"thread":{"id":"th-2"}}}"#,
+                r#"{"id":3,"result":{"turn":{"id":"tu-2","status":"inProgress"}}}"#,
+                r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg-1","text":"recovered","phase":"final_answer"}}}"#,
+                r#"{"method":"turn/completed","params":{"turn":{"id":"tu-2","status":"completed"}}}"#,
+                EXIT_OK,
+            ]),
+        ],
+    );
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("kick off", "beta"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "over to beta",
+            Some("fake-2"),
+            None,
+            Some("beta"),
+            true,
+        )
+        .await
+        .unwrap();
+    let events = wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+
+    // Both attempts start a fresh thread with the full replay: the
+    // thread the refused turn opened never received the carry, so it is
+    // dropped rather than resumed with no history.
+    let b = beta.specs();
+    assert_eq!(b.len(), 2);
+    for spec in &b {
+        assert!(spec.watched, "the codex drive runs watched turns");
+        assert_eq!(spec.engine_session, None);
+        assert!(spec.prompt.contains(REPLAY_BEGIN), "got {}", spec.prompt);
+        assert!(spec.prompt.contains("alpha history"), "got {}", spec.prompt);
+    }
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Log(Log { level, message })
+            if level == "warn" && message.contains("engine session th-empty never received"))),
+        "the dropped thread is reported: {events:#?}"
+    );
+    let carried = carries(&events);
+    assert_eq!(carried.len(), 1, "only the accepted replay is recorded");
+    assert_eq!(carried[0].engine, "beta");
+    assert_eq!(carried[0].framing, Some(CarryFraming::Replay));
+    assert_eq!(carried[0].after, Some(0));
+    assert_eq!(carried[0].delivery, Some(CarryDelivery::Prompt));
+    let frames = rig.store.events_after(&sid, 0).unwrap();
+    let turns = turn_seqs(&frames);
+    assert_eq!(turns.len(), 3);
+    assert!(
+        carried[0].through.unwrap() > turns[1],
+        "the retry reads past the refused turn's start"
+    );
+    assert_carry_follows_turn_started(&events);
+    let meta = rig.store.read_meta(&sid).unwrap();
+    assert_eq!(
+        meta.agents["a1"]
+            .engine_sessions
+            .get("beta")
+            .map(String::as_str),
+        Some("th-2")
+    );
+}
+
+#[tokio::test]
+async fn a_codex_replay_thread_reaches_the_projection_only_with_its_delivery() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[lines(&[
+            session_line("alpha-s1"),
+            final_line("phase one"),
+            EXIT_OK.to_owned(),
+        ])],
+    );
+    let beta = ScriptEngine::app_server_named(
+        "beta",
+        &[lines(&[
+            r#"{"id":1,"result":{"userAgent":"codex"}}"#,
+            r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#,
+            // The stderr marker lands on the log after the thread line
+            // is processed; the pause holds the `turn/start` ack back.
+            "#sleep 200",
+            "#stderr thread open, turn not acked",
+            "#sleep 1500",
+            r#"{"id":3,"result":{"turn":{"id":"tu-1","status":"inProgress"}}}"#,
+            "#sleep 1500",
+            r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg-1","text":"done","phase":"final_answer"}}}"#,
+            r#"{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"completed"}}}"#,
+            EXIT_OK,
+        ])],
+    );
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("kick off", "beta"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "over to beta",
+            Some("fake-2"),
+            None,
+            Some("beta"),
+            true,
+        )
+        .await
+        .unwrap();
+
+    // Between the thread response and the ack, the projection holds no
+    // beta session: a restart here must replay into a fresh thread, not
+    // resume one that never received the agent's history.
+    let events = wait_until(&rig.store, &sid, |events| {
+        events.iter().any(|e| {
+            matches!(e, Event::Log(Log { message, .. })
+                if message.contains("thread open, turn not acked"))
+        })
+    })
+    .await;
+    assert!(carries(&events).is_empty(), "the ack has not arrived");
+    let meta = rig.store.read_meta(&sid).unwrap();
+    assert_eq!(meta.agents["a1"].engine_sessions.get("beta"), None);
+    assert_eq!(meta.agents["a1"].engine_marks.get("beta"), None);
+
+    // The ack files the thread and the mark in one projection write.
+    let events = wait_until(&rig.store, &sid, |events| !carries(events).is_empty()).await;
+    let carried = carries(&events);
+    assert_eq!(carried[0].framing, Some(CarryFraming::Replay));
+    let through = carried[0].through.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let meta = loop {
+        let meta = rig.store.read_meta(&sid).unwrap();
+        if meta.agents["a1"].engine_sessions.contains_key("beta") {
+            break meta;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no beta session");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    };
+    assert_eq!(meta.agents["a1"].engine_sessions["beta"], "th-1");
+    assert_eq!(meta.agents["a1"].engine_marks.get("beta"), Some(&through));
+    let events = decode(&rig.store.events_after(&sid, 0).unwrap());
+    assert_eq!(
+        completions(&events),
+        1,
+        "the carrying turn is still running"
+    );
+    wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
 }

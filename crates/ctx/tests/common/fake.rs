@@ -391,6 +391,16 @@ impl ScriptEngine {
         })
     }
 
+    /// The codex app-server mirror under its own id, so it can sit
+    /// beside another engine in one rig.
+    pub(crate) fn app_server_named(id: &str, scripts: &[String]) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_owned(),
+            app_server: true,
+            ..Self::base(scripts)
+        })
+    }
+
     pub(crate) fn specs(&self) -> Vec<TurnSpec> {
         self.specs.lock().unwrap().clone()
     }
@@ -677,6 +687,7 @@ pub(crate) struct RecordingRunner {
     inner: LocalProcessRunner,
     specs: Mutex<Vec<ExecSpec>>,
     fail_next: AtomicBool,
+    park_next: AtomicBool,
     /// A file to snapshot at each spawn, with the snapshots taken.
     probe: Mutex<Option<PathBuf>>,
     probed: Mutex<Vec<Option<String>>>,
@@ -688,6 +699,7 @@ impl RecordingRunner {
             inner: LocalProcessRunner::with_bin_dir(bin_dir()),
             specs: Mutex::new(Vec::new()),
             fail_next: AtomicBool::new(false),
+            park_next: AtomicBool::new(false),
             probe: Mutex::new(None),
             probed: Mutex::new(Vec::new()),
         })
@@ -701,6 +713,13 @@ impl RecordingRunner {
     /// ends `NotRun`; it fires once, later spawns run normally.
     pub(crate) fn fail_next_spawn(&self) {
         self.fail_next.store(true, Ordering::SeqCst);
+    }
+
+    /// Makes the next spawn park until its turn is cancelled, standing
+    /// in for a sandbox provision that outlasts the turn; it fires once,
+    /// later spawns run normally.
+    pub(crate) fn park_next_spawn(&self) {
+        self.park_next.store(true, Ordering::SeqCst);
     }
 
     /// Snapshots the named file at each later spawn, so a test can
@@ -731,6 +750,9 @@ impl ProcessRunner for RecordingRunner {
         self.specs.lock().unwrap().push(spec.clone());
         if self.fail_next.swap(false, Ordering::SeqCst) {
             return Err(ProcessError::NoProcess);
+        }
+        if self.park_next.swap(false, Ordering::SeqCst) {
+            std::future::pending::<()>().await;
         }
         self.inner.spawn(sid, spec).await
     }

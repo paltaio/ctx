@@ -207,7 +207,7 @@ fn the_per_turn_advert_follows_the_drive() {
         settings: None,
         kit: None,
         watched: false,
-        carry: false,
+        carry: None,
         usage_baseline: None,
     };
     assert_eq!(engine.turn_steer(&unwatched), SteerAdvert::default());

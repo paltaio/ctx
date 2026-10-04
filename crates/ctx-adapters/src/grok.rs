@@ -539,7 +539,7 @@ fn composed_prompt(t: &TurnSpec) -> &str {
 /// turn, prompt file, exec env, and exec parser included.
 fn effective_watched(t: &TurnSpec) -> bool {
     t.watched
-        && !t.carry
+        && t.carry.is_none()
         && composed_prompt(t).len() <= ACP_PROMPT_MAX_BYTES
         && t.engine_session.is_none()
 }

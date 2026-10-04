@@ -39,6 +39,7 @@ use serde_json::Value;
 #[path = "common/credentials.rs"]
 mod common_credentials;
 #[path = "common/events.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_events;
 #[path = "common/exec.rs"]
 mod common_exec;

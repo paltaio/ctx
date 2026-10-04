@@ -26,6 +26,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::wire::{Event, ToolFinished};
@@ -108,8 +109,10 @@ const BRIDGE_PREAMBLE: &str = "Since your last turn, the following happened: \
     agent's work, not your own memory. Tool outputs are omitted; the workspace \
     already holds the resulting file state, so re-read whatever you need.";
 
-/// How the replay introduces itself to the receiving engine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How the replay introduces itself to the receiving engine; recorded
+/// on the delivery's `agent.carry` event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum CarryFraming {
     /// A fresh native session receives the whole history as inherited
     /// prior work.

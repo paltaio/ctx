@@ -6,16 +6,17 @@
 
 use std::collections::BTreeMap;
 
+use ctx::carry::CarryFraming;
 use ctx::egress::EgressMode;
 use ctx::kits::{KitManifest, ResolvedKit};
 use ctx::wire::{
     AgentCarry, AgentCompacted, AgentDefinition, AgentEngine, AgentFinished, AgentModel,
     AgentSource, AgentStarted, AgentStatus, AgentSteered, AgentText, ApprovalMode, ApprovalPolicy,
-    ApprovalTimeout, Caps, CarryElision, ContextBudget, ContextBudgetPolicy, ContextStep,
-    DecodeError, Delivery, EgressSpec, EngineBinaryStatus, EngineDeathPolicy, ErrorCode, Event,
-    EventFrame, ForkInitiator, ForkMechanism, ForkWorkspace, Frame, FrameCodec, FrameReader,
-    FrameWriter, Hello, ImageReport, ImageStatusOk, KitList, KitListOk, KitRow, KitSurface,
-    Lineage, Policies, ProfileAuth, ProfileAuthState, QuestionAsked, QuestionExpired,
+    ApprovalTimeout, Caps, CarryDelivery, CarryElision, ContextBudget, ContextBudgetPolicy,
+    ContextStep, DecodeError, Delivery, EgressSpec, EngineBinaryStatus, EngineDeathPolicy,
+    ErrorCode, Event, EventFrame, ForkInitiator, ForkMechanism, ForkWorkspace, Frame, FrameCodec,
+    FrameReader, FrameWriter, Hello, ImageReport, ImageStatusOk, KitList, KitListOk, KitRow,
+    KitSurface, Lineage, Policies, ProfileAuth, ProfileAuthState, QuestionAsked, QuestionExpired,
     QuestionOption, QuestionPolicy, QuestionSpec, RateLimitAction, RateLimitPolicy, RateLimited,
     RateLimitedAction, ReqFrame, Request, ResFrame, SessionAttachOk, SessionBroken, SessionCreate,
     SessionCreateOk, SessionFork, SessionForkOk, SessionForked, SessionInterrupt, SessionKit,
@@ -1243,8 +1244,19 @@ fn an_agent_carry_event_round_trips() {
             cap_halvings: 1,
             floor_overrun: true,
         },
+        framing: Some(CarryFraming::Replay),
+        after: Some(0),
+        through: Some(41),
+        fork_prefix: true,
+        delivery: Some(CarryDelivery::Prompt),
     });
     assert_eq!(event.wire_type(), "agent.carry");
+    let data = event.to_data().unwrap();
+    assert_eq!(data["framing"], json!("replay"));
+    assert_eq!(data["after"], json!(0));
+    assert_eq!(data["through"], json!(41));
+    assert_eq!(data["fork_prefix"], json!(true));
+    assert_eq!(data["delivery"], json!("prompt"));
     let frame = EventFrame::new("s1", 5, &event).unwrap();
     let text = serde_json::to_string(&Frame::Event(frame)).unwrap();
     let Frame::Event(parsed) = serde_json::from_str::<Frame>(&text).unwrap() else {
@@ -1252,8 +1264,9 @@ fn an_agent_carry_event_round_trips() {
     };
     assert_eq!(Event::decode(&parsed.r#type, &parsed.data).unwrap(), event);
 
-    // An empty elision still rides the payload, every field explicit.
-    let empty = Event::AgentCarry(AgentCarry {
+    // An empty elision still rides the payload, every field explicit;
+    // a bridge omits the fork-prefix flag.
+    let bridge = Event::AgentCarry(AgentCarry {
         agent_id: "a1".into(),
         engine: "claude".into(),
         tokens: 10,
@@ -1261,10 +1274,44 @@ fn an_agent_carry_event_round_trips() {
         window: 200_000,
         fallback: false,
         elision: CarryElision::default(),
+        framing: Some(CarryFraming::Bridge),
+        after: Some(17),
+        through: Some(29),
+        fork_prefix: false,
+        delivery: Some(CarryDelivery::Inject),
     });
-    let data = empty.to_data().unwrap();
+    let data = bridge.to_data().unwrap();
     assert_eq!(data["elision"]["messages_trimmed"], json!(0));
     assert_eq!(data["elision"]["floor_overrun"], json!(false));
+    assert_eq!(data["framing"], json!("bridge"));
+    assert_eq!(data["after"], json!(17));
+    assert_eq!(data["through"], json!(29));
+    assert_eq!(data["delivery"], json!("inject"));
+    assert!(data.get("fork_prefix").is_none(), "got {data}");
+    assert_eq!(Event::decode("agent.carry", &data).unwrap(), bridge);
+}
+
+#[test]
+fn an_agent_carry_event_written_before_the_range_fields_still_decodes() {
+    let line = r#"{"v":3,"kind":"event","sid":"s1","seq":9,"type":"agent.carry",
+        "data":{"agent_id":"a1","engine":"codex","tokens":1,"budget":2,"window":3,
+        "fallback":false,"elision":{}}}"#;
+    let Frame::Event(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
+        panic!("expected an event frame");
+    };
+    let Event::AgentCarry(carry) = Event::decode(&frame.r#type, &frame.data).unwrap() else {
+        panic!("expected agent.carry");
+    };
+    assert_eq!(carry.framing, None);
+    assert_eq!(carry.after, None);
+    assert_eq!(carry.through, None);
+    assert!(!carry.fork_prefix);
+    assert_eq!(carry.delivery, None);
+    // Re-encoding writes none of the absent fields back.
+    let data = Event::AgentCarry(carry).to_data().unwrap();
+    for key in ["framing", "after", "through", "fork_prefix", "delivery"] {
+        assert!(data.get(key).is_none(), "{key} in {data}");
+    }
 }
 
 #[test]

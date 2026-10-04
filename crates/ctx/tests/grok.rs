@@ -12,7 +12,7 @@ use std::fs;
 use ctx::engine::claude::is_uuid;
 use ctx::engine::{
     AccountInfo, AuthStatus, Engine, EngineError, ForkPrefix, LoginCtx, LoginInputs, LoginSink,
-    NativeEnd, NativeOp, NativeQuestion, ProfileAuth, SteerAdvert, SteerClass, TurnEnd,
+    NativeEnd, NativeOp, NativeQuestion, ProfileAuth, SteerAdvert, SteerClass, TurnCarry, TurnEnd,
     TurnOutcome, TurnParser, TurnSpec,
 };
 use ctx::kits::{KitManifest, ResolvedKit};
@@ -69,6 +69,14 @@ default_skills_installs_purged = true
 
 fn spec(engine_session: Option<&str>) -> TurnSpec {
     common_turn::spec(MODEL, engine_session)
+}
+
+/// An engine-switch carry owed by a turn.
+fn owed_carry() -> TurnCarry {
+    TurnCarry {
+        text: "=== begin inherited context ===".to_owned(),
+        send: "hi".to_owned(),
+    }
 }
 
 #[test]
@@ -397,7 +405,7 @@ fn the_steer_advert_branches_on_the_effective_watched_predicate() {
     // their steers degrade to the send queue.
     assert_eq!(engine.turn_steer(&spec(None)), SteerAdvert::default());
     let carry = TurnSpec {
-        carry: true,
+        carry: Some(owed_carry()),
         ..watched_spec(None)
     };
     assert_eq!(engine.turn_steer(&carry), SteerAdvert::default());
@@ -1964,7 +1972,7 @@ fn the_effective_watched_predicate_measures_the_composed_block() {
 
     // A carry replay demotes categorically, whatever its size.
     let carry = TurnSpec {
-        carry: true,
+        carry: Some(owed_carry()),
         ..watched_spec(None)
     };
     assert!(!drive_mode(&carry));
@@ -2043,7 +2051,7 @@ fn the_watched_parser_is_the_acp_drive() {
     assert_eq!(parser.take_stdin().len(), 1);
 
     let demoted = TurnSpec {
-        carry: true,
+        carry: Some(owed_carry()),
         ..watched_spec(None)
     };
     let mut plain = engine.turn_parser(&demoted);

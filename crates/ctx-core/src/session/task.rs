@@ -30,8 +30,8 @@ use crate::store::{
 };
 use ctx_engine::{
     Compaction, Engine, ExecSpec, NativeEnd, NativeOp, NativeQuestion, ProfileAuth,
-    RateLimitSignal, SessionFile, SteerAdvert, SteerClass, TurnEnd, TurnOutcome, TurnParser,
-    TurnSpec, rfc3339_utc,
+    RateLimitSignal, SessionFile, SteerAdvert, SteerClass, TurnCarry, TurnEnd, TurnOutcome,
+    TurnParser, TurnSpec, rfc3339_utc,
 };
 use ctx_sandbox::{ExecStream, hostwrite};
 use ctx_wire::carry::{self, CarryFraming};
@@ -40,9 +40,9 @@ use ctx_wire::waits::{Question, QuestionOutcome, Waits};
 use ctx_wire::wire::{
     AgentCarry, AgentCompacted, AgentDefinition, AgentEngine, AgentFinished, AgentInput,
     AgentModel, AgentSource, AgentStarted, AgentStatus, AgentSteered, ApprovalRequested, Caps,
-    CarryElision, ContextBudget, ContextBudgetPolicy, ContextStep, ContextUsage, Delivery,
-    EgressSpec, EngineAttempt, Event, EventFrame, KitSurface, LockConflict, Log, Notify, Policies,
-    QuestionAsked, QuestionExpired, RateLimitAction, RateLimitPolicy, RateLimited,
+    CarryDelivery, CarryElision, ContextBudget, ContextBudgetPolicy, ContextStep, ContextUsage,
+    Delivery, EgressSpec, EngineAttempt, Event, EventFrame, KitSurface, LockConflict, Log, Notify,
+    Policies, QuestionAsked, QuestionExpired, RateLimitAction, RateLimitPolicy, RateLimited,
     RateLimitedAction, SessionBroken, SessionCreate, SessionKit, SessionProfile, SessionResult,
     SessionState, SessionStateChange, TaskUpdate, ToolCallback, ToolFinished, ToolSpec,
     ToolStarted, TurnInterrupted, TurnStarted, Usage,
@@ -349,6 +349,7 @@ enum TurnMsg {
     },
     /// The stream reported the agent's engine session id; persisted as
     /// soon as it appears, so a turn severed mid-flight stays resumable.
+    /// A replay's session waits for its carry's delivery instead.
     Session {
         agent: String,
         turn: u32,
@@ -372,6 +373,14 @@ enum TurnMsg {
     },
     /// The engine acknowledged delivering a ladder step mid-turn.
     Steered { agent: String, turn: u32, step: u64 },
+    /// The engine accepted the carry the turn owed, over the named
+    /// channel; reported ahead of the turn's text, reasoning, and tool
+    /// events.
+    CarryDelivered {
+        agent: String,
+        turn: u32,
+        delivery: CarryDelivery,
+    },
     /// An accepted `session.steer` inject found no parser channel; the
     /// text requeues at the agent's next turn boundary.
     InjectRefused {
@@ -499,9 +508,11 @@ struct Agent {
     /// turn, keyed by engine id; handed back on a turn resuming the
     /// same engine session.
     usage_baselines: BTreeMap<String, UsageBaseline>,
-    /// The event-log seq at which each engine's last turn for this
-    /// agent ended, keyed by engine id. A switch-back bridge renders
-    /// the events past the target engine's mark; an agent whose marks
+    /// The event-log seq through which each engine's native session
+    /// holds this agent's history, keyed by engine id: stamped to a
+    /// delivered carry's range end and to the log head at each turn
+    /// end that credits the engine. A switch-back bridge renders the
+    /// events past the target engine's mark; an agent whose marks
     /// name no engine but its current one has never switched, and the
     /// carry machinery stays inert for it.
     engine_marks: BTreeMap<String, u64>,
@@ -527,6 +538,10 @@ struct Agent {
     /// shows - so a bridge read that found no content may clear it:
     /// nothing renderable can land between that read and the clear.
     carry_dirty: bool,
+    /// The running turn's owed carry, held from turn start until the
+    /// turn reports its delivery and the record lands on the log. Still
+    /// held at the turn's end, the carry was never delivered.
+    held_carry: Option<HeldCarry>,
     /// Messages waiting for the next turn boundary, in accept order;
     /// projected into the meta on every change. A completed or failed
     /// agent keeps them for its next life, but only a live agent's queue
@@ -626,16 +641,42 @@ impl Agent {
     /// turn stops being current, so everything still in flight from
     /// it, end report included, drops at the loop head; it stamps no
     /// mark, so the inputs its start consumed stay bridgeable should
-    /// the agent revive.
-    fn abandon_turn(&mut self) {
-        if let Some(token) = self.running.take() {
-            token.cancel();
-            self.ctl = None;
-            self.turn_steer = None;
-            self.turn = None;
-            self.carry_dirty = true;
-        }
+    /// the agent revive. A replay the turn never delivered also drops
+    /// the engine session the turn opened, returned for the caller to
+    /// report: that conversation holds no history.
+    fn abandon_turn(&mut self) -> Option<String> {
+        let token = self.running.take()?;
+        token.cancel();
+        self.ctl = None;
+        self.turn_steer = None;
+        self.turn = None;
+        self.carry_dirty = true;
+        self.drop_undelivered_replay()
     }
+
+    /// Settles a held carry whose turn is over without delivering it:
+    /// the record goes, and when it was a replay, the engine session
+    /// that turn opened - parked, or filed by the turn's harvest - is
+    /// dropped and returned.
+    fn drop_undelivered_replay(&mut self) -> Option<String> {
+        let held = self.held_carry.take()?;
+        if held.record.framing != Some(CarryFraming::Replay) {
+            return None;
+        }
+        let harvested = self.engine_sessions.remove(&self.engine_name);
+        harvested.or(held.session)
+    }
+}
+
+/// A running turn's owed carry. A replay's turn opens a conversation
+/// holding none of the agent's history until the carry lands, so the
+/// engine session the turn announces before its delivery is parked
+/// here rather than filed in `engine_sessions`: a projection written
+/// in that window, then adopted after a restart, would resume the empty
+/// conversation with no carry owed.
+struct HeldCarry {
+    record: AgentCarry,
+    session: Option<String>,
 }
 
 /// An accepted engine rebind: the adapter it swaps in and the (model,
@@ -1331,6 +1372,19 @@ async fn forward_line(
         ExecStream::Stdout => parser.feed_line(&line.text),
         ExecStream::Stderr => parser.feed_stderr_line(&line.text),
     };
+    // The carry's delivery report precedes everything its line yields.
+    if let Some(delivery) = parser.take_carry_delivery()
+        && tx
+            .send(TurnMsg::CarryDelivered {
+                agent: agent.to_owned(),
+                turn,
+                delivery,
+            })
+            .await
+            .is_err()
+    {
+        return Err(None);
+    }
     if !announce(
         agent,
         turn,
@@ -1569,6 +1623,8 @@ struct TurnJob {
     files: TurnFiles,
     runner: Arc<dyn ProcessRunner>,
     parser: Box<dyn TurnParser>,
+    /// Whether the turn owes a carry, whose delivery it reports.
+    carry: bool,
     raw: RawTurn,
     /// The turn's native-node transcript tails, rooted at the engine's
     /// session-owned state dir.
@@ -1718,6 +1774,7 @@ async fn run_turn(job: TurnJob) {
         files,
         runner,
         mut parser,
+        carry,
         mut raw,
         tails,
         stall,
@@ -1745,6 +1802,23 @@ async fn run_turn(job: TurnJob) {
             return;
         }
     };
+    // A carry riding the prompt is delivered once the process holding
+    // that prompt exists; a parser that sees the engine accept it
+    // reports from the stream instead.
+    if carry
+        && !parser.reports_carry()
+        && tx
+            .send(TurnMsg::CarryDelivered {
+                agent: agent.clone(),
+                turn,
+                delivery: CarryDelivery::Prompt,
+            })
+            .await
+            .is_err()
+    {
+        process.terminate().await;
+        return;
+    }
     let mut feed = FeedState {
         announced: Announced::default(),
         tails,
@@ -1984,6 +2058,7 @@ impl SessionTask {
             engine_marks: BTreeMap::new(),
             anchors: Vec::new(),
             carry_dirty: false,
+            held_carry: None,
             queue: VecDeque::new(),
             turn: None,
             running: None,
@@ -2116,6 +2191,7 @@ impl SessionTask {
                     // Whatever the previous process knew about the dirty
                     // bit is gone; unknown starts set.
                     carry_dirty: true,
+                    held_carry: None,
                     queue: stored.queue.iter().map(|q| q.text.clone()).collect(),
                     turn: None,
                     running: None,
@@ -3114,6 +3190,7 @@ impl SessionTask {
             engine_marks: BTreeMap::new(),
             anchors: Vec::new(),
             carry_dirty: false,
+            held_carry: None,
             queue: VecDeque::new(),
             turn: None,
             running: None,
@@ -3333,6 +3410,7 @@ impl SessionTask {
                 engine_marks: BTreeMap::new(),
                 anchors: Vec::new(),
                 carry_dirty: false,
+                held_carry: None,
                 queue: VecDeque::new(),
                 turn: None,
                 running: None,
@@ -4536,6 +4614,7 @@ impl SessionTask {
             | TurnMsg::Occupancy { agent, turn, .. }
             | TurnMsg::Compacted { agent, turn, .. }
             | TurnMsg::Steered { agent, turn, .. }
+            | TurnMsg::CarryDelivered { agent, turn, .. }
             | TurnMsg::InjectRefused { agent, turn, .. }
             | TurnMsg::Native { agent, turn, .. }
             | TurnMsg::Questions { agent, turn, .. }
@@ -4555,7 +4634,11 @@ impl SessionTask {
                 let Some(entry) = self.agents.get_mut(&agent) else {
                     return;
                 };
-                if entry.engine_sessions.get(&entry.engine_name) != Some(&session) {
+                if let Some(held) = &mut entry.held_carry
+                    && held.record.framing == Some(CarryFraming::Replay)
+                {
+                    held.session = Some(session);
+                } else if entry.engine_sessions.get(&entry.engine_name) != Some(&session) {
                     entry
                         .engine_sessions
                         .insert(entry.engine_name.clone(), session);
@@ -4585,6 +4668,11 @@ impl SessionTask {
                 {
                     ladder.pending_turn_step = None;
                 }
+            }
+            TurnMsg::CarryDelivered {
+                agent, delivery, ..
+            } => {
+                self.on_carry_delivered(&agent, delivery).await;
             }
             TurnMsg::InjectRefused { agent, text, .. } => {
                 // The steer was answered injected and its agent.input
@@ -5232,12 +5320,13 @@ impl SessionTask {
         // cleared dirty bit records that nothing renderable sits beyond
         // it. The engine fields never mutate while a turn runs, so this
         // is the engine that ran the turn even with a rebind pending. A
-        // turn that never ran delivered nothing to the engine and stamps
-        // no mark - a retry re-renders the same bridge slice - so it
+        // turn that never ran, or that owed a carry it never delivered,
+        // handed the engine nothing it can be credited with and stamps
+        // no mark - a retry re-renders from the same lower bound - so it
         // dirties the bit instead: the inputs its start consumed stay
         // bridgeable.
         if let Some(agent) = self.agents.get_mut(id) {
-            if matches!(ended, TurnEnded::NotRun { .. }) {
+            if matches!(ended, TurnEnded::NotRun { .. }) || agent.held_carry.is_some() {
                 agent.carry_dirty = true;
             } else {
                 let engine = agent.engine_name.clone();
@@ -5261,6 +5350,16 @@ impl SessionTask {
             | TurnEnded::Stalled { outcome }
             | TurnEnded::Overran { outcome } => self.harvest(id, outcome).await,
             TurnEnded::Cancelled | TurnEnded::NotRun { .. } => {}
+        }
+        // A replay the turn never delivered leaves the conversation the
+        // turn opened without the agent's history; dropping it makes the
+        // next turn start fresh and replay again.
+        if let Some(session) = self
+            .agents
+            .get_mut(id)
+            .and_then(Agent::drop_undelivered_replay)
+        {
+            self.log_unprimed_session(id, &session).await;
         }
         self.stamp_fork_anchor(id, &ended).await;
         match ended {
@@ -5630,6 +5729,50 @@ impl SessionTask {
             ),
         }))
         .await;
+    }
+
+    /// Reports an engine session dropped because the replay its turn
+    /// owed was never delivered.
+    async fn log_unprimed_session(&mut self, id: &str, session: &str) {
+        self.emit(Event::Log(Log {
+            level: "warn".to_owned(),
+            message: format!(
+                "agent {id}: engine session {session} never received its engine-switch \
+                 carry; the next turn starts a fresh conversation"
+            ),
+        }))
+        .await;
+    }
+
+    /// The running turn's engine accepted its owed carry: the held
+    /// record lands on the log as the delivery's `agent.carry`, and the
+    /// engine's mark moves through the delivered slice with the
+    /// projection written at once, so neither a later turn death nor a
+    /// restart carries that slice again. A replay's parked engine
+    /// session files in the same write, alongside its mark.
+    async fn on_carry_delivered(&mut self, id: &str, delivery: CarryDelivery) {
+        let Some(agent) = self.agents.get_mut(id) else {
+            return;
+        };
+        let Some(HeldCarry {
+            mut record,
+            session,
+        }) = agent.held_carry.take()
+        else {
+            return;
+        };
+        if let Some(session) = session {
+            agent
+                .engine_sessions
+                .insert(agent.engine_name.clone(), session);
+        }
+        record.delivery = Some(delivery);
+        if let Some(through) = record.through {
+            let mark = agent.engine_marks.entry(record.engine.clone()).or_default();
+            *mark = (*mark).max(through);
+        }
+        self.emit(Event::AgentCarry(record)).await;
+        self.sync_meta().await;
     }
 
     /// A turn ended cleanly. For the root agent this is where completion
@@ -6077,15 +6220,19 @@ impl SessionTask {
         // history to inherit gets it as a prompt prefix, sized here at
         // the boundary where the rebind applied.
         let carry = self.prepare_carry(id).await;
-        let carried = carry.is_some();
         let (prompt, drained, nudge) = match input {
             TurnInput::Queued { prompt, len } => (prompt, len, false),
             TurnInput::Nudge(prompt) => (prompt.to_owned(), 0, true),
         };
-        let prompt = match &carry {
-            Some((text, _)) => format!("{text}{BATCH_SEPARATOR}{prompt}"),
-            None => prompt,
+        let (prompt, carry, held) = match carry {
+            Some((text, record)) => (
+                format!("{text}{BATCH_SEPARATOR}{prompt}"),
+                Some(TurnCarry { text, send: prompt }),
+                Some(record),
+            ),
+            None => (prompt, None, None),
         };
+        let owes_carry = held.is_some();
         self.ensure_steer(id).await;
         self.ensure_settings(id).await;
         // A watched turn runs under the engine's driven control surface,
@@ -6106,7 +6253,7 @@ impl SessionTask {
             return;
         };
         let Some((exec, parser, turn_steer, files)) =
-            self.prepare_turn(id, prompt, carried, &caps, prologue)
+            self.prepare_turn(id, prompt, carry, &caps, prologue)
         else {
             return;
         };
@@ -6132,6 +6279,10 @@ impl SessionTask {
             agent.ctl = Some(ctl_tx);
             agent.turn_steer = Some(turn_steer);
             agent.last_raw = Some(turn_name.clone());
+            agent.held_carry = held.map(|record| HeldCarry {
+                record,
+                session: None,
+            });
         }
         tracing::debug!(sid = %self.sid, agent = id, turn = turn_name, "engine turn started");
         let job = TurnJob {
@@ -6142,6 +6293,7 @@ impl SessionTask {
             files,
             runner: Arc::clone(&self.runner),
             parser,
+            carry: owes_carry,
             raw,
             tails: TranscriptTails::new(self.transcript_root(id).await),
             stall: self.manager.stall_timeout,
@@ -6151,11 +6303,6 @@ impl SessionTask {
             ctl: ctl_rx,
         };
         self.turns.spawn(run_turn(job));
-        // The delivery record rides immediately before the carrying
-        // turn's turn.started, never throttled, empty elision included.
-        if let Some((_, delivered)) = carry {
-            self.emit(Event::AgentCarry(delivered)).await;
-        }
         // The consume signal for a draining turn; a nudge turn carries
         // `nudge` and consumes nothing.
         self.emit(Event::TurnStarted(TurnStarted {
@@ -6192,6 +6339,10 @@ impl SessionTask {
     /// the session's `carry_budget` fraction of the adapter's
     /// `usable_window` answer, clamped under the engine's input-channel
     /// character cap.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one decision chain from the gates to the record; splitting it scatters its early returns"
+    )]
     async fn prepare_carry(&mut self, id: &str) -> Option<(String, AgentCarry)> {
         // The fork root holds a prefix snapshot: the fork boundary is
         // history that exists outside this session's log.
@@ -6242,6 +6393,9 @@ impl SessionTask {
             .await;
             return None;
         };
+        // The range names what was read: other writers append to the
+        // log too, so the head is the last frame read, not `last_seq`.
+        let through = frames.last().map_or(after, |f| f.seq);
         let mut events: Vec<Event> = frames
             .iter()
             .filter_map(|f| Event::decode(&f.r#type, &f.data).ok())
@@ -6252,6 +6406,7 @@ impl SessionTask {
         // this session's own slice only: a fork-prefix snapshot's tail
         // was resolved when the snapshot was written.
         drop_unconsumed_inputs(&mut events, id);
+        let mut fork_prefix = false;
         if fork_root && framing == CarryFraming::Replay {
             // A full replay of the fork root opens with the inherited
             // history; the fork's own log follows it.
@@ -6259,6 +6414,7 @@ impl SessionTask {
                 Some(mut inherited) => {
                     inherited.append(&mut events);
                     events = inherited;
+                    fork_prefix = true;
                 }
                 None => {
                     self.emit(Event::Log(Log {
@@ -6312,6 +6468,11 @@ impl SessionTask {
                 window: budget.window,
                 fallback: budget.fallback,
                 elision: rendered.elision.into(),
+                framing: Some(framing),
+                after: Some(after),
+                through: Some(through),
+                fork_prefix,
+                delivery: None,
             },
         ))
     }
@@ -6412,7 +6573,7 @@ impl SessionTask {
         &mut self,
         id: &str,
         prompt: String,
-        carry: bool,
+        carry: Option<TurnCarry>,
         caps: &Caps,
         prologue: String,
     ) -> Option<PreparedTurn> {
@@ -6644,7 +6805,7 @@ impl SessionTask {
         message: Option<String>,
         notify: bool,
     ) {
-        let (notice, dropped) = {
+        let (notice, dropped, unprimed) = {
             let Some(agent) = self.agents.get_mut(id) else {
                 return;
             };
@@ -6670,12 +6831,15 @@ impl SessionTask {
                 agent.queue.clear();
                 dropped
             };
-            agent.abandon_turn();
+            let unprimed = agent.abandon_turn();
             if let Some(retry) = agent.retry.take() {
                 retry.token.cancel();
             }
-            (notice, dropped)
+            (notice, dropped, unprimed)
         };
+        if let Some(session) = unprimed {
+            self.log_unprimed_session(id, &session).await;
+        }
         // A finished agent's helper token no longer authenticates.
         self.tokens.remove(&self.sid, id);
         // A terminal agent's waits can never be answered, so they are
@@ -6753,7 +6917,9 @@ impl SessionTask {
 
     fn cancel_all_turns(&mut self) {
         for agent in self.agents.values_mut() {
-            agent.abandon_turn();
+            // The session is going down; a dropped replay session goes
+            // unreported.
+            let _ = agent.abandon_turn();
             if let Some(retry) = agent.retry.take() {
                 retry.token.cancel();
             }

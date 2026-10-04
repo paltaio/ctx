@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::KitSurface;
+use crate::carry::CarryFraming;
 
 wire_enum! {
     /// Every event the protocol defines, keyed by its wire type.
@@ -289,17 +290,20 @@ pub struct TurnStarted {
     pub nudge: bool,
 }
 
-/// An engine-switch carry replay was delivered as the prompt prefix of
-/// an agent's turn: exactly one per delivered replay, emitted
-/// immediately before that turn's [`TurnStarted`], never throttled, and
-/// fired even when the elision is empty. A switch-back that resumes the
-/// stored session untouched delivers no replay and no event. The replay
-/// text itself rides the prompt only; re-rendering these figures over
-/// the same log reconstructs it.
+/// An engine-switch carry was delivered to an agent's engine: exactly
+/// one per delivered carry, emitted at delivery - after the carrying
+/// turn's [`TurnStarted`] and before any text, reasoning, or tool event
+/// of that turn - never throttled, and fired even when the elision is
+/// empty. A turn that never delivers its carry emits none, and a
+/// switch-back that resumes the stored session untouched carries
+/// nothing. The carry text itself is never recorded; re-rendering the
+/// recorded slice under these figures reconstructs it. An event without
+/// `delivery` predates the range and channel fields: it was delivered
+/// in the prompt and emitted before its turn's [`TurnStarted`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCarry {
     pub agent_id: String,
-    /// The engine the replay was delivered to.
+    /// The engine the carry was delivered to.
     pub engine: String,
     /// The rendered replay's token charge.
     pub tokens: u64,
@@ -312,9 +316,40 @@ pub struct AgentCarry {
     pub fallback: bool,
     /// What the render elided; empty when everything fit.
     pub elision: CarryElision,
+    /// Whether the carry opened a fresh native conversation (`replay`)
+    /// or resumed the agent's stored one (`bridge`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framing: Option<CarryFraming>,
+    /// The exclusive lower bound of the rendered session log slice: 0
+    /// for a replay, the engine's mark for a bridge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<u64>,
+    /// The inclusive upper bound of the slice: the seq of the last log
+    /// frame the render read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<u64>,
+    /// The replay opened with the fork root's inherited prefix
+    /// snapshot, which spans other sessions' seqs and sits outside the
+    /// range.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fork_prefix: bool,
+    /// The channel that delivered the carry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<CarryDelivery>,
 }
 
-/// The elision accounting of one delivered carry replay: what each
+/// How a carry reached its engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CarryDelivery {
+    /// As the prefix of the turn's prompt.
+    Prompt,
+    /// As a conversation item injected ahead of the turn, the prompt
+    /// holding the send text alone.
+    Inject,
+}
+
+/// The elision accounting of one delivered carry: what each
 /// degradation tier cut.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CarryElision {
