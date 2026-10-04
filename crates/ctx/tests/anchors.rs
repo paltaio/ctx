@@ -173,6 +173,48 @@ async fn clean_settles_stamp_anchors_and_the_native_extension_when_resolvable() 
 }
 
 #[tokio::test]
+async fn a_model_rebind_accepted_mid_turn_leaves_the_running_turns_anchor_on_the_old_model() {
+    let rig = rig(&[
+        lines(&[
+            session_line("es1"),
+            sleep_line(800),
+            usage_line(0.01),
+            final_line("one"),
+            EXIT_OK.to_owned(),
+        ]),
+        lines(&[
+            session_line("es1"),
+            usage_line(0.01),
+            final_line("two"),
+            EXIT_OK.to_owned(),
+        ]),
+    ]);
+    let sid = rig.manager.create_session(create_spec("go")).await.unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events.iter().any(|e| matches!(e, Event::TurnStarted(_)))
+    })
+    .await;
+    rig.manager
+        .send(&sid, None, "rebound", Some("fake-2"), None, None, true)
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| completions(events) == 1).await;
+
+    let specs = rig.engine.specs();
+    assert_eq!(
+        specs.iter().map(|s| s.model.as_str()).collect::<Vec<_>>(),
+        ["fake-1", "fake-2"],
+        "the running turn finished on the old model and the queued send ran on the new one"
+    );
+    let anchors = wait_anchors(&rig.store, &sid, 2).await;
+    assert_eq!(
+        anchors.iter().map(|a| a.model.as_str()).collect::<Vec<_>>(),
+        ["fake-1", "fake-2"],
+        "each anchor records the model its turn ran on"
+    );
+}
+
+#[tokio::test]
 async fn an_unclean_exit_stamps_a_boundary_only_anchor_despite_a_resolvable_transcript() {
     let rig = rig(&[
         lines(&[session_line("es1"), usage_line(0.01), EXIT_OK.to_owned()]),

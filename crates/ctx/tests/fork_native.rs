@@ -35,8 +35,8 @@ mod common_fake;
 use common_driver::FakeDriver;
 use common_events::completions;
 use common_fake::{
-    EXIT_OK, ScriptEngine, create_spec, final_line, lines, session_line, usage_line, usage_totals,
-    wait_until,
+    EXIT_OK, ScriptEngine, create_spec, final_line, lines, session_line, sleep_line, usage_line,
+    usage_totals, wait_until,
 };
 
 const REPLAY_BEGIN: &str = "=== begin inherited context ===";
@@ -345,6 +345,89 @@ async fn an_effective_override_rides_carry_and_naming_the_anchor_binding_stays_n
         .await
         .unwrap();
     assert_eq!(named.mechanism, ForkMechanism::Native);
+}
+
+#[tokio::test]
+async fn a_fork_at_a_turn_rebound_mid_flight_inherits_the_model_that_turn_ran_on() {
+    let engine = ScriptEngine::new(&[
+        lines(&[
+            session_line("es1"),
+            sleep_line(800),
+            final_line("one"),
+            EXIT_OK.to_owned(),
+        ]),
+        turn("two"),
+        turn("fork answered"),
+    ]);
+    let r = rig(&engine).await;
+    let parent = r
+        .ctx
+        .create_session(create_spec("start the task"))
+        .await
+        .unwrap();
+    let sid = parent.id().to_owned();
+    wait_until(&r.store, &sid, |events| {
+        events.iter().any(|e| matches!(e, Event::TurnStarted(_)))
+    })
+    .await;
+    // The transcript is on disk before the first turn settles, so its
+    // clean settle stamps the native extension.
+    let dir = r
+        .store
+        .engine_state_dir(&sid, "fake")
+        .unwrap()
+        .join("transcripts");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("es1.jsonl"), PREFIX).unwrap();
+    parent
+        .send_with_model("rebound", "fake-2", None)
+        .await
+        .unwrap();
+    wait_until(&r.store, &sid, |events| completions(events) == 1).await;
+    let anchors = wait_native_anchor(&r.store, &sid, 2).await;
+    assert!(anchors[0].native_session.is_some());
+    assert_eq!(engine.specs()[0].model, "fake-1");
+
+    let inherited = r
+        .ctx
+        .fork_session(ForkSpec {
+            seq: Some(anchors[0].seq),
+            ..fork_spec(&sid)
+        })
+        .await
+        .unwrap();
+    let named = r
+        .ctx
+        .fork_session(ForkSpec {
+            seq: Some(anchors[0].seq),
+            model: Some("fake-1".to_owned()),
+            ..fork_spec(&sid)
+        })
+        .await
+        .unwrap();
+    inherited.session.send("what did we do").await.unwrap();
+    let fork_sid = inherited.session.id().to_owned();
+    wait_until(&r.store, &fork_sid, |events| completions(events) == 1).await;
+    let first = engine.specs().last().unwrap().clone();
+
+    // An unoverridden fork resumes the anchored transcript on the model
+    // that wrote it, and naming that model is no override.
+    assert_eq!(
+        (
+            inherited.mechanism,
+            inherited.model.as_str(),
+            first.model.as_str(),
+            first.engine_session.as_deref(),
+            named.mechanism,
+        ),
+        (
+            ForkMechanism::Native,
+            "fake-1",
+            "fake-1",
+            Some("es1"),
+            ForkMechanism::Native,
+        )
+    );
 }
 
 /// One clean fake turn on engine session `es1` reporting `cost`.

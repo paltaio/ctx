@@ -563,6 +563,10 @@ struct Agent {
     /// set as each turn starts: only a resume can honor a lost-session
     /// signal.
     turn_resumed: bool,
+    /// The model the agent's latest turn was built with, set as each
+    /// turn starts. A model rebind accepted mid-turn moves `model` but
+    /// not this, so the turn's anchor records the model it ran on.
+    turn_model: Option<String>,
     /// The raw log name of the agent's latest turn.
     last_raw: Option<String>,
     /// The agent's last final message.
@@ -1968,6 +1972,7 @@ impl SessionTask {
             rate_waited_s: 0,
             retry: None,
             turn_resumed: false,
+            turn_model: None,
             last_raw: None,
             last_text: None,
             settings: None,
@@ -2091,6 +2096,7 @@ impl SessionTask {
                     rate_waited_s: 0,
                     retry: None,
                     turn_resumed: false,
+                    turn_model: None,
                     last_raw: None,
                     last_text: None,
                     settings: None,
@@ -3077,6 +3083,7 @@ impl SessionTask {
             rate_waited_s: 0,
             retry: None,
             turn_resumed: false,
+            turn_model: None,
             last_raw: None,
             last_text: None,
             settings: None,
@@ -3290,6 +3297,7 @@ impl SessionTask {
                 rate_waited_s: 0,
                 retry: None,
                 turn_resumed: false,
+                turn_model: None,
                 last_raw: None,
                 last_text: None,
                 settings: None,
@@ -5485,7 +5493,10 @@ impl SessionTask {
         let mut anchor = ForkAnchor {
             seq: self.last_seq,
             engine: agent.engine_name.clone(),
-            model: agent.model.clone(),
+            model: agent
+                .turn_model
+                .clone()
+                .unwrap_or_else(|| agent.model.clone()),
             native_session: None,
             path: None,
             bytes: None,
@@ -6366,6 +6377,7 @@ impl SessionTask {
             usage_baseline,
         };
         agent.turn_resumed = spec.engine_session.is_some();
+        agent.turn_model = Some(spec.model.clone());
         agent.turns_used += 1;
         let mut exec = agent.engine.turn_command(&spec);
         let parser = agent.engine.turn_parser(&spec);
