@@ -444,6 +444,7 @@ async fn anchors_survive_adoption_and_later_settles_append_to_them() {
                 native: None,
                 anchors: vec![stored.clone()],
                 usage_baselines: BTreeMap::new(),
+                queue: Vec::new(),
             },
         )]),
         pins: BTreeMap::new(),
@@ -457,6 +458,7 @@ async fn anchors_survive_adoption_and_later_settles_append_to_them() {
         }),
         Event::TurnStarted(TurnStarted {
             agent_id: "a1".to_owned(),
+            nudge: false,
         }),
         Event::AgentText(AgentText {
             agent_id: "a1".to_owned(),

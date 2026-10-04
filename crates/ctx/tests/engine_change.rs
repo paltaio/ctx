@@ -76,6 +76,7 @@ fn stored_meta(pending: Option<(&str, &str)>) -> SessionMeta {
                 native: None,
                 anchors: Vec::new(),
                 usage_baselines: BTreeMap::new(),
+                queue: Vec::new(),
             },
         )]),
         pins: BTreeMap::new(),

@@ -29,6 +29,14 @@ fn final_text(text: &str) -> Event {
 fn turn_started() -> Event {
     Event::TurnStarted(TurnStarted {
         agent_id: AGENT.to_owned(),
+        nudge: false,
+    })
+}
+
+fn nudge_started() -> Event {
+    Event::TurnStarted(TurnStarted {
+        agent_id: AGENT.to_owned(),
+        nudge: true,
     })
 }
 
@@ -392,6 +400,7 @@ fn irrelevant_events_shuffled_into_the_log_change_nothing() {
         // role and stays noise.
         Event::TurnStarted(TurnStarted {
             agent_id: "b2".to_owned(),
+            nudge: false,
         }),
         Event::TurnInterrupted(TurnInterrupted {
             agent_id: AGENT.to_owned(),
@@ -493,6 +502,45 @@ fn a_mid_turn_queued_input_tags_to_the_next_turn_and_renders_in_log_order() {
         .expect("the queued send survives");
     assert!(carry.text.find("input-0 do").expect("the first input") < queued_at);
     assert!(queued_at < carry.text.find("input-2 do").expect("a tail input"));
+}
+
+#[test]
+fn a_nudge_turn_takes_no_queued_input_and_the_next_draining_turn_does() {
+    // A send queued behind the first turn, which a nudge turn resumes;
+    // five draining turns follow, so the tail opens on the first of them.
+    let log = |resume: Event| {
+        let mut events = vec![
+            input("input-0 do the thing"),
+            turn_started(),
+            final_text("final-0 it is done"),
+            input("queued while dying"),
+            resume,
+            final_text("nudged back"),
+        ];
+        for t in 1..=5 {
+            events.push(input(&format!("input-{t} do the thing")));
+            events.push(turn_started());
+            events.push(final_text(&format!("final-{t} it is done")));
+        }
+        events
+    };
+
+    // The queued send tags into the tail's first turn, whose inputs never
+    // drop, and still renders in log order.
+    let events = log(nudge_started());
+    let floor = carry::render(&events, AGENT, 2, CarryFraming::Replay);
+    assert_eq!(floor.elision.inputs_dropped, 0);
+    let full = carry::render(&events, AGENT, u64::MAX, CarryFraming::Replay);
+    let queued_at = full
+        .text
+        .find("queued while dying")
+        .expect("the queued send renders");
+    assert!(queued_at < full.text.find("nudged back").expect("the nudge's text"));
+
+    // Read as a draining turn, the same resume would have consumed it
+    // pre-tail, where it drops.
+    let floor = carry::render(&log(turn_started()), AGENT, 2, CarryFraming::Replay);
+    assert_eq!(floor.elision.inputs_dropped, 1);
 }
 
 /// The head and tail the first trimmed block keeps, split around its

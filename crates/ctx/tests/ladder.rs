@@ -428,6 +428,7 @@ async fn a_reopened_root_adopted_after_restart_rearms_the_ladder() {
                 native: None,
                 anchors: Vec::new(),
                 usage_baselines: BTreeMap::new(),
+                queue: Vec::new(),
             },
         )]),
         pins: BTreeMap::new(),

@@ -696,6 +696,7 @@ async fn adoption_orphans_surviving_open_native_nodes() {
         native,
         anchors: Vec::new(),
         usage_baselines: BTreeMap::new(),
+        queue: Vec::new(),
     };
     let meta = SessionMeta {
         owner: None,

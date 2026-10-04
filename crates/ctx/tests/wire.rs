@@ -21,7 +21,7 @@ use ctx::wire::{
     SessionCreateOk, SessionFork, SessionForkOk, SessionForked, SessionInterrupt, SessionKit,
     SessionLineage, SessionListOk, SessionRun, SessionSend, SessionState, SessionStateChange,
     SessionSteer, SessionSteerOk, SteerCapability, TaskPhase, TaskUpdate, TaskUsage, ToolRegister,
-    ToolSpec, ToolStarted, TurnInterrupted, TurnUsage, Usage,
+    ToolSpec, ToolStarted, TurnInterrupted, TurnStarted, TurnUsage, Usage,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -1401,6 +1401,33 @@ fn an_agent_started_frame_without_source_defaults_to_ctx() {
         panic!("expected agent.started");
     };
     assert_eq!(started.source, AgentSource::Ctx);
+}
+
+#[test]
+fn turn_started_carries_nudge_only_on_nudge_turns() {
+    let draining = Event::TurnStarted(TurnStarted {
+        agent_id: "a1".into(),
+        nudge: false,
+    });
+    let frame = EventFrame::new("s1", 4, &draining).unwrap();
+    assert_eq!(frame.data, json!({"agent_id": "a1"}));
+
+    let nudge = Event::TurnStarted(TurnStarted {
+        agent_id: "a1".into(),
+        nudge: true,
+    });
+    let frame = EventFrame::new("s1", 5, &nudge).unwrap();
+    assert_eq!(frame.data, json!({"agent_id": "a1", "nudge": true}));
+    assert_eq!(Event::decode(&frame.r#type, &frame.data).unwrap(), nudge);
+
+    // A frame written before the field existed decodes as a draining
+    // turn.
+    let line = r#"{"v":3,"kind":"event","sid":"s1","seq":6,"type":"turn.started",
+        "data":{"agent_id":"a1"}}"#;
+    let Frame::Event(frame) = serde_json::from_str::<Frame>(line).unwrap() else {
+        panic!("expected an event frame");
+    };
+    assert_eq!(Event::decode(&frame.r#type, &frame.data).unwrap(), draining);
 }
 
 #[test]

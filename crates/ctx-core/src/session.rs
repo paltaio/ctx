@@ -580,6 +580,7 @@ impl ForkStaging {
             native: None,
             anchors: vec![anchor],
             usage_baselines,
+            queue: Vec::new(),
         }
     }
 

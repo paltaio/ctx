@@ -162,6 +162,18 @@ pub struct AgentMeta {
     /// turn of the same engine session. Restored on adoption.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub usage_baselines: BTreeMap<String, UsageBaseline>,
+    /// Accepted input not yet drained into a turn, in accept order. A
+    /// completed or failed agent keeps it for its next life; restored on
+    /// adoption so it survives a daemon restart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queue: Vec<QueuedInput>,
+}
+
+/// One queued input: the text verbatim, any `[ctx] ` harness prefix
+/// included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedInput {
+    pub text: String,
 }
 
 /// An engine's reported session totals, bound to the engine-native
@@ -287,6 +299,8 @@ struct AgentMetaCompat {
     anchors: Vec<ForkAnchor>,
     #[serde(default)]
     usage_baselines: BTreeMap<String, UsageBaseline>,
+    #[serde(default)]
+    queue: Vec<QueuedInput>,
 }
 
 impl From<AgentMetaCompat> for AgentMeta {
@@ -315,6 +329,7 @@ impl From<AgentMetaCompat> for AgentMeta {
             native: raw.native,
             anchors: raw.anchors,
             usage_baselines: raw.usage_baselines,
+            queue: raw.queue,
         }
     }
 }

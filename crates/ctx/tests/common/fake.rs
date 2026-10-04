@@ -849,7 +849,7 @@ pub(crate) fn holding_two_engine_rig(
 }
 
 /// The workspace binary directory the test executable was built into.
-fn bin_dir() -> PathBuf {
+pub(crate) fn bin_dir() -> PathBuf {
     let mut dir = std::env::current_exe().unwrap();
     dir.pop();
     dir.pop();

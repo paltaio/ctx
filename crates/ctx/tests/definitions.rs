@@ -479,6 +479,7 @@ async fn adoption_restores_the_definition_fields_for_later_execs() {
         native: None,
         anchors: Vec::new(),
         usage_baselines: BTreeMap::new(),
+        queue: Vec::new(),
     };
     let meta = SessionMeta {
         owner: None,

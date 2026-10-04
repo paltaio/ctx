@@ -1008,6 +1008,7 @@ async fn adoption_restores_engine_marks_and_the_bridge_slices_from_them() {
                 native: None,
                 anchors: Vec::new(),
                 usage_baselines: BTreeMap::new(),
+                queue: Vec::new(),
             },
         )]),
         pins: BTreeMap::new(),
@@ -1023,6 +1024,7 @@ async fn adoption_restores_engine_marks_and_the_bridge_slices_from_them() {
         }),
         Event::TurnStarted(TurnStarted {
             agent_id: "a1".to_owned(),
+            nudge: false,
         }),
         Event::AgentText(AgentText {
             agent_id: "a1".to_owned(),
@@ -1035,6 +1037,7 @@ async fn adoption_restores_engine_marks_and_the_bridge_slices_from_them() {
         }),
         Event::TurnStarted(TurnStarted {
             agent_id: "a1".to_owned(),
+            nudge: false,
         }),
         Event::AgentText(AgentText {
             agent_id: "a1".to_owned(),
@@ -1137,6 +1140,7 @@ async fn an_adopted_agent_starts_dirty_so_a_due_bridge_still_delivers() {
                 native: None,
                 anchors: Vec::new(),
                 usage_baselines: BTreeMap::new(),
+                queue: Vec::new(),
             },
         )]),
         pins: BTreeMap::new(),
@@ -1152,6 +1156,7 @@ async fn an_adopted_agent_starts_dirty_so_a_due_bridge_still_delivers() {
         }),
         Event::TurnStarted(TurnStarted {
             agent_id: "a1".to_owned(),
+            nudge: false,
         }),
         Event::AgentText(AgentText {
             agent_id: "a1".to_owned(),
@@ -1164,6 +1169,7 @@ async fn an_adopted_agent_starts_dirty_so_a_due_bridge_still_delivers() {
         }),
         Event::TurnStarted(TurnStarted {
             agent_id: "a1".to_owned(),
+            nudge: false,
         }),
         Event::AgentText(AgentText {
             agent_id: "a1".to_owned(),

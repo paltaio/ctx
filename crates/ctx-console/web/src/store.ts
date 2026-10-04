@@ -447,6 +447,17 @@ function parseQuestions(v: unknown): QuestionSpec[] {
   return out;
 }
 
+// A consuming turn takes every input still pending for its agent. `t.items`
+// is the caller's fresh copy, so it is updated in place.
+function consumePendingInputs(t: Timeline, agentId: string): void {
+  for (let i = 0; i < t.items.length; i++) {
+    const it = t.items[i];
+    if (it && it.kind === "input" && it.agentId === agentId && it.pending) {
+      t.items[i] = { ...it, pending: false };
+    }
+  }
+}
+
 export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
   // Replays and reconnect overlaps are deduped by seq: events apply at most once.
   if (ev.sid !== prev.sid || ev.seq <= prev.lastSeq) return prev;
@@ -773,7 +784,8 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
       break;
     }
     case "agent.input": {
-      // Inputs enqueue; the agent's next turn.started marks them consumed.
+      // Inputs enqueue; the agent's next turn.started without `nudge` marks
+      // them consumed.
       // Native nodes never emit turn.started - their inputs arrive already
       // consumed.
       const pending = t.agents[agentId]?.source !== "native";
@@ -781,13 +793,8 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
       break;
     }
     case "turn.started": {
-      // A turn consumes every input queued for its agent before this point.
-      for (let i = 0; i < t.items.length; i++) {
-        const it = t.items[i];
-        if (it && it.kind === "input" && it.agentId === agentId && it.pending) {
-          t.items[i] = { ...it, pending: false };
-        }
-      }
+      // a nudge turn consumes no input
+      if (d.nudge !== true) consumePendingInputs(t, agentId);
       // a new turn begins: restart the live readout for this agent
       t.liveTurns = { ...t.liveTurns, [agentId]: { input: 0, outputChars: 0, running: true } };
       break;

@@ -6,7 +6,8 @@
 //! of everything elided. Turns are delimited by the agent's `turn.started`
 //! events: each one opens the next turn for the agent's subsequent text and
 //! tool events, and each queued `agent.input` belongs to the turn that
-//! consumes it - the next `turn.started` after it in the log. Per turn it
+//! consumes it - the next `turn.started` after it in the log that is not
+//! a nudge. Per turn it
 //! renders the inputs (`agent.input`), the assistant's final text (final
 //! `agent.text` snapshots), and one line per tool call; tool output bodies
 //! and reasoning are never rendered. Rendered text is charged one token per
@@ -343,9 +344,10 @@ fn salient(tool: &str, args: &Value) -> String {
 /// for the agent's subsequent text and tool events, and events before
 /// the slice's first `turn.started` form the leading turn. `agent.input`
 /// events are queued input: each belongs to the turn that consumes it -
-/// the next matching `turn.started` after it in the log - so a mid-turn
-/// send tags forward, and inputs trailing the last `turn.started` form a
-/// final turn of their own. Messages keep log order; only the turn tags
+/// the next matching `turn.started` after it in the log that is not a
+/// nudge - so a mid-turn send tags forward past any nudge turn, and
+/// inputs trailing the last consuming `turn.started` form a final turn
+/// of their own. Messages keep log order; only the turn tags
 /// differ. `tool.finished` pairs by call id; an unpaired start keeps its
 /// unknown outcome.
 fn collect(events: &[Event], agent_id: &str) -> Vec<Msg> {
@@ -357,6 +359,9 @@ fn collect(events: &[Event], agent_id: &str) -> Vec<Msg> {
         match event {
             Event::TurnStarted(e) if e.agent_id == agent_id => {
                 turn += 1;
+                if e.nudge {
+                    continue;
+                }
                 for i in queued.drain(..) {
                     if let Some(msg) = msgs.get_mut(i) {
                         msg.turn = turn;

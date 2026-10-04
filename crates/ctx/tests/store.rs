@@ -8,7 +8,8 @@ use std::path::Path;
 
 use ctx::engine::TurnUsage;
 use ctx::store::{
-    AgentMeta, ForkAnchor, FsStore, PendingRebind, SessionMeta, Store, StoreError, UsageBaseline,
+    AgentMeta, ForkAnchor, FsStore, PendingRebind, QueuedInput, SessionMeta, Store, StoreError,
+    UsageBaseline,
 };
 use ctx::wire::{Event, Log, SessionCreate, SessionState};
 use tempfile::TempDir;
@@ -150,6 +151,7 @@ fn meta_rewrite_on_state_change_is_atomic() {
             native: None,
             anchors: Vec::new(),
             usage_baselines: BTreeMap::new(),
+            queue: Vec::new(),
         },
     );
     store.write_meta("s1", &updated).unwrap();
@@ -221,6 +223,7 @@ fn agent_meta_without_effort_deserializes_with_none() {
             native: None,
             anchors: Vec::new(),
             usage_baselines: BTreeMap::new(),
+            queue: Vec::new(),
         },
     );
     store.create_session("s1", &meta).unwrap();
@@ -307,6 +310,7 @@ fn agent_meta(engine_sessions: BTreeMap<String, String>) -> AgentMeta {
         native: None,
         anchors: Vec::new(),
         usage_baselines: BTreeMap::new(),
+        queue: Vec::new(),
     }
 }
 
@@ -428,6 +432,41 @@ fn usage_baselines_round_trip_and_old_meta_without_them_loads_empty() {
     assert!(read.agents["a1"].usage_baselines.is_empty());
     assert_eq!(read.agents["a1"].anchors[0].usage_baseline, None);
     assert_eq!(read.agents["a1"].anchors[0].sha256.as_deref(), Some("beef"));
+}
+
+#[test]
+fn a_queue_round_trips_in_accept_order_and_old_meta_without_it_loads_empty() {
+    let tmp = TempDir::new().unwrap();
+    let store = FsStore::open(tmp.path()).unwrap();
+    let mut agent = agent_meta(BTreeMap::new());
+    agent.queue = ["first", "[ctx] agent a2 failed: boom"]
+        .into_iter()
+        .map(|text| QueuedInput {
+            text: text.to_owned(),
+        })
+        .collect();
+    let mut meta = meta();
+    meta.agents.insert("a1".into(), agent);
+    store.create_session("s1", &meta).unwrap();
+    assert_eq!(store.read_meta("s1").unwrap(), meta);
+
+    let path = tmp.path().join("sessions/s1/meta.json");
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        value["agents"]["a1"]["queue"],
+        serde_json::json!([{"text": "first"}, {"text": "[ctx] agent a2 failed: boom"}])
+    );
+    let row = value["agents"]["a1"].as_object_mut().unwrap();
+    assert!(row.remove("queue").is_some());
+    fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    assert!(store.read_meta("s1").unwrap().agents["a1"].queue.is_empty());
+
+    // An empty queue is omitted from the written row.
+    store
+        .write_meta("s1", &store.read_meta("s1").unwrap())
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(value["agents"]["a1"].get("queue").is_none());
 }
 
 #[test]

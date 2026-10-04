@@ -63,7 +63,7 @@ fn reason(frame: &EventFrame) -> String {
 
 /// Creates a running session over a long quiet turn, arms append failures,
 /// and breaks it with a send, returning its id once the meta projection
-/// records the failure. The breaking send still returns ok.
+/// records the failure. The breaking send answers with the internal error.
 async fn broken_session(rig: &FaultRig) -> String {
     let sid = rig
         .manager
@@ -72,10 +72,12 @@ async fn broken_session(rig: &FaultRig) -> String {
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Running).await;
     rig.fault.fail_appends();
-    rig.manager
+    let err = rig
+        .manager
         .send(&sid, None, "trigger", None, None, None, true)
         .await
-        .unwrap();
+        .unwrap_err();
+    assert!(matches!(err, SessionError::Internal { .. }), "got {err:?}");
     wait_meta_failed(&rig.store, &sid).await;
     sid
 }
@@ -96,12 +98,15 @@ async fn a_failed_event_append_breaks_the_session_and_signals_broken() {
     let before = rig.store.events_after(&sid, 0).unwrap().len();
 
     // Arm appends, then trigger one: the agent.input append fails and
-    // breaks the session.
+    // breaks the session, and the send answers with the internal error
+    // instead of acknowledging an input it could not record.
     rig.fault.fail_appends();
-    rig.manager
+    let err = rig
+        .manager
         .send(&sid, None, "another", None, None, None, true)
         .await
-        .unwrap();
+        .unwrap_err();
+    assert!(matches!(err, SessionError::Internal { .. }), "got {err:?}");
 
     let frame = recv_broken(&mut sub).await;
     assert_eq!(frame.seq, 0, "the broken signal reserves seq 0");
@@ -252,4 +257,49 @@ async fn a_raw_log_open_failure_at_turn_start_breaks_the_session() {
 
     let meta = wait_meta_failed(&rig.store, &sid).await;
     assert_eq!(meta.state, SessionState::Failed);
+}
+
+#[tokio::test]
+async fn a_batch_whose_turn_never_starts_stays_at_the_head_of_the_queue() {
+    let rig: FaultRig = rig_fault(&[lines(&[final_line("first"), EXIT_OK.to_owned()])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("first"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    // The reopening turn bails at its raw-log open, before its
+    // turn.started: the batch it would have drained stays queued, in
+    // order, through the broken path's projection.
+    rig.fault.fail_raw_turns();
+    rig.manager
+        .run(
+            &sid,
+            None,
+            vec!["again".to_owned(), "and again".to_owned()],
+            None,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+    let meta = wait_meta_failed(&rig.store, &sid).await;
+    let queue: Vec<&str> = meta.agents["a1"]
+        .queue
+        .iter()
+        .map(|q| q.text.as_str())
+        .collect();
+    assert_eq!(queue, ["again", "and again"]);
+    let persisted = decode(&rig.store.events_after(&sid, 0).unwrap());
+    assert_eq!(
+        persisted
+            .iter()
+            .filter(|e| matches!(e, Event::TurnStarted(_)))
+            .count(),
+        1,
+        "only the first turn started"
+    );
 }

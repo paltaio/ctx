@@ -19,7 +19,7 @@ use ctx::session::{
     SessionSandboxRunner,
 };
 use ctx::store::{AgentMeta, FsStore, SessionMeta, Store};
-use ctx::wire::{AgentStatus, Caps, Event, SessionState};
+use ctx::wire::{AgentStatus, Caps, EngineDeathPolicy, Event, Policies, SessionState};
 
 #[path = "common/driver.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
@@ -30,7 +30,8 @@ mod common_fake;
 
 use common_driver::FakeDriver;
 use common_fake::{
-    EXIT_OK, ScriptEngine, create_spec, decode, final_line, lines, wait_state, wait_until,
+    EXIT_OK, ScriptEngine, bin_dir, create_spec, decode, final_line, lines, session_line,
+    sleep_line, wait_state, wait_until,
 };
 
 /// A stored session in the given state, with one live root agent bound
@@ -64,6 +65,7 @@ fn stored_meta(state: SessionState, engine_session: Option<&str>) -> SessionMeta
                 native: None,
                 anchors: Vec::new(),
                 usage_baselines: BTreeMap::new(),
+                queue: Vec::new(),
             },
         )]),
         pins: BTreeMap::new(),
@@ -334,6 +336,153 @@ async fn adoption_restores_cap_accounting() {
         store.read_meta("s-cap").unwrap().state,
         SessionState::Failed
     );
+}
+
+/// A manager over `store` with the given engine registered, its state
+/// dir at `state_dir`.
+fn manager_with(
+    store: &Arc<FsStore>,
+    state_dir: &Path,
+    engine: &Arc<ScriptEngine>,
+) -> SessionManager {
+    let mut config = ManagerConfig::default();
+    state_dir.clone_into(&mut config.state_dir);
+    let manager = SessionManager::new(
+        Arc::clone(store) as Arc<dyn Store>,
+        Arc::new(EventHub::default()),
+        Arc::new(LocalProcessRunner::with_bin_dir(bin_dir())),
+        config,
+    );
+    manager.register_engine(Arc::clone(engine) as Arc<dyn ctx::engine::Engine>);
+    manager
+}
+
+fn projected_queue(store: &FsStore, sid: &str, agent: &str) -> Vec<String> {
+    store.read_meta(sid).unwrap().agents[agent]
+        .queue
+        .iter()
+        .map(|q| q.text.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_failed_roots_queue_survives_a_daemon_restart_and_drains_on_the_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+
+    // The first daemon: the root's only turn fails with no resume
+    // allowed while two sends wait behind it.
+    let before = ScriptEngine::new(&[lines(&[
+        session_line("es-r"),
+        sleep_line(600),
+        r#"{"exit":"failed"}"#.to_owned(),
+    ])]);
+    let first = manager_with(&store, dir.path(), &before);
+    let mut spec = create_spec("start");
+    spec.policies = Some(Policies {
+        engine_death: Some(EngineDeathPolicy { resume_attempts: 0 }),
+        ..Policies::default()
+    });
+    let sid = first.create_session(spec).await.unwrap();
+    wait_until(&store, &sid, |events| {
+        events.iter().any(|e| matches!(e, Event::TurnStarted(_)))
+    })
+    .await;
+    for text in ["queued one", "queued two"] {
+        first
+            .send(&sid, None, text, None, None, None, true)
+            .await
+            .unwrap();
+    }
+    wait_state(&store, &sid, SessionState::Failed).await;
+    assert_eq!(
+        projected_queue(&store, &sid, "a1"),
+        vec!["queued one", "queued two"]
+    );
+
+    // The second daemon adopts the stored session: the queue comes back
+    // and nothing starts on its own.
+    let after = ScriptEngine::new(&[lines(&[final_line("delivered"), EXIT_OK.to_owned()])]);
+    let second = manager_with(&store, dir.path(), &after);
+    second.adopt_session(&sid).await.unwrap();
+    // A command the task answers runs only after `adopt` has.
+    second.session_state(&sid).await.unwrap();
+    assert!(after.specs().is_empty(), "adoption starts no turn");
+    assert_eq!(
+        projected_queue(&store, &sid, "a1"),
+        vec!["queued one", "queued two"]
+    );
+
+    // The reopen delivers the restored queue ahead of its own text, in
+    // one turn on the stored engine session.
+    second
+        .send(&sid, None, "after the restart", None, None, None, true)
+        .await
+        .unwrap();
+    wait_state(&store, &sid, SessionState::Completed).await;
+    let specs = after.specs();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(
+        specs[0].prompt,
+        "queued one\n\nqueued two\n\nafter the restart"
+    );
+    assert_eq!(specs[0].engine_session.as_deref(), Some("es-r"));
+    assert!(projected_queue(&store, &sid, "a1").is_empty());
+}
+
+#[tokio::test]
+async fn a_live_agents_restored_queue_starts_with_the_first_request_after_adoption() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+    let mut meta = stored_meta(SessionState::Running, Some("es-root"));
+    let mut child = meta.agents["a1"].clone();
+    child.parent_id = Some("a1".to_owned());
+    child.depth = 1;
+    child.engine_sessions = BTreeMap::from([("fake".to_owned(), "es-child".to_owned())]);
+    child.queue = vec![ctx::store::QueuedInput {
+        text: "child work".to_owned(),
+    }];
+    meta.agents.insert("a2".to_owned(), child);
+    store.create_session("s-live", &meta).unwrap();
+
+    let engine = ScriptEngine::new(&[
+        lines(&[final_line("done"), EXIT_OK.to_owned()]),
+        lines(&[final_line("done"), EXIT_OK.to_owned()]),
+    ]);
+    let manager = manager_with(&store, dir.path(), &engine);
+    manager.adopt_session("s-live").await.unwrap();
+    // A command the task answers runs only after `adopt` has.
+    manager.session_state("s-live").await.unwrap();
+    assert!(engine.specs().is_empty(), "adoption starts no turn");
+    assert_eq!(projected_queue(&store, "s-live", "a2"), vec!["child work"]);
+
+    // A send to the root starts the restored child alongside it.
+    manager
+        .send("s-live", None, "root work", None, None, None, true)
+        .await
+        .unwrap();
+    let mut prompts: Vec<(String, String, Option<String>)> = engine
+        .specs()
+        .into_iter()
+        .map(|s| (s.agent, s.prompt, s.engine_session))
+        .collect();
+    prompts.sort();
+    assert_eq!(
+        prompts,
+        vec![
+            (
+                "a1".to_owned(),
+                "root work".to_owned(),
+                Some("es-root".to_owned())
+            ),
+            (
+                "a2".to_owned(),
+                "child work".to_owned(),
+                Some("es-child".to_owned())
+            ),
+        ]
+    );
+    assert!(projected_queue(&store, "s-live", "a2").is_empty());
 }
 
 #[tokio::test]

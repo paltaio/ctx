@@ -277,10 +277,16 @@ pub struct AgentModelDiverged {
 
 /// An agent's turn began: queued input drained into one prompt and the
 /// engine invocation is underway. The consume counterpart to
-/// [`AgentInput`]; synthetic nudge turns fire it too.
+/// [`AgentInput`]: a turn without `nudge` consumes every earlier
+/// unconsumed input of its agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnStarted {
     pub agent_id: String,
+    /// A synthetic nudge turn (an engine-death or rate-limit resume, or
+    /// the result demand): it drains nothing and consumes no input.
+    /// Omitted on draining turns; an event without it consumes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nudge: bool,
 }
 
 /// An engine-switch carry replay was delivered as the prompt prefix of

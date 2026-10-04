@@ -139,6 +139,7 @@ async fn adoption_restores_the_stored_baseline_for_the_next_turn() {
                 native: None,
                 anchors: Vec::new(),
                 usage_baselines: BTreeMap::from([("fake".to_owned(), baseline("es-old", 0.05))]),
+                queue: Vec::new(),
             },
         )]),
         pins: BTreeMap::new(),
@@ -153,6 +154,7 @@ async fn adoption_restores_the_stored_baseline_for_the_next_turn() {
         }),
         Event::TurnStarted(TurnStarted {
             agent_id: "a1".to_owned(),
+            nudge: false,
         }),
         Event::AgentText(AgentText {
             agent_id: "a1".to_owned(),

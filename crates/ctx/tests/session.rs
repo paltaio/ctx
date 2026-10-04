@@ -24,7 +24,7 @@ use ctx::session::{
     ManagerConfig, PendingKind, PendingResolution, SandboxProcessRunner, SessionError,
     SessionManager, SpawnSpec,
 };
-use ctx::store::{FsStore, Store};
+use ctx::store::{AgentMeta, FsStore, SessionMeta, Store};
 use ctx::wire::{
     AgentStatus, Caps, EgressSpec, EngineDeathPolicy, Event, Policies, QuestionPolicy,
     RateLimitAction, RateLimitPolicy, RateLimitedAction, SessionState,
@@ -196,6 +196,26 @@ fn turn_starts(events: &[Event]) -> Vec<String> {
             Event::TurnStarted(t) => Some(t.agent_id.clone()),
             _ => None,
         })
+        .collect()
+}
+
+/// The `nudge` flag of every `turn.started`, in log order.
+fn turn_nudges(events: &[Event]) -> Vec<bool> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::TurnStarted(t) => Some(t.nudge),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The root agent's queue as the meta projection holds it.
+fn projected_queue(store: &FsStore, sid: &str) -> Vec<String> {
+    store.read_meta(sid).unwrap().agents["a1"]
+        .queue
+        .iter()
+        .map(|q| q.text.clone())
         .collect()
 }
 
@@ -460,6 +480,121 @@ async fn a_registered_grok_engine_seeds_its_domain_union_into_every_policy() {
         );
     }
     assert!(policy.check_connect("x.ai", 443).is_err());
+}
+
+/// The argv, stdin payload, and interactive flag of a sandbox exec.
+fn sandbox_parts(spec: &ExecSpec) -> Option<(&[String], Option<&str>, bool)> {
+    match spec {
+        ExecSpec::Sandbox {
+            argv,
+            stdin,
+            interactive,
+            ..
+        } => Some((argv, stdin.as_deref(), *interactive)),
+        ExecSpec::HostTask => None,
+    }
+}
+
+fn flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
+    argv.iter()
+        .position(|a| a == flag)
+        .map(|i| argv[i + 1].as_str())
+}
+
+#[tokio::test]
+async fn a_grok_resume_built_by_the_session_carries_the_prologue_and_runs_the_exec_path() {
+    // No grok binary exists in the test bin dir, so each spawn fails
+    // after its exec is recorded; the recorded argv is the assertion
+    // surface.
+    let rig = rig(&[]);
+    rig.manager
+        .register_engine(Arc::new(GrokEngine::new()) as Arc<dyn Engine>);
+    let grok_spec = |prompt: &str| {
+        let mut spec = create_spec(prompt);
+        spec.engine = "grok".to_owned();
+        spec.model = Some("grok-4.5".to_owned());
+        spec.profiles = BTreeMap::from([("grok".to_owned(), "default".to_owned())]);
+        spec.policies = death_policy(0);
+        spec
+    };
+
+    // A fresh grok turn is watched: the armed ladder routes it to the
+    // ACP drive.
+    let fresh = rig
+        .manager
+        .create_session(grok_spec("start"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &fresh, SessionState::Failed).await;
+    let specs = rig.runner.specs();
+    assert_eq!(specs.len(), 1);
+    let (argv, _, interactive) = sandbox_parts(&specs[0]).unwrap();
+    assert_eq!(argv[1..3], ["agent", "--always-approve"]);
+    assert!(interactive);
+    assert_eq!(argv.last().map(String::as_str), Some("stdio"));
+
+    // A root holding a stored grok session resumes it on its next turn.
+    let stored = "8f2c1b8e-6d0f-4a4e-9b1c-2f3a4b5c6d7e";
+    let meta = SessionMeta {
+        owner: None,
+        lineage: None,
+        config: grok_spec("earlier work"),
+        state: SessionState::Running,
+        agents: BTreeMap::from([(
+            "a1".to_owned(),
+            AgentMeta {
+                parent_id: None,
+                engine: "grok".to_owned(),
+                model: "grok-4.5".to_owned(),
+                effort: None,
+                definition: None,
+                tools: None,
+                max_turns: None,
+                system_prompt_extra: None,
+                depth: 0,
+                status: None,
+                engine_sessions: BTreeMap::from([("grok".to_owned(), stored.to_owned())]),
+                engine_marks: BTreeMap::new(),
+                pending_rebind: None,
+                turns_used: 1,
+                spent_usd: 0.0,
+                native: None,
+                anchors: Vec::new(),
+                usage_baselines: BTreeMap::new(),
+                queue: Vec::new(),
+            },
+        )]),
+        pins: BTreeMap::new(),
+        kit: None,
+    };
+    rig.store.create_session("s-grok-resume", &meta).unwrap();
+    rig.manager.adopt_session("s-grok-resume").await.unwrap();
+    rig.manager
+        .send("s-grok-resume", None, "carry on", None, None, None, true)
+        .await
+        .unwrap();
+    wait_state(&rig.store, "s-grok-resume", SessionState::Failed).await;
+
+    // The resume composes the harness prologue as its rules value, so
+    // it runs the exec path: the stored id rides -r beside --rules, and
+    // the drive's session/load and model pin never happen.
+    let specs = rig.runner.specs();
+    assert_eq!(specs.len(), 2);
+    let (argv, stdin, interactive) = sandbox_parts(&specs[1]).unwrap();
+    assert_eq!(argv[1], "--prompt-file");
+    assert!(
+        !argv
+            .iter()
+            .any(|a| a == "agent" || a == "stdio" || a == "-s")
+    );
+    assert_eq!(flag_value(argv, "-r"), Some(stored));
+    let rules = flag_value(argv, "--rules").unwrap();
+    assert!(
+        rules.starts_with("ctx harness instructions."),
+        "the rules value is the harness prologue: {rules:?}"
+    );
+    assert_eq!(stdin, None);
+    assert!(!interactive);
 }
 
 #[tokio::test]
@@ -2030,6 +2165,292 @@ async fn exhausted_deaths_fail_the_session_with_a_recoverable_reference() {
             .get("fake")
             .map(String::as_str),
         Some("es-gone")
+    );
+}
+
+/// A root whose first turn reports a failed end while a send and a
+/// two-message run queue behind it; the one resume runs the
+/// continuation nudge and dies mid-stream, failing the root. The third
+/// script serves the turn after the reopen.
+async fn failed_root_with_queued_inputs() -> (Rig, String) {
+    let mut spec = create_spec("fragile");
+    spec.policies = death_policy(1);
+    let rig = rig(&[
+        lines(&[
+            session_line("es-q"),
+            sleep_line(800),
+            EXIT_FAILED.to_owned(),
+        ]),
+        lines(&[session_line("es-q")]),
+        lines(&[final_line("back on track"), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_until(&rig.store, &sid, |events| turn_starts(events).len() == 1).await;
+    rig.manager
+        .send(&sid, None, "queued send", None, None, None, true)
+        .await
+        .unwrap();
+    rig.manager
+        .run(
+            &sid,
+            None,
+            vec!["batch one".to_owned(), "batch two".to_owned()],
+            None,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Failed).await;
+    (rig, sid)
+}
+
+#[tokio::test]
+async fn a_failed_root_keeps_inputs_queued_behind_it_and_a_reopen_delivers_them_first() {
+    let (rig, sid) = failed_root_with_queued_inputs().await;
+    let events = decode(&rig.store.events_after(&sid, 0).unwrap());
+    let expected: Vec<(String, String)> = ["fragile", "queued send", "batch one", "batch two"]
+        .iter()
+        .map(|text| ("a1".to_owned(), (*text).to_owned()))
+        .collect();
+    assert_eq!(
+        inputs(&events),
+        expected,
+        "every queued message is on the log as an input"
+    );
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2, "no turn ran the queued messages yet");
+    assert_eq!(
+        specs[1].prompt,
+        "[ctx] Your previous turn ended unexpectedly. Continue the task from where it stopped.",
+        "the resume runs the nudge alone"
+    );
+    assert_eq!(specs[1].engine_session.as_deref(), Some("es-q"));
+    assert_eq!(
+        turn_nudges(&events),
+        vec![false, true],
+        "the resume's turn.started marks it a nudge, so nothing reads the queued inputs as consumed"
+    );
+    assert_eq!(
+        finishes(&events),
+        vec![(
+            "a1".to_owned(),
+            AgentStatus::Failed,
+            Some("engine stream ended mid-turn".to_owned())
+        )]
+    );
+    assert_eq!(
+        projected_queue(&rig.store, &sid),
+        vec!["queued send", "batch one", "batch two"],
+        "the failed root keeps its queue in the projection"
+    );
+
+    // A reopen revives the root on its stored engine session; the kept
+    // messages run first, in accept order, in one turn with the new send.
+    rig.manager
+        .send(&sid, None, "after the failure", None, None, None, true)
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 3);
+    assert_eq!(
+        specs[2].prompt,
+        "queued send\n\nbatch one\n\nbatch two\n\nafter the failure"
+    );
+    assert_eq!(specs[2].engine_session.as_deref(), Some("es-q"));
+    assert_eq!(turn_nudges(&events), vec![false, true, false]);
+    assert!(
+        state_seq(&events).contains(&(SessionState::Running, Some("reopened by send".to_owned()))),
+        "got {:?}",
+        state_seq(&events)
+    );
+    assert_eq!(results(&events), vec![("back on track".to_owned(), None)]);
+    assert!(projected_queue(&rig.store, &sid).is_empty());
+}
+
+#[tokio::test]
+async fn an_empty_run_revives_a_failed_root_holding_kept_input() {
+    let (rig, sid) = failed_root_with_queued_inputs().await;
+    rig.manager
+        .run(&sid, None, vec![], None, None, None, true)
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 3);
+    assert_eq!(specs[2].prompt, "queued send\n\nbatch one\n\nbatch two");
+    assert_eq!(specs[2].engine_session.as_deref(), Some("es-q"));
+    assert!(
+        state_seq(&events).contains(&(SessionState::Running, Some("reopened by send".to_owned()))),
+        "got {:?}",
+        state_seq(&events)
+    );
+    assert_eq!(inputs(&events).len(), 4, "the empty run adds no input");
+    assert!(projected_queue(&rig.store, &sid).is_empty());
+}
+
+#[tokio::test]
+async fn a_kill_drops_the_queue_behind_a_running_turn() {
+    let rig = rig(&[lines(&[sleep_line(5000), EXIT_OK.to_owned()])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("long"))
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| turn_starts(events).len() == 1).await;
+    rig.manager
+        .send(&sid, None, "never runs", None, None, None, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        projected_queue(&rig.store, &sid),
+        vec!["never runs"],
+        "an accepted send is projected before the reply"
+    );
+
+    rig.manager.kill(&sid).await.unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Killed).await;
+    assert!(projected_queue(&rig.store, &sid).is_empty());
+    assert!(events.iter().any(|e| matches!(e, Event::Log(l)
+        if l.level == "info" && l.message == "agent a1 is terminal; 1 queued input(s) discarded")));
+    assert_eq!(rig.engine.specs().len(), 1);
+}
+
+#[tokio::test]
+async fn a_cap_exceeded_finish_drops_its_queue() {
+    let rig = rig(&[lines(&[
+        sleep_line(400),
+        final_line("only turn"),
+        EXIT_OK.to_owned(),
+    ])]);
+    let mut spec = create_spec("capped");
+    spec.caps = caps(|c| c.max_turns_per_agent = Some(1));
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_until(&rig.store, &sid, |events| turn_starts(events).len() == 1).await;
+    rig.manager
+        .send(&sid, None, "over the cap", None, None, None, true)
+        .await
+        .unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
+    assert_eq!(
+        finishes(&events),
+        vec![(
+            "a1".to_owned(),
+            AgentStatus::CapExceeded,
+            Some("turn cap exhausted".to_owned())
+        )]
+    );
+    assert!(projected_queue(&rig.store, &sid).is_empty());
+    assert!(events.iter().any(|e| matches!(e, Event::Log(l)
+        if l.level == "info" && l.message == "agent a1 is terminal; 1 queued input(s) discarded")));
+    assert_eq!(rig.engine.specs().len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_childs_kept_queue_leaves_the_session_quiet_and_rides_its_revival() {
+    let mut spec = create_spec("orchestrate");
+    spec.policies = death_policy(0);
+    let rig = rig(&[
+        // Root turn 1: outlives the child's failure.
+        lines(&[
+            sleep_line(1000),
+            final_line("phase one"),
+            EXIT_OK.to_owned(),
+        ]),
+        // Child: fails outright while a send waits behind its turn.
+        lines(&[sleep_line(400), EXIT_FAILED.to_owned()]),
+        // Root turn 2: the failure notice; quiet end.
+        lines(&[final_line("handled"), EXIT_OK.to_owned()]),
+        // Child revival turn.
+        lines(&[final_line("child redone"), EXIT_OK.to_owned()]),
+        // Root turn 3: the revived child's summary.
+        lines(&[final_line("all done"), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("fragile work"))
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        turn_starts(events).iter().any(|id| id == "a2")
+    })
+    .await;
+    rig.manager
+        .send(&sid, Some("a2"), "kept for later", None, None, None, true)
+        .await
+        .unwrap();
+
+    // The child's kept queue is not outstanding work: the root's notice
+    // turn ends quiet and completes the session.
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert!(finishes(&events).contains(&(
+        "a2".to_owned(),
+        AgentStatus::Failed,
+        Some("engine reported a failed turn".to_owned())
+    )));
+    assert_eq!(
+        states_only(&events),
+        vec![
+            SessionState::Created,
+            SessionState::Running,
+            SessionState::Completed,
+        ]
+    );
+    assert_eq!(results(&events), vec![("handled".to_owned(), None)]);
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 3, "the kept send ran no turn");
+    assert_eq!(
+        specs[2].prompt,
+        "[ctx] Agent a2 failed: engine reported a failed turn"
+    );
+    let kept: Vec<String> = rig.store.read_meta(&sid).unwrap().agents["a2"]
+        .queue
+        .iter()
+        .map(|q| q.text.clone())
+        .collect();
+    assert_eq!(kept, vec!["kept for later"]);
+
+    // A send revives the child: the kept entry runs first, batched with
+    // the new text. Its summary revives the root, and the session
+    // completes again.
+    rig.manager
+        .send(
+            &sid,
+            Some("a2"),
+            "after the completion",
+            None,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    let events = wait_until(&rig.store, &sid, |events| {
+        results(events).len() == 2 && states_only(events).last() == Some(&SessionState::Completed)
+    })
+    .await;
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 5);
+    assert_eq!(specs[3].agent, "a2");
+    assert_eq!(specs[3].prompt, "kept for later\n\nafter the completion");
+    assert_eq!(specs[4].prompt, "[ctx] Agent a2 completed: child redone");
+    assert!(
+        state_seq(&events).contains(&(SessionState::Running, Some("revived by send".to_owned()))),
+        "got {:?}",
+        state_seq(&events)
+    );
+    assert_eq!(
+        results(&events),
+        vec![("handled".to_owned(), None), ("all done".to_owned(), None)]
+    );
+    assert!(
+        rig.store.read_meta(&sid).unwrap().agents["a2"]
+            .queue
+            .is_empty()
     );
 }
 

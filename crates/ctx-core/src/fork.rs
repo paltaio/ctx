@@ -184,8 +184,9 @@ pub fn mechanism(anchor: &ForkAnchor, overrides: &ForkOverrides) -> ForkMechanis
 /// the carry renderer consumes for the root agent: its inputs, its
 /// final texts, its tool starts with their finishes, and its turn
 /// starts. Inputs the boundary turn left unconsumed - accepted after
-/// the last turn start and not injected into the running turn - are
-/// resolved out here, where the `agent.steered` records are in view:
+/// the last consuming (non-nudge) turn start and not injected into the
+/// running turn - are resolved out here, where the `agent.steered`
+/// records are in view:
 /// the parent's model never saw a queued-unconsumed input, while an
 /// injected steer is consumed conversation the replay must render.
 pub fn prefix_frames(frames: &[EventFrame], boundary: u64) -> Vec<EventFrame> {
@@ -204,7 +205,8 @@ pub fn prefix_frames(frames: &[EventFrame], boundary: u64) -> Vec<EventFrame> {
         .iter()
         .rev()
         .find(|(seq, event)| {
-            *seq <= boundary && matches!(event, Event::TurnStarted(turn) if turn.agent_id == root)
+            *seq <= boundary
+                && matches!(event, Event::TurnStarted(turn) if turn.agent_id == root && !turn.nudge)
         })
         .map(|(seq, _)| *seq);
     let mut calls: BTreeSet<&str> = BTreeSet::new();
@@ -384,9 +386,10 @@ fn root_agent(events: &[(u64, Event)]) -> Option<&str> {
 
 /// The seq resolution aims at. A seq naming a root `agent.input` moves
 /// to just before the turn that consumed the input: the turn running at
-/// accept for an injected steer, else the next root turn to start - the
-/// log tail when none has started yet, since the eventual consumer sits
-/// past every boundary known now. Any other seq is its own target.
+/// accept for an injected steer, else the next root turn to start that
+/// is not a nudge - the log tail when none has started yet, since the
+/// eventual consumer sits past every boundary known now. Any other seq
+/// is its own target.
 fn boundary_target(events: &[(u64, Event)], root: Option<&str>, seq: u64, tail: u64) -> u64 {
     let Some(root) = root else {
         return seq;
@@ -400,7 +403,8 @@ fn boundary_target(events: &[(u64, Event)], root: Option<&str>, seq: u64, tail: 
     events
         .iter()
         .find(|(s, event)| {
-            *s > seq && matches!(event, Event::TurnStarted(turn) if turn.agent_id == root)
+            *s > seq
+                && matches!(event, Event::TurnStarted(turn) if turn.agent_id == root && !turn.nudge)
         })
         .map_or(tail, |(s, _)| *s - 1)
 }
@@ -562,6 +566,7 @@ mod tests {
                     native: None,
                     anchors,
                     usage_baselines: BTreeMap::new(),
+                    queue: Vec::new(),
                 },
             )]),
             pins: BTreeMap::new(),
@@ -597,6 +602,14 @@ mod tests {
     fn turn() -> Event {
         Event::TurnStarted(TurnStarted {
             agent_id: "a1".to_owned(),
+            nudge: false,
+        })
+    }
+
+    fn nudge_turn() -> Event {
+        Event::TurnStarted(TurnStarted {
+            agent_id: "a1".to_owned(),
+            nudge: true,
         })
     }
 
@@ -846,6 +859,36 @@ mod tests {
         ]);
         let kept: Vec<u64> = prefix_frames(&log, 9).iter().map(|f| f.seq).collect();
         assert_eq!(kept, vec![2, 3, 5, 8]);
+    }
+
+    #[test]
+    fn a_nudge_turn_neither_consumes_an_input_nor_resolves_its_seq() {
+        // started(1) input(2) turn(3) input-queued(4) nudge(5) usage(6)
+        // input(7) turn(8) usage(9): the nudge resumed the first turn, so
+        // the queued input at 4 waits for the draining turn at 8.
+        let log = frames(&[
+            started(),
+            input("one"),
+            turn(),
+            input("queued"),
+            nudge_turn(),
+            usage(),
+            input("two"),
+            turn(),
+            usage(),
+        ]);
+        let kept: Vec<u64> = prefix_frames(&log, 6).iter().map(|f| f.seq).collect();
+        assert_eq!(
+            kept,
+            vec![2, 3, 5],
+            "the queued input is unconsumed at the nudge turn's boundary"
+        );
+        let meta = meta_with(vec![anchor(6), anchor(9)]);
+        assert_eq!(
+            resolve(&meta, &log, Some(4)).unwrap().seq,
+            6,
+            "the consumer is the draining turn at 8, so the nudge boundary precedes it"
+        );
     }
 
     #[test]
