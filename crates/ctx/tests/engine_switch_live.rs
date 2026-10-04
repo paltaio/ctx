@@ -13,7 +13,9 @@
 //! tail under the default `carry_output` policy; an opencode root's
 //! codeword, trimmed out of a switch carry under a small `carry_budget`,
 //! is read back by codex through the `ctx history` command the carry
-//! names.
+//! names; two differently bound sends queued behind a running codex turn
+//! run in order, one on opencode and one back on codex, each turn listing
+//! exactly its own input.
 //!
 //! Run explicitly (needs a logged-in host claude, a logged-in host
 //! codex - `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
@@ -1215,6 +1217,201 @@ async fn a_claude_root_switches_into_grok_and_back_at_the_catalog_window() {
             "one agent.engine per accepted rebind"
         );
         eprintln!("grok resume ok: session {grok_id} resumed with a bridge, answer {answer:?}");
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+}
+
+const SLOW_PROMPT: &str = "Use your shell tool to run exactly this one command: sleep 20\n\
+    Do not run anything else. Then reply with exactly one word: done";
+
+const ALPHA_PROMPT: &str = "Do not run any tools. Reply with exactly one word: alpha";
+
+const BRAVO_PROMPT: &str = "Do not run any tools. Reply with exactly one word: bravo";
+
+/// Each root turn as `(engine, inputs)`: the engine the root ran on at
+/// its `turn.started`, tracked from its start and `agent.engine` events,
+/// and the turn's listed input seqs.
+fn root_turn_engines(log: &[(u64, Event)]) -> Vec<(String, Option<Vec<u64>>)> {
+    let mut engine = String::new();
+    let mut turns = Vec::new();
+    for (_, event) in log {
+        match event {
+            Event::AgentStarted(s) if s.agent_id == "a1" => engine.clone_from(&s.engine),
+            Event::AgentEngine(e) if e.agent_id == "a1" => engine.clone_from(&e.engine),
+            Event::TurnStarted(t) if t.agent_id == "a1" => {
+                turns.push((engine.clone(), t.inputs.clone()));
+            }
+            _ => {}
+        }
+    }
+    turns
+}
+
+/// A codex root runs a slow command while two sends queue behind it, the
+/// first bound to opencode and the second back to codex: the sends run
+/// in accept order, one turn each on its own engine, every turn listing
+/// exactly the `agent.input` row it drains, and the opencode turn's
+/// prompt never holds the codex-bound send.
+#[tokio::test]
+#[ignore = "requires the local docker daemon, codex credentials, and an OPENROUTER_API_KEY"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one choreography drives the queued sends, turn order, and input listing assertions"
+)]
+async fn differently_bound_sends_behind_a_codex_turn_run_on_their_own_engines() {
+    build_test_image().await;
+    let (state, _codex_profile) = seed_state(&LiveEngine::codex()).await;
+    seed_engine(state.path(), &LiveEngine::opencode()).await;
+    let state_dir = state.path().to_owned();
+    let reads = FsStore::open(&state_dir).unwrap();
+
+    let mut config = test_config(&state_dir);
+    config.engines.insert(
+        "opencode".to_owned(),
+        EngineConfig {
+            windows: BTreeMap::from([(OPENCODE_MODEL.to_owned(), OPENCODE_WINDOW)]),
+            ..EngineConfig::default()
+        },
+    );
+    let ctx = Ctx::builder().config(config).build().await.unwrap();
+    let sess = ctx
+        .create_session(switch_spec(
+            &["codex", "opencode"],
+            "codex",
+            CODEX_MODEL,
+            Some("low"),
+            SLOW_PROMPT,
+        ))
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("live queued-bindings session {sid} created");
+
+    let outcome = AssertUnwindSafe(async {
+        // Both sends land while the codex turn's command still runs.
+        wait_until(&reads, &sid, STAGE_WAIT, |events| {
+            events
+                .iter()
+                .any(|e| matches!(e, Event::ToolStarted(t) if t.tool == "bash"))
+        })
+        .await;
+        sess.send_with_engine(ALPHA_PROMPT, "opencode", Some(OPENCODE_MODEL), None)
+            .await
+            .unwrap();
+        sess.send_with_engine(BRAVO_PROMPT, "codex", Some(CODEX_MODEL), Some("low"))
+            .await
+            .unwrap();
+        let queued = seq_log(&reads, &sid);
+        assert_eq!(
+            root_turn_engines(&queued).len(),
+            1,
+            "both sends queued behind the running turn"
+        );
+
+        // The queued sends keep the session busy, so it completes once,
+        // after the third turn.
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| {
+            let third = events
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| matches!(e, Event::TurnStarted(t) if t.agent_id == "a1"))
+                .nth(2)
+                .map(|(i, _)| i);
+            third.is_some_and(|third| completions(&events[third..]) >= 1)
+        })
+        .await;
+        assert_eq!(
+            completions(&events),
+            1,
+            "one completion for the three turns"
+        );
+        let log = seq_log(&reads, &sid);
+        let row = |text: &str| {
+            log.iter()
+                .find_map(|(seq, e)| match e {
+                    Event::AgentInput(i) if i.agent_id == "a1" && i.text == text => Some(*seq),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(
+            root_turn_engines(&log),
+            vec![
+                ("codex".to_owned(), Some(vec![row(SLOW_PROMPT)])),
+                ("opencode".to_owned(), Some(vec![row(ALPHA_PROMPT)])),
+                ("codex".to_owned(), Some(vec![row(BRAVO_PROMPT)])),
+            ],
+            "each send runs its own turn on its own engine, listing its own row"
+        );
+        assert_eq!(
+            engine_switches(&events),
+            vec!["opencode".to_owned(), "codex".to_owned()],
+            "one agent.engine per applied binding"
+        );
+        let bound = log
+            .iter()
+            .find_map(|(_, e)| match e {
+                Event::AgentInput(i) if i.text == BRAVO_PROMPT => Some(i.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            (
+                bound.engine.as_deref(),
+                bound.model.as_deref(),
+                bound.effort.as_deref()
+            ),
+            (Some("codex"), Some(CODEX_MODEL), Some("low")),
+            "the bound row records its binding"
+        );
+        assert_carry_follows_turn_started(&events);
+
+        let opencode_state = state_dir
+            .join("sessions")
+            .join(&sid)
+            .join("engine")
+            .join("opencode");
+        assert!(
+            tree_holds(&opencode_state, &["word: alpha"]),
+            "opencode's session store holds its own send"
+        );
+        assert!(
+            !tree_holds(&opencode_state, &["word: bravo"]),
+            "the opencode turn never received the codex-bound send"
+        );
+        // The codex turn resumes its stored thread with a bridge over
+        // the opencode turn; the bridge never reads the turn's own send
+        // as prior work.
+        let codex_id = root_engine_session(&reads, &sid, "codex");
+        let rollout = native_record(&state_dir, &sid, "codex", &codex_id);
+        let bridged: Vec<&str> = rollout
+            .lines()
+            .filter(|line| line.contains(BRIDGE_BEGIN))
+            .collect();
+        assert!(
+            !bridged.is_empty()
+                && bridged
+                    .iter()
+                    .all(|line| line.matches("word: bravo").count() == 1),
+            "the bridged codex prompt holds the send exactly once"
+        );
+        eprintln!(
+            "queued bindings ok: answers {:?}",
+            events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::SessionResult(r) => Some(r.text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        );
     })
     .catch_unwind()
     .await;
