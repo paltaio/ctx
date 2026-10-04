@@ -1568,6 +1568,10 @@ struct OauthExpiry {
 /// Thinking content surfaces once per block as [`Event::AgentReasoning`]
 /// from the snapshot.
 #[derive(Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent per-turn stream flags, not a state machine"
+)]
 pub struct ClaudeParser {
     outcome: TurnOutcome,
     /// Tool calls already announced, by tool use id.
@@ -1617,6 +1621,9 @@ pub struct ClaudeParser {
     /// only, so they are the turn's usage and are never stored as a
     /// baseline; an unknown version reads as cumulative.
     cli_version: Option<(u64, u64, u64)>,
+    /// Whether a `system/init` line arrived this turn; a resume of a
+    /// missing conversation fails before the CLI emits one.
+    saw_init: bool,
 }
 
 /// What kind of native node a task backs.
@@ -1770,6 +1777,7 @@ impl ClaudeParser {
     }
 
     fn on_init(&mut self, record: &Map<String, Value>) -> Vec<Event> {
+        self.saw_init = true;
         let model = record.get("model").and_then(Value::as_str).unwrap_or("?");
         // `init.model` is the requested id, not the serving one:
         // it does not flip on a provider swap, so it anchors the
@@ -2035,6 +2043,9 @@ impl ClaudeParser {
         }
         events.extend(self.harvest_runtime_window(record));
         self.outcome.end = Some(classify_result(record));
+        if !self.saw_init && is_lost_session(record) {
+            self.outcome.lost_session = true;
+        }
         events
     }
 
@@ -2602,6 +2613,29 @@ fn classify_result(record: &Map<String, Value>) -> TurnEnd {
         return TurnEnd::Interrupted;
     }
     TurnEnd::Failed
+}
+
+/// The `errors[]` prefix of a `--resume` whose conversation the CLI
+/// cannot find.
+const LOST_SESSION_PREFIX: &str = "No conversation found with session ID: ";
+
+/// Whether a `result` line is the failed resume of a missing
+/// conversation: an `error_during_execution` error that ran no turns
+/// and names the session. The caller also requires that no
+/// `system/init` preceded it.
+fn is_lost_session(record: &Map<String, Value>) -> bool {
+    record.get("subtype").and_then(Value::as_str) == Some("error_during_execution")
+        && record.get("is_error").and_then(Value::as_bool) == Some(true)
+        && record.get("num_turns").and_then(Value::as_u64) == Some(0)
+        && record
+            .get("errors")
+            .and_then(Value::as_array)
+            .is_some_and(|errors| {
+                errors
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|error| error.starts_with(LOST_SESSION_PREFIX))
+            })
 }
 
 /// The engine session's reported totals from the `result` line: tokens

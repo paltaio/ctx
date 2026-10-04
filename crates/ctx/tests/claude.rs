@@ -2304,6 +2304,45 @@ fn result_errors_classify_interrupted_versus_failed() {
 }
 
 #[test]
+fn a_resume_of_a_missing_conversation_flags_lost_session() {
+    let (_, outcome) = parse_fixture("lost-session.jsonl");
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert!(outcome.lost_session);
+}
+
+#[test]
+fn lost_session_needs_the_pre_init_zero_turn_error_shape() {
+    let lost =
+        fs::read_to_string(common_turn::fixture_path("claude", "lost-session.jsonl")).unwrap();
+    let lost = lost.trim_end();
+    let swap = |from: &str, to: &str| {
+        assert!(lost.contains(from), "fixture carries {from}");
+        lost.replace(from, to)
+    };
+    let init = r#"{"type":"system","subtype":"init","model":"haiku"}"#;
+    let success = swap(
+        r#""subtype":"error_during_execution""#,
+        r#""subtype":"success""#,
+    );
+    let one_turn = swap(r#""num_turns":0"#, r#""num_turns":1"#);
+    let other_error = swap(
+        r#""errors":["No conversation found with session ID: 44444444-4444-4444-8444-444444444444"]"#,
+        r#""errors":["API connection lost"]"#,
+    );
+    let not_error = swap(r#""is_error":true"#, r#""is_error":false"#);
+    for lines in [
+        vec![init, lost],
+        vec![success.as_str()],
+        vec![one_turn.as_str()],
+        vec![other_error.as_str()],
+        vec![not_error.as_str()],
+    ] {
+        let (_, outcome) = feed(Box::new(ClaudeParser::default()), &lines);
+        assert!(!outcome.lost_session, "{lines:?}");
+    }
+}
+
+#[test]
 fn failed_tool_results_carry_the_error_text() {
     let mut parser = ClaudeParser::default();
     let events = parser.feed_line(
