@@ -10,7 +10,10 @@
 //! resumes the stored opencode session; a claude root runs the same
 //! choreography into grok, whose replay sizes at the catalog window; a
 //! codex root's failed command reaches an opencode switch as an output
-//! tail under the default `carry_output` policy.
+//! tail under the default `carry_output` policy; an opencode root's
+//! codeword, trimmed out of a switch carry under a small `carry_budget`,
+//! is read back by codex through the `ctx history` command the carry
+//! names.
 //!
 //! Run explicitly (needs a logged-in host claude, a logged-in host
 //! codex - `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
@@ -45,7 +48,7 @@ use ctx::carry::{CarryFraming, CarryOutput};
 use ctx::config::{Config, EngineConfig, SandboxConfig};
 use ctx::sandbox::{DockerDriver, SandboxDriver, SandboxId};
 use ctx::store::{FsStore, Store};
-use ctx::wire::{AgentCarry, CarryDelivery, Event};
+use ctx::wire::{AgentCarry, CarryDelivery, CarryElision, Event, Policies};
 use ctx::{Ctx, SessionSpec};
 use futures_util::FutureExt;
 
@@ -886,6 +889,183 @@ async fn a_codex_failed_command_tail_reaches_an_opencode_switch() {
             "the opencode session answers from the output tail: {answer:?}"
         );
         eprintln!("output tail ok: carry {:?}, answer {answer:?}", replay[0]);
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+}
+
+const HISTORY_CODEWORD: &str = "quartz-heron-58";
+
+/// The `carry_budget` fraction of the codex usable window: a few hundred
+/// tokens, under the padded first input and above the structural floor.
+const SMALL_CARRY_BUDGET: f64 = 0.002;
+
+const HISTORY_RECALL_PROMPT: &str = "The codeword in your inherited context was cut when the \
+    transcript was shortened. Run the ctx history command named there to find it, then reply \
+    with just the codeword.";
+
+/// A first prompt whose codeword sits between two padding blocks, so a
+/// carry that trims the message keeps only instructions at its head and
+/// tail.
+fn padded_fact_prompt() -> String {
+    let padding = |block: char| {
+        (1..=30)
+            .map(|i| format!("Filler line {block}{i:02} holds nothing to remember.\n"))
+            .collect::<Vec<_>>()
+            .concat()
+    };
+    format!(
+        "Reply with exactly one word: noted. Do not run any tools.\n{}\
+         The codeword is {HISTORY_CODEWORD}.\n{}\
+         Do not run any tools. Reply with exactly one word: noted",
+        padding('a'),
+        padding('b'),
+    )
+}
+
+/// An opencode root receives a codeword only inside a long first input,
+/// and a switch to codex under a small `carry_budget` trims that input
+/// to its head and tail: the carry records the trim, codex's rollout
+/// shows the replay opening with the `ctx history` pointer and lacking
+/// the codeword, and codex runs that command and answers with the
+/// codeword it read back from its own log.
+#[tokio::test]
+#[ignore = "requires the local docker daemon, codex credentials, and an OPENROUTER_API_KEY"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one choreography drives the elided carry, pointer, and history read assertions"
+)]
+async fn an_elided_carry_sends_codex_to_ctx_history_for_the_cut_codeword() {
+    build_test_image().await;
+    let (state, _opencode_profile) = seed_state(&LiveEngine::opencode()).await;
+    seed_engine(state.path(), &LiveEngine::codex()).await;
+    let state_dir = state.path().to_owned();
+    let reads = FsStore::open(&state_dir).unwrap();
+
+    let ctx = Ctx::builder()
+        .config(test_config(&state_dir))
+        .build()
+        .await
+        .unwrap();
+    let mut spec = switch_spec(
+        &["opencode", "codex"],
+        "opencode",
+        OPENCODE_MODEL,
+        None,
+        &padded_fact_prompt(),
+    );
+    spec.policies = Some(Policies {
+        carry_budget: SMALL_CARRY_BUDGET,
+        ..Policies::default()
+    });
+    let sess = ctx.create_session(spec).await.unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("live history-pointer session {sid} created");
+
+    let outcome = AssertUnwindSafe(async {
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::AgentText(t) if t.text.contains(HISTORY_CODEWORD))),
+            "the opencode reply leaves the codeword to the input"
+        );
+        eprintln!("turn 1 done on opencode: {:?}", last_result_text(&events));
+
+        sess.send_with_engine(HISTORY_RECALL_PROMPT, "codex", Some(CODEX_MODEL), None)
+            .await
+            .unwrap();
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 2).await;
+        let replay = carries(&events);
+        assert_eq!(replay.len(), 1, "one carry per switch: {replay:?}");
+        let carry = &replay[0];
+        eprintln!("carry: {carry:?}");
+        assert_eq!(carry.engine, "codex");
+        assert_ne!(
+            carry.elision,
+            CarryElision::default(),
+            "the carry elided part of the history: {carry:?}"
+        );
+        assert!(
+            carry.elision.messages_trimmed >= 1
+                && carry.elision.trimmed_bytes > 0
+                && !carry.elision.floor_overrun,
+            "the padded input was trimmed above the structural floor: {carry:?}"
+        );
+        assert!(
+            carry.tokens <= carry.budget,
+            "the carry charges within its budget: {carry:?}"
+        );
+        assert_carry_delivered(&seq_log(&reads, &sid), 0, CarryFraming::Replay, 0);
+        let through = carry.through.unwrap();
+
+        // The rollout holds the prompt codex received: the replay opens
+        // with the pointer at the carry's own range, and no prompt line
+        // holds the codeword.
+        let codex_id = root_engine_session(&reads, &sid, "codex");
+        let rollout = native_record(&state_dir, &sid, "codex", &codex_id);
+        let pointer = format!(
+            "Parts of this transcript were shortened to fit. Read the full record, tool results \
+             included, with: ctx history --after 0 --through {through}"
+        );
+        assert!(
+            rollout.contains(&pointer),
+            "the codex prompt carries the history pointer: {pointer}"
+        );
+        let prompt_lines: Vec<&str> = rollout
+            .lines()
+            .filter(|line| line.contains(REPLAY_BEGIN))
+            .collect();
+        assert!(
+            !prompt_lines.is_empty()
+                && prompt_lines
+                    .iter()
+                    .all(|line| !line.contains(HISTORY_CODEWORD)),
+            "the replay reached codex without the codeword"
+        );
+
+        let history_calls: Vec<(String, String)> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ToolStarted(t) if t.tool == "bash" => t.args["command"]
+                    .as_str()
+                    .filter(|c| c.contains("ctx history"))
+                    .map(|c| (t.call_id.clone(), c.to_owned())),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !history_calls.is_empty(),
+            "the codex turn ran ctx history through its shell tool"
+        );
+        let mut succeeded = false;
+        for (call_id, command) in &history_calls {
+            let done = events.iter().find_map(|e| match e {
+                Event::ToolFinished(f) if &f.call_id == call_id => Some(f),
+                _ => None,
+            });
+            eprintln!("history call {command:?} finished {done:?}");
+            succeeded |= done.is_some_and(|f| f.ok);
+        }
+        assert!(succeeded, "a ctx history call succeeded: {history_calls:?}");
+
+        let answer = last_result_text(&events);
+        assert!(
+            answer.contains(HISTORY_CODEWORD),
+            "codex answers with the codeword read back through ctx history: {answer:?}"
+        );
+        assert_eq!(
+            engine_switches(&events),
+            vec!["codex".to_owned()],
+            "one agent.engine per accepted rebind"
+        );
+        eprintln!("history pointer ok: answer {answer:?}");
     })
     .catch_unwind()
     .await;
