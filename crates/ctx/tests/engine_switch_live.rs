@@ -8,7 +8,9 @@
 //! back and into opencode again, proving the replay is sized at the
 //! configured window, the switch-back bridges, and the second switch
 //! resumes the stored opencode session; a claude root runs the same
-//! choreography into grok, whose replay sizes at the catalog window.
+//! choreography into grok, whose replay sizes at the catalog window; a
+//! codex root's failed command reaches an opencode switch as an output
+//! tail under the default `carry_output` policy.
 //!
 //! Run explicitly (needs a logged-in host claude, a logged-in host
 //! codex - `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
@@ -39,7 +41,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use ctx::carry::CarryFraming;
+use ctx::carry::{CarryFraming, CarryOutput};
 use ctx::config::{Config, EngineConfig, SandboxConfig};
 use ctx::sandbox::{DockerDriver, SandboxDriver, SandboxId};
 use ctx::store::{FsStore, Store};
@@ -728,6 +730,162 @@ async fn a_claude_root_switches_into_opencode_and_back_with_a_configured_window(
         eprintln!(
             "opencode resume ok: session {opencode_id} resumed with a bridge, answer {answer:?}"
         );
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+}
+
+/// What the failing command prints: the rot13 of the text its command
+/// line names, so only the output tail carries it.
+const TAIL_MARKER: &str = "pgk-gnvy-7731";
+
+const FAIL_PROMPT: &str = "Use your shell tool to run exactly this one command, which is \
+    expected to fail: sh -c 'echo ctx-tail-7731 | tr a-z n-za-m; exit 3'\n\
+    Do not run anything else or retry. Then reply with exactly one word: done";
+
+const TAIL_RECALL_PROMPT: &str = "A shell command in the inherited context failed. What text \
+    did it print? Do not run any tools. Reply with just that text.";
+
+/// Whether one file under the tree holds every needle as bytes.
+fn tree_holds(dir: &Path, needles: &[&str]) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        if path.is_dir() {
+            return tree_holds(&path, needles);
+        }
+        fs::read(&path).is_ok_and(|bytes| {
+            needles.iter().all(|needle| {
+                bytes
+                    .windows(needle.len())
+                    .any(|window| window == needle.as_bytes())
+            })
+        })
+    })
+}
+
+/// A codex root runs one failing command, and a switch to opencode
+/// carries that command's output tail: the create stores the default
+/// `failed-tail` policy, the bash call finishes failed with its exit
+/// code, the replay rides the prompt with no tail dropped, opencode's
+/// own session store under the session's engine state holds the tail,
+/// and the model answers with output only the tail carries.
+#[tokio::test]
+#[ignore = "requires the local docker daemon, codex credentials, and an OPENROUTER_API_KEY"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one choreography drives the failed call, carry, and recall assertions"
+)]
+async fn a_codex_failed_command_tail_reaches_an_opencode_switch() {
+    build_test_image().await;
+    let (state, _codex_profile) = seed_state(&LiveEngine::codex()).await;
+    seed_engine(state.path(), &LiveEngine::opencode()).await;
+    let state_dir = state.path().to_owned();
+    let reads = FsStore::open(&state_dir).unwrap();
+
+    let mut config = test_config(&state_dir);
+    config.engines.insert(
+        "opencode".to_owned(),
+        EngineConfig {
+            windows: BTreeMap::from([(OPENCODE_MODEL.to_owned(), OPENCODE_WINDOW)]),
+            ..EngineConfig::default()
+        },
+    );
+    let ctx = Ctx::builder().config(config).build().await.unwrap();
+    let sess = ctx
+        .create_session(switch_spec(
+            &["codex", "opencode"],
+            "codex",
+            CODEX_MODEL,
+            Some("low"),
+            FAIL_PROMPT,
+        ))
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("live output-tail session {sid} created");
+
+    let outcome = AssertUnwindSafe(async {
+        assert_eq!(
+            reads
+                .read_meta(&sid)
+                .unwrap()
+                .config
+                .policies
+                .and_then(|p| p.carry_output),
+            Some(CarryOutput::FailedTail),
+            "a create without the field stores failed-tail"
+        );
+
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
+        let call_id = events
+            .iter()
+            .find_map(|e| match e {
+                Event::ToolStarted(t) if t.tool == "bash" => Some(t.call_id.clone()),
+                _ => None,
+            })
+            .expect("the codex turn ran a bash call");
+        let finished = events
+            .iter()
+            .find_map(|e| match e {
+                Event::ToolFinished(f) if f.call_id == call_id => Some(f.clone()),
+                _ => None,
+            })
+            .expect("the bash call finished");
+        let exit_code = finished
+            .result
+            .as_ref()
+            .and_then(|r| r.get("exit_code"))
+            .and_then(serde_json::Value::as_i64);
+        assert_eq!(
+            (finished.ok, exit_code),
+            (false, Some(3)),
+            "the bash call failed with its exit code: {finished:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::AgentText(t) if t.text.contains(TAIL_MARKER))),
+            "the codex reply leaves the output to the tail"
+        );
+        eprintln!("turn 1 done on codex: {finished:?}");
+
+        sess.send_with_engine(TAIL_RECALL_PROMPT, "opencode", Some(OPENCODE_MODEL), None)
+            .await
+            .unwrap();
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 2).await;
+        let replay = carries(&events);
+        assert_eq!(replay.len(), 1, "one carry per switch: {replay:?}");
+        assert_eq!(replay[0].engine, "opencode");
+        assert_eq!(
+            replay[0].elision.output_tails_dropped, 0,
+            "the replay keeps the tail: {:?}",
+            replay[0]
+        );
+        assert_carry_delivered(&seq_log(&reads, &sid), 0, CarryFraming::Replay, 0);
+        let opencode_state = state_dir
+            .join("sessions")
+            .join(&sid)
+            .join("engine")
+            .join("opencode");
+        assert!(
+            tree_holds(&opencode_state, &["[output tail]", TAIL_MARKER]),
+            "opencode's session store holds the prompt's output tail"
+        );
+        let answer = last_result_text(&events);
+        assert!(
+            answer.contains(TAIL_MARKER),
+            "the opencode session answers from the output tail: {answer:?}"
+        );
+        eprintln!("output tail ok: carry {:?}, answer {answer:?}", replay[0]);
     })
     .catch_unwind()
     .await;
