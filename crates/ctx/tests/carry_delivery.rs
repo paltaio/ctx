@@ -2,12 +2,14 @@
 //! switched engine gets the inherited history as a prompt prefix - a
 //! bridge over the interim events when the target's stored native
 //! session resumes, a full replay when it starts fresh (the lost-session
-//! retry included) - the `agent.carry` record lands at delivery, after
+//! retry included). A watched codex turn takes it instead as one
+//! injected item ahead of the send, falling back to the prompt when
+//! codex refuses it. The `agent.carry` record lands at delivery, after
 //! that turn's `turn.started` and before its content, carrying the
 //! framing, the log range it rendered, and the delivery channel; the
-//! budget chain keys off the adapter's
-//! usable-window answer and clamps under its input-channel cap, and the
-//! machinery is completely inert off the switch path. The degradation
+//! budget chain keys off the adapter's usable-window answer and clamps
+//! under its input-channel cap, and the machinery is completely inert
+//! off the switch path. The degradation
 //! tiers and the structural floor are reachable through this real
 //! delivery path, adoption restores the per-engine marks a switch-back
 //! bridge slices from, and a turn that never delivered its carry - a
@@ -1701,16 +1703,19 @@ async fn a_codex_replay_whose_turn_start_is_rejected_drops_its_thread_and_replay
     let beta = ScriptEngine::app_server_named(
         "beta",
         &[
-            // The thread opens, then the input is refused.
+            // The thread opens, the inject is refused, and then the
+            // prompt fallback's input is refused too.
             lines(&[
                 r#"{"id":1,"result":{"userAgent":"codex"}}"#,
                 r#"{"id":2,"result":{"thread":{"id":"th-empty"}}}"#,
+                r#"{"id":4,"error":{"code":-32600,"message":"invalid request"}}"#,
                 r#"{"id":3,"error":{"code":-32600,"message":"input rejected"}}"#,
                 EXIT_OK,
             ]),
             lines(&[
                 r#"{"id":1,"result":{"userAgent":"codex"}}"#,
                 r#"{"id":2,"result":{"thread":{"id":"th-2"}}}"#,
+                r#"{"id":4,"result":{}}"#,
                 r#"{"id":3,"result":{"turn":{"id":"tu-2","status":"inProgress"}}}"#,
                 r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg-1","text":"recovered","phase":"final_answer"}}}"#,
                 r#"{"method":"turn/completed","params":{"turn":{"id":"tu-2","status":"completed"}}}"#,
@@ -1768,7 +1773,7 @@ async fn a_codex_replay_whose_turn_start_is_rejected_drops_its_thread_and_replay
     assert_eq!(carried[0].engine, "beta");
     assert_eq!(carried[0].framing, Some(CarryFraming::Replay));
     assert_eq!(carried[0].after, Some(0));
-    assert_eq!(carried[0].delivery, Some(CarryDelivery::Prompt));
+    assert_eq!(carried[0].delivery, Some(CarryDelivery::Inject));
     let frames = rig.store.events_after(&sid, 0).unwrap();
     let turns = turn_seqs(&frames);
     assert_eq!(turns.len(), 3);
@@ -1804,10 +1809,11 @@ async fn a_codex_replay_thread_reaches_the_projection_only_with_its_delivery() {
             r#"{"id":1,"result":{"userAgent":"codex"}}"#,
             r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#,
             // The stderr marker lands on the log after the thread line
-            // is processed; the pause holds the `turn/start` ack back.
+            // is processed; the pause holds the inject's ack back.
             "#sleep 200",
-            "#stderr thread open, turn not acked",
+            "#stderr thread open, inject not acked",
             "#sleep 1500",
+            r#"{"id":4,"result":{}}"#,
             r#"{"id":3,"result":{"turn":{"id":"tu-1","status":"inProgress"}}}"#,
             "#sleep 1500",
             r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg-1","text":"done","phase":"final_answer"}}}"#,
@@ -1841,13 +1847,13 @@ async fn a_codex_replay_thread_reaches_the_projection_only_with_its_delivery() {
         .await
         .unwrap();
 
-    // Between the thread response and the ack, the projection holds no
-    // beta session: a restart here must replay into a fresh thread, not
-    // resume one that never received the agent's history.
+    // Between the thread response and the inject's ack, the projection
+    // holds no beta session: a restart here must replay into a fresh
+    // thread, not resume one that never received the agent's history.
     let events = wait_until(&rig.store, &sid, |events| {
         events.iter().any(|e| {
             matches!(e, Event::Log(Log { message, .. })
-                if message.contains("thread open, turn not acked"))
+                if message.contains("thread open, inject not acked"))
         })
     })
     .await;
@@ -1856,7 +1862,8 @@ async fn a_codex_replay_thread_reaches_the_projection_only_with_its_delivery() {
     assert_eq!(meta.agents["a1"].engine_sessions.get("beta"), None);
     assert_eq!(meta.agents["a1"].engine_marks.get("beta"), None);
 
-    // The ack files the thread and the mark in one projection write.
+    // The inject's ack files the thread and the mark in one projection
+    // write.
     let events = wait_until(&rig.store, &sid, |events| !carries(events).is_empty()).await;
     let carried = carries(&events);
     assert_eq!(carried[0].framing, Some(CarryFraming::Replay));
@@ -1879,6 +1886,283 @@ async fn a_codex_replay_thread_reaches_the_projection_only_with_its_delivery() {
         "the carrying turn is still running"
     );
     wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+}
+
+/// App-server lines answering a watched codex turn on `thread` through
+/// its final message: the handshake, the thread response, the inject
+/// response when given, then the `turn/start` acknowledgment.
+fn app_server_turn(thread: &str, inject: Option<&str>, text: &str) -> String {
+    let mut script = vec![
+        r#"{"id":1,"result":{"userAgent":"codex"}}"#.to_owned(),
+        json!({"id": 2, "result": {"thread": {"id": thread}}}).to_string(),
+    ];
+    script.extend(inject.map(str::to_owned));
+    script.extend([
+        r#"{"id":3,"result":{"turn":{"id":"tu-1","status":"inProgress"}}}"#.to_owned(),
+        json!({"method": "item/completed", "params": {"item": {
+            "type": "agentMessage", "id": "msg-1", "text": text, "phase": "final_answer",
+        }}})
+        .to_string(),
+        r#"{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"completed"}}}"#
+            .to_owned(),
+        EXIT_OK.to_owned(),
+    ]);
+    lines(&script)
+}
+
+/// The inject's acknowledgment.
+const INJECT_OK: &str = r#"{"id":4,"result":{}}"#;
+
+/// The `warn` log messages naming a failed inject.
+fn inject_warnings(events: &[Event]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Log(Log { level, message })
+                if level == "warn" && message.contains("thread/inject_items") =>
+            {
+                Some(message.as_str())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn watched_codex_turns_take_replays_and_bridges_by_inject() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[
+            lines(&[
+                session_line("alpha-s1"),
+                text_line("alpha groundwork"),
+                final_line("phase one"),
+                EXIT_OK.to_owned(),
+            ]),
+            lines(&[final_line("phase three"), EXIT_OK.to_owned()]),
+        ],
+    );
+    let beta = ScriptEngine::app_server_named(
+        "beta",
+        &[
+            app_server_turn("th-1", Some(INJECT_OK), "phase two"),
+            app_server_turn("th-1", Some(INJECT_OK), "phase four"),
+        ],
+    );
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("kick off", "beta"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    for (n, (text, model, engine)) in [
+        ("over to beta", "fake-2", "beta"),
+        ("back to alpha", "fake-1", "alpha"),
+        ("beta again", "fake-2", "beta"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rig.manager
+            .send(
+                &sid,
+                None,
+                text,
+                Some(model),
+                None,
+                Some(engine),
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+        wait_until(&rig.store, &sid, |events| completions(events) == n + 2).await;
+    }
+    let events = decode(&rig.store.events_after(&sid, 0).unwrap());
+
+    // The fresh thread takes the replay and the resumed thread the
+    // bridge, each split into the carry and the send.
+    let b = beta.specs();
+    assert_eq!(b.len(), 2);
+    assert!(b.iter().all(|spec| spec.watched));
+    assert_eq!(b[0].engine_session, None);
+    assert_eq!(b[1].engine_session.as_deref(), Some("th-1"));
+    let replay = b[0].carry.as_ref().unwrap();
+    assert!(replay.text.contains(REPLAY_BEGIN), "got {}", replay.text);
+    assert_eq!(replay.send, "over to beta");
+    let bridge = b[1].carry.as_ref().unwrap();
+    assert!(bridge.text.contains(BRIDGE_BEGIN), "got {}", bridge.text);
+    assert!(bridge.text.contains("back to alpha"), "got {}", bridge.text);
+    assert_eq!(bridge.send, "beta again");
+
+    let carried = carries(&events);
+    assert_eq!(carried.len(), 3, "replay, bridge to alpha, bridge to beta");
+    assert_eq!(
+        carried
+            .iter()
+            .map(|c| (c.engine.as_str(), c.framing, c.delivery))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                "beta",
+                Some(CarryFraming::Replay),
+                Some(CarryDelivery::Inject)
+            ),
+            (
+                "alpha",
+                Some(CarryFraming::Bridge),
+                Some(CarryDelivery::Prompt)
+            ),
+            (
+                "beta",
+                Some(CarryFraming::Bridge),
+                Some(CarryDelivery::Inject)
+            ),
+        ]
+    );
+    assert_carry_follows_turn_started(&events);
+    assert!(inject_warnings(&events).is_empty(), "{events:#?}");
+    let meta = rig.store.read_meta(&sid).unwrap();
+    assert_eq!(meta.agents["a1"].engine_sessions["beta"], "th-1");
+}
+
+#[tokio::test]
+async fn a_refused_inject_delivers_the_carry_in_the_prompt() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[lines(&[
+            session_line("alpha-s1"),
+            final_line("phase one"),
+            EXIT_OK.to_owned(),
+        ])],
+    );
+    let beta = ScriptEngine::app_server_named(
+        "beta",
+        &[app_server_turn(
+            "th-1",
+            Some(r#"{"id":4,"error":{"code":-32600,"message":"Invalid request: items"}}"#),
+            "done",
+        )],
+    );
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("kick off", "beta"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "over to beta",
+            Some("fake-2"),
+            None,
+            Some("beta"),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    let events = wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+
+    let warned = inject_warnings(&events);
+    assert_eq!(warned.len(), 1, "{events:#?}");
+    assert!(warned[0].contains("Invalid request: items"), "{warned:?}");
+    let carried = carries(&events);
+    assert_eq!(carried.len(), 1);
+    assert_eq!(carried[0].framing, Some(CarryFraming::Replay));
+    assert_eq!(carried[0].delivery, Some(CarryDelivery::Prompt));
+    assert_carry_follows_turn_started(&events);
+}
+
+#[tokio::test]
+async fn an_injected_carry_whose_turn_start_is_refused_is_not_carried_again() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[lines(&[
+            session_line("alpha-s1"),
+            text_line("alpha history"),
+            final_line("phase one"),
+            EXIT_OK.to_owned(),
+        ])],
+    );
+    let beta = ScriptEngine::app_server_named(
+        "beta",
+        &[
+            // The inject lands, then the input is refused.
+            lines(&[
+                r#"{"id":1,"result":{"userAgent":"codex"}}"#,
+                r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#,
+                INJECT_OK,
+                r#"{"id":3,"error":{"code":-32600,"message":"input rejected"}}"#,
+                EXIT_OK,
+            ]),
+            app_server_turn("th-1", None, "recovered"),
+        ],
+    );
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("kick off", "beta"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "over to beta",
+            Some("fake-2"),
+            None,
+            Some("beta"),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    let events = wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+
+    // The refused turn dies like any turn whose input never started,
+    // but the thread holds the carry: the next turn resumes it with
+    // nothing carried.
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Log(Log { level, message })
+                if level == "error" && message.contains("input rejected"))),
+        "the refused turn failed: {events:#?}"
+    );
+    let b = beta.specs();
+    assert_eq!(b.len(), 2);
+    assert_eq!(b[0].engine_session, None);
+    assert!(b[0].carry.is_some());
+    assert_eq!(b[1].engine_session.as_deref(), Some("th-1"));
+    assert_eq!(b[1].carry, None);
+    let carried = carries(&events);
+    assert_eq!(carried.len(), 1, "delivered once: {carried:?}");
+    assert_eq!(carried[0].delivery, Some(CarryDelivery::Inject));
+    let meta = rig.store.read_meta(&sid).unwrap();
+    assert_eq!(meta.agents["a1"].engine_sessions["beta"], "th-1");
 }
 
 /// Script lines emitting a failed bash call's `tool.started` and its

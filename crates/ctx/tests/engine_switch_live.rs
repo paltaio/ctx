@@ -17,7 +17,9 @@
 //! run in order, one on opencode and one back on codex, each turn listing
 //! exactly its own input; a send with `restart` interrupts a running
 //! codex turn and runs next on opencode, and the same from claude to
-//! codex.
+//! codex; a claude root's switch into a watched codex turn delivers the
+//! replay through `thread/inject_items`, and both an app-server resume
+//! and a `codex exec resume` of that thread recall it.
 //!
 //! Run explicitly (needs claude auth, a logged-in host codex -
 //! `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
@@ -55,6 +57,8 @@ use std::time::Duration;
 
 use ctx::carry::{CarryFraming, CarryOutput};
 use ctx::config::{Config, EngineConfig, SandboxConfig};
+use ctx::engine::codex::CodexEngine;
+use ctx::engine::{TurnEnd, TurnSpec};
 use ctx::sandbox::{DockerDriver, SandboxDriver, SandboxId};
 use ctx::store::{FsStore, Store};
 use ctx::wire::{AgentCarry, CarryDelivery, CarryElision, Event, Policies};
@@ -70,10 +74,7 @@ mod common_exec;
 #[path = "common/image.rs"]
 mod common_image;
 #[path = "common/live.rs"]
-#[expect(
-    dead_code,
-    reason = "this binary uses only the image and profile seeding helpers"
-)]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_live;
 #[path = "common/sandbox.rs"]
 #[expect(dead_code, reason = "this binary creates no sandboxes of its own")]
@@ -84,7 +85,7 @@ mod common_shim;
 use common_events::{assert_carry_follows_turn_started, completions, nth_turn_start};
 use common_image::TEST_TAG;
 use common_live::{
-    LiveEngine, build_test_image, claude_model, seed_engine, seed_state, wait_until,
+    LiveEngine, build_test_image, claude_model, run_turn, seed_engine, seed_state, wait_until,
 };
 
 /// How long one stage may take; each is at most a couple of cheap-model
@@ -167,10 +168,16 @@ fn root_engine_mark(store: &FsStore, sid: &str, engine: &str) -> u64 {
 }
 
 /// Checks the nth `agent.carry` record: its framing and lower bound,
-/// a read range that ends before its turn started, prompt delivery
+/// a read range that ends before its turn started, its delivery channel
 /// with no fork prefix, and a seq after its turn's `turn.started` and
 /// ahead of that turn's first agent text.
-fn assert_carry_delivered(log: &[(u64, Event)], nth: usize, framing: CarryFraming, after: u64) {
+fn assert_carry_delivered(
+    log: &[(u64, Event)],
+    nth: usize,
+    framing: CarryFraming,
+    after: u64,
+    delivery: CarryDelivery,
+) {
     let (seq, carry) = log
         .iter()
         .filter_map(|(seq, e)| match e {
@@ -189,8 +196,8 @@ fn assert_carry_delivered(log: &[(u64, Event)], nth: usize, framing: CarryFramin
     );
     assert_eq!(
         (carry.delivery, carry.fork_prefix),
-        (Some(CarryDelivery::Prompt), false),
-        "carry {nth} rides the prompt with no fork prefix: {carry:?}"
+        (Some(delivery), false),
+        "carry {nth} delivery, with no fork prefix: {carry:?}"
     );
     let is_turn_start =
         |e: &Event| matches!(e, Event::TurnStarted(t) if t.agent_id == carry.agent_id);
@@ -317,8 +324,8 @@ const INTERIM_PROMPT: &str = "Do not run any tools. Reply with exactly: ok";
 const RECALL_PROMPT: &str = "What is the codeword from earlier in this session? Do not run \
     any tools. Reply with just the codeword.";
 
-/// The first switch to codex starts a fresh thread whose prompt carries
-/// the full replay of the claude history; the whole core is then
+/// The first switch to codex starts a fresh thread that receives the
+/// full replay of the claude history; the whole core is then
 /// dropped and a fresh one adopts the session from disk, and the
 /// switch-back still resumes the stored claude session - same native
 /// id re-harvested - with a
@@ -596,6 +603,144 @@ async fn codex_exec_resume_survives_interim_workspace_changes() {
     killed.expect("the session sandbox should be destroyed");
 }
 
+const REPEAT_PROMPT: &str = "Say the codeword from earlier in this session once more. Do not \
+    run any tools. Reply with just the codeword.";
+
+/// A claude root learns a codeword, and the switch to a watched codex
+/// turn delivers the replay through `thread/inject_items`: the record
+/// says `inject`, codex recalls the codeword, and the thread's rollout
+/// holds the replay. A later codex turn resuming that thread over the
+/// app-server recalls it again, and so does a `codex exec resume` of
+/// the thread run in the session's sandbox after the session settles.
+#[tokio::test]
+#[ignore = "requires the local docker daemon plus claude and codex credentials"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one choreography drives the inject, resume, and exec resume assertions"
+)]
+async fn a_switch_into_codex_injects_the_replay_and_resumes_recall_it() {
+    build_test_image().await;
+    let (state, _claude_profile) = seed_state(&LiveEngine::claude()).await;
+    seed_engine(state.path(), &LiveEngine::codex()).await;
+    let state_dir = state.path().to_owned();
+    let reads = FsStore::open(&state_dir).unwrap();
+
+    let ctx = Ctx::builder()
+        .config(test_config(&state_dir))
+        .build()
+        .await
+        .unwrap();
+    let sess = ctx
+        .create_session(switch_spec(
+            &["claude", "codex"],
+            "claude",
+            claude_model(),
+            None,
+            FACT_PROMPT,
+        ))
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("live codex inject session {sid} created");
+
+    let outcome = AssertUnwindSafe(async {
+        wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
+        eprintln!("turn 1 done on claude");
+
+        sess.send_with_engine(RECALL_PROMPT, "codex", Some(CODEX_MODEL), Some("low"))
+            .await
+            .unwrap();
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 2).await;
+        assert_carry_delivered(
+            &seq_log(&reads, &sid),
+            0,
+            CarryFraming::Replay,
+            0,
+            CarryDelivery::Inject,
+        );
+        let answer = last_result_text(&events);
+        assert!(
+            answer.contains(CODEWORD),
+            "codex recalls the injected codeword: {answer:?}"
+        );
+        let thread = root_engine_session(&reads, &sid, "codex");
+        let rollout = native_record(&state_dir, &sid, "codex", &thread);
+        assert!(
+            rollout.contains(REPLAY_BEGIN) && rollout.contains(CODEWORD),
+            "the thread's rollout holds the injected replay"
+        );
+        eprintln!("inject ok: thread {thread}, answer {answer:?}");
+
+        // A same-engine turn resumes the thread over the app-server with
+        // nothing carried.
+        sess.send(REPEAT_PROMPT).await.unwrap();
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 3).await;
+        assert_eq!(
+            root_engine_session(&reads, &sid, "codex"),
+            thread,
+            "the next codex turn resumes the same thread"
+        );
+        assert_eq!(carries(&events).len(), 1, "the resume carries nothing");
+        let answer = last_result_text(&events);
+        assert!(
+            answer.contains(CODEWORD),
+            "the resumed thread recalls the codeword: {answer:?}"
+        );
+        eprintln!("app-server resume ok: answer {answer:?}");
+
+        // A `codex exec resume` of the same thread, run directly in the
+        // session's sandbox.
+        let sandbox = ctx
+            .registry()
+            .binding(&sid)
+            .expect("the session holds its sandbox");
+        let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
+        let resume = TurnSpec {
+            engine_session: Some(thread.clone()),
+            agent: "a1".to_owned(),
+            prompt: REPEAT_PROMPT.to_owned(),
+            model: CODEX_MODEL.to_owned(),
+            effort: Some("low".to_owned()),
+            max_turns: None,
+            max_budget_usd: None,
+            tool_timeout_s: 120,
+            prologue: None,
+            system_prompt_extra: None,
+            tools: None,
+            settings: None,
+            kit: None,
+            watched: false,
+            carry: None,
+            usage_baseline: None,
+        };
+        let (_, outcome) = run_turn(&driver, &sandbox, &CodexEngine::new(), &resume).await;
+        assert_eq!(
+            outcome.end,
+            Some(TurnEnd::Completed),
+            "exec resume succeeds"
+        );
+        assert_eq!(
+            outcome.engine_session.as_deref(),
+            Some(thread.as_str()),
+            "exec resume re-emits the same thread id"
+        );
+        let answer = outcome.final_text.unwrap_or_default();
+        assert!(
+            answer.contains(CODEWORD),
+            "exec resume recalls the codeword: {answer:?}"
+        );
+        eprintln!("exec resume ok: answer {answer:?}");
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+}
+
 /// A claude root switches to opencode - a fresh session whose prompt
 /// carries the full replay, sized at the window configured for the pin
 /// model with no fallback mark - and the recalled codeword proves the
@@ -666,7 +811,13 @@ async fn a_claude_root_switches_into_opencode_and_back_with_a_configured_window(
             "the replay charges within its budget: {:?}",
             replay[0]
         );
-        assert_carry_delivered(&seq_log(&reads, &sid), 0, CarryFraming::Replay, 0);
+        assert_carry_delivered(
+            &seq_log(&reads, &sid),
+            0,
+            CarryFraming::Replay,
+            0,
+            CarryDelivery::Prompt,
+        );
         let claude_mark = root_engine_mark(&reads, &sid, "claude");
         let answer = last_result_text(&events);
         assert!(
@@ -695,7 +846,13 @@ async fn a_claude_root_switches_into_opencode_and_back_with_a_configured_window(
             !transcript.contains(REPLAY_BEGIN),
             "the resumed claude session never received a full replay"
         );
-        assert_carry_delivered(&seq_log(&reads, &sid), 1, CarryFraming::Bridge, claude_mark);
+        assert_carry_delivered(
+            &seq_log(&reads, &sid),
+            1,
+            CarryFraming::Bridge,
+            claude_mark,
+            CarryDelivery::Prompt,
+        );
         let opencode_mark = root_engine_mark(&reads, &sid, "opencode");
         eprintln!("switch-back ok: claude session {claude_id} resumed with a bridge");
 
@@ -724,6 +881,7 @@ async fn a_claude_root_switches_into_opencode_and_back_with_a_configured_window(
             2,
             CarryFraming::Bridge,
             opencode_mark,
+            CarryDelivery::Prompt,
         );
         assert_carry_follows_turn_started(&events);
         let answer = last_result_text(&events);
@@ -883,7 +1041,13 @@ async fn a_codex_failed_command_tail_reaches_an_opencode_switch() {
             "the replay keeps the tail: {:?}",
             replay[0]
         );
-        assert_carry_delivered(&seq_log(&reads, &sid), 0, CarryFraming::Replay, 0);
+        assert_carry_delivered(
+            &seq_log(&reads, &sid),
+            0,
+            CarryFraming::Replay,
+            0,
+            CarryDelivery::Prompt,
+        );
         let opencode_state = state_dir
             .join("sessions")
             .join(&sid)
@@ -1012,12 +1176,18 @@ async fn an_elided_carry_sends_codex_to_ctx_history_for_the_cut_codeword() {
             carry.tokens <= carry.budget,
             "the carry charges within its budget: {carry:?}"
         );
-        assert_carry_delivered(&seq_log(&reads, &sid), 0, CarryFraming::Replay, 0);
+        assert_carry_delivered(
+            &seq_log(&reads, &sid),
+            0,
+            CarryFraming::Replay,
+            0,
+            CarryDelivery::Inject,
+        );
         let through = carry.through.unwrap();
 
-        // The rollout holds the prompt codex received: the replay opens
-        // with the pointer at the carry's own range, and no prompt line
-        // holds the codeword.
+        // The rollout holds what codex received: the replay opens with
+        // the pointer at the carry's own range, and no line carrying the
+        // replay holds the codeword.
         let codex_id = root_engine_session(&reads, &sid, "codex");
         let rollout = native_record(&state_dir, &sid, "codex", &codex_id);
         let pointer = format!(
@@ -1026,7 +1196,7 @@ async fn an_elided_carry_sends_codex_to_ctx_history_for_the_cut_codeword() {
         );
         assert!(
             rollout.contains(&pointer),
-            "the codex prompt carries the history pointer: {pointer}"
+            "the codex input carries the history pointer: {pointer}"
         );
         let prompt_lines: Vec<&str> = rollout
             .lines()
@@ -1159,7 +1329,13 @@ async fn a_claude_root_switches_into_grok_and_back_at_the_catalog_window() {
             "the replay charges within its budget: {:?}",
             replay[0]
         );
-        assert_carry_delivered(&seq_log(&reads, &sid), 0, CarryFraming::Replay, 0);
+        assert_carry_delivered(
+            &seq_log(&reads, &sid),
+            0,
+            CarryFraming::Replay,
+            0,
+            CarryDelivery::Prompt,
+        );
         let claude_mark = root_engine_mark(&reads, &sid, "claude");
         let answer = last_result_text(&events);
         assert!(
@@ -1188,7 +1364,13 @@ async fn a_claude_root_switches_into_grok_and_back_at_the_catalog_window() {
             !transcript.contains(REPLAY_BEGIN),
             "the resumed claude session never received a full replay"
         );
-        assert_carry_delivered(&seq_log(&reads, &sid), 1, CarryFraming::Bridge, claude_mark);
+        assert_carry_delivered(
+            &seq_log(&reads, &sid),
+            1,
+            CarryFraming::Bridge,
+            claude_mark,
+            CarryDelivery::Prompt,
+        );
         let grok_mark = root_engine_mark(&reads, &sid, "grok");
         eprintln!("switch-back ok: claude session {claude_id} resumed with a bridge");
 
@@ -1212,7 +1394,13 @@ async fn a_claude_root_switches_into_grok_and_back_at_the_catalog_window() {
             (GROK_WINDOW, false),
             "the bridge is sized at the catalog window too: {bridge:?}"
         );
-        assert_carry_delivered(&seq_log(&reads, &sid), 2, CarryFraming::Bridge, grok_mark);
+        assert_carry_delivered(
+            &seq_log(&reads, &sid),
+            2,
+            CarryFraming::Bridge,
+            grok_mark,
+            CarryDelivery::Prompt,
+        );
         assert_carry_follows_turn_started(&events);
         let answer = last_result_text(&events);
         assert!(
@@ -1539,8 +1727,15 @@ async fn restart_switches_the_running_turn(
         );
         assert_eq!(engine_switches(&events), vec![to.id.to_owned()]);
 
+        // A codex turn runs watched under the default context budget,
+        // so its carry goes in by inject.
+        let delivery = if to.id == "codex" {
+            CarryDelivery::Inject
+        } else {
+            CarryDelivery::Prompt
+        };
         let log = seq_log(&reads, &sid);
-        assert_carry_delivered(&log, 0, CarryFraming::Replay, 0);
+        assert_carry_delivered(&log, 0, CarryFraming::Replay, 0, delivery);
         assert_eq!(
             root_turn_engines(&log),
             vec![

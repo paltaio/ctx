@@ -36,8 +36,8 @@ use ctx_engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, ForkPrefix, HealthReport,
     IoStep, LOGIN_SILENCE_TIMEOUT, LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome,
     LoginPromptDetail, LoginSink, ModelInfo, NativeEnd, NativeOp, Profile, ProfileAuth,
-    RateLimitSignal, Sandbox, SessionFile, SilenceDeadline, SteerAdvert, SteerClass, TurnEnd,
-    TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo, credentials_mtime, degraded,
+    RateLimitSignal, Sandbox, SessionFile, SilenceDeadline, SteerAdvert, SteerClass, TurnCarry,
+    TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo, credentials_mtime, degraded,
     error_message, failed, line_echoes_value, now_unix_ms, oauth_status, proxy_env,
     read_credentials_json, remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported,
     uuid_v4,
@@ -965,6 +965,10 @@ const THREAD_REQ_ID: u64 = 2;
 /// The JSON-RPC id of the `turn/start` request.
 const TURN_REQ_ID: u64 = 3;
 
+/// The JSON-RPC id of the `thread/inject_items` request delivering an
+/// engine-switch carry.
+const CARRY_INJECT_ID: u64 = 4;
+
 /// The JSON-RPC id of the `turn/interrupt` request.
 const INTERRUPT_REQ_ID: u64 = 9;
 
@@ -983,7 +987,6 @@ const STEER_ID_BASE: u64 = 100;
 /// `steered` bookkeeping.
 const INJECT_ID_BASE: u64 = 1_000_000;
 
-/// One newline-terminated JSON-RPC frame.
 /// The turn's prompt as codex receives it. A definition's
 /// `system_prompt_extra` has no per-agent system-prompt surface on
 /// codex - the shared `AGENTS.md` cannot carry per-agent text - so it
@@ -991,10 +994,68 @@ const INJECT_ID_BASE: u64 = 1_000_000;
 /// the agent's first turn, and the first turn of a lost-thread fresh
 /// resume, where the fresh thread discards the history that carried it.
 fn effective_prompt(t: &TurnSpec) -> String {
-    match (&t.system_prompt_extra, &t.engine_session) {
-        (Some(extra), None) => format!("{extra}\n\n{}", t.prompt),
-        _ => t.prompt.clone(),
+    match fresh_thread_extra(t) {
+        Some(extra) => format!("{extra}\n\n{}", t.prompt),
+        None => t.prompt.clone(),
     }
+}
+
+/// The definition's `system_prompt_extra` when the turn starts a fresh
+/// thread, where the prompt opens with it.
+fn fresh_thread_extra(t: &TurnSpec) -> Option<&str> {
+    match (&t.system_prompt_extra, &t.engine_session) {
+        (Some(extra), None) => Some(extra),
+        _ => None,
+    }
+}
+
+/// The `thread/inject_items` items delivering a carry: one `user`
+/// message whose single `input_text` part is the carry text.
+fn carry_items(text: &str) -> Value {
+    json!([{
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": text}],
+    }])
+}
+
+/// Checks inject items against the one shape a carry may take, naming
+/// the first failed check: exactly one `user` `message` item holding
+/// exactly one `input_text` part whose text is non-empty, equal to the
+/// carry, and within `cap` bytes. codex acknowledges items it then
+/// drops, so nothing else is ever sent.
+fn check_carry_items(items: &Value, carry: &str, cap: Option<u64>) -> Result<(), &'static str> {
+    let [item] = items.as_array().map(Vec::as_slice).unwrap_or_default() else {
+        return Err("not exactly one item");
+    };
+    if item.get("type").and_then(Value::as_str) != Some("message") {
+        return Err("the item is not a message");
+    }
+    if item.get("role").and_then(Value::as_str) != Some("user") {
+        return Err("the item role is not user");
+    }
+    let [part] = item
+        .get("content")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    else {
+        return Err("not exactly one content part");
+    };
+    if part.get("type").and_then(Value::as_str) != Some("input_text") {
+        return Err("the content part is not input_text");
+    }
+    let text = part.get("text").and_then(Value::as_str).unwrap_or_default();
+    if text.is_empty() {
+        return Err("the text is empty");
+    }
+    if text != carry {
+        return Err("the text differs from the carry");
+    }
+    if cap.is_some_and(|cap| u64::try_from(text.len()).unwrap_or(u64::MAX) > cap) {
+        return Err("the text exceeds the input cap");
+    }
+    Ok(())
 }
 
 /// One JSON-RPC frame as a wire line.
@@ -2260,11 +2321,13 @@ fn parse_reroute(message: &str) -> Option<(&str, &str)> {
 ///
 /// The exec pipelines `initialize`, `initialized`, and the thread
 /// request on stdin; this parser answers the thread response with
-/// `turn/start`, maps the notification stream onto the same normalized
-/// events the exec path yields (items translate to the exec shapes and
-/// ride the shared mapper), feeds occupancy and the runtime model
-/// window from `thread/tokenUsage/updated`, and delivers ladder steps
-/// as `turn/steer` and the backstop as `turn/interrupt`. The watched
+/// `turn/start`, preceded on a turn owing an engine-switch carry by
+/// `thread/inject_items` delivering it, maps the notification stream
+/// onto the same normalized events the exec path yields (items
+/// translate to the exec shapes and ride the shared mapper), feeds
+/// occupancy and the runtime model window from
+/// `thread/tokenUsage/updated`, and delivers ladder steps as
+/// `turn/steer` and the backstop as `turn/interrupt`. The watched
 /// thread's `turn/completed` is the terminal signal; the server never
 /// exits on its own, so the parser then reports the turn over and the
 /// caller closes stdin.
@@ -2303,15 +2366,32 @@ pub struct CodexAppServerParser {
     children: HashMap<String, ChildThread>,
     /// Native-node lifecycle ops harvested and not yet taken.
     native_ops: Vec<NativeOp>,
-    /// Whether the turn owes a carry, which rides the `turn/start`
-    /// input.
+    /// Whether the turn owes a carry.
     reports_carry: bool,
-    /// The owed carry awaits the engine's acceptance of the turn input:
-    /// the `turn/start` acknowledgment or the watched thread's
-    /// `turn/started`, whichever lands first.
+    /// The owed carry, going in as one `thread/inject_items` item after
+    /// the thread response, ahead of a `turn/start` holding the send
+    /// alone, which therefore never carries a definition's
+    /// `system_prompt_extra`. `None` when the turn owes none, and on a
+    /// fresh thread whose definition sets the extra: there the carry
+    /// rides the prompt, so the extra stays ahead of it and is never
+    /// dropped.
+    inject: Option<CarryInject>,
+    /// An owed carry riding the `turn/start` prompt awaits the engine's
+    /// acceptance of the turn input: the `turn/start` acknowledgment or
+    /// the watched thread's `turn/started`, whichever lands first.
     carry_pending: bool,
     /// The accepted carry's delivery, until taken.
     carry_delivery: Option<CarryDelivery>,
+}
+
+/// An engine-switch carry going in through `thread/inject_items`.
+#[derive(Debug)]
+enum CarryInject {
+    /// Owed, awaiting the thread response.
+    Owed(TurnCarry),
+    /// Sent on `thread`; `send` opens the turn once codex acknowledges
+    /// the inject.
+    InFlight { thread: String, send: String },
 }
 
 /// One observed collaboration child thread.
@@ -2330,6 +2410,11 @@ struct ChildThread {
 impl CodexAppServerParser {
     /// The drive for one watched turn.
     pub fn new(t: &TurnSpec) -> Self {
+        let inject = t
+            .carry
+            .clone()
+            .filter(|_| fresh_thread_extra(t).is_none())
+            .map(CarryInject::Owed);
         Self {
             exec: CodexParser::default(),
             prompt: effective_prompt(t),
@@ -2346,9 +2431,54 @@ impl CodexAppServerParser {
             children: HashMap::new(),
             native_ops: Vec::new(),
             reports_carry: t.carry.is_some(),
-            carry_pending: t.carry.is_some(),
+            carry_pending: t.carry.is_some() && inject.is_none(),
+            inject,
             carry_delivery: None,
         }
+    }
+
+    /// Writes the `turn/start` request on `thread`; its input is `send`
+    /// when the carry went in by inject, the prompt otherwise.
+    fn start_turn(&mut self, thread: &str, send: Option<&str>) {
+        let mut params = Map::new();
+        params.insert("threadId".to_owned(), json!(thread));
+        params.insert(
+            "input".to_owned(),
+            json!([{"type": "text", "text": send.unwrap_or(&self.prompt)}]),
+        );
+        params.insert("model".to_owned(), json!(self.model));
+        if let Some(effort) = &self.effort {
+            params.insert("effort".to_owned(), json!(effort));
+        }
+        self.pending_stdin.push(frame(
+            Some(TURN_REQ_ID),
+            "turn/start",
+            Some(Value::Object(params)),
+        ));
+    }
+
+    /// Takes the inject in flight, leaving any other state untouched, so
+    /// a duplicate or early inject response is a no-op.
+    fn take_inflight(&mut self) -> Option<(String, String)> {
+        match self
+            .inject
+            .take_if(|inject| matches!(inject, CarryInject::InFlight { .. }))
+        {
+            Some(CarryInject::InFlight { thread, send }) => Some((thread, send)),
+            _ => None,
+        }
+    }
+
+    /// The carry falls back to the prompt: `turn/start` carries the
+    /// composed prompt, byte-identical to a turn that never injects, and
+    /// one warning says why.
+    fn carry_fallback(&mut self, thread: &str, reason: &str) -> Vec<Event> {
+        self.carry_pending = true;
+        self.start_turn(thread, None);
+        vec![Event::Log(Log {
+            level: "warn".to_owned(),
+            message: format!("{reason}; the carry goes in the prompt"),
+        })]
     }
 
     /// The engine accepted the turn input: an owed carry, which rides
@@ -2397,6 +2527,20 @@ impl CodexAppServerParser {
                         ),
                     })]
                 }
+                // Every inject error is the same `-32600`, so none can
+                // be told apart: the carry falls back to the prompt.
+                CARRY_INJECT_ID => {
+                    let Some((thread, _)) = self.take_inflight() else {
+                        return Vec::new();
+                    };
+                    self.carry_fallback(
+                        &thread,
+                        &format!(
+                            "codex thread/inject_items failed: {}",
+                            message.unwrap_or_default()
+                        ),
+                    )
+                }
                 // Handshake, thread, and turn/start failures end the
                 // turn; a lost thread on resume rides the same text
                 // classifier as the exec path.
@@ -2416,21 +2560,33 @@ impl CodexAppServerParser {
                     return self.fatal(Some("thread response carried no id".to_owned()));
                 };
                 self.exec.outcome.engine_session = Some(thread.to_owned());
-                let mut params = Map::new();
-                params.insert("threadId".to_owned(), json!(thread));
-                params.insert(
-                    "input".to_owned(),
-                    json!([{"type": "text", "text": self.prompt}]),
-                );
-                params.insert("model".to_owned(), json!(self.model));
-                if let Some(effort) = &self.effort {
-                    params.insert("effort".to_owned(), json!(effort));
+                let Some(CarryInject::Owed(carry)) = self.inject.take() else {
+                    self.start_turn(thread, None);
+                    return Vec::new();
+                };
+                let items = carry_items(&carry.text);
+                if let Err(check) = check_carry_items(&items, &carry.text, Some(INPUT_CHAR_CAP)) {
+                    return self
+                        .carry_fallback(thread, &format!("carry inject check failed: {check}"));
                 }
                 self.pending_stdin.push(frame(
-                    Some(TURN_REQ_ID),
-                    "turn/start",
-                    Some(Value::Object(params)),
+                    Some(CARRY_INJECT_ID),
+                    "thread/inject_items",
+                    Some(json!({"threadId": thread, "items": items})),
                 ));
+                self.inject = Some(CarryInject::InFlight {
+                    thread: thread.to_owned(),
+                    send: carry.send,
+                });
+                Vec::new()
+            }
+            // The inject's acknowledgment delivers the carry; the turn
+            // input is the send alone.
+            CARRY_INJECT_ID => {
+                if let Some((thread, send)) = self.take_inflight() {
+                    self.carry_delivery = Some(CarryDelivery::Inject);
+                    self.start_turn(&thread, Some(&send));
+                }
                 Vec::new()
             }
             TURN_REQ_ID => {

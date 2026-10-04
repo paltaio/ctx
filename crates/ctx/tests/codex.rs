@@ -2626,31 +2626,7 @@ async fn a_malformed_auth_file_errors_without_quoting_content() {
 /// to a started turn, returning it with the pending turn/start frame
 /// already drained.
 fn started_drive() -> CodexAppServerParser {
-    let watched = TurnSpec {
-        effort: Some("low".to_owned()),
-        watched: true,
-        ..spec(None)
-    };
-    let mut parser = CodexAppServerParser::new(&watched);
-    assert!(
-        parser
-            .feed_line(r#"{"id":1,"result":{"userAgent":"codex"}}"#)
-            .is_empty()
-    );
-    assert!(
-        parser
-            .feed_line(r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#)
-            .is_empty()
-    );
-    let frames = parser.take_stdin();
-    assert_eq!(frames.len(), 1, "the thread response triggers turn/start");
-    let start: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
-    assert_eq!(start["method"], "turn/start");
-    assert_eq!(start["id"], 3);
-    assert_eq!(start["params"]["threadId"], "th-1");
-    assert_eq!(start["params"]["model"], "gpt-5.1-codex");
-    assert_eq!(start["params"]["effort"], "low");
-    assert_eq!(start["params"]["input"][0]["text"], "do the thing");
+    let mut parser = started_drive_without_ack();
     assert!(
         parser
             .feed_line(r#"{"id":3,"result":{"turn":{"id":"tu-1","status":"inProgress"}}}"#)
@@ -2659,39 +2635,235 @@ fn started_drive() -> CodexAppServerParser {
     parser
 }
 
-/// A watched first turn owing a carry, its prompt composed the way the
+/// A watched first turn with no carry, its thread open and its
+/// `turn/start` not yet acknowledged.
+fn started_drive_without_ack() -> CodexAppServerParser {
+    let mut parser = CodexAppServerParser::new(&TurnSpec {
+        effort: Some("low".to_owned()),
+        watched: true,
+        ..spec(None)
+    });
+    let (events, frames) = open_thread(&mut parser);
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(
+        turn_start_text(&frames),
+        SEND_TEXT,
+        "the thread response triggers turn/start alone"
+    );
+    assert_eq!(frames[0]["params"]["model"], "gpt-5.1-codex");
+    assert_eq!(frames[0]["params"]["effort"], "low");
+    parser
+}
+
+/// The rendered carry of a carrying turn.
+const CARRY_TEXT: &str = "=== carried ===";
+
+/// The send of a carrying turn, the baseline spec's prompt.
+const SEND_TEXT: &str = "do the thing";
+
+/// A watched turn owing a carry, its prompt composed the way the
 /// session layer composes it.
-fn carrying_drive() -> CodexAppServerParser {
-    let carrying = TurnSpec {
-        prompt: "=== carried ===\n\ndo the thing".to_owned(),
+fn carrying_spec(engine_session: Option<&str>, text: &str) -> TurnSpec {
+    TurnSpec {
+        prompt: format!("{text}\n\n{SEND_TEXT}"),
         watched: true,
         carry: Some(TurnCarry {
-            text: "=== carried ===".to_owned(),
-            send: "do the thing".to_owned(),
+            text: text.to_owned(),
+            send: SEND_TEXT.to_owned(),
         }),
-        ..spec(None)
+        ..spec(engine_session)
+    }
+}
+
+/// Feeds the handshake and thread responses, returning the events of
+/// the thread response and the frames it wrote.
+fn open_thread(parser: &mut CodexAppServerParser) -> (Vec<Event>, Vec<serde_json::Value>) {
+    assert!(
+        parser
+            .feed_line(r#"{"id":1,"result":{"userAgent":"codex"}}"#)
+            .is_empty()
+    );
+    let events = parser.feed_line(r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#);
+    (events, take_frames(parser))
+}
+
+/// The frames the drive wrote since the last take, parsed.
+fn take_frames(parser: &mut CodexAppServerParser) -> Vec<serde_json::Value> {
+    parser
+        .take_stdin()
+        .iter()
+        .map(|frame| serde_json::from_str(frame).unwrap())
+        .collect()
+}
+
+/// The single `turn/start` frame a fed line wrote, and its text input.
+fn turn_start_text(frames: &[serde_json::Value]) -> String {
+    assert_eq!(frames.len(), 1, "one frame: {frames:?}");
+    assert_eq!(frames[0]["method"], "turn/start");
+    assert_eq!(frames[0]["id"], 3);
+    assert_eq!(frames[0]["params"]["threadId"], "th-1");
+    let input = frames[0]["params"]["input"].as_array().unwrap();
+    assert_eq!(input.len(), 1, "one input part: {input:?}");
+    assert_eq!(input[0]["type"], "text");
+    input[0]["text"].as_str().unwrap().to_owned()
+}
+
+/// The `warn` log messages among the events.
+fn warnings(events: &[Event]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Log(log) if log.level == "warn" => Some(log.message.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_carry_goes_in_by_inject_ahead_of_a_turn_start_holding_the_send() {
+    for engine_session in [None, Some("th-1")] {
+        let mut parser = CodexAppServerParser::new(&carrying_spec(engine_session, CARRY_TEXT));
+        assert!(parser.reports_carry());
+        let (events, frames) = open_thread(&mut parser);
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(frames.len(), 1, "the inject alone goes first: {frames:?}");
+        assert_eq!(frames[0]["method"], "thread/inject_items");
+        assert_eq!(frames[0]["id"], 4);
+        assert_eq!(
+            frames[0]["params"],
+            serde_json::json!({
+                "threadId": "th-1",
+                "items": [{
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": CARRY_TEXT}],
+                }],
+            }),
+            "thread {engine_session:?}"
+        );
+        assert_eq!(parser.take_carry_delivery(), None, "not yet acknowledged");
+
+        assert!(parser.feed_line(r#"{"id":4,"result":{}}"#).is_empty());
+        assert_eq!(parser.take_carry_delivery(), Some(CarryDelivery::Inject));
+        let frames = take_frames(&mut parser);
+        assert_eq!(turn_start_text(&frames), SEND_TEXT);
+
+        parser.feed_line(r#"{"id":3,"result":{"turn":{"id":"tu-1","status":"inProgress"}}}"#);
+        parser.feed_line(
+            r#"{"method":"turn/started","params":{"turn":{"id":"tu-1","status":"inProgress"}}}"#,
+        );
+        assert_eq!(parser.take_carry_delivery(), None, "reported once");
+        assert!(!parser.turn_over());
+    }
+}
+
+#[test]
+fn an_inject_error_falls_back_to_the_composed_prompt_with_one_warning() {
+    let spec = carrying_spec(Some("th-1"), CARRY_TEXT);
+    let mut parser = CodexAppServerParser::new(&spec);
+    open_thread(&mut parser);
+    let events =
+        parser.feed_line(r#"{"id":4,"error":{"code":-32600,"message":"thread not found: th-1"}}"#);
+    let warned = warnings(&events);
+    assert_eq!(warned.len(), 1, "{events:?}");
+    assert!(warned[0].contains("thread not found: th-1"), "{warned:?}");
+    assert!(!parser.turn_over(), "the turn runs on the prompt");
+    assert_eq!(parser.take_carry_delivery(), None);
+    let frames = take_frames(&mut parser);
+    assert_eq!(turn_start_text(&frames), spec.prompt);
+
+    parser.feed_line(r#"{"id":3,"result":{"turn":{"id":"tu-1","status":"inProgress"}}}"#);
+    assert_eq!(parser.take_carry_delivery(), Some(CarryDelivery::Prompt));
+}
+
+#[test]
+fn a_carry_failing_the_inject_check_goes_in_the_prompt_without_an_inject() {
+    let over_cap = "x".repeat(1_048_577);
+    for text in ["", over_cap.as_str()] {
+        let spec = carrying_spec(Some("th-1"), text);
+        let mut parser = CodexAppServerParser::new(&spec);
+        let (events, frames) = open_thread(&mut parser);
+        assert_eq!(warnings(&events).len(), 1, "{events:?}");
+        assert_eq!(turn_start_text(&frames), spec.prompt);
+        parser.feed_line(
+            r#"{"method":"turn/started","params":{"turn":{"id":"tu-1","status":"inProgress"}}}"#,
+        );
+        assert_eq!(parser.take_carry_delivery(), Some(CarryDelivery::Prompt));
+    }
+}
+
+#[test]
+fn an_accepted_inject_stays_delivered_when_turn_start_is_rejected() {
+    let mut parser = CodexAppServerParser::new(&carrying_spec(None, CARRY_TEXT));
+    open_thread(&mut parser);
+    parser.feed_line(r#"{"id":4,"result":{}}"#);
+    assert_eq!(parser.take_carry_delivery(), Some(CarryDelivery::Inject));
+    parser.take_stdin();
+    parser.feed_line(r#"{"id":3,"error":{"code":-32600,"message":"input rejected"}}"#);
+    assert!(parser.turn_over());
+    assert_eq!(parser.take_carry_delivery(), None, "reported once");
+
+    // The turn ends as one with no carry whose input was refused.
+    let mut plain = started_drive_without_ack();
+    plain.feed_line(r#"{"id":3,"error":{"code":-32600,"message":"input rejected"}}"#);
+    assert_eq!(Box::new(parser).finish(), Box::new(plain).finish());
+}
+
+/// A watched fresh-thread turn owing a carry under a definition extra,
+/// which keeps the carry in the prompt behind the extra.
+fn prompt_carrying_drive() -> CodexAppServerParser {
+    let carrying = TurnSpec {
+        system_prompt_extra: Some("PER-AGENT EXTRA".to_owned()),
+        ..carrying_spec(None, CARRY_TEXT)
     };
     let mut parser = CodexAppServerParser::new(&carrying);
     assert!(parser.reports_carry());
-    parser.feed_line(r#"{"id":1,"result":{"userAgent":"codex"}}"#);
-    parser.feed_line(r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#);
+    let (_, frames) = open_thread(&mut parser);
     assert_eq!(
         parser.take_carry_delivery(),
         None,
         "an open thread has not accepted the input"
     );
-    let frames = parser.take_stdin();
-    let start: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
     assert_eq!(
-        start["params"]["input"][0]["text"], "=== carried ===\n\ndo the thing",
-        "the carry rides the composed prompt"
+        turn_start_text(&frames),
+        "PER-AGENT EXTRA\n\n=== carried ===\n\ndo the thing",
+        "no inject: the extra opens the prompt, ahead of the carry"
     );
     parser
 }
 
 #[test]
+fn a_fresh_thread_under_a_definition_extra_keeps_the_carry_in_the_prompt() {
+    let fresh = TurnSpec {
+        system_prompt_extra: Some("PER-AGENT EXTRA".to_owned()),
+        ..carrying_spec(None, CARRY_TEXT)
+    };
+    let mut parser = CodexAppServerParser::new(&fresh);
+    let (events, frames) = open_thread(&mut parser);
+    assert!(events.is_empty(), "no fallback warning: {events:?}");
+    let text = turn_start_text(&frames);
+    assert_eq!(text, format!("PER-AGENT EXTRA\n\n{}", fresh.prompt));
+    parser.feed_line(r#"{"id":3,"result":{"turn":{"id":"tu-1","status":"inProgress"}}}"#);
+    assert_eq!(parser.take_carry_delivery(), Some(CarryDelivery::Prompt));
+}
+
+#[test]
+fn a_definition_extra_on_a_resumed_thread_leaves_the_carry_to_the_inject() {
+    let resumed = TurnSpec {
+        system_prompt_extra: Some("PER-AGENT EXTRA".to_owned()),
+        ..carrying_spec(Some("th-1"), CARRY_TEXT)
+    };
+    let mut parser = CodexAppServerParser::new(&resumed);
+    let (_, frames) = open_thread(&mut parser);
+    assert_eq!(frames[0]["method"], "thread/inject_items");
+    parser.feed_line(r#"{"id":4,"result":{}}"#);
+    let frames = take_frames(&mut parser);
+    assert_eq!(turn_start_text(&frames), SEND_TEXT);
+}
+
+#[test]
 fn the_drive_reports_prompt_delivery_at_the_turn_start_acknowledgment() {
-    let mut parser = carrying_drive();
+    let mut parser = prompt_carrying_drive();
     parser.feed_line(r#"{"id":3,"result":{"turn":{"id":"tu-1","status":"inProgress"}}}"#);
     assert_eq!(parser.take_carry_delivery(), Some(CarryDelivery::Prompt));
     parser.feed_line(
@@ -2702,7 +2874,7 @@ fn the_drive_reports_prompt_delivery_at_the_turn_start_acknowledgment() {
 
 #[test]
 fn a_turn_started_ahead_of_the_acknowledgment_reports_the_delivery() {
-    let mut parser = carrying_drive();
+    let mut parser = prompt_carrying_drive();
     // A child thread's turn says nothing about the watched input.
     parser.feed_line(
         r#"{"method":"turn/started","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"inProgress"}}}"#,
@@ -2718,7 +2890,16 @@ fn a_turn_started_ahead_of_the_acknowledgment_reports_the_delivery() {
 
 #[test]
 fn a_rejected_turn_start_reports_no_delivery() {
-    let mut parser = carrying_drive();
+    let mut parser = prompt_carrying_drive();
+    parser.feed_line(r#"{"id":3,"error":{"code":-32600,"message":"input rejected"}}"#);
+    assert!(parser.turn_over());
+    assert_eq!(parser.take_carry_delivery(), None);
+
+    // A refused inject falls back, and a refused turn/start after it
+    // delivers nothing either.
+    let mut parser = CodexAppServerParser::new(&carrying_spec(None, CARRY_TEXT));
+    open_thread(&mut parser);
+    parser.feed_line(r#"{"id":4,"error":{"code":-32600,"message":"invalid request"}}"#);
     parser.feed_line(r#"{"id":3,"error":{"code":-32600,"message":"input rejected"}}"#);
     assert!(parser.turn_over());
     assert_eq!(parser.take_carry_delivery(), None);
@@ -2730,6 +2911,19 @@ fn turns_owing_no_carry_and_the_exec_parser_report_nothing() {
     assert!(!parser.reports_carry());
     assert_eq!(parser.take_carry_delivery(), None);
     assert!(!CodexParser::default().reports_carry());
+}
+
+#[test]
+fn an_exec_turn_owing_a_carry_takes_it_in_the_prompt() {
+    let engine = CodexEngine::new();
+    let exec = TurnSpec {
+        watched: false,
+        ..carrying_spec(Some("th-1"), CARRY_TEXT)
+    };
+    let TurnExec { argv, stdin, .. } = sandbox_exec(engine.turn_command(&exec));
+    assert_eq!(argv[1..3], ["exec".to_owned(), "resume".to_owned()]);
+    assert_eq!(stdin.as_deref(), Some(exec.prompt.as_str()));
+    assert!(!engine.turn_parser(&exec).reports_carry());
 }
 
 #[test]
