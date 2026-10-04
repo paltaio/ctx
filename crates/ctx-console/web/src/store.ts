@@ -100,6 +100,7 @@ export interface LiveTurn {
 // What a carry replay or compaction cut, when itemized; tool lines sum
 // the old-turn and recent-tail tiers.
 export interface CarryElision {
+  outputTailsDropped: number;
   messagesTrimmed: number;
   toolLinesDropped: number;
   turnsCollapsed: number;
@@ -359,6 +360,7 @@ function num(v: unknown): number {
 function decodeElision(v: unknown): CarryElision {
   const e = (v ?? {}) as Record<string, unknown>;
   return {
+    outputTailsDropped: num(e.output_tails_dropped),
     messagesTrimmed: num(e.messages_trimmed),
     toolLinesDropped: num(e.old_tool_lines_dropped) + num(e.tail_tool_lines_dropped),
     turnsCollapsed: num(e.turns_collapsed),

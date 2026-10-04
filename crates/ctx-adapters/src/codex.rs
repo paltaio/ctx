@@ -2071,16 +2071,7 @@ impl CodexParser {
                     json!({"command": item.get("command").cloned().unwrap_or(Value::Null)}),
                 );
                 if phase == ItemPhase::Completed && !id.is_empty() {
-                    events.push(Event::ToolFinished(ToolFinished {
-                        call_id: id.to_owned(),
-                        ok: item.get("exit_code").and_then(Value::as_i64) == Some(0),
-                        result: Some(json!({
-                            "aggregated_output":
-                                item.get("aggregated_output").cloned().unwrap_or(Value::Null),
-                            "exit_code": item.get("exit_code").cloned().unwrap_or(Value::Null),
-                        })),
-                        error: None,
-                    }));
+                    events.push(command_finished(item, id));
                 }
                 events
             }
@@ -2223,6 +2214,29 @@ impl CodexParser {
             served: served.to_owned(),
         })]
     }
+}
+
+/// The `tool.finished` closing a completed `command_execution` item: ok
+/// on exit 0, the result carrying `exit_code` and `aggregated_output`,
+/// with the output repeated as `output` when it is a string.
+fn command_finished(item: &Map<String, Value>, id: &str) -> Event {
+    let output = item
+        .get("aggregated_output")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut result = json!({
+        "exit_code": item.get("exit_code").cloned().unwrap_or(Value::Null),
+    });
+    if output.is_string() {
+        result["output"] = output.clone();
+    }
+    result["aggregated_output"] = output;
+    Event::ToolFinished(ToolFinished {
+        call_id: id.to_owned(),
+        ok: item.get("exit_code").and_then(Value::as_i64) == Some(0),
+        result: Some(result),
+        error: None,
+    })
 }
 
 /// The `(requested, served)` pair of an exec-stream reroute complaint:

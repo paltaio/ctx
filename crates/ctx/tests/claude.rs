@@ -989,6 +989,16 @@ fn a_tool_turn_pairs_started_and_finished_with_normalized_names() {
         assert!(finish.ok, "native tool results in this capture succeed");
         assert!(finish.result.is_some());
     }
+    // The bash result keeps the block's content and adds its text as
+    // `output`; other tools keep the bare content.
+    let bash = finished[0].result.as_ref().unwrap();
+    assert_eq!(bash["content"], "probe-ok");
+    assert_eq!(bash["output"], "probe-ok");
+    assert!(
+        bash.get("exit_code").is_none(),
+        "claude reports no exit code"
+    );
+    assert_eq!(finished[1].result, Some(serde_json::json!("1\talpha")));
 
     assert_eq!(outcome.end, Some(TurnEnd::Completed));
     assert_eq!(outcome.final_text.as_deref(), Some("Done."));

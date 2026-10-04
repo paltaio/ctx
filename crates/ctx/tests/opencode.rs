@@ -635,6 +635,10 @@ fn a_bash_turn_sums_usage_element_wise_across_steps() {
     let result = finished.result.as_ref().unwrap();
     assert_eq!(result["output"], "fixture-ok\n");
     assert_eq!(result["metadata"]["exit"], 0);
+    assert_eq!(
+        result["exit_code"], 0,
+        "the bash exit status maps beside it"
+    );
     assert!(text.text.contains("fixture-ok"));
 
     assert_eq!(outcome.end, Some(TurnEnd::Completed));
@@ -645,6 +649,18 @@ fn a_bash_turn_sums_usage_element_wise_across_steps() {
     let usage = outcome.usage.unwrap();
     assert_eq!((usage.input_tokens, usage.output_tokens), (13_323, 48));
     assert!((usage.cost_usd.unwrap() - 0.000_372_3).abs() < 1e-9);
+}
+
+#[test]
+fn a_nonzero_bash_exit_finishes_the_call_not_ok() {
+    let mut parser = OpencodeParser::default();
+    let line = r#"{"type":"tool_use","timestamp":1,"sessionID":"ses_own","part":{"type":"tool","tool":"bash","callID":"call_exit1","state":{"status":"completed","input":{"command":"false"},"output":"","metadata":{"output":"","exit":1,"truncated":false}},"sessionID":"ses_own"}}"#;
+    let events = parser.feed_line(line);
+    let [Event::ToolStarted(_), Event::ToolFinished(finished)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert!(!finished.ok);
+    assert_eq!(finished.result.as_ref().unwrap()["exit_code"], 1);
 }
 
 #[test]
@@ -670,6 +686,10 @@ fn a_file_write_carries_the_lock_observer_path() {
     assert_eq!(
         finished.result.as_ref().unwrap()["output"],
         "Wrote file successfully."
+    );
+    assert!(
+        finished.result.as_ref().unwrap().get("exit_code").is_none(),
+        "only bash maps an exit code"
     );
     assert_eq!(outcome.end, Some(TurnEnd::Completed));
 }

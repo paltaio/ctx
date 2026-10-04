@@ -467,6 +467,7 @@ mod tests {
             rate_limit = "wait"
             context_budget = { ceiling = 0.4 }
             carry_budget = 0.2
+            carry_output = "all-tail"
 
             [egress]
             extra_allow = ["example.com"]
@@ -509,6 +510,10 @@ mod tests {
             "a partial map keeps the defaults for unset fields"
         );
         assert!((config.defaults.policies.carry_budget - 0.2).abs() < 1e-9);
+        assert_eq!(
+            config.defaults.policies.carry_output,
+            Some(ctx_wire::carry::CarryOutput::AllTail)
+        );
         assert_eq!(config.egress.extra_allow, vec!["example.com".to_owned()]);
 
         let off: Config = toml::from_str("[defaults]\ncontext_budget = \"off\"").unwrap();
@@ -769,6 +774,10 @@ mod tests {
         assert_eq!(config.defaults.caps.max_depth, 3);
         assert_eq!(config.defaults.policies.tool_timeout_s, 120);
         assert!((config.defaults.policies.carry_budget - 0.25).abs() < 1e-9);
+        assert_eq!(
+            config.defaults.policies.carry_output, None,
+            "session.create resolves the default"
+        );
         assert!(config.engines.is_empty());
         assert!(config.egress.extra_allow.is_empty());
     }

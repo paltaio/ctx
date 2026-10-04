@@ -810,6 +810,10 @@ fn a_command_execution_maps_to_bash_tool_events() {
     assert!(finished.ok, "exit 0 is ok");
     let result = finished.result.as_ref().unwrap();
     assert_eq!(result["aggregated_output"], "fixture-cmd-out\n");
+    assert_eq!(
+        result["output"], "fixture-cmd-out\n",
+        "output rides beside it"
+    );
     assert_eq!(result["exit_code"], 0);
     assert!(last.text.contains("fixture-cmd-out"));
 
@@ -1325,7 +1329,9 @@ fn a_completed_item_backfills_a_start_the_stream_never_carried() {
     assert_eq!(started.call_id, "item_3");
     assert_eq!(finished.call_id, "item_3");
     assert!(!finished.ok, "a nonzero exit is not ok");
-    assert_eq!(finished.result.as_ref().unwrap()["exit_code"], 1);
+    let result = finished.result.as_ref().unwrap();
+    assert_eq!(result["exit_code"], 1);
+    assert_eq!(result["output"], "");
 }
 
 #[test]
@@ -2875,6 +2881,7 @@ fn app_server_items_normalize_like_the_exec_stream() {
     };
     assert_eq!(bash.result.as_ref().unwrap()["exit_code"], 0);
     assert_eq!(bash.result.as_ref().unwrap()["aggregated_output"], "hi\n");
+    assert_eq!(bash.result.as_ref().unwrap()["output"], "hi\n");
     assert!(
         events
             .iter()

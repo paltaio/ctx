@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use ctx::carry::CarryFraming;
+use ctx::carry::{CarryFraming, CarryOutput};
 use ctx::egress::EgressMode;
 use ctx::kits::{KitManifest, ResolvedKit};
 use ctx::wire::{
@@ -132,6 +132,7 @@ fn full_session_create() -> Request {
                 kill_at: 1.05,
             })),
             carry_budget: 0.3,
+            carry_output: Some(CarryOutput::AllTail),
             turn_max_s: 1800,
             tool_timeout_s: 90,
             callback_grace_s: 30,
@@ -203,6 +204,7 @@ fn session_create_frame_shape() {
                         "kill_at":1.05
                     },
                     "carry_budget":0.3,
+                    "carry_output":"all-tail",
                     "turn_max_s":1800,
                     "tool_timeout_s":90,
                     "callback_grace_s":30
@@ -281,6 +283,41 @@ fn session_create_env_defaults_empty_and_decodes_when_given() {
         panic!("expected session.create");
     };
     assert_eq!(create.env["APP_FLAG"], "on");
+}
+
+#[test]
+fn carry_output_takes_three_values_and_reads_absent_as_unset() {
+    for (wire, value) in [
+        ("none", CarryOutput::None),
+        ("failed-tail", CarryOutput::FailedTail),
+        ("all-tail", CarryOutput::AllTail),
+    ] {
+        let policies: Policies = serde_json::from_value(json!({"carry_output": wire})).unwrap();
+        assert_eq!(policies.carry_output, Some(value));
+        assert_eq!(
+            serde_json::to_value(&policies).unwrap()["carry_output"],
+            wire
+        );
+    }
+
+    // A request or stored config written before the field decodes unset,
+    // and an unset field stays off the wire.
+    let absent: Policies = serde_json::from_value(json!({"carry_budget": 0.3})).unwrap();
+    assert_eq!(absent.carry_output, None);
+    assert!(
+        serde_json::to_value(&absent)
+            .unwrap()
+            .get("carry_output")
+            .is_none()
+    );
+    assert_eq!(Policies::default().carry_output, None);
+
+    let bogus =
+        json!({"engine":"fake","prompt":"p","profiles":{},"policies":{"carry_output":"some-tail"}});
+    assert!(matches!(
+        Request::decode("session.create", &bogus),
+        Err(DecodeError::Payload(_))
+    ));
 }
 
 #[test]
@@ -1231,6 +1268,8 @@ fn an_agent_carry_event_round_trips() {
         window: 258_400,
         fallback: false,
         elision: CarryElision {
+            output_tails_dropped: 3,
+            output_tail_bytes: 640,
             messages_trimmed: 2,
             trimmed_bytes: 9_000,
             old_tool_lines_dropped: 14,
@@ -1252,6 +1291,8 @@ fn an_agent_carry_event_round_trips() {
     });
     assert_eq!(event.wire_type(), "agent.carry");
     let data = event.to_data().unwrap();
+    assert_eq!(data["elision"]["output_tails_dropped"], json!(3));
+    assert_eq!(data["elision"]["output_tail_bytes"], json!(640));
     assert_eq!(data["framing"], json!("replay"));
     assert_eq!(data["after"], json!(0));
     assert_eq!(data["through"], json!(41));
@@ -1282,6 +1323,8 @@ fn an_agent_carry_event_round_trips() {
     });
     let data = bridge.to_data().unwrap();
     assert_eq!(data["elision"]["messages_trimmed"], json!(0));
+    assert_eq!(data["elision"]["output_tails_dropped"], json!(0));
+    assert_eq!(data["elision"]["output_tail_bytes"], json!(0));
     assert_eq!(data["elision"]["floor_overrun"], json!(false));
     assert_eq!(data["framing"], json!("bridge"));
     assert_eq!(data["after"], json!(17));
@@ -1307,6 +1350,11 @@ fn an_agent_carry_event_written_before_the_range_fields_still_decodes() {
     assert_eq!(carry.through, None);
     assert!(!carry.fork_prefix);
     assert_eq!(carry.delivery, None);
+    assert_eq!(
+        carry.elision,
+        CarryElision::default(),
+        "absent tail counts read 0"
+    );
     // Re-encoding writes none of the absent fields back.
     let data = Event::AgentCarry(carry).to_data().unwrap();
     for key in ["framing", "after", "through", "fork_prefix", "delivery"] {
@@ -1342,6 +1390,8 @@ fn an_agent_compacted_event_round_trips() {
         tokens_after: 42_000,
         window: 200_000,
         elision: CarryElision {
+            output_tails_dropped: 3,
+            output_tail_bytes: 640,
             messages_trimmed: 2,
             trimmed_bytes: 9_000,
             old_tool_lines_dropped: 14,

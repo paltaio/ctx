@@ -34,7 +34,7 @@ use ctx_engine::{
     TurnParser, TurnSpec, rfc3339_utc,
 };
 use ctx_sandbox::{ExecStream, hostwrite};
-use ctx_wire::carry::{self, CarryFraming};
+use ctx_wire::carry::{self, CarryFraming, CarryOutput};
 use ctx_wire::egress::{EnvAdmission, admission_from_url};
 use ctx_wire::waits::{Question, QuestionOutcome, Waits};
 use ctx_wire::wire::{
@@ -6457,7 +6457,7 @@ impl SessionTask {
             Some(cap) => budget.budget_tokens.min(cap / carry::BYTES_PER_TOKEN),
             None => budget.budget_tokens,
         };
-        let rendered = carry::render(&events, id, budget_tokens, framing);
+        let rendered = carry::render(&events, id, budget_tokens, framing, self.carry_output());
         Some((
             rendered.text,
             AgentCarry {
@@ -6513,6 +6513,17 @@ impl SessionTask {
             .policies
             .as_ref()
             .map_or_else(|| Policies::default().carry_budget, |p| p.carry_budget)
+    }
+
+    /// The session's `carry_output` policy; a session stored without one
+    /// carries no command output.
+    fn carry_output(&self) -> CarryOutput {
+        self.meta
+            .config
+            .policies
+            .as_ref()
+            .and_then(|p| p.carry_output)
+            .unwrap_or_default()
     }
 
     /// The session's `tool_timeout_s` policy value, defaulted when no

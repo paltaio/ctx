@@ -776,15 +776,27 @@ fn tool_pair(part: &Map<String, Value>) -> Option<Vec<Event>> {
     let tool = normalize_tool(part.get("tool").and_then(Value::as_str)?);
     let state = part.get("state").and_then(Value::as_object)?;
     let finished = match state.get("status").and_then(Value::as_str) {
-        Some("completed") => ToolFinished {
-            call_id: call_id.to_owned(),
-            ok: true,
-            result: Some(json!({
+        Some("completed") => {
+            let metadata = state.get("metadata").cloned().unwrap_or(Value::Null);
+            let mut result = json!({
                 "output": state.get("output").cloned().unwrap_or(Value::Null),
-                "metadata": state.get("metadata").cloned().unwrap_or(Value::Null),
-            })),
-            error: None,
-        },
+            });
+            // A `bash` call reports its exit status as `metadata.exit`.
+            let mut ok = true;
+            if tool == "bash"
+                && let Some(exit) = metadata.get("exit").filter(|exit| exit.is_i64())
+            {
+                ok = exit.as_i64() == Some(0);
+                result["exit_code"] = exit.clone();
+            }
+            result["metadata"] = metadata;
+            ToolFinished {
+                call_id: call_id.to_owned(),
+                ok,
+                result: Some(result),
+                error: None,
+            }
+        }
         // A failed `task` keeps `state.metadata`, the child's
         // `sessionId` included; a rejected call has none.
         Some("error") => ToolFinished {

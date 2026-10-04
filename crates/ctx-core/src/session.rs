@@ -31,6 +31,7 @@ use crate::store::{
 use ctx_engine::{CORE_RESERVED_ENV_KEYS, Engine, ForkPrefix, SteerClass, reserved_env_union};
 use ctx_image::cache::FetchError;
 use ctx_sandbox::{SandboxError, SandboxRegistry};
+use ctx_wire::carry::CarryOutput;
 use ctx_wire::egress::{EgressMode, EgressPolicy};
 use ctx_wire::waits::Waits;
 use ctx_wire::wire::{
@@ -857,10 +858,16 @@ impl SessionManager {
     /// Returns the same errors as [`SessionManager::create_session`].
     pub async fn create_session_owned(
         &self,
-        spec: SessionCreate,
+        mut spec: SessionCreate,
         owner: Option<String>,
     ) -> Result<String, SessionError> {
         validate_policies(&spec)?;
+        // The resolved output policy is stored with the session: a stored
+        // config without one reads as `none`.
+        spec.policies
+            .get_or_insert_with(Policies::default)
+            .carry_output
+            .get_or_insert(CarryOutput::FailedTail);
         self.validate_agents(&spec)?;
         // A schema that cannot compile would reject every submit with an
         // error the agent cannot fix; refuse it while the caller can.

@@ -2619,15 +2619,29 @@ fn tool_update(record: &Map<String, Value>) -> ToolUpdate {
         return ToolUpdate::Outside;
     };
     match record.get("status").and_then(Value::as_str) {
-        Some("completed") => ToolUpdate::Finished(Box::new(Event::ToolFinished(ToolFinished {
-            call_id: call_id.to_owned(),
-            ok: true,
-            result: Some(json!({
+        Some("completed") => {
+            let raw_output = record.get("rawOutput").cloned().unwrap_or(Value::Null);
+            let mut result = json!({
                 "content": record.get("content").cloned().unwrap_or(Value::Null),
-                "raw_output": record.get("rawOutput").cloned().unwrap_or(Value::Null),
-            })),
-            error: None,
-        }))),
+            });
+            // A terminal command's `rawOutput` is typed `Bash` and carries
+            // its exit code; its output is the update's content text.
+            let mut ok = true;
+            if raw_output.get("type").and_then(Value::as_str) == Some("Bash") {
+                result["output"] = Value::String(content_text(record.get("content")));
+                if let Some(exit) = raw_output.get("exit_code").filter(|exit| exit.is_i64()) {
+                    ok = exit.as_i64() == Some(0);
+                    result["exit_code"] = exit.clone();
+                }
+            }
+            result["raw_output"] = raw_output;
+            ToolUpdate::Finished(Box::new(Event::ToolFinished(ToolFinished {
+                call_id: call_id.to_owned(),
+                ok,
+                result: Some(result),
+                error: None,
+            })))
+        }
         Some("failed") => {
             let text = content_text(record.get("content"));
             ToolUpdate::Finished(Box::new(Event::ToolFinished(ToolFinished {

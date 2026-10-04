@@ -353,6 +353,14 @@ pub enum CarryDelivery {
 /// degradation tier cut.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CarryElision {
+    /// Command output tails dropped oldest-first, ahead of every other
+    /// tier.
+    #[serde(default)]
+    pub output_tails_dropped: u64,
+    /// Bytes of those tails as rendered, each tail's marker line
+    /// included.
+    #[serde(default)]
+    pub output_tail_bytes: u64,
     /// Messages over the per-message cap in the delivered render.
     #[serde(default)]
     pub messages_trimmed: u64,

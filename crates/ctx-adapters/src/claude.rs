@@ -1574,8 +1574,8 @@ struct OauthExpiry {
 )]
 pub struct ClaudeParser {
     outcome: TurnOutcome,
-    /// Tool calls already announced, by tool use id.
-    tools_started: Vec<String>,
+    /// Tool calls already announced: tool use id to normalized tool name.
+    tools_started: HashMap<String, String>,
     /// The latest whole-conversation occupancy snapshot, from each
     /// assistant snapshot's `message.usage`.
     occupancy: Option<u64>,
@@ -1647,8 +1647,9 @@ struct SidechainState {
     /// Format drift killed the feed: the node stays at its lifecycle
     /// floor and later lines yield nothing.
     dead: bool,
-    /// Tool calls already announced from this transcript, by id.
-    tools_started: Vec<String>,
+    /// Tool calls already announced from this transcript: id to
+    /// normalized tool name.
+    tools_started: HashMap<String, String>,
 }
 
 impl TurnParser for ClaudeParser {
@@ -1685,7 +1686,7 @@ impl TurnParser for ClaudeParser {
                     return Vec::new();
                 }
                 self.harvest_workflow_run(&record);
-                on_user(&record)
+                on_user(&record, &self.tools_started)
             }
             Some("result") => self.on_result(&record),
             Some("rate_limit_event") => self.on_rate_limit(&record),
@@ -1715,7 +1716,7 @@ impl TurnParser for ClaudeParser {
                 };
                 assistant_events(content, &mut state.tools_started)
             }
-            Some("user") => sidechain_user_events(&record),
+            Some("user") => sidechain_user_events(&record, &state.tools_started),
             // Attachment lines are raw-log-only, and any other line
             // shape puts nothing typed on the stream.
             _ => Vec::new(),
@@ -2165,7 +2166,7 @@ fn on_delta(event: &Map<String, Value>, line: &str) -> Vec<Event> {
     }
 }
 
-fn on_user(record: &Map<String, Value>) -> Vec<Event> {
+fn on_user(record: &Map<String, Value>, tools: &HashMap<String, String>) -> Vec<Event> {
     let Some(content) = record
         .get("message")
         .and_then(|m| m.get("content"))
@@ -2173,12 +2174,17 @@ fn on_user(record: &Map<String, Value>) -> Vec<Event> {
     else {
         return Vec::new();
     };
-    content.iter().filter_map(tool_result_event).collect()
+    content
+        .iter()
+        .filter_map(|block| tool_result_event(block, tools))
+        .collect()
 }
 
 /// The `tool.finished` a `tool_result` block closes its pair with; `None`
-/// for any other block.
-fn tool_result_event(block: &Value) -> Option<Event> {
+/// for any other block. A successful `bash` call's result keeps the
+/// block's `content` and adds its text as `output`; `tools` maps the
+/// announced call ids to their normalized tool names.
+fn tool_result_event(block: &Value, tools: &HashMap<String, String>) -> Option<Event> {
     if block.get("type").and_then(Value::as_str) != Some("tool_result") {
         return None;
     }
@@ -2190,6 +2196,11 @@ fn tool_result_event(block: &Value) -> Option<Event> {
     let payload = block.get("content").cloned();
     let (result, error) = if is_error {
         (None, Some(flatten_text(payload.as_ref())))
+    } else if tools.get(call_id).is_some_and(|tool| tool == "bash")
+        && let Some(content) = payload
+    {
+        let output = flatten_text(Some(&content));
+        (Some(json!({"content": content, "output": output})), None)
     } else {
         (payload, None)
     };
@@ -2204,7 +2215,7 @@ fn tool_result_event(block: &Value) -> Option<Event> {
 /// Normalizes one assistant message's content blocks: whole-text
 /// snapshots, thinking blocks, and first-seen tool starts, deduplicated
 /// against `tools_started`.
-fn assistant_events(content: &[Value], tools_started: &mut Vec<String>) -> Vec<Event> {
+fn assistant_events(content: &[Value], tools_started: &mut HashMap<String, String>) -> Vec<Event> {
     let mut events = Vec::new();
     for block in content {
         match block.get("type").and_then(Value::as_str) {
@@ -2232,15 +2243,15 @@ fn assistant_events(content: &[Value], tools_started: &mut Vec<String>) -> Vec<E
                 let Some(id) = block.get("id").and_then(Value::as_str) else {
                     continue;
                 };
-                if tools_started.iter().any(|seen| seen == id) {
+                if tools_started.contains_key(id) {
                     continue;
                 }
-                tools_started.push(id.to_owned());
-                let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                let tool = normalize_tool(block.get("name").and_then(Value::as_str).unwrap_or(""));
+                tools_started.insert(id.to_owned(), tool.clone());
                 events.push(Event::ToolStarted(ToolStarted {
                     agent_id: String::new(),
                     call_id: id.to_owned(),
-                    tool: normalize_tool(name),
+                    tool,
                     args: block.get("input").cloned().unwrap_or(Value::Null),
                 }));
             }
@@ -2254,7 +2265,10 @@ fn assistant_events(content: &[Value], tools_started: &mut Vec<String>) -> Vec<E
 /// message body or its text blocks - is the node's `agent.input` (the
 /// first is the node's prompt), and `tool_result` blocks close their
 /// `tool.*` pairs exactly as the parent stream's do.
-fn sidechain_user_events(record: &Map<String, Value>) -> Vec<Event> {
+fn sidechain_user_events(
+    record: &Map<String, Value>,
+    tools: &HashMap<String, String>,
+) -> Vec<Event> {
     // A compacted sidechain's transcript-twin summary is engine-internal
     // prompt framing, not a logical input: nothing typed rides it, and
     // the raw log keeps it verbatim.
@@ -2283,7 +2297,11 @@ fn sidechain_user_events(record: &Map<String, Value>) -> Vec<Event> {
                     text,
                 }));
             }
-            events.extend(blocks.iter().filter_map(tool_result_event));
+            events.extend(
+                blocks
+                    .iter()
+                    .filter_map(|block| tool_result_event(block, tools)),
+            );
             events
         }
         _ => Vec::new(),

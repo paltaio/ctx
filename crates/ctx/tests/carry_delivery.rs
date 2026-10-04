@@ -21,15 +21,16 @@
 
 use std::collections::BTreeMap;
 
-use ctx::carry::CarryFraming;
+use ctx::carry::{CarryFraming, CarryOutput};
 use ctx::engine::{SteerAdvert, SteerClass};
 use ctx::harness::HarnessConfig;
 use ctx::session::ManagerConfig;
 use ctx::store::{AgentMeta, SessionMeta, Store};
 use ctx::wire::{
     AgentCarry, AgentInput, AgentText, CarryDelivery, CarryElision, Delivery, Event, EventFrame,
-    Log, Policies, SessionState, TurnStarted,
+    Log, Policies, SessionCreate, SessionState, ToolFinished, ToolStarted, TurnStarted,
 };
+use serde_json::json;
 
 #[path = "common/events.rs"]
 mod common_events;
@@ -1009,28 +1010,13 @@ async fn a_pathological_carry_budget_delivers_the_structural_floor() {
     assert_carry_follows_turn_started(&events);
 }
 
-#[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the stored meta, log, and marks are built inline recovery-style"
-)]
-async fn adoption_restores_engine_marks_and_the_bridge_slices_from_them() {
-    let alpha = ScriptEngine::configured_windowed("alpha", ALPHA_WINDOW, &[]);
-    let beta = ScriptEngine::configured_windowed(
-        "beta",
-        BETA_WINDOW,
-        &[lines(&[final_line("picked up"), EXIT_OK.to_owned()])],
-    );
-    let rig = two_engine_rig(
-        &alpha,
-        &beta,
-        ManagerConfig::default(),
-        HarnessConfig::default(),
-    );
-    let mut meta = SessionMeta {
+/// A running session's stored meta with one agent `a1` on `alpha` that
+/// holds the given native session per engine.
+fn stored_meta(config: SessionCreate, engine_sessions: &[(&str, &str)]) -> SessionMeta {
+    SessionMeta {
         owner: None,
         lineage: None,
-        config: two_engine_spec("adopt me", "beta"),
+        config,
         state: SessionState::Running,
         agents: BTreeMap::from([(
             "a1".to_owned(),
@@ -1045,10 +1031,10 @@ async fn adoption_restores_engine_marks_and_the_bridge_slices_from_them() {
                 system_prompt_extra: None,
                 depth: 0,
                 status: None,
-                engine_sessions: BTreeMap::from([
-                    ("alpha".to_owned(), "alpha-s1".to_owned()),
-                    ("beta".to_owned(), "beta-s1".to_owned()),
-                ]),
+                engine_sessions: engine_sessions
+                    .iter()
+                    .map(|&(engine, session)| (engine.to_owned(), session.to_owned()))
+                    .collect(),
                 engine_marks: BTreeMap::new(),
                 pending_rebind: None,
                 turns_used: 0,
@@ -1061,7 +1047,27 @@ async fn adoption_restores_engine_marks_and_the_bridge_slices_from_them() {
         )]),
         pins: BTreeMap::new(),
         kit: None,
-    };
+    }
+}
+
+#[tokio::test]
+async fn adoption_restores_engine_marks_and_the_bridge_slices_from_them() {
+    let alpha = ScriptEngine::configured_windowed("alpha", ALPHA_WINDOW, &[]);
+    let beta = ScriptEngine::configured_windowed(
+        "beta",
+        BETA_WINDOW,
+        &[lines(&[final_line("picked up"), EXIT_OK.to_owned()])],
+    );
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let mut meta = stored_meta(
+        two_engine_spec("adopt me", "beta"),
+        &[("alpha", "alpha-s1"), ("beta", "beta-s1")],
+    );
     rig.store.create_session("s-marks", &meta).unwrap();
     // The stored log: one turn on beta, then one on alpha, each engine's
     // mark at its own turn's end.
@@ -1142,10 +1148,6 @@ async fn adoption_restores_engine_marks_and_the_bridge_slices_from_them() {
 }
 
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the stored agent row spells out every field"
-)]
 async fn an_adopted_agent_starts_dirty_so_a_due_bridge_still_delivers() {
     let alpha = ScriptEngine::configured_windowed(
         "alpha",
@@ -1159,41 +1161,10 @@ async fn an_adopted_agent_starts_dirty_so_a_due_bridge_still_delivers() {
         ManagerConfig::default(),
         HarnessConfig::default(),
     );
-    let mut meta = SessionMeta {
-        owner: None,
-        lineage: None,
-        config: two_engine_spec("adopt me", "beta"),
-        state: SessionState::Running,
-        agents: BTreeMap::from([(
-            "a1".to_owned(),
-            AgentMeta {
-                parent_id: None,
-                engine: "alpha".to_owned(),
-                model: "fake-1".to_owned(),
-                effort: None,
-                definition: None,
-                tools: None,
-                max_turns: None,
-                system_prompt_extra: None,
-                depth: 0,
-                status: None,
-                engine_sessions: BTreeMap::from([
-                    ("alpha".to_owned(), "alpha-s1".to_owned()),
-                    ("beta".to_owned(), "beta-s1".to_owned()),
-                ]),
-                engine_marks: BTreeMap::new(),
-                pending_rebind: None,
-                turns_used: 0,
-                spent_usd: 0.0,
-                native: None,
-                anchors: Vec::new(),
-                usage_baselines: BTreeMap::new(),
-                queue: Vec::new(),
-            },
-        )]),
-        pins: BTreeMap::new(),
-        kit: None,
-    };
+    let mut meta = stored_meta(
+        two_engine_spec("adopt me", "beta"),
+        &[("alpha", "alpha-s1"), ("beta", "beta-s1")],
+    );
     rig.store.create_session("s-dirty", &meta).unwrap();
     // The stored log: one turn on alpha, then a beta interim turn past
     // alpha's mark; the previous daemon died before alpha ran again.
@@ -1850,4 +1821,195 @@ async fn a_codex_replay_thread_reaches_the_projection_only_with_its_delivery() {
         "the carrying turn is still running"
     );
     wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+}
+
+/// Script lines emitting a failed bash call's `tool.started` and its
+/// `tool.finished` with an exit code and output.
+fn failing_tool_lines(call: &str, command: &str, exit_code: i64, output: &str) -> [String; 2] {
+    let started = json!({"emit": {"type": "tool.started", "data": {
+        "agent_id": "x", "call_id": call, "tool": "bash", "args": {"command": command},
+    }}});
+    let finished = json!({"emit": {"type": "tool.finished", "data": {
+        "call_id": call, "ok": false, "result": {"exit_code": exit_code, "output": output},
+    }}});
+    [started.to_string(), finished.to_string()]
+}
+
+#[tokio::test]
+async fn a_failed_command_carries_its_last_lines_under_the_default_output_policy() {
+    let output_lines: Vec<String> = (1..=14).map(|i| format!("cargo line {i}")).collect();
+    let output = format!("{}\n", output_lines.join("\n"));
+    let [started, finished] = failing_tool_lines("c1", "cargo test", 101, &output);
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[lines(&[
+            session_line("alpha-s1"),
+            started,
+            finished,
+            text_line("the tests fail"),
+            EXIT_OK.to_owned(),
+        ])],
+    );
+    let beta = ScriptEngine::configured_windowed("beta", BETA_WINDOW, &[lines(&[EXIT_OK])]);
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("fix the tests", "beta"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    // The create named no output policy; the session stores the default.
+    let policies = rig.manager.session_policies(&sid).await.unwrap();
+    assert_eq!(policies.carry_output, Some(CarryOutput::FailedTail));
+    let stored = rig.store.read_meta(&sid).unwrap().config.policies.unwrap();
+    assert_eq!(stored.carry_output, Some(CarryOutput::FailedTail));
+
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "over to beta",
+            Some("fake-2"),
+            None,
+            Some("beta"),
+            true,
+        )
+        .await
+        .unwrap();
+    let events = wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+
+    let b = beta.specs();
+    assert_eq!(b.len(), 1);
+    let (replay, _) = b[0].prompt.split_once(REPLAY_END).unwrap();
+    assert!(
+        replay.contains(&format!(
+            "[tool] bash: cargo test -> exit 101\n[output tail]\n{}\n",
+            output_lines[4..].join("\n")
+        )),
+        "got {replay}"
+    );
+    assert!(!replay.contains("cargo line 4\n"), "got {replay}");
+    assert!(replay.contains("Tool outputs are omitted except the last lines of failed commands;"));
+    let carried = carries(&events);
+    assert_eq!(carried.len(), 1);
+    assert_eq!(carried[0].elision, CarryElision::default());
+}
+
+#[tokio::test]
+async fn a_create_naming_an_output_policy_stores_it_unchanged() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[lines(&[final_line("done"), EXIT_OK.to_owned()])],
+    );
+    let beta = ScriptEngine::configured_windowed("beta", BETA_WINDOW, &[]);
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let mut spec = two_engine_spec("keep every tail", "beta");
+    spec.policies = Some(Policies {
+        carry_output: Some(CarryOutput::AllTail),
+        ..Policies::default()
+    });
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let policies = rig.manager.session_policies(&sid).await.unwrap();
+    assert_eq!(policies.carry_output, Some(CarryOutput::AllTail));
+    let stored = rig.store.read_meta(&sid).unwrap().config.policies.unwrap();
+    assert_eq!(stored.carry_output, Some(CarryOutput::AllTail));
+    assert_eq!(
+        serde_json::to_value(&stored).unwrap()["carry_output"],
+        "all-tail"
+    );
+}
+
+#[tokio::test]
+async fn a_session_stored_without_an_output_policy_carries_no_command_output() {
+    let alpha = ScriptEngine::configured_windowed("alpha", ALPHA_WINDOW, &[]);
+    let beta = ScriptEngine::configured_windowed(
+        "beta",
+        BETA_WINDOW,
+        &[lines(&[final_line("picked up"), EXIT_OK.to_owned()])],
+    );
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let mut config = two_engine_spec("stored before the policy", "beta");
+    config.policies = Some(serde_json::from_value(json!({"carry_budget": 0.25})).unwrap());
+    let mut meta = stored_meta(config, &[("alpha", "alpha-s1")]);
+    rig.store.create_session("s-legacy", &meta).unwrap();
+    let history = [
+        Event::AgentInput(AgentInput {
+            agent_id: "a1".to_owned(),
+            text: "legacy task".to_owned(),
+        }),
+        Event::TurnStarted(TurnStarted {
+            agent_id: "a1".to_owned(),
+            nudge: false,
+        }),
+        Event::ToolStarted(ToolStarted {
+            agent_id: "a1".to_owned(),
+            call_id: "c1".to_owned(),
+            tool: "bash".to_owned(),
+            args: json!({"command": "cargo test"}),
+        }),
+        Event::ToolFinished(ToolFinished {
+            call_id: "c1".to_owned(),
+            ok: false,
+            result: Some(json!({"exit_code": 101, "output": "LEGACY-OUTPUT\n"})),
+            error: None,
+        }),
+        Event::AgentText(AgentText {
+            agent_id: "a1".to_owned(),
+            text: "legacy work".to_owned(),
+            r#final: Some(true),
+        }),
+    ];
+    let mut last = 0;
+    for event in &history {
+        last = rig.store.append_event("s-legacy", event).unwrap().seq;
+    }
+    meta.agents.get_mut("a1").unwrap().engine_marks = BTreeMap::from([("alpha".to_owned(), last)]);
+    rig.store.write_meta("s-legacy", &meta).unwrap();
+
+    rig.manager.adopt_session("s-legacy").await.unwrap();
+    rig.manager
+        .send(
+            "s-legacy",
+            None,
+            "switch to beta",
+            Some("fake-2"),
+            None,
+            Some("beta"),
+            true,
+        )
+        .await
+        .unwrap();
+    wait_state(&rig.store, "s-legacy", SessionState::Completed).await;
+
+    let b = beta.specs();
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0].engine_session, None, "beta starts fresh with a replay");
+    let (replay, _) = b[0].prompt.split_once(REPLAY_END).unwrap();
+    assert!(
+        replay.contains("[tool] bash: cargo test -> exit 101"),
+        "got {replay}"
+    );
+    assert!(!replay.contains("[output tail]"), "got {replay}");
+    assert!(!replay.contains("LEGACY-OUTPUT"), "got {replay}");
+    assert!(replay.contains("Tool outputs are omitted; the workspace"));
 }

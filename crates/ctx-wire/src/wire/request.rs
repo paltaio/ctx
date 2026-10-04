@@ -7,6 +7,7 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
+use crate::carry::CarryOutput;
 use crate::egress::EgressMode;
 use crate::profiles::{AccountOwner, ProfileKind};
 
@@ -701,6 +702,11 @@ pub struct Policies {
     /// replay may consume.
     #[serde(default = "default_carry_budget")]
     pub carry_budget: f64,
+    /// The command output an engine-switch carry includes. A create
+    /// without it resolves `failed-tail` and stores that; a session stored
+    /// without it carries none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carry_output: Option<CarryOutput>,
     /// The wall-clock ceiling on one engine invocation, in seconds; a turn
     /// running past it is cut and routed through engine-death handling.
     #[serde(default = "default_turn_max_s")]
@@ -728,6 +734,7 @@ impl Default for Policies {
             engine_death: None,
             context_budget: None,
             carry_budget: default_carry_budget(),
+            carry_output: None,
             turn_max_s: default_turn_max_s(),
             tool_timeout_s: default_tool_timeout_s(),
             callback_grace_s: default_callback_grace_s(),

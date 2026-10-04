@@ -304,12 +304,18 @@ function ApprovalCard({ sid, item }: { sid: string; item: Extract<Item, { kind: 
 function ToolCard({ item }: { item: Extract<Item, { kind: "tool" }> }) {
   const cmd = argsCommand(item.args);
   const paths = argsPaths(item.args);
+  const result = item.result;
   const resultText =
-    item.result === undefined
+    result === undefined
       ? undefined
-      : typeof item.result === "string"
-        ? item.result
-        : prettyJson(item.result);
+      : typeof result === "object" &&
+          result !== null &&
+          "output" in result &&
+          typeof result.output === "string"
+        ? result.output
+        : typeof result === "string"
+          ? result
+          : prettyJson(result);
   return (
     <div class={`tool-card${item.done ? (item.ok ? " tool-ok" : " tool-err") : " tool-running"}`}>
       <div class="tool-head">
@@ -358,6 +364,7 @@ function count(n: number, noun: string): string {
 // producer itemized nothing.
 function elisionCuts(e: CarryElision): string[] {
   const cuts: string[] = [];
+  if (e.outputTailsDropped) cuts.push(`${count(e.outputTailsDropped, "output tail")} dropped`);
   if (e.messagesTrimmed) cuts.push(`${count(e.messagesTrimmed, "message")} trimmed`);
   if (e.toolLinesDropped) cuts.push(`${count(e.toolLinesDropped, "tool line")} dropped`);
   if (e.turnsCollapsed) cuts.push(`${count(e.turnsCollapsed, "turn")} collapsed`);

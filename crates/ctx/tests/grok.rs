@@ -1143,6 +1143,8 @@ fn a_bash_turn_pairs_the_tool_call_with_its_terminal_update() {
         result["raw_output"]["output_for_prompt"],
         "exit: 0\nctx-probe-42\n"
     );
+    assert_eq!(result["output"], "ctx-probe-42\n");
+    assert_eq!(result["exit_code"], 0);
 
     assert_eq!(outcome.end, Some(TurnEnd::Completed));
     assert_eq!(outcome.final_text.as_deref(), Some("done"));
@@ -1153,6 +1155,18 @@ fn a_bash_turn_pairs_the_tool_call_with_its_terminal_update() {
         Some(11_111),
         "the latest usage line wins: 10983 + 128"
     );
+}
+
+#[test]
+fn a_nonzero_bash_exit_finishes_the_call_not_ok() {
+    let mut parser = GrokParser::default();
+    let line = r#"{"type":"tool_call_update","toolCallId":"call-exit1","status":"completed","content":[{"type":"content","content":{"type":"text","text":""}}],"rawOutput":{"type":"Bash","output":[],"output_for_prompt":"exit: 1\n","exit_code":1,"command":"false","truncated":false,"signal":null,"timed_out":false},"locations":[]}"#;
+    let events = parser.feed_line(line);
+    let [Event::ToolFinished(finished)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert!(!finished.ok);
+    assert_eq!(finished.result.as_ref().unwrap()["exit_code"], 1);
 }
 
 #[test]
@@ -1173,6 +1187,11 @@ fn a_file_write_carries_the_lock_observer_path() {
         panic!("unexpected event shape: {events:?}");
     };
     assert!(finished.ok);
+    let result = finished.result.as_ref().unwrap();
+    assert!(
+        result.get("output").is_none() && result.get("exit_code").is_none(),
+        "only a terminal command maps output and exit code: {result}"
+    );
 
     assert_eq!(outcome.end, Some(TurnEnd::Completed));
     assert_eq!(folded(&outcome), (22_177, 56));
