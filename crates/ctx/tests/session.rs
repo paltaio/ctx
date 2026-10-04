@@ -35,9 +35,9 @@ use serde_json::json;
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
 use common_fake::{
-    EXIT_OK, Rig, ScriptEngine, create_spec, decode, final_line, lines, rate_limit_line,
-    session_line, sleep_line, spawn_spec, text_line, unix_now, usage_line, wait_state, wait_until,
-    write_kit,
+    EXIT_OK, HoldingRunner, Rig, ScriptEngine, create_spec, decode, final_line, lines,
+    rate_limit_line, session_line, sleep_line, spawn_spec, text_line, unix_now, usage_line,
+    wait_state, wait_until, write_kit,
 };
 #[path = "common/helper.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
@@ -2101,6 +2101,134 @@ async fn a_sandbox_exec_that_outlives_its_stream_is_killed_and_the_stream_classi
     assert_eq!(
         finishes(&events),
         vec![("a1".to_owned(), AgentStatus::Completed, None)]
+    );
+}
+
+/// A stream that outruns the session task: a burst of `first-` text
+/// lines, then a paced tail that keeps the process writing for over a
+/// second.
+fn flooding_turn() -> String {
+    let mut parts = vec![session_line("es-first")];
+    for i in 0..400 {
+        parts.push(text_line(&format!("first-burst-{i}")));
+    }
+    for i in 0..300 {
+        parts.push(sleep_line(5));
+        parts.push(text_line(&format!("first-paced-{i}")));
+    }
+    parts.push(text_line("first-end"));
+    parts.push(EXIT_OK.to_owned());
+    lines(&parts)
+}
+
+fn from_flooding_exec(event: &Event) -> bool {
+    matches!(event, Event::AgentText(t) if t.text.starts_with("first-"))
+}
+
+#[tokio::test]
+async fn a_cut_execs_stream_never_lands_after_the_next_turn_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+    let runner = HoldingRunner::new();
+    let manager = SessionManager::new(
+        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::new(EventHub::default()),
+        Arc::clone(&runner) as _,
+        ManagerConfig::default(),
+    );
+    manager.register_engine(ScriptEngine::new(&[
+        flooding_turn(),
+        lines(&[
+            text_line("second-text"),
+            sleep_line(1000),
+            final_line("second-done"),
+            EXIT_OK.to_owned(),
+        ]),
+    ]));
+    let mut spec = create_spec("flood until cut");
+    spec.result_schema = Some(json!({
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}},
+        "required": ["ok"],
+    }));
+    spec.caps = caps(|c| c.max_result_retries = 1);
+    // The flooding exec's terminate parks until the release below, so
+    // the process lives on, still writing, while the next turn starts.
+    runner.hold_next_spawn();
+    let sid = manager.create_session(spec).await.unwrap();
+    wait_until(&store, &sid, |events| events.iter().any(from_flooding_exec)).await;
+
+    // One rejected submit spends the retry budget: the root fails and
+    // its turn is cancelled out from under it mid-burst. The reopening
+    // send queues right behind it, so the next turn can start before
+    // the session drains the cut turn's forwarded lines.
+    let (rejected, reopened) = tokio::join!(
+        manager.submit_result(&sid, "a1", json!({"nope": 1})),
+        manager.send(&sid, None, "carry on", None, None, None, true),
+    );
+    assert!(
+        matches!(rejected, Err(SessionError::ResultInvalid { .. })),
+        "got {rejected:?}"
+    );
+    reopened.unwrap();
+    wait_until(&store, &sid, |events| turn_starts(events).len() == 2).await;
+    // The cut exec keeps writing its paced tail while the next turn runs.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    runner.release();
+    manager
+        .submit_result(&sid, "a1", json!({"ok": true}))
+        .await
+        .unwrap();
+    wait_state(&store, &sid, SessionState::Completed).await;
+
+    let frames = store.events_after(&sid, 0).unwrap();
+    let events = decode(&frames);
+    let logged = || frames.iter().map(|f| f.seq).zip(&events);
+    let (next_start, _) = logged()
+        .filter(|(_, e)| matches!(e, Event::TurnStarted(t) if t.agent_id == "a1"))
+        .nth(1)
+        .unwrap();
+    let late: Vec<(u64, &Event)> = logged()
+        .filter(|(seq, e)| *seq > next_start && from_flooding_exec(e))
+        .collect();
+    assert!(
+        late.is_empty(),
+        "the cut exec's events landed after turn.started at seq {next_start}: {late:#?}"
+    );
+    assert!(
+        logged().any(|(seq, e)| seq > next_start
+            && matches!(e, Event::AgentText(t) if t.text == "second-text")),
+        "the next exec's stream lands after its turn.started"
+    );
+    // The cut landed before the flooding exec finished.
+    let raw = std::fs::read_to_string(
+        dir.path()
+            .join("sessions")
+            .join(&sid)
+            .join("raw")
+            .join("t0001-a1"),
+    )
+    .unwrap();
+    assert!(
+        !raw.contains("first-end"),
+        "the flooding exec ran to its end before the cut"
+    );
+    let last_read = raw
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find_map(|v| {
+            v["emit"]["data"]["text"]
+                .as_str()
+                .filter(|t| t.starts_with("first-"))
+                .map(str::to_owned)
+        })
+        .unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::AgentText(t) if t.text == last_read)),
+        "a line read from the cut exec reached the log: {last_read}"
     );
 }
 
