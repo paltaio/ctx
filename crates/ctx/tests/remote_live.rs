@@ -3,9 +3,14 @@
 //! the daemon's loopback WS listener, keyed with sessions scope and
 //! pinned to the cheap model.
 //!
-//! Run explicitly (needs a logged-in host claude and the sandbox image
-//! build context):
+//! Run explicitly (needs claude auth and the sandbox image build
+//! context):
 //! `cargo test -p ctx --test remote_live -- --ignored`
+//!
+//! Claude auth is a logged-in host claude, or an Anthropic-compatible
+//! proxy named by `CTX_LIVE_CLAUDE_AUTH_TOKEN` and
+//! `CTX_LIVE_CLAUDE_BASE_URL`; `CTX_LIVE_CLAUDE_MODEL` replaces the
+//! `haiku` pin.
 //!
 //! The test builds only the dedicated `ctx-sandbox-test:latest` tag and
 //! destroys its sandbox even when an assertion fails. Credentials are
@@ -57,7 +62,7 @@ mod common_shim;
 mod common_wire;
 
 use common_image::TEST_TAG;
-use common_live::{LiveEngine, build_test_image, seed_state};
+use common_live::{LiveEngine, build_test_image, claude_model, seed_state};
 use common_rig::{STAGE_WAIT, hello, request, teardown, wait_for_socket};
 use common_wire::connect;
 
@@ -152,13 +157,14 @@ async fn a_claude_session_runs_through_the_cli_remote_path() {
     let config_home = state.path().join("config");
     let minted = bind_and_mint(&socket).await;
 
+    let model = claude_model();
     let url = format!("ws://127.0.0.1:{port}/ws");
     let out = cli(
         &config_home,
         &url,
         &minted.token,
         &[
-            "session", "create", "--engine", "claude", "--model", "haiku", "--prompt", PROMPT,
+            "session", "create", "--engine", "claude", "--model", model, "--prompt", PROMPT,
         ],
     )
     .await;

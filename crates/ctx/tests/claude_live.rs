@@ -5,9 +5,14 @@
 //! conversation whose transcript is gone and checks the core starts a
 //! fresh one.
 //!
-//! Run explicitly (needs a logged-in host claude and the sandbox image
-//! build context):
+//! Run explicitly (needs claude auth and the sandbox image build
+//! context):
 //! `cargo test -p ctx --test claude_live -- --ignored --test-threads 1`
+//!
+//! Claude auth is a logged-in host claude, or an Anthropic-compatible
+//! proxy named by `CTX_LIVE_CLAUDE_AUTH_TOKEN` and
+//! `CTX_LIVE_CLAUDE_BASE_URL`; `CTX_LIVE_CLAUDE_MODEL` replaces the
+//! `haiku` pin.
 //!
 //! The tests build only the dedicated `ctx-sandbox-test:latest` tag,
 //! create only containers labeled with their own session ids, and
@@ -59,8 +64,8 @@ mod common_shim;
 use common_events::completions;
 use common_image::TEST_TAG;
 use common_live::{
-    LiveEngine, RECALL_PROMPT, build_test_image, run_turn, seed_state, wait_until,
-    with_live_session,
+    LiveEngine, RECALL_PROMPT, build_test_image, claude_model, profile_env, run_turn_env,
+    seed_state, wait_until, with_live_session,
 };
 
 /// How long one session stage may take; each is at most a couple of
@@ -83,7 +88,7 @@ fn turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
         engine_session: engine_session.map(str::to_owned),
         agent: "a1".to_owned(),
         prompt: prompt.to_owned(),
-        model: "haiku".to_owned(),
+        model: claude_model().to_owned(),
         effort: None,
         max_turns: None,
         max_budget_usd: None,
@@ -104,11 +109,13 @@ fn turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
 async fn adapter_turns_run_tools_and_resume_in_the_sandbox() {
     with_live_session(&LiveEngine::claude(), MARKER_PROMPT, async |live| {
         let engine = ClaudeEngine::new();
-        let (events, outcome) = run_turn(
+        let auth = profile_env(live.state.path(), &LiveEngine::claude());
+        let (events, outcome) = run_turn_env(
             &live.driver,
             &live.sandbox,
             &engine,
             &turn_spec(None, MARKER_PROMPT),
+            &auth,
         )
         .await;
         assert_eq!(outcome.end, Some(TurnEnd::Completed), "turn 1 succeeds");
@@ -155,11 +162,12 @@ async fn adapter_turns_run_tools_and_resume_in_the_sandbox() {
 
         eprintln!("turn 1 ok: session {session}, {} tool calls", started.len());
 
-        let (_, outcome) = run_turn(
+        let (_, outcome) = run_turn_env(
             &live.driver,
             &live.sandbox,
             &engine,
             &turn_spec(Some(&session), RECALL_PROMPT),
+            &auth,
         )
         .await;
         assert_eq!(outcome.end, Some(TurnEnd::Completed), "turn 2 succeeds");
@@ -178,20 +186,23 @@ async fn adapter_turns_run_tools_and_resume_in_the_sandbox() {
     .await;
 }
 
-/// On haiku, whose API `thinking.display` default is already
-/// `summarized`, this proves `--thinking-display` is still accepted at
-/// the pin and that thinking text reaches `agent.reasoning` end to end;
-/// it does not prove text recovery on an omitted-default model.
+/// On the default haiku pin, whose API `thinking.display` default is
+/// already `summarized`, this proves `--thinking-display` is still
+/// accepted at the pin and that thinking text reaches `agent.reasoning`
+/// end to end; it does not prove text recovery on an omitted-default
+/// model.
 #[tokio::test]
 #[ignore = "requires the local docker daemon and claude credentials"]
 async fn thinking_turns_stream_non_empty_reasoning() {
     with_live_session(&LiveEngine::claude(), THINKING_PROMPT, async |live| {
         let engine = ClaudeEngine::new();
-        let (events, outcome) = run_turn(
+        let auth = profile_env(live.state.path(), &LiveEngine::claude());
+        let (events, outcome) = run_turn_env(
             &live.driver,
             &live.sandbox,
             &engine,
             &turn_spec(None, THINKING_PROMPT),
+            &auth,
         )
         .await;
         assert_eq!(outcome.end, Some(TurnEnd::Completed), "the turn succeeds");
@@ -230,11 +241,13 @@ async fn thinking_turns_stream_non_empty_reasoning() {
 async fn a_resumed_turn_settles_its_own_usage_out_of_the_session_totals() {
     with_live_session(&LiveEngine::claude(), FIRST_PROMPT, async |live| {
         let engine = ClaudeEngine::new();
-        let (_, first) = run_turn(
+        let auth = profile_env(live.state.path(), &LiveEngine::claude());
+        let (_, first) = run_turn_env(
             &live.driver,
             &live.sandbox,
             &engine,
             &turn_spec(None, FIRST_PROMPT),
+            &auth,
         )
         .await;
         assert_eq!(first.end, Some(TurnEnd::Completed), "turn 1 succeeds");
@@ -246,7 +259,7 @@ async fn a_resumed_turn_settles_its_own_usage_out_of_the_session_totals() {
             "a fresh turn is whole"
         );
 
-        let (events, second) = run_turn(
+        let (events, second) = run_turn_env(
             &live.driver,
             &live.sandbox,
             &engine,
@@ -254,6 +267,7 @@ async fn a_resumed_turn_settles_its_own_usage_out_of_the_session_totals() {
                 usage_baseline: Some(baseline.clone()),
                 ..turn_spec(Some(&session), SECOND_PROMPT)
             },
+            &auth,
         )
         .await;
         assert_eq!(second.end, Some(TurnEnd::Completed), "turn 2 succeeds");
@@ -342,7 +356,7 @@ async fn a_resume_of_a_missing_conversation_starts_a_fresh_one() {
     let session = ctx
         .create_session(SessionSpec {
             engine: "claude".to_owned(),
-            model: Some("haiku".to_owned()),
+            model: Some(claude_model().to_owned()),
             prompt: FIRST_PROMPT.to_owned(),
             profiles: BTreeMap::from([("claude".to_owned(), "default".to_owned())]),
             ..SessionSpec::default()

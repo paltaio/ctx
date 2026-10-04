@@ -13,12 +13,12 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use ctx::egress::EgressPolicy;
 use ctx::egress::proxy::EgressProxy;
+use ctx::egress::{EgressPolicy, EnvAdmission, admission_from_url};
 use ctx::engine::claude::ClaudeEngine;
 use ctx::engine::codex::CodexEngine;
 use ctx::engine::grok::GrokEngine;
@@ -90,13 +90,53 @@ pub(crate) async fn run_turn_env(
 
 /// How a live profile gets its auth: an oauth-kind profile seeded by
 /// copying a host login's credential file, an env-kind profile whose
-/// stored env map carries the named keys from the test process env, or
-/// an oauth-kind profile seeded from a dedicated ctx-owned credential
-/// file named by a process env var and written back after the run.
+/// stored env map carries the named keys from the test process env, an
+/// env-kind profile carrying an env map the descriptor built, or an
+/// oauth-kind profile seeded from a dedicated ctx-owned credential file
+/// named by a process env var and written back after the run.
 pub(crate) enum LiveLogin {
     Host(HostLogin),
     Env(&'static [&'static str]),
+    EnvMap(BTreeMap<String, String>),
     File(FileLogin),
+}
+
+/// The model claude live turns pin: `CTX_LIVE_CLAUDE_MODEL` when set,
+/// otherwise `haiku`.
+pub(crate) fn claude_model() -> &'static str {
+    static MODEL: LazyLock<String> = LazyLock::new(|| {
+        std::env::var("CTX_LIVE_CLAUDE_MODEL")
+            .ok()
+            .filter(|model| !model.is_empty())
+            .unwrap_or_else(|| "haiku".to_owned())
+    });
+    MODEL.as_str()
+}
+
+/// Whether claude live runs authenticate through an Anthropic-compatible
+/// proxy: true when `CTX_LIVE_CLAUDE_AUTH_TOKEN` and
+/// `CTX_LIVE_CLAUDE_BASE_URL` are both set.
+pub(crate) fn claude_proxied() -> bool {
+    claude_proxy_env().is_some()
+}
+
+/// The claude proxy's bearer token and base URL from the test process
+/// env, the URL without a trailing slash.
+fn claude_proxy_env() -> Option<(String, String)> {
+    let token = std::env::var("CTX_LIVE_CLAUDE_AUTH_TOKEN").ok()?;
+    let base_url = std::env::var("CTX_LIVE_CLAUDE_BASE_URL").ok()?;
+    Some((token, base_url.trim_end_matches('/').to_owned()))
+}
+
+/// The egress allow entry admitting a base URL's host: the bare host on
+/// the default TLS port, `host:port` otherwise.
+fn allow_entry(base_url: &str) -> String {
+    let admission = admission_from_url(base_url)
+        .expect("CTX_LIVE_CLAUDE_BASE_URL should be an http or https URL");
+    match admission {
+        EnvAdmission::Connect { host, port } if port != 443 => format!("{host}:{port}"),
+        EnvAdmission::Connect { host, .. } | EnvAdmission::Forward { host } => host,
+    }
 }
 
 /// The per-engine knobs the live scaffold turns on: the engine's id,
@@ -106,7 +146,8 @@ pub(crate) struct LiveEngine {
     pub(crate) id: &'static str,
     /// The model every live turn pins.
     pub(crate) model: &'static str,
-    /// The provider domains seeding the session's egress allowlist.
+    /// The hosts seeding the session's egress allowlist: the adapter's
+    /// provider domains, plus the proxy host on a proxied claude run.
     pub(crate) domains: Vec<String>,
     /// The engine binary version live sessions record and run.
     pub(crate) pin: &'static str,
@@ -115,8 +156,35 @@ pub(crate) struct LiveEngine {
 }
 
 impl LiveEngine {
-    /// The claude live descriptor.
+    /// The claude live descriptor, pinned to [`claude_model`]. With the
+    /// proxy env set (see [`claude_proxied`]) the profile is env-kind,
+    /// carrying the token as `ANTHROPIC_AUTH_TOKEN` and the base URL as
+    /// `ANTHROPIC_BASE_URL`, and the proxy host joins the egress
+    /// allowlist; otherwise the host login seeds it.
     pub(crate) fn claude() -> Self {
+        let host = Self {
+            model: claude_model(),
+            ..Self::claude_host()
+        };
+        let Some((token, base_url)) = claude_proxy_env() else {
+            return host;
+        };
+        let mut domains = host.domains;
+        domains.push(allow_entry(&base_url));
+        Self {
+            domains,
+            login: LiveLogin::EnvMap(BTreeMap::from([
+                ("ANTHROPIC_AUTH_TOKEN".to_owned(), token),
+                ("ANTHROPIC_BASE_URL".to_owned(), base_url),
+            ])),
+            ..host
+        }
+    }
+
+    /// The claude live descriptor on the host login and `haiku`
+    /// whatever the proxy env says, for tests of the oauth credential
+    /// file itself and tests that bring their own auth.
+    pub(crate) fn claude_host() -> Self {
         Self {
             id: "claude",
             model: "haiku",
@@ -351,21 +419,18 @@ pub(crate) async fn seed_engine(state: &Path, engine: &LiveEngine) -> PathBuf {
     let profile = profiles::ensure(state, engine.id, "default").unwrap();
     match &engine.login {
         LiveLogin::Host(login) => seed_credentials(login, &profile.dir),
-        LiveLogin::Env(keys) => seed_profile_env(state, engine.id, keys),
+        LiveLogin::Env(keys) => seed_profile_env(state, engine.id, process_env(engine.id, keys)),
+        LiveLogin::EnvMap(env) => seed_profile_env(state, engine.id, env.clone()),
         LiveLogin::File(login) => seed_credential_file(login, &profile.dir),
     }
     seed_engine_cache(state, engine.id, engine.pin).await;
     profile.dir
 }
 
-/// Marks the engine's default profile env-kind and fills its stored env
-/// map with the named keys read from the test process env, the state
-/// `profile.create` kind `env` plus `profile.set_env` produce. The
-/// values land only in the profile's host-side env file; they are never
-/// printed.
-fn seed_profile_env(state: &Path, engine: &str, keys: &[&str]) {
-    let env = keys
-        .iter()
+/// The named keys read from the test process env, panicking with
+/// instructions when one is unset.
+fn process_env(engine: &str, keys: &[&str]) -> BTreeMap<String, String> {
+    keys.iter()
         .map(|key| {
             let value = std::env::var(key);
             assert!(
@@ -374,7 +439,14 @@ fn seed_profile_env(state: &Path, engine: &str, keys: &[&str]) {
             );
             ((*key).to_owned(), value.unwrap())
         })
-        .collect();
+        .collect()
+}
+
+/// Marks the engine's default profile env-kind and stores the env map,
+/// the state `profile.create` kind `env` plus `profile.set_env`
+/// produce. The values land only in the profile's host-side env file;
+/// they are never printed.
+fn seed_profile_env(state: &Path, engine: &str, env: BTreeMap<String, String>) {
     profiles::save_env(
         state,
         engine,

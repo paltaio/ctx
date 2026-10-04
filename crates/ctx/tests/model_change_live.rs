@@ -7,11 +7,17 @@
 //! sqlite store keeps each assistant message's model id, and grok's
 //! session-dir `summary.json` tracks `current_model_id`.
 //!
-//! Run explicitly (needs a logged-in host claude, a logged-in host
-//! codex - `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
+//! Run explicitly (needs claude auth, a logged-in host codex -
+//! `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
 //! process env, `GROK_LIVE_AUTH_FILE` naming a dedicated ctx-owned grok
 //! `auth.json` for the grok arm, and the sandbox image build context):
 //! `cargo test -p ctx --test model_change_live -- --ignored --test-threads 1`
+//!
+//! Claude auth is a logged-in host claude, or an Anthropic-compatible
+//! proxy named by `CTX_LIVE_CLAUDE_AUTH_TOKEN` and
+//! `CTX_LIVE_CLAUDE_BASE_URL`; `CTX_LIVE_CLAUDE_MODEL` replaces the
+//! `haiku` pin. Through the proxy the claude arm switches to
+//! `claude-sonnet-5`; on the host login, to `sonnet`.
 //!
 //! The tests build only the dedicated `ctx-sandbox-test:latest` tag and
 //! destroy their sandboxes even when an assertion fails. Credentials
@@ -60,7 +66,9 @@ mod common_sandbox;
 mod common_shim;
 use common_events::completions;
 use common_image::TEST_TAG;
-use common_live::{LiveEngine, build_test_image, seed_state, wait_until};
+use common_live::{
+    LiveEngine, build_test_image, claude_model, claude_proxied, seed_state, wait_until,
+};
 
 /// How long one turn may take; each is a single cheap-model turn.
 const STAGE_WAIT: Duration = Duration::from_mins(5);
@@ -71,10 +79,32 @@ const MARKER_PROMPT: &str = "Use your Write tool to create the file /workspace/m
 const RECALL_PROMPT: &str = "What is the exact name of the file you created in /workspace earlier in this session? \
     Reply with just the file name.";
 
+/// The model the claude arm switches to: `claude-sonnet-5` through the
+/// proxy, the `sonnet` alias on the host login.
+fn claude_second_model() -> &'static str {
+    if claude_proxied() {
+        "claude-sonnet-5"
+    } else {
+        "sonnet"
+    }
+}
+
+/// Whether a raw claude log names the model: a full `claude-` id as a
+/// whole JSON string, so `claude-sonnet-5` does not match inside
+/// `claude-sonnet-5-5`, and an alias anywhere, as it appears inside the
+/// served id.
+fn names_model(log: &str, model: &str) -> bool {
+    if model.starts_with("claude-") {
+        log.contains(&format!("\"{model}\""))
+    } else {
+        log.contains(model)
+    }
+}
+
 fn session_spec() -> SessionSpec {
     SessionSpec {
         engine: "claude".to_owned(),
-        model: Some("haiku".to_owned()),
+        model: Some(claude_model().to_owned()),
         effort: None,
         prompt: MARKER_PROMPT.to_owned(),
         profiles: BTreeMap::from([("claude".to_owned(), "default".to_owned())]),
@@ -102,11 +132,15 @@ async fn a_send_with_a_model_resumes_the_conversation_on_the_new_model() {
 
     let reads = FsStore::open(state.path()).unwrap();
     let outcome = AssertUnwindSafe(async {
-        // Turn 1 completes on haiku, leaving the root idle and reopenable.
+        let (first_model, second_model) = (claude_model(), claude_second_model());
+
+        // Turn 1 completes on the first model, leaving the root idle and
+        // reopenable.
         wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
 
-        // The rebind rides the follow-up send: reopen the root on sonnet.
-        sess.send_with_model(RECALL_PROMPT, "sonnet", None)
+        // The rebind rides the follow-up send: reopen the root on the
+        // second model.
+        sess.send_with_model(RECALL_PROMPT, second_model, None)
             .await
             .unwrap();
         wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 2).await;
@@ -124,15 +158,27 @@ async fn a_send_with_a_model_resumes_the_conversation_on_the_new_model() {
         let first = fs::read_to_string(&logs[0]).unwrap();
         let second = fs::read_to_string(&logs[1]).unwrap();
 
-        assert!(first.contains("haiku"), "turn 1 runs on haiku");
-        assert!(!first.contains("sonnet"), "turn 1 does not touch sonnet");
-        assert!(second.contains("sonnet"), "the resumed turn runs on sonnet");
+        assert!(
+            names_model(&first, first_model),
+            "turn 1 runs on {first_model}"
+        );
+        assert!(
+            !names_model(&first, second_model),
+            "turn 1 does not touch {second_model}"
+        );
+        assert!(
+            names_model(&second, second_model),
+            "the resumed turn runs on {second_model}"
+        );
         assert!(
             second.contains("marker.txt"),
             "the resumed turn recalls the file from turn 1, so the same \
              conversation continued across the model switch"
         );
-        eprintln!("live model-change ok: turn 1 haiku, turn 2 sonnet, conversation continuous");
+        eprintln!(
+            "live model-change ok: turn 1 {first_model}, turn 2 {second_model}, \
+             conversation continuous"
+        );
     })
     .catch_unwind()
     .await;

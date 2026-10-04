@@ -11,11 +11,16 @@
 //! model through the prologue's entries by description; the command
 //! names still come from the file alone.
 //!
-//! Run explicitly (needs a logged-in host claude, a logged-in host
-//! codex - `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
+//! Run explicitly (needs claude auth, a logged-in host codex -
+//! `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
 //! process env, `GROK_LIVE_AUTH_FILE` naming a dedicated ctx-owned grok
 //! `auth.json` for the grok arm, and the sandbox image build context):
 //! `cargo test -p ctx --test prologue_live -- --ignored --test-threads 1`
+//!
+//! Claude auth is a logged-in host claude, or an Anthropic-compatible
+//! proxy named by `CTX_LIVE_CLAUDE_AUTH_TOKEN` and
+//! `CTX_LIVE_CLAUDE_BASE_URL`; `CTX_LIVE_CLAUDE_MODEL` replaces the
+//! `haiku` pin.
 //!
 //! The test builds only the dedicated `ctx-sandbox-test:latest` tag,
 //! creates only containers labeled with the session id plus a `ctx.test`

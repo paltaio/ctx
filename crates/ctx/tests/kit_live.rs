@@ -8,11 +8,16 @@
 //! `config.toml`, the kit skill firing through the `Skill` tool, and
 //! kit memory persisting across sessions.
 //!
-//! Run explicitly (needs the local docker daemon, logged-in host claude
-//! and codex, the sandbox image build context, and an auth-gated MCP
-//! endpoint):
+//! Run explicitly (needs the local docker daemon, claude auth, a
+//! logged-in host codex, the sandbox image build context, and an
+//! auth-gated MCP endpoint):
 //! `CTX_LIVE_MCP_URL=https://mcp.example/mcp CTX_LIVE_MCP_AUTH='<header value>' \
 //!  cargo test -p ctx --test kit_live -- --ignored --test-threads 1`
+//!
+//! Claude auth is a logged-in host claude, or an Anthropic-compatible
+//! proxy named by `CTX_LIVE_CLAUDE_AUTH_TOKEN` and
+//! `CTX_LIVE_CLAUDE_BASE_URL`; `CTX_LIVE_CLAUDE_MODEL` replaces the
+//! `haiku` pin.
 //!
 //! `CTX_LIVE_MCP_URL` is a streamable-http MCP endpoint exposing a
 //! `resolve-library-id` tool; `CTX_LIVE_MCP_AUTH` is the literal

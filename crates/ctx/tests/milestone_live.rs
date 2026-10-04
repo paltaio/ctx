@@ -11,11 +11,16 @@
 //! child, then an opencode child, then a grok child, and reads the
 //! file each wrote into the shared workspace.
 //!
-//! Run explicitly (needs a logged-in host claude, a logged-in host
-//! codex - `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
+//! Run explicitly (needs claude auth, a logged-in host codex -
+//! `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
 //! process env, `GROK_LIVE_AUTH_FILE` naming a dedicated ctx-owned grok
 //! `auth.json` for the grok arms, and the sandbox image build context):
 //! `cargo test -p ctx --test milestone_live -- --ignored --test-threads 1`
+//!
+//! Claude auth is a logged-in host claude, or an Anthropic-compatible
+//! proxy named by `CTX_LIVE_CLAUDE_AUTH_TOKEN` and
+//! `CTX_LIVE_CLAUDE_BASE_URL`; `CTX_LIVE_CLAUDE_MODEL` replaces the
+//! `haiku` pin.
 //!
 //! The tests build only the dedicated `ctx-sandbox-test:latest` tag and
 //! destroy their sandboxes even when an assertion fails. Credentials are
@@ -69,7 +74,7 @@ mod common_shim;
 #[path = "common/wire.rs"]
 mod common_wire;
 use common_image::TEST_TAG;
-use common_live::{LiveEngine, build_test_image, seed_engine, seed_state};
+use common_live::{LiveEngine, build_test_image, claude_model, seed_engine, seed_state};
 use common_rig::{Client, STAGE_WAIT, hello, request, spawn_daemon, teardown};
 use common_wire::{connect, send_req};
 
@@ -102,7 +107,7 @@ impl Demo {
     fn claude() -> Self {
         Self {
             engine: "claude",
-            model: "haiku",
+            model: claude_model(),
             effort: None,
             write_tool: "Write tool",
             shell_tool: "Bash tool",
@@ -806,7 +811,7 @@ fn cross_prompt(child: &Demo) -> String {
 fn cross_spec(child: &Demo) -> SessionSpec {
     SessionSpec {
         engine: "claude".to_owned(),
-        model: Some("haiku".to_owned()),
+        model: Some(claude_model().to_owned()),
         effort: None,
         prompt: cross_prompt(child),
         profiles: BTreeMap::from([
@@ -1103,7 +1108,7 @@ async fn definition_spawn_claude_narrows_the_child_surface() {
         &Demo::claude(),
         ctx::wire::AgentDefinition {
             engine: Some("claude".to_owned()),
-            model: Some("haiku".to_owned()),
+            model: Some(claude_model().to_owned()),
             effort: None,
             max_turns: None,
             system_prompt_extra: None,

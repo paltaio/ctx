@@ -5,9 +5,14 @@
 //! engine with a native path, claude and codex; on claude a further
 //! test checks that the fork's first turn settles its own usage only.
 //!
-//! Run explicitly (needs a logged-in host engine and the sandbox image
-//! build context):
+//! Run explicitly (needs claude auth, a logged-in host codex for the
+//! codex test, and the sandbox image build context):
 //! `cargo test -p ctx --test fork_native_live -- --ignored --test-threads 1`
+//!
+//! Claude auth is a logged-in host claude, or an Anthropic-compatible
+//! proxy named by `CTX_LIVE_CLAUDE_AUTH_TOKEN` and
+//! `CTX_LIVE_CLAUDE_BASE_URL`; `CTX_LIVE_CLAUDE_MODEL` replaces the
+//! `haiku` pin.
 //!
 //! The test builds only the dedicated `ctx-sandbox-test:latest` tag,
 //! creates only containers labeled with its own session ids, and
@@ -59,13 +64,11 @@ mod common_sandbox;
 mod common_shim;
 use common_events::completions;
 use common_image::TEST_TAG;
-use common_live::{LiveEngine, build_test_image, seed_state, wait_until};
+use common_live::{LiveEngine, build_test_image, claude_model, seed_state, wait_until};
 
 /// How long one stage may take; each is at most a couple of cheap-model
 /// turns.
 const STAGE_WAIT: Duration = Duration::from_mins(5);
-
-const MODEL: &str = "haiku";
 
 const CODEX_MODEL: &str = "gpt-5.6-luna";
 
@@ -97,7 +100,7 @@ fn test_config(state: &Path) -> Config {
 fn claude_spec(prompt: &str) -> SessionSpec {
     SessionSpec {
         engine: "claude".to_owned(),
-        model: Some(MODEL.to_owned()),
+        model: Some(claude_model().to_owned()),
         prompt: prompt.to_owned(),
         profiles: BTreeMap::from([("claude".to_owned(), "default".to_owned())]),
         ..SessionSpec::default()

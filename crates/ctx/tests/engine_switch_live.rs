@@ -19,11 +19,16 @@
 //! codex turn and runs next on opencode, and the same from claude to
 //! codex.
 //!
-//! Run explicitly (needs a logged-in host claude, a logged-in host
-//! codex - `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
+//! Run explicitly (needs claude auth, a logged-in host codex -
+//! `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
 //! process env, `GROK_LIVE_AUTH_FILE` naming a dedicated ctx-owned grok
 //! `auth.json` for the grok arm, and the sandbox image build context):
 //! `cargo test -p ctx --test engine_switch_live -- --ignored --test-threads 1`
+//!
+//! Claude auth is a logged-in host claude, or an Anthropic-compatible
+//! proxy named by `CTX_LIVE_CLAUDE_AUTH_TOKEN` and
+//! `CTX_LIVE_CLAUDE_BASE_URL`; `CTX_LIVE_CLAUDE_MODEL` replaces the
+//! `haiku` pin.
 //!
 //! The tests build only the dedicated `ctx-sandbox-test:latest` tag,
 //! create only containers labeled with their own session ids, and
@@ -78,13 +83,14 @@ mod common_sandbox;
 mod common_shim;
 use common_events::{assert_carry_follows_turn_started, completions, nth_turn_start};
 use common_image::TEST_TAG;
-use common_live::{LiveEngine, build_test_image, seed_engine, seed_state, wait_until};
+use common_live::{
+    LiveEngine, build_test_image, claude_model, seed_engine, seed_state, wait_until,
+};
 
 /// How long one stage may take; each is at most a couple of cheap-model
 /// turns.
 const STAGE_WAIT: Duration = Duration::from_mins(5);
 
-const CLAUDE_MODEL: &str = "haiku";
 const CODEX_MODEL: &str = "gpt-5.6-luna";
 const OPENCODE_MODEL: &str = "openrouter/openai/gpt-4.1-nano";
 
@@ -341,7 +347,7 @@ async fn a_switch_back_across_a_restart_resumes_the_stored_claude_session_with_a
         .create_session(switch_spec(
             &["claude", "codex"],
             "claude",
-            CLAUDE_MODEL,
+            claude_model(),
             None,
             FACT_PROMPT,
         ))
@@ -424,7 +430,7 @@ async fn a_switch_back_across_a_restart_resumes_the_stored_claude_session_with_a
         eprintln!("core restarted, session {sid} adopted");
 
         sess2
-            .send_with_engine(RECALL_PROMPT, "claude", Some(CLAUDE_MODEL), None)
+            .send_with_engine(RECALL_PROMPT, "claude", Some(claude_model()), None)
             .await
             .unwrap();
         let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 3).await;
@@ -531,7 +537,7 @@ async fn codex_exec_resume_survives_interim_workspace_changes() {
 
         // The interim claude turn modifies the workspace underneath the
         // stored codex thread.
-        sess.send_with_engine(EDIT_PROMPT, "claude", Some(CLAUDE_MODEL), None)
+        sess.send_with_engine(EDIT_PROMPT, "claude", Some(claude_model()), None)
             .await
             .unwrap();
         wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 2).await;
@@ -625,7 +631,7 @@ async fn a_claude_root_switches_into_opencode_and_back_with_a_configured_window(
         .create_session(switch_spec(
             &["claude", "opencode"],
             "claude",
-            CLAUDE_MODEL,
+            claude_model(),
             None,
             FACT_PROMPT,
         ))
@@ -671,7 +677,7 @@ async fn a_claude_root_switches_into_opencode_and_back_with_a_configured_window(
 
         // The switch back resumes the stored claude session with a
         // bridge over the interim opencode turn.
-        sess.send_with_engine(INTERIM_PROMPT, "claude", Some(CLAUDE_MODEL), None)
+        sess.send_with_engine(INTERIM_PROMPT, "claude", Some(claude_model()), None)
             .await
             .unwrap();
         wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 3).await;
@@ -1118,7 +1124,7 @@ async fn a_claude_root_switches_into_grok_and_back_at_the_catalog_window() {
         .create_session(switch_spec(
             &["claude", "grok"],
             "claude",
-            CLAUDE_MODEL,
+            claude_model(),
             None,
             FACT_PROMPT,
         ))
@@ -1164,7 +1170,7 @@ async fn a_claude_root_switches_into_grok_and_back_at_the_catalog_window() {
 
         // The switch back resumes the stored claude session with a
         // bridge over the interim grok turn.
-        sess.send_with_engine(INTERIM_PROMPT, "claude", Some(CLAUDE_MODEL), None)
+        sess.send_with_engine(INTERIM_PROMPT, "claude", Some(claude_model()), None)
             .await
             .unwrap();
         wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 3).await;
@@ -1581,7 +1587,7 @@ const CLAUDE_SLOW_PROMPT: &str = "Use the Bash tool to run exactly this one comm
 #[ignore = "requires the local docker daemon plus claude and codex credentials"]
 async fn a_restart_send_switches_a_running_claude_turn_to_codex() {
     restart_switches_the_running_turn(
-        (&LiveEngine::claude(), CLAUDE_MODEL, None),
+        (&LiveEngine::claude(), claude_model(), None),
         (&LiveEngine::codex(), CODEX_MODEL, Some("low")),
         CLAUDE_SLOW_PROMPT,
     )

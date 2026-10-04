@@ -3,9 +3,14 @@
 //! attach path with `--bridge --bridge-auto` over the daemon's loopback
 //! WS listener.
 //!
-//! Run explicitly (needs a logged-in host claude and the sandbox image
-//! build context):
+//! Run explicitly (needs claude auth and the sandbox image build
+//! context):
 //! `cargo test -p ctx --test bridge_live -- --ignored`
+//!
+//! Claude auth is a logged-in host claude, or an Anthropic-compatible
+//! proxy named by `CTX_LIVE_CLAUDE_AUTH_TOKEN` and
+//! `CTX_LIVE_CLAUDE_BASE_URL`; `CTX_LIVE_CLAUDE_MODEL` replaces the
+//! `haiku` pin.
 
 #![expect(
     clippy::unwrap_used,
@@ -53,7 +58,7 @@ mod common_shim;
 mod common_wire;
 
 use common_image::TEST_TAG;
-use common_live::{LiveEngine, build_test_image, seed_state};
+use common_live::{LiveEngine, build_test_image, claude_model, seed_state};
 use common_rig::{STAGE_WAIT, hello, request, teardown, wait_for_socket};
 use common_wire::connect;
 
@@ -161,13 +166,14 @@ async fn a_claude_session_reads_a_client_file_through_the_bridge() {
         client_file.display()
     );
 
+    let model = claude_model();
     let url = format!("ws://127.0.0.1:{port}/ws");
     let out = cli(
         &config_home,
         &url,
         &minted.token,
         &[
-            "session", "create", "--engine", "claude", "--model", "haiku", "--prompt", &prompt,
+            "session", "create", "--engine", "claude", "--model", model, "--prompt", &prompt,
         ],
     )
     .await;

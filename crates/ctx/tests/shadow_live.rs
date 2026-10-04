@@ -133,7 +133,7 @@ fn assert_transcript_landed(state: &Path, sid: &str, session_id: &str, profile_d
 #[tokio::test]
 #[ignore = "requires the local docker daemon and claude credentials"]
 async fn a_claude_turn_writes_its_transcript_through_the_shadow_home() {
-    with_live_session(&LiveEngine::claude(), PROMPT, async |live| {
+    with_live_session(&LiveEngine::claude_host(), PROMPT, async |live| {
         let credentials = live.profile_dir.join(".credentials.json");
         let seeded = fs::metadata(&credentials).unwrap();
         let session_id = uuid_v4();

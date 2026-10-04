@@ -5,11 +5,16 @@
 //! One `agent.model` event marks each accepted rebind, carrying the
 //! unchanged model beside the new effort.
 //!
-//! Run explicitly (needs a logged-in host claude, a logged-in host
-//! codex - `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
+//! Run explicitly (needs claude auth, a logged-in host codex -
+//! `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
 //! process env, `GROK_LIVE_AUTH_FILE` naming a dedicated ctx-owned grok
 //! `auth.json` for the grok arm, and the sandbox image build context):
 //! `cargo test -p ctx --test effort_change_live -- --ignored --test-threads 1`
+//!
+//! Claude auth is a logged-in host claude, or an Anthropic-compatible
+//! proxy named by `CTX_LIVE_CLAUDE_AUTH_TOKEN` and
+//! `CTX_LIVE_CLAUDE_BASE_URL`; `CTX_LIVE_CLAUDE_MODEL` replaces the
+//! `haiku` pin.
 //!
 //! The tests build only the dedicated `ctx-sandbox-test:latest` tag and
 //! destroy their sandboxes even when an assertion fails. Credentials
@@ -58,12 +63,11 @@ mod common_sandbox;
 mod common_shim;
 use common_events::completions;
 use common_image::TEST_TAG;
-use common_live::{LiveEngine, build_test_image, seed_state, wait_until};
+use common_live::{LiveEngine, build_test_image, claude_model, seed_state, wait_until};
 
 /// How long one turn may take; each is a single cheap-model turn.
 const STAGE_WAIT: Duration = Duration::from_mins(5);
 
-const CLAUDE_MODEL: &str = "haiku";
 const CODEX_MODEL: &str = "gpt-5.6-luna";
 const OPENCODE_MODEL: &str = "openrouter/openai/gpt-4.1-nano";
 
@@ -206,7 +210,7 @@ async fn an_effort_only_send_resumes_the_claude_conversation_at_the_new_effort()
         .await
         .unwrap();
     let sess = ctx
-        .create_session(effort_spec(&engine, CLAUDE_MODEL, "low"))
+        .create_session(effort_spec(&engine, claude_model(), "low"))
         .await
         .unwrap();
     let sid = sess.id().to_owned();
@@ -219,14 +223,14 @@ async fn an_effort_only_send_resumes_the_claude_conversation_at_the_new_effort()
         wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
 
         // The effort-only rebind: same model, new effort.
-        sess.send_with_model(RECALL_PROMPT, CLAUDE_MODEL, Some("high"))
+        sess.send_with_model(RECALL_PROMPT, claude_model(), Some("high"))
             .await
             .unwrap();
         let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 2).await;
 
         assert_eq!(
             model_rebinds(&events),
-            vec![(CLAUDE_MODEL.to_owned(), Some("high".to_owned()))],
+            vec![(claude_model().to_owned(), Some("high".to_owned()))],
             "one agent.model per accepted rebind, unchanged model, new effort"
         );
 
@@ -241,7 +245,7 @@ async fn an_effort_only_send_resumes_the_claude_conversation_at_the_new_effort()
         assert_eq!(logs.len(), 2, "one raw log per turn");
         for log in &logs {
             assert!(
-                fs::read_to_string(log).unwrap().contains(CLAUDE_MODEL),
+                fs::read_to_string(log).unwrap().contains(claude_model()),
                 "every turn runs on the pinned model"
             );
         }

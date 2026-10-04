@@ -9,12 +9,17 @@
 //! interrupts the turn, and runs as the next turn.
 //!
 //! Run explicitly (needs a logged-in host codex - `CODEX_HOME` is
-//! honored - a logged-in host claude, `GROK_LIVE_AUTH_FILE` naming a
+//! honored - claude auth, `GROK_LIVE_AUTH_FILE` naming a
 //! dedicated ctx-owned grok `auth.json` for the grok arm - never a
 //! user's own login: a grok refresh rotates both tokens, so a copied
 //! user credential forks a live token family - and the sandbox image
 //! build context):
 //! `cargo test -p ctx --test steer_live -- --ignored --test-threads 1`
+//!
+//! Claude auth is a logged-in host claude, or an Anthropic-compatible
+//! proxy named by `CTX_LIVE_CLAUDE_AUTH_TOKEN` and
+//! `CTX_LIVE_CLAUDE_BASE_URL`; `CTX_LIVE_CLAUDE_MODEL` replaces the
+//! `haiku` pin.
 //!
 //! The tests build only the dedicated `ctx-sandbox-test:latest` tag and
 //! destroy their sandboxes even when an assertion fails. Credentials
@@ -63,7 +68,8 @@ mod common_shim;
 use common_events::{completions, nth_turn_start};
 use common_image::TEST_TAG;
 use common_live::{
-    LiveEngine, build_test_image, preserve_rotated_credentials, seed_state, wait_until,
+    LiveEngine, build_test_image, claude_model, preserve_rotated_credentials, seed_state,
+    wait_until,
 };
 
 /// How long one stage may take; every stage is at most two cheap-model
@@ -71,7 +77,6 @@ use common_live::{
 const STAGE_WAIT: Duration = Duration::from_mins(5);
 
 const CODEX_MODEL: &str = "gpt-5.6-luna";
-const CLAUDE_MODEL: &str = "haiku";
 const GROK_MODEL: &str = "grok-4.5";
 
 fn test_config(state: &Path) -> Config {
@@ -534,7 +539,7 @@ async fn a_live_codex_restart_steer_interrupts_the_unwatched_turn() {
 #[tokio::test]
 #[ignore = "requires the local docker daemon and claude credentials"]
 async fn a_live_claude_restart_steer_interrupts_the_turn() {
-    restart_steer_interrupts_the_turn(&LiveEngine::claude(), CLAUDE_MODEL, CLAUDE_PROMPT, None)
+    restart_steer_interrupts_the_turn(&LiveEngine::claude(), claude_model(), CLAUDE_PROMPT, None)
         .await;
 }
 
@@ -557,7 +562,7 @@ async fn a_live_claude_steer_queues_and_drains_at_the_next_boundary() {
         .await
         .unwrap();
     let sess = ctx
-        .create_session(spec(&engine, CLAUDE_MODEL, CLAUDE_PROMPT, None))
+        .create_session(spec(&engine, claude_model(), CLAUDE_PROMPT, None))
         .await
         .unwrap();
     let sid = sess.id().to_owned();

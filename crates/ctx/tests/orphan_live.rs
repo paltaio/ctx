@@ -11,11 +11,16 @@
 //! session id only on the end line, so its arm settles the session with
 //! one trivial turn before the orphanable sleep.
 //!
-//! Run explicitly (needs a logged-in host claude, `OPENROUTER_API_KEY`
-//! in the test process env, `GROK_LIVE_AUTH_FILE` naming a dedicated
+//! Run explicitly (needs claude auth, `OPENROUTER_API_KEY` in the
+//! test process env, `GROK_LIVE_AUTH_FILE` naming a dedicated
 //! ctx-owned grok `auth.json` for the grok arm, and the sandbox image
 //! build context):
 //! `cargo test -p ctx --test orphan_live -- --ignored --test-threads 1`
+//!
+//! Claude auth is a logged-in host claude, or an Anthropic-compatible
+//! proxy named by `CTX_LIVE_CLAUDE_AUTH_TOKEN` and
+//! `CTX_LIVE_CLAUDE_BASE_URL`; `CTX_LIVE_CLAUDE_MODEL` replaces the
+//! `haiku` pin.
 //!
 //! The test builds only the dedicated `ctx-sandbox-test:latest` tag,
 //! creates only containers labeled with the session id plus a `ctx.test`

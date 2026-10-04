@@ -237,7 +237,7 @@ fn file_named_exists(dir: &Path, name: &str) -> bool {
 #[tokio::test]
 #[ignore = "requires the local docker daemon, CTX_LIVE_PROXY_ORIGIN, and CTX_LIVE_PROXY_KEY"]
 async fn an_env_profile_claude_turn_authenticates_and_completes_through_the_proxy() {
-    let engine = LiveEngine::claude();
+    let engine = LiveEngine::claude_host();
     let env = BTreeMap::from([
         ("ANTHROPIC_API_KEY".to_owned(), proxy_key()),
         ("ANTHROPIC_BASE_URL".to_owned(), proxy_origin()),

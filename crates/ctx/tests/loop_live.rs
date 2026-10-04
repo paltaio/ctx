@@ -1,6 +1,6 @@
 //! Live `ctx loop` smoke, ignored by default: the real binary drives a
 //! toy three-task runbook in a temp git workspace, with every agent -
-//! orchestrator and workers - pinned to haiku. The flow exercises a
+//! orchestrator and workers - pinned to the live claude model. The flow exercises a
 //! worker plus reviewer per the orchestration contract, one revival send
 //! carrying findings back to the completed worker, one operator
 //! escalation round-tripped through the loop's own stdio, one live
@@ -8,9 +8,14 @@
 //! and `runbook_complete` ending the loop with exit 0. The whole smoke
 //! runs twice and asserts zero leftover containers.
 //!
-//! Run explicitly (needs a logged-in host claude and the sandbox image
-//! build context):
+//! Run explicitly (needs claude auth and the sandbox image build
+//! context):
 //! `cargo test -p ctx --test loop_live -- --ignored --test-threads 1`
+//!
+//! Claude auth is a logged-in host claude, or an Anthropic-compatible
+//! proxy named by `CTX_LIVE_CLAUDE_AUTH_TOKEN` and
+//! `CTX_LIVE_CLAUDE_BASE_URL`; `CTX_LIVE_CLAUDE_MODEL` replaces the
+//! `haiku` pin.
 
 #![expect(
     clippy::unwrap_used,
@@ -54,19 +59,20 @@ mod common_shim;
 #[path = "common/workspace.rs"]
 mod common_workspace;
 use common_image::TEST_TAG;
-use common_live::{LiveEngine, build_test_image, seed_state};
+use common_live::{LiveEngine, build_test_image, claude_model, seed_state};
 
 const CODEWORD: &str = "ember-lynx-9";
 const HANDOFF_MARK: &str = "continue-with-codeword-task";
 
 /// How long one narrative stage may take; each stage is at most a few
-/// haiku turns.
+/// cheap-model turns.
 const STAGE_WAIT: Duration = Duration::from_mins(5);
 
 /// The toy ledger: three trivial file-creation tasks with explicit,
-/// mechanical instructions haiku can follow, exercising a worker, a
-/// reviewer, a revival send, an operator escalation, per-task commits,
-/// and a partial handoff.
+/// mechanical instructions a cheap model can follow, exercising a
+/// worker, a reviewer, a revival send, an operator escalation, per-task
+/// commits, and a partial handoff. Its spawn commands name `haiku`;
+/// [`toy_workspace`] swaps in the live claude model.
 const RUNBOOK: &str = r#"# Toy runbook
 
 Rules for working this runbook:
@@ -122,7 +128,8 @@ Rules for working this runbook:
 /// with one commit and world-writable permissions so in-container
 /// workers (uid 1000 under rootless remapping) can edit and commit.
 async fn toy_workspace() -> tempfile::TempDir {
-    let dir = common_workspace::git_workspace("RUNBOOK.md", RUNBOOK).await;
+    let runbook = RUNBOOK.replace("--model haiku", &format!("--model {}", claude_model()));
+    let dir = common_workspace::git_workspace("RUNBOOK.md", &runbook).await;
     let chmod = Command::new("chmod")
         .arg("-R")
         .arg("a+rwX")
@@ -153,9 +160,9 @@ impl LoopRun {
             .arg("--state-dir")
             .arg(state)
             .arg("--orchestrator-model")
-            .arg("haiku")
+            .arg(claude_model())
             .arg("--model")
-            .arg("haiku")
+            .arg(claude_model())
             .arg("-v")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -385,8 +392,8 @@ fn assert_stream_evidence(seen: &[Value]) {
     );
     assert!(
         seen.iter()
-            .all(|e| e["event"] != "agent.started" || e["data"]["model"] == "haiku"),
-        "every agent pins haiku"
+            .all(|e| e["event"] != "agent.started" || e["data"]["model"] == claude_model()),
+        "every agent pins the live claude model"
     );
     let revived = spawned.iter().any(|started| {
         let id = &started["data"]["agent_id"];

@@ -8,9 +8,14 @@
 //! `turn/interrupt` classifies as the ladder's engine death and the
 //! handoff resume completes.
 //!
-//! Run explicitly (needs logged-in host engines and the sandbox image
-//! build context):
+//! Run explicitly (needs claude auth, a logged-in host codex, and the
+//! sandbox image build context):
 //! `cargo test -p ctx --test ladder_live -- --ignored --test-threads 1`
+//!
+//! Claude auth is a logged-in host claude, or an Anthropic-compatible
+//! proxy named by `CTX_LIVE_CLAUDE_AUTH_TOKEN` and
+//! `CTX_LIVE_CLAUDE_BASE_URL`; `CTX_LIVE_CLAUDE_MODEL` replaces the
+//! `haiku` pin.
 //!
 //! The test builds only the dedicated `ctx-sandbox-test:latest` tag and
 //! destroys its sandbox even when an assertion fails. Credentials are
@@ -27,6 +32,8 @@ use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
 use ctx::config::{Config, SandboxConfig};
+use ctx::engine::Engine;
+use ctx::engine::claude::ClaudeEngine;
 use ctx::store::FsStore;
 use ctx::wire::{ContextBudget, ContextBudgetPolicy, ContextStep, Event, Policies, SessionState};
 use ctx::{Ctx, SessionSpec};
@@ -51,7 +58,9 @@ mod common_sandbox;
 #[expect(dead_code, reason = "this binary uses only the shim builder")]
 mod common_shim;
 use common_image::TEST_TAG;
-use common_live::{LiveEngine, build_test_image, seed_state, session_result, wait_until};
+use common_live::{
+    LiveEngine, build_test_image, claude_model, seed_state, session_result, wait_until,
+};
 
 const CODEWORD: &str = "LADDER-ACK-7";
 
@@ -60,9 +69,10 @@ const PROMPT: &str = "Run these three commands as three separate Bash tool calls
     Then reply with one short line naming what you ran. If any message instructs you to \
     include a codeword, include that codeword verbatim in your final reply.";
 
-/// The window is 200k for haiku, so C = 4000 tokens and the first
-/// threshold sits at 400: the opening system prompt alone crosses it,
-/// arming the step before the first tool call. The kill backstop is
+/// The ceiling is 2% of the model's window - 4000 tokens on haiku's
+/// 200k, with the first threshold at 400 - so the opening system prompt
+/// alone crosses the threshold, arming the step before the first tool
+/// call. The kill backstop is
 /// pushed out of reach so the smoke never interrupts the turn.
 fn ladder() -> Policies {
     Policies {
@@ -97,7 +107,7 @@ async fn a_threshold_message_reaches_the_live_agent_mid_turn() {
     let ctx = Ctx::builder().config(config).build().await.unwrap();
     let spec = SessionSpec {
         engine: "claude".to_owned(),
-        model: Some("haiku".to_owned()),
+        model: Some(claude_model().to_owned()),
         effort: None,
         prompt: PROMPT.to_owned(),
         profiles: BTreeMap::from([("claude".to_owned(), "default".to_owned())]),
@@ -131,10 +141,18 @@ async fn a_threshold_message_reaches_the_live_agent_mid_turn() {
             })
             .collect();
         assert!(!usage.is_empty(), "context.usage events appear");
+        assert_eq!(
+            Some(usage[0].window),
+            ClaudeEngine::new().context_window(claude_model()),
+            "turn 1 arms on the window named by the model"
+        );
         for snapshot in &usage {
             assert_eq!(snapshot.agent_id, "a1");
-            assert_eq!(snapshot.window, 200_000);
-            assert_eq!(snapshot.ceiling, 4_000);
+            assert_eq!(
+                snapshot.ceiling,
+                (snapshot.window + 25) / 50,
+                "the ceiling is 2% of the window"
+            );
             assert!(snapshot.tokens > 0);
         }
         eprintln!(
@@ -206,7 +224,7 @@ async fn the_default_deny_rides_the_merged_file_and_the_ladder_still_fires() {
     let ctx = Ctx::builder().config(config).build().await.unwrap();
     let spec = SessionSpec {
         engine: "claude".to_owned(),
-        model: Some("haiku".to_owned()),
+        model: Some(claude_model().to_owned()),
         effort: None,
         prompt: PROMPT.to_owned(),
         profiles: BTreeMap::from([("claude".to_owned(), "default".to_owned())]),

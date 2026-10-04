@@ -4,9 +4,14 @@
 //! `agent.compacted` event on the wire while the turn - which ends with
 //! no assistant output and an empty result - still classifies cleanly.
 //!
-//! Run explicitly (needs a logged-in host claude and the sandbox image
-//! build context):
+//! Run explicitly (needs claude auth and the sandbox image build
+//! context):
 //! `cargo test -p ctx --test compact_live -- --ignored --test-threads 1`
+//!
+//! Claude auth is a logged-in host claude, or an Anthropic-compatible
+//! proxy named by `CTX_LIVE_CLAUDE_AUTH_TOKEN` and
+//! `CTX_LIVE_CLAUDE_BASE_URL`; `CTX_LIVE_CLAUDE_MODEL` replaces the
+//! `haiku` pin.
 //!
 //! The test builds only the dedicated `ctx-sandbox-test:latest` tag,
 //! creates only containers labeled with its own session id, and removes
@@ -52,7 +57,7 @@ mod common_sandbox;
 mod common_shim;
 use common_events::completions;
 use common_image::TEST_TAG;
-use common_live::{LiveEngine, build_test_image, seed_state, wait_until};
+use common_live::{LiveEngine, build_test_image, claude_model, seed_state, wait_until};
 
 /// How long one stage may take; each is at most a couple of cheap-model
 /// turns.
@@ -79,7 +84,7 @@ async fn a_manual_compact_send_surfaces_one_agent_compacted_event() {
     let ctx = Ctx::builder().config(config).build().await.unwrap();
     let spec = SessionSpec {
         engine: "claude".to_owned(),
-        model: Some("haiku".to_owned()),
+        model: Some(claude_model().to_owned()),
         prompt: FIRST_PROMPT.to_owned(),
         profiles: BTreeMap::from([("claude".to_owned(), "default".to_owned())]),
         ..SessionSpec::default()
