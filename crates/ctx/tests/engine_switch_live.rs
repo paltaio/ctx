@@ -1592,7 +1592,8 @@ async fn differently_bound_sends_behind_a_codex_turn_run_on_their_own_engines() 
         );
         // The codex turn resumes its stored thread with a bridge over
         // the opencode turn; the bridge never reads the turn's own send
-        // as prior work.
+        // as prior work, and the send reaches the thread once, as a user
+        // message of its own.
         let codex_id = root_engine_session(&reads, &sid, "codex");
         let rollout = native_record(&state_dir, &sid, "codex", &codex_id);
         let bridged: Vec<&str> = rollout
@@ -1600,11 +1601,25 @@ async fn differently_bound_sends_behind_a_codex_turn_run_on_their_own_engines() 
             .filter(|line| line.contains(BRIDGE_BEGIN))
             .collect();
         assert!(
-            !bridged.is_empty()
-                && bridged
-                    .iter()
-                    .all(|line| line.matches("word: bravo").count() == 1),
-            "the bridged codex prompt holds the send exactly once"
+            !bridged.is_empty() && bridged.iter().all(|line| !line.contains("word: bravo")),
+            "the bridge holds no copy of the codex turn's own send"
+        );
+        let sends = rollout
+            .lines()
+            .filter(|line| !line.contains(BRIDGE_BEGIN))
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|record| {
+                record["type"] == "response_item"
+                    && record["payload"]["type"] == "message"
+                    && record["payload"]["role"] == "user"
+                    && record["payload"]["content"]
+                        .to_string()
+                        .contains("word: bravo")
+            })
+            .count();
+        assert_eq!(
+            sends, 1,
+            "one user message outside the bridge holds the send"
         );
         eprintln!(
             "queued bindings ok: answers {:?}",
