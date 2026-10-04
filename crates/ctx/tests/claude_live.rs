@@ -1,17 +1,18 @@
 //! Live claude adapter test against the local daemon, ignored by
 //! default: the adapter's own turn commands run real claude turns in a
 //! sandbox, the parser normalizes the streams, and a second turn resumes
-//! the harvested engine session.
+//! the harvested engine session. One session-level test resumes a
+//! conversation whose transcript is gone and checks the core starts a
+//! fresh one.
 //!
 //! Run explicitly (needs a logged-in host claude and the sandbox image
 //! build context):
 //! `cargo test -p ctx --test claude_live -- --ignored --test-threads 1`
 //!
-//! The test builds only the dedicated `ctx-sandbox-test:latest` tag,
-//! creates only containers labeled with its own random session id plus a
-//! `ctx.test` marker, and removes them even when an assertion fails.
-//! Credentials are copied as opaque bytes; their contents are never read
-//! or printed.
+//! The tests build only the dedicated `ctx-sandbox-test:latest` tag,
+//! create only containers labeled with their own session ids, and
+//! remove them even when an assertion fails. Credentials are copied as
+//! opaque bytes; their contents are never read or printed.
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 #![expect(
@@ -19,14 +20,25 @@
     reason = "build progress and probe observations go to the test log"
 )]
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::panic::AssertUnwindSafe;
+use std::sync::Mutex;
+use std::time::Duration;
 
+use ctx::config::{Config, SandboxConfig};
 use ctx::engine::claude::{ClaudeEngine, is_uuid};
 use ctx::engine::{TurnEnd, TurnSpec, TurnUsage};
+use ctx::sandbox::{DockerDriver, SandboxDriver, SandboxId};
+use ctx::store::{FsStore, Store};
 use ctx::wire::Event;
+use ctx::{Ctx, SessionSpec};
+use futures_util::FutureExt;
 
 #[path = "common/credentials.rs"]
 mod common_credentials;
+#[path = "common/events.rs"]
+mod common_events;
 #[path = "common/exec.rs"]
 mod common_exec;
 #[path = "common/image.rs"]
@@ -43,7 +55,16 @@ mod common_sandbox;
 #[path = "common/shim.rs"]
 #[expect(dead_code, reason = "this binary uses only the shim builder")]
 mod common_shim;
-use common_live::{LiveEngine, RECALL_PROMPT, run_turn, with_live_session};
+use common_events::completions;
+use common_image::TEST_TAG;
+use common_live::{
+    LiveEngine, RECALL_PROMPT, build_test_image, run_turn, seed_state, wait_until,
+    with_live_session,
+};
+
+/// How long one session stage may take; each is at most a couple of
+/// cheap-model turns.
+const STAGE_WAIT: Duration = Duration::from_mins(5);
 
 const MARKER_PROMPT: &str = "Use your Write tool to create the file /workspace/marker.txt \
     containing exactly this single line: ctx-live-check\nThen reply with exactly: done";
@@ -267,4 +288,117 @@ async fn a_resumed_turn_settles_its_own_usage_out_of_the_session_totals() {
         );
     })
     .await;
+}
+
+/// The root agent's stored claude session id, from the persisted meta.
+fn stored_claude_session(store: &FsStore, sid: &str) -> String {
+    store.read_meta(sid).unwrap().agents["a1"]
+        .engine_sessions
+        .get("claude")
+        .expect("the agent table holds the stored claude session")
+        .clone()
+}
+
+/// Waits for the session's sandbox binding and records it for cleanup.
+async fn track_binding(ctx: &Ctx, sid: &str, bound: &Mutex<Vec<SandboxId>>) {
+    let deadline = tokio::time::Instant::now() + STAGE_WAIT;
+    loop {
+        if let Some(id) = ctx.registry().binding(sid) {
+            bound.lock().unwrap().push(id);
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for the session's sandbox binding"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// A resume whose transcript no longer exists engine-side is a lost
+/// session: the core drops the stored id, logs the discontinuity, and
+/// the engine-death resume settles on a fresh conversation.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and claude credentials"]
+async fn a_resume_of_a_missing_conversation_starts_a_fresh_one() {
+    build_test_image().await;
+    let (state, _profile) = seed_state(&LiveEngine::claude()).await;
+    let state_dir = state.path().to_owned();
+    let reads = FsStore::open(&state_dir).unwrap();
+
+    let ctx = Ctx::builder()
+        .config(Config {
+            state_dir: state_dir.clone(),
+            sandbox: SandboxConfig {
+                image: TEST_TAG.to_owned(),
+                ..SandboxConfig::default()
+            },
+            ..Config::default()
+        })
+        .build()
+        .await
+        .unwrap();
+    let session = ctx
+        .create_session(SessionSpec {
+            engine: "claude".to_owned(),
+            model: Some("haiku".to_owned()),
+            prompt: FIRST_PROMPT.to_owned(),
+            profiles: BTreeMap::from([("claude".to_owned(), "default".to_owned())]),
+            ..SessionSpec::default()
+        })
+        .await
+        .unwrap();
+    let sid = session.id().to_owned();
+    let bound: Mutex<Vec<SandboxId>> = Mutex::new(Vec::new());
+
+    let outcome = AssertUnwindSafe(async {
+        track_binding(&ctx, &sid, &bound).await;
+        wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
+        let lost = stored_claude_session(&reads, &sid);
+        let transcript = state_dir
+            .join("sessions")
+            .join(&sid)
+            .join("engine/claude/projects/-workspace")
+            .join(format!("{lost}.jsonl"));
+        fs::remove_file(&transcript).expect("turn 1 leaves its transcript on the host");
+        eprintln!("turn 1 ok: removed the transcript of {lost}");
+
+        session.send(SECOND_PROMPT).await.unwrap();
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 2).await;
+        track_binding(&ctx, &sid, &bound).await;
+
+        let discontinuity = format!("engine session {lost} no longer exists engine-side");
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Log(log) if log.level == "warn" && log.message.contains(&discontinuity)
+            )),
+            "the core logs the lost session; events: {events:#?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::EngineResumed(a) if a.agent_id == "a1")),
+            "the engine-death path resumes the agent; events: {events:#?}"
+        );
+        let fresh = stored_claude_session(&reads, &sid);
+        assert!(is_uuid(&fresh), "the fresh id is a UUID: {fresh}");
+        assert_ne!(fresh, lost, "the stored id names the fresh conversation");
+        eprintln!("resume ok: {lost} replaced by {fresh}");
+    })
+    .catch_unwind()
+    .await;
+
+    let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
+    let mut ids = bound.lock().unwrap().clone();
+    ids.dedup();
+    for id in ids {
+        driver
+            .destroy(&id)
+            .await
+            .expect("the sandbox should be destroyed");
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
 }
