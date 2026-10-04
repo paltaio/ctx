@@ -2027,6 +2027,7 @@ async fn a_session_stored_without_an_output_policy_carries_no_command_output() {
             call_id: "c1".to_owned(),
             tool: "bash".to_owned(),
             args: json!({"command": "cargo test"}),
+            display_name: None,
         }),
         Event::ToolFinished(ToolFinished {
             call_id: "c1".to_owned(),

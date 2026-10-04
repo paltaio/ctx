@@ -78,6 +78,7 @@ fn event_frame_shape() {
         call_id: "t1".into(),
         tool: "bash".into(),
         args: json!({"command":"ls"}),
+        display_name: None,
     });
     let frame = Frame::Event(EventFrame::new("s1", 42, &event).unwrap());
     assert_eq!(
@@ -86,6 +87,36 @@ fn event_frame_shape() {
             "v":3,"kind":"event","sid":"s1","seq":42,"type":"tool.started",
             "data":{"agent_id":"a1","call_id":"t1","tool":"bash","args":{"command":"ls"}}
         })
+    );
+}
+
+#[test]
+fn tool_started_display_name_is_optional_and_omitted_when_absent() {
+    // A line written before the field existed still decodes.
+    let old = json!({"agent_id": "a1", "call_id": "t1", "tool": "bash", "args": {}});
+    let absent = serde_json::from_value::<ToolStarted>(old.clone()).unwrap();
+    assert_eq!(absent.display_name, None);
+    assert_eq!(serde_json::to_value(&absent).unwrap(), old);
+
+    let present = ToolStarted {
+        tool: "mcp__docs__resolve-library-id".into(),
+        display_name: Some("Resolve Library ID".into()),
+        ..absent
+    };
+    let value = serde_json::to_value(&present).unwrap();
+    assert_eq!(
+        value,
+        json!({
+            "agent_id": "a1",
+            "call_id": "t1",
+            "tool": "mcp__docs__resolve-library-id",
+            "args": {},
+            "display_name": "Resolve Library ID",
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<ToolStarted>(value).unwrap(),
+        present
     );
 }
 

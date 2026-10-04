@@ -61,6 +61,7 @@ mod tests {
             call_id: "c1".to_owned(),
             tool: tool.to_owned(),
             args,
+            display_name: None,
         })
     }
 

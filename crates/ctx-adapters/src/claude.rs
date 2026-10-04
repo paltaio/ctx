@@ -1714,7 +1714,11 @@ impl TurnParser for ClaudeParser {
                 else {
                     return Vec::new();
                 };
-                assistant_events(content, &mut state.tools_started)
+                assistant_events(
+                    content,
+                    &tool_display_names(&record),
+                    &mut state.tools_started,
+                )
             }
             Some("user") => sidechain_user_events(&record, &state.tools_started),
             // Attachment lines are raw-log-only, and any other line
@@ -1976,7 +1980,11 @@ impl ClaudeParser {
         }
         let mut events = self.divergence_event();
         if let Some(content) = content {
-            let normalized = assistant_events(content, &mut self.tools_started);
+            let normalized = assistant_events(
+                content,
+                &tool_display_names(record),
+                &mut self.tools_started,
+            );
             for event in &normalized {
                 if let Event::AgentText(text) = event {
                     self.outcome.final_text = Some(text.text.clone());
@@ -2212,10 +2220,31 @@ fn tool_result_event(block: &Value, tools: &HashMap<String, String>) -> Option<E
     }))
 }
 
+/// The frame's `tool_use_meta` display names keyed by `tool_use` block
+/// id. The stream sets it on assistant frames calling MCP tools; a
+/// malformed array or entry, or an empty name, contributes nothing.
+fn tool_display_names(record: &Map<String, Value>) -> HashMap<&str, &str> {
+    record
+        .get("tool_use_meta")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry.get("id")?.as_str()?;
+            let name = entry.get("display_name")?.as_str()?;
+            (!name.is_empty()).then_some((id, name))
+        })
+        .collect()
+}
+
 /// Normalizes one assistant message's content blocks: whole-text
 /// snapshots, thinking blocks, and first-seen tool starts, deduplicated
 /// against `tools_started`.
-fn assistant_events(content: &[Value], tools_started: &mut HashMap<String, String>) -> Vec<Event> {
+fn assistant_events(
+    content: &[Value],
+    display_names: &HashMap<&str, &str>,
+    tools_started: &mut HashMap<String, String>,
+) -> Vec<Event> {
     let mut events = Vec::new();
     for block in content {
         match block.get("type").and_then(Value::as_str) {
@@ -2253,6 +2282,7 @@ fn assistant_events(content: &[Value], tools_started: &mut HashMap<String, Strin
                     call_id: id.to_owned(),
                     tool,
                     args: block.get("input").cloned().unwrap_or(Value::Null),
+                    display_name: display_names.get(id).copied().map(str::to_owned),
                 }));
             }
             _ => {}

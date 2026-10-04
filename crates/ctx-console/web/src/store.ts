@@ -151,6 +151,7 @@ export type Item =
       depth: number;
       callId: string;
       tool: string;
+      displayName?: string;
       args: unknown;
       output: string;
       done: boolean;
@@ -682,6 +683,7 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
         depth,
         callId: str(d.call_id),
         tool: str(d.tool),
+        displayName: str(d.display_name) || undefined,
         args: d.args,
         output: "",
         done: false,

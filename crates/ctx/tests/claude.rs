@@ -1010,6 +1010,62 @@ fn a_tool_turn_pairs_started_and_finished_with_normalized_names() {
     assert_eq!((usage.input_tokens, usage.output_tokens), (70_486, 511));
 }
 
+/// Each `tool.started` as `(tool, display_name)`.
+fn display_names(events: &[Event]) -> Vec<(&str, Option<&str>)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolStarted(t) => Some((t.tool.as_str(), t.display_name.as_deref())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn mcp_tool_starts_carry_the_display_name_from_tool_use_meta() {
+    let (events, _) = parse_fixture("tool-use-mcp.jsonl");
+
+    // One tool_use per assistant frame. The two MCP frames carry
+    // `tool_use_meta`, one titled by the server and one with the CLI's
+    // readable form of the wire name; the ToolSearch and Bash frames
+    // carry none.
+    assert_eq!(
+        display_names(&events),
+        vec![
+            ("toolsearch", None),
+            ("mcp__probe2__annotated_tool", Some("Annotated Title")),
+            (
+                "mcp__probe2__resolve-library_id",
+                Some("Resolve-Library Id")
+            ),
+            ("bash", None),
+        ]
+    );
+}
+
+#[test]
+fn malformed_tool_use_meta_is_ignored() {
+    let (events, _) = feed(
+        Box::new(ClaudeParser::default()),
+        &[
+            // An entry without a name and a non-object entry sit beside
+            // the one entry that matches.
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_a","name":"mcp__kit__lookup","input":{}},{"type":"tool_use","id":"toolu_b","name":"Bash","input":{"command":"ls"}}]},"tool_use_meta":[{"id":"toolu_a","display_name":"Look Up"},{"id":"toolu_b"},7]}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_c","name":"mcp__kit__lookup","input":{}}]},"tool_use_meta":"not an array"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_d","name":"mcp__kit__lookup","input":{}}]},"tool_use_meta":[{"id":"toolu_d","display_name":42},{"id":"toolu_d","display_name":""}]}"#,
+        ],
+    );
+    assert_eq!(
+        display_names(&events),
+        vec![
+            ("mcp__kit__lookup", Some("Look Up")),
+            ("bash", None),
+            ("mcp__kit__lookup", None),
+            ("mcp__kit__lookup", None),
+        ]
+    );
+}
+
 #[test]
 fn resume_turns_keep_the_engine_session() {
     let (_, first) = parse_fixture("resume-turn-1.jsonl");

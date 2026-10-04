@@ -2593,6 +2593,7 @@ fn acp_tool_call_event(update: &Map<String, Value>) -> Option<Event> {
         call_id: call_id.to_owned(),
         tool: normalize_tool(name),
         args: update.get("rawInput").cloned().unwrap_or(Value::Null),
+        display_name: None,
     }))
 }
 
@@ -2676,6 +2677,7 @@ fn tool_call_event(record: &Map<String, Value>) -> Option<Event> {
         call_id: call_id.to_owned(),
         tool: normalize_tool(name),
         args: record.get("rawInput").cloned().unwrap_or(Value::Null),
+        display_name: None,
     }))
 }
 

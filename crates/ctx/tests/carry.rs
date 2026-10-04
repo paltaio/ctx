@@ -99,6 +99,7 @@ fn bash(call: &str, cmd: &str) -> Event {
         call_id: call.to_owned(),
         tool: "bash".to_owned(),
         args: json!({"command": cmd}),
+        display_name: None,
     })
 }
 
@@ -186,6 +187,7 @@ fn tool_lines_carry_the_salient_argument_and_outcome() {
             call_id: "c2".to_owned(),
             tool: "edit".to_owned(),
             args: json!({"file_path": "src/lib.rs", "old_string": "EDIT-BODY-OLD", "new_string": "EDIT-BODY-NEW"}),
+            display_name: None,
         }),
         Event::ToolFinished(ToolFinished {
             call_id: "c2".to_owned(),
@@ -274,6 +276,7 @@ fn other_agents_events_are_skipped() {
         call_id: "bc1".to_owned(),
         tool: "bash".to_owned(),
         args: json!({"command": "OTHER-CMD"}),
+        display_name: None,
     }));
     events.push(Event::ToolFinished(ToolFinished {
         call_id: "bc1".to_owned(),
@@ -1014,6 +1017,7 @@ fn output_comes_from_result_output_then_chunks_then_error() {
             call_id: "c9".to_owned(),
             tool: "bash".to_owned(),
             args: json!({"command": "other"}),
+            display_name: None,
         }),
         chunk("c9", "OTHER-CHUNK"),
         bash("c4", "third"),
@@ -1107,6 +1111,7 @@ fn all_tail_covers_unfinished_bash_calls_and_skips_other_tools() {
             call_id: "c1".to_owned(),
             tool: "read".to_owned(),
             args: json!({"file_path": "src/lib.rs"}),
+            display_name: None,
         }),
         done("c1", true, json!({"output": "READ-BODY"}), None),
         bash("c2", "sleep 999"),
@@ -1226,6 +1231,7 @@ fn a_later_start_reusing_a_call_id_never_rewrites_an_older_line() {
             call_id: "c1".to_owned(),
             tool: "bash".to_owned(),
             args: json!({"command": "other"}),
+            display_name: None,
         }),
         chunk("c1", "OTHER-OUTPUT"),
         bash_exit("c1", 1),

@@ -785,6 +785,7 @@ mod tests {
                 call_id: call.to_owned(),
                 tool: "Shell".to_owned(),
                 args: json!({}),
+                display_name: None,
             })
         };
         let tool_finished = |call: &str| {
@@ -823,6 +824,7 @@ mod tests {
                 call_id: call.to_owned(),
                 tool: "bash".to_owned(),
                 args: json!({"command": "cargo test"}),
+                display_name: None,
             })
         };
         let tool_output = |call: &str| {
@@ -857,6 +859,7 @@ mod tests {
                 call_id: "c1".to_owned(),
                 tool: "bash".to_owned(),
                 args: json!({}),
+                display_name: None,
             })
         };
         let tool_output = Event::ToolOutput(ToolOutput {

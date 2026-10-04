@@ -2196,6 +2196,7 @@ impl CodexParser {
             call_id: call_id.to_owned(),
             tool: tool.to_owned(),
             args,
+            display_name: None,
         })]
     }
 

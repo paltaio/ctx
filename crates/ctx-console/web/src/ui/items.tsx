@@ -320,7 +320,8 @@ function ToolCard({ item }: { item: Extract<Item, { kind: "tool" }> }) {
     <div class={`tool-card${item.done ? (item.ok ? " tool-ok" : " tool-err") : " tool-running"}`}>
       <div class="tool-head">
         {!item.done && <Spinner />}
-        <span class="tool-name mono">{item.tool}</span>
+        <span class="tool-name mono">{item.displayName ?? item.tool}</span>
+        {item.displayName && <span class="tool-path mono">{item.tool}</span>}
         {paths.length > 0 && <span class="tool-path mono">{paths.join("  ")}</span>}
         {item.done && (
           <span class={`tool-state ${item.ok ? "tool-state-ok" : "tool-state-err"}`}>

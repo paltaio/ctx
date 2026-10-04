@@ -74,6 +74,7 @@ fn the_parser_normalizes_a_scripted_turn() {
                 call_id: "c1".to_owned(),
                 tool: "bash".to_owned(),
                 args: json!({"command": "ls"}),
+                display_name: None,
             }),
             Event::ToolFinished(ToolFinished {
                 call_id: "c1".to_owned(),

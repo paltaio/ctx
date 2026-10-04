@@ -109,6 +109,7 @@ async fn a_scripted_turn_round_trips_through_the_child_process() {
             call_id: "c1".to_owned(),
             tool: "bash".to_owned(),
             args: serde_json::json!({"command": "ls"}),
+            display_name: None,
         })
     );
     assert_eq!(

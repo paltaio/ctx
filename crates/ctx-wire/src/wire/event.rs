@@ -463,13 +463,17 @@ pub struct AgentReasoning {
     pub summary: String,
 }
 
-/// A native or helper tool call began.
+/// A native or helper tool call began. `display_name` is a human-readable
+/// label for `tool`, set when the engine reports one; `tool` stays the
+/// name to match on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolStarted {
     pub agent_id: String,
     pub call_id: String,
     pub tool: String,
     pub args: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
 }
 
 /// Streaming tool output, where available.

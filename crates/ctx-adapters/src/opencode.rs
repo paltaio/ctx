@@ -821,6 +821,7 @@ fn tool_pair(part: &Map<String, Value>) -> Option<Vec<Event>> {
             call_id: call_id.to_owned(),
             tool: tool.clone(),
             args: tool_args(&tool, state),
+            display_name: None,
         }),
         Event::ToolFinished(finished),
     ])

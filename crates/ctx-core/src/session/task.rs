@@ -3905,6 +3905,7 @@ impl SessionTask {
             call_id: id,
             tool,
             args,
+            display_name: None,
         }))
         .await;
         Ok(())
