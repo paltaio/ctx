@@ -21,7 +21,7 @@ pub mod engine {
     pub use ctx_engine::*;
 }
 #[doc(hidden)]
-pub use ctx_core::{bridge, fork, kits, profiles, remote, session, store};
+pub use ctx_core::{bridge, fork, history, kits, profiles, remote, session, store};
 #[doc(hidden)]
 pub use ctx_harness as harness;
 #[doc(hidden)]

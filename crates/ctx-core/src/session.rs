@@ -22,6 +22,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::bridge::BridgeClients;
 use crate::fork::{self, FORK_PREFIX_FILE};
+use crate::history::HistoryScope;
 use crate::hub::EventHub;
 use crate::kits::{self, KitError, ResolvedKit};
 use crate::store::{
@@ -100,6 +101,12 @@ pub enum SessionError {
     NotDescendant { agent: String },
     #[error("agent {agent} is an observe-only native node")]
     ObserveOnly { agent: String },
+    #[error("no agent {agent}")]
+    UnknownAgent { agent: String },
+    #[error("agent {agent} is not you or one of your ancestors")]
+    NotAncestor { agent: String },
+    #[error("no fork prefix in this session")]
+    NoForkPrefix,
     #[error("agent {agent} cannot take a steer: {detail}")]
     NotSteerable { agent: String, detail: String },
     #[error("engine {engine} has no steer path for agent {agent}")]
@@ -153,6 +160,8 @@ impl SessionError {
         match self {
             Self::NotFound { .. }
             | Self::AgentNotFound { .. }
+            | Self::UnknownAgent { .. }
+            | Self::NoForkPrefix
             | Self::UnknownDefinition { .. }
             | Self::PendingNotFound { .. }
             | Self::UnknownEngine { .. }
@@ -164,6 +173,7 @@ impl SessionError {
             | Self::LiveAgentsExceeded { .. }
             | Self::TotalSpawnsExceeded { .. }
             | Self::NotDescendant { .. }
+            | Self::NotAncestor { .. }
             | Self::RootOnly => ErrorCode::Denied,
             Self::Killed { .. }
             | Self::RootFinished { .. }
@@ -2220,6 +2230,32 @@ impl SessionManager {
     /// Returns an error for a missing session.
     pub async fn list_agents(&self, sid: &str) -> Result<Vec<AgentInfo>, SessionError> {
         self.command(sid, |reply| Cmd::ListAgents { reply }).await
+    }
+
+    /// Decides what a history read by `caller` covers: the fork-prefix
+    /// snapshot under `prefix`, else the log of `agent` - the caller
+    /// itself when absent, otherwise one of its ancestors. Native nodes
+    /// are never readable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session or agent, an agent that is
+    /// neither the caller nor an ancestor of it, and `prefix` in a
+    /// session that is not a fork.
+    pub async fn history_scope(
+        &self,
+        sid: &str,
+        caller: &str,
+        agent: Option<&str>,
+        prefix: bool,
+    ) -> Result<HistoryScope, SessionError> {
+        self.command(sid, |reply| Cmd::HistoryScope {
+            caller: caller.to_owned(),
+            agent: agent.map(str::to_owned),
+            prefix,
+            reply,
+        })
+        .await
     }
 
     /// Stops one of the caller's descendant agents: its running turn is

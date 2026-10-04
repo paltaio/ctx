@@ -63,6 +63,7 @@ async fn every_turn_carries_the_harness_prologue() {
         "ctx result",
         "ctx tool",
         "ctx wait",
+        "ctx history",
     ] {
         assert!(prologue.contains(&format!("`{op}")), "missing {op} usage");
     }

@@ -4,7 +4,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -411,6 +411,20 @@ pub trait Store: Send + Sync {
     /// record.
     fn events_after(&self, sid: &str, after_seq: u64) -> Result<Vec<EventFrame>, StoreError>;
 
+    /// Streams persisted frames in log order, up to the log's length when
+    /// called. The log lock is held only to read that length; appends
+    /// proceed during the scan. `visit` returns false to stop.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the session does not exist,
+    /// or an error when a line cannot be read or parsed.
+    fn scan_events(
+        &self,
+        sid: &str,
+        visit: &mut dyn FnMut(EventFrame) -> bool,
+    ) -> Result<(), StoreError>;
+
     /// Reports the seq of the last persisted event, or 0 for an empty log.
     ///
     /// # Errors
@@ -638,6 +652,33 @@ impl Store for FsStore {
             }
             Ok(events)
         })
+    }
+
+    fn scan_events(
+        &self,
+        sid: &str,
+        visit: &mut dyn FnMut(EventFrame) -> bool,
+    ) -> Result<(), StoreError> {
+        // Appends write and sync whole lines under the lock, so the
+        // length read under it covers complete lines only.
+        let (path, len) = self.with_log(sid, |log, dir| {
+            let path = dir.join(EVENTS_FILE);
+            let len = log.file.metadata().map_err(|e| io_err(&path, e))?.len();
+            Ok((path, len))
+        })?;
+        let file = File::open(&path).map_err(|e| io_err(&path, e))?;
+        for line in BufReader::new(file.take(len)).split(b'\n') {
+            let line = line.map_err(|e| io_err(&path, e))?;
+            if line.is_empty() {
+                continue;
+            }
+            let frame: EventFrame =
+                serde_json::from_slice(&line).map_err(|e| json_err(&path, e))?;
+            if !visit(frame) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn last_seq(&self, sid: &str) -> Result<u64, StoreError> {

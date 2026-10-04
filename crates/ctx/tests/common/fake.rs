@@ -1037,6 +1037,14 @@ impl Store for FaultStore {
         Ok(frames)
     }
 
+    fn scan_events(
+        &self,
+        sid: &str,
+        visit: &mut dyn FnMut(EventFrame) -> bool,
+    ) -> Result<(), StoreError> {
+        self.inner.scan_events(sid, visit)
+    }
+
     fn last_seq(&self, sid: &str) -> Result<u64, StoreError> {
         self.inner.last_seq(sid)
     }
@@ -1137,6 +1145,14 @@ impl Store for GateStore {
 
     fn events_after(&self, sid: &str, after_seq: u64) -> Result<Vec<EventFrame>, StoreError> {
         self.inner.events_after(sid, after_seq)
+    }
+
+    fn scan_events(
+        &self,
+        sid: &str,
+        visit: &mut dyn FnMut(EventFrame) -> bool,
+    ) -> Result<(), StoreError> {
+        self.inner.scan_events(sid, visit)
     }
 
     fn last_seq(&self, sid: &str) -> Result<u64, StoreError> {
@@ -1251,6 +1267,14 @@ impl Store for CountingStore {
     fn events_after(&self, sid: &str, after_seq: u64) -> Result<Vec<EventFrame>, StoreError> {
         self.events_after_reads.fetch_add(1, Ordering::SeqCst);
         self.inner.events_after(sid, after_seq)
+    }
+
+    fn scan_events(
+        &self,
+        sid: &str,
+        visit: &mut dyn FnMut(EventFrame) -> bool,
+    ) -> Result<(), StoreError> {
+        self.inner.scan_events(sid, visit)
     }
 
     fn last_seq(&self, sid: &str) -> Result<u64, StoreError> {

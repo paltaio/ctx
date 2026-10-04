@@ -69,6 +69,7 @@ Answers print to stdout as JSON keyed by question id (a single question's simple
 - `ctx result [--file PATH]`: submit the session's final result; reads stdin without --file. Root agent only.
 - `ctx tool <name> --json '<args>'`: invoke a registered tool.
 - `ctx wait <id>... [--any | --all] [--timeout S]`: join your child agents, or poll detached asks and tool calls; ids may mix kinds. `--all` (the default) delivers every result together, `--any` the first one.
+- `ctx history [--agent ID] [--after SEQ] [--through SEQ] [--tail] [--kind TYPE]... [--limit N] [--max-bytes N] [--prefix]`: print your own event log, or an ancestor's with `--agent`, as JSON lines `{seq, type, data}`: inputs, turn starts, assistant text, and tool calls with their results; `--kind tool.output` adds streamed output. A page stops at 8 KiB by default; when more remains, a `more:` line on stderr gives the next page's command. `--tail` returns the newest entries instead of the oldest. Your own `agent.started` entry (`ctx history --kind agent.started --limit 1`) names your id and your parent's. In a forked session `--prefix` reads the history inherited at the fork.
 The argument slots `spawn --prompt`, `send <text>`, `tool --json`, and `fetch --data` expand a leading `@`: `@PATH` reads the file, `@-` reads stdin.
 This reference is the complete `ctx` command surface. A bare `ctx`, `ctx --help`, and `ctx <command> --help` print the usage summary.";
 

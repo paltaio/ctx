@@ -21,6 +21,7 @@ use super::{
 };
 use crate::bridge::BridgeClients;
 use crate::fork::{self, FORK_PREFIX_FILE};
+use crate::history::HistoryScope;
 use crate::hub::EventHub;
 use crate::kits::{self, ResolvedKit};
 use crate::profiles;
@@ -34,7 +35,7 @@ use ctx_engine::{
     TurnParser, TurnSpec, rfc3339_utc,
 };
 use ctx_sandbox::{ExecStream, hostwrite};
-use ctx_wire::carry::{self, CarryFraming, CarryOutput};
+use ctx_wire::carry::{self, CarryFraming, CarryOutput, CarryRange};
 use ctx_wire::egress::{EnvAdmission, admission_from_url};
 use ctx_wire::waits::{Question, QuestionOutcome, Waits};
 use ctx_wire::wire::{
@@ -217,6 +218,15 @@ pub(super) enum Cmd {
     },
     ListAgents {
         reply: Reply<Vec<AgentInfo>>,
+    },
+    /// What a history read by `caller` covers: the fork-prefix
+    /// snapshot under `prefix`, else `agent`'s log (the caller's own
+    /// when absent).
+    HistoryScope {
+        caller: String,
+        agent: Option<String>,
+        prefix: bool,
+        reply: Reply<HistoryScope>,
     },
     Idle {
         reply: Reply<bool>,
@@ -2406,6 +2416,14 @@ impl SessionTask {
             Cmd::ListAgents { reply } => {
                 let _ = reply.send(Ok(self.list_agents()));
             }
+            Cmd::HistoryScope {
+                caller,
+                agent,
+                prefix,
+                reply,
+            } => {
+                let _ = reply.send(self.history_scope(&caller, agent.as_deref(), prefix));
+            }
             Cmd::Idle { reply } => {
                 let _ = reply.send(Ok(self.idle()));
             }
@@ -2524,7 +2542,8 @@ impl SessionTask {
             | Cmd::Policies { .. }
             | Cmd::QuestionBlock { .. }
             | Cmd::Definition { .. }
-            | Cmd::ListAgents { .. }) => Some(cmd),
+            | Cmd::ListAgents { .. }
+            | Cmd::HistoryScope { .. }) => Some(cmd),
             Cmd::Send { reply, .. }
             | Cmd::Interrupt { reply, .. }
             | Cmd::SetProfile { reply, .. }
@@ -4435,6 +4454,42 @@ impl SessionTask {
         // Spawn order: ids are "a<n>", so numeric order is creation order.
         agents.sort_by_key(|a| agent_number(&a.id));
         agents
+    }
+
+    /// Answers a history read's scope. The prefix belongs to every
+    /// agent of a fork; a log belongs to its agent and is readable by
+    /// that agent and its descendants. Parent links never change after
+    /// spawn, so the answer holds for the whole read.
+    fn history_scope(
+        &self,
+        caller: &str,
+        agent: Option<&str>,
+        prefix: bool,
+    ) -> Result<HistoryScope, SessionError> {
+        if prefix {
+            if self.meta.lineage.is_none() {
+                return Err(SessionError::NoForkPrefix);
+            }
+            return Ok(HistoryScope::Prefix(
+                self.manager
+                    .state_dir
+                    .join(SESSIONS_DIR)
+                    .join(&self.sid)
+                    .join(FORK_PREFIX_FILE),
+            ));
+        }
+        let target = agent.unwrap_or(caller);
+        let Some(entry) = self.agents.get(target) else {
+            return Err(SessionError::UnknownAgent {
+                agent: target.to_owned(),
+            });
+        };
+        if entry.is_native() || (target != caller && !self.is_descendant(caller, target)) {
+            return Err(SessionError::NotAncestor {
+                agent: target.to_owned(),
+            });
+        }
+        Ok(HistoryScope::Agent(target.to_owned()))
     }
 
     async fn handle_stop(&mut self, caller: &str, target: &str) -> Result<(), SessionError> {
@@ -6457,7 +6512,19 @@ impl SessionTask {
             Some(cap) => budget.budget_tokens.min(cap / carry::BYTES_PER_TOKEN),
             None => budget.budget_tokens,
         };
-        let rendered = carry::render(&events, id, budget_tokens, framing, self.carry_output());
+        let range = CarryRange {
+            after,
+            through,
+            fork_prefix,
+        };
+        let rendered = carry::render(
+            &events,
+            id,
+            budget_tokens,
+            framing,
+            self.carry_output(),
+            range,
+        );
         Some((
             rendered.text,
             AgentCarry {

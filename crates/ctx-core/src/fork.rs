@@ -226,6 +226,8 @@ pub fn prefix_frames(frames: &[EventFrame], boundary: u64) -> Vec<EventFrame> {
             Event::ToolStarted(e) => {
                 if e.agent_id == root {
                     calls.insert(&e.call_id);
+                } else {
+                    calls.remove(e.call_id.as_str());
                 }
                 e.agent_id == root
             }
@@ -869,6 +871,43 @@ mod tests {
         ]);
         let kept: Vec<u64> = prefix_frames(&log, 8).iter().map(|f| f.seq).collect();
         assert_eq!(kept, vec![2, 3, 4, 6]);
+    }
+
+    #[test]
+    fn a_childs_start_on_a_call_id_the_root_used_ends_the_roots_pairing() {
+        let tool_started = |agent: &str| {
+            Event::ToolStarted(ToolStarted {
+                agent_id: agent.to_owned(),
+                call_id: "c1".to_owned(),
+                tool: "bash".to_owned(),
+                args: json!({}),
+            })
+        };
+        let tool_output = Event::ToolOutput(ToolOutput {
+            call_id: "c1".to_owned(),
+            chunk: "theirs\n".to_owned(),
+        });
+        let tool_finished = Event::ToolFinished(ToolFinished {
+            call_id: "c1".to_owned(),
+            ok: true,
+            result: None,
+            error: None,
+        });
+        // 1 started, 2 input, 3 turn, 4 root start c1, 5 root finish c1,
+        // 6 child start c1, 7 child output, 8 child finish, 9 usage.
+        let log = frames(&[
+            started(),
+            input("go"),
+            turn(),
+            tool_started("a1"),
+            tool_finished.clone(),
+            tool_started("a2"),
+            tool_output,
+            tool_finished,
+            usage(),
+        ]);
+        let kept: Vec<u64> = prefix_frames(&log, 9).iter().map(|f| f.seq).collect();
+        assert_eq!(kept, vec![2, 3, 4, 5]);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! order, the never-drop set, the structural floor, framing, and
 //! determinism.
 
-use ctx::carry::{self, Carry, CarryElision, CarryFraming, CarryOutput};
+use ctx::carry::{self, Carry, CarryElision, CarryFraming, CarryOutput, CarryRange};
 use ctx::wire::{
     AgentInput, AgentReasoning, AgentText, Event, Notify, ToolFinished, ToolOutput, ToolStarted,
     TurnInterrupted, TurnStarted, Usage,
@@ -12,9 +12,48 @@ use serde_json::{Value, json};
 
 const AGENT: &str = "a1";
 
+/// The log range every render here records.
+const RANGE: CarryRange = CarryRange {
+    after: 0,
+    through: 40,
+    fork_prefix: false,
+};
+
+/// The history pointer a render over [`RANGE`] opens with when it elides.
+const POINTER: &str = "Parts of this transcript were shortened to fit. Read the full record, \
+    tool results included, with: ctx history --after 0 --through 40";
+
+fn carry_render(
+    events: &[Event],
+    agent: &str,
+    budget: u64,
+    framing: CarryFraming,
+    output: CarryOutput,
+) -> Carry {
+    carry::render(events, agent, budget, framing, output, RANGE)
+}
+
 /// Renders the agent's history under the `none` output policy.
 fn render(events: &[Event], budget: u64, framing: CarryFraming) -> Carry {
-    carry::render(events, AGENT, budget, framing, CarryOutput::None)
+    carry_render(events, AGENT, budget, framing, CarryOutput::None)
+}
+
+/// A render's text with the history pointer in place after the preamble.
+fn pointed(text: &str) -> String {
+    text.replacen("\n\n", &format!("\n\n{POINTER}\n\n"), 1)
+}
+
+/// The token charge of rendered text.
+fn tokens(text: &str) -> u64 {
+    u64::try_from(text.len())
+        .expect("length fits")
+        .div_ceil(carry::BYTES_PER_TOKEN)
+}
+
+/// The token charge of a whole render once the pointer joins it: the
+/// size every tier past the full one is measured at.
+fn with_pointer(full: &Carry) -> u64 {
+    tokens(&pointed(&full.text))
 }
 
 fn input(text: &str) -> Event {
@@ -67,11 +106,26 @@ fn bash_exit(call: &str, code: i64) -> Event {
 /// A scripted history: per turn one queued input, the `turn.started`
 /// that consumes it, one bash call with its exit, and one final text.
 fn history(turns: usize) -> Vec<Event> {
+    scripted(turns, |t| format!("cmd-{t} --run"))
+}
+
+/// A tool line longer than the history pointer, so dropping one pays
+/// for the pointer the tiers past the full one render.
+fn wide_command(t: usize) -> String {
+    format!("cmd-{t} --run {}", "x".repeat(200))
+}
+
+/// [`history`] with every command [`wide_command`].
+fn wide_history(turns: usize) -> Vec<Event> {
+    scripted(turns, wide_command)
+}
+
+fn scripted(turns: usize, command: impl Fn(usize) -> String) -> Vec<Event> {
     let mut events = Vec::new();
     for t in 0..turns {
         events.push(input(&format!("input-{t} do the thing")));
         events.push(turn_started());
-        events.push(bash(&format!("c{t}"), &format!("cmd-{t} --run")));
+        events.push(bash(&format!("c{t}"), &command(t)));
         events.push(bash_exit(&format!("c{t}"), 0));
         events.push(final_text(&format!("final-{t} it is done")));
     }
@@ -110,8 +164,7 @@ fn a_generous_budget_renders_everything_untrimmed() {
         );
     }
     assert_eq!(carry.elision, CarryElision::default());
-    let bytes = u64::try_from(carry.text.len()).expect("length fits");
-    assert_eq!(carry.tokens, bytes.div_ceil(3));
+    assert_eq!(carry.tokens, tokens(&carry.text));
 }
 
 #[test]
@@ -264,7 +317,7 @@ fn an_oversized_message_trims_to_head_and_tail_around_a_marker() {
 
 #[test]
 fn tool_lines_drop_from_all_but_the_five_most_recent_turns() {
-    let events = history(7);
+    let events = wide_history(7);
     let full = render(&events, u64::MAX, CarryFraming::Replay);
     let budget = full.tokens - 1;
     let carry = render(&events, budget, CarryFraming::Replay);
@@ -283,7 +336,7 @@ fn tool_lines_drop_from_all_but_the_five_most_recent_turns() {
 
 #[test]
 fn turns_older_than_the_tail_collapse_to_their_input_line() {
-    let events = history(7);
+    let events = wide_history(7);
     let full = render(&events, u64::MAX, CarryFraming::Replay);
     let after_tools = render(&events, full.tokens - 1, CarryFraming::Replay);
     let budget = after_tools.tokens - 1;
@@ -302,7 +355,7 @@ fn turns_older_than_the_tail_collapse_to_their_input_line() {
 
 #[test]
 fn collapsed_inputs_drop_oldest_first_sparing_the_first() {
-    let events = history(8);
+    let events = wide_history(8);
     let full = render(&events, u64::MAX, CarryFraming::Replay);
     let after_tools = render(&events, full.tokens - 1, CarryFraming::Replay);
     let collapsed = render(&events, after_tools.tokens - 1, CarryFraming::Replay);
@@ -322,7 +375,7 @@ fn collapsed_inputs_drop_oldest_first_sparing_the_first() {
 
 #[test]
 fn tail_tool_lines_drop_oldest_first_after_collapsed_inputs() {
-    let events = history(6);
+    let events = wide_history(6);
     let full = render(&events, u64::MAX, CarryFraming::Replay);
     let after_tools = render(&events, full.tokens - 1, CarryFraming::Replay);
     let collapsed = render(&events, after_tools.tokens - 1, CarryFraming::Replay);
@@ -349,7 +402,7 @@ fn the_terminal_tier_halves_the_cap_and_retrims_protected_messages() {
         events.push(turn_started());
         events.push(final_text(&format!("final-{t}-{}", "y".repeat(600))));
     }
-    let budget = 200;
+    let budget = 260;
     let carry = render(&events, budget, CarryFraming::Replay);
     assert!(carry.tokens <= budget);
     assert!(carry.elision.cap_halvings >= 1);
@@ -434,7 +487,7 @@ fn irrelevant_events_shuffled_into_the_log_change_nothing() {
 fn a_multi_input_batch_drains_into_one_tail_turn_with_all_inputs_protected() {
     // Five real turns of history, then six queued sends drained by one
     // turn: the batch turn takes a single tail slot.
-    let mut events = history(5);
+    let mut events = wide_history(5);
     for i in 0..6 {
         events.push(input(&format!("queued-{i} batch line")));
     }
@@ -476,7 +529,7 @@ fn a_mid_turn_queued_input_tags_to_the_next_turn_and_renders_in_log_order() {
     for t in 0..7 {
         events.push(input(&format!("input-{t} do the thing")));
         events.push(turn_started());
-        events.push(bash(&format!("c{t}"), &format!("cmd-{t} --run")));
+        events.push(bash(&format!("c{t}"), &wide_command(t)));
         events.push(bash_exit(&format!("c{t}"), 0));
         if t == 1 {
             events.push(input("queued mid-turn send"));
@@ -705,7 +758,7 @@ fn each_output_policy_tails_the_bash_calls_it_selects() {
         ),
         final_text("tests fail"),
     ];
-    let render_as = |framing, output| carry::render(&events, AGENT, u64::MAX, framing, output);
+    let render_as = |framing, output| carry_render(&events, AGENT, u64::MAX, framing, output);
     let passing = "[tool] bash: make build -> exit 0\n[output tail]\nbuilt fine\n";
     let failing =
         "[tool] bash: make test -> exit 2\n[output tail]\ntest a ... FAILED\nerror: 1 failed\n";
@@ -763,7 +816,7 @@ fn a_tail_keeps_the_last_ten_lines_without_carriage_returns() {
             None,
         ),
     ];
-    let carry = carry::render(
+    let carry = carry_render(
         &events,
         AGENT,
         u64::MAX,
@@ -787,7 +840,7 @@ fn a_lone_carriage_return_has_no_tail_and_blank_lines_keep_theirs() {
             bash("c1", "blank"),
             done("c1", false, json!({"exit_code": 1, "output": output}), None),
         ];
-        carry::render(
+        carry_render(
             &events,
             AGENT,
             u64::MAX,
@@ -814,7 +867,7 @@ fn a_tail_keeps_at_most_its_last_2048_bytes_cut_on_a_char_boundary() {
             bash("c1", "big"),
             done("c1", false, json!({"exit_code": 1, "output": output}), None),
         ];
-        let carry = carry::render(
+        let carry = carry_render(
             &events,
             AGENT,
             u64::MAX,
@@ -844,7 +897,9 @@ fn a_tail_keeps_at_most_its_last_2048_bytes_cut_on_a_char_boundary() {
 
 #[test]
 fn tails_drop_oldest_first_before_any_other_tier() {
-    let tail_text = |t: usize| format!("failure {t} detail");
+    // Each tail is longer than the history pointer, so dropping one pays
+    // for the pointer.
+    let tail_text = |t: usize| format!("failure {t} detail {}", "z".repeat(200));
     let log = |with_output: bool| {
         let mut events = Vec::new();
         for t in 0..3 {
@@ -865,7 +920,7 @@ fn tails_drop_oldest_first_before_any_other_tier() {
         u64::try_from(format!("[output tail]\n{}", tail_text(t)).len()).expect("length fits")
     };
     let render_at = |events: &[Event], budget| {
-        carry::render(
+        carry_render(
             events,
             AGENT,
             budget,
@@ -899,8 +954,8 @@ fn tails_drop_oldest_first_before_any_other_tier() {
     // At the size of the render with no tails, every tail goes and every
     // tool line, input, and final text stays.
     let bare = render_at(&log(false), u64::MAX);
-    let carry = render_at(&events, bare.tokens);
-    assert_eq!(carry.text, bare.text);
+    let carry = render_at(&events, with_pointer(&bare));
+    assert_eq!(carry.text, pointed(&bare.text));
     assert_eq!(
         carry.elision,
         CarryElision {
@@ -959,7 +1014,7 @@ fn output_comes_from_result_output_then_chunks_then_error() {
             Some("boom\nfatal: bad"),
         ),
     ];
-    let carry = carry::render(
+    let carry = carry_render(
         &events,
         AGENT,
         u64::MAX,
@@ -1013,7 +1068,7 @@ fn without_an_exit_code_a_false_ok_marks_the_failure() {
             None,
         ),
     ];
-    let carry = carry::render(
+    let carry = carry_render(
         &events,
         AGENT,
         u64::MAX,
@@ -1047,7 +1102,7 @@ fn all_tail_covers_unfinished_bash_calls_and_skips_other_tools() {
         bash("c2", "sleep 999"),
         chunk("c2", "still running\n"),
     ];
-    let render_as = |output| carry::render(&events, AGENT, u64::MAX, CarryFraming::Replay, output);
+    let render_as = |output| carry_render(&events, AGENT, u64::MAX, CarryFraming::Replay, output);
     let all = render_as(CarryOutput::AllTail);
     assert!(!all.text.contains("READ-BODY"), "got {}", all.text);
     assert!(
@@ -1059,4 +1114,130 @@ fn all_tail_covers_unfinished_bash_calls_and_skips_other_tools() {
         !failed.text.contains("[output tail]"),
         "an unfinished call has not failed"
     );
+}
+
+#[test]
+fn a_carry_that_fits_whole_has_no_history_pointer() {
+    let events = history(3);
+    let full = render(&events, u64::MAX, CarryFraming::Replay);
+    let exact = render(&events, full.tokens, CarryFraming::Replay);
+    assert_eq!(exact.text, full.text);
+    assert_eq!(exact.elision, CarryElision::default());
+    assert!(!exact.text.contains("ctx history"));
+}
+
+#[test]
+fn an_eliding_carry_opens_with_the_pointer_after_its_preamble() {
+    let events = history(7);
+    let full = render(&events, u64::MAX, CarryFraming::Replay);
+    // The pointer is measured into every tier past the full one, so one
+    // token short of the whole render still fits it; at the structural
+    // floor it overruns with the floor.
+    for (budget, overrun) in [
+        (full.tokens - 1, Some(false)),
+        (full.tokens / 2, None),
+        (300, None),
+        (120, None),
+        (2, Some(true)),
+    ] {
+        let carry = render(&events, budget, CarryFraming::Replay);
+        assert_ne!(carry.elision, CarryElision::default(), "budget {budget}");
+        assert_eq!(carry.text.matches(POINTER).count(), 1, "budget {budget}");
+        let (head, _) = carry.text.split_once(POINTER).expect("the pointer renders");
+        assert!(
+            head.ends_with("so re-read whatever you need.\n\n"),
+            "the pointer follows the preamble: {head}"
+        );
+        assert!(
+            carry.text[head.len() + POINTER.len()..].starts_with("\n\n["),
+            "the transcript follows the pointer"
+        );
+        if let Some(overrun) = overrun {
+            assert_eq!(carry.elision.floor_overrun, overrun, "budget {budget}");
+        }
+        if !carry.elision.floor_overrun {
+            assert!(carry.tokens <= budget, "budget {budget}");
+        }
+        assert_eq!(carry.tokens, tokens(&carry.text), "budget {budget}");
+    }
+}
+
+#[test]
+fn a_fork_carry_points_at_the_prefix_then_its_own_range() {
+    let events = history(7);
+    let range = CarryRange {
+        after: 0,
+        through: 812,
+        fork_prefix: true,
+    };
+    let carry = carry::render(
+        &events,
+        AGENT,
+        100,
+        CarryFraming::Replay,
+        CarryOutput::None,
+        range,
+    );
+    assert!(
+        carry.text.contains(
+            "Parts of this transcript were shortened to fit. Read the full record, tool results \
+             included, with: ctx history --prefix for the inherited part, then ctx history \
+             --after 0 --through 812"
+        ),
+        "got {}",
+        carry.text
+    );
+    let bridge = carry::render(
+        &events,
+        AGENT,
+        100,
+        CarryFraming::Bridge,
+        CarryOutput::None,
+        CarryRange {
+            after: 37,
+            through: 90,
+            fork_prefix: false,
+        },
+    );
+    assert!(bridge.text.contains(
+        "Read the full record, tool results included, with: ctx history --after 37 --through 90"
+    ));
+}
+
+#[test]
+fn a_later_start_reusing_a_call_id_never_rewrites_an_older_line() {
+    let events = vec![
+        input("go"),
+        turn_started(),
+        bash("c1", "make build"),
+        // Another agent's call reuses the id while this one is open.
+        Event::ToolStarted(ToolStarted {
+            agent_id: "a2".to_owned(),
+            call_id: "c1".to_owned(),
+            tool: "bash".to_owned(),
+            args: json!({"command": "other"}),
+        }),
+        chunk("c1", "OTHER-OUTPUT"),
+        bash_exit("c1", 1),
+        // This agent's own later call reuses an id it already finished.
+        bash("c2", "make test"),
+        bash_exit("c2", 0),
+        bash("c2", "make lint"),
+        bash_exit("c2", 3),
+    ];
+    let carry = carry_render(
+        &events,
+        AGENT,
+        u64::MAX,
+        CarryFraming::Replay,
+        CarryOutput::AllTail,
+    );
+    let text = &carry.text;
+    assert!(
+        text.contains("[tool] bash: make build -> unknown"),
+        "got {text}"
+    );
+    assert!(!text.contains("OTHER-OUTPUT"));
+    assert!(text.contains("[tool] bash: make test -> exit 0"));
+    assert!(text.contains("[tool] bash: make lint -> exit 3"));
 }

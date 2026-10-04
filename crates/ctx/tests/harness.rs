@@ -26,7 +26,7 @@ mod common_fake;
 mod common_helper;
 use common_fake::{
     BLOCK_UNIT, EXIT_OK, Rig, ScriptEngine, create_spec, decode, final_line, lines, long_turn,
-    sleep_line, spawn_spec, wait_state, wait_until,
+    sleep_line, spawn_spec, text_line, wait_state, wait_until,
 };
 
 const EXIT_FAILED: &str = r#"{"exit":"failed"}"#;
@@ -3146,7 +3146,7 @@ async fn a_stop_under_ask_mode_waits_for_approval() {
 #[tokio::test]
 async fn approval_ops_outside_the_gateable_set_are_rejected_at_create() {
     let rig = rig(&[]);
-    for op in ["agents", "bogus"] {
+    for op in ["agents", "history", "bogus"] {
         let mut spec = create_spec("bad policy");
         spec.policies = policies(|p| {
             p.approval = Some(approval_policy(120, ApprovalTimeout::Deny, &[op]));
@@ -3187,4 +3187,392 @@ async fn owner_returned_cancels_the_grace_clock() {
     tokio::time::sleep(BLOCK_UNIT * 80).await;
     let resolution = rig.harness.tool_result(&id, Ok(json!(1))).await.unwrap();
     assert_eq!(resolution, PendingResolution::Injected);
+}
+
+// ctx history.
+
+fn emit_tool_started(call: &str, command: &str) -> String {
+    format!(
+        r#"{{"emit":{{"type":"tool.started","data":{{"agent_id":"x","call_id":"{call}","tool":"bash","args":{{"command":"{command}"}}}}}}}}"#
+    )
+}
+
+fn emit_tool_output(call: &str, chunk: &str) -> String {
+    format!(
+        r#"{{"emit":{{"type":"tool.output","data":{{"call_id":"{call}","chunk":"{chunk}"}}}}}}"#
+    )
+}
+
+fn emit_tool_finished(call: &str, result: &str) -> String {
+    format!(
+        r#"{{"emit":{{"type":"tool.finished","data":{{"call_id":"{call}","ok":true,"result":"{result}"}}}}}}"#
+    )
+}
+
+fn finished_with(events: &[Event], result: &str) -> bool {
+    events
+        .iter()
+        .any(|e| matches!(e, Event::ToolFinished(f) if f.result.as_ref() == Some(&json!(result))))
+}
+
+async fn history(socket: &std::path::Path, token: &str, args: Value) -> Value {
+    call(socket.to_owned(), request("history", token, args)).await
+}
+
+/// A history page's lines, parsed, and its stdout byte count.
+fn page(response: &Value) -> (Vec<Value>, usize) {
+    assert!(is_ok(response), "got {response}");
+    let raw = response["data"]["lines"].as_array().unwrap();
+    let bytes = raw.iter().map(|l| l.as_str().unwrap().len() + 1).sum();
+    let lines = raw
+        .iter()
+        .map(|l| serde_json::from_str(l.as_str().unwrap()).unwrap())
+        .collect();
+    (lines, bytes)
+}
+
+fn seqs(lines: &[Value]) -> Vec<u64> {
+    lines.iter().map(|l| l["seq"].as_u64().unwrap()).collect()
+}
+
+const DEFAULT_KINDS: [&str; 10] = [
+    "agent.started",
+    "agent.engine",
+    "agent.model",
+    "agent.input",
+    "turn.started",
+    "turn.interrupted",
+    "agent.text",
+    "tool.started",
+    "tool.finished",
+    "agent.finished",
+];
+
+/// The seqs of the default-kind frames in the log that belong to
+/// `agent`: its own frames, and the finishes of its calls.
+fn expected_log(store: &ctx::store::FsStore, sid: &str, agent: &str) -> Vec<u64> {
+    let mut calls: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut seqs = Vec::new();
+    for frame in store.events_after(sid, 0).unwrap() {
+        let field = |name: &str| frame.data[name].as_str().map(str::to_owned);
+        let owner = match frame.r#type.as_str() {
+            "tool.started" => {
+                if let (Some(call), Some(owner)) = (field("call_id"), field("agent_id")) {
+                    calls.insert(call, owner);
+                }
+                field("agent_id")
+            }
+            "tool.output" | "tool.finished" => {
+                field("call_id").and_then(|c| calls.get(&c).cloned())
+            }
+            _ => field("agent_id"),
+        };
+        if owner.as_deref() == Some(agent)
+            && DEFAULT_KINDS.contains(&frame.r#type.as_str())
+            && frame.data["final"] != json!(false)
+        {
+            seqs.push(frame.seq);
+        }
+    }
+    seqs
+}
+
+#[tokio::test]
+async fn history_reads_the_callers_own_log_in_bounded_pages() {
+    let mut script: Vec<String> = (0..12)
+        .map(|i| text_line(&format!("note {i:02} {}", "n".repeat(150))))
+        .collect();
+    script.push(text_line(&format!("BIGHEAD{}BIGTAIL", "x".repeat(3000))));
+    script.push(emit_tool_started("k1", "make"));
+    script.push(emit_tool_output("k1", "built"));
+    script.push(emit_tool_finished("k1", "done building"));
+    script.push(sleep_line(30_000));
+    script.push(EXIT_OK.to_owned());
+    let rig = rig(&[lines(&script)]);
+    let (sid, socket, token) = rig.start(create_spec("history please")).await;
+    wait_until(&rig.store, &sid, |e| finished_with(e, "done building")).await;
+
+    // One page holds the whole log: stored frames minus v and sid,
+    // default kinds only, every one the caller's.
+    let full = history(&socket, &token, json!({"max_bytes": 262_144})).await;
+    assert!(full["data"].get("next").is_none(), "got {full}");
+    let (all, _) = page(&full);
+    let all_seqs = seqs(&all);
+    assert_eq!(all_seqs, expected_log(&rig.store, &sid, "a1"));
+    for line in &all {
+        let keys: Vec<&String> = line.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["data", "seq", "type"], "got {line}");
+        assert!(DEFAULT_KINDS.contains(&line["type"].as_str().unwrap()));
+    }
+    for kind in [
+        "agent.input",
+        "turn.started",
+        "agent.text",
+        "tool.started",
+        "tool.finished",
+    ] {
+        assert!(
+            all.iter().any(|l| l["type"] == kind),
+            "no {kind} in {all:?}"
+        );
+    }
+    assert!(all.iter().any(|l| {
+        l["type"] == "agent.input"
+            && l["data"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("history please"))
+    }));
+
+    // Paged at the smallest bound: every page fits and holds a line,
+    // the oversized text opens its page trimmed, and the pages chain to
+    // the end with no frame lost.
+    let mut paged = Vec::new();
+    let mut args = json!({"max_bytes": 1024});
+    let mut trimmed = 0;
+    for _ in 0..all.len() {
+        let response = history(&socket, &token, args.clone()).await;
+        let (lines, bytes) = page(&response);
+        assert!(bytes <= 1024, "{bytes} bytes: {response}");
+        assert!(!lines.is_empty());
+        for (i, line) in lines.iter().enumerate() {
+            if line.get("trimmed").is_some() {
+                assert_eq!(i, 0, "only a page's first line is trimmed");
+                let text = line["data"]["text"].as_str().unwrap();
+                assert!(text.starts_with("BIGHEAD") && text.ends_with("BIGTAIL"));
+                assert!(line["trimmed"].as_u64().unwrap() > 0);
+                trimmed += 1;
+            }
+        }
+        paged.extend(seqs(&lines));
+        let Some(next) = response["data"].get("next") else {
+            break;
+        };
+        assert_eq!(next["after"], json!(paged.last().unwrap()));
+        args = json!({"max_bytes": 1024, "after": next["after"], "through": next["through"]});
+    }
+    assert_eq!(paged, all_seqs);
+    assert_eq!(trimmed, 1);
+
+    // The limit caps lines; the next range starts past the last one.
+    let response = history(&socket, &token, json!({"limit": 3})).await;
+    let (lines, _) = page(&response);
+    assert_eq!(seqs(&lines), all_seqs[..3]);
+    assert_eq!(response["data"]["next"]["after"], json!(all_seqs[2]));
+    assert!(response["data"]["next"]["through"].as_u64().unwrap() >= *all_seqs.last().unwrap());
+
+    // --tail takes the newest, printed in log order.
+    let response = history(&socket, &token, json!({"tail": true, "limit": 2})).await;
+    let (lines, _) = page(&response);
+    let n = all_seqs.len();
+    assert_eq!(seqs(&lines), all_seqs[n - 2..]);
+    assert_eq!(
+        response["data"]["next"],
+        json!({"after": 0, "through": all_seqs[n - 2] - 1})
+    );
+
+    // Streamed output only when named.
+    let response = history(&socket, &token, json!({"kinds": ["tool.output"]})).await;
+    let (lines, _) = page(&response);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["data"]["chunk"], "built");
+
+    // A range past the head is an empty page.
+    let response = history(&socket, &token, json!({"after": 1_000_000})).await;
+    let (lines, _) = page(&response);
+    assert!(lines.is_empty());
+    assert!(response["data"].get("next").is_none());
+
+    // The reads emitted no helper-op tool events.
+    let events = decode(&rig.store.events_after(&sid, 0).unwrap());
+    let starts = events
+        .iter()
+        .filter(|e| matches!(e, Event::ToolStarted(_)))
+        .count();
+    assert_eq!(starts, 1, "only the scripted call");
+}
+
+#[tokio::test]
+async fn history_args_are_checked_in_order() {
+    let rig = rig(&[long_turn()]);
+    let (_, socket, token) = rig.start(create_spec("checks")).await;
+    for (args, code, message) in [
+        (json!({"limit": "ten"}), "invalid", None),
+        (
+            json!({"prefix": true, "agent": "a1"}),
+            "invalid",
+            Some("invalid agent: not allowed with prefix"),
+        ),
+        (
+            json!({"kinds": []}),
+            "invalid",
+            Some("invalid kinds: must not be empty"),
+        ),
+        (
+            json!({"kinds": ["agent.text", "log"]}),
+            "invalid",
+            Some("invalid kinds[1]: \"log\" is not readable"),
+        ),
+        (
+            json!({"kinds": ["agent.reasoning"]}),
+            "invalid",
+            Some("invalid kinds[0]: \"agent.reasoning\" is not readable"),
+        ),
+        (
+            json!({"kinds": ["tool.output", "tool.output"]}),
+            "invalid",
+            Some("invalid kinds[1]: duplicate \"tool.output\""),
+        ),
+        (
+            json!({"limit": 0}),
+            "invalid",
+            Some("invalid limit: must be between 1 and 1000"),
+        ),
+        (
+            json!({"limit": 1001}),
+            "invalid",
+            Some("invalid limit: must be between 1 and 1000"),
+        ),
+        (
+            json!({"max_bytes": 1023}),
+            "invalid",
+            Some("invalid max_bytes: must be between 1024 and 262144"),
+        ),
+        (
+            json!({"max_bytes": 262_145}),
+            "invalid",
+            Some("invalid max_bytes: must be between 1024 and 262144"),
+        ),
+        (
+            json!({"after": 5, "through": 4}),
+            "invalid",
+            Some("invalid through: must not be below after"),
+        ),
+        (
+            json!({"prefix": true, "agent": "a9"}),
+            "invalid",
+            Some("invalid agent: not allowed with prefix"),
+        ),
+        (
+            json!({"prefix": true, "agent": "a1", "kinds": []}),
+            "invalid",
+            Some("invalid agent: not allowed with prefix"),
+        ),
+        (
+            json!({"kinds": [], "limit": 0}),
+            "invalid",
+            Some("invalid kinds: must not be empty"),
+        ),
+        (
+            json!({"limit": 0, "max_bytes": 1023}),
+            "invalid",
+            Some("invalid limit: must be between 1 and 1000"),
+        ),
+        (
+            json!({"max_bytes": 1023, "after": 5, "through": 4}),
+            "invalid",
+            Some("invalid max_bytes: must be between 1024 and 262144"),
+        ),
+        (
+            json!({"after": 5, "through": 4, "agent": "a9"}),
+            "invalid",
+            Some("invalid through: must not be below after"),
+        ),
+        (json!({"agent": "a9"}), "not_found", Some("no agent a9")),
+        (
+            json!({"prefix": true}),
+            "not_found",
+            Some("no fork prefix in this session"),
+        ),
+    ] {
+        let response = history(&socket, &token, args.clone()).await;
+        assert_eq!(err_code(&response), code, "{args}: {response}");
+        if let Some(message) = message {
+            assert_eq!(err_message(&response), message, "{args}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn history_reads_ancestors_and_refuses_siblings_and_descendants() {
+    let rig = rig(&[
+        long_turn(),
+        lines(&[
+            emit_tool_started("k1", "make"),
+            emit_tool_finished("k1", "mine"),
+            sleep_line(30_000),
+            EXIT_OK.to_owned(),
+        ]),
+        lines(&[
+            emit_tool_started("k1", "other"),
+            emit_tool_output("k1", "theirs"),
+            emit_tool_finished("k1", "theirs"),
+            sleep_line(30_000),
+            EXIT_OK.to_owned(),
+        ]),
+    ]);
+    let (sid, socket, token) = rig.start(create_spec("orchestrate")).await;
+    let spawn = |prompt: &str| {
+        request(
+            "spawn",
+            &token,
+            json!({"engine": "fake", "model": "fake-1", "prompt": prompt}),
+        )
+    };
+    let response = call(socket.clone(), spawn("first child")).await;
+    assert_eq!(response["data"]["agent"], "a2", "got {response}");
+    wait_until(&rig.store, &sid, |e| finished_with(e, "mine")).await;
+    // The sibling reuses the call id only after a2's call is settled.
+    let response = call(socket.clone(), spawn("second child")).await;
+    assert_eq!(response["data"]["agent"], "a3", "got {response}");
+    wait_until(&rig.store, &sid, |e| finished_with(e, "theirs")).await;
+    let token_a2 = rig.manager.agent_token(&sid, "a2").unwrap();
+    let token_a3 = rig.manager.agent_token(&sid, "a3").unwrap();
+
+    // a2's own log keeps its call and finish; the sibling's output and
+    // finish on the same call id stay out of it.
+    let response = history(&socket, &token_a2, json!({"max_bytes": 262_144})).await;
+    let (own, _) = page(&response);
+    assert_eq!(seqs(&own), expected_log(&rig.store, &sid, "a2"));
+    assert!(own.iter().any(|l| l["data"]["result"] == "mine"));
+    assert!(!response.to_string().contains("theirs"), "got {response}");
+    let response = history(&socket, &token_a2, json!({"kinds": ["tool.output"]})).await;
+    assert!(page(&response).0.is_empty(), "got {response}");
+
+    // Its own agent.started names it and its parent.
+    let response = history(
+        &socket,
+        &token_a2,
+        json!({"kinds": ["agent.started"], "limit": 1}),
+    )
+    .await;
+    let (started, _) = page(&response);
+    assert_eq!(started[0]["data"]["agent_id"], "a2");
+    assert_eq!(started[0]["data"]["parent_id"], "a1");
+
+    // The parent's log reads whole, to the head.
+    let response = history(
+        &socket,
+        &token_a2,
+        json!({"agent": "a1", "max_bytes": 262_144}),
+    )
+    .await;
+    let (parent, _) = page(&response);
+    assert!(response["data"].get("next").is_none());
+    assert_eq!(seqs(&parent), expected_log(&rig.store, &sid, "a1"));
+    assert!(parent.iter().any(|l| {
+        l["type"] == "agent.input"
+            && l["data"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("orchestrate"))
+    }));
+
+    // Siblings and descendants are refused.
+    for (caller, target) in [(&token_a2, "a3"), (&token_a3, "a2"), (&token, "a2")] {
+        let response = history(&socket, caller, json!({"agent": target})).await;
+        assert_eq!(err_code(&response), "denied", "got {response}");
+        assert_eq!(
+            err_message(&response),
+            format!("agent {target} is not you or one of your ancestors")
+        );
+    }
 }

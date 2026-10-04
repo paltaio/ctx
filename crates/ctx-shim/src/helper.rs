@@ -8,6 +8,7 @@
 //! window prints a detach notice with the pollable ids and exits 0. Errors
 //! are one line on stderr with a nonzero exit.
 
+use std::fmt::Write as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -35,6 +36,7 @@ usage: ctx ask <prompt> [--option TEXT]... [--multi] [--allow-other] [--block S]
        ctx result [--file PATH]
        ctx tool <name> [--json JSON]
        ctx wait <id>... [--any | --all] [--timeout S]
+       ctx history [--agent ID] [--after SEQ] [--through SEQ] [--tail] [--kind TYPE]... [--limit N] [--max-bytes N] [--prefix]
        ctx client exec [--timeout S] [--cwd PATH] -- <argv...>
        ctx client read <path>
        ctx client write <path>";
@@ -43,6 +45,7 @@ usage: ctx ask <prompt> [--option TEXT]... [--multi] [--allow-other] [--block S]
 /// and exits 0 only for these, so an unknown op stays a usage error.
 const OPS: &[&str] = &[
     "ask", "form", "notify", "spawn", "send", "agents", "stop", "fetch", "result", "tool", "wait",
+    "history",
 ];
 
 pub(crate) fn run(op: &str, args: &[String]) -> ExitCode {
@@ -76,6 +79,18 @@ pub(crate) fn run(op: &str, args: &[String]) -> ExitCode {
     };
     match classify(response) {
         Outcome::Data(data) => {
+            if call.op == "history"
+                && let Some(data) = &data
+            {
+                let (lines, more) = render_history(&call.args, data);
+                if let Some(lines) = lines {
+                    println!("{lines}");
+                }
+                if let Some(more) = more {
+                    eprintln!("{more}");
+                }
+                return ExitCode::SUCCESS;
+            }
             if call.op == "wait"
                 && let Some(data) = &data
             {
@@ -146,6 +161,7 @@ fn build_call(op: &str, args: &[String], stdin: &mut dyn Read) -> Result<Call, S
         "result" => result_call(args),
         "tool" => tool_call(args, stdin),
         "wait" => wait_call(args),
+        "history" => history_call(args),
         other => Err(format!("unknown command {other:?}")),
     }
 }
@@ -433,6 +449,60 @@ fn wait_call(args: &[String]) -> Result<Call, String> {
     })
 }
 
+/// Builds the history op's args, each field only when its flag was
+/// given; ranges, kinds, and flag combinations are checked host-side.
+fn history_call(args: &[String]) -> Result<Call, String> {
+    let parsed = scan(
+        args,
+        &["--tail", "--prefix"],
+        &[
+            "--agent",
+            "--after",
+            "--through",
+            "--kind",
+            "--limit",
+            "--max-bytes",
+        ],
+    )?;
+    let mut body = json!({});
+    if let Some(agent) = parsed.one("--agent")? {
+        body["agent"] = json!(agent);
+    }
+    for (flag, field) in [
+        ("--after", "after"),
+        ("--through", "through"),
+        ("--limit", "limit"),
+        ("--max-bytes", "max_bytes"),
+    ] {
+        if let Some(value) = parsed.one(flag)? {
+            body[field] = json!(whole_number(flag, value)?);
+        }
+    }
+    if parsed.once("--tail")? {
+        body["tail"] = json!(true);
+    }
+    let kinds = parsed.values("--kind");
+    if !kinds.is_empty() {
+        body["kinds"] = json!(kinds);
+    }
+    if parsed.once("--prefix")? {
+        body["prefix"] = json!(true);
+    }
+    exact(parsed.positionals, [])?;
+    Ok(Call {
+        op: "history",
+        args: body,
+        out: None,
+    })
+}
+
+/// Parses a whole-number flag value.
+fn whole_number(flag: &str, value: &str) -> Result<u64, String> {
+    value
+        .parse()
+        .map_err(|_| format!("{flag} needs a whole number"))
+}
+
 /// A result payload: JSON when the text parses as JSON, raw text
 /// otherwise. One trailing newline is shell-pipe residue, not payload.
 fn payload(content: &str) -> Value {
@@ -460,6 +530,15 @@ impl Parsed {
             .filter(|(name, _)| name == flag)
             .map(|(_, value)| value.as_str())
             .collect()
+    }
+
+    /// Whether the switch was given; repeating it is an error.
+    fn once(&self, flag: &str) -> Result<bool, String> {
+        match self.switches.iter().filter(|s| *s == flag).count() {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(format!("{flag} given twice")),
+        }
     }
 
     /// The flag's single value; repeating a non-repeatable flag is an
@@ -683,6 +762,45 @@ fn render_wait(args: &Value, data: &Value) -> Result<String, String> {
         return Err(error.to_owned());
     }
     Ok(render_result(result))
+}
+
+/// Shapes a history page: its lines for stdout, one per line and
+/// nothing for an empty page, and when more remains the stderr line
+/// naming the next page's command - the call's own flags in usage
+/// order, then `--after` and `--through` from the page's `next`.
+fn render_history(args: &Value, data: &Value) -> (Option<String>, Option<String>) {
+    let lines: Vec<&str> = data["lines"]
+        .as_array()
+        .map(|lines| lines.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let stdout = (!lines.is_empty()).then(|| lines.join("\n"));
+    let next = &data["next"];
+    let (Some(after), Some(through)) = (next["after"].as_u64(), next["through"].as_u64()) else {
+        return (stdout, None);
+    };
+    let mut more = String::from("more: ctx history");
+    if let Some(agent) = args["agent"].as_str() {
+        let _ = write!(more, " --agent {agent}");
+    }
+    if args["tail"].as_bool() == Some(true) {
+        more.push_str(" --tail");
+    }
+    for kind in args["kinds"].as_array().into_iter().flatten() {
+        if let Some(kind) = kind.as_str() {
+            let _ = write!(more, " --kind {kind}");
+        }
+    }
+    if let Some(limit) = args["limit"].as_u64() {
+        let _ = write!(more, " --limit {limit}");
+    }
+    if let Some(max_bytes) = args["max_bytes"].as_u64() {
+        let _ = write!(more, " --max-bytes {max_bytes}");
+    }
+    if args["prefix"].as_bool() == Some(true) {
+        more.push_str(" --prefix");
+    }
+    let _ = write!(more, " --after {after} --through {through}");
+    (stdout, Some(more))
 }
 
 /// Writes a fetched body's bytes to the `--out` path and builds the
@@ -1546,5 +1664,112 @@ mod tests {
             panic!("expected an expiry");
         };
         assert_eq!(id, "q7");
+    }
+
+    fn history_args(argv: &[&str]) -> Result<Call, String> {
+        let argv: Vec<String> = argv.iter().map(ToString::to_string).collect();
+        build("history", &argv)
+    }
+
+    #[test]
+    fn history_sends_only_the_flags_given() {
+        let call = history_args(&[]).unwrap();
+        assert_eq!(call.op, "history");
+        assert_eq!(call.args, json!({}));
+
+        let call = history_args(&[
+            "--agent",
+            "a1",
+            "--after",
+            "12",
+            "--through=40",
+            "--tail",
+            "--kind",
+            "agent.text",
+            "--kind",
+            "tool.output",
+            "--limit",
+            "5",
+            "--max-bytes",
+            "2048",
+        ])
+        .unwrap();
+        assert_eq!(
+            call.args,
+            json!({
+                "agent": "a1",
+                "after": 12,
+                "through": 40,
+                "tail": true,
+                "kinds": ["agent.text", "tool.output"],
+                "limit": 5,
+                "max_bytes": 2048,
+            })
+        );
+
+        let call = history_args(&["--prefix"]).unwrap();
+        assert_eq!(call.args, json!({ "prefix": true }));
+    }
+
+    #[test]
+    fn history_usage_errors_stay_in_the_shim() {
+        for (argv, reason) in [
+            (&["--after", "x"][..], "--after needs a whole number"),
+            (&["--through", "-1"][..], "--through needs a whole number"),
+            (&["--limit", "1.5"][..], "--limit needs a whole number"),
+            (
+                &["--max-bytes", "8k"][..],
+                "--max-bytes needs a whole number",
+            ),
+            (&["--after", "1", "--after", "2"][..], "--after given twice"),
+            (&["--tail", "--tail"][..], "--tail given twice"),
+            (&["--prefix", "--prefix"][..], "--prefix given twice"),
+            (&["a1"][..], "unexpected argument \"a1\""),
+            (&["--since", "3"][..], "unknown flag \"--since\""),
+        ] {
+            assert_eq!(history_args(argv).unwrap_err(), reason, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn a_history_page_prints_its_lines_and_the_next_command_on_stderr() {
+        let call = history_args(&["--kind", "agent.text", "--max-bytes", "1024"]).unwrap();
+        let data = json!({
+            "lines": [
+                "{\"seq\":3,\"type\":\"agent.text\",\"data\":{}}",
+                "{\"seq\":9,\"type\":\"agent.text\",\"data\":{}}",
+            ],
+            "next": { "after": 9, "through": 1450 },
+        });
+        let (stdout, stderr) = render_history(&call.args, &data);
+        assert_eq!(
+            stdout.unwrap(),
+            "{\"seq\":3,\"type\":\"agent.text\",\"data\":{}}\n\
+             {\"seq\":9,\"type\":\"agent.text\",\"data\":{}}"
+        );
+        assert_eq!(
+            stderr.unwrap(),
+            "more: ctx history --kind agent.text --max-bytes 1024 --after 9 --through 1450"
+        );
+
+        let call = history_args(&["--agent", "a1", "--tail", "--prefix", "--limit", "2"]).unwrap();
+        let data = json!({ "lines": ["{}"], "next": { "after": 0, "through": 7 } });
+        let (_, stderr) = render_history(&call.args, &data);
+        assert_eq!(
+            stderr.unwrap(),
+            "more: ctx history --agent a1 --tail --limit 2 --prefix --after 0 --through 7"
+        );
+    }
+
+    #[test]
+    fn an_empty_or_final_history_page_prints_no_continuation() {
+        let call = history_args(&[]).unwrap();
+        assert_eq!(
+            render_history(&call.args, &json!({ "lines": [] })),
+            (None, None)
+        );
+        let (stdout, stderr) = render_history(&call.args, &json!({ "lines": ["{}"] }));
+        assert_eq!(stdout.as_deref(), Some("{}"));
+        assert_eq!(stderr, None);
     }
 }

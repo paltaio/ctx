@@ -183,6 +183,14 @@ impl Store for ForkFailStore {
         self.inner.events_after(sid, after_seq)
     }
 
+    fn scan_events(
+        &self,
+        sid: &str,
+        visit: &mut dyn FnMut(EventFrame) -> bool,
+    ) -> Result<(), StoreError> {
+        self.inner.scan_events(sid, visit)
+    }
+
     fn last_seq(&self, sid: &str) -> Result<u64, StoreError> {
         self.inner.last_seq(sid)
     }

@@ -21,7 +21,9 @@ use ctx::carry::CarryFraming;
 use ctx::config::Config;
 use ctx::engine::{Engine, SteerAdvert, SteerClass};
 use ctx::fork::{FORK_PREFIX_FILE, read_prefix_snapshot};
+use ctx::history::{HistoryScope, PageQuery, read_prefix};
 use ctx::sandbox::SandboxDriver;
+use ctx::session::{SessionError, SpawnSpec};
 use ctx::store::{ForkAnchor, FsStore, Store};
 use ctx::wire::{
     AgentCarry, AgentText, Delivery, Event, EventFrame, ForkMechanism, ForkWorkspace, Log,
@@ -829,4 +831,106 @@ async fn a_stray_snapshot_on_a_non_fork_session_changes_nothing() {
     assert_eq!(carried[0].budget, BETA_WINDOW / 4);
     assert!(!carried[0].fallback);
     assert_carry_follows_turn_started(&events);
+}
+
+#[tokio::test]
+async fn every_agent_of_a_fork_pages_the_snapshot_by_position() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[lines(&[
+            session_line("alpha-p1"),
+            r#"{"emit":{"type":"tool.started","data":{"agent_id":"x","call_id":"c1","tool":"bash","args":{"command":"cargo test"}}}}"#.to_owned(),
+            r#"{"emit":{"type":"tool.output","data":{"call_id":"c1","chunk":"test result: FAILED"}}}"#.to_owned(),
+            r#"{"emit":{"type":"tool.finished","data":{"call_id":"c1","ok":false,"result":{"exit_code":101}}}}"#.to_owned(),
+            text_line("parent groundwork"),
+            final_line("phase one"),
+            EXIT_OK.to_owned(),
+        ])],
+    );
+    let r = rig(&[&alpha], false).await;
+    let parent = completed_parent(&r, "alpha").await;
+    let manager = r.ctx.manager();
+
+    // A session that is not a fork has no prefix.
+    let err = manager
+        .history_scope(&parent, "a1", None, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SessionError::NoForkPrefix), "got {err:?}");
+
+    let fork = r.ctx.fork_session(fork_spec(&parent)).await.unwrap();
+    let sid = fork.session.id().to_owned();
+    let scope = manager.history_scope(&sid, "a1", None, true).await.unwrap();
+    let HistoryScope::Prefix(path) = scope else {
+        panic!("expected the prefix, got {scope:?}");
+    };
+    assert_eq!(
+        path,
+        r.state_dir
+            .join("sessions")
+            .join(&sid)
+            .join(FORK_PREFIX_FILE)
+    );
+
+    // A child spawned in the fork resolves the same snapshot.
+    let child = manager
+        .spawn_agent(
+            &sid,
+            "a1",
+            SpawnSpec {
+                engine: Some("alpha".to_owned()),
+                model: Some("fake-1".to_owned()),
+                effort: None,
+                prompt: "look back".to_owned(),
+                agent: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(child, "a1");
+    assert_eq!(
+        manager
+            .history_scope(&sid, &child, None, true)
+            .await
+            .unwrap(),
+        HistoryScope::Prefix(path.clone())
+    );
+    let snapshot = read_prefix_snapshot(&path).unwrap();
+    let expected: Vec<(u64, String)> = (1..)
+        .zip(&snapshot)
+        .filter(|(_, f)| f.r#type != "tool.output")
+        .map(|(pos, f)| (pos, f.r#type.clone()))
+        .collect();
+    assert!(expected.len() > 2, "got {snapshot:#?}");
+
+    // One line per page, chained through `next`, in snapshot order.
+    let mut query = PageQuery {
+        limit: 1,
+        ..PageQuery::default()
+    };
+    let mut paged = Vec::new();
+    for _ in 0..=snapshot.len() {
+        let page = read_prefix(&path, &query).unwrap();
+        assert_eq!(page.lines.len(), 1);
+        let line: serde_json::Value = serde_json::from_str(&page.lines[0]).unwrap();
+        assert!(line.get("seq").is_none(), "got {line}");
+        paged.push((
+            line["pos"].as_u64().unwrap(),
+            line["type"].as_str().unwrap().to_owned(),
+        ));
+        let Some(next) = page.next else { break };
+        query.after = next.after;
+        query.through = Some(next.through);
+    }
+    assert_eq!(paged, expected);
+
+    // Streamed output, kept beside its call, is read when named.
+    let output = PageQuery {
+        kinds: vec!["tool.output".to_owned()],
+        ..PageQuery::default()
+    };
+    let page = read_prefix(&path, &output).unwrap();
+    assert_eq!(page.lines.len(), 1);
+    assert!(page.lines[0].contains("test result: FAILED"));
 }

@@ -41,6 +41,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use ctx_core::history::{self, HistoryScope, PageQuery};
 use ctx_core::session::{
     AgentJoin, AskSpec, PendingResolution, SessionError, SessionManager, SpawnSpec,
 };
@@ -193,6 +194,9 @@ pub struct HarnessServer {
     /// Settled bridge call ids, each keyed to its session; later frames
     /// naming them read `stale` until the session is purged.
     bridge_settled: Mutex<HashMap<String, String>>,
+    /// One queue per session for `history` reads, so a session runs at
+    /// most one host-side log scan at a time.
+    history_reads: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     next_question: AtomicU64,
     next_approval: AtomicU64,
     next_call: AtomicU64,
@@ -222,6 +226,7 @@ impl HarnessServer {
             bridge_outboxes: Mutex::new(HashMap::new()),
             bridge_calls: Mutex::new(HashMap::new()),
             bridge_settled: Mutex::new(HashMap::new()),
+            history_reads: Mutex::new(HashMap::new()),
             next_question: AtomicU64::new(1),
             next_approval: AtomicU64::new(1),
             next_call: AtomicU64::new(1),
@@ -303,6 +308,7 @@ impl HarnessServer {
         self.approvals().retain(|_, a| a.sid != sid);
         self.tools().retain(|(tool_sid, _), _| tool_sid != sid);
         self.callbacks().retain(|_, c| c.sid != sid);
+        self.history_reads().remove(sid);
         self.purge_session_bridge(sid);
         self.prune_gone_owners();
     }
@@ -805,6 +811,7 @@ impl HarnessServer {
             "notify" => self.op_notify(sid, &agent, request.args).await,
             "send" => self.op_send(sid, &agent, request.args).await,
             "agents" => self.op_agents(sid).await,
+            "history" => self.op_history(sid, &agent, request.args).await,
             "stop" => self.op_stop(sid, &agent, request.args).await,
             "spawn" => self.op_spawn(sid, &agent, request.args).await,
             "wait" => self.op_wait(sid, &agent, request.args).await,
@@ -1058,6 +1065,52 @@ impl HarnessServer {
             }
             Err(e) => session_err(&e),
         }
+    }
+
+    /// Reads one page of the caller's own log, an ancestor's, or the
+    /// fork-prefix snapshot. The session task decides the scope; the
+    /// scan runs on a blocking thread, one per session at a time. No
+    /// helper-op tool events: the engine's own shell call records the
+    /// command and its page.
+    async fn op_history(&self, sid: &str, agent: &str, args: Value) -> Response {
+        let args: HistoryArgs = match parse(args) {
+            Ok(args) => args,
+            Err(response) => return response,
+        };
+        let query = match validate_history(&args) {
+            Ok(query) => query,
+            Err(message) => return Response::err(ErrorCode::Invalid, message),
+        };
+        let scope = match self
+            .manager
+            .history_scope(sid, agent, args.agent.as_deref(), args.prefix)
+            .await
+        {
+            Ok(scope) => scope,
+            Err(e) => return session_err(&e),
+        };
+        let gate = Arc::clone(self.history_reads().entry(sid.to_owned()).or_default());
+        let _turn = gate.lock().await;
+        let store = Arc::clone(&self.store);
+        let sid = sid.to_owned();
+        let read = tokio::task::spawn_blocking(move || match scope {
+            HistoryScope::Agent(agent) => history::read_log(store.as_ref(), &sid, &agent, &query)
+                .map_err(|_| "event log unreadable"),
+            HistoryScope::Prefix(path) => {
+                history::read_prefix(&path, &query).map_err(|_| "fork prefix unreadable")
+            }
+        })
+        .await;
+        let page = match read {
+            Ok(Ok(page)) => page,
+            Ok(Err(message)) => return Response::err(ErrorCode::Internal, message),
+            Err(_) => return Response::err(ErrorCode::Internal, "history read failed"),
+        };
+        let mut data = json!({ "lines": page.lines });
+        if let Some(next) = page.next {
+            data["next"] = json!({ "after": next.after, "through": next.through });
+        }
+        Response::ok(data)
     }
 
     async fn op_stop(self: &Arc<Self>, sid: &str, agent: &str, args: Value) -> Response {
@@ -1717,6 +1770,12 @@ impl HarnessServer {
 
     fn listeners(&self) -> MutexGuard<'_, HashMap<String, Listener>> {
         self.listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn history_reads(&self) -> MutexGuard<'_, HashMap<String, Arc<tokio::sync::Mutex<()>>>> {
+        self.history_reads
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
@@ -2415,6 +2474,81 @@ struct WaitArgs {
     mode: Option<Value>,
     #[serde(default)]
     timeout_s: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HistoryArgs {
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    after: Option<u64>,
+    #[serde(default)]
+    through: Option<u64>,
+    #[serde(default)]
+    tail: bool,
+    #[serde(default)]
+    kinds: Option<Vec<String>>,
+    #[serde(default)]
+    limit: Option<u64>,
+    #[serde(default)]
+    max_bytes: Option<u64>,
+    #[serde(default)]
+    prefix: bool,
+}
+
+/// Checks a history read's args in order, answering the first failure;
+/// scope is the session task's to decide.
+fn validate_history(args: &HistoryArgs) -> Result<PageQuery, String> {
+    if args.prefix && args.agent.is_some() {
+        return Err("invalid agent: not allowed with prefix".to_owned());
+    }
+    let mut query = PageQuery::default();
+    if let Some(kinds) = &args.kinds {
+        if kinds.is_empty() {
+            return Err("invalid kinds: must not be empty".to_owned());
+        }
+        for (i, kind) in kinds.iter().enumerate() {
+            if !history::readable_kind(kind) {
+                return Err(format!("invalid kinds[{i}]: \"{kind}\" is not readable"));
+            }
+            if kinds[..i].contains(kind) {
+                return Err(format!("invalid kinds[{i}]: duplicate \"{kind}\""));
+            }
+        }
+        query.kinds.clone_from(kinds);
+    }
+    if let Some(limit) = args.limit {
+        query.limit = usize::try_from(limit)
+            .ok()
+            .filter(|limit| (1..=history::MAX_LIMIT).contains(limit))
+            .ok_or_else(|| {
+                format!(
+                    "invalid limit: must be between 1 and {}",
+                    history::MAX_LIMIT
+                )
+            })?;
+    }
+    if let Some(max_bytes) = args.max_bytes {
+        query.max_bytes = usize::try_from(max_bytes)
+            .ok()
+            .filter(|bytes| (history::MIN_MAX_BYTES..=history::MAX_MAX_BYTES).contains(bytes))
+            .ok_or_else(|| {
+                format!(
+                    "invalid max_bytes: must be between {} and {}",
+                    history::MIN_MAX_BYTES,
+                    history::MAX_MAX_BYTES
+                )
+            })?;
+    }
+    if let (Some(after), Some(through)) = (args.after, args.through)
+        && through < after
+    {
+        return Err("invalid through: must not be below after".to_owned());
+    }
+    query.after = args.after.unwrap_or(0);
+    query.through = args.through;
+    query.tail = args.tail;
+    Ok(query)
 }
 
 #[derive(Debug, Deserialize)]

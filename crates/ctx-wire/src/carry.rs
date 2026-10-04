@@ -21,10 +21,11 @@
 //! oldest-first, then the tail's tool lines oldest-first, and terminally
 //! the per-message cap halves and re-applies until fit. The first input
 //! and each tail turn's inputs and final text are never dropped, only
-//! trimmed. Budget arithmetic never
-//! fails: under a pathological budget the structural floor (framing plus
-//! each protected message's trimmed remnant) still delivers, flagged as an
-//! overrun.
+//! trimmed. Every tier past the first also renders a line pointing the
+//! agent at the full record through `ctx history`. Budget arithmetic never
+//! fails: under a pathological budget the structural floor (framing, the
+//! history pointer, and each protected message's trimmed remnant) still
+//! delivers, flagged as an overrun.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -246,6 +247,40 @@ fn count(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }
 
+/// The log range a carry renders, as its `agent.carry` event records
+/// it; a carry that elides names it in its history pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CarryRange {
+    /// The exclusive lower bound, a session log seq.
+    pub after: u64,
+    /// The inclusive upper bound, a session log seq.
+    pub through: u64,
+    /// The render opens with the fork-prefix snapshot.
+    pub fork_prefix: bool,
+}
+
+impl CarryRange {
+    /// The line telling the receiving agent where the full record of an
+    /// elided carry is.
+    fn pointer(self) -> String {
+        let Self {
+            after,
+            through,
+            fork_prefix,
+        } = self;
+        let command = if fork_prefix {
+            format!(
+                "ctx history --prefix for the inherited part, then ctx history --after {after} --through {through}"
+            )
+        } else {
+            format!("ctx history --after {after} --through {through}")
+        };
+        format!(
+            "Parts of this transcript were shortened to fit. Read the full record, tool results included, with: {command}"
+        )
+    }
+}
+
 /// A rendered replay and the accounting of what it elided.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Carry {
@@ -261,17 +296,21 @@ pub struct Carry {
 /// for a full replay, or only the events since the target engine last
 /// ran for a bridge; events of other agents and kinds the renderer does
 /// not consume are skipped. `output` selects the command output tails
-/// the render carries. Output is deterministic: identical events,
-/// budget, and policy render byte-identical text.
+/// the render carries. A render that does not fit whole opens, right
+/// after its preamble, with a line pointing at `range` through `ctx
+/// history`; the line belongs to the structural floor and counts
+/// against the budget. Output is deterministic: identical events,
+/// budget, policy, and range render byte-identical text.
 pub fn render(
     events: &[Event],
     agent_id: &str,
     budget: u64,
     framing: CarryFraming,
     output: CarryOutput,
+    range: CarryRange,
 ) -> Carry {
     let msgs = collect(events, agent_id, output);
-    let mut fitter = Fitter::new(msgs, budget, framing, output);
+    let mut fitter = Fitter::new(msgs, budget, framing, output, range);
     let fit = fitter.tier_full()
         || fitter.drop_output_tails()
         || fitter.tier_trim()
@@ -419,9 +458,15 @@ fn salient(tool: &str, args: &Value) -> String {
 /// nudge - so a mid-turn send tags forward past any nudge turn, and
 /// inputs trailing the last consuming `turn.started` form a final turn
 /// of their own. Messages keep log order; only the turn tags
-/// differ. `tool.finished` pairs by call id; an unpaired start keeps its
-/// unknown outcome. Under an output policy other than `none`, each
-/// `bash` line gets the tail its policy and output allow.
+/// differ. `tool.output` and `tool.finished` pair by call id with the
+/// most recent `tool.started` of that id, whichever agent made it, so a
+/// later call reusing an id never rewrites an older line; an unpaired
+/// start keeps its unknown outcome. Under an output policy other than
+/// `none`, each `bash` line gets the tail its policy and output allow.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one pass over the log whose arms share the turn and call state"
+)]
 fn collect(events: &[Event], agent_id: &str, output: CarryOutput) -> Vec<Msg> {
     let mut msgs: Vec<Msg> = Vec::new();
     let mut calls: HashMap<String, usize> = HashMap::new();
@@ -479,6 +524,9 @@ fn collect(events: &[Event], agent_id: &str, output: CarryOutput) -> Vec<Msg> {
                     tail: None,
                     alive: true,
                 });
+            }
+            Event::ToolStarted(e) => {
+                calls.remove(&e.call_id);
             }
             Event::ToolOutput(e) => {
                 if let Some(idx) = calls.get(&e.call_id)
@@ -598,17 +646,20 @@ struct TrimStats {
 
 /// Renders the alive messages, each tool line followed by its tail, under
 /// an optional per-message token cap, wrapped in the framing markers and
-/// preamble.
+/// preamble, with the history pointer, when given, as the first block
+/// after the preamble.
 fn render_text(
     msgs: &[Msg],
     cap_tokens: Option<u64>,
     framing: CarryFraming,
     preamble: &str,
+    pointer: Option<&str>,
 ) -> (String, TrimStats) {
     let cap_bytes = cap_tokens
         .map(|t| usize::try_from(t.saturating_mul(BYTES_PER_TOKEN)).unwrap_or(usize::MAX));
     let mut trims = TrimStats::default();
     let mut blocks = vec![preamble.to_owned()];
+    blocks.extend(pointer.map(str::to_owned));
     for msg in msgs.iter().filter(|m| m.alive) {
         let text = match &msg.tail {
             Some(tail) => format!("{}\n{tail}", msg.body),
@@ -674,6 +725,10 @@ struct Fitter {
     budget: u64,
     framing: CarryFraming,
     preamble: String,
+    /// The history pointer line; it renders from the first tier past
+    /// the full one, since every later tier elides something.
+    pointer: String,
+    show_pointer: bool,
     cap: Option<u64>,
     tail_start: usize,
     first_input: Option<usize>,
@@ -683,7 +738,13 @@ struct Fitter {
 }
 
 impl Fitter {
-    fn new(msgs: Vec<Msg>, budget: u64, framing: CarryFraming, output: CarryOutput) -> Self {
+    fn new(
+        msgs: Vec<Msg>,
+        budget: u64,
+        framing: CarryFraming,
+        output: CarryOutput,
+        range: CarryRange,
+    ) -> Self {
         // Forward-tagged queued inputs make turn tags non-monotonic in
         // log order, so the turn count is the maximum tag, not the last.
         let turn_count = msgs.iter().map(|m| m.turn).max().map_or(0, |t| t + 1);
@@ -693,6 +754,8 @@ impl Fitter {
             budget,
             framing,
             preamble: framing.preamble(output),
+            pointer: range.pointer(),
+            show_pointer: false,
             cap: None,
             tail_start: turn_count.saturating_sub(TAIL_TURNS),
             first_input,
@@ -704,13 +767,22 @@ impl Fitter {
 
     /// Re-renders under the current cap and reports whether it fits.
     fn refit(&mut self) -> bool {
-        let (text, trims) = render_text(&self.msgs, self.cap, self.framing, &self.preamble);
+        let pointer = self.show_pointer.then_some(self.pointer.as_str());
+        let (text, trims) =
+            render_text(&self.msgs, self.cap, self.framing, &self.preamble, pointer);
         self.text = text;
         self.trims = trims;
         tokens(&self.text) <= self.budget
     }
 
+    /// Renders everything, measured without the pointer. When that does
+    /// not fit, the pointer joins the render that every later tier
+    /// measures.
     fn tier_full(&mut self) -> bool {
+        if self.refit() {
+            return true;
+        }
+        self.show_pointer = true;
         self.refit()
     }
 

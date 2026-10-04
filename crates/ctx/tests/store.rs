@@ -742,3 +742,60 @@ fn last_seq_tracks_appends() {
         StoreError::NotFound { .. }
     ));
 }
+
+#[test]
+fn a_scan_streams_frames_in_order_and_stops_when_asked() {
+    let tmp = TempDir::new().unwrap();
+    let store = FsStore::open(tmp.path()).unwrap();
+    store.create_session("s1", &meta()).unwrap();
+    append_n(&store, "s1", 5);
+
+    let mut seen = Vec::new();
+    store
+        .scan_events("s1", &mut |frame| {
+            seen.push(frame.seq);
+            frame.seq < 3
+        })
+        .unwrap();
+    assert_eq!(seen, [1, 2, 3]);
+    assert!(matches!(
+        store.scan_events("missing", &mut |_| true).unwrap_err(),
+        StoreError::NotFound { .. }
+    ));
+}
+
+#[test]
+fn appends_land_during_a_scan_and_stay_out_of_it() {
+    let tmp = TempDir::new().unwrap();
+    let store = FsStore::open(tmp.path()).unwrap();
+    store.create_session("s1", &meta()).unwrap();
+    append_n(&store, "s1", 3);
+
+    // Each visit appends to the same log: were the store lock held for
+    // the scan, the first append would block on it forever.
+    let mut seen = Vec::new();
+    store
+        .scan_events("s1", &mut |frame| {
+            seen.push(frame.seq);
+            store
+                .append_event("s1", &log_event("during the scan"))
+                .unwrap();
+            true
+        })
+        .unwrap();
+    assert_eq!(
+        seen,
+        [1, 2, 3],
+        "the scan ends at the length it started with"
+    );
+    assert_eq!(store.last_seq("s1").unwrap(), 6);
+
+    let mut seen = Vec::new();
+    store
+        .scan_events("s1", &mut |frame| {
+            seen.push(frame.seq);
+            true
+        })
+        .unwrap();
+    assert_eq!(seen, [1, 2, 3, 4, 5, 6]);
+}

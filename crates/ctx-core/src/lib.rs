@@ -3,6 +3,7 @@
 
 pub mod bridge;
 pub mod fork;
+pub mod history;
 pub mod hub;
 pub mod kits;
 pub mod profiles;
