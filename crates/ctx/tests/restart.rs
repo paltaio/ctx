@@ -17,7 +17,7 @@ use std::time::Duration;
 use ctx::harness::HarnessConfig;
 use ctx::session::{AgentJoin, ManagerConfig};
 use ctx::store::Store;
-use ctx::wire::{AgentStatus, Event, RateLimitedAction, SessionState};
+use ctx::wire::{AgentStatus, Event, Policies, RateLimitedAction, SessionState};
 
 #[path = "common/events.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
@@ -283,9 +283,13 @@ async fn a_restart_cancels_a_pending_retry_and_refunds_its_wait() {
     let offset_s = 10_000;
     let config = ManagerConfig {
         rate_limit_unit: Duration::from_millis(2),
-        rate_limit_wait_max_s: 15_000,
         ..ManagerConfig::default()
     };
+    let mut spec = create_spec("press on");
+    spec.policies = Some(Policies {
+        rate_limit_wait_max_s: 15_000,
+        ..Policies::default()
+    });
     let limited = |session: &str| {
         lines(&[
             session_line(session),
@@ -298,11 +302,7 @@ async fn a_restart_cancels_a_pending_retry_and_refunds_its_wait() {
         config,
         HarnessConfig::default(),
     );
-    let sid = rig
-        .manager
-        .create_session(create_spec("press on"))
-        .await
-        .unwrap();
+    let sid = rig.manager.create_session(spec).await.unwrap();
     let waiting = |events: &[Event]| {
         events
             .iter()

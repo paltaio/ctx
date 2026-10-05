@@ -766,10 +766,20 @@ pub struct ContextUsage {
 /// An engine+profile hit a rate limit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RateLimited {
+    /// The agent whose turn hit the limit.
+    #[serde(default)]
+    pub agent_id: String,
     pub engine: String,
     pub profile: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_at: Option<String>,
+    /// When the scheduled retry fires, as RFC 3339 UTC; present exactly
+    /// when `action` is `waiting`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<String>,
+    /// The engine's own description of the limit.
+    #[serde(default)]
+    pub detail: String,
     pub action: RateLimitedAction,
 }
 

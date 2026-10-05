@@ -221,9 +221,6 @@ pub struct ManagerConfig {
     /// The real duration of one policy second in rate-limit waits. Tests
     /// shrink it so waits elapse without real delays.
     pub rate_limit_unit: Duration,
-    /// The most seconds an agent may spend in rate-limit waits under the
-    /// `wait` policy before the turn fails; reset by a completed turn.
-    pub rate_limit_wait_max_s: u64,
     /// How long a turn may keep running after the context-budget
     /// backstop hands its interrupt to the engine's control channel.
     /// The engine-level interrupt is cooperative; when the grace lapses
@@ -258,7 +255,6 @@ impl Default for ManagerConfig {
             stall_timeout: Duration::from_mins(5),
             default_models: HashMap::new(),
             rate_limit_unit: Duration::from_secs(1),
-            rate_limit_wait_max_s: Duration::from_hours(6).as_secs(),
             interrupt_grace: Duration::from_secs(10),
             egress_mode: None,
             egress_extra: Vec::new(),
@@ -2589,6 +2585,15 @@ fn validate_policies(spec: &SessionCreate) -> Result<(), SessionError> {
             detail: format!(
                 "carry_budget must be in (0, 1), got {}",
                 policies.carry_budget
+            ),
+        });
+    }
+    // 31 days covers the longest reset cycle a limit can report.
+    if !(1..=2_678_400).contains(&policies.rate_limit_wait_max_s) {
+        return Err(SessionError::InvalidPolicy {
+            detail: format!(
+                "rate_limit_wait_max_s must be in [1, 2678400], got {}",
+                policies.rate_limit_wait_max_s
             ),
         });
     }

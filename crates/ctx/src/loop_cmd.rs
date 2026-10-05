@@ -318,6 +318,9 @@ fn session_knobs(defaults: &SessionDefaults, over: &LoopSessionConfig) -> (Caps,
     if let Some(v) = over.turn_max_s {
         policies.turn_max_s = v;
     }
+    if let Some(v) = over.rate_limit_wait_max_s {
+        policies.rate_limit_wait_max_s = v;
+    }
     if let Some(v) = over.tool_timeout_s {
         policies.tool_timeout_s = v;
     }
@@ -942,17 +945,22 @@ mod tests {
             block_s: 30,
             ttl_s: None,
         });
+        defaults.policies.rate_limit_wait_max_s = 3600;
         let over = LoopSessionConfig {
             max_turns_per_agent: Some(80),
             question: Some(QuestionPolicy {
                 block_s: 5,
                 ttl_s: None,
             }),
+            rate_limit_wait_max_s: Some(86_400),
             ..LoopSessionConfig::default()
         };
         let (caps, policies) = session_knobs(&defaults, &over);
         assert_eq!(caps.max_depth, 2, "unset overrides keep the default");
         assert_eq!(caps.max_turns_per_agent, Some(80));
+        assert_eq!(policies.rate_limit_wait_max_s, 86_400);
+        let (_, kept) = session_knobs(&defaults, &LoopSessionConfig::default());
+        assert_eq!(kept.rate_limit_wait_max_s, 3600, "unset keeps [defaults]");
         assert_eq!(
             policies.question,
             Some(QuestionPolicy {

@@ -729,6 +729,11 @@ pub struct Policies {
     /// running past it is cut and routed through engine-death handling.
     #[serde(default = "default_turn_max_s")]
     pub turn_max_s: u64,
+    /// The most seconds one agent may spend in rate-limit waits under the
+    /// `wait` action between completed turns; once a wait no longer fits,
+    /// the agent fails.
+    #[serde(default = "default_rate_limit_wait_max_s")]
+    pub rate_limit_wait_max_s: u64,
     /// How long a callback tool call may run before it fails, counted from
     /// invocation.
     #[serde(default = "default_tool_timeout_s")]
@@ -754,6 +759,7 @@ impl Default for Policies {
             carry_budget: default_carry_budget(),
             carry_output: None,
             turn_max_s: default_turn_max_s(),
+            rate_limit_wait_max_s: default_rate_limit_wait_max_s(),
             tool_timeout_s: default_tool_timeout_s(),
             callback_grace_s: default_callback_grace_s(),
             bridge: None,
@@ -787,6 +793,10 @@ fn default_carry_budget() -> f64 {
 
 fn default_turn_max_s() -> u64 {
     3600
+}
+
+fn default_rate_limit_wait_max_s() -> u64 {
+    691_200
 }
 
 fn default_tool_timeout_s() -> u64 {

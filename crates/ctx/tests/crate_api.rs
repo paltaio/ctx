@@ -619,6 +619,65 @@ async fn a_reserved_tool_name_fails_crate_registration() {
     );
 }
 
+/// A core whose `[defaults]` set the rate-limit wait budget and whose
+/// fake turns hit a rate limit resetting in an hour.
+async fn wait_budget_ctx(dir: &Path, driver: &Arc<FakeDriver>, budget_s: u64) -> Ctx {
+    let reset = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let limit =
+        format!(r#"{{"rate_limit":{{"reset_unix":{reset},"detail":"weekly limit reached"}}}}"#);
+    let script = format!("{limit}\n{}\n", r#"{"exit":"failed"}"#);
+    let mut config = config(dir);
+    config.defaults.policies.rate_limit_wait_max_s = budget_s;
+    Ctx::builder()
+        .config(config)
+        .engine(Arc::new(FakeEngine::new(script)))
+        .driver(Arc::clone(driver) as Arc<dyn SandboxDriver>)
+        .build()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_defaults_wait_budget_bounds_a_session_created_without_policies() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    let ctx = wait_budget_ctx(dir.path(), &driver, 5).await;
+    let sess = ctx.create_session(spec("wait it out")).await.unwrap();
+    let mut events = sess.events();
+    let message = wait_event(&mut events, |e| match e {
+        Event::AgentFinished(f) => Some(f.message),
+        _ => None,
+    })
+    .await;
+    assert!(
+        message
+            .as_deref()
+            .is_some_and(|m| m.contains("wait budget of 5s exhausted")),
+        "got {message:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_out_of_range_defaults_wait_budget_fails_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    let ctx = wait_budget_ctx(dir.path(), &driver, 0).await;
+    let created = ctx.create_session(spec("wait it out")).await;
+    assert!(
+        matches!(
+            &created,
+            Err(CtxError::Session(SessionError::InvalidPolicy { detail }))
+                if detail.starts_with("rate_limit_wait_max_s")
+        ),
+        "got {:?}",
+        created.err()
+    );
+}
+
 #[tokio::test]
 async fn an_empty_prompt_fails_crate_creation_before_anything_is_created() {
     let dir = tempfile::tempdir().unwrap();

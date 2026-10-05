@@ -423,6 +423,7 @@ pub struct LoopSessionConfig {
     pub context_budget: Option<ctx_wire::wire::ContextBudgetPolicy>,
     pub carry_budget: Option<f64>,
     pub turn_max_s: Option<u64>,
+    pub rate_limit_wait_max_s: Option<u64>,
     pub tool_timeout_s: Option<u64>,
     pub callback_grace_s: Option<u64>,
 }
@@ -476,6 +477,7 @@ mod tests {
             context_budget = { ceiling = 0.4 }
             carry_budget = 0.2
             carry_output = "all-tail"
+            rate_limit_wait_max_s = 86400
 
             [egress]
             extra_allow = ["example.com"]
@@ -518,6 +520,7 @@ mod tests {
             "a partial map keeps the defaults for unset fields"
         );
         assert!((config.defaults.policies.carry_budget - 0.2).abs() < 1e-9);
+        assert_eq!(config.defaults.policies.rate_limit_wait_max_s, 86_400);
         assert_eq!(
             config.defaults.policies.carry_output,
             Some(ctx_wire::carry::CarryOutput::AllTail)
@@ -703,6 +706,7 @@ mod tests {
             [loop.session]
             max_turns_per_agent = 80
             question = { block_s = 60 }
+            rate_limit_wait_max_s = 86400
             "#,
         )
         .unwrap();
@@ -715,6 +719,7 @@ mod tests {
         assert_eq!(lp.question_max_s, Some(900));
         assert_eq!(lp.session.max_turns_per_agent, Some(80));
         assert_eq!(lp.session.question.as_ref().unwrap().block_s, 60);
+        assert_eq!(lp.session.rate_limit_wait_max_s, Some(86_400));
         assert_eq!(lp.session.max_depth, None);
 
         // Absent: the wait never times out.
@@ -796,6 +801,7 @@ mod tests {
         assert_eq!(config.sandbox.helpers_dir, None);
         assert_eq!(config.defaults.caps.max_depth, 3);
         assert_eq!(config.defaults.policies.tool_timeout_s, 120);
+        assert_eq!(config.defaults.policies.rate_limit_wait_max_s, 691_200);
         assert!((config.defaults.policies.carry_budget - 0.25).abs() < 1e-9);
         assert_eq!(
             config.defaults.policies.carry_output, None,

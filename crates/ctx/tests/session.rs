@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use ctx::engine::fake::SCRIPT_ENV;
 use ctx::engine::grok::GrokEngine;
 use ctx::engine::opencode::OpencodeEngine;
-use ctx::engine::{Engine, ExecSpec};
+use ctx::engine::{Engine, ExecSpec, rfc3339_utc};
 use ctx::harness::{AnswerError, HarnessConfig};
 use ctx::sandbox::{
     ExecChunk, ExecHandle, ExecStream, SandboxDriver, SandboxError, SandboxId, SandboxInfo,
@@ -27,7 +27,7 @@ use ctx::session::{
 use ctx::store::{AgentMeta, FsStore, SessionMeta, Store};
 use ctx::wire::{
     AgentStatus, Caps, EgressSpec, EngineDeathPolicy, ErrorCode, Event, Policies, QuestionPolicy,
-    RateLimitAction, RateLimitPolicy, RateLimitedAction, SessionState,
+    RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction, SessionState,
 };
 use serde_json::json;
 
@@ -96,6 +96,17 @@ fn rate_policy(action: RateLimitAction) -> Option<Policies> {
     })
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "builds the Option-typed policies field"
+)]
+fn wait_budget_policy(rate_limit_wait_max_s: u64) -> Option<Policies> {
+    Some(Policies {
+        rate_limit_wait_max_s,
+        ..Policies::default()
+    })
+}
+
 /// A manager whose rate-limit waits elapse in milliseconds.
 fn fast_rate_config() -> ManagerConfig {
     ManagerConfig {
@@ -106,16 +117,11 @@ fn fast_rate_config() -> ManagerConfig {
 
 const EXIT_INTERRUPTED: &str = r#"{"exit":"interrupted"}"#;
 
-fn rate_limited(events: &[Event]) -> Vec<(RateLimitedAction, Option<String>, String, String)> {
+fn limits(events: &[Event]) -> Vec<&RateLimited> {
     events
         .iter()
         .filter_map(|e| match e {
-            Event::RateLimited(r) => Some((
-                r.action,
-                r.reset_at.clone(),
-                r.engine.clone(),
-                r.profile.clone(),
-            )),
+            Event::RateLimited(r) => Some(r),
             _ => None,
         })
         .collect()
@@ -2685,12 +2691,12 @@ async fn a_rate_limited_turn_waits_until_the_reset_and_retries() {
         .unwrap();
 
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
-    let limited = rate_limited(&events);
+    let limited = limits(&events);
     assert_eq!(limited.len(), 1);
-    let (action, reset_at, engine, profile) = &limited[0];
-    assert_eq!(*action, RateLimitedAction::Waiting);
-    assert_eq!(engine, "fake");
-    assert_eq!(profile, "default");
+    let reset_at = &limited[0].reset_at;
+    assert_eq!(limited[0].action, RateLimitedAction::Waiting);
+    assert_eq!(limited[0].engine, "fake");
+    assert_eq!(limited[0].profile, "default");
     assert!(
         reset_at.as_deref().is_some_and(|r| r.ends_with('Z')),
         "the parseable reset surfaces as RFC 3339: {reset_at:?}"
@@ -2708,25 +2714,22 @@ async fn a_rate_limited_turn_waits_until_the_reset_and_retries() {
 #[tokio::test]
 async fn an_exhausted_rate_limit_wait_budget_fails_the_session() {
     let mut spec = create_spec("wait forever");
-    spec.policies = rate_policy(RateLimitAction::Wait);
-    let config = ManagerConfig {
-        rate_limit_wait_max_s: 5,
-        ..fast_rate_config()
-    };
+    spec.policies = wait_budget_policy(5);
     let rig = rig_with(
         &[lines(&[
             session_line("es-wall"),
             rate_limit_line(Some(unix_now() + 3600), "weekly limit reached"),
             EXIT_FAILED.to_owned(),
         ])],
-        config,
+        fast_rate_config(),
     );
     let sid = rig.manager.create_session(spec).await.unwrap();
 
     let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
-    let limited = rate_limited(&events);
+    let limited = limits(&events);
     assert_eq!(limited.len(), 1);
-    assert_eq!(limited[0].0, RateLimitedAction::Failing);
+    assert_eq!(limited[0].action, RateLimitedAction::Failing);
+    assert_eq!(limited[0].retry_at, None, "no retry is scheduled");
     assert_eq!(rig.engine.specs().len(), 1, "no retry past the budget");
     let fins = finishes(&events);
     assert_eq!(fins[0].1, AgentStatus::Failed);
@@ -2747,6 +2750,183 @@ async fn an_exhausted_rate_limit_wait_budget_fails_the_session() {
 }
 
 #[tokio::test]
+async fn a_reset_days_away_waits_under_the_default_budget() {
+    // Real policy seconds: the retry is due at the reported reset, so
+    // retry_at and reset_at name the same instant.
+    let reset = unix_now() + 3 * 86_400;
+    let rig = rig(&[lines(&[
+        session_line("es-week"),
+        rate_limit_line(Some(reset), "seven-day limit reached"),
+        EXIT_FAILED.to_owned(),
+    ])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("press on"))
+        .await
+        .unwrap();
+
+    let events = wait_until(&rig.store, &sid, |e| !limits(e).is_empty()).await;
+    let limited = limits(&events);
+    assert_eq!(limited[0].action, RateLimitedAction::Waiting);
+    assert_eq!(limited[0].agent_id, "a1");
+    assert_eq!(limited[0].detail, "seven-day limit reached");
+    assert!(limited[0].reset_at.is_some());
+    assert_eq!(limited[0].retry_at, limited[0].reset_at);
+
+    rig.manager.interrupt(&sid, None).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
+    assert_eq!(rig.engine.specs().len(), 1);
+}
+
+/// Whether `retry_at` is `wait_s` seconds after some second in
+/// `from..=to`, the window in which the session scheduled the wait.
+fn retry_after(retry_at: Option<&str>, from: i64, to: i64, wait_s: i64) -> bool {
+    (from..=to).any(|t| retry_at == Some(rfc3339_utc(t + wait_s).as_str()))
+}
+
+#[tokio::test]
+async fn a_reset_already_past_backs_off_instead() {
+    let rig = rig(&[lines(&[
+        session_line("es-past"),
+        rate_limit_line(Some(unix_now() - 60), "limit reached"),
+        EXIT_FAILED.to_owned(),
+    ])]);
+    let from = unix_now();
+    let sid = rig
+        .manager
+        .create_session(create_spec("press on"))
+        .await
+        .unwrap();
+
+    let events = wait_until(&rig.store, &sid, |e| !limits(e).is_empty()).await;
+    let to = unix_now();
+    let limited = limits(&events);
+    assert_eq!(limited[0].action, RateLimitedAction::Waiting);
+    assert!(limited[0].reset_at.is_some());
+    assert_ne!(limited[0].retry_at, limited[0].reset_at);
+    assert!(
+        retry_after(limited[0].retry_at.as_deref(), from, to, 60),
+        "the first backoff step is 60 s: {limited:?}"
+    );
+
+    rig.manager.interrupt(&sid, None).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
+}
+
+#[tokio::test]
+async fn a_backoff_step_past_the_budget_waits_only_what_is_left() {
+    // Real policy seconds: the 60 s first step is cut to the 30 s budget,
+    // and the retry is due when the budget runs out.
+    let mut spec = create_spec("poll");
+    spec.policies = wait_budget_policy(30);
+    let rig = rig(&[no_reset_limit()]);
+    let from = unix_now();
+    let sid = rig.manager.create_session(spec).await.unwrap();
+
+    let events = wait_until(&rig.store, &sid, |e| !limits(e).is_empty()).await;
+    let to = unix_now();
+    let limited = limits(&events);
+    assert_eq!(limited[0].action, RateLimitedAction::Waiting);
+    assert!(
+        retry_after(limited[0].retry_at.as_deref(), from, to, 30),
+        "the wait lasts the 30 s left: {limited:?}"
+    );
+
+    rig.manager.interrupt(&sid, None).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
+}
+
+/// A turn that hits a rate limit with no reset.
+fn no_reset_limit() -> String {
+    lines(&[
+        session_line("es-poll"),
+        rate_limit_line(None, "usage limit reached"),
+        EXIT_FAILED.to_owned(),
+    ])
+}
+
+#[tokio::test]
+async fn no_reset_waits_back_off_and_the_last_step_is_clamped_to_the_budget() {
+    // Steps 60, 120, 240, 480, 960, 1920, then 3600 each: a budget of
+    // 11080 takes the six doubling steps (3780), two full hours (10980),
+    // and a last step cut to the 100 s left. The tenth limit finds
+    // nothing left and fails.
+    let mut spec = create_spec("poll");
+    spec.policies = wait_budget_policy(11_080);
+    let config = ManagerConfig {
+        rate_limit_unit: Duration::from_micros(100),
+        ..ManagerConfig::default()
+    };
+    let scripts: Vec<String> = std::iter::repeat_n(no_reset_limit(), 10).collect();
+    let rig = rig_with(&scripts, config);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
+    let limited = limits(&events);
+    let actions: Vec<_> = limited.iter().map(|r| r.action).collect();
+    let mut expected = vec![RateLimitedAction::Waiting; 9];
+    expected.push(RateLimitedAction::Failing);
+    assert_eq!(actions, expected);
+    assert!(
+        limited[..9]
+            .iter()
+            .all(|r| r.reset_at.is_none() && r.retry_at.is_some()),
+        "every wait names its retry instant: {limited:?}"
+    );
+    assert_eq!(limited[9].retry_at, None);
+    assert_eq!(rig.engine.specs().len(), 10);
+    let fins = finishes(&events);
+    assert!(
+        fins[0]
+            .2
+            .as_deref()
+            .is_some_and(|m| m.contains("wait budget of 11080s exhausted")),
+        "got {fins:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_completed_turn_resets_the_backoff_step() {
+    // A budget of 180 holds the 60 and 120 steps. After the completed
+    // turn the steps restart at 60, so two more waits fit; a step left
+    // at 240 would take the whole budget in one wait.
+    let mut spec = create_spec("poll");
+    spec.policies = wait_budget_policy(180);
+    let rig = rig_with(
+        &[
+            no_reset_limit(),
+            no_reset_limit(),
+            lines(&[final_line("through"), EXIT_OK.to_owned()]),
+            no_reset_limit(),
+            no_reset_limit(),
+            no_reset_limit(),
+        ],
+        fast_rate_config(),
+    );
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(limits(&events).len(), 2);
+
+    rig.manager
+        .send(&sid, None, "again", None, None, None, true, false)
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
+    let actions: Vec<_> = limits(&events).iter().map(|r| r.action).collect();
+    assert_eq!(
+        actions,
+        vec![
+            RateLimitedAction::Waiting,
+            RateLimitedAction::Waiting,
+            RateLimitedAction::Waiting,
+            RateLimitedAction::Waiting,
+            RateLimitedAction::Failing,
+        ]
+    );
+    assert_eq!(rig.engine.specs().len(), 6);
+}
+
+#[tokio::test]
 async fn the_fail_policy_fails_a_rate_limited_turn_immediately() {
     let mut spec = create_spec("no patience");
     spec.policies = rate_policy(RateLimitAction::Fail);
@@ -2760,10 +2940,10 @@ async fn the_fail_policy_fails_a_rate_limited_turn_immediately() {
     let sid = rig.manager.create_session(spec).await.unwrap();
 
     let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
-    let limited = rate_limited(&events);
+    let limited = limits(&events);
     assert_eq!(limited.len(), 1);
-    assert_eq!(limited[0].0, RateLimitedAction::Failing);
-    assert_eq!(limited[0].1, None, "no reset was reported");
+    assert_eq!(limited[0].action, RateLimitedAction::Failing);
+    assert_eq!(limited[0].reset_at, None, "no reset was reported");
     assert_eq!(rig.engine.specs().len(), 1, "no retry under fail");
     assert_eq!(
         finishes(&events),
@@ -2793,9 +2973,9 @@ async fn the_failover_policy_switches_profile_and_resumes_the_turn() {
     let sid = rig.manager.create_session(spec).await.unwrap();
 
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
-    let limited = rate_limited(&events);
+    let limited = limits(&events);
     assert_eq!(limited.len(), 1);
-    assert_eq!(limited[0].0, RateLimitedAction::Failover);
+    assert_eq!(limited[0].action, RateLimitedAction::Failover);
 
     // The switch is recorded on the timeline and the fallback profile is
     // now the engine's mount.
@@ -2853,7 +3033,7 @@ async fn interrupt_cancels_a_pending_rate_limit_retry() {
         .create_session(create_spec("press on"))
         .await
         .unwrap();
-    wait_until(&rig.store, &sid, |e| !rate_limited(e).is_empty()).await;
+    wait_until(&rig.store, &sid, |e| !limits(e).is_empty()).await;
 
     rig.manager.interrupt(&sid, None).await.unwrap();
 
@@ -2906,7 +3086,7 @@ async fn a_named_interrupt_cancels_that_agents_pending_retry() {
         .create_session(create_spec("press on"))
         .await
         .unwrap();
-    wait_until(&rig.store, &sid, |e| !rate_limited(e).is_empty()).await;
+    wait_until(&rig.store, &sid, |e| !limits(e).is_empty()).await;
 
     rig.manager.interrupt(&sid, Some("a1")).await.unwrap();
 
@@ -2965,7 +3145,7 @@ async fn an_interrupt_racing_a_rate_limited_turn_leaves_no_retry() {
     let events = wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
     assert_eq!(interrupts(&events), vec!["a1"]);
     assert!(
-        rate_limited(&events).is_empty(),
+        limits(&events).is_empty(),
         "the interrupt wins over the rate-limit signal: no action is taken"
     );
     assert!(

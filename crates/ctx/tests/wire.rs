@@ -166,6 +166,7 @@ fn full_session_create() -> Request {
             carry_budget: 0.3,
             carry_output: Some(CarryOutput::AllTail),
             turn_max_s: 1800,
+            rate_limit_wait_max_s: 86_400,
             tool_timeout_s: 90,
             callback_grace_s: 30,
             bridge: None,
@@ -238,6 +239,7 @@ fn session_create_frame_shape() {
                     "carry_budget":0.3,
                     "carry_output":"all-tail",
                     "turn_max_s":1800,
+                    "rate_limit_wait_max_s":86400,
                     "tool_timeout_s":90,
                     "callback_grace_s":30
                 },
@@ -475,6 +477,59 @@ fn approval_deny_after_s_is_optional_and_omitted_when_absent() {
         serde_json::from_value::<ApprovalPolicy>(value).unwrap(),
         present
     );
+}
+
+#[test]
+fn rate_limit_wait_max_s_defaults_and_always_serializes() {
+    let absent: Policies = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(absent.rate_limit_wait_max_s, 691_200);
+    assert_eq!(Policies::default().rate_limit_wait_max_s, 691_200);
+    assert_eq!(
+        serde_json::to_value(&absent).unwrap()["rate_limit_wait_max_s"],
+        json!(691_200)
+    );
+}
+
+#[test]
+fn a_rate_limited_event_without_agent_retry_or_detail_decodes() {
+    let event = Event::decode(
+        "rate.limited",
+        &json!({"engine": "claude", "profile": "default", "action": "failing"}),
+    )
+    .unwrap();
+    let Event::RateLimited(limited) = event else {
+        panic!("expected rate.limited");
+    };
+    assert_eq!(limited.agent_id, "");
+    assert_eq!(limited.retry_at, None);
+    assert_eq!(limited.detail, "");
+    assert_eq!(limited.action, RateLimitedAction::Failing);
+}
+
+#[test]
+fn rate_limited_event_shape_and_round_trip() {
+    let waiting = Event::RateLimited(RateLimited {
+        agent_id: "a1".into(),
+        engine: "codex".into(),
+        profile: "default".into(),
+        reset_at: None,
+        retry_at: Some("2026-10-05T12:01:00Z".into()),
+        detail: "usage limit reached".into(),
+        action: RateLimitedAction::Waiting,
+    });
+    assert_eq!(
+        waiting.to_data().unwrap(),
+        json!({
+            "agent_id": "a1",
+            "engine": "codex",
+            "profile": "default",
+            "retry_at": "2026-10-05T12:01:00Z",
+            "detail": "usage limit reached",
+            "action": "waiting"
+        })
+    );
+    let data = waiting.to_data().unwrap();
+    assert_eq!(Event::decode("rate.limited", &data).unwrap(), waiting);
 }
 
 #[test]
@@ -744,12 +799,6 @@ fn event_payload_round_trips() {
                 tool_uses: 0,
                 duration_ms: 1409,
             }),
-        }),
-        Event::RateLimited(RateLimited {
-            engine: "claude".into(),
-            profile: "default".into(),
-            reset_at: None,
-            action: RateLimitedAction::Failover,
         }),
         Event::TurnInterrupted(TurnInterrupted {
             agent_id: "a1".into(),

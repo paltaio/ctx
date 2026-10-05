@@ -994,6 +994,34 @@ async fn an_out_of_range_carry_budget_is_rejected_at_create() {
 }
 
 #[tokio::test]
+async fn an_out_of_range_rate_limit_wait_max_is_rejected_at_create() {
+    for value in [0, 2_678_401, u64::MAX] {
+        let rig = rig(&[]);
+        let mut spec = create_spec("bad wait budget");
+        spec.policies = policies(|p| p.rate_limit_wait_max_s = value);
+        let err = rig.manager.create_session(spec).await.unwrap_err();
+        assert!(
+            matches!(&err, SessionError::InvalidPolicy { detail }
+                if detail.starts_with("rate_limit_wait_max_s must be in [1, 2678400]")),
+            "{value} should be refused, got {err:?}"
+        );
+        assert_eq!(err.wire_code(), ErrorCode::Invalid);
+    }
+}
+
+#[tokio::test]
+async fn the_rate_limit_wait_max_bounds_land_in_the_session_policies() {
+    for value in [1, 2_678_400] {
+        let rig = rig(&[long_turn()]);
+        let mut spec = create_spec("wait budget");
+        spec.policies = policies(|p| p.rate_limit_wait_max_s = value);
+        let sid = rig.manager.create_session(spec).await.unwrap();
+        let stored = rig.manager.session_policies(&sid).await.unwrap();
+        assert_eq!(stored.rate_limit_wait_max_s, value);
+    }
+}
+
+#[tokio::test]
 async fn an_in_range_carry_budget_lands_in_the_session_policies() {
     let rig = rig(&[long_turn()]);
     let mut spec = create_spec("carry budget");

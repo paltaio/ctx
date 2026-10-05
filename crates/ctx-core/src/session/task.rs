@@ -32,7 +32,7 @@ use crate::store::{
 use ctx_engine::{
     Compaction, Engine, ExecSpec, NativeEnd, NativeOp, NativeQuestion, ProfileAuth,
     RateLimitSignal, SessionFile, SteerAdvert, SteerClass, TurnCarry, TurnEnd, TurnOutcome,
-    TurnParser, TurnSpec, rfc3339_utc,
+    TurnParser, TurnSpec, now_unix_ms, rfc3339_utc,
 };
 use ctx_sandbox::{ExecStream, hostwrite};
 use ctx_wire::carry::{self, CarryFraming, CarryOutput, CarryRange};
@@ -84,20 +84,11 @@ const EXIT_GRACE: Duration = Duration::from_secs(5);
 /// How often a turn's open transcript tails are polled for new lines.
 const TRANSCRIPT_POLL: Duration = Duration::from_millis(250);
 
-/// The rate-limit retry delay, in policy seconds, when the engine
-/// reported no parseable reset time.
-const RATE_RETRY_FALLBACK_S: u64 = 60;
-
-/// Policy seconds until a rate limit's reset instant, or the fallback
-/// delay when none was reported or it is already past.
-fn wait_seconds(reset_unix: Option<i64>) -> u64 {
-    let Some(reset) = reset_unix else {
-        return RATE_RETRY_FALLBACK_S;
-    };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-    u64::try_from(reset - now).map_or(RATE_RETRY_FALLBACK_S, |s| s.max(1))
+/// The length, in policy seconds, of rate-limit wait number `n`
+/// (0-based) with no usable reset since the agent's last completed turn:
+/// 60 s doubling per wait, capped at an hour.
+fn backoff_wait_s(n: u32) -> u64 {
+    (60_u64 << n.min(6)).min(3600)
 }
 
 /// The one turn a schema-bound root agent gets when it ends its final
@@ -590,9 +581,12 @@ struct Agent {
     spent_usd: f64,
     /// Consecutive engine deaths; reset by a completed turn.
     deaths: u32,
-    /// Seconds spent in rate-limit waits, counted against the manager's
-    /// wait budget; reset by a completed turn.
+    /// Seconds spent in rate-limit waits, counted against the session's
+    /// `rate_limit_wait_max_s`; reset by a completed turn.
     rate_waited_s: u64,
+    /// Rate-limit waits with no usable reset, each one step of the
+    /// backoff schedule; reset by a completed turn.
+    rate_backoff: u32,
     /// A scheduled rate-limit retry, when one is pending.
     retry: Option<PendingRetry>,
     /// Whether the agent's latest turn resumed a stored engine session,
@@ -806,7 +800,9 @@ struct PendingRetry {
     /// The policy seconds charged to `rate_waited_s` when the retry was
     /// scheduled; an operator interrupt refunds them, since the wait was
     /// cut short.
-    wait_s: u64,
+    charged_s: u64,
+    /// When the retry fires, as wall-clock unix milliseconds.
+    due_ms: i64,
 }
 
 /// One agent's armed context-budget ladder, scaled to its model window.
@@ -2138,6 +2134,7 @@ impl SessionTask {
             spent_usd: 0.0,
             deaths: 0,
             rate_waited_s: 0,
+            rate_backoff: 0,
             retry: None,
             turn_resumed: false,
             last_raw: None,
@@ -2267,6 +2264,7 @@ impl SessionTask {
                     spent_usd: stored.spent_usd,
                     deaths: 0,
                     rate_waited_s: 0,
+                    rate_backoff: 0,
                     retry: None,
                     turn_resumed: false,
                     last_raw: None,
@@ -3085,7 +3083,7 @@ impl SessionTask {
                 agent.settings_ready = false;
                 if let Some(retry) = agent.retry.take() {
                     retry.token.cancel();
-                    agent.rate_waited_s = agent.rate_waited_s.saturating_sub(retry.wait_s);
+                    agent.rate_waited_s = agent.rate_waited_s.saturating_sub(retry.charged_s);
                     escaped = true;
                 }
             }
@@ -3116,7 +3114,7 @@ impl SessionTask {
             self.expire_waits_for_switch(id).await;
         }
         if escaped_retry {
-            self.schedule_retry(id, 0);
+            self.schedule_retry(id, 0, now_unix_ms());
         }
         self.sync_meta().await;
     }
@@ -3247,6 +3245,7 @@ impl SessionTask {
             spent_usd: 0.0,
             deaths: 0,
             rate_waited_s: 0,
+            rate_backoff: 0,
             retry: None,
             turn_resumed: false,
             last_raw: None,
@@ -3463,6 +3462,7 @@ impl SessionTask {
                 spent_usd: 0.0,
                 deaths: 0,
                 rate_waited_s: 0,
+                rate_backoff: 0,
                 retry: None,
                 turn_resumed: false,
                 last_raw: None,
@@ -3636,7 +3636,7 @@ impl SessionTask {
         };
         let retried = if let Some(retry) = agent.retry.take() {
             retry.token.cancel();
-            agent.rate_waited_s = agent.rate_waited_s.saturating_sub(retry.wait_s);
+            agent.rate_waited_s = agent.rate_waited_s.saturating_sub(retry.charged_s);
             true
         } else {
             false
@@ -5596,6 +5596,7 @@ impl SessionTask {
                         if let Some(agent) = self.agents.get_mut(id) {
                             agent.deaths = 0;
                             agent.rate_waited_s = 0;
+                            agent.rate_backoff = 0;
                         }
                         self.on_turn_completed(id).await;
                     }
@@ -6031,11 +6032,13 @@ impl SessionTask {
     }
 
     /// Applies the session's rate-limit policy to a turn that died while
-    /// rate limited. `wait` retries at the reported reset, bounded by the
-    /// manager's wait budget; `fail` fails the turn immediately;
-    /// `failover` records the fallback profile as a pending switch and
-    /// resumes the agent, so the next turn recreates the sandbox under
-    /// the fallback credential mount on the same engine session.
+    /// rate limited. `wait` retries at the reported reset, or after a
+    /// backoff step when no usable reset was reported, bounded by the
+    /// session's `rate_limit_wait_max_s`; `fail` fails the turn
+    /// immediately; `failover` records the fallback profile as a pending
+    /// switch and resumes the agent, so the next turn recreates the
+    /// sandbox under the fallback credential mount on the same engine
+    /// session.
     async fn on_rate_limited(&mut self, id: &str, signal: RateLimitSignal) {
         let Some(agent) = self.agents.get(id) else {
             return;
@@ -6049,22 +6052,25 @@ impl SessionTask {
             .cloned()
             .unwrap_or_default();
         let reset_at = signal.reset_unix.map(rfc3339_utc);
-        let limited = |action| {
+        let limited = |action, retry_at| {
             Event::RateLimited(RateLimited {
+                agent_id: id.to_owned(),
                 engine: engine.clone(),
                 profile: profile.clone(),
                 reset_at: reset_at.clone(),
+                retry_at,
+                detail: signal.detail.clone(),
                 action,
             })
         };
         match self.rate_limit_action(&engine) {
             RateLimitAction::Fail => {
-                self.emit(limited(RateLimitedAction::Failing)).await;
+                self.emit(limited(RateLimitedAction::Failing, None)).await;
                 let detail = format!("rate limited: {}", signal.detail);
                 self.fail_agent(id, &detail.clone(), detail).await;
             }
             RateLimitAction::Failover(fallback) => {
-                self.emit(limited(RateLimitedAction::Failover)).await;
+                self.emit(limited(RateLimitedAction::Failover, None)).await;
                 // Recreate the sandbox under the fallback credential
                 // mount at the turn boundary, then resume the same engine
                 // session in place with a continuation nudge.
@@ -6087,24 +6093,49 @@ impl SessionTask {
                     && let Some(old) = agent.retry.take()
                 {
                     old.token.cancel();
-                    agent.rate_waited_s = agent.rate_waited_s.saturating_sub(old.wait_s);
+                    agent.rate_waited_s = agent.rate_waited_s.saturating_sub(old.charged_s);
                 }
-                let wait_s = wait_seconds(signal.reset_unix);
-                let waited = self.agents.get(id).map_or(0, |a| a.rate_waited_s);
-                let budget = self.manager.rate_limit_wait_max_s;
-                if waited.saturating_add(wait_s) > budget {
-                    self.emit(limited(RateLimitedAction::Failing)).await;
+                let budget = self.rate_limit_wait_max_s();
+                let now_ms = now_unix_ms();
+                let now_secs = now_ms.div_euclid(1000);
+                let Some(agent) = self.agents.get_mut(id) else {
+                    return;
+                };
+                let remaining = budget.saturating_sub(agent.rate_waited_s);
+                // The wait in policy seconds, also its charge. A backoff
+                // step is cut to the remaining budget, so polling can use
+                // all of it.
+                let plan = match signal.reset_unix.filter(|&reset| reset > now_secs) {
+                    Some(reset) => {
+                        let until_reset = u64::try_from(reset - now_secs).unwrap_or(u64::MAX);
+                        (until_reset <= remaining).then_some(until_reset)
+                    }
+                    None if remaining > 0 => {
+                        let step = backoff_wait_s(agent.rate_backoff).min(remaining);
+                        agent.rate_backoff = agent.rate_backoff.saturating_add(1);
+                        Some(step)
+                    }
+                    None => None,
+                };
+                if let Some(wait_s) = plan {
+                    agent.rate_waited_s = agent.rate_waited_s.saturating_add(wait_s);
+                    let wait = self
+                        .manager
+                        .rate_limit_unit
+                        .saturating_mul(u32::try_from(wait_s).unwrap_or(u32::MAX));
+                    let wait_ms = i64::try_from(wait.as_millis()).unwrap_or(i64::MAX);
+                    let due_ms = now_ms.saturating_add(wait_ms);
+                    let retry_at = rfc3339_utc(due_ms.div_euclid(1000));
+                    self.emit(limited(RateLimitedAction::Waiting, Some(retry_at)))
+                        .await;
+                    self.schedule_retry(id, wait_s, due_ms);
+                } else {
+                    self.emit(limited(RateLimitedAction::Failing, None)).await;
                     let detail = format!(
                         "rate limited: {}; wait budget of {budget}s exhausted",
                         signal.detail
                     );
                     self.fail_agent(id, &detail.clone(), detail).await;
-                } else {
-                    if let Some(agent) = self.agents.get_mut(id) {
-                        agent.rate_waited_s = waited.saturating_add(wait_s);
-                    }
-                    self.emit(limited(RateLimitedAction::Waiting)).await;
-                    self.schedule_retry(id, wait_s);
                 }
             }
         }
@@ -6119,6 +6150,18 @@ impl SessionTask {
             .policies
             .as_ref()
             .map_or_else(|| Policies::default().turn_max_s, |p| p.turn_max_s)
+    }
+
+    /// The session's `rate_limit_wait_max_s` policy: one agent's budget
+    /// for rate-limit waits between completed turns, defaulted when no
+    /// policies were set.
+    fn rate_limit_wait_max_s(&self) -> u64 {
+        let default = Policies::default().rate_limit_wait_max_s;
+        self.meta
+            .config
+            .policies
+            .as_ref()
+            .map_or(default, |p| p.rate_limit_wait_max_s)
     }
 
     /// The configured rate-limit action for an engine; an absent policy
@@ -6139,27 +6182,29 @@ impl SessionTask {
         }
     }
 
-    /// Schedules the rate-limit retry: after `wait_s` policy seconds the
-    /// turn resumes with the continuation nudge. Finishing the agent,
-    /// killing the session, or an operator interrupt cancels it.
-    fn schedule_retry(&mut self, id: &str, wait_s: u64) {
+    /// Schedules the rate-limit retry: at `due_ms` (wall-clock unix
+    /// milliseconds) the turn resumes with the continuation nudge; a due
+    /// time already past fires at once. `charged_s` is what the wait cost
+    /// the budget. Finishing the agent, killing the session, or an
+    /// operator interrupt cancels it.
+    fn schedule_retry(&mut self, id: &str, charged_s: u64, due_ms: i64) {
         let token = CancellationToken::new();
+        let retry = PendingRetry {
+            token: token.clone(),
+            charged_s,
+            due_ms,
+        };
+        let left_ms = retry.due_ms.saturating_sub(now_unix_ms());
+        let sleep = Duration::from_millis(u64::try_from(left_ms).unwrap_or(0));
         if let Some(agent) = self.agents.get_mut(id) {
-            agent.retry = Some(PendingRetry {
-                token: token.clone(),
-                wait_s,
-            });
+            agent.retry = Some(retry);
         }
-        let wait = self
-            .manager
-            .rate_limit_unit
-            .saturating_mul(u32::try_from(wait_s).unwrap_or(u32::MAX));
         let tx = self.turn_tx.clone();
         let agent = id.to_owned();
         self.turns.spawn(async move {
             tokio::select! {
                 () = token.cancelled() => {}
-                () = tokio::time::sleep(wait) => {
+                () = tokio::time::sleep(sleep) => {
                     let _ = tx.send(TurnMsg::RetryDue { agent }).await;
                 }
             }
