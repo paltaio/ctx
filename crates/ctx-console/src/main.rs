@@ -133,6 +133,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     for sid in &orphans {
         tracing::info!(sid, "session orphaned");
     }
+    for sid in ctx.adopt_pending_retries().await? {
+        tracing::info!(sid, "session adopted with a pending retry");
+    }
     if args.keepalive {
         let interval = std::time::Duration::from_secs(args.keepalive_interval);
         tracing::info!(interval_s = args.keepalive_interval, "keepalive enabled");

@@ -735,6 +735,9 @@ async fn run(invocation: Invocation) -> Result<u8, Box<dyn std::error::Error>> {
             for sid in &orphans {
                 eprintln!("ctx: session {sid} orphaned");
             }
+            for sid in ctx.adopt_pending_retries().await? {
+                eprintln!("ctx: session {sid} adopted with a pending retry");
+            }
             Server::with_core(&ctx).serve_stdio().await?;
         }
         Cmd::ImageBuild(request) => {
@@ -839,6 +842,11 @@ async fn serve(
     let orphans = manager.reconcile_orphans(&registry).await?;
     for sid in &orphans {
         eprintln!("ctx: session {sid} orphaned");
+    }
+    // Sessions holding a pending retry are adopted whatever
+    // reattach_all says, so each retry fires at its due time.
+    for sid in ctx.adopt_pending_retries().await? {
+        eprintln!("ctx: session {sid} adopted with a pending retry");
     }
     if reattach_all {
         for sid in &orphans {

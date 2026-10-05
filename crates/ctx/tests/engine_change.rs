@@ -83,6 +83,9 @@ fn stored_meta(pending: Option<(&str, &str)>) -> SessionMeta {
                         }]
                     })
                     .unwrap_or_default(),
+                retry: None,
+                rate_waited_s: 0,
+                rate_backoff: 0,
             },
         )]),
         pins: BTreeMap::new(),

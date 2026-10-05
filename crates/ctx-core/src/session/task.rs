@@ -26,8 +26,8 @@ use crate::hub::EventHub;
 use crate::kits::{self, ResolvedKit};
 use crate::profiles;
 use crate::store::{
-    AgentMeta, Binding, ForkAnchor, NativeMeta, QueuedInput, RawTurn, SESSIONS_DIR, SessionMeta,
-    Store, StoreError, UsageBaseline,
+    AgentMeta, Binding, ForkAnchor, NativeMeta, QueuedInput, RawTurn, RetryMeta, SESSIONS_DIR,
+    SessionMeta, Store, StoreError, UsageBaseline,
 };
 use ctx_engine::{
     Compaction, Engine, ExecSpec, NativeEnd, NativeOp, NativeQuestion, ProfileAuth,
@@ -155,6 +155,11 @@ pub(super) enum Cmd {
     /// or every agent's when none is named.
     Interrupt {
         agent: Option<String>,
+        reply: Reply<()>,
+    },
+    /// Start the countdown of every retry adoption restored and left
+    /// unarmed.
+    ArmRetries {
         reply: Reply<()>,
     },
     SetProfile {
@@ -587,7 +592,7 @@ struct Agent {
     /// Rate-limit waits with no usable reset, each one step of the
     /// backoff schedule; reset by a completed turn.
     rate_backoff: u32,
-    /// A scheduled rate-limit retry, when one is pending.
+    /// A scheduled retry, when one is pending; projected into the meta.
     retry: Option<PendingRetry>,
     /// Whether the agent's latest turn resumed a stored engine session,
     /// set as each turn starts: only a resume can honor a lost-session
@@ -792,9 +797,39 @@ fn terminal_notice(id: &str, status: AgentStatus, detail: Option<&str>) -> Strin
     }
 }
 
-/// A scheduled rate-limit retry, pending until its wait elapses or a
-/// cancel wins.
+/// What a pending retry waits out. The agent row records it by name,
+/// and the nudge its turn resumes with follows from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryKind {
+    RateLimit,
+}
+
+impl RetryKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::RateLimit => "rate_limit",
+        }
+    }
+
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "rate_limit" => Some(Self::RateLimit),
+            _ => None,
+        }
+    }
+
+    fn nudge(self) -> &'static str {
+        match self {
+            Self::RateLimit => CONTINUATION_NUDGE,
+        }
+    }
+}
+
+/// A scheduled retry, pending until its wait elapses or a cancel wins.
+/// One restored from the agent row at adoption stays unarmed, with no
+/// sleeper, until the session's sockets are bound.
 struct PendingRetry {
+    kind: RetryKind,
     /// Cancels the retry's sleeper before it fires.
     token: CancellationToken,
     /// The policy seconds charged to `rate_waited_s` when the retry was
@@ -803,6 +838,18 @@ struct PendingRetry {
     charged_s: u64,
     /// When the retry fires, as wall-clock unix milliseconds.
     due_ms: i64,
+    /// Whether a sleeper counts down to `due_ms`.
+    armed: bool,
+}
+
+impl PendingRetry {
+    fn record(&self) -> RetryMeta {
+        RetryMeta {
+            kind: self.kind.as_str().to_owned(),
+            due_ms: self.due_ms,
+            charged_s: self.charged_s,
+        }
+    }
 }
 
 /// One agent's armed context-budget ladder, scaled to its model window.
@@ -2182,8 +2229,10 @@ impl SessionTask {
 
     /// Rebuilds the agent tree from stored meta. Live agents get fresh
     /// harness tokens, their stored engine session ids (so the next
-    /// message resumes their conversations), and their persisted cap
-    /// accounting; pending waits from the previous process are gone.
+    /// message resumes their conversations), their persisted cap and
+    /// rate-limit wait accounting, and their pending retry, unarmed until
+    /// [`Self::arm_restored_retries`]; question, approval, and callback
+    /// waits from the previous process are gone.
     /// Every agent's queue is restored, each binding validated against
     /// the registered adapters: an entry whose engine is gone loses its
     /// binding and stays queued unbound, a binding entry whose engine is
@@ -2198,6 +2247,7 @@ impl SessionTask {
     async fn adopt(&mut self, meta: &SessionMeta, engines: &HashMap<String, Arc<dyn Engine>>) {
         let mut highest = 1;
         let mut dropped: Vec<(String, String, bool)> = Vec::new();
+        let mut dropped_retries: Vec<String> = Vec::new();
         for (id, stored) in &meta.agents {
             let Some(engine) = engines.get(&stored.engine) else {
                 continue;
@@ -2233,6 +2283,38 @@ impl SessionTask {
             } else {
                 None
             };
+            // Every ctx-driven agent keeps its wait accounting, since a
+            // finished one can revive; only a live one keeps its pending
+            // retry, restored unarmed. Any other row's retry is dropped,
+            // as is one of a kind this build does not know.
+            let driven = stored.status.is_none() && stored.native.is_none();
+            let retry = stored.retry.as_ref().and_then(|record| {
+                if !driven {
+                    dropped_retries.push(format!(
+                        "agent {id}: pending retry dropped: the agent runs no turns"
+                    ));
+                    return None;
+                }
+                let Some(kind) = RetryKind::parse(&record.kind) else {
+                    dropped_retries.push(format!(
+                        "agent {id}: pending retry of unknown kind {} dropped",
+                        record.kind
+                    ));
+                    return None;
+                };
+                Some(PendingRetry {
+                    kind,
+                    token: CancellationToken::new(),
+                    charged_s: record.charged_s,
+                    due_ms: record.due_ms,
+                    armed: false,
+                })
+            });
+            let (rate_waited_s, rate_backoff) = if stored.native.is_none() {
+                (stored.rate_waited_s, stored.rate_backoff)
+            } else {
+                (0, 0)
+            };
             self.agents.insert(
                 id.clone(),
                 Agent {
@@ -2263,9 +2345,9 @@ impl SessionTask {
                     turns_used: stored.turns_used,
                     spent_usd: stored.spent_usd,
                     deaths: 0,
-                    rate_waited_s: 0,
-                    rate_backoff: 0,
-                    retry: None,
+                    rate_waited_s,
+                    rate_backoff,
+                    retry,
                     turn_resumed: false,
                     last_raw: None,
                     last_text: None,
@@ -2310,6 +2392,18 @@ impl SessionTask {
                 message,
             }))
             .await;
+        }
+        // A dropped retry leaves the stored row too, so no later start
+        // adopts the session for it again.
+        if !dropped_retries.is_empty() {
+            for message in dropped_retries {
+                self.emit(Event::Log(Log {
+                    level: "warn".to_owned(),
+                    message,
+                }))
+                .await;
+            }
+            self.sync_meta().await;
         }
         // A native node still open in the rebuilt tree closes orphaned:
         // its engine process died with the previous daemon, and nothing
@@ -2401,6 +2495,10 @@ impl SessionTask {
             Cmd::Interrupt { agent, reply } => {
                 let result = self.handle_interrupt(agent.as_deref()).await;
                 let _ = reply.send(result);
+            }
+            Cmd::ArmRetries { reply } => {
+                self.arm_restored_retries().await;
+                let _ = reply.send(Ok(()));
             }
             Cmd::SetProfile {
                 engine,
@@ -2604,9 +2702,11 @@ impl SessionTask {
             // Kill records the terminal state and lets the caller free the
             // sandbox; close is the atomic pre-delete step; state and idle
             // are the manager's out-of-band liveness reads; the remaining
-            // read-only queries mutate nothing. All fall through to normal
-            // handling.
+            // read-only queries mutate nothing, and arming finds nothing
+            // to arm once the break cancelled every retry. All fall
+            // through to normal handling.
             cmd @ (Cmd::Kill { .. }
+            | Cmd::ArmRetries { .. }
             | Cmd::Close { .. }
             | Cmd::State { .. }
             | Cmd::Broken { .. }
@@ -3052,7 +3152,7 @@ impl SessionTask {
     /// resolves its engine session from the current engine's slot - a
     /// stored session resumes, none starts fresh.
     async fn apply_binding(&mut self, id: &str, binding: Binding) {
-        let (switched, rescale, escaped_retry) = {
+        let (switched, rescale, escaped) = {
             let Some(agent) = self.agents.get_mut(id) else {
                 return;
             };
@@ -3060,7 +3160,7 @@ impl SessionTask {
                 return;
             }
             let switched = agent.engine_name != binding.engine;
-            let mut escaped = false;
+            let mut escaped = None;
             if switched {
                 let Some(adapter) = self.profile_engines.get(&binding.engine) else {
                     tracing::warn!(
@@ -3084,7 +3184,7 @@ impl SessionTask {
                 if let Some(retry) = agent.retry.take() {
                     retry.token.cancel();
                     agent.rate_waited_s = agent.rate_waited_s.saturating_sub(retry.charged_s);
-                    escaped = true;
+                    escaped = Some(retry.kind);
                 }
             }
             let rescale = switched || agent.model != binding.model;
@@ -3113,8 +3213,8 @@ impl SessionTask {
         if switched {
             self.expire_waits_for_switch(id).await;
         }
-        if escaped_retry {
-            self.schedule_retry(id, 0, now_unix_ms());
+        if let Some(kind) = escaped {
+            self.schedule_retry(id, kind, 0, now_unix_ms());
         }
         self.sync_meta().await;
     }
@@ -3640,6 +3740,14 @@ impl SessionTask {
             true
         } else {
             false
+        };
+        if retried {
+            // The record and the refund persist before anything else, so
+            // no later start re-arms a wait the operator cut short.
+            self.sync_meta().await;
+        }
+        let Some(agent) = self.agents.get(id) else {
+            return false;
         };
         if let Some(token) = &agent.running {
             let fresh = !token.is_cancelled();
@@ -4820,22 +4928,22 @@ impl SessionTask {
         self.pump().await;
     }
 
-    /// A scheduled rate-limit retry came due: resume the engine session
-    /// with the continuation nudge, unless the agent is gone or busy. A
-    /// due message with no pending retry lost the race against a cancel
-    /// that landed after its timer fired; the stop order stands.
+    /// A scheduled retry came due: resume the engine session with its
+    /// kind's nudge, unless the agent is gone or busy. A due message
+    /// with no pending retry lost the race against a cancel that landed
+    /// after its timer fired; the stop order stands. The taken record
+    /// leaves the meta either way.
     async fn on_retry_due(&mut self, id: &str) {
         let Some(agent) = self.agents.get_mut(id) else {
             return;
         };
-        if agent.retry.take().is_none() {
+        let Some(retry) = agent.retry.take() else {
             return;
+        };
+        if agent.live() && agent.running.is_none() && self.state != SessionState::Killed {
+            self.start_turn(id, TurnInput::Nudge(retry.kind.nudge()))
+                .await;
         }
-        if !agent.live() || agent.running.is_some() || self.state == SessionState::Killed {
-            return;
-        }
-        self.start_turn(id, TurnInput::Nudge(CONTINUATION_NUDGE))
-            .await;
         self.sync_meta().await;
     }
 
@@ -6126,9 +6234,13 @@ impl SessionTask {
                     let wait_ms = i64::try_from(wait.as_millis()).unwrap_or(i64::MAX);
                     let due_ms = now_ms.saturating_add(wait_ms);
                     let retry_at = rfc3339_utc(due_ms.div_euclid(1000));
+                    // The event lands before the meta records the retry:
+                    // a crash between them loses the wait rather than
+                    // re-arming one the log never announced.
                     self.emit(limited(RateLimitedAction::Waiting, Some(retry_at)))
                         .await;
-                    self.schedule_retry(id, wait_s, due_ms);
+                    self.schedule_retry(id, RetryKind::RateLimit, wait_s, due_ms);
+                    self.sync_meta().await;
                 } else {
                     self.emit(limited(RateLimitedAction::Failing, None)).await;
                     let detail = format!(
@@ -6182,23 +6294,42 @@ impl SessionTask {
         }
     }
 
-    /// Schedules the rate-limit retry: at `due_ms` (wall-clock unix
-    /// milliseconds) the turn resumes with the continuation nudge; a due
-    /// time already past fires at once. `charged_s` is what the wait cost
-    /// the budget. Finishing the agent, killing the session, or an
-    /// operator interrupt cancels it.
-    fn schedule_retry(&mut self, id: &str, charged_s: u64, due_ms: i64) {
-        let token = CancellationToken::new();
-        let retry = PendingRetry {
-            token: token.clone(),
+    /// Records a retry of `kind` due at `due_ms` and arms it. `charged_s`
+    /// is what the wait cost the budget. Finishing the agent, killing the
+    /// session, or an operator interrupt cancels it. The caller writes
+    /// the meta, so the record survives a daemon restart. A broken
+    /// session records none: its log can no longer explain the retry.
+    fn schedule_retry(&mut self, id: &str, kind: RetryKind, charged_s: u64, due_ms: i64) {
+        if self.broken {
+            return;
+        }
+        let Some(agent) = self.agents.get_mut(id) else {
+            return;
+        };
+        agent.retry = Some(PendingRetry {
+            kind,
+            token: CancellationToken::new(),
             charged_s,
             due_ms,
+            armed: false,
+        });
+        self.arm_retry(id);
+    }
+
+    /// Starts the sleeper of the agent's pending retry if it has none
+    /// yet: it sleeps until the wall-clock `due_ms`, or fires at once
+    /// when that is already past. Returns whether a sleeper started.
+    fn arm_retry(&mut self, id: &str) -> bool {
+        let Some(retry) = self.agents.get_mut(id).and_then(|a| a.retry.as_mut()) else {
+            return false;
         };
+        if retry.armed {
+            return false;
+        }
+        retry.armed = true;
+        let token = retry.token.clone();
         let left_ms = retry.due_ms.saturating_sub(now_unix_ms());
         let sleep = Duration::from_millis(u64::try_from(left_ms).unwrap_or(0));
-        if let Some(agent) = self.agents.get_mut(id) {
-            agent.retry = Some(retry);
-        }
         let tx = self.turn_tx.clone();
         let agent = id.to_owned();
         self.turns.spawn(async move {
@@ -6209,6 +6340,32 @@ impl SessionTask {
                 }
             }
         });
+        true
+    }
+
+    /// Arms every retry adoption restored, once the session's sockets
+    /// are bound; adoptions that only kill never call this. A session
+    /// read as `orphaned` that re-arms one goes back to `running`, the
+    /// state of a session sitting out a wait.
+    async fn arm_restored_retries(&mut self) {
+        let mut waiting: Vec<String> = self
+            .agents
+            .iter()
+            .filter(|(_, a)| a.live() && a.retry.as_ref().is_some_and(|r| !r.armed))
+            .map(|(id, _)| id.clone())
+            .collect();
+        waiting.sort_by_key(|id| agent_number(id));
+        let mut armed = false;
+        for id in waiting {
+            armed |= self.arm_retry(&id);
+        }
+        if armed && self.state == SessionState::Orphaned {
+            self.set_state(
+                SessionState::Running,
+                "rate-limit retry re-armed after daemon restart",
+            )
+            .await;
+        }
     }
 
     /// Fails an agent outright: the root's failure fails the session with
@@ -7150,6 +7307,8 @@ impl SessionTask {
         self.sync_meta().await;
     }
 
+    /// Stops every turn and retry sleeper in memory. It writes no meta,
+    /// so a pending retry stays recorded across a daemon shutdown.
     fn cancel_all_turns(&mut self) {
         for agent in self.agents.values_mut() {
             // The session is going down; a dropped replay session goes
@@ -7304,6 +7463,9 @@ impl SessionTask {
                         native: a.native.clone(),
                         anchors: a.anchors.clone(),
                         queue: a.queue.iter().cloned().collect(),
+                        retry: a.retry.as_ref().map(PendingRetry::record),
+                        rate_waited_s: a.rate_waited_s,
+                        rate_backoff: a.rate_backoff,
                     },
                 )
             })

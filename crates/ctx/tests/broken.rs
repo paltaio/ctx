@@ -20,8 +20,8 @@ use ctx::wire::{Event, EventFrame, SessionState};
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
 use common_fake::{
-    EXIT_OK, FaultRig, create_spec, decode, final_line, lines, long_turn, rig_fault, sleep_line,
-    wait_state,
+    EXIT_FAILED, EXIT_OK, FaultRig, create_spec, decode, final_line, lines, long_turn,
+    rate_limit_line, rig_fault, session_line, sleep_line, unix_now, wait_state,
 };
 
 /// Waits for the next `session.broken` frame on a live subscription.
@@ -302,5 +302,38 @@ async fn a_batch_whose_turn_never_starts_stays_at_the_head_of_the_queue() {
             .count(),
         1,
         "only the first turn started"
+    );
+}
+
+#[tokio::test]
+async fn a_rate_limit_whose_event_breaks_the_log_records_no_retry() {
+    let rig = rig_fault(&[lines(&[
+        session_line("es-rl"),
+        rate_limit_line(Some(unix_now() + 3600), "limit reached"),
+        EXIT_FAILED.to_owned(),
+    ])]);
+    rig.fault.fail_from_rate_limited();
+    let sid = rig
+        .manager
+        .create_session(create_spec("press on"))
+        .await
+        .unwrap();
+
+    // The broken reason is answered between task steps, so the step that
+    // handled the rate limit has finished by the time it reads back.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while rig.manager.session_broken(&sid).await.unwrap().is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the session never broke"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let meta = rig.store.read_meta(&sid).unwrap();
+    assert_eq!(meta.state, SessionState::Failed);
+    assert_eq!(meta.agents["a1"].status, None, "the agent itself is live");
+    assert_eq!(
+        meta.agents["a1"].retry, None,
+        "no retry a later start could adopt and fire"
     );
 }

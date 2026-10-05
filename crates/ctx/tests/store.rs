@@ -8,8 +8,8 @@ use std::path::Path;
 
 use ctx::engine::TurnUsage;
 use ctx::store::{
-    AgentMeta, Binding, ForkAnchor, FsStore, QueuedInput, SessionMeta, Store, StoreError,
-    UsageBaseline,
+    AgentMeta, Binding, ForkAnchor, FsStore, QueuedInput, RetryMeta, SessionMeta, Store,
+    StoreError, UsageBaseline,
 };
 use ctx::wire::{Event, Log, SessionCreate, SessionState};
 use tempfile::TempDir;
@@ -151,6 +151,9 @@ fn meta_rewrite_on_state_change_is_atomic() {
             anchors: Vec::new(),
             usage_baselines: BTreeMap::new(),
             queue: Vec::new(),
+            retry: None,
+            rate_waited_s: 0,
+            rate_backoff: 0,
         },
     );
     store.write_meta("s1", &updated).unwrap();
@@ -222,6 +225,9 @@ fn agent_meta_without_effort_deserializes_with_none() {
             anchors: Vec::new(),
             usage_baselines: BTreeMap::new(),
             queue: Vec::new(),
+            retry: None,
+            rate_waited_s: 0,
+            rate_backoff: 0,
         },
     );
     store.create_session("s1", &meta).unwrap();
@@ -373,6 +379,9 @@ fn agent_meta(engine_sessions: BTreeMap<String, String>) -> AgentMeta {
         anchors: Vec::new(),
         usage_baselines: BTreeMap::new(),
         queue: Vec::new(),
+        retry: None,
+        rate_waited_s: 0,
+        rate_backoff: 0,
     }
 }
 
@@ -530,6 +539,57 @@ fn a_queue_round_trips_in_accept_order_and_old_meta_without_it_loads_empty() {
         .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert!(value["agents"]["a1"].get("queue").is_none());
+}
+
+#[test]
+fn a_pending_retry_and_its_counters_round_trip_and_old_meta_without_them_loads_empty() {
+    let tmp = TempDir::new().unwrap();
+    let store = FsStore::open(tmp.path()).unwrap();
+    let mut agent = agent_meta(BTreeMap::new());
+    agent.retry = Some(RetryMeta {
+        kind: "rate_limit".to_owned(),
+        due_ms: 1_790_000_000_123,
+        charged_s: 120,
+    });
+    agent.rate_waited_s = 180;
+    agent.rate_backoff = 2;
+    let mut meta = meta();
+    meta.agents.insert("a1".into(), agent);
+    store.create_session("s1", &meta).unwrap();
+    assert_eq!(store.read_meta("s1").unwrap(), meta);
+
+    let path = tmp.path().join("sessions/s1/meta.json");
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let row = value["agents"]["a1"].as_object_mut().unwrap();
+    assert_eq!(
+        row["retry"],
+        serde_json::json!({"kind": "rate_limit", "due_ms": 1_790_000_000_123_i64, "charged_s": 120})
+    );
+    assert_eq!(row["rate_waited_s"], 180);
+    assert_eq!(row["rate_backoff"], 2);
+
+    // A kind this build does not know still loads; adoption drops it.
+    row["retry"]["kind"] = serde_json::json!("capacity");
+    fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    let read = store.read_meta("s1").unwrap();
+    assert_eq!(read.agents["a1"].retry.as_ref().unwrap().kind, "capacity");
+
+    let row = value["agents"]["a1"].as_object_mut().unwrap();
+    for key in ["retry", "rate_waited_s", "rate_backoff"] {
+        assert!(row.remove(key).is_some());
+    }
+    fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    let read = store.read_meta("s1").unwrap();
+    assert_eq!(read.agents["a1"].retry, None);
+    assert_eq!(read.agents["a1"].rate_waited_s, 0);
+    assert_eq!(read.agents["a1"].rate_backoff, 0);
+
+    // Empty fields are omitted from the written row.
+    store.write_meta("s1", &read).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for key in ["retry", "rate_waited_s", "rate_backoff"] {
+        assert!(value["agents"]["a1"].get(key).is_none(), "{key} written");
+    }
 }
 
 #[test]

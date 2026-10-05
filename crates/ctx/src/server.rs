@@ -1329,6 +1329,23 @@ struct StreamStart {
     lineage: Option<Lineage>,
 }
 
+/// Runs a request against a stored session without a live task: the
+/// session is adopted with any restored retry left unarmed, the request
+/// runs, and the retry arms afterwards whatever the request returned, so
+/// a request that cancels the retry lands before it can fire.
+async fn adopted<T>(
+    core: &Ctx,
+    sid: &str,
+    request: impl Future<Output = Result<T, CtxError>>,
+) -> Result<T, CtxError> {
+    core.adopt_unarmed(sid).await?;
+    let result = request.await;
+    if let Err(e) = core.manager().arm_retries(sid).await {
+        tracing::warn!(sid, error = %e, "restored retry not armed");
+    }
+    result
+}
+
 /// Routes a wire send: a session with a live task takes it directly; a
 /// stored session without one (orphaned, or written by an earlier
 /// process) is adopted first - quiesced, re-tasked, sockets re-bound -
@@ -1347,10 +1364,12 @@ async fn send_routed(core: &Ctx, send: &SessionSend) -> Result<bool, CtxError> {
         .await
     {
         Err(SessionError::NotFound { .. }) => {
-            core.adopt_session(sid).await?;
-            Ok(manager
-                .send(sid, agent, text, model, effort, engine, true, restart)
-                .await?)
+            adopted(core, sid, async {
+                Ok(manager
+                    .send(sid, agent, text, model, effort, engine, true, restart)
+                    .await?)
+            })
+            .await
         }
         result => Ok(result?),
     }
@@ -1376,8 +1395,10 @@ async fn steer_routed(core: &Ctx, steer: &SessionSteer) -> Result<SessionSteerOk
     let restart = steer.restart;
     match manager.steer(sid, agent, &steer.text, restart).await {
         Err(SessionError::NotFound { .. }) => {
-            core.adopt_session(sid).await?;
-            Ok(manager.steer(sid, agent, &steer.text, restart).await?)
+            adopted(core, sid, async {
+                Ok(manager.steer(sid, agent, &steer.text, restart).await?)
+            })
+            .await
         }
         result => Ok(result?),
     }
@@ -1408,19 +1429,21 @@ async fn run_routed(core: &Ctx, run: SessionRun) -> Result<bool, CtxError> {
         .await
     {
         Err(SessionError::NotFound { .. }) => {
-            core.adopt_session(sid).await?;
-            Ok(manager
-                .run(
-                    sid,
-                    agent,
-                    run.messages,
-                    model,
-                    effort,
-                    engine,
-                    true,
-                    restart,
-                )
-                .await?)
+            adopted(core, sid, async {
+                Ok(manager
+                    .run(
+                        sid,
+                        agent,
+                        run.messages,
+                        model,
+                        effort,
+                        engine,
+                        true,
+                        restart,
+                    )
+                    .await?)
+            })
+            .await
         }
         result => Ok(result?),
     }
@@ -1433,8 +1456,10 @@ async fn interrupt_routed(core: &Ctx, sid: &str, agent: Option<&str>) -> Result<
     let manager = core.manager();
     match manager.interrupt(sid, agent).await {
         Err(SessionError::NotFound { .. }) => {
-            core.adopt_session(sid).await?;
-            Ok(manager.interrupt(sid, agent).await?)
+            adopted(core, sid, async {
+                Ok(manager.interrupt(sid, agent).await?)
+            })
+            .await
         }
         result => Ok(result?),
     }
@@ -1452,8 +1477,10 @@ async fn register_routed(
     let harness = core.harness();
     match harness.register_tools(sid, owner, tools.clone()).await {
         Err(SessionError::NotFound { .. }) => {
-            core.adopt_session(sid).await?;
-            Ok(harness.register_tools(sid, owner, tools).await?)
+            adopted(core, sid, async {
+                Ok(harness.register_tools(sid, owner, tools).await?)
+            })
+            .await
         }
         result => Ok(result?),
     }
@@ -1538,32 +1565,20 @@ async fn set_profile_routed(
     let manager = core.manager();
     match manager.set_profile(sid, engine, profile).await {
         Err(SessionError::NotFound { .. }) => {
-            core.adopt_session(sid).await?;
-            Ok(manager.set_profile(sid, engine, profile).await?)
+            adopted(core, sid, async {
+                Ok(manager.set_profile(sid, engine, profile).await?)
+            })
+            .await
         }
         result => Ok(result?),
     }
 }
 
-/// Routes a wire kill through the crate teardown; a stored session
-/// without a live task is adopted first so the same teardown runs, and
-/// one already killed is a no-op. A reason, when given, is recorded on
-/// the killed transition.
+/// Routes a wire kill through the crate teardown, which adopts a stored
+/// session without a live task first and treats one already killed as a
+/// no-op. A reason, when given, is recorded on the killed transition.
 async fn kill_routed(core: &Ctx, sid: &str, reason: Option<&str>) -> Result<(), CtxError> {
     let session = core.session(sid).await?;
-    match kill_session(&session, reason).await {
-        Err(CtxError::Session(SessionError::NotFound { .. })) => {
-            match core.adopt_session(sid).await {
-                Ok(()) => kill_session(&session, reason).await,
-                Err(CtxError::Session(SessionError::Killed { .. })) => Ok(()),
-                Err(e) => Err(e),
-            }
-        }
-        result => result,
-    }
-}
-
-async fn kill_session(session: &Session, reason: Option<&str>) -> Result<(), CtxError> {
     match reason {
         Some(reason) => session.kill_with_reason(reason).await,
         None => session.kill().await,

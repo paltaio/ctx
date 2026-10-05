@@ -590,6 +590,9 @@ impl ForkStaging {
             anchors: vec![anchor],
             usage_baselines,
             queue: Vec::new(),
+            retry: None,
+            rate_waited_s: 0,
+            rate_backoff: 0,
         }
     }
 
@@ -1264,13 +1267,28 @@ impl SessionManager {
     /// Picks a stored session back up after the process that ran it is
     /// gone: rebuilds its task from `meta.json`, so sends and resumes
     /// work again. Idempotent for sessions that already have a live task.
+    /// A pending retry the meta records is restored unarmed; see
+    /// [`Self::arm_retries`]. Returns whether this call created the task.
     ///
     /// # Errors
     ///
     /// Returns an error for a missing or killed session, or when an
     /// engine its agent table names is not registered.
-    pub async fn adopt_session(&self, sid: &str) -> Result<(), SessionError> {
-        self.spawn_adopted(sid).await.map(|_| ())
+    pub async fn adopt_session(&self, sid: &str) -> Result<bool, SessionError> {
+        self.spawn_adopted(sid).await
+    }
+
+    /// Arms the retries an adoption restored from `meta.json`: each fires
+    /// at its recorded due time, at once when that has passed. Adoption
+    /// leaves them unarmed so no retry turn starts before the session's
+    /// harness and egress-proxy sockets are bound; call this after
+    /// binding them. Retries already armed are left alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a session without a live task.
+    pub async fn arm_retries(&self, sid: &str) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::ArmRetries { reply }).await
     }
 
     /// Rebuilds a stored session's task from `meta.json` and inserts it
@@ -1492,6 +1510,7 @@ impl SessionManager {
         }
         registry.quiesce(sid).await?;
         self.adopt_session(sid).await?;
+        self.arm_retries(sid).await?;
         self.send(sid, None, text, None, None, None, false, false)
             .await
             .map(|_| ())

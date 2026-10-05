@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ctx::config::Config;
+use ctx::engine::now_unix_ms;
 use ctx::sandbox::{
     DeploymentScope, SandboxDriver, SandboxId, SandboxInfo, SandboxRegistry, SandboxSpec,
 };
@@ -18,7 +19,7 @@ use ctx::session::{
     IdleReaper, LocalProcessRunner, ManagerConfig, ReaperConfig, SessionError, SessionManager,
     SessionSandboxRunner,
 };
-use ctx::store::{AgentMeta, FsStore, SessionMeta, Store};
+use ctx::store::{AgentMeta, FsStore, RetryMeta, SessionMeta, Store};
 use ctx::wire::{AgentStatus, Caps, EngineDeathPolicy, Event, Policies, SessionState};
 
 #[path = "common/driver.rs"]
@@ -30,8 +31,8 @@ mod common_fake;
 
 use common_driver::FakeDriver;
 use common_fake::{
-    EXIT_OK, ScriptEngine, bin_dir, create_spec, decode, final_line, lines, session_line,
-    sleep_line, wait_state, wait_until,
+    EXIT_FAILED, EXIT_OK, ScriptEngine, bin_dir, create_spec, decode, final_line, interrupts,
+    lines, rate_limit_line, session_line, sleep_line, wait_state, wait_until,
 };
 
 /// A stored session in the given state, with one live root agent bound
@@ -65,6 +66,9 @@ fn stored_meta(state: SessionState, engine_session: Option<&str>) -> SessionMeta
                 anchors: Vec::new(),
                 usage_baselines: BTreeMap::new(),
                 queue: Vec::new(),
+                retry: None,
+                rate_waited_s: 0,
+                rate_backoff: 0,
             },
         )]),
         pins: BTreeMap::new(),
@@ -346,6 +350,15 @@ fn manager_with(
 ) -> SessionManager {
     let mut config = ManagerConfig::default();
     state_dir.clone_into(&mut config.state_dir);
+    manager_with_config(store, engine, config)
+}
+
+/// A manager over `store` with the given engine registered and config.
+fn manager_with_config(
+    store: &Arc<FsStore>,
+    engine: &Arc<ScriptEngine>,
+    config: ManagerConfig,
+) -> SessionManager {
     let manager = SessionManager::new(
         Arc::clone(store) as Arc<dyn Store>,
         Arc::new(EventHub::default()),
@@ -867,4 +880,221 @@ async fn a_pre_scheme_container_needs_the_store_and_a_matching_mount() {
         "the foreign pre-scheme container never orphaned the session"
     );
     assert!(driver.destroyed_ids().is_empty());
+}
+
+/// A turn that hits a rate limit reporting no reset.
+fn no_reset_limit(session: &str) -> String {
+    lines(&[
+        session_line(session),
+        rate_limit_line(None, "usage limit reached"),
+        EXIT_FAILED.to_owned(),
+    ])
+}
+
+/// Polls the stored root row until it matches.
+async fn wait_root_row(store: &FsStore, sid: &str, pred: impl Fn(&AgentMeta) -> bool) -> AgentMeta {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let row = store.read_meta(sid).unwrap().agents.get("a1").cloned();
+        if let Some(row) = row.as_ref().filter(|row| pred(row)) {
+            return row.clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting on the root row; got {row:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A stored session in `state` whose root agent sits out a rate-limit
+/// wait due at `due_ms`, charged 500 s of a 700 s total, three backoff
+/// steps in.
+fn waiting_meta(state: SessionState, due_ms: i64) -> SessionMeta {
+    let mut meta = stored_meta(state, Some("es-wait"));
+    let row = meta.agents.get_mut("a1").unwrap();
+    row.retry = Some(RetryMeta {
+        kind: "rate_limit".to_owned(),
+        due_ms,
+        charged_s: 500,
+    });
+    row.rate_waited_s = 700;
+    row.rate_backoff = 3;
+    meta
+}
+
+fn warnings(events: &[Event]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Log(l) if l.level == "warn" => Some(l.message.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_daemon_restart_mid_wait_re_arms_the_retry_at_its_due_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+
+    // The first daemon: the limit reports no reset, so the agent waits
+    // the first 60 s backoff step, recorded on its row.
+    // Rate-limit waits pass at 20 ms per policy second.
+    let config = ManagerConfig {
+        rate_limit_unit: Duration::from_millis(20),
+        state_dir: dir.path().to_owned(),
+        ..ManagerConfig::default()
+    };
+    let before = ScriptEngine::new(&[no_reset_limit("es-wait")]);
+    let first = manager_with_config(&store, &before, config.clone());
+    let sid = first.create_session(create_spec("press on")).await.unwrap();
+    let row = wait_root_row(&store, &sid, |row| row.retry.is_some()).await;
+    let retry = row.retry.unwrap();
+    assert_eq!(retry.kind, "rate_limit");
+    assert_eq!(retry.charged_s, 60);
+    assert_eq!((row.rate_waited_s, row.rate_backoff), (60, 1));
+    drop(first);
+
+    // The second daemon re-arms the recorded wait for its original due
+    // time, and the nudge runs once it passes.
+    let after = ScriptEngine::new(&[no_reset_limit("es-wait")]);
+    let second = manager_with_config(&store, &after, config);
+    second.adopt_session(&sid).await.unwrap();
+    second.arm_retries(&sid).await.unwrap();
+    wait_until(&store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::TurnStarted(t) if t.nudge))
+    })
+    .await;
+    assert!(now_unix_ms() >= retry.due_ms);
+    let specs = after.specs();
+    assert!(
+        specs[0].prompt.contains("Continue the task"),
+        "the retry resumes with the continuation nudge: {}",
+        specs[0].prompt
+    );
+    assert_eq!(specs[0].engine_session.as_deref(), Some("es-wait"));
+    assert_eq!(before.specs().len(), 1, "the old daemon never retried");
+
+    // The budget and the step survived the restart: the next limit waits
+    // the 120 s second step, charged on top of the first wait.
+    let row = wait_root_row(&store, &sid, |row| row.rate_backoff == 2).await;
+    assert_eq!(row.rate_waited_s, 180);
+    assert_eq!(row.retry.as_ref().map(|r| r.charged_s), Some(120));
+}
+
+#[tokio::test]
+async fn adoption_restores_a_retry_unarmed_and_an_overdue_one_fires_once_armed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+    store
+        .create_session(
+            "s-due",
+            &waiting_meta(SessionState::Running, now_unix_ms() - 5_000),
+        )
+        .unwrap();
+    let engine = ScriptEngine::new(&[lines(&[final_line("caught up"), EXIT_OK.to_owned()])]);
+    let manager = manager_with(&store, dir.path(), &engine);
+
+    manager.adopt_session("s-due").await.unwrap();
+    manager.session_state("s-due").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(engine.specs().is_empty(), "adoption alone arms nothing");
+
+    manager.arm_retries("s-due").await.unwrap();
+    wait_state(&store, "s-due", SessionState::Completed).await;
+    let specs = engine.specs();
+    assert_eq!(specs.len(), 1);
+    assert!(specs[0].prompt.contains("Continue the task"));
+    assert_eq!(specs[0].engine_session.as_deref(), Some("es-wait"));
+    // The completed turn cleared the record and reset the counters.
+    let row = store.read_meta("s-due").unwrap().agents["a1"].clone();
+    assert_eq!(row.retry, None);
+    assert_eq!((row.rate_waited_s, row.rate_backoff), (0, 0));
+}
+
+#[tokio::test]
+async fn an_interrupt_after_adoption_cancels_a_restored_retry_and_refunds_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+    store
+        .create_session(
+            "s-cut",
+            &waiting_meta(SessionState::Running, now_unix_ms() + 60_000),
+        )
+        .unwrap();
+    let engine = ScriptEngine::new(&[]);
+    let manager = manager_with(&store, dir.path(), &engine);
+    manager.adopt_session("s-cut").await.unwrap();
+
+    // Not yet armed, the restored retry is still the pending one.
+    manager.interrupt("s-cut", None).await.unwrap();
+    let events = wait_state(&store, "s-cut", SessionState::WaitingInput).await;
+    assert_eq!(interrupts(&events), vec!["a1"]);
+    let row = store.read_meta("s-cut").unwrap().agents["a1"].clone();
+    assert_eq!(row.retry, None);
+    assert_eq!(
+        (row.rate_waited_s, row.rate_backoff),
+        (200, 3),
+        "the full charge is refunded and the step kept"
+    );
+    manager.arm_retries("s-cut").await.unwrap();
+    assert!(engine.specs().is_empty());
+}
+
+#[tokio::test]
+async fn adoption_drops_a_retry_of_an_unknown_kind_or_on_a_finished_agent_with_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+    let mut meta = waiting_meta(SessionState::Running, now_unix_ms() - 5_000);
+    let mut child = meta.agents["a1"].clone();
+    child.parent_id = Some("a1".to_owned());
+    child.depth = 1;
+    child.status = Some(AgentStatus::Failed);
+    meta.agents.insert("a2".to_owned(), child);
+    meta.agents
+        .get_mut("a1")
+        .unwrap()
+        .retry
+        .as_mut()
+        .unwrap()
+        .kind = "capacity".to_owned();
+    store.create_session("s-drop", &meta).unwrap();
+    let engine = ScriptEngine::new(&[]);
+    let manager = manager_with(&store, dir.path(), &engine);
+
+    manager.adopt_session("s-drop").await.unwrap();
+    let events = wait_until(&store, "s-drop", |events| warnings(events).len() == 2).await;
+    assert_eq!(
+        warnings(&events),
+        vec![
+            "agent a1: pending retry of unknown kind capacity dropped",
+            "agent a2: pending retry dropped: the agent runs no turns",
+        ]
+    );
+    let stored = store.read_meta("s-drop").unwrap();
+    assert_eq!(stored.agents["a1"].retry, None);
+    assert_eq!(
+        (
+            stored.agents["a1"].rate_waited_s,
+            stored.agents["a1"].rate_backoff
+        ),
+        (700, 3),
+        "the live agent keeps its wait accounting"
+    );
+    assert_eq!(stored.agents["a2"].retry, None);
+    assert_eq!(
+        (
+            stored.agents["a2"].rate_waited_s,
+            stored.agents["a2"].rate_backoff
+        ),
+        (700, 3),
+        "a finished agent keeps its wait accounting for a revival"
+    );
+
+    manager.arm_retries("s-drop").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(engine.specs().is_empty(), "a dropped retry never fires");
 }

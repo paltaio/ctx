@@ -11,13 +11,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ctx::config::{Config, EngineSettingsConfig};
-use ctx::engine::ExecSpec;
 use ctx::engine::fake::FakeEngine;
+use ctx::engine::{ExecSpec, now_unix_ms};
 use ctx::harness::AnswerError;
 use ctx::image::cache::FetchError;
-use ctx::sandbox::SandboxDriver;
+use ctx::sandbox::{SandboxDriver, SandboxId, SandboxInfo};
 use ctx::session::SessionError;
-use ctx::store::SessionMeta;
+use ctx::store::{FsStore, SessionMeta, Store};
 use ctx::wire::{ErrorCode, Event, Log, SessionState, ToolSpec};
 use ctx::{Ctx, CtxError, EventStream, SessionSpec};
 use serde_json::{Value, json};
@@ -619,22 +619,25 @@ async fn a_reserved_tool_name_fails_crate_registration() {
     );
 }
 
+/// A turn that hits a rate limit resetting at `reset`, unix seconds.
+fn limited_script(reset: i64) -> String {
+    format!(
+        "{{\"session\":\"es-wait\"}}\n\
+         {{\"rate_limit\":{{\"reset_unix\":{reset},\"detail\":\"limit reached\"}}}}\n\
+         {{\"exit\":\"failed\"}}\n"
+    )
+}
+
 /// A core whose `[defaults]` set the rate-limit wait budget and whose
 /// fake turns hit a rate limit resetting in an hour.
 async fn wait_budget_ctx(dir: &Path, driver: &Arc<FakeDriver>, budget_s: u64) -> Ctx {
-    let reset = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        + 3600;
-    let limit =
-        format!(r#"{{"rate_limit":{{"reset_unix":{reset},"detail":"weekly limit reached"}}}}"#);
-    let script = format!("{limit}\n{}\n", r#"{"exit":"failed"}"#);
     let mut config = config(dir);
     config.defaults.policies.rate_limit_wait_max_s = budget_s;
     Ctx::builder()
         .config(config)
-        .engine(Arc::new(FakeEngine::new(script)))
+        .engine(Arc::new(FakeEngine::new(limited_script(
+            now_unix_ms() / 1000 + 3600,
+        ))))
         .driver(Arc::clone(driver) as Arc<dyn SandboxDriver>)
         .build()
         .await
@@ -676,6 +679,175 @@ async fn an_out_of_range_defaults_wait_budget_fails_creation() {
         "got {:?}",
         created.err()
     );
+}
+
+const RESUMED_SCRIPT: &str = "{\"final\":\"resumed\"}\n{\"exit\":\"completed\"}\n";
+
+async fn script_ctx(dir: &Path, driver: &Arc<FakeDriver>, script: &str) -> Ctx {
+    Ctx::builder()
+        .config(config(dir))
+        .engine(Arc::new(FakeEngine::new(script)))
+        .driver(Arc::clone(driver) as Arc<dyn SandboxDriver>)
+        .build()
+        .await
+        .unwrap()
+}
+
+/// Polls the stored root row until it records a pending retry, and
+/// returns the session meta.
+async fn wait_recorded_retry(ctx: &Ctx, sid: &str) -> SessionMeta {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let meta = ctx.store().read_meta(sid).unwrap();
+        if meta.agents.get("a1").is_some_and(|a| a.retry.is_some()) {
+            return meta;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the retry was never recorded"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_pending_retry_survives_a_restart_and_fires_into_a_fresh_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = Arc::new(FakeDriver::new());
+    let script = limited_script(now_unix_ms() / 1000 + 3);
+    let ctx = script_ctx(dir.path(), &before, &script).await;
+    let sid = ctx
+        .create_session(spec("wait it out"))
+        .await
+        .unwrap()
+        .id()
+        .to_owned();
+    let due_ms = wait_recorded_retry(&ctx, &sid).await.agents["a1"]
+        .retry
+        .as_ref()
+        .unwrap()
+        .due_ms;
+    // The idle reaper may take the sandbox during the wait.
+    ctx.registry().destroy_session(&sid).await.unwrap();
+    drop(ctx);
+
+    let after = Arc::new(FakeDriver::new());
+    let ctx = script_ctx(dir.path(), &after, RESUMED_SCRIPT).await;
+    assert_eq!(
+        ctx.adopt_pending_retries().await.unwrap(),
+        vec![sid.clone()]
+    );
+    let early = due_ms - 300 - now_unix_ms();
+    if early > 0 {
+        tokio::time::sleep(Duration::from_millis(u64::try_from(early).unwrap())).await;
+        assert_eq!(
+            after.engine_execs(),
+            0,
+            "the retry fired before its due time"
+        );
+    }
+    let mut events = ctx.session(&sid).await.unwrap().events();
+    wait_event(&mut events, |e| match e {
+        Event::TurnStarted(t) if t.nudge => Some(()),
+        _ => None,
+    })
+    .await;
+    assert!(now_unix_ms() >= due_ms);
+    wait_state(&mut events, SessionState::Completed).await;
+    assert_eq!(
+        after.created.lock().unwrap().len(),
+        1,
+        "the retry turn provisioned a fresh sandbox"
+    );
+    assert_eq!(after.engine_execs(), 1);
+    assert_eq!(before.engine_execs(), 1, "the old core never retried");
+    assert_eq!(
+        ctx.store().read_meta(&sid).unwrap().agents["a1"].retry,
+        None
+    );
+}
+
+#[tokio::test]
+async fn the_start_sweep_adopts_only_sessions_holding_a_pending_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = Arc::new(FakeDriver::new());
+    let script = limited_script(now_unix_ms() / 1000 + 3600);
+    let ctx = script_ctx(dir.path(), &before, &script).await;
+    let sid = ctx
+        .create_session(spec("wait it out"))
+        .await
+        .unwrap()
+        .id()
+        .to_owned();
+    let waiting = wait_recorded_retry(&ctx, &sid).await;
+    drop(ctx);
+
+    // A killed session, one whose engine is no longer registered, and
+    // one with nothing pending sit beside it.
+    let store = FsStore::open(dir.path()).unwrap();
+    let mut killed = waiting.clone();
+    killed.state = SessionState::Killed;
+    store.create_session("s-killed", &killed).unwrap();
+    let mut ghost = waiting.clone();
+    ghost.agents.get_mut("a1").unwrap().engine = "ghost".to_owned();
+    store.create_session("s-ghost", &ghost).unwrap();
+    let mut idle = waiting.clone();
+    idle.agents.get_mut("a1").unwrap().retry = None;
+    store.create_session("s-idle", &idle).unwrap();
+
+    // The waiting session's container outlived the old core, so the
+    // reconcile pass marks it orphaned first.
+    let after = Arc::new(FakeDriver::new());
+    let ctx = script_ctx(dir.path(), &after, RESUMED_SCRIPT).await;
+    *after.listing.lock().unwrap() = vec![SandboxInfo {
+        id: SandboxId::new("c1"),
+        session: Some(sid.clone()),
+        state_dir: Some(ctx.registry().scope().digest.clone()),
+        mounts: Vec::new(),
+        running: true,
+    }];
+    let orphaned = ctx
+        .manager()
+        .reconcile_orphans(&ctx.registry())
+        .await
+        .unwrap();
+    assert_eq!(orphaned, vec![sid.clone()]);
+
+    assert_eq!(
+        ctx.adopt_pending_retries().await.unwrap(),
+        vec![sid.clone()]
+    );
+    for other in ["s-killed", "s-ghost", "s-idle"] {
+        assert!(!ctx.manager().has_session(other), "{other} was adopted");
+    }
+    assert!(
+        ctx.store().read_meta("s-ghost").unwrap().agents["a1"]
+            .retry
+            .is_some(),
+        "a failed adoption leaves the record for a later one"
+    );
+    assert_eq!(
+        after.exec_argvs("c1")[0][0],
+        "sh",
+        "the container was quiesced"
+    );
+
+    // Re-armed, the orphan reads running again.
+    let sess = ctx.session(&sid).await.unwrap();
+    let mut events = sess.events();
+    wait_event(&mut events, |e| match e {
+        Event::SessionState(s)
+            if s.state == SessionState::Running
+                && s.reason.as_deref()
+                    == Some("rate-limit retry re-armed after daemon restart") =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(after.engine_execs(), 0);
+    sess.kill().await.unwrap();
 }
 
 #[tokio::test]

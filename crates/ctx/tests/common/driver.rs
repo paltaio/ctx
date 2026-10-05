@@ -90,6 +90,19 @@ impl FakeDriver {
             })
             .collect()
     }
+
+    /// How many execs ran the fake engine, across every sandbox.
+    pub(crate) fn engine_execs(&self) -> usize {
+        self.execs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, spec)| {
+                matches!(spec, ExecSpec::Sandbox { argv, .. }
+                    if argv.first().is_some_and(|a| a == "ctx-fake-engine"))
+            })
+            .count()
+    }
 }
 
 #[async_trait]

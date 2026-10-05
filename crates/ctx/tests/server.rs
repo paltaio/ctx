@@ -16,14 +16,14 @@ use ctx::engine::{AccountInfo, Engine};
 use ctx::profiles::ProfileKind;
 use ctx::sandbox::{SandboxDriver, SandboxId, SandboxInfo, SandboxSpec};
 use ctx::server::{ServeError, Server};
-use ctx::store::{AgentMeta, FsStore, SessionMeta, Store};
+use ctx::store::{AgentMeta, FsStore, RetryMeta, SessionMeta, Store};
 use ctx::wire::{
     EngineHealth, EngineLogin, EngineLogout, EngineModels, EngineStatus, EngineUsage, ErrorCode,
     Event, EventFrame, Frame, FrameCodec, Hello, ImageBuild, ImageFetch, KitList, Log, LoginCancel,
     LoginInput, ProfileCreate, ProfileDelete, ProfileEnv, ProfileList, ProfileSetEnv,
     QuestionAnswer, ReqFrame, Request, ResFrame, SessionAttach, SessionCreate, SessionDelete,
-    SessionDetach, SessionList, SessionRun, SessionSend, SessionSetProfile, SessionState,
-    SessionSteer, Shutdown, ToolRegister, ToolResult, ToolSpec,
+    SessionDetach, SessionInterrupt, SessionKill, SessionList, SessionRun, SessionSend,
+    SessionSetProfile, SessionState, SessionSteer, Shutdown, ToolRegister, ToolResult, ToolSpec,
 };
 use ctx::{Ctx, SessionSpec};
 use futures_util::{SinkExt, StreamExt};
@@ -156,6 +156,34 @@ fn meta(state: SessionState) -> SessionMeta {
         agents: BTreeMap::new(),
         pins: BTreeMap::from([("claude".into(), "2.1.201".into())]),
         kit: None,
+    }
+}
+
+/// A live root agent row on the fake engine, resumable from
+/// `engine_session`.
+fn fake_root(engine_session: &str) -> AgentMeta {
+    AgentMeta {
+        parent_id: None,
+        engine: "fake".into(),
+        model: "fake-1".into(),
+        effort: None,
+        definition: None,
+        tools: None,
+        max_turns: None,
+        system_prompt_extra: None,
+        depth: 0,
+        status: None,
+        engine_sessions: BTreeMap::from([("fake".into(), engine_session.into())]),
+        engine_marks: BTreeMap::new(),
+        turns_used: 0,
+        spent_usd: 0.0,
+        native: None,
+        anchors: Vec::new(),
+        usage_baselines: BTreeMap::new(),
+        queue: Vec::new(),
+        retry: None,
+        rate_waited_s: 0,
+        rate_backoff: 0,
     }
 }
 
@@ -1894,29 +1922,7 @@ async fn send_resumes_an_orphaned_session_and_rebinds_its_sockets() {
             ..SessionSpec::default()
         },
         state: SessionState::Running,
-        agents: BTreeMap::from([(
-            "a1".to_owned(),
-            AgentMeta {
-                parent_id: None,
-                engine: "fake".into(),
-                model: "fake-1".into(),
-                effort: None,
-                definition: None,
-                tools: None,
-                max_turns: None,
-                system_prompt_extra: None,
-                depth: 0,
-                status: None,
-                engine_sessions: BTreeMap::from([("fake".into(), "es-orph".into())]),
-                engine_marks: BTreeMap::new(),
-                turns_used: 0,
-                spent_usd: 0.0,
-                native: None,
-                anchors: Vec::new(),
-                usage_baselines: BTreeMap::new(),
-                queue: Vec::new(),
-            },
-        )]),
+        agents: BTreeMap::from([("a1".to_owned(), fake_root("es-orph"))]),
         pins: BTreeMap::new(),
         kit: None,
     };
@@ -1986,6 +1992,104 @@ async fn send_resumes_an_orphaned_session_and_rebinds_its_sockets() {
     wait_state_frame(&mut client, "completed").await;
 }
 
+/// A stored session on the fake engine whose root sits out a 60 s wait
+/// already overdue, 100 s charged in all: armed, it fires at once.
+fn overdue_wait(state: SessionState) -> SessionMeta {
+    let mut meta = meta(state);
+    meta.agents.insert(
+        "a1".to_owned(),
+        AgentMeta {
+            retry: Some(RetryMeta {
+                kind: "rate_limit".into(),
+                due_ms: ctx::engine::now_unix_ms() - 5_000,
+                charged_s: 60,
+            }),
+            rate_waited_s: 100,
+            rate_backoff: 1,
+            ..fake_root("es-wait")
+        },
+    );
+    meta.config.engine = "fake".into();
+    meta.config.model = Some("fake-1".into());
+    meta.config.profiles = BTreeMap::from([("fake".into(), "default".into())]);
+    meta
+}
+
+#[tokio::test]
+async fn a_wire_kill_of_a_stored_session_never_arms_its_pending_retry() {
+    let d = core_daemon(SLOW_SCRIPT).await;
+    // An orphaned session: armed, its retry would read running again.
+    d.ctx
+        .store()
+        .create_session("s-wait", &overdue_wait(SessionState::Orphaned))
+        .unwrap();
+
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+    send_req(
+        &mut client,
+        "k1",
+        &Request::SessionKill(SessionKill {
+            session: "s-wait".into(),
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "kill failed: {res:?}");
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(d.driver.engine_execs(), 0, "the retry never fired");
+    let stored = d.ctx.store().read_meta("s-wait").unwrap();
+    assert_eq!(stored.state, SessionState::Killed);
+    assert_eq!(stored.agents["a1"].retry, None);
+    let states: Vec<SessionState> =
+        common_fake::decode(&d.ctx.store().events_after("s-wait", 0).unwrap())
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::SessionState(s) => Some(s.state),
+                _ => None,
+            })
+            .collect();
+    assert_eq!(
+        states,
+        vec![SessionState::Killed],
+        "nothing re-armed the wait"
+    );
+}
+
+#[tokio::test]
+async fn a_wire_interrupt_of_a_stored_session_cancels_its_overdue_retry_and_refunds_it() {
+    let d = core_daemon(SLOW_SCRIPT).await;
+    d.ctx
+        .store()
+        .create_session("s-cut", &overdue_wait(SessionState::Running))
+        .unwrap();
+
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+    send_req(
+        &mut client,
+        "i1",
+        &Request::SessionInterrupt(SessionInterrupt {
+            session: "s-cut".into(),
+            agent: None,
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "interrupt failed: {res:?}");
+
+    // The interrupt reached the retry before anything armed it.
+    let row = d.ctx.store().read_meta("s-cut").unwrap().agents["a1"].clone();
+    assert_eq!(row.retry, None);
+    assert_eq!((row.rate_waited_s, row.rate_backoff), (40, 1));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(d.driver.engine_execs(), 0, "no nudge turn started");
+    let events = common_fake::decode(&d.ctx.store().events_after("s-cut", 0).unwrap());
+    assert_eq!(common_fake::interrupts(&events), vec!["a1"]);
+    assert!(!events.iter().any(|e| matches!(e, Event::TurnStarted(_))));
+}
+
 #[tokio::test]
 async fn a_reserved_tool_name_fails_the_register_request() {
     let d = core_daemon(SLOW_SCRIPT).await;
@@ -2046,29 +2150,7 @@ async fn tool_register_adopts_a_stored_session() {
             ..SessionSpec::default()
         },
         state: SessionState::Running,
-        agents: BTreeMap::from([(
-            "a1".to_owned(),
-            AgentMeta {
-                parent_id: None,
-                engine: "fake".into(),
-                model: "fake-1".into(),
-                effort: None,
-                definition: None,
-                tools: None,
-                max_turns: None,
-                system_prompt_extra: None,
-                depth: 0,
-                status: None,
-                engine_sessions: BTreeMap::from([("fake".into(), "es-reg".into())]),
-                engine_marks: BTreeMap::new(),
-                turns_used: 0,
-                spent_usd: 0.0,
-                native: None,
-                anchors: Vec::new(),
-                usage_baselines: BTreeMap::new(),
-                queue: Vec::new(),
-            },
-        )]),
+        agents: BTreeMap::from([("a1".to_owned(), fake_root("es-reg"))]),
         pins: BTreeMap::new(),
         kit: None,
     };
@@ -2127,29 +2209,7 @@ async fn adoption_never_binds_another_deployments_container() {
             ..SessionSpec::default()
         },
         state: SessionState::Running,
-        agents: BTreeMap::from([(
-            "a1".to_owned(),
-            AgentMeta {
-                parent_id: None,
-                engine: "fake".into(),
-                model: "fake-1".into(),
-                effort: None,
-                definition: None,
-                tools: None,
-                max_turns: None,
-                system_prompt_extra: None,
-                depth: 0,
-                status: None,
-                engine_sessions: BTreeMap::from([("fake".into(), "es-foreign".into())]),
-                engine_marks: BTreeMap::new(),
-                turns_used: 0,
-                spent_usd: 0.0,
-                native: None,
-                anchors: Vec::new(),
-                usage_baselines: BTreeMap::new(),
-                queue: Vec::new(),
-            },
-        )]),
+        agents: BTreeMap::from([("a1".to_owned(), fake_root("es-foreign"))]),
         pins: BTreeMap::new(),
         kit: None,
     };

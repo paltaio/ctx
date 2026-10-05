@@ -166,6 +166,38 @@ pub struct AgentMeta {
     /// it as a binding entry at the tail; it is never written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queue: Vec<QueuedInput>,
+    /// The agent's scheduled retry, present while one is pending. It
+    /// survives a daemon restart: the next start adopts the session and
+    /// re-arms it at its due time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryMeta>,
+    /// Seconds charged against the session's `rate_limit_wait_max_s`
+    /// since the agent's last completed turn; restored on adoption.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub rate_waited_s: u64,
+    /// Rate-limit waits with no usable reset since the agent's last
+    /// completed turn, each one step of the backoff schedule; restored
+    /// on adoption.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub rate_backoff: u32,
+}
+
+/// A pending retry as the agent row records it. The nudge its turn
+/// resumes with follows from `kind`; a kind this build does not know is
+/// dropped at adoption.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetryMeta {
+    /// What the retry waits out; `rate_limit` for a rate-limit wait.
+    pub kind: String,
+    /// When the retry fires, as wall-clock unix milliseconds.
+    pub due_ms: i64,
+    /// The policy seconds the wait charged to `rate_waited_s`, refunded
+    /// when an interrupt cancels it.
+    pub charged_s: u64,
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 /// One queue entry. Its text is verbatim, any `[ctx] ` harness prefix
@@ -319,6 +351,12 @@ struct AgentMetaCompat {
     usage_baselines: BTreeMap<String, UsageBaseline>,
     #[serde(default)]
     queue: Vec<QueuedInput>,
+    #[serde(default)]
+    retry: Option<RetryMeta>,
+    #[serde(default)]
+    rate_waited_s: u64,
+    #[serde(default)]
+    rate_backoff: u32,
 }
 
 impl From<AgentMetaCompat> for AgentMeta {
@@ -354,6 +392,9 @@ impl From<AgentMetaCompat> for AgentMeta {
             anchors: raw.anchors,
             usage_baselines: raw.usage_baselines,
             queue,
+            retry: raw.retry,
+            rate_waited_s: raw.rate_waited_s,
+            rate_backoff: raw.rate_backoff,
         }
     }
 }

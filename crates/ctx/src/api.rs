@@ -1127,8 +1127,11 @@ impl Ctx {
     /// container is found (the registry binding, or label discovery when
     /// none is bound) and quiesced so a resume never races a leftover
     /// engine process, the stored session is adopted, and its harness
-    /// and egress-proxy sockets are re-bound. Idempotent: a session this
-    /// core already runs only gets its sockets ensured, with no quiesce.
+    /// and egress-proxy sockets are re-bound. A pending retry the session
+    /// recorded then arms: it fires at its recorded due time, at once when
+    /// that has passed. Idempotent: a session this core already runs only
+    /// gets its sockets ensured and any unarmed retry armed, with no
+    /// quiesce.
     ///
     /// # Errors
     ///
@@ -1136,6 +1139,52 @@ impl Ctx {
     /// engine in its agent table, a failed discovery or quiesce, or
     /// sockets that cannot be bound.
     pub async fn adopt_session(&self, sid: &str) -> Result<(), CtxError> {
+        self.adopt_unarmed(sid).await?;
+        self.inner.manager.arm_retries(sid).await?;
+        Ok(())
+    }
+
+    /// Adopts every stored session that is not killed and whose meta
+    /// records a pending retry on a live agent, as [`Ctx::adopt_session`]
+    /// does, so the retry fires at its due time after a restart. Run it
+    /// at start, before serving callers. A session that fails to adopt
+    /// is logged and left as stored, so a later adoption still re-arms
+    /// it. Returns the sids adopted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot be listed.
+    pub async fn adopt_pending_retries(&self) -> Result<Vec<String>, CtxError> {
+        let listing = {
+            let store = Arc::clone(&self.inner.store);
+            tokio::task::spawn_blocking(move || store.list_sessions())
+                .await
+                .map_err(|_| CtxError::Task)??
+        };
+        let mut adopted = Vec::new();
+        for (sid, meta) in listing.sessions {
+            let pending = meta.state != SessionState::Killed
+                && meta
+                    .agents
+                    .values()
+                    .any(|agent| agent.status.is_none() && agent.retry.is_some());
+            if !pending {
+                continue;
+            }
+            match self.adopt_session(&sid).await {
+                Ok(()) => adopted.push(sid),
+                Err(e) => tracing::warn!(sid, error = %e, "pending retry adoption failed"),
+            }
+        }
+        Ok(adopted)
+    }
+
+    /// Adopts a stored session as [`Ctx::adopt_session`] does but leaves
+    /// a restored retry unarmed, for a caller that arms it after its own
+    /// request or kills the session. A task this call created is dropped
+    /// again when its sockets cannot be bound, so the record stays on
+    /// disk for the next adoption.
+    pub(crate) async fn adopt_unarmed(&self, sid: &str) -> Result<(), CtxError> {
         if self.inner.manager.has_session(sid) {
             return self.serve_sockets(sid).await;
         }
@@ -1167,8 +1216,14 @@ impl Ctx {
             }
         }
         self.inner.registry.quiesce(sid).await?;
-        self.inner.manager.adopt_session(sid).await?;
-        self.serve_sockets(sid).await
+        let created = self.inner.manager.adopt_session(sid).await?;
+        let served = self.serve_sockets(sid).await;
+        if served.is_err() && created {
+            self.inner.manager.forget_session(sid);
+            self.inner.harness.stop_session(sid).await;
+            self.inner.proxy.stop_session(sid).await;
+        }
+        served
     }
 
     /// Removes a finished session from the store: its task handle is
@@ -1490,25 +1545,49 @@ impl Session {
     /// Kills the session: running turns terminate, live agents finish as
     /// killed, the session's sockets close, its crate-registered tool
     /// handlers and callback dispatcher are dropped, and its sandbox is
-    /// destroyed.
+    /// destroyed. A stored session without a live task is adopted first;
+    /// one already killed is a no-op.
     ///
     /// # Errors
     ///
     /// Returns an error for a missing session or a sandbox that cannot be
     /// destroyed.
     pub async fn kill(&self) -> Result<(), CtxError> {
-        self.inner.manager.kill(&self.sid).await?;
-        self.inner.teardown_session(&self.sid).await
+        self.kill_adopting(None).await
     }
 
     /// Kills the session as [`Session::kill`] does, recording the given
     /// reason on the killed transition.
     pub(crate) async fn kill_with_reason(&self, reason: &str) -> Result<(), CtxError> {
-        self.inner
-            .manager
-            .kill_with_reason(&self.sid, reason)
-            .await?;
+        self.kill_adopting(Some(reason)).await
+    }
+
+    /// Kills the session, adopting a stored one without a live task first
+    /// so the same teardown runs; that adoption never arms a pending
+    /// retry, and the kill clears it. A stored session already killed is
+    /// a no-op.
+    async fn kill_adopting(&self, reason: Option<&str>) -> Result<(), CtxError> {
+        match self.kill_task(reason).await {
+            Err(SessionError::NotFound { .. }) => {
+                let core = Ctx {
+                    inner: Arc::clone(&self.inner),
+                };
+                match core.adopt_unarmed(&self.sid).await {
+                    Ok(()) => self.kill_task(reason).await?,
+                    Err(CtxError::Session(SessionError::Killed { .. })) => return Ok(()),
+                    Err(e) => return Err(e),
+                }
+            }
+            killed => killed?,
+        }
         self.inner.teardown_session(&self.sid).await
+    }
+
+    async fn kill_task(&self, reason: Option<&str>) -> Result<(), SessionError> {
+        match reason {
+            Some(reason) => self.inner.manager.kill_with_reason(&self.sid, reason).await,
+            None => self.inner.manager.kill(&self.sid).await,
+        }
     }
 
     /// Registers a callback tool served by an async closure, in the same

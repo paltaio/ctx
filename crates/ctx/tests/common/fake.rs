@@ -986,6 +986,8 @@ pub(crate) fn two_engine_spec(prompt: &str, other: &str) -> SessionCreate {
 pub(crate) struct FaultStore {
     inner: Arc<FsStore>,
     fail_append: AtomicBool,
+    /// Arms `fail_append` at the first `rate.limited` append.
+    fail_from_rate_limited: AtomicBool,
     fail_raw: AtomicBool,
     cap_next_events_after: Mutex<Option<u64>>,
 }
@@ -995,6 +997,7 @@ impl FaultStore {
         Arc::new(Self {
             inner,
             fail_append: AtomicBool::new(false),
+            fail_from_rate_limited: AtomicBool::new(false),
             fail_raw: AtomicBool::new(false),
             cap_next_events_after: Mutex::new(None),
         })
@@ -1003,6 +1006,12 @@ impl FaultStore {
     /// Makes every later [`Store::append_event`] fail.
     pub(crate) fn fail_appends(&self) {
         self.fail_append.store(true, Ordering::SeqCst);
+    }
+
+    /// Makes the first `rate.limited` append fail, and every append
+    /// after it.
+    pub(crate) fn fail_from_rate_limited(&self) {
+        self.fail_from_rate_limited.store(true, Ordering::SeqCst);
     }
 
     /// Makes every later [`Store::create_raw_turn`] fail.
@@ -1039,6 +1048,11 @@ impl Store for FaultStore {
     }
 
     fn append_event(&self, sid: &str, event: &Event) -> Result<EventFrame, StoreError> {
+        if self.fail_from_rate_limited.load(Ordering::SeqCst)
+            && matches!(event, Event::RateLimited(_))
+        {
+            self.fail_append.store(true, Ordering::SeqCst);
+        }
         if self.fail_append.load(Ordering::SeqCst) {
             return Err(injected_fault());
         }
