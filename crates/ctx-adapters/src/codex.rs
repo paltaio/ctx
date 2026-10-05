@@ -36,10 +36,10 @@ use tokio_util::sync::CancellationToken;
 use ctx_engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, ForkPrefix, HealthReport,
     IoStep, LOGIN_SILENCE_TIMEOUT, LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome,
-    LoginPromptDetail, LoginSink, ModelInfo, NativeEnd, NativeOp, Profile, ProfileAuth,
-    RateLimitSignal, Sandbox, SessionFile, SilenceDeadline, SteerAdvert, SteerClass, TurnCarry,
-    TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo, credentials_mtime, degraded,
-    error_message, failed, line_echoes_value, now_unix_ms, oauth_status, proxy_env,
+    LoginPromptDetail, LoginSink, ModelInfo, NativeEnd, NativeOp, OverloadSignal, Profile,
+    ProfileAuth, RateLimitSignal, Sandbox, SessionFile, SilenceDeadline, SteerAdvert, SteerClass,
+    TurnCarry, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo, credentials_mtime,
+    degraded, error_message, failed, line_echoes_value, now_unix_ms, oauth_status, proxy_env,
     read_credentials_json, remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported,
     uuid_v4,
 };
@@ -2075,7 +2075,16 @@ impl CodexParser {
             .as_ref()
             .and_then(|s| s.reset_unix)
             .or_else(|| retry_reset(&detail, now));
+        self.outcome.overload = None;
         self.outcome.rate_limit = Some(RateLimitSignal { reset_unix, detail });
+    }
+
+    /// Flags the turn for the capacity backoff. The overload is the
+    /// turn's terminal failure, so it clears a rate-limit flag set
+    /// earlier in the turn.
+    fn flag_overload(&mut self, detail: String) {
+        self.outcome.rate_limit = None;
+        self.outcome.overload = Some(OverloadSignal { detail });
     }
 
     fn into_outcome(self) -> TurnOutcome {
@@ -2088,8 +2097,8 @@ impl CodexParser {
 
     /// Ends the turn failed on an engine-reported error: logs the decoded
     /// message once across the `error`/`turn.failed` pair, and flags a
-    /// failure whose text names a lost engine session or a reached usage
-    /// limit.
+    /// failure whose text names a lost engine session, a reached usage
+    /// limit, or a model at capacity.
     fn fail(&mut self, message: Option<String>) -> Vec<Event> {
         self.outcome.end = Some(TurnEnd::Failed);
         let Some(message) = message else {
@@ -2098,7 +2107,9 @@ impl CodexParser {
         if is_lost_session(&message) {
             self.outcome.lost_session = true;
         }
-        if is_rate_limit_text(&message) {
+        if message.contains(MODEL_AT_CAPACITY) {
+            self.flag_overload(message.clone());
+        } else if is_rate_limit_text(&message) {
             self.flag_rate_limit(message.clone());
         }
         if self.fatal_logged.as_deref() == Some(message.as_str()) {
@@ -2724,10 +2735,10 @@ impl CodexAppServerParser {
             // A server error report: transient when `willRetry` (the
             // server retries and the turn keeps running), with a
             // terminal failure still arriving via `turn/completed`.
-            // Only the usage-limit classification is consumed here -
-            // it flags the turn for the rate-limit policy - and the
-            // frame otherwise rides the degraded path like any shape
-            // the session does not consume.
+            // Only the limit and capacity classification is consumed
+            // here - it flags the turn for the rate-limit policy or the
+            // capacity backoff - and the frame otherwise rides the
+            // degraded path like any shape the session does not consume.
             "error" => {
                 let error = params.and_then(|p| p.get("error"));
                 let message = error
@@ -2738,7 +2749,7 @@ impl CodexAppServerParser {
                     .and_then(|p| p.get("willRetry"))
                     .and_then(Value::as_bool)
                     == Some(true);
-                self.note_usage_limit(error, message.as_deref(), will_retry);
+                self.classify_error(error, message.as_deref(), will_retry);
                 vec![degraded(line)]
             }
             "account/rateLimits/updated" => self.on_rate_limits(params),
@@ -2850,28 +2861,39 @@ impl CodexAppServerParser {
     }
 
     /// Ends the turn failed on the engine's error object; a usage-limit
-    /// classification flags the turn with the rate-limit signal.
+    /// classification flags the turn with the rate-limit signal and a
+    /// capacity one with the overload signal. The typed classification
+    /// runs after the message copy's, so the type decides.
     fn fail_error(&mut self, error: Option<&Value>, fallback: Option<String>) -> Vec<Event> {
         let message = error
             .and_then(|e| e.get("message"))
             .and_then(Value::as_str)
             .map(decode_error_message)
             .or(fallback);
-        self.note_usage_limit(error, message.as_deref(), false);
-        self.fatal(message)
+        let events = self.fatal(message.clone());
+        self.classify_error(error, message.as_deref(), false);
+        events
     }
 
-    /// Flags the turn for the rate-limit policy when an error object
-    /// names a reached usage or rate limit, by its typed `codexErrorInfo`
-    /// or its message copy. A `rateLimitExceeded` the server will retry
-    /// flags neither by type nor by its "rate limit exceeded: " copy: the
-    /// retry may succeed, and a later failure that exhausts the retries
-    /// reports it again.
-    fn note_usage_limit(&mut self, error: Option<&Value>, message: Option<&str>, will_retry: bool) {
-        let typed = match error
+    /// Flags the turn when an error object names a model at capacity or
+    /// a reached usage or rate limit, by its typed `codexErrorInfo` or
+    /// its message copy. A `serverOverloaded` the server will retry flags
+    /// nothing, and one it will not flags the overload signal alone. A
+    /// `rateLimitExceeded` the server will retry flags neither by type
+    /// nor by its "rate limit exceeded: " copy: the retry may succeed,
+    /// and a later failure that exhausts the retries reports it again.
+    fn classify_error(&mut self, error: Option<&Value>, message: Option<&str>, will_retry: bool) {
+        let info = error
             .and_then(|e| e.get("codexErrorInfo"))
-            .and_then(Value::as_str)
-        {
+            .and_then(Value::as_str);
+        if info == Some("serverOverloaded") {
+            if !will_retry {
+                let detail = message.unwrap_or(MODEL_AT_CAPACITY).to_owned();
+                self.exec.flag_overload(detail);
+            }
+            return;
+        }
+        let typed = match info {
             Some("usageLimitExceeded") => true,
             Some("rateLimitExceeded") => !will_retry,
             _ => false,
@@ -3637,6 +3659,10 @@ fn is_lost_session(message: &str) -> bool {
 
 /// The prefix of the engine's provider rate-limit failure copy.
 const RATE_LIMIT_EXCEEDED: &str = "rate limit exceeded: ";
+
+/// The leading sentence of the engine's model-at-capacity failure copy,
+/// "Selected model is at capacity. Please try a different model.".
+const MODEL_AT_CAPACITY: &str = "Selected model is at capacity";
 
 /// Whether an engine error text carries the backend's usage-limit copy
 /// or a provider rate-limit failure.

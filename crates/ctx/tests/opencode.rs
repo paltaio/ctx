@@ -837,7 +837,47 @@ fn a_429_error_flags_the_rate_limit_and_still_fails_the_turn() {
         "the typed event carries no reset time"
     );
     assert!(signal.detail.contains("status 429"), "{}", signal.detail);
+    assert_eq!(outcome.overload, None, "a 429 is never an overload");
     assert!(!outcome.lost_session);
+}
+
+#[test]
+fn an_overloaded_or_at_capacity_error_flags_the_overload() {
+    // Synthetic streams: the captured 401 envelope of error-bad-key.jsonl
+    // with a 529 "Overloaded" payload, and with the statusless retryable
+    // payload of a provider stream error whose message carries the
+    // engine's at-capacity retry wording.
+    for (name, detail) in [
+        (
+            "error-overloaded-synthetic.jsonl",
+            "opencode turn failed: APIError: Overloaded (status 529, retryable true)",
+        ),
+        (
+            "error-at-capacity-synthetic.jsonl",
+            "opencode turn failed: APIError: Provider is currently at capacity. \
+             Please try again later. (retryable true)",
+        ),
+    ] {
+        let (_, outcome) = parse_fixture(name);
+        assert_eq!(outcome.end, Some(TurnEnd::Failed));
+        assert_eq!(outcome.rate_limit, None);
+        let signal = outcome
+            .overload
+            .expect("the capacity failure is the signal");
+        assert_eq!(signal.detail, detail);
+    }
+}
+
+#[test]
+fn a_retryable_network_error_without_a_status_is_not_an_overload() {
+    // The network-unreachable shape opencode 1.18.18 reports once its
+    // provider retries run out.
+    let mut parser = OpencodeParser::default();
+    let line = r#"{"type":"error","timestamp":1,"sessionID":"ses_1","error":{"name":"APIError","data":{"message":"Cannot connect to API: Unable to connect. Is the computer able to access the url?","isRetryable":true,"metadata":{"url":"https://openrouter.ai/api/v1/chat/completions"}}}}"#;
+    let _ = parser.feed_line(line);
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert_eq!(outcome.overload, None);
 }
 
 #[test]

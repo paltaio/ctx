@@ -26,8 +26,9 @@ use serde_json::{Map, Value, json};
 
 use ctx_engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx,
-    LoginFlow, ModelInfo, Profile, ProfileAuth, RateLimitSignal, Sandbox, SessionFile, TurnEnd,
-    TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo, degraded, proxy_env, unsupported,
+    LoginFlow, ModelInfo, OverloadSignal, Profile, ProfileAuth, RateLimitSignal, Sandbox,
+    SessionFile, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo, degraded,
+    proxy_env, unsupported,
 };
 use ctx_image::config::EngineSettingsConfig;
 use ctx_wire::kits::ResolvedKit;
@@ -525,11 +526,12 @@ fn effective_prompt(t: &TurnSpec) -> String {
 /// is a failure, and anything else leaves the end unclassified for
 /// the interrupt and engine-death machinery. An `APIError` with
 /// `statusCode` 429 also flags the rate-limit signal, reset instant
-/// absent - the typed event carries none. A resume against an id the
-/// engine store lacks fails pre-network with zero stdout and one
-/// stderr line, `Error: Session not found` once ANSI-stripped; the
-/// lost-session flag lands only when that line arrives on a stream
-/// with no owned stdout events.
+/// absent - the typed event carries none - and one at capacity flags
+/// the overload signal. A resume against an id the engine store lacks
+/// fails pre-network with zero stdout and one stderr line, `Error:
+/// Session not found` once ANSI-stripped; the lost-session flag lands
+/// only when that line arrives on a stream with no owned stdout
+/// events.
 #[derive(Debug, Default)]
 pub struct OpencodeParser {
     outcome: TurnOutcome,
@@ -722,7 +724,9 @@ impl OpencodeParser {
     /// `APIError` with `statusCode` 429 also flags the turn for the
     /// rate-limit policy - status 429 alone, never 5xx or
     /// `isRetryable` - with no reset instant, the event carrying
-    /// none.
+    /// none. An `APIError` with `statusCode` 529, or a retryable one
+    /// with no status whose message names a provider at capacity,
+    /// flags the turn for the capacity backoff instead.
     fn fail(&mut self, error: Option<&Value>) -> Vec<Event> {
         self.outcome.end = Some(TurnEnd::Failed);
         let name = error
@@ -737,30 +741,55 @@ impl OpencodeParser {
         {
             let _ = write!(message, ": {text}");
         }
+        let status = field("statusCode").and_then(Value::as_u64);
+        let retryable = field("isRetryable").and_then(Value::as_bool);
         let mut detail = Vec::new();
         if let Some(reference) = field("ref").and_then(Value::as_str) {
             detail.push(format!("ref {reference}"));
         }
-        if let Some(status) = field("statusCode").and_then(Value::as_u64) {
+        if let Some(status) = status {
             detail.push(format!("status {status}"));
         }
-        if let Some(retryable) = field("isRetryable").and_then(Value::as_bool) {
+        if let Some(retryable) = retryable {
             detail.push(format!("retryable {retryable}"));
         }
         if !detail.is_empty() {
             let _ = write!(message, " ({})", detail.join(", "));
         }
-        if name == "APIError" && field("statusCode").and_then(Value::as_u64) == Some(429) {
-            self.outcome.rate_limit = Some(RateLimitSignal {
-                reset_unix: None,
-                detail: message.clone(),
-            });
+        if name == "APIError" {
+            let text = field("message").and_then(Value::as_str).unwrap_or("");
+            if status == Some(429) {
+                self.outcome.overload = None;
+                self.outcome.rate_limit = Some(RateLimitSignal {
+                    reset_unix: None,
+                    detail: message.clone(),
+                });
+            } else if status == Some(529)
+                || (status.is_none() && retryable == Some(true) && is_capacity_text(text))
+            {
+                self.outcome.rate_limit = None;
+                self.outcome.overload = Some(OverloadSignal {
+                    detail: message.clone(),
+                });
+            }
         }
         vec![Event::Log(Log {
             level: "error".to_owned(),
             message,
         })]
     }
+}
+
+/// Whether a provider error message names a provider at capacity.
+/// Retryable network and timeout failures share the error's shape and
+/// match none of the wordings.
+fn is_capacity_text(message: &str) -> bool {
+    let message = message.to_lowercase();
+    message.contains("currently at capacity")
+        || message.contains("temporarily at capacity")
+        || message
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| word == "overloaded")
 }
 
 /// The `tool.started`/`tool.finished` pair one `tool_use` part yields.

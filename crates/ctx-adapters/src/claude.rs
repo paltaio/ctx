@@ -31,12 +31,12 @@ use ctx_engine::{
     AccountInfo, AuthStatus, Compaction, Engine, EngineError, EngineId, ExecSpec, ForkPrefix,
     HealthReport, IoStep, LOGIN_CREDENTIAL_POLL, LOGIN_EXIT_GRACE, LOGIN_SILENCE_TIMEOUT, LoginCtx,
     LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo,
-    NativeEnd, NativeOp, Profile, ProfileAuth, RateLimitSignal, Sandbox, SessionFile, SettingsFile,
-    SilenceDeadline, SteerAdvert, SteerClass, SteerFiles, ToolSurface, TurnEnd, TurnOutcome,
-    TurnParser, TurnSpec, TurnUsage, UsageInfo, credentials_fresh, credentials_mtime, degraded,
-    error_message, failed, line_echoes_value, nonempty, now_unix_ms, oauth_status, proxy_env,
-    read_credentials_json, remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported,
-    uuid_v4,
+    NativeEnd, NativeOp, OverloadSignal, Profile, ProfileAuth, RateLimitSignal, Sandbox,
+    SessionFile, SettingsFile, SilenceDeadline, SteerAdvert, SteerClass, SteerFiles, ToolSurface,
+    TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo, credentials_fresh,
+    credentials_mtime, degraded, error_message, failed, line_echoes_value, nonempty, now_unix_ms,
+    oauth_status, proxy_env, read_credentials_json, remove_credentials_file, rfc3339_utc,
+    run_login_scaffold, unsupported, uuid_v4,
 };
 use ctx_image::config::EngineSettingsConfig;
 use ctx_sandbox::{ExecHandle, SandboxError, SandboxId};
@@ -1649,6 +1649,9 @@ pub struct ClaudeParser {
     /// Whether a `system/init` line arrived this turn; a resume of a
     /// missing conversation fails before the CLI emits one.
     saw_init: bool,
+    /// Whether the turn's most recent `system/api_retry` retried an
+    /// overloaded API; a failed `result` without a status reads it.
+    retry_overloaded: bool,
 }
 
 /// What kind of native node a task backs.
@@ -1880,6 +1883,7 @@ impl ClaudeParser {
                     .and_then(Value::as_str)
                     .unwrap_or("api retry")
                     .to_owned();
+                self.retry_overloaded = error == "overloaded";
                 // A retry driven by a rate limit flags the turn, so a turn
                 // that then fails goes to the rate-limit policy; retries
                 // for other transient errors stay engine-death material.
@@ -2078,6 +2082,16 @@ impl ClaudeParser {
         }
         events.extend(self.harvest_runtime_window(record));
         self.outcome.end = Some(classify_result(record));
+        if is_overloaded_result(record, self.retry_overloaded) {
+            let detail = record
+                .get("result")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .unwrap_or("overloaded")
+                .to_owned();
+            self.outcome.rate_limit = None;
+            self.outcome.overload = Some(OverloadSignal { detail });
+        }
         if !self.saw_init && is_lost_session(record) {
             self.outcome.lost_session = true;
         }
@@ -2696,6 +2710,22 @@ fn classify_result(record: &Map<String, Value>) -> TurnEnd {
         return TurnEnd::Interrupted;
     }
     TurnEnd::Failed
+}
+
+/// Whether a `result` line ends the turn on an overloaded API once the
+/// CLI's own retries ran out: an `api_error` terminal error whose
+/// status is 529, or that carries no status after the turn's latest
+/// `system/api_retry` retried an overload.
+fn is_overloaded_result(record: &Map<String, Value>, retry_overloaded: bool) -> bool {
+    if record.get("is_error").and_then(Value::as_bool) != Some(true)
+        || record.get("terminal_reason").and_then(Value::as_str) != Some("api_error")
+    {
+        return false;
+    }
+    match record.get("api_error_status").and_then(Value::as_u64) {
+        Some(status) => status == 529,
+        None => retry_overloaded,
+    }
 }
 
 /// The `errors[]` prefix of a `--resume` whose conversation the CLI

@@ -1052,6 +1052,7 @@ fn no_fixture_line_degrades() {
         "failing-turn.jsonl",
         "file-change.jsonl",
         "interrupt.jsonl",
+        "overloaded-turn-synthetic.jsonl",
         "rate-limited-turn.jsonl",
         "rate-limited-turn-typographic.jsonl",
         "reasoning.jsonl",
@@ -1249,6 +1250,28 @@ fn a_usage_limited_turn_with_the_typographic_apostrophe_flags_the_rate_limit() {
         .rate_limit
         .expect("the usage-limit copy is the signal");
     assert!(signal.detail.contains("try again at 9:33 PM"));
+}
+
+#[test]
+fn a_model_at_capacity_turn_flags_the_overload() {
+    // Synthetic stream: rate-limited-turn.jsonl with its error copy
+    // replaced by the engine's `CodexErr::ServerOverloaded` text.
+    let (_, outcome) = parse_fixture("overloaded-turn-synthetic.jsonl");
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert_eq!(outcome.rate_limit, None);
+    let signal = outcome.overload.expect("the capacity copy is the signal");
+    assert_eq!(
+        signal.detail,
+        "Selected model is at capacity. Please try a different model."
+    );
+
+    // A 5xx retry run the engine did not type as overloaded stays
+    // engine-death material.
+    let (_, outcome) = parse_lines(&[
+        r#"{"type":"turn.started"}"#,
+        r#"{"type":"error","message":"exceeded retry limit, last status: 503 Service Unavailable, request id: req_1"}"#,
+    ]);
+    assert_eq!(outcome.overload, None);
 }
 
 #[test]
@@ -3451,6 +3474,60 @@ fn a_rate_limit_failure_flags_on_its_copy_once_the_retries_run_out() {
         signal.detail,
         "rate limit exceeded: Rate limit reached for requests"
     );
+}
+
+// Synthetic frames: `ErrorNotification` and `TurnError` as the
+// app-server protocol serializes them, carrying the
+// `CodexErrorInfo::ServerOverloaded` mapping and the engine's
+// `CodexErr::ServerOverloaded` text.
+const OVERLOADED_ERROR: &str = r#"{"message":"Selected model is at capacity. Please try a different model.","codexErrorInfo":"serverOverloaded","additionalDetails":null,"misalignment":null}"#;
+
+fn overloaded_notification(will_retry: bool) -> String {
+    format!(
+        r#"{{"method":"error","params":{{"error":{OVERLOADED_ERROR},"willRetry":{will_retry},"threadId":"th-1","turnId":"tu-1"}}}}"#
+    )
+}
+
+fn failed_turn(error: &str) -> String {
+    format!(
+        r#"{{"method":"turn/completed","params":{{"turn":{{"id":"tu-1","status":"failed","error":{error}}}}}}}"#
+    )
+}
+
+#[test]
+fn a_typed_overload_flags_the_overload_and_not_the_rate_limit() {
+    let mut parser = started_drive();
+    parser.feed_line(
+        r#"{"method":"error","params":{"error":{"message":"You've hit your usage limit. Try again at 3:45 PM.","codexErrorInfo":"usageLimitExceeded"},"willRetry":true,"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    parser.feed_line(&overloaded_notification(false));
+    parser.feed_line(&failed_turn(OVERLOADED_ERROR));
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert_eq!(
+        outcome.rate_limit, None,
+        "the terminal overload clears the earlier rate-limit flag"
+    );
+    let signal = outcome.overload.expect("the typed overload is the signal");
+    assert_eq!(
+        signal.detail,
+        "Selected model is at capacity. Please try a different model."
+    );
+}
+
+#[test]
+fn a_retried_overload_does_not_label_a_later_failure() {
+    let mut parser = started_drive();
+    parser.feed_line(&overloaded_notification(true));
+    assert!(!parser.turn_over(), "a retried error does not end the turn");
+    // A 5xx retry run serializes as `responseTooManyFailedAttempts`.
+    parser.feed_line(&failed_turn(
+        r#"{"message":"exceeded retry limit, last status: 503 Service Unavailable","codexErrorInfo":{"responseTooManyFailedAttempts":{"httpStatusCode":503}},"additionalDetails":null,"misalignment":null}"#,
+    ));
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert_eq!(outcome.overload, None);
+    assert_eq!(outcome.rate_limit, None);
 }
 
 #[test]

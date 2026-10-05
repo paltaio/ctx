@@ -2415,6 +2415,53 @@ fn a_rate_limit_flavored_api_retry_flags_the_turn() {
     );
 }
 
+/// Parses the exhausted-overload fixture with its `result` line's
+/// `"api_error_status":529` replaced by `status`.
+fn exhausted_overload_with_status(status: &str) -> TurnOutcome {
+    let captured = fs::read_to_string(common_turn::fixture_path(
+        "claude",
+        "exhausted-overload-synthetic.jsonl",
+    ))
+    .unwrap();
+    let mut parser = ClaudeParser::default();
+    for line in captured.lines() {
+        parser.feed_line(&line.replace(
+            r#""api_error_status":529"#,
+            &format!(r#""api_error_status":{status}"#),
+        ));
+    }
+    Box::new(parser).finish()
+}
+
+#[test]
+fn an_exhausted_overload_result_flags_the_overload_and_clears_the_rate_limit() {
+    // Synthetic stream: basic-turn.jsonl's 2.1.201 prologue, a recovered
+    // 429 retry, two overload retries, then the exhausted-retry synthetic
+    // assistant and a zero-usage `result` carrying the exhausted-retry
+    // fields claude 2.1.286 emits (`is_error`, `api_error_status` 529,
+    // `terminal_reason` `api_error`).
+    let (_, outcome) = parse_fixture("exhausted-overload-synthetic.jsonl");
+    assert_eq!(
+        outcome.rate_limit, None,
+        "the overload clears the recovered 429 retry's flag"
+    );
+    let signal = outcome.overload.expect("the 529 result is the signal");
+    assert!(
+        signal.detail.starts_with("API Error: 529"),
+        "{}",
+        signal.detail
+    );
+
+    // With no status, the turn's latest retry decides.
+    let outcome = exhausted_overload_with_status("null");
+    assert_eq!(outcome.rate_limit, None);
+    assert!(outcome.overload.is_some());
+
+    // A recovered overload retry does not label an unrelated failure.
+    let outcome = exhausted_overload_with_status("400");
+    assert_eq!(outcome.overload, None);
+}
+
 #[test]
 fn the_harvested_session_id_is_readable_mid_turn() {
     let mut parser = ClaudeParser::default();
