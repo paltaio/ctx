@@ -580,10 +580,11 @@ pub enum NativeOp {
         /// layer to stamp.
         update: TaskUpdate,
     },
-    /// Events normalized from a node's transcript tail, attributed by
-    /// the session layer to the node open under `key`. Built by the
-    /// turn driver as it feeds tailed lines through
-    /// [`TurnParser::feed_transcript_line`], never by a parser itself.
+    /// Events attributed by the session layer to the node open under
+    /// `key`; dropped when no node is open under it. Built by the turn
+    /// driver as it feeds tailed lines through
+    /// [`TurnParser::feed_transcript_line`], and by a parser for a
+    /// record its own stream tags with the node's spawning call.
     Events { key: String, events: Vec<Event> },
     /// A native node reached an engine-reported end.
     Close { key: String, end: NativeEnd },

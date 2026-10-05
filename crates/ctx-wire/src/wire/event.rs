@@ -29,6 +29,7 @@ wire_enum! {
         "tool.started" => ToolStarted(ToolStarted),
         "tool.output" => ToolOutput(ToolOutput),
         "tool.finished" => ToolFinished(ToolFinished),
+        "tool.denied" => ToolDenied(ToolDenied),
         "task.update" => TaskUpdate(TaskUpdate),
         "tool.callback" => ToolCallback(ToolCallback),
         "approval.requested" => ApprovalRequested(ApprovalRequested),
@@ -492,6 +493,42 @@ pub struct ToolFinished {
     pub result: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// A tool call or a shell command was refused. `tool.denied` has no
+/// ordering guarantee against the denied call's [`ToolStarted`] or
+/// [`ToolFinished`], and for a call attributed to a native node either
+/// of those may never arrive. `call_id` and `tool` are set for every
+/// kind but `guard`, and `command` is set when the refused call is a
+/// shell call. `reason` is human-readable and unstable: callers branch
+/// on `kind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDenied {
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    pub reason: String,
+    pub kind: DenialKind,
+}
+
+/// What refused a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DenialKind {
+    /// The engine's configured permission mode or rule.
+    Rule,
+    /// The engine's own safety check.
+    Safety,
+    /// A ctx approval resolved as a deny: an operator deny, a lapsed
+    /// window, or an unreachable harness.
+    Approval,
+    /// The ctx command guard refused a command inside a shell call; the
+    /// call itself is not named.
+    Guard,
 }
 
 /// A lifecycle report on engine-managed background work. Phases are

@@ -225,6 +225,30 @@ fn projected_queue(store: &FsStore, sid: &str) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn an_engine_denial_is_stored_under_the_managers_agent_id() {
+    let rig = rig(&[lines(&[
+        session_line("es1"),
+        r#"{"emit":{"type":"tool.denied","data":{"agent_id":"","call_id":"c1","tool":"bash","command":"rm -rf ./*","reason":"denied","kind":"rule"}}}"#.to_owned(),
+        final_line("done"),
+        EXIT_OK.to_owned(),
+    ])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("do it"))
+        .await
+        .unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Event::ToolDenied(d) if d.agent_id == "a1" && d.call_id.as_deref() == Some("c1")
+        )),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_single_quiet_turn_completes_the_session() {
     let rig = rig(&[lines(&[
         session_line("es1"),

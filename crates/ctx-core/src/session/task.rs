@@ -1331,6 +1331,7 @@ fn attribute(event: Event, agent: &str) -> Event {
         Event::AgentReasoning(e) => Some(&mut e.agent_id),
         Event::AgentInput(e) => Some(&mut e.agent_id),
         Event::ToolStarted(e) => Some(&mut e.agent_id),
+        Event::ToolDenied(e) => Some(&mut e.agent_id),
         Event::TaskUpdate(e) => Some(&mut e.agent_id),
         Event::ToolCallback(e) => Some(&mut e.agent_id),
         Event::ApprovalRequested(e) => Some(&mut e.agent_id),

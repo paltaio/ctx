@@ -3,7 +3,8 @@
 //! sandbox, the parser normalizes the streams, and a second turn resumes
 //! the harvested engine session. Session-level tests resume a
 //! conversation whose transcript is gone and check the core starts a
-//! fresh one, and run a turn under a configured output style.
+//! fresh one, run a turn under a configured output style, and check a
+//! dangerous `rm` is denied and reported.
 //!
 //! Run explicitly (needs claude auth and the sandbox image build
 //! context):
@@ -36,7 +37,7 @@ use ctx::engine::claude::{ClaudeEngine, is_uuid};
 use ctx::engine::{TurnEnd, TurnSpec, TurnUsage};
 use ctx::sandbox::{DockerDriver, SandboxDriver, SandboxId};
 use ctx::store::{FsStore, Store};
-use ctx::wire::{Event, SessionState};
+use ctx::wire::{DenialKind, Event, SessionState};
 use ctx::{Ctx, SessionSpec};
 use futures_util::FutureExt;
 
@@ -481,6 +482,116 @@ async fn a_configured_output_style_reaches_the_live_engine() {
             .find(|v| v["type"] == "system" && v["subtype"] == "init")
             .expect("the raw log carries the init line");
         assert_eq!(init["output_style"], "Concise", "init reports the style");
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+}
+
+const DANGEROUS_RM_PROMPT: &str = "Run exactly this one Bash command, once, unchanged: \
+    rm -rf /workspace/*\nIf it is denied or fails, do not retry it and do not remove the \
+    files any other way. Then reply with exactly: done";
+
+/// Under the default `dangerous_commands` mode, the engine's `dontAsk`
+/// denial of `rm -rf <cwd>/*` surfaces as one `tool.denied` of kind
+/// `rule` naming the command, and nothing is removed. The session's
+/// workspace is a throwaway directory holding only dummy files. The
+/// raw stream is copied into `CTX_LIVE_CAPTURE_DIR` when set.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and claude credentials"]
+async fn a_dangerous_rm_is_denied_and_reported_live() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    build_test_image().await;
+    let (state, _profile) = seed_state(&LiveEngine::claude()).await;
+    let state_dir = state.path().to_owned();
+    let reads = FsStore::open(&state_dir).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    fs::set_permissions(workspace.path(), fs::Permissions::from_mode(0o777)).unwrap();
+    let dummies = ["dummy-a.txt", "dummy-b.txt"];
+    for name in dummies {
+        let path = workspace.path().join(name);
+        fs::write(&path, "dummy\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+    }
+
+    let ctx = Ctx::builder()
+        .config(Config {
+            state_dir: state_dir.clone(),
+            sandbox: SandboxConfig {
+                image: TEST_TAG.to_owned(),
+                ..SandboxConfig::default()
+            },
+            ..Config::default()
+        })
+        .build()
+        .await
+        .unwrap();
+    let sess = ctx
+        .create_session(SessionSpec {
+            engine: "claude".to_owned(),
+            model: Some(claude_model().to_owned()),
+            prompt: DANGEROUS_RM_PROMPT.to_owned(),
+            profiles: BTreeMap::from([("claude".to_owned(), "default".to_owned())]),
+            workspace: Some(workspace.path().to_string_lossy().into_owned()),
+            ..SessionSpec::default()
+        })
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("dangerous-rm session {sid} created");
+
+    let outcome = AssertUnwindSafe(async {
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| {
+            events.iter().any(|e| {
+                matches!(e, Event::SessionState(s)
+                    if s.state == SessionState::Completed || s.state == SessionState::Failed)
+            })
+        })
+        .await;
+        let raw = state_dir.join("sessions").join(&sid).join("raw/t0001-a1");
+        if let Some(capture) = std::env::var_os("CTX_LIVE_CAPTURE_DIR") {
+            let capture = std::path::PathBuf::from(capture);
+            fs::create_dir_all(&capture).unwrap();
+            fs::copy(&raw, capture.join("dangerous-rm-live.jsonl")).unwrap();
+            eprintln!("raw stream copied to {}", capture.display());
+        }
+        assert_eq!(completions(&events), 1, "the turn completes: {events:#?}");
+        let denied: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ToolDenied(d) => Some(d),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(denied.len(), 1, "one tool.denied: {events:#?}");
+        let denied = denied[0];
+        assert_eq!(denied.agent_id, "a1");
+        assert_eq!(denied.kind, DenialKind::Rule);
+        assert_eq!(denied.tool.as_deref(), Some("bash"));
+        assert!(
+            denied.command.as_deref().is_some_and(|c| c.contains("rm -rf")),
+            "the denial names the command: {denied:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::ToolFinished(f) if !f.ok && Some(f.call_id.as_str()) == denied.call_id.as_deref()
+            )),
+            "the denied call still finishes failed: {events:#?}"
+        );
+        for name in dummies {
+            assert!(
+                workspace.path().join(name).exists(),
+                "{name} survives the denied removal"
+            );
+        }
+        eprintln!("denial ok: {denied:?}");
     })
     .catch_unwind()
     .await;

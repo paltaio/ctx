@@ -16,7 +16,7 @@ use ctx::engine::{
 };
 use ctx::kits::{KitManifest, KitSkill, McpServer, McpTransport, ResolvedKit};
 use ctx::profiles::ProfileKind;
-use ctx::wire::{Event, TaskPhase, TaskUsage};
+use ctx::wire::{DenialKind, Event, TaskPhase, TaskUsage, ToolDenied, ToolFinished};
 use tokio::time::timeout;
 
 #[path = "common/driver.rs"]
@@ -1443,13 +1443,168 @@ fn a_multi_pair_stream_diffs_its_final_result_against_the_baseline() {
     );
 }
 
-#[test]
-fn a_permission_denied_line_is_ignored() {
-    let mut parser = ClaudeParser::default();
-    let events = parser.feed_line(
-        r#"{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"toolu_01","decision_reason_type":"mode","message":"Permission to use Bash has been denied because Claude Code is running in don't ask mode.","session_id":"3b7c9e21-5d4f-4a8b-9c6e-0f2a1d8e7b54"}"#,
+fn denials(events: &[Event]) -> Vec<&ToolDenied> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolDenied(d) => Some(d),
+            _ => None,
+        })
+        .collect()
+}
+
+fn finishes(events: &[Event]) -> Vec<&ToolFinished> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolFinished(f) => Some(f),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Parses a denial capture and checks the shape every one shares: the
+/// `Bash` call starts, is denied, and still finishes failed, with one
+/// `tool.denied` naming the call and its command. Returns the denial.
+fn single_denial(name: &str) -> ToolDenied {
+    let (events, outcome) = parse_fixture(name);
+    let types: Vec<&str> = events.iter().map(Event::wire_type).collect();
+    assert_eq!(
+        types,
+        ["log", "tool.started", "tool.denied", "tool.finished"]
     );
-    assert!(events.is_empty(), "no event, no degraded warn: {events:?}");
+    let [denied] = denials(&events)[..] else {
+        panic!("one denial: {events:?}");
+    };
+    assert_eq!(denied.call_id.as_deref(), Some("toolu_<1>"));
+    assert_eq!(denied.tool.as_deref(), Some("bash"));
+    assert_eq!(denied.command.as_deref(), Some(r#"rm -rf "$D"/*"#));
+    let [finished] = finishes(&events)[..] else {
+        panic!("one finish: {events:?}");
+    };
+    assert_eq!(Some(finished.call_id.as_str()), denied.call_id.as_deref());
+    assert!(!finished.ok, "the denied call still finishes failed");
+    assert!(finished.error.is_some());
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    denied.clone()
+}
+
+// The `dangerous-rm-*` and `classifier-interrupted` fixtures are live
+// captures from claude 2.1.286 on claude-sonnet-5-5 (2026-10-05),
+// trimmed to the lines the parser maps; ids, session ids, and paths are
+// placeholders.
+
+#[test]
+fn a_dont_ask_denial_maps_to_a_rule_denial() {
+    let denied = single_denial("dangerous-rm-dontask.jsonl");
+    assert_eq!(denied.kind, DenialKind::Rule);
+    assert!(
+        denied
+            .reason
+            .starts_with("Permission to use Bash has been denied because Claude Code is running in don't ask mode."),
+        "the record's message is the reason: {}",
+        denied.reason
+    );
+}
+
+#[test]
+fn a_safety_check_denial_maps_to_safety_with_the_decision_reason() {
+    let denied = single_denial("dangerous-rm-safety-check.jsonl");
+    assert_eq!(denied.kind, DenialKind::Safety);
+    assert_eq!(
+        denied.reason,
+        r#"Dangerous rm operation on possibly-empty variable path: "$D"/* in `rm -rf "$D"/*` (rewrite it as "${D:?}"/* or use a literal path)"#,
+        "decision_reason wins over message"
+    );
+}
+
+#[test]
+fn a_hook_denial_maps_to_approval() {
+    let denied = single_denial("dangerous-rm-hook.jsonl");
+    assert_eq!(denied.kind, DenialKind::Approval);
+    assert_eq!(denied.reason, "probe hook denied this call");
+}
+
+#[test]
+fn a_classifier_interruption_is_no_denial() {
+    let (events, _) = parse_fixture("classifier-interrupted.jsonl");
+    assert!(denials(&events).is_empty(), "{events:?}");
+    let [finished] = finishes(&events)[..] else {
+        panic!("one finish: {events:?}");
+    };
+    assert_eq!(finished.call_id, "toolu_<1>");
+    assert!(!finished.ok);
+}
+
+#[test]
+fn a_denial_of_an_unannounced_or_non_shell_call_carries_no_command() {
+    let (events, _) = feed(
+        Box::new(ClaudeParser::default()),
+        &[
+            r#"{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"toolu_01","decision_reason_type":"mode","message":"denied"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_02","name":"WebFetch","input":{"command":"rm -rf /tmp/x","url":"https://example.com"}}]}}"#,
+            r#"{"type":"system","subtype":"permission_denied","tool_name":"WebFetch","tool_use_id":"toolu_02","decision_reason_type":"mode","message":"denied"}"#,
+        ],
+    );
+    let commands: Vec<_> = denials(&events)
+        .iter()
+        .map(|d| (d.tool.as_deref(), d.command.as_deref()))
+        .collect();
+    assert_eq!(commands, [(Some("bash"), None), (Some("web_fetch"), None)]);
+}
+
+#[test]
+fn a_denial_record_without_a_call_or_a_reason_degrades() {
+    for line in [
+        r#"{"type":"system","subtype":"permission_denied","tool_name":"Bash","message":"denied"}"#,
+        r#"{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"toolu_01","message":""}"#,
+    ] {
+        let (events, _) = feed(Box::new(ClaudeParser::default()), &[line]);
+        assert!(denials(&events).is_empty(), "{line}");
+        assert_eq!(warnings(&events).len(), 1, "{line}");
+    }
+}
+
+// The tagged records below are synthetic: no capture shows a native
+// subagent's denial on the parent stream.
+
+#[test]
+fn a_tagged_denial_attributes_to_the_node_owning_the_spawning_call() {
+    let mut parser = ClaudeParser::default();
+    parser.feed_line(
+        r#"{"type":"system","subtype":"task_started","task_id":"a1b2c3","tool_use_id":"toolu_agent","description":"cleanup","task_type":"local_agent"}"#,
+    );
+    parser.take_native_ops();
+    let tagged_call = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_child","name":"Bash","input":{"command":"rm -rf /"}}]},"parent_tool_use_id":"toolu_agent"}"#;
+    let tagged_denial = r#"{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"toolu_child","decision_reason_type":"mode","message":"denied","parent_tool_use_id":"toolu_agent"}"#;
+    let mut events = parser.feed_line(tagged_call);
+    events.extend(parser.feed_line(tagged_denial));
+    assert!(denials(&events).is_empty(), "{events:?}");
+    let ops = parser.take_native_ops();
+    let [NativeOp::Events { key, events }] = ops.as_slice() else {
+        panic!("one node-keyed events op: {ops:?}");
+    };
+    assert_eq!(key, "a1b2c3");
+    let [denied] = denials(events)[..] else {
+        panic!("one denial: {events:?}");
+    };
+    assert_eq!(denied.call_id.as_deref(), Some("toolu_child"));
+    assert_eq!(denied.command.as_deref(), Some("rm -rf /"));
+
+    // A tag no node owns leaves the denial with the carrying agent.
+    let orphan = tagged_denial.replace("toolu_agent", "toolu_other");
+    let events = parser.feed_line(&orphan);
+    assert_eq!(denials(&events).len(), 1, "{events:?}");
+    assert!(parser.take_native_ops().is_empty());
+
+    // So does a tag whose node has closed.
+    parser.feed_line(
+        r#"{"type":"system","subtype":"task_notification","task_id":"a1b2c3","tool_use_id":"toolu_agent","status":"completed","summary":"ok"}"#,
+    );
+    parser.take_native_ops();
+    let events = parser.feed_line(tagged_denial);
+    assert_eq!(denials(&events).len(), 1, "{events:?}");
+    assert!(parser.take_native_ops().is_empty());
 }
 
 #[test]

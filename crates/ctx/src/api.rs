@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::config::{Config, EgressConfig, SandboxConfig, SessionDefaults};
+use crate::config::{Config, DangerousCommands, EgressConfig, SandboxConfig, SessionDefaults};
 use crate::egress::proxy::{EgressProxy, ProxyError};
 use crate::engine::claude::{ClaudeEngine, ClaudeSettings, USAGE_WINDOW};
 use crate::engine::codex::{CodexEngine, CodexSettings};
@@ -155,8 +155,9 @@ impl CtxBuilder {
     ///
     /// Returns an error for an empty `state_dir`, an invalid
     /// `egress.extra_allow` entry, an invalid
-    /// `[engines.<id>.settings]` entry, an unusable Docker endpoint, or
-    /// a state directory that cannot be opened.
+    /// `[engines.<id>.settings]` entry, a `dangerous_commands` mode the
+    /// engine does not support, an unusable Docker endpoint, or a state
+    /// directory that cannot be opened.
     #[expect(
         clippy::too_many_lines,
         reason = "one linear assembly; splitting scatters the wiring"
@@ -184,6 +185,7 @@ impl CtxBuilder {
             });
         }
         validate_egress_config(&egress)?;
+        validate_dangerous_commands(&engine_configs)?;
         let store: Arc<dyn Store> = if let Some(store) = self.store {
             store
         } else {
@@ -293,6 +295,25 @@ fn validate_egress_config(egress: &EgressConfig) -> Result<(), CtxError> {
         }
     }
     Ok(())
+}
+
+/// Refuses a `dangerous_commands` mode the engine does not support.
+/// Every engine supports `engine` alone.
+fn validate_dangerous_commands(
+    engine_configs: &BTreeMap<String, crate::config::EngineConfig>,
+) -> Result<(), CtxError> {
+    match engine_configs
+        .iter()
+        .find(|(_, config)| config.dangerous_commands != DangerousCommands::Engine)
+    {
+        Some((id, config)) => Err(CtxError::Config {
+            detail: format!(
+                "[engines.{id}] dangerous_commands = {:?} is not supported on {id}",
+                config.dangerous_commands.as_str()
+            ),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Builds one engine's login wiring when its binary is pinned; an

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ctx::config::{Config, EngineSettingsConfig};
+use ctx::config::{Config, DangerousCommands, EngineSettingsConfig};
 use ctx::engine::fake::FakeEngine;
 use ctx::engine::{ExecSpec, now_unix_ms};
 use ctx::harness::AnswerError;
@@ -1161,6 +1161,40 @@ async fn a_grok_session_without_any_model_fails_as_no_model() {
         ),
         "got {err}"
     );
+}
+
+#[tokio::test]
+async fn a_dangerous_commands_mode_other_than_engine_fails_the_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    for (engine, mode) in [
+        ("claude", DangerousCommands::Ask),
+        ("grok", DangerousCommands::Guard),
+    ] {
+        let mut config = config(dir.path());
+        config.engines.insert(
+            engine.to_owned(),
+            ctx::config::EngineConfig {
+                dangerous_commands: mode,
+                ..ctx::config::EngineConfig::default()
+            },
+        );
+        let err = Ctx::builder()
+            .config(config)
+            .driver(Arc::clone(&driver) as Arc<dyn SandboxDriver>)
+            .build()
+            .await
+            .err()
+            .unwrap();
+        let expected = format!(
+            "[engines.{engine}] dangerous_commands = {:?} is not supported on {engine}",
+            mode.as_str()
+        );
+        assert!(
+            matches!(&err, CtxError::Config { detail } if *detail == expected),
+            "{engine} {mode:?}: {err}"
+        );
+    }
 }
 
 #[tokio::test]

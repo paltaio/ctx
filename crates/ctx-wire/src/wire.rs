@@ -74,12 +74,13 @@ pub use event::{
     AgentCarry, AgentCompacted, AgentEngine, AgentFinished, AgentInput, AgentModel,
     AgentModelDiverged, AgentReasoning, AgentSource, AgentStarted, AgentStatus, AgentSteered,
     AgentText, ApprovalRequested, BridgeCancel, BridgeChunk, BridgeExec, BridgeOp, BridgeRead,
-    BridgeRequest, BridgeWrite, CarryDelivery, CarryElision, ContextUsage, Delivery, EngineAttempt,
-    Event, ForkInitiator, ForkMechanism, LockConflict, Log, LoginDone, LoginPrompt, Notify,
-    QuestionAsked, QuestionExpired, QuestionOption, QuestionSpec, RateLimited, RateLimitedAction,
-    SessionBroken, SessionForked, SessionKit, SessionLineage, SessionProfile, SessionResult,
-    SessionState, SessionStateChange, TaskPhase, TaskUpdate, TaskUsage, ToolCallback, ToolFinished,
-    ToolOutput, ToolStarted, TurnInterrupted, TurnStarted, TurnUsage, Usage,
+    BridgeRequest, BridgeWrite, CarryDelivery, CarryElision, ContextUsage, Delivery, DenialKind,
+    EngineAttempt, Event, ForkInitiator, ForkMechanism, LockConflict, Log, LoginDone, LoginPrompt,
+    Notify, QuestionAsked, QuestionExpired, QuestionOption, QuestionSpec, RateLimited,
+    RateLimitedAction, SessionBroken, SessionForked, SessionKit, SessionLineage, SessionProfile,
+    SessionResult, SessionState, SessionStateChange, TaskPhase, TaskUpdate, TaskUsage,
+    ToolCallback, ToolDenied, ToolFinished, ToolOutput, ToolStarted, TurnInterrupted, TurnStarted,
+    TurnUsage, Usage,
 };
 pub use framing::{FrameCodec, FrameReader, FrameWriter, FramingError};
 pub use request::{

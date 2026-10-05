@@ -147,9 +147,38 @@ pub struct EngineConfig {
     /// engine model-name rule both miss; ignored by engines that
     /// report their window at runtime.
     pub default_window: Option<u64>,
+    /// What ctx does with a shell command the engine flags as
+    /// dangerous.
+    pub dangerous_commands: DangerousCommands,
     /// Engine-native settings, validated and rendered by the engine's
     /// adapter into the native settings its execs load.
     pub settings: EngineSettingsConfig,
+}
+
+/// The `dangerous_commands` modes. A mode the engine does not support
+/// fails `CtxBuilder::build`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DangerousCommands {
+    /// The exec is unchanged: the engine denies what its own policy
+    /// denies, and each denial it reports surfaces as `tool.denied`.
+    #[default]
+    Engine,
+    /// The engine's dangerous-command asks become ctx approvals.
+    Ask,
+    /// A ctx-side guard refuses dangerous `rm` invocations.
+    Guard,
+}
+
+impl DangerousCommands {
+    /// The config value naming this mode.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Engine => "engine",
+            Self::Ask => "ask",
+            Self::Guard => "guard",
+        }
+    }
 }
 
 /// An engine's native-settings surface (`[engines.<id>.settings]`).
@@ -679,6 +708,30 @@ mod tests {
                 "thinking",
             ]
         );
+    }
+
+    #[test]
+    fn the_dangerous_commands_key_takes_three_values_outside_settings() {
+        let absent: Config = toml::from_str("[engines.claude]\n").unwrap();
+        assert_eq!(
+            absent.engines["claude"].dangerous_commands,
+            DangerousCommands::Engine
+        );
+        for mode in [
+            DangerousCommands::Engine,
+            DangerousCommands::Ask,
+            DangerousCommands::Guard,
+        ] {
+            let text = format!("[engines.codex]\ndangerous_commands = {:?}", mode.as_str());
+            let config: Config = toml::from_str(&text).unwrap();
+            assert_eq!(config.engines["codex"].dangerous_commands, mode);
+        }
+        for text in [
+            "[engines.claude]\ndangerous_commands = \"off\"",
+            "[engines.claude.settings]\ndangerous_commands = \"engine\"",
+        ] {
+            assert!(toml::from_str::<Config>(text).is_err(), "accepted {text:?}");
+        }
     }
 
     #[test]

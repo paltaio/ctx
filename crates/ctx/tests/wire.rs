@@ -13,17 +13,17 @@ use ctx::wire::{
     AgentCarry, AgentCompacted, AgentDefinition, AgentEngine, AgentFinished, AgentInput,
     AgentModel, AgentSource, AgentStarted, AgentStatus, AgentSteered, AgentText, ApprovalMode,
     ApprovalPolicy, ApprovalTimeout, Caps, CarryDelivery, CarryElision, ContextBudget,
-    ContextBudgetPolicy, ContextStep, DecodeError, Delivery, EgressSpec, EngineBinaryStatus,
-    EngineDeathPolicy, ErrorCode, Event, EventFrame, ForkInitiator, ForkMechanism, ForkWorkspace,
-    Frame, FrameCodec, FrameReader, FrameWriter, Hello, ImageReport, ImageStatusOk, KitList,
-    KitListOk, KitRow, KitSurface, Lineage, Policies, ProfileAuth, ProfileAuthState, QuestionAsked,
-    QuestionExpired, QuestionOption, QuestionPolicy, QuestionSpec, RateLimitAction,
-    RateLimitPolicy, RateLimited, RateLimitedAction, ReqFrame, Request, ResFrame, SessionAttachOk,
-    SessionBroken, SessionCreate, SessionCreateOk, SessionFork, SessionForkOk, SessionForked,
-    SessionInterrupt, SessionKit, SessionLineage, SessionListOk, SessionRun, SessionSend,
-    SessionState, SessionStateChange, SessionSteer, SessionSteerOk, SteerCapability, TaskPhase,
-    TaskUpdate, TaskUsage, ToolRegister, ToolSpec, ToolStarted, TurnInterrupted, TurnStarted,
-    TurnUsage, Usage,
+    ContextBudgetPolicy, ContextStep, DecodeError, Delivery, DenialKind, EgressSpec,
+    EngineBinaryStatus, EngineDeathPolicy, ErrorCode, Event, EventFrame, ForkInitiator,
+    ForkMechanism, ForkWorkspace, Frame, FrameCodec, FrameReader, FrameWriter, Hello, ImageReport,
+    ImageStatusOk, KitList, KitListOk, KitRow, KitSurface, Lineage, Policies, ProfileAuth,
+    ProfileAuthState, QuestionAsked, QuestionExpired, QuestionOption, QuestionPolicy, QuestionSpec,
+    RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction, ReqFrame, Request, ResFrame,
+    SessionAttachOk, SessionBroken, SessionCreate, SessionCreateOk, SessionFork, SessionForkOk,
+    SessionForked, SessionInterrupt, SessionKit, SessionLineage, SessionListOk, SessionRun,
+    SessionSend, SessionState, SessionStateChange, SessionSteer, SessionSteerOk, SteerCapability,
+    TaskPhase, TaskUpdate, TaskUsage, ToolDenied, ToolRegister, ToolSpec, ToolStarted,
+    TurnInterrupted, TurnStarted, TurnUsage, Usage,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -1161,6 +1161,68 @@ fn the_delivery_enum_rejects_unknown_members() {
     };
     assert!(matches!(
         Event::decode(&frame.r#type, &frame.data),
+        Err(DecodeError::Payload(_))
+    ));
+}
+
+#[test]
+fn a_tool_denied_event_round_trips() {
+    let engine = Event::ToolDenied(ToolDenied {
+        agent_id: "a1".into(),
+        call_id: Some("toolu_01".into()),
+        tool: Some("bash".into()),
+        command: Some(r#"rm -rf "$D"/*"#.into()),
+        reason: "denied in don't ask mode".into(),
+        kind: DenialKind::Rule,
+    });
+    assert_eq!(engine.wire_type(), "tool.denied");
+    assert_eq!(
+        engine.to_data().unwrap(),
+        json!({
+            "agent_id": "a1",
+            "call_id": "toolu_01",
+            "tool": "bash",
+            "command": r#"rm -rf "$D"/*"#,
+            "reason": "denied in don't ask mode",
+            "kind": "rule"
+        })
+    );
+    // A guard refusal names no call: the optional fields are omitted.
+    let guard = Event::ToolDenied(ToolDenied {
+        agent_id: "a1".into(),
+        call_id: None,
+        tool: None,
+        command: Some("rm -rf /".into()),
+        reason: "refused rm of /".into(),
+        kind: DenialKind::Guard,
+    });
+    assert_eq!(
+        guard.to_data().unwrap(),
+        json!({"agent_id":"a1","command":"rm -rf /","reason":"refused rm of /","kind":"guard"})
+    );
+    for (seq, event) in [engine, guard].iter().enumerate() {
+        let frame = EventFrame::new("s1", seq as u64, event).unwrap();
+        let text = serde_json::to_string(&Frame::Event(frame)).unwrap();
+        let Frame::Event(parsed) = serde_json::from_str::<Frame>(&text).unwrap() else {
+            panic!("expected an event frame");
+        };
+        assert_eq!(&Event::decode(&parsed.r#type, &parsed.data).unwrap(), event);
+    }
+}
+
+#[test]
+fn the_denial_kind_wire_names_are_a_closed_set() {
+    for (kind, name) in [
+        (DenialKind::Rule, "rule"),
+        (DenialKind::Safety, "safety"),
+        (DenialKind::Approval, "approval"),
+        (DenialKind::Guard, "guard"),
+    ] {
+        assert_eq!(serde_json::to_value(kind).unwrap(), json!(name));
+    }
+    let data = json!({"agent_id":"a1","reason":"no","kind":"policy"});
+    assert!(matches!(
+        Event::decode("tool.denied", &data),
         Err(DecodeError::Payload(_))
     ));
 }

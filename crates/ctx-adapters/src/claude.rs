@@ -42,8 +42,8 @@ use ctx_image::config::EngineSettingsConfig;
 use ctx_sandbox::{ExecHandle, SandboxError, SandboxId};
 use ctx_wire::kits::{McpServer, McpTransport, ResolvedKit};
 use ctx_wire::wire::{
-    AgentInput, AgentModelDiverged, AgentReasoning, AgentText, EngineAttempt, Event, Log,
-    TaskPhase, TaskUpdate, TaskUsage, ToolFinished, ToolStarted, error_chain,
+    AgentInput, AgentModelDiverged, AgentReasoning, AgentText, DenialKind, EngineAttempt, Event,
+    Log, TaskPhase, TaskUpdate, TaskUsage, ToolDenied, ToolFinished, ToolStarted, error_chain,
 };
 
 pub const ENGINE_ID: &str = "claude";
@@ -1601,6 +1601,12 @@ pub struct ClaudeParser {
     outcome: TurnOutcome,
     /// Tool calls already announced: tool use id to normalized tool name.
     tools_started: HashMap<String, String>,
+    /// The `command` input of every `Bash` call seen this turn, keyed by
+    /// tool use id, for the denial record that may name the call later.
+    shell_commands: HashMap<String, String>,
+    /// The spawning call of every task backing a still-open native node:
+    /// tool use id to task id, the node's key.
+    task_calls: HashMap<String, String>,
     /// The latest whole-conversation occupancy snapshot, from each
     /// assistant snapshot's `message.usage`.
     occupancy: Option<u64>,
@@ -1695,11 +1701,8 @@ impl TurnParser for ClaudeParser {
         // traffic streaming inline in the parent's stdout. It is not the
         // parent's conversation, so it feeds neither the text events nor
         // the occupancy gauge.
-        if record
-            .get("parent_tool_use_id")
-            .is_some_and(|id| !id.is_null())
-        {
-            return vec![degraded(line)];
+        if let Some(tag) = record.get("parent_tool_use_id").filter(|id| !id.is_null()) {
+            return self.on_tagged(&record, tag.as_str(), line);
         }
         self.harvest_session(&record);
         match record.get("type").and_then(Value::as_str) {
@@ -1904,11 +1907,13 @@ impl ClaudeParser {
                     retry_at: None,
                 })]
             }
-            // Request-cycle and thinking-budget telemetry,
-            // background-task bookkeeping, and tool permission denials,
-            // whose paired `tool_result` already reports the call as
-            // failed; the raw log keeps the payloads.
-            // `model_refusal_fallback` joins them but for a
+            Some("permission_denied") => match self.denial_event(record) {
+                Some(denied) => vec![denied],
+                None => vec![degraded(line)],
+            },
+            // Request-cycle and thinking-budget telemetry and
+            // background-task bookkeeping; the raw log keeps the
+            // payloads. `model_refusal_fallback` joins them but for a
             // stronger reason: it is deliberately suppressed from the
             // normalized wire so its claude-shaped refusal category,
             // explanation, and request id never leak onto an
@@ -1919,8 +1924,7 @@ impl ClaudeParser {
                 "status"
                 | "thinking_tokens"
                 | "background_tasks_changed"
-                | "model_refusal_fallback"
-                | "permission_denied",
+                | "model_refusal_fallback",
             ) => Vec::new(),
             // The engine compacted its conversation in place; the marker
             // can precede `system/init` (a manual `/compact` runs before
@@ -1956,6 +1960,75 @@ impl ClaudeParser {
             Some("task_progress") => self.on_task_progress(record),
             _ => vec![degraded(line)],
         }
+    }
+
+    /// The `tool.denied` a `system/permission_denied` record maps to;
+    /// `None` when the record names no call or carries no reason text.
+    fn denial_event(&self, record: &Map<String, Value>) -> Option<Event> {
+        let field = |name: &str| {
+            record
+                .get(name)
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+        };
+        let call_id = field("tool_use_id")?;
+        let reason = field("decision_reason").or_else(|| field("message"))?;
+        // The hooks ctx authors deny a call only on a ctx approval, so a
+        // hook denial is an approval resolved as a deny.
+        let kind = match field("decision_reason_type") {
+            Some("safetyCheck") => DenialKind::Safety,
+            Some("hook") => DenialKind::Approval,
+            _ => DenialKind::Rule,
+        };
+        Some(Event::ToolDenied(ToolDenied {
+            agent_id: String::new(),
+            call_id: Some(call_id.to_owned()),
+            tool: field("tool_name").map(normalize_tool),
+            command: self.shell_commands.get(call_id).cloned(),
+            reason: reason.to_owned(),
+            kind,
+        }))
+    }
+
+    /// A line tagged with `parent_tool_use_id` puts nothing typed on the
+    /// carrying stream, except a denial record: its `tool.denied` goes
+    /// through the ops channel to the native node whose spawning call
+    /// the tag names, or to the carrying agent when no node owns it. A
+    /// tagged assistant line's `Bash` commands are kept for such a
+    /// record.
+    fn on_tagged(
+        &mut self,
+        record: &Map<String, Value>,
+        tag: Option<&str>,
+        line: &str,
+    ) -> Vec<Event> {
+        match record.get("type").and_then(Value::as_str) {
+            Some("assistant") => {
+                if let Some(content) = record
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_array)
+                {
+                    keep_shell_commands(content, &mut self.shell_commands);
+                }
+            }
+            Some("system")
+                if record.get("subtype").and_then(Value::as_str) == Some("permission_denied") =>
+            {
+                if let Some(denied) = self.denial_event(record) {
+                    if let Some(key) = tag.and_then(|tag| self.task_calls.get(tag)) {
+                        self.native_ops.push(NativeOp::Events {
+                            key: key.clone(),
+                            events: vec![denied],
+                        });
+                        return Vec::new();
+                    }
+                    return vec![denied];
+                }
+            }
+            _ => {}
+        }
+        vec![degraded(line)]
     }
 
     fn on_assistant(&mut self, record: &Map<String, Value>) -> Vec<Event> {
@@ -2010,6 +2083,7 @@ impl ClaudeParser {
         }
         let mut events = self.divergence_event();
         if let Some(content) = content {
+            keep_shell_commands(content, &mut self.shell_commands);
             let normalized = assistant_events(
                 content,
                 &tool_display_names(record),
@@ -2277,6 +2351,21 @@ fn tool_display_names(record: &Map<String, Value>) -> HashMap<&str, &str> {
         .collect()
 }
 
+fn keep_shell_commands(content: &[Value], commands: &mut HashMap<String, String>) {
+    for block in content {
+        if block.get("type").and_then(Value::as_str) == Some("tool_use")
+            && block.get("name").and_then(Value::as_str) == Some("Bash")
+            && let Some(id) = block.get("id").and_then(Value::as_str)
+            && let Some(command) = block
+                .get("input")
+                .and_then(|input| input.get("command"))
+                .and_then(Value::as_str)
+        {
+            commands.insert(id.to_owned(), command.to_owned());
+        }
+    }
+}
+
 /// Normalizes one assistant message's content blocks: whole-text
 /// snapshots, thinking blocks, and first-seen tool starts, deduplicated
 /// against `tools_started`.
@@ -2461,6 +2550,9 @@ impl ClaudeParser {
             }
             _ => return vec![Event::TaskUpdate(update)],
         };
+        if let Some(call) = &update.call_id {
+            self.task_calls.insert(call.clone(), update.task_id.clone());
+        }
         self.native_ops.push(NativeOp::Open {
             key: update.task_id.clone(),
             parent: None,
@@ -2511,6 +2603,7 @@ impl ClaudeParser {
             return vec![Event::TaskUpdate(update)];
         }
         let key = update.task_id.clone();
+        self.task_calls.retain(|_, task| *task != key);
         let end = match update.status.as_deref() {
             Some("completed") => NativeEnd::Completed {
                 message: update.summary.clone(),
