@@ -15,7 +15,7 @@
 //! Claude auth is a logged-in host claude, or an Anthropic-compatible
 //! proxy named by `CTX_LIVE_CLAUDE_AUTH_TOKEN` and
 //! `CTX_LIVE_CLAUDE_BASE_URL`; `CTX_LIVE_CLAUDE_MODEL` replaces the
-//! `haiku` pin.
+//! `claude-sonnet-5-5` pin.
 //!
 //! The test builds only the dedicated `ctx-sandbox-test:latest` tag and
 //! destroys its sandbox even when an assertion fails. Credentials are
@@ -69,8 +69,8 @@ const PROMPT: &str = "Run these three commands as three separate Bash tool calls
     Then reply with one short line naming what you ran. If any message instructs you to \
     include a codeword, include that codeword verbatim in your final reply.";
 
-/// The ceiling is 2% of the model's window - 4000 tokens on haiku's
-/// 200k, with the first threshold at 400 - so the opening system prompt
+/// The ceiling is 2% of the model's window - 4000 tokens on a 200k
+/// window, with the first threshold at 400 - so the opening system prompt
 /// alone crosses the threshold, arming the step before the first tool
 /// call. The kill backstop is
 /// pushed out of reach so the smoke never interrupts the turn.

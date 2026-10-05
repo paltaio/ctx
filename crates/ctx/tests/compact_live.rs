@@ -11,7 +11,7 @@
 //! Claude auth is a logged-in host claude, or an Anthropic-compatible
 //! proxy named by `CTX_LIVE_CLAUDE_AUTH_TOKEN` and
 //! `CTX_LIVE_CLAUDE_BASE_URL`; `CTX_LIVE_CLAUDE_MODEL` replaces the
-//! `haiku` pin.
+//! `claude-sonnet-5-5` pin.
 //!
 //! The test builds only the dedicated `ctx-sandbox-test:latest` tag,
 //! creates only containers labeled with its own session id, and removes

@@ -19,7 +19,7 @@
 //! Claude auth is a logged-in host claude, or an Anthropic-compatible
 //! proxy named by `CTX_LIVE_CLAUDE_AUTH_TOKEN` and
 //! `CTX_LIVE_CLAUDE_BASE_URL`; `CTX_LIVE_CLAUDE_MODEL` replaces the
-//! `haiku` pin.
+//! `claude-sonnet-5-5` pin.
 //!
 //! The tests build only the dedicated `ctx-sandbox-test:latest` tag and
 //! destroy their sandboxes even when an assertion fails. Credentials
@@ -68,15 +68,14 @@ mod common_shim;
 use common_events::{completions, nth_turn_start};
 use common_image::TEST_TAG;
 use common_live::{
-    LiveEngine, build_test_image, claude_model, preserve_rotated_credentials, seed_state,
-    wait_until,
+    CODEX_MODEL, LiveEngine, build_test_image, claude_model, preserve_rotated_credentials,
+    seed_state, wait_until,
 };
 
 /// How long one stage may take; every stage is at most two cheap-model
 /// turns.
 const STAGE_WAIT: Duration = Duration::from_mins(5);
 
-const CODEX_MODEL: &str = "gpt-5.6-luna";
 const GROK_MODEL: &str = "grok-4.5";
 
 fn test_config(state: &Path) -> Config {

@@ -30,7 +30,7 @@
 //! Claude auth is a logged-in host claude, or an Anthropic-compatible
 //! proxy named by `CTX_LIVE_CLAUDE_AUTH_TOKEN` and
 //! `CTX_LIVE_CLAUDE_BASE_URL`; `CTX_LIVE_CLAUDE_MODEL` replaces the
-//! `haiku` pin.
+//! `claude-sonnet-5-5` pin.
 //!
 //! The tests build only the dedicated `ctx-sandbox-test:latest` tag,
 //! create only containers labeled with their own session ids, and
@@ -85,14 +85,14 @@ mod common_shim;
 use common_events::{assert_carry_follows_turn_started, completions, nth_turn_start};
 use common_image::TEST_TAG;
 use common_live::{
-    LiveEngine, build_test_image, claude_model, run_turn, seed_engine, seed_state, wait_until,
+    CODEX_MODEL, LiveEngine, build_test_image, claude_model, run_turn, seed_engine, seed_state,
+    wait_until,
 };
 
 /// How long one stage may take; each is at most a couple of cheap-model
 /// turns.
 const STAGE_WAIT: Duration = Duration::from_mins(5);
 
-const CODEX_MODEL: &str = "gpt-5.6-luna";
 const OPENCODE_MODEL: &str = "openrouter/openai/gpt-4.1-nano";
 
 /// The pin model's nominal context window, configured under

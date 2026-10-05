@@ -58,14 +58,11 @@ mod common_sandbox;
 mod common_shim;
 use common_events::completions;
 use common_image::TEST_TAG;
-use common_live::{LiveEngine, build_test_image, seed_state, wait_until};
+use common_live::{CODEX_MODEL, LiveEngine, build_test_image, seed_state, wait_until};
 
 /// How long one stage may take; the run is two cheap-model turns, the
 /// parent's and the spawned child's.
 const STAGE_WAIT: Duration = Duration::from_mins(5);
-
-/// The model every live turn pins, always at low reasoning effort.
-const MODEL: &str = "gpt-5.6-luna";
 
 /// At the pinned codex, the collaboration tools sit behind deferred tool
 /// discovery: the model must load them through `tool_search` before it
@@ -80,7 +77,7 @@ const SPAWN_PROMPT: &str = "First call the tool_search tool with the query 'agen
 fn spawn_spec(engine: &LiveEngine) -> SessionSpec {
     SessionSpec {
         engine: engine.id.to_owned(),
-        model: Some(MODEL.to_owned()),
+        model: Some(CODEX_MODEL.to_owned()),
         effort: Some("low".to_owned()),
         prompt: SPAWN_PROMPT.to_owned(),
         profiles: BTreeMap::from([(engine.id.to_owned(), "default".to_owned())]),
@@ -155,7 +152,7 @@ async fn a_live_codex_child_surfaces_as_an_observe_only_native_node() {
             node.name.as_deref().is_some_and(|n| !n.is_empty()),
             "the node is named from the spawn prompt: {node:?}"
         );
-        assert_eq!(node.model.as_deref(), Some(MODEL));
+        assert_eq!(node.model.as_deref(), Some(CODEX_MODEL));
         assert_eq!(node.effort, None, "no effort pin reaches an observed node");
         eprintln!(
             "native node {} opened, named {:?}",

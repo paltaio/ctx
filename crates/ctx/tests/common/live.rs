@@ -101,14 +101,21 @@ pub(crate) enum LiveLogin {
     File(FileLogin),
 }
 
+/// The claude model live turns pin unless `CTX_LIVE_CLAUDE_MODEL`
+/// replaces it.
+pub(crate) const CLAUDE_MODEL: &str = "claude-sonnet-5-5";
+
+/// The codex model live turns pin, always at low reasoning effort.
+pub(crate) const CODEX_MODEL: &str = "gpt-6-luna";
+
 /// The model claude live turns pin: `CTX_LIVE_CLAUDE_MODEL` when set,
-/// otherwise `haiku`.
+/// otherwise [`CLAUDE_MODEL`].
 pub(crate) fn claude_model() -> &'static str {
     static MODEL: LazyLock<String> = LazyLock::new(|| {
         std::env::var("CTX_LIVE_CLAUDE_MODEL")
             .ok()
             .filter(|model| !model.is_empty())
-            .unwrap_or_else(|| "haiku".to_owned())
+            .unwrap_or_else(|| CLAUDE_MODEL.to_owned())
     });
     MODEL.as_str()
 }
@@ -181,13 +188,13 @@ impl LiveEngine {
         }
     }
 
-    /// The claude live descriptor on the host login and `haiku`
+    /// The claude live descriptor on the host login and [`CLAUDE_MODEL`]
     /// whatever the proxy env says, for tests of the oauth credential
     /// file itself and tests that bring their own auth.
     pub(crate) fn claude_host() -> Self {
         Self {
             id: "claude",
-            model: "haiku",
+            model: CLAUDE_MODEL,
             domains: ClaudeEngine::new().provider_domains(),
             pin: CLAUDE_PIN,
             login: LiveLogin::Host(HostLogin {
@@ -202,7 +209,7 @@ impl LiveEngine {
     pub(crate) fn codex() -> Self {
         Self {
             id: "codex",
-            model: "gpt-5.6-luna",
+            model: CODEX_MODEL,
             domains: CodexEngine::new().provider_domains(),
             pin: CODEX_PIN,
             login: LiveLogin::Host(HostLogin {

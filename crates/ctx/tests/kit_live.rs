@@ -17,7 +17,7 @@
 //! Claude auth is a logged-in host claude, or an Anthropic-compatible
 //! proxy named by `CTX_LIVE_CLAUDE_AUTH_TOKEN` and
 //! `CTX_LIVE_CLAUDE_BASE_URL`; `CTX_LIVE_CLAUDE_MODEL` replaces the
-//! `haiku` pin.
+//! `claude-sonnet-5-5` pin.
 //!
 //! `CTX_LIVE_MCP_URL` is a streamable-http MCP endpoint exposing a
 //! `resolve-library-id` tool; `CTX_LIVE_MCP_AUTH` is the literal

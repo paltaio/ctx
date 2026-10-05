@@ -47,11 +47,10 @@ mod common_sandbox;
 #[path = "common/shim.rs"]
 #[expect(dead_code, reason = "this binary uses only the shim builder")]
 mod common_shim;
-use common_live::{LiveEngine, RECALL_PROMPT, run_turn, seed_state, with_live_session};
+use common_live::{
+    CODEX_MODEL, LiveEngine, RECALL_PROMPT, run_turn, seed_state, with_live_session,
+};
 use ctx::image::cache::{BinaryCache, CODEX_PIN};
-
-/// The model every live turn pins, always at low reasoning effort.
-const MODEL: &str = "gpt-5.6-luna";
 
 const MARKER_PROMPT: &str = "Create the file /workspace/marker.txt containing exactly this \
     single line: ctx-live-check\nThen reply with exactly: done";
@@ -66,7 +65,7 @@ fn turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
         engine_session: engine_session.map(str::to_owned),
         agent: "a1".to_owned(),
         prompt: prompt.to_owned(),
-        model: MODEL.to_owned(),
+        model: CODEX_MODEL.to_owned(),
         effort: Some("low".to_owned()),
         max_turns: None,
         max_budget_usd: None,
@@ -375,7 +374,7 @@ async fn models_answer_the_live_catalog_query() {
         .expect("the model listing should answer");
     assert!(!models.is_empty(), "the account serves at least one model");
     assert!(
-        models.iter().any(|m| m.id == MODEL),
+        models.iter().any(|m| m.id == CODEX_MODEL),
         "the pinned test model is listed: {models:?}"
     );
     let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();

@@ -12,7 +12,7 @@
 //! Claude auth is a logged-in host claude, or an Anthropic-compatible
 //! proxy named by `CTX_LIVE_CLAUDE_AUTH_TOKEN` and
 //! `CTX_LIVE_CLAUDE_BASE_URL`; `CTX_LIVE_CLAUDE_MODEL` replaces the
-//! `haiku` pin.
+//! `claude-sonnet-5-5` pin.
 //!
 //! The tests build only the dedicated `ctx-sandbox-test:latest` tag,
 //! create only containers labeled with their own session ids, and
@@ -186,11 +186,10 @@ async fn adapter_turns_run_tools_and_resume_in_the_sandbox() {
     .await;
 }
 
-/// On the default haiku pin, whose API `thinking.display` default is
-/// already `summarized`, this proves `--thinking-display` is still
-/// accepted at the pin and that thinking text reaches `agent.reasoning`
-/// end to end; it does not prove text recovery on an omitted-default
-/// model.
+/// Proves `--thinking-display` is accepted at the pin and that thinking
+/// text reaches `agent.reasoning` end to end. The assertion needs a turn
+/// that thinks; a model that answers the prompt without thinking fails
+/// it.
 #[tokio::test]
 #[ignore = "requires the local docker daemon and claude credentials"]
 async fn thinking_turns_stream_non_empty_reasoning() {

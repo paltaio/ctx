@@ -57,8 +57,8 @@ mod common_sandbox;
 mod common_shim;
 use common_exec::run;
 use common_live::{
-    LiveEngine, bridge_wait_exec, create_sandbox, profile_env, run_turn, run_turn_env,
-    with_live_session,
+    CLAUDE_MODEL, LiveEngine, bridge_wait_exec, create_sandbox, profile_env, run_turn,
+    run_turn_env, with_live_session,
 };
 use common_shim::BRIDGE_PROXY_URL;
 
@@ -87,7 +87,7 @@ fn claude_exec(session_id: &str) -> ExecSpec {
         "--system-prompt-snapshot",
         "off",
         "--model",
-        "haiku",
+        CLAUDE_MODEL,
     ];
     let env = [
         ("CLAUDE_CONFIG_DIR", "/ctx/profile/claude"),

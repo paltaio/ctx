@@ -16,8 +16,8 @@
 //! Claude auth is a logged-in host claude, or an Anthropic-compatible
 //! proxy named by `CTX_LIVE_CLAUDE_AUTH_TOKEN` and
 //! `CTX_LIVE_CLAUDE_BASE_URL`; `CTX_LIVE_CLAUDE_MODEL` replaces the
-//! `haiku` pin. Through the proxy the claude arm switches to
-//! `claude-sonnet-5`; on the host login, to `sonnet`.
+//! `claude-sonnet-5-5` pin. The claude arm switches to
+//! `claude-sonnet-5`.
 //!
 //! The tests build only the dedicated `ctx-sandbox-test:latest` tag and
 //! destroy their sandboxes even when an assertion fails. Credentials
@@ -67,7 +67,7 @@ mod common_shim;
 use common_events::completions;
 use common_image::TEST_TAG;
 use common_live::{
-    LiveEngine, build_test_image, claude_model, claude_proxied, seed_state, wait_until,
+    CODEX_MODEL, LiveEngine, build_test_image, claude_model, seed_state, wait_until,
 };
 
 /// How long one turn may take; each is a single cheap-model turn.
@@ -79,15 +79,8 @@ const MARKER_PROMPT: &str = "Use your Write tool to create the file /workspace/m
 const RECALL_PROMPT: &str = "What is the exact name of the file you created in /workspace earlier in this session? \
     Reply with just the file name.";
 
-/// The model the claude arm switches to: `claude-sonnet-5` through the
-/// proxy, the `sonnet` alias on the host login.
-fn claude_second_model() -> &'static str {
-    if claude_proxied() {
-        "claude-sonnet-5"
-    } else {
-        "sonnet"
-    }
-}
+/// The model the claude arm switches to.
+const CLAUDE_SECOND_MODEL: &str = "claude-sonnet-5";
 
 /// Whether a raw claude log names the model: a full `claude-` id as a
 /// whole JSON string, so `claude-sonnet-5` does not match inside
@@ -132,7 +125,7 @@ async fn a_send_with_a_model_resumes_the_conversation_on_the_new_model() {
 
     let reads = FsStore::open(state.path()).unwrap();
     let outcome = AssertUnwindSafe(async {
-        let (first_model, second_model) = (claude_model(), claude_second_model());
+        let (first_model, second_model) = (claude_model(), CLAUDE_SECOND_MODEL);
 
         // Turn 1 completes on the first model, leaving the root idle and
         // reopenable.
@@ -190,8 +183,8 @@ async fn a_send_with_a_model_resumes_the_conversation_on_the_new_model() {
     killed.expect("the session sandbox should be destroyed");
 }
 
-const CODEX_FIRST_MODEL: &str = "gpt-5.6-luna";
-const CODEX_SECOND_MODEL: &str = "gpt-6-luna";
+const CODEX_FIRST_MODEL: &str = CODEX_MODEL;
+const CODEX_SECOND_MODEL: &str = "gpt-5.6-luna";
 
 const CODEX_CODEWORD: &str = "quartz-harbor-7";
 

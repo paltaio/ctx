@@ -20,7 +20,7 @@
 //! Claude auth is a logged-in host claude, or an Anthropic-compatible
 //! proxy named by `CTX_LIVE_CLAUDE_AUTH_TOKEN` and
 //! `CTX_LIVE_CLAUDE_BASE_URL`; `CTX_LIVE_CLAUDE_MODEL` replaces the
-//! `haiku` pin.
+//! `claude-sonnet-5-5` pin.
 //!
 //! The tests build only the dedicated `ctx-sandbox-test:latest` tag and
 //! destroy their sandboxes even when an assertion fails. Credentials are
@@ -74,7 +74,9 @@ mod common_shim;
 #[path = "common/wire.rs"]
 mod common_wire;
 use common_image::TEST_TAG;
-use common_live::{LiveEngine, build_test_image, claude_model, seed_engine, seed_state};
+use common_live::{
+    CODEX_MODEL, LiveEngine, build_test_image, claude_model, seed_engine, seed_state,
+};
 use common_rig::{Client, STAGE_WAIT, hello, request, spawn_daemon, teardown};
 use common_wire::{connect, send_req};
 
@@ -122,7 +124,7 @@ impl Demo {
     fn codex() -> Self {
         Self {
             engine: "codex",
-            model: "gpt-5.6-luna",
+            model: CODEX_MODEL,
             effort: Some("low"),
             write_tool: "apply_patch tool",
             shell_tool: "shell tool",
@@ -1062,7 +1064,7 @@ async fn definition_spawn_codex_by_name() {
         &Demo::codex(),
         ctx::wire::AgentDefinition {
             engine: Some("codex".to_owned()),
-            model: Some("gpt-5.6-luna".to_owned()),
+            model: Some(CODEX_MODEL.to_owned()),
             effort: Some("low".to_owned()),
             max_turns: None,
             system_prompt_extra: None,

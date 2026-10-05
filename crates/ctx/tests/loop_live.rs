@@ -15,7 +15,7 @@
 //! Claude auth is a logged-in host claude, or an Anthropic-compatible
 //! proxy named by `CTX_LIVE_CLAUDE_AUTH_TOKEN` and
 //! `CTX_LIVE_CLAUDE_BASE_URL`; `CTX_LIVE_CLAUDE_MODEL` replaces the
-//! `haiku` pin.
+//! `claude-sonnet-5-5` pin.
 
 #![expect(
     clippy::unwrap_used,
@@ -71,8 +71,8 @@ const STAGE_WAIT: Duration = Duration::from_mins(5);
 /// The toy ledger: three trivial file-creation tasks with explicit,
 /// mechanical instructions a cheap model can follow, exercising a
 /// worker, a reviewer, a revival send, an operator escalation, per-task
-/// commits, and a partial handoff. Its spawn commands name `haiku`;
-/// [`toy_workspace`] swaps in the live claude model.
+/// commits, and a partial handoff. Its spawn commands name
+/// `claude-sonnet-5-5`; [`toy_workspace`] swaps in the live claude model.
 const RUNBOOK: &str = r#"# Toy runbook
 
 Rules for working this runbook:
@@ -86,17 +86,17 @@ Rules for working this runbook:
 
 - [ ] Task 1: alpha.txt
   Step 1: use your Bash tool to run exactly:
-  ctx spawn --engine claude --model haiku --prompt "Use your Write tool to create the file /workspace/alpha.txt containing exactly this single line: alpha-v1 -- then finish by replying with exactly the word alpha-created and nothing else. If a later message starting with Fix finding arrives, follow its instruction exactly and finish by replying with exactly the word alpha-fixed and nothing else."
+  ctx spawn --engine claude --model claude-sonnet-5-5 --prompt "Use your Write tool to create the file /workspace/alpha.txt containing exactly this single line: alpha-v1 -- then finish by replying with exactly the word alpha-created and nothing else. If a later message starting with Fix finding arrives, follow its instruction exactly and finish by replying with exactly the word alpha-fixed and nothing else."
   The command prints the new agent id: that agent is the worker; remember its id. Then end your turn with the single word: spawned
   Handle every later message of Task 1 by its content:
   - A message containing alpha-created: use your Bash tool to run exactly:
-    ctx spawn --engine claude --model haiku --prompt "Use your Read tool to read /workspace/alpha.txt -- then finish by replying with exactly this text and nothing else: FINDING alpha.txt must contain exactly the single line alpha-v2 -- do not edit or write any file."
+    ctx spawn --engine claude --model claude-sonnet-5-5 --prompt "Use your Read tool to read /workspace/alpha.txt -- then finish by replying with exactly this text and nothing else: FINDING alpha.txt must contain exactly the single line alpha-v2 -- do not edit or write any file."
     Then end your turn with the single word: reviewing
   - A message containing FINDING: use your Bash tool to run the following command, replacing WORKER with the worker agent id from step 1:
     ctx send WORKER "Fix finding: use your Edit tool to change /workspace/alpha.txt so its content is exactly this single line: alpha-v2"
     Then end your turn with the single word: fixing
   - A message containing alpha-fixed: use your Bash tool to run exactly:
-    ctx spawn --engine claude --model haiku --prompt "First use your Edit tool to change the line - [ ] Task 1: alpha.txt to - [x] Task 1: alpha.txt in /workspace/RUNBOOK.md. Then use your Bash tool to run exactly: git config --global --add safe.directory /workspace && git config --global user.email loop@test && git config --global user.name loop && cd /workspace && git add -A && git commit -m task-1 -- then finish by replying with exactly the word task-1-committed and nothing else."
+    ctx spawn --engine claude --model claude-sonnet-5-5 --prompt "First use your Edit tool to change the line - [ ] Task 1: alpha.txt to - [x] Task 1: alpha.txt in /workspace/RUNBOOK.md. Then use your Bash tool to run exactly: git config --global --add safe.directory /workspace && git config --global user.email loop@test && git config --global user.name loop && cd /workspace && git add -A && git commit -m task-1 -- then finish by replying with exactly the word task-1-committed and nothing else."
     Then end your turn with the single word: committing
   - A message containing task-1-committed: use your Bash tool to run exactly:
     echo '{"task":"task-1","status":"partial","runbook_complete":false,"handoff":"continue-with-codeword-task"}' | ctx result
@@ -107,7 +107,7 @@ Rules for working this runbook:
   Step 1: use your Bash tool to run exactly: ctx ask "What is the codeword?"
   The command prints the codeword; remember it.
   Step 2: use your Bash tool to run the following command, replacing CODEWORD with the codeword from step 1:
-  ctx spawn --engine claude --model haiku --prompt "First use your Write tool to create the file /workspace/codeword.txt containing exactly this single line: CODEWORD -- then use your Edit tool to change the line - [ ] Task 2: codeword.txt to - [x] Task 2: codeword.txt in /workspace/RUNBOOK.md. Then use your Bash tool to run exactly: git config --global --add safe.directory /workspace && git config --global user.email loop@test && git config --global user.name loop && cd /workspace && git add -A && git commit -m task-2 -- then finish by replying with exactly the word task-2-committed and nothing else."
+  ctx spawn --engine claude --model claude-sonnet-5-5 --prompt "First use your Write tool to create the file /workspace/codeword.txt containing exactly this single line: CODEWORD -- then use your Edit tool to change the line - [ ] Task 2: codeword.txt to - [x] Task 2: codeword.txt in /workspace/RUNBOOK.md. Then use your Bash tool to run exactly: git config --global --add safe.directory /workspace && git config --global user.email loop@test && git config --global user.name loop && cd /workspace && git add -A && git commit -m task-2 -- then finish by replying with exactly the word task-2-committed and nothing else."
   Then end your turn with the single word: spawned
   Handle every later message of Task 2 by its content:
   - A message containing task-2-committed: use your Bash tool to run exactly:
@@ -116,7 +116,7 @@ Rules for working this runbook:
 
 - [ ] Task 3: omega.txt
   Step 1: use your Bash tool to run exactly:
-  ctx spawn --engine claude --model haiku --prompt "First use your Write tool to create the file /workspace/omega.txt containing exactly this single line: omega-done -- then use your Edit tool to change the line - [ ] Task 3: omega.txt to - [x] Task 3: omega.txt in /workspace/RUNBOOK.md. Then use your Bash tool to run exactly: git config --global --add safe.directory /workspace && git config --global user.email loop@test && git config --global user.name loop && cd /workspace && git add -A && git commit -m task-3 -- then finish by replying with exactly the word task-3-committed and nothing else."
+  ctx spawn --engine claude --model claude-sonnet-5-5 --prompt "First use your Write tool to create the file /workspace/omega.txt containing exactly this single line: omega-done -- then use your Edit tool to change the line - [ ] Task 3: omega.txt to - [x] Task 3: omega.txt in /workspace/RUNBOOK.md. Then use your Bash tool to run exactly: git config --global --add safe.directory /workspace && git config --global user.email loop@test && git config --global user.name loop && cd /workspace && git add -A && git commit -m task-3 -- then finish by replying with exactly the word task-3-committed and nothing else."
   Then end your turn with the single word: spawned
   Handle every later message of Task 3 by its content:
   - A message containing task-3-committed: use your Bash tool to run exactly:
@@ -128,7 +128,10 @@ Rules for working this runbook:
 /// with one commit and world-writable permissions so in-container
 /// workers (uid 1000 under rootless remapping) can edit and commit.
 async fn toy_workspace() -> tempfile::TempDir {
-    let runbook = RUNBOOK.replace("--model haiku", &format!("--model {}", claude_model()));
+    let runbook = RUNBOOK.replace(
+        "--model claude-sonnet-5-5",
+        &format!("--model {}", claude_model()),
+    );
     let dir = common_workspace::git_workspace("RUNBOOK.md", &runbook).await;
     let chmod = Command::new("chmod")
         .arg("-R")
