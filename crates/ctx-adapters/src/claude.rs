@@ -2616,15 +2616,17 @@ impl ClaudeParser {
 }
 
 impl ClaudeParser {
-    /// A non-allowed `rate_limit_event` is the authoritative rate-limit
+    /// A `rejected` `rate_limit_event` is the authoritative rate-limit
     /// signal: it flags the turn for the rate-limit policy and carries the
-    /// reset instant when the stream reports one.
+    /// reset instant when the stream reports one. `allowed` and
+    /// `allowed_warning` are silent; any other or missing status logs a
+    /// warning without flagging the turn.
     fn on_rate_limit(&mut self, record: &Map<String, Value>) -> Vec<Event> {
         let Some(info) = record.get("rate_limit_info").and_then(Value::as_object) else {
             return Vec::new();
         };
-        let status = info.get("status").and_then(Value::as_str).unwrap_or("");
-        if status == "allowed" {
+        let status = info.get("status").and_then(Value::as_str);
+        if matches!(status, Some("allowed" | "allowed_warning")) {
             return Vec::new();
         }
         let kind = info
@@ -2632,14 +2634,19 @@ impl ClaudeParser {
             .and_then(Value::as_str)
             .unwrap_or("unknown");
         let reset_unix = info.get("resetsAt").and_then(Value::as_i64);
-        let mut message = format!("claude rate limit {status} ({kind})");
+        let mut message = match status {
+            Some(status) => format!("claude rate limit {status} ({kind})"),
+            None => format!("claude rate limit status missing ({kind})"),
+        };
         if let Some(reset) = reset_unix.map(rfc3339_utc) {
             let _ = write!(message, ", resets at {reset}");
         }
-        self.outcome.rate_limit = Some(RateLimitSignal {
-            reset_unix,
-            detail: message.clone(),
-        });
+        if status == Some("rejected") {
+            self.outcome.rate_limit = Some(RateLimitSignal {
+                reset_unix,
+                detail: message.clone(),
+            });
+        }
         vec![Event::Log(Log {
             level: "warn".to_owned(),
             message,

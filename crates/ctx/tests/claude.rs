@@ -2322,7 +2322,7 @@ fn an_api_retry_surfaces_as_engine_retrying() {
 }
 
 #[test]
-fn rate_limit_events_log_only_when_not_allowed() {
+fn an_allowed_rate_limit_event_is_silent_and_a_rejected_one_logs() {
     let mut parser = ClaudeParser::default();
     assert!(
         parser
@@ -2359,6 +2359,33 @@ fn a_rejected_rate_limit_event_flags_the_turn_with_its_reset() {
     let signal = outcome.rate_limit.expect("a rejected status is the signal");
     assert_eq!(signal.reset_unix, Some(1_783_242_000));
     assert!(signal.detail.contains("five_hour"));
+}
+
+#[test]
+fn an_allowed_warning_or_unknown_rate_limit_status_never_flags() {
+    let captured = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude/compact-auto.jsonl"),
+    )
+    .unwrap();
+    let warning = captured
+        .lines()
+        .find(|line| line.contains(r#""status":"allowed_warning""#))
+        .unwrap();
+    let mut parser = ClaudeParser::default();
+    let events = parser.feed_line(warning);
+    assert!(events.is_empty(), "unexpected events: {events:?}");
+    assert_eq!(Box::new(parser).finish().rate_limit, None);
+
+    // The captured line with only its status changed to an unknown value.
+    let unknown = warning.replace(r#""status":"allowed_warning""#, r#""status":"throttled""#);
+    let mut parser = ClaudeParser::default();
+    let events = parser.feed_line(&unknown);
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("unexpected events: {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert!(log.message.contains("throttled (seven_day)"));
+    assert_eq!(Box::new(parser).finish().rate_limit, None);
 }
 
 #[test]
