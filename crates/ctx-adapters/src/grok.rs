@@ -1894,6 +1894,7 @@ impl GrokAcpParser {
                 id: question_id.clone(),
                 node: node.clone(),
                 questions: vec![spec],
+                is_async: false,
             });
             entries.push(AskEntry {
                 question_id,

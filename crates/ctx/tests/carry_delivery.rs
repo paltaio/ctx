@@ -662,6 +662,157 @@ async fn an_injected_steer_renders_in_the_switch_replay() {
 }
 
 #[tokio::test]
+async fn a_steered_async_answer_renders_in_the_switch_replay() {
+    let ask = json!({"ask": {
+        "id": "nq-carry",
+        "prompt": "Pick a color",
+        "options": ["Blue"],
+        "async": true,
+    }});
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[lines(&[
+            session_line("alpha-s1"),
+            ask.to_string(),
+            sleep_line(3000),
+            final_line("phase one"),
+            EXIT_OK.to_owned(),
+        ])],
+    )
+    .with_steer_advert(SteerAdvert {
+        main: Some(SteerClass::Injected),
+        native: None,
+    });
+    let beta = ScriptEngine::configured_windowed("beta", BETA_WINDOW, &[lines(&[EXIT_OK])]);
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("map the codebase", "beta"))
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events.iter().any(|e| matches!(e, Event::QuestionAsked(_)))
+    })
+    .await;
+    rig.harness
+        .answer_question("nq-carry", json!({"Pick a color": {"selected": ["Blue"]}}))
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| completions(events) == 1).await;
+    assert_eq!(alpha.steered_texts().len(), 1, "the answer joined the turn");
+
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "rewrite in rust",
+            Some("fake-2"),
+            None,
+            Some("beta"),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+
+    let b = beta.specs();
+    let (replay, rest) = b[0].prompt.split_once(REPLAY_END).unwrap();
+    assert!(
+        replay.contains(r#"Answer to question nq-carry ("Pick a color"): Blue"#),
+        "got {replay}"
+    );
+    assert!(rest.ends_with("rewrite in rust"), "got {rest}");
+}
+
+#[tokio::test]
+async fn a_requeued_injected_answer_rides_the_switch_turn_input_not_its_replay() {
+    let ask = json!({"ask": {
+        "id": "nq-requeue",
+        "prompt": "Pick a color",
+        "options": ["Blue"],
+        "async": true,
+    }});
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[lines(&[
+            session_line("alpha-s1"),
+            ask.to_string(),
+            sleep_line(1500),
+            text_line("alpha history text"),
+            final_line("phase one"),
+            EXIT_OK.to_owned(),
+        ])],
+    )
+    .with_steer_advert(SteerAdvert {
+        main: Some(SteerClass::Injected),
+        native: None,
+    })
+    .refusing_steer();
+    let beta = ScriptEngine::configured_windowed("beta", BETA_WINDOW, &[lines(&[EXIT_OK])]);
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("map the codebase", "beta"))
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events.iter().any(|e| matches!(e, Event::QuestionAsked(_)))
+    })
+    .await;
+    // The running turn refuses the answer, which requeues still flagged
+    // injected; the switch send queues behind it, so one beta turn
+    // drains both.
+    rig.harness
+        .answer_question(
+            "nq-requeue",
+            json!({"Pick a color": {"selected": ["Blue"]}}),
+        )
+        .await
+        .unwrap();
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "rewrite in rust",
+            Some("fake-2"),
+            None,
+            Some("beta"),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| completions(events) == 1).await;
+
+    let b = beta.specs();
+    assert_eq!(b.len(), 1);
+    let (replay, rest) = b[0].prompt.split_once(REPLAY_END).unwrap();
+    assert!(replay.contains("alpha history text"), "got {replay}");
+    assert!(
+        !replay.contains("Answer to question nq-requeue"),
+        "got {replay}"
+    );
+    assert!(
+        rest.contains(r#"[ctx] Answer to question nq-requeue ("Pick a color"): Blue"#),
+        "got {rest}"
+    );
+    assert!(rest.ends_with("rewrite in rust"), "got {rest}");
+}
+
+#[tokio::test]
 async fn a_lost_stored_session_at_switch_back_retries_with_a_full_replay() {
     let alpha = ScriptEngine::configured_windowed(
         "alpha",

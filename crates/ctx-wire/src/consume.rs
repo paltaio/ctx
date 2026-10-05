@@ -5,11 +5,12 @@
 //! whose `inputs` lists the input's seq; failing that, by the first later
 //! `turn.started` of its agent with neither `inputs` nor `nudge`, which is
 //! how older logs mark a consuming turn. An input
-//! injected into a running turn - its steer accept record, the closest
-//! preceding `agent.steered` of the agent with no other input of the agent
-//! between, carries the injected delivery - is consumed by that running
-//! turn unless a later turn lists it, which means the injection was
-//! refused and the listing turn delivered it.
+//! injected into a running turn - flagged `injected`, or, in older logs,
+//! its steer accept record, the closest preceding `agent.steered` of the
+//! agent with no other input of the agent between, carries the injected
+//! delivery - is consumed by that running turn unless a later turn lists
+//! it, which means the injection was refused and the listing turn
+//! delivered it.
 //!
 //! Seqs match only within a run of strictly ascending seqs. A fork-prefix
 //! snapshot concatenates segments of several logs whose seqs restart, and
@@ -85,9 +86,10 @@ pub fn consumers(events: &[(u64, Event)], agent: &str) -> Vec<Option<Consumer>> 
                 steer = Some((s.text.as_str(), s.delivery));
             }
             Event::AgentInput(input) if input.agent_id == agent => {
-                let injected = steer.take().is_some_and(|(text, delivery)| {
+                let paired = steer.take().is_some_and(|(text, delivery)| {
                     delivery == Delivery::Injected && text == input.text
                 });
+                let injected = input.injected || paired;
                 let listed = listings
                     .get(&(runs[index], *seq))
                     .and_then(|at| at.iter().copied().find(|turn| *turn > index));
@@ -198,6 +200,28 @@ mod tests {
         let found = consumers(&events, AGENT);
         assert_eq!(found[2], Some(Consumer::Injected));
         assert_eq!(found[4], Some(Consumer::Turn(5)));
+    }
+
+    #[test]
+    fn a_flagged_input_is_consumed_by_its_running_turn_without_a_steer_record() {
+        // turn(1) input!(2) input!(3) turn[3](4)
+        let flagged = |text: &str| {
+            Event::AgentInput(AgentInput {
+                agent_id: AGENT.to_owned(),
+                text: text.to_owned(),
+                injected: true,
+                ..AgentInput::default()
+            })
+        };
+        let events = numbered(vec![
+            listing(&[]),
+            flagged("kept"),
+            flagged("refused"),
+            listing(&[3]),
+        ]);
+        let found = consumers(&events, AGENT);
+        assert_eq!(found[1], Some(Consumer::Injected));
+        assert_eq!(found[2], Some(Consumer::Turn(3)));
     }
 
     #[test]

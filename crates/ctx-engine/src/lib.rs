@@ -606,11 +606,11 @@ pub enum NativeEnd {
     Orphaned,
 }
 
-/// One question form an engine asked over its own stream: the engine
-/// parks its turn until the question resolves. The session layer
-/// registers the form on the ctx question surface, emits
-/// `question.asked`, and owns the `ttl_s` deadline; the resolution
-/// comes back through [`TurnParser::answer_question`] or
+/// One question form an engine asked over its own stream. The session
+/// layer registers the form on the ctx question surface, emits
+/// `question.asked`, and owns the `ttl_s` deadline. Unless the question
+/// is async, the engine parks its turn until the question resolves: the
+/// resolution comes back through [`TurnParser::answer_question`] or
 /// [`TurnParser::expire_question`], and the parser replies to the
 /// engine on its own channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -626,6 +626,10 @@ pub struct NativeQuestion {
     /// The validated form the `question.asked` event carries and
     /// answers validate against.
     pub questions: Vec<QuestionSpec>,
+    /// The engine does not wait on the question: the parser keeps no
+    /// record of it, the session never resolves it through the parser,
+    /// and its answer reaches the asking agent as input.
+    pub is_async: bool,
 }
 
 /// An engine-native compaction observed on an agent's stream: the

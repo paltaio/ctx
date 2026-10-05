@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::runner::{OutputLine, ProcessRunner, RunningProcess};
 use super::transcript::TranscriptTails;
@@ -450,7 +450,7 @@ enum TurnMsg {
         id: String,
         answers: Value,
     },
-    /// A native question's `ttl_s` deadline passed. The waiter is not a
+    /// An engine question's `ttl_s` deadline passed. The waiter is not a
     /// turn task, so it carries no turn number; the expiry claim settles
     /// its answer races, and a deadline for a question already settled
     /// is a no-op.
@@ -1020,6 +1020,27 @@ struct Pending {
     kind: PendingKind,
     /// Whether the blocking window has lapsed.
     detached: bool,
+    /// Set on a question the asking engine does not wait on.
+    async_form: Option<AsyncForm>,
+}
+
+impl Pending {
+    fn is_async(&self) -> bool {
+        self.async_form.is_some()
+    }
+}
+
+/// An async engine question: detached from its registration, answered
+/// as input to the asking agent, and never resolved through the parser.
+/// It holds nothing open: it never counts toward `waiting_input`,
+/// `suspended`, the quiet test, or a turn-end decision.
+struct AsyncForm {
+    /// The prompt of a single-question form, which the delivered answer
+    /// names; `None` for a form of several questions.
+    prompt: Option<String>,
+    /// Stands the `ttl_s` timer down when dropped, so the timer ends
+    /// with the pending however the pending goes.
+    ttl: Option<DropGuard>,
 }
 
 /// Routing state for one engine-asked question: the agent whose running
@@ -1365,17 +1386,20 @@ fn attribute(event: Event, agent: &str) -> Event {
 }
 
 /// Removes the agent's queued-but-unconsumed `agent.input` events from a
-/// carry render slice: an input no `turn.started` of the slice consumes
-/// is still queued - what a draining boundary turn delivers after the
-/// replay rather than inside it. An injected steer's input was consumed
-/// by the turn it joined, so it stays in the render.
-fn drop_unconsumed_inputs(events: &mut Vec<(u64, Event)>, agent: &str) {
+/// carry render slice: an input no `turn.started` of the slice consumes,
+/// or whose seq is in `queued` - the agent's live queue - is still
+/// queued: what a draining boundary turn delivers after the replay
+/// rather than inside it. An injected input was consumed by the turn it
+/// joined, so it stays in the render unless its injection was refused
+/// and the queue holds it again.
+fn drop_unconsumed_inputs(events: &mut Vec<(u64, Event)>, agent: &str, queued: &[u64]) {
     let consumers = consume::consumers(events, agent);
     let mut index = 0usize;
-    events.retain(|_| {
-        let keep = consumers[index] != Some(Consumer::Queued);
+    events.retain(|(seq, event)| {
+        let still_queued = consumers[index] == Some(Consumer::Queued)
+            || matches!(event, Event::AgentInput(i) if i.agent_id == agent && queued.contains(seq));
         index += 1;
-        keep
+        !still_queued
     });
 }
 
@@ -1937,6 +1961,40 @@ async fn spawn_process(
     }
 }
 
+/// Reports a turn's end. The control channel closes first, and every
+/// inject still queued on it, or still to be sent through a permit
+/// reserved before the close, goes back to the session as refused ahead
+/// of the end report, so text accepted for this turn requeues instead of
+/// ending with it.
+async fn report_end(
+    ctl: &mut mpsc::Receiver<TurnCtl>,
+    tx: &mpsc::Sender<TurnMsg>,
+    agent: &str,
+    turn: u32,
+    ended: TurnEnded,
+) {
+    ctl.close();
+    while let Some(msg) = ctl.recv().await {
+        if let TurnCtl::Inject { text, seq } = msg {
+            let _ = tx
+                .send(TurnMsg::InjectRefused {
+                    agent: agent.to_owned(),
+                    turn,
+                    text,
+                    seq,
+                })
+                .await;
+        }
+    }
+    let _ = tx
+        .send(TurnMsg::Ended {
+            agent: agent.to_owned(),
+            turn,
+            ended,
+        })
+        .await;
+}
+
 /// Drives one engine process: streams its output lines, persists each
 /// raw line before parsing it, forwards normalized events, polls the
 /// open transcript tails, and reports how the turn ended. Cancellation
@@ -1966,22 +2024,18 @@ async fn run_turn(job: TurnJob) {
         tx,
         mut ctl,
     } = job;
-    let ended = |ended: TurnEnded| {
-        let agent = agent.clone();
-        TurnMsg::Ended { agent, turn, ended }
-    };
     // Every declared file must be on disk, complete, before the exec
     // starts: an exec against a stale file would silently replay the
     // previous turn, so a failed write settles not-run and the process
     // never spawns.
     if let Err(detail) = materialize_turn_files(files).await {
-        let _ = tx.send(ended(TurnEnded::NotRun { detail })).await;
+        report_end(&mut ctl, &tx, &agent, turn, TurnEnded::NotRun { detail }).await;
         return;
     }
     let mut process = match spawn_process(&sid, &exec, runner.as_ref(), &token).await {
         Ok(process) => process,
         Err(end) => {
-            let _ = tx.send(ended(end)).await;
+            report_end(&mut ctl, &tx, &agent, turn, end).await;
             return;
         }
     };
@@ -2021,13 +2075,13 @@ async fn run_turn(job: TurnJob) {
             biased;
             () = token.cancelled() => {
                 process.terminate().await;
-                let _ = tx.send(ended(TurnEnded::Cancelled)).await;
+                report_end(&mut ctl, &tx, &agent, turn, TurnEnded::Cancelled).await;
                 return;
             }
             () = tokio::time::sleep_until(deadline) => {
                 process.terminate().await;
                 let outcome = parser.finish();
-                let _ = tx.send(ended(TurnEnded::Overran { outcome })).await;
+                report_end(&mut ctl, &tx, &agent, turn, TurnEnded::Overran { outcome }).await;
                 return;
             }
             msg = ctl.recv(), if ctl_open => {
@@ -2049,7 +2103,7 @@ async fn run_turn(job: TurnJob) {
                     // backstop bookkeeping, terminated or steered alike.
                     CtlApplied::Terminate => {
                         process.terminate().await;
-                        let _ = tx.send(ended(TurnEnded::Cancelled)).await;
+                        report_end(&mut ctl, &tx, &agent, turn, TurnEnded::Cancelled).await;
                         return;
                     }
                 }
@@ -2070,7 +2124,7 @@ async fn run_turn(job: TurnJob) {
                     Err(bail) => {
                         process.terminate().await;
                         if let Some(end) = bail {
-                            let _ = tx.send(ended(end)).await;
+                            report_end(&mut ctl, &tx, &agent, turn, end).await;
                         }
                         return;
                     }
@@ -2083,7 +2137,7 @@ async fn run_turn(job: TurnJob) {
             Err(_elapsed) => {
                 process.terminate().await;
                 let outcome = parser.finish();
-                let _ = tx.send(ended(TurnEnded::Stalled { outcome })).await;
+                report_end(&mut ctl, &tx, &agent, turn, TurnEnded::Stalled { outcome }).await;
                 return;
             }
             Ok(Ok(Some(line))) => line,
@@ -2091,7 +2145,7 @@ async fn run_turn(job: TurnJob) {
             // and the parsed outcome classify what happened.
             Ok(Ok(None) | Err(_)) => {
                 let end = end_after_eof(process.as_mut(), &token, parser).await;
-                let _ = tx.send(ended(end)).await;
+                report_end(&mut ctl, &tx, &agent, turn, end).await;
                 return;
             }
         };
@@ -2100,7 +2154,7 @@ async fn run_turn(job: TurnJob) {
             Err(bail) => {
                 process.terminate().await;
                 if let Some(end) = bail {
-                    let _ = tx.send(ended(end)).await;
+                    report_end(&mut ctl, &tx, &agent, turn, end).await;
                 }
                 return;
             }
@@ -2111,7 +2165,7 @@ async fn run_turn(job: TurnJob) {
             // its stream on its own; the exit wait closes stdin, and a
             // process that still lingers is terminated.
             let end = end_after_eof(process.as_mut(), &token, parser).await;
-            let _ = tx.send(ended(end)).await;
+            report_end(&mut ctl, &tx, &agent, turn, end).await;
             return;
         }
     }
@@ -2286,7 +2340,7 @@ impl SessionTask {
         // The create prompt is external input to the root agent, so it
         // rides the timeline like any send, before the first turn's
         // output.
-        if let Some(seq) = self.record_input(ROOT_AGENT, &prompt, None).await
+        if let Some(seq) = self.record_input(ROOT_AGENT, &prompt, None, false).await
             && let Some(root) = self.agents.get_mut(ROOT_AGENT)
         {
             root.queue.push_back(QueuedInput {
@@ -2912,7 +2966,10 @@ impl SessionTask {
         // and answers the send with the broken-session error.
         let mut entries = Vec::with_capacity(texts.len());
         for text in texts {
-            let Some(seq) = self.record_input(target, &text, binding.as_ref()).await else {
+            let Some(seq) = self
+                .record_input(target, &text, binding.as_ref(), false)
+                .await
+            else {
                 return Err(broken_error());
             };
             entries.push(QueuedInput {
@@ -3085,17 +3142,20 @@ impl SessionTask {
             text: text.to_owned(),
         }))
         .await;
-        self.record_input(target, text, None).await
+        self.record_input(target, text, None, delivery == Delivery::Injected)
+            .await
     }
 
     /// Appends an `agent.input` row, carrying the binding of a bound
-    /// entry, and returns its seq; `None` once the session is broken and
-    /// nothing was recorded.
+    /// entry and whether the input joins the running turn, and returns
+    /// its seq; `None` once the session is broken and nothing was
+    /// recorded.
     async fn record_input(
         &mut self,
         id: &str,
         text: &str,
         binding: Option<&Binding>,
+        injected: bool,
     ) -> Option<u64> {
         self.emit(Event::AgentInput(AgentInput {
             agent_id: id.to_owned(),
@@ -3103,6 +3163,7 @@ impl SessionTask {
             engine: binding.map(|b| b.engine.clone()),
             model: binding.map(|b| b.model.clone()),
             effort: binding.and_then(|b| b.effort.clone()),
+            injected,
         }))
         .await;
         (!self.broken).then_some(self.last_seq)
@@ -3465,7 +3526,7 @@ impl SessionTask {
         .await;
         // The spawn prompt is the child's opening instruction, external
         // input to its first turn.
-        if let Some(seq) = self.record_input(&id, &spec.prompt, None).await
+        if let Some(seq) = self.record_input(&id, &spec.prompt, None, false).await
             && let Some(child) = self.agents.get_mut(&id)
         {
             child.queue.push_back(QueuedInput {
@@ -4152,6 +4213,7 @@ impl SessionTask {
                 agent: agent.to_owned(),
                 kind,
                 detached: false,
+                async_form: None,
             },
         );
         Ok(())
@@ -4198,7 +4260,8 @@ impl SessionTask {
     }
 
     /// Removes a pending wait; a detached wait's answer is injected as
-    /// a message for the owning agent's next turn. `None` for an
+    /// a message for the owning agent's next turn, and an async
+    /// question's answer is delivered as its input. `None` for an
     /// unknown id. The caller pumps and recomputes.
     async fn resolve_wait(&mut self, id: &str, answer: &str) -> Option<PendingResolution> {
         let pending = self.pendings.remove(id)?;
@@ -4206,11 +4269,25 @@ impl SessionTask {
             return Some(PendingResolution::Blocking);
         }
         let message = match pending.kind {
-            PendingKind::Question => format!("Answer to question {id}: {answer}"),
+            // The model never saw an async question's id, so its answer
+            // names the question by its words.
+            PendingKind::Question => {
+                match pending.async_form.as_ref().and_then(|f| f.prompt.as_ref()) {
+                    Some(prompt) => format!(
+                        "Answer to question {id} ({}): {answer}",
+                        Value::String(prompt.clone())
+                    ),
+                    None => format!("Answer to question {id}: {answer}"),
+                }
+            }
             PendingKind::Approval => format!("Answer to approval {id}: {answer}"),
             PendingKind::Callback => format!("Result of tool call {id}: {answer}"),
         };
-        self.inject(&pending.agent, message).await;
+        if pending.is_async() {
+            self.deliver_async_answer(&pending.agent, message).await;
+        } else {
+            self.inject(&pending.agent, message).await;
+        }
         Some(PendingResolution::Injected)
     }
 
@@ -4229,6 +4306,7 @@ impl SessionTask {
             question_id: id,
             agent_id: agent,
             questions: spec.questions,
+            r#async: false,
         }))
         .await;
         self.recompute("question asked").await;
@@ -4259,8 +4337,8 @@ impl SessionTask {
 
     /// Removes a question's pending wait and emits `question.expired`; a
     /// detached wait gets the expiry notice injected for the asking
-    /// agent's next turn. `None` for an unknown id. The caller pumps and
-    /// recomputes.
+    /// agent's next turn, unless the question is async. `None` for an
+    /// unknown id. The caller pumps and recomputes.
     async fn expire_question(&mut self, id: &str) -> Option<PendingResolution> {
         let pending = self.pendings.remove(id)?;
         let agent = pending.agent.clone();
@@ -4269,7 +4347,7 @@ impl SessionTask {
             agent_id: agent.clone(),
         }))
         .await;
-        if !pending.detached {
+        if !pending.detached || pending.is_async() {
             return Some(PendingResolution::Blocking);
         }
         let message = format!(
@@ -4285,9 +4363,8 @@ impl SessionTask {
     /// node that asked or to the reporting agent itself. A waiter task
     /// owns the `ttl_s` deadline - the engine side has none - and routes
     /// the answer or the expiry back into the reporting agent's running
-    /// turn, whose parser replies to the engine. A question that cannot
-    /// register resolves back to the parser as expired, so the engine
-    /// never parks on a wait that does not exist.
+    /// turn, whose parser replies to the engine. An async question skips
+    /// the route and arms its own `ttl_s` timer.
     async fn register_native_question(
         &mut self,
         reporter: &str,
@@ -4305,13 +4382,9 @@ impl SessionTask {
             .cloned()
             .unwrap_or_else(|| reporter.to_owned());
         let id = question.id;
+        let is_async = question.is_async;
         if let Err(e) = self.register_wait(&attributed, PendingKind::Question, &id) {
-            self.emit(Event::Log(Log {
-                level: "warn".to_owned(),
-                message: format!("engine question {id} not registered ({e}); resolved as expired"),
-            }))
-            .await;
-            self.deliver_to_turn(reporter, TurnCtl::ExpireQuestion { id })
+            self.refuse_native_question(reporter, id, &e.to_string(), is_async)
                 .await;
             return;
         }
@@ -4335,24 +4408,28 @@ impl SessionTask {
         };
         if collided {
             self.pendings.remove(&id);
-            self.emit(Event::Log(Log {
-                level: "warn".to_owned(),
-                message: format!(
-                    "engine question {id} not registered (id already open); resolved as expired"
-                ),
-            }))
-            .await;
-            self.deliver_to_turn(reporter, TurnCtl::ExpireQuestion { id })
+            self.refuse_native_question(reporter, id, "id already open", is_async)
                 .await;
             return;
+        }
+        if is_async {
+            let prompt = match question.questions.as_slice() {
+                [only] => Some(only.prompt.clone()),
+                _ => None,
+            };
+            self.arm_async_question(&id, prompt);
         }
         self.emit(Event::QuestionAsked(QuestionAsked {
             question_id: id.clone(),
             agent_id: attributed,
             questions: question.questions,
+            r#async: is_async,
         }))
         .await;
         self.recompute("question asked").await;
+        if is_async {
+            return;
+        }
         let cancel = CancellationToken::new();
         self.native_questions.insert(
             id.clone(),
@@ -4397,6 +4474,112 @@ impl SessionTask {
                 }
             }
         });
+    }
+
+    /// Logs an engine question that could not register. A question the
+    /// engine waits on resolves back to the parser as expired, so the
+    /// engine never parks on a wait that does not exist; an async one
+    /// has nothing to resolve.
+    async fn refuse_native_question(
+        &mut self,
+        reporter: &str,
+        id: String,
+        reason: &str,
+        is_async: bool,
+    ) {
+        let message = if is_async {
+            format!("engine question {id} not registered ({reason})")
+        } else {
+            format!("engine question {id} not registered ({reason}); resolved as expired")
+        };
+        self.emit(Event::Log(Log {
+            level: "warn".to_owned(),
+            message,
+        }))
+        .await;
+        if !is_async {
+            self.deliver_to_turn(reporter, TurnCtl::ExpireQuestion { id })
+                .await;
+        }
+    }
+
+    /// Marks a just-registered question async and arms its `ttl_s` timer.
+    fn arm_async_question(&mut self, id: &str, prompt: Option<String>) {
+        let ttl = self.question_ttl_s().map(|ttl_s| {
+            let cancel = CancellationToken::new();
+            let token = cancel.clone();
+            let tx = self.turn_tx.clone();
+            let id = id.to_owned();
+            self.turns.spawn(async move {
+                tokio::select! {
+                    () = token.cancelled() => {}
+                    () = tokio::time::sleep(Duration::from_secs(ttl_s)) => {
+                        let _ = tx.send(TurnMsg::QuestionDeadline { id }).await;
+                    }
+                }
+            });
+            cancel.drop_guard()
+        });
+        if let Some(pending) = self.pendings.get_mut(id) {
+            pending.detached = true;
+            pending.async_form = Some(AsyncForm { prompt, ttl });
+        }
+    }
+
+    /// An async question's `ttl_s` lapsed: it expires with no injected
+    /// notice. An answer that claimed the watch first settles through
+    /// its own path, and a question already gone is a no-op.
+    async fn on_async_question_deadline(&mut self, id: &str) {
+        if self.state == SessionState::Killed
+            || !self.pendings.get(id).is_some_and(Pending::is_async)
+            || !self.waits.claim_expiry(id)
+        {
+            return;
+        }
+        if self.expire_question(id).await.is_some() {
+            self.recompute("question expired").await;
+        }
+    }
+
+    /// Delivers an async question's answer as input to the asking agent:
+    /// recorded as injected and handed to its running turn when that turn
+    /// takes injected input, requeued with its row's seq when the turn's
+    /// channel refuses it, and queued through [`Self::inject`] otherwise.
+    async fn deliver_async_answer(&mut self, id: &str, message: String) {
+        let ctl = self
+            .agents
+            .get(id)
+            .filter(|a| {
+                a.running.is_some()
+                    && a.turn_steer
+                        .is_some_and(|t| t.main == Some(SteerClass::Injected))
+            })
+            .and_then(|a| a.ctl.clone());
+        let Some(ctl) = ctl else {
+            self.inject(id, message).await;
+            return;
+        };
+        let text = format!("{HARNESS_PREFIX}{message}");
+        let Some(seq) = self.record_input(id, &text, None, true).await else {
+            return;
+        };
+        if ctl
+            .try_send(TurnCtl::Inject {
+                text: text.clone(),
+                seq,
+            })
+            .is_err()
+            && let Some(agent) = self.agents.get_mut(id)
+        {
+            // The caller pumps.
+            agent.queue.push_back(QueuedInput {
+                text,
+                seq: Some(seq),
+                binding: None,
+            });
+            self.kick.push(id.to_owned());
+            self.sync_meta().await;
+        }
     }
 
     /// Emits one output line's normalized events for a live agent,
@@ -4451,9 +4634,11 @@ impl SessionTask {
     /// An answer that raced the deadline wins the claim, but the waiter
     /// that would carry it exited on its deadline branch, so this path
     /// reads the settled answer off the watch and delivers it itself. A
-    /// deadline for a question already swept or killed is a no-op.
+    /// deadline for a question already swept or killed is a no-op, and
+    /// an async question's deadline takes its own path.
     async fn on_question_deadline(&mut self, id: &str) {
         let Some(route) = self.native_questions.remove(id) else {
+            self.on_async_question_deadline(id).await;
             return;
         };
         route.cancel.cancel();
@@ -5812,7 +5997,11 @@ impl SessionTask {
                             self.kick.push(id.to_owned());
                             self.pump().await;
                             self.recompute("turn interrupted").await;
-                        } else if self.pendings.values().any(|p| p.agent == id) {
+                        } else if self
+                            .pendings
+                            .values()
+                            .any(|p| p.agent == id && !p.is_async())
+                        {
                             // The pending answer will inject and drive
                             // the resume; the agent rests on it.
                             self.recompute("turn interrupted").await;
@@ -5880,7 +6069,7 @@ impl SessionTask {
         // waiting-input for the operator's next message.
         if self.state == SessionState::Running
             && !self.agents.values().any(|a| a.running.is_some())
-            && self.pendings.is_empty()
+            && self.pendings.values().all(Pending::is_async)
             && self.agents.values().all(|a| !a.live() || !a.queued_work())
         {
             self.set_state(SessionState::WaitingInput, "turn interrupted")
@@ -6955,7 +7144,12 @@ impl SessionTask {
         // agent.input events leave the render slice. The drop covers
         // this session's own slice only: a fork-prefix snapshot's tail
         // was resolved when the snapshot was written.
-        drop_unconsumed_inputs(&mut events, id);
+        let queued: Vec<u64> = self
+            .agents
+            .get(id)
+            .map(|a| a.queue.iter().filter_map(|q| q.seq).collect())
+            .unwrap_or_default();
+        drop_unconsumed_inputs(&mut events, id, &queued);
         let mut fork_prefix = false;
         if fork_root && framing == CarryFraming::Replay {
             // A full replay of the fork root opens with the inherited
@@ -7310,8 +7504,9 @@ impl SessionTask {
     }
 
     /// Whether nothing keeps the session open: no live descendants, no
-    /// pending waits for any agent, no queued input on a live agent (a
-    /// completed or failed agent's kept queue is not outstanding work).
+    /// pending waits for any agent other than async questions, no queued
+    /// input on a live agent (a completed or failed agent's kept queue is
+    /// not outstanding work).
     fn quiet(&self) -> bool {
         // A live native node never holds quietness open: it closes with
         // the process that reported it.
@@ -7320,12 +7515,14 @@ impl SessionTask {
             .iter()
             .all(|(id, a)| id == ROOT_AGENT || !a.live() || a.is_native());
         let queues_empty = self.agents.values().all(|a| !a.live() || !a.queued_work());
-        descendants_done && queues_empty && self.pendings.is_empty()
+        descendants_done && queues_empty && self.pendings.values().all(Pending::is_async)
     }
 
     /// Completes the session: live descendants are terminated, the root
     /// agent finishes, and the armed text (or the root's last message)
-    /// becomes the result.
+    /// becomes the result. Open async questions of the root and of
+    /// agents already completed or failed stay answerable; those of the
+    /// descendants killed here end with them.
     async fn complete(&mut self, armed: ArmedResult, reason: &str) {
         // The teardown ends every reporting process, so open native
         // nodes close orphaned, never killed.
@@ -7347,7 +7544,7 @@ impl SessionTask {
             )
             .await;
         }
-        self.pendings.clear();
+        self.pendings.retain(|_, p| p.is_async());
         let text = armed
             .text
             .or_else(|| {
@@ -7475,7 +7672,7 @@ impl SessionTask {
         }
         // An injected message is external input to the agent's next
         // turn, recorded at queue time like a send's.
-        if let Some(seq) = self.record_input(id, &message, None).await
+        if let Some(seq) = self.record_input(id, &message, None, false).await
             && let Some(agent) = self.agents.get_mut(id)
         {
             agent.queue.push_back(QueuedInput {
@@ -7488,9 +7685,17 @@ impl SessionTask {
         self.sync_meta().await;
     }
 
-    /// Stops every turn and retry sleeper in memory. It writes no meta,
-    /// so a pending retry stays recorded across a daemon shutdown.
+    /// Stops every turn, retry sleeper, and async question timer in
+    /// memory. It writes no meta, so a pending retry stays recorded
+    /// across a daemon shutdown.
     fn cancel_all_turns(&mut self) {
+        for form in self
+            .pendings
+            .values_mut()
+            .filter_map(|p| p.async_form.as_mut())
+        {
+            form.ttl = None;
+        }
         for agent in self.agents.values_mut() {
             // The session is going down; a dropped replay session goes
             // unreported.
@@ -7516,7 +7721,7 @@ impl SessionTask {
                     Some(SessionState::WaitingInput)
                 } else if self.agents.values().any(|a| a.running.is_some()) {
                     Some(SessionState::Running)
-                } else if !self.pendings.is_empty() {
+                } else if self.pendings.values().any(|p| !p.is_async()) {
                     Some(SessionState::Suspended)
                 } else if self.agents.values().any(|a| a.live() && a.queued_work()) {
                     None
@@ -7666,5 +7871,35 @@ impl SessionTask {
                 tracing::warn!(sid = %self.sid, error = %e, "meta projection task failed");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(clippy::unwrap_used, reason = "tests fail loudly")]
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_turn_end_refuses_an_inject_sent_through_a_permit_reserved_before_it() {
+        let (ctl_tx, mut ctl) = mpsc::channel(4);
+        let (tx, mut rx) = mpsc::channel(4);
+        let permit = ctl_tx.clone().reserve_owned().await.unwrap();
+        let reporter = tokio::spawn(async move {
+            report_end(&mut ctl, &tx, "a1", 1, TurnEnded::Cancelled).await;
+        });
+        // The reporter closes the channel and waits on the permit.
+        tokio::task::yield_now().await;
+        permit.send(TurnCtl::Inject {
+            text: "late".to_owned(),
+            seq: 7,
+        });
+        reporter.await.unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(TurnMsg::InjectRefused { text, seq: 7, .. }) if text == "late"
+        ));
+        assert!(matches!(rx.recv().await, Some(TurnMsg::Ended { .. })));
+        drop(ctl_tx);
     }
 }

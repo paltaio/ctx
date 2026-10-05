@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use ctx::engine::fake::SCRIPT_ENV;
 use ctx::engine::grok::GrokEngine;
 use ctx::engine::opencode::OpencodeEngine;
-use ctx::engine::{Engine, ExecSpec, now_unix_ms, rfc3339_utc};
+use ctx::engine::{Engine, ExecSpec, SteerAdvert, SteerClass, now_unix_ms, rfc3339_utc};
 use ctx::harness::{AnswerError, HarnessConfig};
 use ctx::sandbox::{
     ExecChunk, ExecHandle, ExecStream, SandboxDriver, SandboxError, SandboxId, SandboxInfo,
@@ -4251,6 +4251,7 @@ async fn an_engine_asked_question_routes_its_answer_into_the_running_turn() {
     assert_eq!(asked.question_id, "nq-1");
     assert_eq!(asked.agent_id, "a1");
     assert_eq!(asked.questions[0].prompt, "Pick a color");
+    assert!(!asked.r#async);
 
     // The operator's answer validates against the stored form and
     // rides back into the running turn's parser.
@@ -4517,4 +4518,361 @@ async fn a_colliding_engine_question_id_never_clobbers_the_open_watch() {
     }
     wait_state(&rig.store, &first, SessionState::Completed).await;
     wait_state(&rig.store, &second, SessionState::Completed).await;
+}
+
+/// The script line surfacing one async engine-asked question.
+fn async_ask_line(id: &str, prompt: &str) -> String {
+    json!({"ask": {"id": id, "prompt": prompt, "options": ["Blue", "Red"], "async": true}})
+        .to_string()
+}
+
+/// The `[ctx]`-prefixed answer an async question's asking agent receives
+/// for a `Blue` selection on a `Pick a color` form.
+fn async_answer(id: &str) -> String {
+    format!(r#"[ctx] Answer to question {id} ("Pick a color"): Blue"#)
+}
+
+fn answer_inputs(events: &[Event]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::AgentInput(i) if i.text.starts_with("[ctx] Answer") => Some(i.text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn completions(events: &[Event]) -> usize {
+    states_only(events)
+        .into_iter()
+        .filter(|s| *s == SessionState::Completed)
+        .count()
+}
+
+async fn answer_blue(rig: &Rig, id: &str) -> Result<PendingResolution, AnswerError> {
+    rig.harness
+        .answer_question(id, json!({"Pick a color": {"selected": ["Blue"]}}))
+        .await
+}
+
+#[tokio::test]
+async fn an_async_question_outlives_the_session_completion_and_its_answer_revives_the_root() {
+    let rig = common_fake::rig(&[
+        lines(&[
+            async_ask_line("nq-a1", "Pick a color"),
+            final_line("done"),
+            EXIT_OK.to_owned(),
+        ]),
+        lines(&[final_line("noted"), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig.manager.create_session(create_spec("go")).await.unwrap();
+
+    // The question holds nothing open: the quiet root turn completes the
+    // session with its result, and the question stays open.
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let asked = events
+        .iter()
+        .find_map(|e| match e {
+            Event::QuestionAsked(q) => Some(q),
+            _ => None,
+        })
+        .unwrap();
+    assert!(asked.r#async);
+    assert_eq!(states_only(&events).last(), Some(&SessionState::Completed));
+    assert!(
+        !states_only(&events)
+            .iter()
+            .any(|s| matches!(s, SessionState::WaitingInput | SessionState::Suspended)),
+        "{events:#?}"
+    );
+    assert_eq!(results(&events), vec![("done".to_owned(), None)]);
+
+    // The answer is the root's next input: it revives the root and
+    // reopens the session.
+    assert_eq!(
+        answer_blue(&rig, "nq-a1").await.unwrap(),
+        PendingResolution::Injected
+    );
+    let events = wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+    assert_eq!(answer_inputs(&events), [async_answer("nq-a1")]);
+    assert!(!events.iter().any(|e| matches!(e, Event::AgentSteered(_))));
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::QuestionExpired(_)))
+    );
+    assert_eq!(rig.engine.specs()[1].prompt, async_answer("nq-a1"));
+    assert!(
+        rig.engine.question_resolutions().is_empty(),
+        "the parser never resolves an async question"
+    );
+}
+
+/// An engine whose turns take injected input mid-turn.
+fn injecting(scripts: &[String]) -> Arc<ScriptEngine> {
+    ScriptEngine::new(scripts).with_steer_advert(SteerAdvert {
+        main: Some(SteerClass::Injected),
+        native: None,
+    })
+}
+
+#[tokio::test]
+async fn an_async_answer_steers_into_a_running_turn_that_takes_injected_input() {
+    let engine = injecting(&[lines(&[
+        async_ask_line("nq-a2", "Pick a color"),
+        sleep_line(3000),
+        final_line("done"),
+        EXIT_OK.to_owned(),
+    ])]);
+    let rig = common_fake::rig_with(engine, ManagerConfig::default(), HarnessConfig::default());
+    let sid = rig.manager.create_session(create_spec("go")).await.unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events.iter().any(|e| matches!(e, Event::QuestionAsked(_)))
+    })
+    .await;
+
+    assert_eq!(
+        answer_blue(&rig, "nq-a2").await.unwrap(),
+        PendingResolution::Injected
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rig.engine.steered_texts().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the answer never reached the turn"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(rig.engine.steered_texts(), [async_answer("nq-a2")]);
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(answer_inputs(&events), [async_answer("nq-a2")]);
+    assert!(
+        events.iter().any(|e| matches!(e, Event::AgentInput(i)
+            if i.text == async_answer("nq-a2") && i.injected)),
+        "the input records its injection: {events:#?}"
+    );
+    assert!(!events.iter().any(|e| matches!(e, Event::AgentSteered(_))));
+    assert_eq!(
+        rig.engine.specs().len(),
+        1,
+        "the answer rode the running turn"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_async_answer_steer_requeues_for_the_next_turn() {
+    let engine = injecting(&[
+        lines(&[
+            async_ask_line("nq-a3", "Pick a color"),
+            sleep_line(1500),
+            EXIT_OK.to_owned(),
+        ]),
+        lines(&[final_line("done"), EXIT_OK.to_owned()]),
+    ])
+    .refusing_steer();
+    let rig = common_fake::rig_with(engine, ManagerConfig::default(), HarnessConfig::default());
+    let sid = rig.manager.create_session(create_spec("go")).await.unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events.iter().any(|e| matches!(e, Event::QuestionAsked(_)))
+    })
+    .await;
+
+    answer_blue(&rig, "nq-a3").await.unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(rig.engine.specs()[1].prompt, async_answer("nq-a3"));
+    assert_eq!(
+        answer_inputs(&events),
+        [async_answer("nq-a3")],
+        "the requeue records no second input"
+    );
+}
+
+#[tokio::test]
+async fn an_async_question_ttl_expiry_emits_the_expiry_and_injects_nothing() {
+    let mut spec = create_spec("go");
+    spec.policies = Some(Policies {
+        question: Some(QuestionPolicy {
+            block_s: 120,
+            ttl_s: Some(1),
+        }),
+        ..Policies::default()
+    });
+    let rig = common_fake::rig(&[lines(&[
+        async_ask_line("nq-a4", "Pick a color"),
+        final_line("done"),
+        EXIT_OK.to_owned(),
+    ])]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::QuestionExpired(q) if q.question_id == "nq-a4"))
+    })
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let events = decode(&rig.store.events_after(&sid, 0).unwrap());
+    assert_eq!(states_only(&events).last(), Some(&SessionState::Completed));
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::AgentInput(i) if i.text.starts_with("[ctx]"))),
+        "no expiry notice: {events:#?}"
+    );
+    assert_eq!(rig.engine.specs().len(), 1);
+    let err = answer_blue(&rig, "nq-a4").await.unwrap_err();
+    assert!(matches!(err, AnswerError::Stale { .. }), "got {err:?}");
+}
+
+#[tokio::test]
+async fn an_async_answer_sent_as_the_turn_ends_is_requeued() {
+    // The turn's stream ends while its process lingers in the exit
+    // grace, so the answer lands on the control channel of a turn that
+    // no longer reads it.
+    let engine = injecting(&[
+        lines(&[
+            async_ask_line("nq-a5", "Pick a color"),
+            final_line("done"),
+            EXIT_OK.to_owned(),
+            "#hang".to_owned(),
+        ]),
+        lines(&[final_line("noted"), EXIT_OK.to_owned()]),
+    ]);
+    let rig = common_fake::rig_with(engine, ManagerConfig::default(), HarnessConfig::default());
+    let sid = rig.manager.create_session(create_spec("go")).await.unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events.iter().any(|e| matches!(e, Event::QuestionAsked(_)))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    answer_blue(&rig, "nq-a5").await.unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert!(rig.engine.steered_texts().is_empty());
+    assert_eq!(rig.engine.specs().len(), 2);
+    assert_eq!(rig.engine.specs()[1].prompt, async_answer("nq-a5"));
+    assert_eq!(answer_inputs(&events), [async_answer("nq-a5")]);
+}
+
+#[tokio::test]
+async fn a_completion_ends_a_killed_childs_async_question_and_keeps_the_roots() {
+    let rig = common_fake::rig(&[
+        lines(&[
+            async_ask_line("nq-root", "Pick a color"),
+            sleep_line(1500),
+            final_line("submitted"),
+            EXIT_OK.to_owned(),
+        ]),
+        lines(&[
+            async_ask_line("nq-child", "Pick a color"),
+            sleep_line(30_000),
+            EXIT_OK.to_owned(),
+        ]),
+        lines(&[final_line("noted"), EXIT_OK.to_owned()]),
+    ]);
+    let mut spec = create_spec("produce a result");
+    spec.result_schema = Some(json!({"type": "object"}));
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("slow work"))
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::QuestionAsked(_)))
+            .count()
+            == 2
+    })
+    .await;
+    rig.manager
+        .submit_result(&sid, "a1", json!({}))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let err = answer_blue(&rig, "nq-child").await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            AnswerError::Session(SessionError::PendingNotFound { .. })
+        ),
+        "got {err:?}"
+    );
+    assert_eq!(
+        answer_blue(&rig, "nq-root").await.unwrap(),
+        PendingResolution::Injected
+    );
+    // The answer revives the root into a new turn.
+    let events = wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::TurnStarted(t) if t.agent_id == "a1"))
+            .count()
+            == 2
+    })
+    .await;
+    assert_eq!(answer_inputs(&events), [async_answer("nq-root")]);
+    assert_eq!(rig.engine.specs()[2].prompt, async_answer("nq-root"));
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::QuestionExpired(_)))
+    );
+}
+
+#[tokio::test]
+async fn a_session_kill_ends_its_async_questions() {
+    let rig = common_fake::rig(&[lines(&[
+        async_ask_line("nq-k", "Pick a color"),
+        sleep_line(30_000),
+        EXIT_OK.to_owned(),
+    ])]);
+    let sid = rig.manager.create_session(create_spec("go")).await.unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events.iter().any(|e| matches!(e, Event::QuestionAsked(_)))
+    })
+    .await;
+    rig.manager.kill(&sid).await.unwrap();
+    let err = answer_blue(&rig, "nq-k").await.unwrap_err();
+    assert!(
+        matches!(err, AnswerError::Session(SessionError::Killed { .. })),
+        "got {err:?}"
+    );
+    let events = decode(&rig.store.events_after(&sid, 0).unwrap());
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::QuestionExpired(_)))
+    );
+}
+
+#[tokio::test]
+async fn a_child_whose_turn_ends_with_only_an_async_question_open_completes() {
+    let rig = common_fake::rig(&[
+        lines(&[sleep_line(300), final_line("phase one"), EXIT_OK.to_owned()]),
+        lines(&[
+            async_ask_line("nq-c", "Pick a color"),
+            final_line("child done"),
+            EXIT_OK.to_owned(),
+        ]),
+        lines(&[final_line("all done"), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig.manager.create_session(create_spec("go")).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("ask and finish"))
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert!(
+        finishes(&events).contains(&("a2".to_owned(), AgentStatus::Completed, None)),
+        "{events:#?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::QuestionExpired(_)))
+    );
 }

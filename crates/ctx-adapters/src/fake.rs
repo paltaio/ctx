@@ -38,10 +38,11 @@
 //!   "orphaned", "message": "<text>"?}}` closes a native node; `failed`
 //!   requires a message.
 //! - `{"ask": {"id": "<id>", "prompt": "<text>", "options":
-//!   ["<label>", ...]?, "node": "<k>"?}}` surfaces one engine-asked
-//!   question form - freeform without options - attributed to the node
-//!   keyed `<k>` when named; the resolution comes back through the
-//!   parser's question seams.
+//!   ["<label>", ...]?, "node": "<k>"?, "async": true?}}` surfaces one
+//!   engine-asked question form - freeform without options - attributed
+//!   to the node keyed `<k>` when named; the resolution comes back
+//!   through the parser's question seams, except for an async question,
+//!   which the parser keeps no record of.
 //!
 //! Anything else - unknown event types, unknown records, unparseable
 //! lines - degrades to a `log` event and never fails the turn.
@@ -409,6 +410,7 @@ fn native_question(ask: &Value) -> Option<NativeQuestion> {
         id: id.to_owned(),
         node: ask.get("node").and_then(Value::as_str).map(str::to_owned),
         questions: vec![spec],
+        is_async: ask.get("async").and_then(Value::as_bool) == Some(true),
     })
 }
 
@@ -441,7 +443,9 @@ impl FakeParser {
         } else if let Some(ask) = record.get("ask") {
             return Some(match native_question(ask) {
                 Some(question) => {
-                    self.asked.push(question.id.clone());
+                    if !question.is_async {
+                        self.asked.push(question.id.clone());
+                    }
                     self.questions.push(question);
                     Vec::new()
                 }

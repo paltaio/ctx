@@ -173,10 +173,14 @@ async fn an_injected_steer_joins_the_running_turn() {
         vec![("a1", Delivery::Injected, "focus on the tests")]
     );
 
-    // The injected text never queues: one turn total, one input record.
+    // The injected text never queues: one turn total, one input record,
+    // flagged as injected.
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
     assert_eq!(rig.engine.specs().len(), 1);
     assert_eq!(inputs(&events, "focus on the tests"), vec!["a1"]);
+    assert!(events.iter().any(
+        |e| matches!(e, Event::AgentInput(i) if i.text == "focus on the tests" && i.injected)
+    ));
 }
 
 #[tokio::test]

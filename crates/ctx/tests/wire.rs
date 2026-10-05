@@ -785,6 +785,7 @@ fn event_payload_round_trips() {
                     notes: None,
                 },
             ],
+            r#async: true,
         }),
         Event::QuestionExpired(QuestionExpired {
             question_id: "q1".into(),
@@ -863,6 +864,28 @@ fn agent_text_final_field_name() {
     assert_eq!(
         event.to_data().unwrap(),
         json!({"agent_id":"a1","text":"hi","final":true})
+    );
+}
+
+#[test]
+fn question_asked_carries_async_only_when_set() {
+    let asked = |r#async| {
+        Event::QuestionAsked(QuestionAsked {
+            question_id: "q1".into(),
+            agent_id: "a1".into(),
+            questions: Vec::new(),
+            r#async,
+        })
+        .to_data()
+        .unwrap()
+    };
+    assert_eq!(
+        asked(true),
+        json!({"question_id":"q1","agent_id":"a1","questions":[],"async":true})
+    );
+    assert_eq!(
+        asked(false),
+        json!({"question_id":"q1","agent_id":"a1","questions":[]})
     );
 }
 
@@ -1730,6 +1753,7 @@ fn an_agent_input_carries_a_binding_only_when_bound() {
         engine: Some("beta".into()),
         model: Some("fake-2".into()),
         effort: None,
+        injected: false,
     });
     let frame = EventFrame::new("s1", 4, &bound).unwrap();
     assert_eq!(
@@ -1752,6 +1776,29 @@ fn an_agent_input_carries_a_binding_only_when_bound() {
     });
     assert_eq!(Event::decode(&frame.r#type, &frame.data).unwrap(), unbound);
     let frame = EventFrame::new("s1", 5, &unbound).unwrap();
+    assert_eq!(frame.data, json!({"agent_id": "a1", "text": "hi"}));
+}
+
+#[test]
+fn an_agent_input_carries_injected_only_when_set() {
+    let input = |injected| {
+        Event::AgentInput(AgentInput {
+            agent_id: "a1".into(),
+            text: "hi".into(),
+            injected,
+            ..AgentInput::default()
+        })
+    };
+    let frame = EventFrame::new("s1", 6, &input(true)).unwrap();
+    assert_eq!(
+        frame.data,
+        json!({"agent_id": "a1", "text": "hi", "injected": true})
+    );
+    assert_eq!(
+        Event::decode(&frame.r#type, &frame.data).unwrap(),
+        input(true)
+    );
+    let frame = EventFrame::new("s1", 7, &input(false)).unwrap();
     assert_eq!(frame.data, json!({"agent_id": "a1", "text": "hi"}));
 }
 

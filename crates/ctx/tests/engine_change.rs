@@ -2453,3 +2453,72 @@ async fn a_nudge_turn_runs_on_the_current_binding_and_drains_nothing() {
     assert_eq!(b.len(), 1);
     assert!(b[0].prompt.ends_with("to beta"), "got {}", b[0].prompt);
 }
+
+#[tokio::test]
+async fn a_rebind_expires_an_async_question_with_no_notice() {
+    let ask = json!({"ask": {
+        "id": "nq-switch",
+        "prompt": "Pick a color",
+        "options": ["Blue"],
+        "async": true,
+    }});
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[lines(&[
+            ask.to_string(),
+            final_line("asked"),
+            EXIT_OK.to_owned(),
+        ])],
+    );
+    let beta = ScriptEngine::configured_windowed(
+        "beta",
+        BETA_WINDOW,
+        &[lines(&[final_line("switched"), EXIT_OK.to_owned()])],
+    );
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("ask", "beta"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "carry on",
+            Some("fake-2"),
+            None,
+            Some("beta"),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    let events = wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+    let expired = events
+        .iter()
+        .filter(|e| matches!(e, Event::QuestionExpired(q) if q.question_id == "nq-switch"))
+        .count();
+    assert_eq!(expired, 1);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::AgentInput(i) if i.text.starts_with("[ctx]"))),
+        "no expiry notice: {events:#?}"
+    );
+    assert!(!beta.specs()[0].prompt.contains("expired"));
+    let err = rig
+        .harness
+        .answer_question("nq-switch", json!({"Pick a color": {"selected": ["Blue"]}}))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AnswerError::Stale { .. }), "got {err:?}");
+}

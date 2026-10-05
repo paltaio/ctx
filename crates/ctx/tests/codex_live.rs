@@ -1,8 +1,9 @@
 //! Live codex adapter test against the local daemon, ignored by
 //! default: the adapter's own turn commands run real codex turns in a
 //! sandbox, the parser normalizes the streams, a second turn resumes
-//! the harvested thread, a turn streams reasoning summaries, and a
-//! mid-turn kill classifies interrupted.
+//! the harvested thread, a turn streams reasoning summaries, a
+//! mid-turn kill classifies interrupted, and a watched session's async
+//! question surfaces and its answer runs a new turn.
 //!
 //! Run explicitly (needs a logged-in host codex - `CODEX_HOME` is
 //! honored - and the sandbox image build context):
@@ -14,20 +15,26 @@
 //! Credentials are copied as opaque bytes; their contents are never read
 //! or printed.
 
-#![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
+#![expect(clippy::unwrap_used, clippy::panic, reason = "tests fail loudly")]
 #![expect(
     clippy::print_stderr,
     reason = "build progress and probe observations go to the test log"
 )]
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ctx::config::{Config, SandboxConfig};
 use ctx::engine::codex::CodexEngine;
 use ctx::engine::{Engine, ProfileAuth, TurnEnd, TurnSpec};
 use ctx::sandbox::{ExecStream, SandboxDriver};
-use ctx::wire::Event;
+use ctx::store::FsStore;
+use ctx::wire::{ContextBudget, ContextBudgetPolicy, Event, Policies, SessionState};
+use ctx::{Ctx, SessionSpec};
+use futures_util::FutureExt;
 
 #[path = "common/credentials.rs"]
 mod common_credentials;
@@ -49,8 +56,10 @@ mod common_sandbox;
 #[path = "common/shim.rs"]
 #[expect(dead_code, reason = "this binary uses only the shim builder")]
 mod common_shim;
+use common_image::TEST_TAG;
 use common_live::{
-    CODEX_MODEL, LiveEngine, RECALL_PROMPT, run_turn, seed_state, with_live_session,
+    CODEX_MODEL, LiveEngine, RECALL_PROMPT, build_test_image, run_turn, seed_state, wait_until,
+    with_live_session,
 };
 use ctx::image::cache::{BinaryCache, CODEX_PIN};
 
@@ -388,4 +397,140 @@ async fn models_answer_the_live_catalog_query() {
             commands through `bash -lc`, which sources /etc/profile, which resets PATH"]
 async fn the_guard_refuses_a_protected_rm_live() {
     common_guard::assert_guard_refuses_live(&LiveEngine::codex(), Some("low")).await;
+}
+
+const ASYNC_ASK_PROMPT: &str = "Before you finish, ask the user (using your tool for asking \
+    the user a question without waiting) which of two colors they prefer, red or blue, then \
+    reply with one word: done. Do not run shell commands.";
+
+fn completions(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed))
+        .count()
+}
+
+/// The async-question session: an armed ladder that never fires keeps
+/// its turns on the watched app-server drive.
+fn async_ask_spec() -> SessionSpec {
+    SessionSpec {
+        engine: "codex".to_owned(),
+        model: Some(CODEX_MODEL.to_owned()),
+        effort: Some("low".to_owned()),
+        prompt: ASYNC_ASK_PROMPT.to_owned(),
+        profiles: BTreeMap::from([("codex".to_owned(), "default".to_owned())]),
+        policies: Some(Policies {
+            context_budget: Some(ContextBudgetPolicy::On(ContextBudget {
+                ceiling: 1.0,
+                steps: Vec::new(),
+                kill_at: 40.0,
+            })),
+            ..Policies::default()
+        }),
+        ..SessionSpec::default()
+    }
+}
+
+/// A watched codex turn's async question lands on the question surface
+/// as `async: true` with no `agent.text`, the session completes with it
+/// open, and the answer revives the root with the rendered text as its
+/// one `agent.input`, running a new turn. The model's first call may be
+/// rejected by codex and retried; only the accepted call maps. The raw
+/// streams are copied into `CTX_LIVE_CAPTURE_DIR` when set.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and codex credentials"]
+async fn an_async_question_surfaces_and_its_answer_runs_a_new_turn() {
+    build_test_image().await;
+    let engine = LiveEngine::codex();
+    let (state, _profile_dir) = seed_state(&engine).await;
+    let state_dir = state.path().to_owned();
+    let ctx = Ctx::builder()
+        .config(Config {
+            state_dir: state_dir.clone(),
+            sandbox: SandboxConfig {
+                image: TEST_TAG.to_owned(),
+                ..SandboxConfig::default()
+            },
+            ..Config::default()
+        })
+        .build()
+        .await
+        .unwrap();
+    let sess = ctx.create_session(async_ask_spec()).await.unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("live codex async-question session {sid} created");
+    let reads = FsStore::open(&state_dir).unwrap();
+    let wait = Duration::from_mins(5);
+
+    let outcome = AssertUnwindSafe(async {
+        let events = wait_until(&reads, &sid, wait, |events| completions(events) >= 1).await;
+        let Some(asked) = events.iter().find_map(|e| match e {
+            Event::QuestionAsked(q) => Some(q.clone()),
+            _ => None,
+        }) else {
+            panic!("the model asked no question: {events:#?}");
+        };
+        eprintln!("question.asked {asked:?}");
+        assert!(asked.r#async, "{asked:?}");
+        assert_eq!(asked.questions.len(), 1, "one question per form: {asked:?}");
+        let question = &asked.questions[0];
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::AgentText(t) if t.text.contains(&question.prompt))),
+            "the question rides no agent.text: {events:#?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::SessionState(s)
+                if matches!(s.state, SessionState::WaitingInput | SessionState::Suspended))),
+            "the question holds nothing open: {events:#?}"
+        );
+
+        let key = question.id.clone();
+        let answer = match question
+            .options
+            .as_ref()
+            .and_then(|options| options.first())
+        {
+            Some(option) => serde_json::json!({ (key): {"selected": [option.label.clone()]} }),
+            None => serde_json::json!({ (key): {"text": "blue"} }),
+        };
+        sess.answer(&asked.question_id, answer).await.unwrap();
+
+        let events = wait_until(&reads, &sid, wait, |events| completions(events) >= 2).await;
+        let prefix = format!("[ctx] Answer to question {} (", asked.question_id);
+        let answered: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::AgentInput(i) if i.text.starts_with(&prefix) => Some(i.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answered.len(), 1, "{events:#?}");
+        assert!(!events.iter().any(|e| matches!(e, Event::AgentSteered(_))));
+        let turns = events
+            .iter()
+            .filter(|e| matches!(e, Event::TurnStarted(t) if t.agent_id == "a1"))
+            .count();
+        assert_eq!(turns, 2, "the answer runs a new turn");
+        eprintln!("answer delivered as {:?}", answered[0]);
+    })
+    .catch_unwind()
+    .await;
+
+    if let Some(capture) = std::env::var_os("CTX_LIVE_CAPTURE_DIR") {
+        let capture = PathBuf::from(capture);
+        fs::create_dir_all(&capture).unwrap();
+        let raw = state_dir.join("sessions").join(&sid).join("raw");
+        for entry in fs::read_dir(&raw).into_iter().flatten().flatten() {
+            let name = format!("async-question-{}", entry.file_name().to_string_lossy());
+            fs::copy(entry.path(), capture.join(name)).unwrap();
+        }
+        eprintln!("raw streams copied to {}", capture.display());
+    }
+    let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
 }

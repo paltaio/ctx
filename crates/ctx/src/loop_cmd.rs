@@ -7,7 +7,7 @@
 //! lifecycle: running `ctx loop` against a state dir a live daemon or
 //! `ctx stdio` child serves is unsupported.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -594,7 +594,12 @@ async fn run_iteration(
     // Operator questions still awaiting an answer, keyed to the instant
     // the loop observed the ask; the earliest arms the `question_max_s`
     // deadline. Absent knob or empty map leaves the deadline arm inert.
+    // An async question holds no agent, so it never arms the deadline.
     let mut pending: HashMap<String, tokio::time::Instant> = HashMap::new();
+    // Every question this iteration asked: stdin answers resolve these
+    // only, so an answer to an earlier iteration's question never
+    // revives that session beside this one.
+    let mut asked: HashSet<String> = HashSet::new();
     loop {
         // With no armed deadline this yields `Ready(None)`, which the
         // `Some(())` arm pattern rejects, so the arm stays disabled and
@@ -611,7 +616,7 @@ async fn run_iteration(
                         stdin_open = false;
                         continue;
                     };
-                    match apply_command(sess, &line, out).await {
+                    match apply_command(sess, &line, &asked, out).await {
                         Applied::Stop => {
                             return Ok(IterationEnd {
                                 state: "killed",
@@ -641,7 +646,10 @@ async fn run_iteration(
         relay(plan, out, &event);
         match event {
             Event::QuestionAsked(q) => {
-                pending.insert(q.question_id, tokio::time::Instant::now());
+                if !q.r#async {
+                    pending.insert(q.question_id.clone(), tokio::time::Instant::now());
+                }
+                asked.insert(q.question_id);
             }
             Event::QuestionExpired(q) => {
                 pending.remove(&q.question_id);
@@ -730,9 +738,22 @@ enum Applied {
     Other,
 }
 
-/// Applies one stdin command against the active session.
-async fn apply_command(sess: &Session, line: &str, out: &mpsc::UnboundedSender<String>) -> Applied {
+/// Applies one stdin command against the active session; an answer
+/// resolves only a question in `asked`.
+async fn apply_command(
+    sess: &Session,
+    line: &str,
+    asked: &HashSet<String>,
+    out: &mpsc::UnboundedSender<String>,
+) -> Applied {
     match parse_command(line) {
+        Some(Command::Answer { question_id, .. }) if !asked.contains(&question_id) => {
+            warn(
+                out,
+                &format!("answer {question_id} refused: not asked in this iteration"),
+            );
+            Applied::Other
+        }
         Some(Command::Answer {
             question_id,
             answers,
@@ -762,15 +783,18 @@ async fn apply_command(sess: &Session, line: &str, out: &mpsc::UnboundedSender<S
 /// under `-v`.
 fn relay(plan: &Plan, out: &mpsc::UnboundedSender<String>, event: &Event) {
     match event {
-        Event::QuestionAsked(q) => emit(
-            out,
-            &json!({
+        Event::QuestionAsked(q) => {
+            let mut line = json!({
                 "event": "question.asked",
                 "question_id": q.question_id,
                 "agent_id": q.agent_id,
                 "questions": q.questions,
-            }),
-        ),
+            });
+            if q.r#async {
+                line["async"] = json!(true);
+            }
+            emit(out, &line);
+        }
         Event::QuestionExpired(q) => emit(
             out,
             &json!({
@@ -1068,6 +1092,7 @@ mod tests {
                     allow_other: None,
                     notes: None,
                 }],
+                r#async: false,
             }),
         );
         let value: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
@@ -1078,6 +1103,7 @@ mod tests {
         assert_eq!(value["questions"][0]["options"][1]["label"], "no");
         assert!(value.get("prompt").is_none(), "no flat prompt: {value}");
         assert!(value.get("options").is_none(), "no flat options: {value}");
+        assert!(value.get("async").is_none(), "absent unless async: {value}");
     }
 
     #[test]
@@ -1660,6 +1686,63 @@ mod tests {
             lp.ctx.manager().session_state(&sid).await.unwrap(),
             SessionState::Killed
         );
+    }
+
+    #[tokio::test]
+    async fn an_async_question_arms_no_deadline_and_answers_only_in_its_iteration() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut driver_plan = plan(workspace.path());
+        driver_plan.question_max_s = Some(Duration::from_secs(1));
+        let ask = json!({"ask": {
+            "id": "nq-async",
+            "prompt": "Pick a color",
+            "options": ["Red", "Blue"],
+            "async": true,
+        }});
+        let asking = lines(&[
+            ask.to_string(),
+            sleep_line(3000),
+            final_line("done"),
+            EXIT_OK.to_owned(),
+        ]);
+        let mut lp = start(driver_plan, &[asking, slow_turn()]).await;
+        let started = next_event(&mut lp.output, "iteration.started").await;
+        let sid = started["session"].as_str().unwrap().to_owned();
+        let question = next_event(&mut lp.output, "question.asked").await;
+        assert_eq!(question["async"], true);
+
+        // The question stays open past question_max_s without ending the
+        // run; the iteration ends on its result.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        submit(
+            &lp.ctx,
+            &sid,
+            json!({"task": "t1", "status": "partial", "runbook_complete": false, "handoff": ""}),
+        )
+        .await;
+        let finished = next_event(&mut lp.output, "iteration.finished").await;
+        assert_eq!(finished["state"], "completed");
+
+        // The next iteration refuses an answer to the earlier question.
+        let started = next_event(&mut lp.output, "iteration.started").await;
+        let sid = started["session"].as_str().unwrap().to_owned();
+        lp.input
+            .send(
+                json!({
+                    "op": "answer",
+                    "question_id": "nq-async",
+                    "answers": {"Pick a color": {"selected": ["Red"]}},
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let warned = next_event(&mut lp.output, "log").await;
+        assert_eq!(
+            warned["message"],
+            "answer nq-async refused: not asked in this iteration"
+        );
+        submit(&lp.ctx, &sid, done(true)).await;
+        assert_eq!(lp.handle.await.unwrap().unwrap(), EXIT_COMPLETE);
     }
 
     #[tokio::test]

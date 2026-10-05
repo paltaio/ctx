@@ -213,6 +213,10 @@ pub struct AgentInput {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Handed to the agent's running turn when recorded; a later
+    /// `turn.started` that lists the row supersedes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub injected: bool,
 }
 
 /// How a `session.steer` delivered its text.
@@ -596,6 +600,11 @@ pub struct QuestionAsked {
     pub agent_id: String,
     /// The validated question array from the ask.
     pub questions: Vec<QuestionSpec>,
+    /// The asking agent keeps working while the question is open, and
+    /// the question holds neither the agent nor the session; absent on
+    /// every other question.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub r#async: bool,
 }
 
 /// One question of a form: option questions carry `options` (with the

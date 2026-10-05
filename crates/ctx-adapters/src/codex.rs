@@ -36,20 +36,21 @@ use tokio_util::sync::CancellationToken;
 use ctx_engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, ForkPrefix, HealthReport,
     IoStep, LOGIN_SILENCE_TIMEOUT, LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome,
-    LoginPromptDetail, LoginSink, ModelInfo, NativeEnd, NativeOp, OverloadSignal, Profile,
-    ProfileAuth, RateLimitSignal, Sandbox, SessionFile, SilenceDeadline, SteerAdvert, SteerClass,
-    TurnCarry, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo, credentials_mtime,
-    degraded, error_message, failed, line_echoes_value, now_unix_ms, oauth_status, proxy_env,
-    read_credentials_json, remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported,
-    uuid_v4,
+    LoginPromptDetail, LoginSink, ModelInfo, NativeEnd, NativeOp, NativeQuestion, OverloadSignal,
+    Profile, ProfileAuth, RateLimitSignal, Sandbox, SessionFile, SilenceDeadline, SteerAdvert,
+    SteerClass, TurnCarry, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
+    credentials_mtime, degraded, error_message, failed, line_echoes_value, now_unix_ms,
+    oauth_status, proxy_env, read_credentials_json, remove_credentials_file, rfc3339_utc,
+    run_login_scaffold, unsupported, uuid_v4,
 };
 use ctx_image::config::EngineSettingsConfig;
 use ctx_sandbox::{ExecHandle, SandboxError, SandboxId, hostwrite};
 use ctx_wire::kits::{McpServer, McpTransport, ResolvedKit};
 use ctx_wire::profiles::ProfileKind;
 use ctx_wire::wire::{
-    AgentModelDiverged, AgentReasoning, AgentText, CarryDelivery, Event, Log, TaskPhase,
-    TaskUpdate, TaskUsage, ToolFinished, ToolOutput, ToolStarted, error_chain,
+    AgentModelDiverged, AgentReasoning, AgentText, CarryDelivery, Event, Log, QuestionOption,
+    QuestionSpec, TaskPhase, TaskUpdate, TaskUsage, ToolFinished, ToolOutput, ToolStarted,
+    error_chain,
 };
 
 pub const ENGINE_ID: &str = "codex";
@@ -1960,9 +1961,11 @@ pub struct CodexParser {
     /// Whether this turn's `agent.model_diverged` has fired; it fires
     /// once, on the turn's first engine-reported reroute.
     diverged_emitted: bool,
-    /// The latest async-delivery message, the turn's final text when no
-    /// other message completes.
+    /// The latest async-delivery message that did not map to a
+    /// question, the turn's final text when no other message completes.
     async_text: Option<String>,
+    /// Async questions mapped from the stream and not yet taken.
+    questions: Vec<NativeQuestion>,
     /// A fixed clock in unix seconds for reading a usage-limit reset;
     /// `None` reads the wall clock.
     now: Option<i64>,
@@ -2063,6 +2066,10 @@ impl TurnParser for CodexParser {
         self.outcome.engine_session.clone()
     }
 
+    fn take_questions(&mut self) -> Vec<NativeQuestion> {
+        std::mem::take(&mut self.questions)
+    }
+
     fn finish(self: Box<Self>) -> TurnOutcome {
         self.into_outcome()
     }
@@ -2134,25 +2141,7 @@ impl CodexParser {
                 if phase == ItemPhase::Started {
                     return Vec::new();
                 }
-                let text = item.get("text").and_then(Value::as_str).unwrap_or("");
-                if text.is_empty() {
-                    return Vec::new();
-                }
-                // An app-server message with async delivery is posted to
-                // the user while the turn runs on; it stands as the answer
-                // only when the turn posts nothing else. The exec stream
-                // does not mark async delivery.
-                let interim = item.get("delivery").and_then(Value::as_str) == Some("async");
-                if interim {
-                    self.async_text = Some(text.to_owned());
-                } else {
-                    self.outcome.final_text = Some(text.to_owned());
-                }
-                vec![Event::AgentText(AgentText {
-                    agent_id: String::new(),
-                    text: text.to_owned(),
-                    r#final: Some(!interim),
-                })]
+                self.on_agent_message(item, id)
             }
             Some("reasoning") => {
                 if phase == ItemPhase::Started {
@@ -2224,6 +2213,44 @@ impl CodexParser {
             }
             _ => vec![degraded(line)],
         }
+    }
+
+    /// A completed agent message. An app-server message with async
+    /// delivery is posted to the user while the turn runs on: one
+    /// carrying a valid question form is the question alone, and any
+    /// other stands as the answer only when the turn posts nothing else.
+    /// The exec stream does not mark async delivery.
+    fn on_agent_message(&mut self, item: &Map<String, Value>, id: &str) -> Vec<Event> {
+        let interim = item.get("delivery").and_then(Value::as_str) == Some("async");
+        let mut events = Vec::new();
+        if interim {
+            match async_question(id, item.get("questions")) {
+                Ok(Some(question)) => {
+                    self.questions.push(question);
+                    return events;
+                }
+                Ok(None) => {}
+                Err(detail) => events.push(Event::Log(Log {
+                    level: "warn".to_owned(),
+                    message: format!("codex async question {id} not mapped: {detail}"),
+                })),
+            }
+        }
+        let text = item.get("text").and_then(Value::as_str).unwrap_or("");
+        if text.is_empty() {
+            return events;
+        }
+        if interim {
+            self.async_text = Some(text.to_owned());
+        } else {
+            self.outcome.final_text = Some(text.to_owned());
+        }
+        events.push(Event::AgentText(AgentText {
+            agent_id: String::new(),
+            text: text.to_owned(),
+            r#final: Some(!interim),
+        }));
+        events
     }
 
     /// A non-fatal engine complaint riding the item stream; the fatal
@@ -3509,6 +3536,10 @@ impl TurnParser for CodexAppServerParser {
         std::mem::take(&mut self.native_ops)
     }
 
+    fn take_questions(&mut self) -> Vec<NativeQuestion> {
+        self.exec.take_questions()
+    }
+
     fn take_stdin(&mut self) -> Vec<String> {
         std::mem::take(&mut self.pending_stdin)
     }
@@ -3551,6 +3582,7 @@ fn exec_shaped_item(item: &Map<String, Value>) -> Option<Map<String, Value>> {
         ("id", "id"),
         ("text", "text"),
         ("delivery", "delivery"),
+        ("questions", "questions"),
         ("command", "command"),
         ("aggregatedOutput", "aggregated_output"),
         ("exitCode", "exit_code"),
@@ -3575,6 +3607,77 @@ fn exec_shaped_item(item: &Map<String, Value>) -> Option<Map<String, Value>> {
         out.insert("text".to_owned(), json!(text));
     }
     Some(out)
+}
+
+/// Maps an async message's `questions` onto one async question form.
+/// `Ok(None)` when the message carries none; `Err` names the first rule
+/// an entry breaks.
+fn async_question(id: &str, questions: Option<&Value>) -> Result<Option<NativeQuestion>, String> {
+    let entries = match questions {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Array(entries)) if entries.is_empty() => return Ok(None),
+        Some(Value::Array(entries)) => entries,
+        Some(_) => return Err("questions: must be an array".to_owned()),
+    };
+    if id.is_empty() {
+        return Err("the item carries no id".to_owned());
+    }
+    let mut specs: Vec<QuestionSpec> = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(entry) = entry.as_object() else {
+            return Err(format!("questions[{index}]: must be an object"));
+        };
+        let title = match entry.get("title").and_then(Value::as_str) {
+            Some(title) if !title.is_empty() => title,
+            _ => {
+                return Err(format!(
+                    "questions[{index}].title: must be a nonempty string"
+                ));
+            }
+        };
+        if specs.iter().any(|spec| spec.id == title) {
+            return Err(format!("questions[{index}].title: repeated"));
+        }
+        let raw: &[Value] = match entry.get("options") {
+            None | Some(Value::Null) => &[],
+            Some(Value::Array(raw)) => raw,
+            Some(_) => return Err(format!("questions[{index}].options: must be an array")),
+        };
+        let mut options: Vec<QuestionOption> = Vec::with_capacity(raw.len());
+        for (at, option) in raw.iter().enumerate() {
+            let label = match option.as_str() {
+                Some(label) if !label.is_empty() => label,
+                _ => {
+                    return Err(format!(
+                        "questions[{index}].options[{at}]: must be a nonempty string"
+                    ));
+                }
+            };
+            if options.iter().any(|seen| seen.label == label) {
+                return Err(format!("questions[{index}].options[{at}]: repeated"));
+            }
+            options.push(QuestionOption {
+                label: label.to_owned(),
+                detail: None,
+            });
+        }
+        let freeform = options.is_empty();
+        specs.push(QuestionSpec {
+            id: title.to_owned(),
+            prompt: title.to_owned(),
+            options: (!freeform).then_some(options),
+            freeform: freeform.then_some(true),
+            multi: None,
+            allow_other: (!freeform).then_some(true),
+            notes: None,
+        });
+    }
+    Ok(Some(NativeQuestion {
+        id: id.to_owned(),
+        node: None,
+        questions: specs,
+        is_async: true,
+    }))
 }
 
 /// A warning notification's text as a `warn` log; a frame without the

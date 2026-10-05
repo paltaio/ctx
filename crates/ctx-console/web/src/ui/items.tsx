@@ -139,25 +139,29 @@ function QuestionCard({ sid, item }: { sid: string; item: Extract<Item, { kind: 
     return answers;
   };
 
+  const closed = item.answered || item.expired;
+
   const submit = () => {
-    if (busy || item.answered) return;
+    if (busy || closed) return;
     const answers = collect();
     if (Object.keys(answers).length > 0) send(answers);
   };
 
-  const disabled = item.answered || busy;
+  const disabled = closed || busy;
   const lone = item.questions.length === 1 ? item.questions[0] : undefined;
   // A lone single-select question with no free input answers straight
   // from its option buttons; everything else drafts and submits as one.
   const oneClick =
     lone !== undefined && lone.options !== undefined && !lone.multi && !lone.allowOther && !lone.notes;
   return (
-    <div class={`ask-card${item.answered ? " ask-done" : ""}`} role="group" aria-label="question from agent">
+    <div class={`ask-card${closed ? " ask-done" : ""}`} role="group" aria-label="question from agent">
       <div class="ask-head">
         <span class="ask-badge">question</span>
-        {!item.answered && <span class="ask-wait">session is waiting on you</span>}
+        {!closed && !item.async && <span class="ask-wait">session is waiting on you</span>}
         {item.answered && <span class="ask-answered">answered</span>}
+        {item.expired && <span class="ask-expired">expired</span>}
       </div>
+      {item.async && !closed && <p class="ask-note">The agent keeps working while this is open.</p>}
       {item.questions.map((q) => {
         const d = drafts[q.id] ?? EMPTY_DRAFT;
         const got = item.answers?.[q.id];
@@ -201,7 +205,7 @@ function QuestionCard({ sid, item }: { sid: string; item: Extract<Item, { kind: 
                 ))}
               </div>
             )}
-            {q.options && q.allowOther && !item.answered && (
+            {q.options && q.allowOther && !closed && (
               <input
                 class="input mono"
                 placeholder="Or type another answer"
@@ -213,7 +217,7 @@ function QuestionCard({ sid, item }: { sid: string; item: Extract<Item, { kind: 
                 }}
               />
             )}
-            {q.options && q.notes && !item.answered && (
+            {q.options && q.notes && !closed && (
               <input
                 class="input"
                 placeholder="Notes (optional, sent with a selection)"
@@ -222,7 +226,7 @@ function QuestionCard({ sid, item }: { sid: string; item: Extract<Item, { kind: 
                 onInput={(e) => setDraft(q.id, { notes: (e.target as HTMLInputElement).value })}
               />
             )}
-            {!q.options && !item.answered && (
+            {!q.options && !closed && (
               <input
                 class="input mono"
                 placeholder="Type your answer"
@@ -238,7 +242,7 @@ function QuestionCard({ sid, item }: { sid: string; item: Extract<Item, { kind: 
           </div>
         );
       })}
-      {!item.answered && !oneClick && (
+      {!closed && !oneClick && (
         <div class="ask-actions">
           <button
             class="btn btn-primary btn-sm"

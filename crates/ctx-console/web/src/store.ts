@@ -175,7 +175,9 @@ export type Item =
       depth: number;
       questionId: string;
       questions: QuestionSpec[];
+      async: boolean;
       answered: boolean;
+      expired: boolean;
       answers?: QuestionAnswers;
       error?: string;
     }
@@ -473,6 +475,14 @@ function consumePendingInputs(t: Timeline, agentId: string, listed?: number[]): 
   }
 }
 
+// Closes the open question cards of the agents `pick` selects: nothing can
+// answer them any more.
+function closeQuestions(t: Timeline, pick: (agentId: string) => boolean): void {
+  t.items = t.items.map((it) =>
+    it.kind === "question" && !it.answered && pick(it.agentId) ? { ...it, expired: true } : it,
+  );
+}
+
 export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
   // Replays and reconnect overlaps are deduped by seq: events apply at most once.
   if (ev.sid !== prev.sid || ev.seq <= prev.lastSeq) return prev;
@@ -491,6 +501,7 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
   switch (ev.type) {
     case "session.state": {
       t.state = str(d.state) as WireSessionState;
+      if (t.state === "killed") closeQuestions(t, () => true);
       t.items.push({
         kind: "divider",
         seq: ev.seq,
@@ -779,8 +790,19 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
         depth,
         questionId: str(d.question_id),
         questions,
+        async: d.async === true,
         answered: false,
+        expired: false,
       });
+      break;
+    }
+    case "question.expired": {
+      const questionId = str(d.question_id);
+      const idx = t.items.findIndex((it) => it.kind === "question" && it.questionId === questionId);
+      const it = t.items[idx];
+      if (it?.kind === "question" && !it.answered) {
+        t.items[idx] = { ...it, expired: true };
+      }
       break;
     }
     case "approval.requested": {
@@ -811,8 +833,9 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
       // agent's next one carrying neither `inputs` nor `nudge`, marks it
       // consumed.
       // Native nodes never emit turn.started - their inputs arrive already
-      // consumed, as does an input injected into the running turn: the one
-      // paired with the agent's preceding injected agent.steered.
+      // consumed, as does an input injected into the running turn: one
+      // flagged `injected`, or, in older logs, the one paired with the
+      // agent's preceding injected agent.steered.
       const text = str(d.text);
       const steer = t.steers[agentId];
       if (steer !== undefined) {
@@ -820,7 +843,8 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
         delete rest[agentId];
         t.steers = rest;
       }
-      const injected = steer !== undefined && steer.injected && steer.text === text;
+      const injected =
+        d.injected === true || (steer !== undefined && steer.injected && steer.text === text);
       const pending = t.agents[agentId]?.source !== "native" && !injected;
       t.items.push({ kind: "input", seq: ev.seq, agentId, depth, text, pending });
       break;
@@ -911,6 +935,9 @@ export function applyEvent(prev: Timeline, ev: EventFrame): Timeline {
         status: str(d.status),
         message: d.message === undefined ? undefined : str(d.message),
       });
+      if (status === "killed" || status === "cap-exceeded") {
+        closeQuestions(t, (owner) => owner === agentId);
+      }
       break;
     }
     case "session.result": {

@@ -18,12 +18,13 @@ use ctx::engine::codex::{
 };
 use ctx::engine::{
     AccountInfo, AuthStatus, Engine, EngineError, ExecSpec, LoginCtx, LoginInputs, LoginSink,
-    NativeEnd, NativeOp, ProfileAuth, TurnCarry, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
+    NativeEnd, NativeOp, NativeQuestion, ProfileAuth, TurnCarry, TurnEnd, TurnOutcome, TurnParser,
+    TurnSpec,
 };
 use ctx::kits::{KitManifest, McpServer, McpTransport, ResolvedKit};
 use ctx::profiles::ProfileKind;
 use ctx::sandbox::SandboxDriver;
-use ctx::wire::{CarryDelivery, Event, TaskPhase, TaskUsage};
+use ctx::wire::{CarryDelivery, Event, QuestionOption, QuestionSpec, TaskPhase, TaskUsage};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -3375,20 +3376,79 @@ fn a_transient_error_notification_flags_on_its_usage_limit_copy_alone() {
     }
 }
 
-const ASYNC_QUESTION: &str = r#"{"method":"item/completed","params":{"threadId":"th-1","turnId":"tu-1","item":{"type":"agentMessage","id":"msg-q","text":"Which color?\n- red\n- blue","phase":"final_answer","memoryCitation":null,"delivery":"async","questions":[{"title":"Which color?","options":["red","blue"]}]}}}"#;
+/// An async message whose question form repeats an option label, so it
+/// does not map.
+const UNMAPPED_ASYNC: &str = r#"{"method":"item/completed","params":{"threadId":"th-1","turnId":"tu-1","item":{"type":"agentMessage","id":"call-q","text":"Which color?\n- red\n- red","phase":"final_answer","memoryCitation":null,"delivery":"async","questions":[{"title":"Which color?","options":["red","red"]}]}}}"#;
 const ORDINARY_ANSWER: &str = r#"{"method":"item/completed","params":{"threadId":"th-1","turnId":"tu-1","item":{"type":"agentMessage","id":"msg-1","text":"done","phase":"final_answer","memoryCitation":null,"delivery":null,"questions":null}}}"#;
 const TURN_COMPLETED: &str =
     r#"{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"completed"}}}"#;
 
+/// The fixture is a real capture: codex 0.159.3, `gpt-6-luna` at low
+/// effort, app-server drive, 2026-10-05. The model's accepted
+/// `request_user_input_async` call posts one async `agentMessage` keyed
+/// by the tool call id, and the ordinary final message follows.
 #[test]
-fn an_async_message_streams_as_interim_text() {
+fn a_captured_async_question_maps_to_one_async_form_and_no_text() {
+    const TITLE: &str = "Which color do you prefer: red or blue?";
+    let run = drive_fixture("async-question.jsonl");
+    assert_eq!(run.fed, run.total);
+    assert!(
+        !run.events.iter().any(|e| matches!(e, Event::Log(_))),
+        "{:?}",
+        run.events
+    );
+    assert_eq!(
+        run.questions,
+        vec![NativeQuestion {
+            id: "call_EGuiso3QqZPxKb7vyK6XlqMC".to_owned(),
+            node: None,
+            questions: vec![QuestionSpec {
+                id: TITLE.to_owned(),
+                prompt: TITLE.to_owned(),
+                options: Some(
+                    ["Red", "Blue"]
+                        .map(|label| QuestionOption {
+                            label: label.to_owned(),
+                            detail: None,
+                        })
+                        .to_vec()
+                ),
+                freeform: None,
+                multi: None,
+                allow_other: Some(true),
+                notes: None,
+            }],
+            is_async: true,
+        }]
+    );
+    let texts: Vec<(&str, Option<bool>)> = run
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::AgentText(t) => Some((t.text.as_str(), t.r#final)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, [("done", Some(false)), ("done", Some(true))]);
+    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(run.outcome.final_text.as_deref(), Some("done"));
+}
+
+#[test]
+fn an_unmappable_async_form_warns_and_streams_as_interim_text() {
     let mut parser = started_drive();
-    let events = parser.feed_line(ASYNC_QUESTION);
-    let [Event::AgentText(question)] = events.as_slice() else {
+    let events = parser.feed_line(UNMAPPED_ASYNC);
+    let [Event::Log(warn), Event::AgentText(question)] = events.as_slice() else {
         panic!("unexpected events {events:?}");
     };
-    assert_eq!(question.text, "Which color?\n- red\n- blue");
+    assert_eq!(warn.level, "warn");
+    assert_eq!(
+        warn.message,
+        "codex async question call-q not mapped: questions[0].options[1]: repeated"
+    );
+    assert_eq!(question.text, "Which color?\n- red\n- red");
     assert_eq!(question.r#final, Some(false));
+    assert!(parser.take_questions().is_empty());
 
     let events = parser.feed_line(ORDINARY_ANSWER);
     let [Event::AgentText(answer)] = events.as_slice() else {
@@ -3398,21 +3458,21 @@ fn an_async_message_streams_as_interim_text() {
 }
 
 #[test]
-fn an_async_only_turn_takes_the_async_message_as_final_text() {
+fn an_unmapped_async_message_is_the_final_text_of_a_turn_with_no_other() {
     let mut parser = started_drive();
-    parser.feed_line(ASYNC_QUESTION);
+    parser.feed_line(UNMAPPED_ASYNC);
     parser.feed_line(TURN_COMPLETED);
     assert_eq!(
         Box::new(parser).finish().final_text.as_deref(),
-        Some("Which color?\n- red\n- blue")
+        Some("Which color?\n- red\n- red")
     );
 }
 
 #[test]
-fn an_ordinary_message_wins_over_an_async_one_in_either_order() {
+fn an_ordinary_message_wins_over_an_unmapped_async_one_in_either_order() {
     for lines in [
-        [ASYNC_QUESTION, ORDINARY_ANSWER],
-        [ORDINARY_ANSWER, ASYNC_QUESTION],
+        [UNMAPPED_ASYNC, ORDINARY_ANSWER],
+        [ORDINARY_ANSWER, UNMAPPED_ASYNC],
     ] {
         let mut parser = started_drive();
         for line in lines {
@@ -3755,6 +3815,7 @@ fn a_refused_interrupt_still_ends_the_turn_interrupted() {
 struct DrivenFixture {
     events: Vec<Event>,
     ops: Vec<NativeOp>,
+    questions: Vec<NativeQuestion>,
     /// Every distinct occupancy value, sampled after each fed line.
     gauge: Vec<u64>,
     /// Lines fed before the parser reported the turn over.
@@ -3781,11 +3842,13 @@ fn drive_fixture(name: &str) -> DrivenFixture {
     .unwrap();
     let mut events = Vec::new();
     let mut ops = Vec::new();
+    let mut questions = Vec::new();
     let mut gauge = Vec::new();
     let mut fed = 0;
     for line in text.lines() {
         events.extend(parser.feed_line(line));
         ops.extend(parser.take_native_ops());
+        questions.extend(parser.take_questions());
         if let Some(tokens) = parser.occupancy()
             && gauge.last() != Some(&tokens)
         {
@@ -3799,6 +3862,7 @@ fn drive_fixture(name: &str) -> DrivenFixture {
     DrivenFixture {
         events,
         ops,
+        questions,
         gauge,
         fed,
         total: text.lines().count(),

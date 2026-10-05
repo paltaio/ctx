@@ -30,7 +30,7 @@ function visibleItems(t: Timeline, showSystem: boolean): Item[] {
 }
 
 function hasOpenQuestion(t: Timeline): boolean {
-  return t.items.some((it) => it.kind === "question" && !it.answered);
+  return t.items.some((it) => it.kind === "question" && !it.answered && !it.expired && !it.async);
 }
 
 // The effort an agent's binding shows: agent.started seeds it when a
