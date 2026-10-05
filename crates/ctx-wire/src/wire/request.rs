@@ -242,8 +242,8 @@ pub struct SessionSend {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
     /// After queueing, interrupt the agent's running turn or pending
-    /// rate-limit retry as `session.interrupt` would, so the queue
-    /// drains once the interrupted turn settles. The reply then carries
+    /// retry as `session.interrupt` would, so the queue drains once the
+    /// interrupted turn settles. The reply then carries
     /// [`SessionSendOk`](super::SessionSendOk).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restart: bool,
@@ -260,8 +260,8 @@ pub struct SessionSteer {
     pub agent: Option<String>,
     pub text: String,
     /// When the steer is queued on an agent with a running turn or a
-    /// pending rate-limit retry, interrupt it as `session.interrupt`
-    /// would. No effect on an injected steer or an idle agent.
+    /// pending retry, interrupt it as `session.interrupt` would. No
+    /// effect on an injected steer or an idle agent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restart: bool,
 }

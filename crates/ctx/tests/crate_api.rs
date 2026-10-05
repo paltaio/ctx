@@ -838,8 +838,7 @@ async fn the_start_sweep_adopts_only_sessions_holding_a_pending_retry() {
     wait_event(&mut events, |e| match e {
         Event::SessionState(s)
             if s.state == SessionState::Running
-                && s.reason.as_deref()
-                    == Some("rate-limit retry re-armed after daemon restart") =>
+                && s.reason.as_deref() == Some("retry re-armed after daemon restart") =>
         {
             Some(())
         }

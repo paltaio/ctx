@@ -482,6 +482,8 @@ async fn adoption_restores_the_definition_fields_for_later_execs() {
         retry: None,
         rate_waited_s: 0,
         rate_backoff: 0,
+        overload_waited_s: 0,
+        overload_backoff: 0,
     };
     let meta = SessionMeta {
         owner: None,

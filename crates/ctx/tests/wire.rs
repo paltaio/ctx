@@ -533,6 +533,26 @@ fn rate_limited_event_shape_and_round_trip() {
 }
 
 #[test]
+fn engine_retrying_round_trips_with_and_without_retry_at() {
+    let relayed = json!({"agent_id": "a1", "attempt": 2, "detail": "overloaded"});
+    let event = Event::decode("engine.retrying", &relayed).unwrap();
+    let Event::EngineRetrying(attempt) = &event else {
+        panic!("expected engine.retrying");
+    };
+    assert_eq!(attempt.retry_at, None);
+    assert_eq!(event.to_data().unwrap(), relayed);
+
+    let scheduled = json!({
+        "agent_id": "a1",
+        "attempt": 1,
+        "detail": "Selected model is at capacity",
+        "retry_at": "2026-10-05T12:00:30Z"
+    });
+    let event = Event::decode("engine.retrying", &scheduled).unwrap();
+    assert_eq!(event.to_data().unwrap(), scheduled);
+}
+
+#[test]
 fn carry_budget_defaults_and_honors_an_explicit_value() {
     let absent: Policies = serde_json::from_value(json!({})).unwrap();
     assert!((absent.carry_budget - 0.25).abs() < 1e-9);

@@ -799,6 +799,11 @@ pub struct EngineAttempt {
     pub agent_id: String,
     pub attempt: u32,
     pub detail: String,
+    /// When ctx's scheduled retry fires, as RFC 3339 UTC. Set only on the
+    /// `engine.retrying` of a capacity wait; an engine's own retry never
+    /// carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<String>,
 }
 
 /// Two live agents wrote the same workspace path.

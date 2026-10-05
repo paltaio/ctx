@@ -218,8 +218,8 @@ pub struct ManagerConfig {
     pub stall_timeout: Duration,
     /// Fallback model per engine when a create or spawn names none.
     pub default_models: HashMap<String, String>,
-    /// The real duration of one policy second in rate-limit waits. Tests
-    /// shrink it so waits elapse without real delays.
+    /// The real duration of one policy second in rate-limit and capacity
+    /// waits. Tests shrink it so waits elapse without real delays.
     pub rate_limit_unit: Duration,
     /// How long a turn may keep running after the context-budget
     /// backstop hands its interrupt to the engine's control channel.
@@ -593,6 +593,8 @@ impl ForkStaging {
             retry: None,
             rate_waited_s: 0,
             rate_backoff: 0,
+            overload_waited_s: 0,
+            overload_backoff: 0,
         }
     }
 
@@ -1591,12 +1593,12 @@ impl SessionManager {
     /// reopens a completed or failed session; reopening belongs to wire
     /// callers, so harness sends pass false and are refused on a
     /// finished root agent. With `restart`, once the message is queued
-    /// the agent's running turn or pending rate-limit retry is
-    /// interrupted as by [`Self::interrupt`] naming it, and the queue
-    /// drains once the turn settles; the message keeps its place behind
-    /// anything already queued. Returns whether the send issued the
-    /// cancel to a running turn whose cancel was not already requested,
-    /// or cancelled a pending retry; always false without `restart`.
+    /// the agent's running turn or pending retry is interrupted as by
+    /// [`Self::interrupt`] naming it, and the queue drains once the turn
+    /// settles; the message keeps its place behind anything already
+    /// queued. Returns whether the send issued the cancel to a running
+    /// turn whose cancel was not already requested, or cancelled a
+    /// pending retry; always false without `restart`.
     /// How the turn settled is on the log: a `turn.interrupted`, or the
     /// turn's normal end when its end report was already in flight, so
     /// a turn that completed stays completed.
@@ -1707,10 +1709,9 @@ impl SessionManager {
     /// else `queued` on the target's ordinary send queue for its next
     /// turn boundary. Steer carries none of send's riders: no rebinds,
     /// no reopen, no revival. With `restart`, a steer queued on an agent
-    /// with a running turn or a pending rate-limit retry interrupts it
-    /// as [`Self::send`] does, and the answer's `interrupted` reads as
-    /// the return value of [`Self::send`]; it is `None` without
-    /// `restart`.
+    /// with a running turn or a pending retry interrupts it as
+    /// [`Self::send`] does, and the answer's `interrupted` reads as the
+    /// return value of [`Self::send`]; it is `None` without `restart`.
     ///
     /// # Errors
     ///

@@ -23,8 +23,8 @@ use ctx::wire::{
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
 use common_fake::{
-    EXIT_OK, Rig, ScriptEngine, create_spec, final_line, lines, occupancy_line, rig_with,
-    sleep_line, wait_state, wait_until,
+    EXIT_OK, Rig, ScriptEngine, create_spec, final_line, lines, occupancy_line, overload_line,
+    rig_with, sleep_line, wait_state, wait_until,
 };
 
 /// The handoff nudge a backstop-interrupted agent is resumed with.
@@ -433,6 +433,8 @@ async fn a_reopened_root_adopted_after_restart_rearms_the_ladder() {
                 retry: None,
                 rate_waited_s: 0,
                 rate_backoff: 0,
+                overload_waited_s: 0,
+                overload_backoff: 0,
             },
         )]),
         pins: BTreeMap::new(),
@@ -641,6 +643,46 @@ async fn the_backstop_interrupts_resumes_with_the_handoff_nudge_and_disarms() {
         !context_usage(&events).is_empty(),
         "occupancy keeps feeding context.usage"
     );
+}
+
+#[tokio::test]
+async fn a_backstop_death_ignores_an_overload_signal_and_takes_the_handoff_resume() {
+    // The engine takes the backstop's interrupt and ends the turn itself,
+    // reporting a capacity failure on the way out.
+    let mut spec = create_spec("overflow");
+    spec.policies = Some(ladder_policy(backstop_only()));
+    let rig = rig(ScriptEngine::windowed(
+        WINDOW,
+        false,
+        &[
+            lines(&[
+                occupancy_line(520),
+                sleep_line(300),
+                overload_line("Selected model is at capacity"),
+                r#"{"exit":"interrupted"}"#.to_owned(),
+            ]),
+            lines(&[final_line("handed off"), EXIT_OK.to_owned()]),
+        ],
+    )
+    .accepting_interrupts());
+    let sid = rig.manager.create_session(spec).await.unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::EngineRetrying(_))),
+        "no capacity wait was scheduled"
+    );
+    let deaths: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::EngineDied(a) => Some(a.detail.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deaths, vec!["context-budget backstop interrupted the turn"]);
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[1].prompt, HANDOFF_NUDGE);
 }
 
 #[tokio::test]

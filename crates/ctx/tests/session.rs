@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use ctx::engine::fake::SCRIPT_ENV;
 use ctx::engine::grok::GrokEngine;
 use ctx::engine::opencode::OpencodeEngine;
-use ctx::engine::{Engine, ExecSpec, rfc3339_utc};
+use ctx::engine::{Engine, ExecSpec, now_unix_ms, rfc3339_utc};
 use ctx::harness::{AnswerError, HarnessConfig};
 use ctx::sandbox::{
     ExecChunk, ExecHandle, ExecStream, SandboxDriver, SandboxError, SandboxId, SandboxInfo,
@@ -36,8 +36,9 @@ use serde_json::json;
 mod common_fake;
 use common_fake::{
     EXIT_FAILED, EXIT_OK, HoldingRunner, Rig, ScriptEngine, create_spec, decode, final_line,
-    input_seq, interrupts, lines, listing, rate_limit_line, root_turns, seq_log, session_line,
-    sleep_line, spawn_spec, text_line, unix_now, usage_line, wait_state, wait_until, write_kit,
+    input_seq, interrupts, lines, listing, overload_line, rate_limit_line, root_turns, seq_log,
+    session_line, sleep_line, spawn_spec, text_line, unix_now, usage_line, wait_root_row,
+    wait_state, wait_until, write_kit,
 };
 #[path = "common/helper.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
@@ -558,6 +559,8 @@ async fn a_grok_resume_built_by_the_session_carries_the_prologue_and_runs_the_ex
                 retry: None,
                 rate_waited_s: 0,
                 rate_backoff: 0,
+                overload_waited_s: 0,
+                overload_backoff: 0,
             },
         )]),
         pins: BTreeMap::new(),
@@ -3165,6 +3168,288 @@ async fn an_interrupt_racing_a_rate_limited_turn_leaves_no_retry() {
     let specs = rig.engine.specs();
     assert_eq!(specs.len(), 2, "no retry fired; the send ran the resume");
     assert_eq!(specs[1].engine_session.as_deref(), Some("es-race"));
+}
+
+const CAPACITY: &str = "Selected model is at capacity";
+
+/// A turn that fails on a model at capacity.
+fn overloaded_turn(session: &str) -> String {
+    lines(&[
+        session_line(session),
+        overload_line(CAPACITY),
+        EXIT_FAILED.to_owned(),
+    ])
+}
+
+/// Each `engine.retrying` as `(agent_id, attempt, detail, retry_at)`.
+fn retrying(events: &[Event]) -> Vec<(&str, u32, &str, Option<&str>)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::EngineRetrying(r) => Some((
+                r.agent_id.as_str(),
+                r.attempt,
+                r.detail.as_str(),
+                r.retry_at.as_deref(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn an_overloaded_death_waits_30_s_then_resumes_with_the_continuation_nudge() {
+    // Waits pass at 50 ms per policy second: the 30 s first step is a
+    // 1.5 s window in which the record can be read.
+    let config = ManagerConfig {
+        rate_limit_unit: Duration::from_millis(50),
+        ..ManagerConfig::default()
+    };
+    let rig = rig_with(
+        &[
+            overloaded_turn("es-ov"),
+            lines(&[final_line("back"), EXIT_OK.to_owned()]),
+        ],
+        config,
+    );
+    let from_ms = now_unix_ms();
+    let sid = rig
+        .manager
+        .create_session(create_spec("press on"))
+        .await
+        .unwrap();
+
+    let row = wait_root_row(&rig.store, &sid, |r| r.retry.is_some()).await;
+    let to_ms = now_unix_ms();
+    let retry = row.retry.unwrap();
+    assert_eq!((retry.kind.as_str(), retry.charged_s), ("overload", 30));
+    assert!(
+        (from_ms + 1500..=to_ms + 1500).contains(&retry.due_ms),
+        "the wait lasts 30 policy seconds: {retry:?}"
+    );
+    assert_eq!((row.overload_waited_s, row.overload_backoff), (30, 1));
+    assert_eq!((row.rate_waited_s, row.rate_backoff), (0, 0));
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let retry_at = rfc3339_utc(retry.due_ms.div_euclid(1000));
+    assert_eq!(
+        retrying(&events),
+        vec![("a1", 1, CAPACITY, Some(retry_at.as_str()))]
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::EngineDied(_) | Event::EngineResumed(_))),
+        "a capacity wait is not an engine death"
+    );
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2);
+    assert!(
+        specs[1].prompt.contains("Continue the task"),
+        "the retry resumes with the continuation nudge: {}",
+        specs[1].prompt
+    );
+    assert_eq!(specs[1].engine_session.as_deref(), Some("es-ov"));
+    assert_eq!(results(&events), vec![("back".to_owned(), None)]);
+    // The completed turn reset the counters.
+    let row = rig.store.read_meta(&sid).unwrap().agents["a1"].clone();
+    assert_eq!(
+        (row.retry, row.overload_waited_s, row.overload_backoff),
+        (None, 0, 0)
+    );
+}
+
+#[tokio::test]
+async fn overload_waits_double_to_the_cap_and_fail_after_an_hour_of_waiting() {
+    // Steps 30, 60, 120, 240, 480, then 600 four times, and a tenth cut
+    // to the 270 s left of 3600. The eleventh overload finds nothing
+    // left and fails.
+    let config = ManagerConfig {
+        rate_limit_unit: Duration::from_micros(100),
+        ..ManagerConfig::default()
+    };
+    let scripts: Vec<String> = std::iter::repeat_n(overloaded_turn("es-cap"), 11).collect();
+    let rig = rig_with(&scripts, config);
+    let sid = rig
+        .manager
+        .create_session(create_spec("press on"))
+        .await
+        .unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
+    let waits = retrying(&events);
+    let attempts: Vec<u32> = waits.iter().map(|w| w.1).collect();
+    assert_eq!(attempts, (1..=10).collect::<Vec<u32>>());
+    assert!(
+        waits
+            .iter()
+            .all(|w| w.0 == "a1" && w.2 == CAPACITY && w.3.is_some()),
+        "got {waits:?}"
+    );
+    assert!(!events.iter().any(|e| matches!(e, Event::EngineDied(_))));
+    assert_eq!(rig.engine.specs().len(), 11);
+    assert_eq!(
+        finishes(&events),
+        vec![(
+            "a1".to_owned(),
+            AgentStatus::Failed,
+            Some(format!(
+                "overloaded: {CAPACITY}; overload wait of 3600s exhausted"
+            ))
+        )]
+    );
+    let row = rig.store.read_meta(&sid).unwrap().agents["a1"].clone();
+    assert_eq!((row.overload_waited_s, row.overload_backoff), (3600, 10));
+}
+
+#[tokio::test]
+async fn an_overload_wait_consumes_no_engine_death_resume_attempt() {
+    // One resume attempt: two capacity waits leave it unspent, so the
+    // ordinary death after them still resumes.
+    let mut spec = create_spec("press on");
+    spec.policies = death_policy(1);
+    let rig = rig_with(
+        &[
+            overloaded_turn("es-mix"),
+            overloaded_turn("es-mix"),
+            lines(&[EXIT_FAILED.to_owned()]),
+            lines(&[final_line("done"), EXIT_OK.to_owned()]),
+        ],
+        fast_rate_config(),
+    );
+    let sid = rig.manager.create_session(spec).await.unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(retrying(&events).len(), 2);
+    let died: Vec<u32> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::EngineDied(d) => Some(d.attempt),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(died, vec![1]);
+    assert_eq!(rig.engine.specs().len(), 4);
+}
+
+#[tokio::test]
+async fn an_overload_death_at_the_turn_cap_finishes_the_agent_without_waiting() {
+    let mut spec = create_spec("press on");
+    spec.caps = caps(|c| c.max_turns_per_agent = Some(1));
+    let rig = rig_with(&[overloaded_turn("es-capped")], fast_rate_config());
+    let sid = rig.manager.create_session(spec).await.unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
+    assert!(retrying(&events).is_empty(), "no wait past the cap");
+    assert_eq!(
+        finishes(&events),
+        vec![(
+            "a1".to_owned(),
+            AgentStatus::CapExceeded,
+            Some("turn cap exhausted".to_owned())
+        )]
+    );
+    assert_eq!(rig.engine.specs().len(), 1);
+    let row = rig.store.read_meta(&sid).unwrap().agents["a1"].clone();
+    assert_eq!(
+        (row.retry, row.overload_waited_s, row.overload_backoff),
+        (None, 0, 0)
+    );
+}
+
+/// Queues a binding-only run changing the root's model once its turn
+/// has started.
+async fn queue_model_change(rig: &Rig, sid: &str) {
+    wait_until(&rig.store, sid, |e| {
+        e.iter().any(|ev| matches!(ev, Event::TurnStarted(_)))
+    })
+    .await;
+    rig.manager
+        .run(
+            sid,
+            None,
+            Vec::new(),
+            Some("fake-2"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_model_change_escapes_an_overload_wait_but_not_a_rate_limit_wait() {
+    // Each first turn idles while a binding-only run queues a model
+    // change behind it, then fails with a wait of real policy seconds.
+    let slow_end = |session: &str, signal: String| {
+        lines(&[
+            session_line(session),
+            sleep_line(300),
+            signal,
+            EXIT_FAILED.to_owned(),
+        ])
+    };
+    let rig = rig(&[
+        slow_end("es-ov", overload_line(CAPACITY)),
+        lines(&[final_line("on fake-2"), EXIT_OK.to_owned()]),
+        slow_end("es-rl", rate_limit_line(None, "usage limit reached")),
+    ]);
+
+    // The capacity wait is escaped at the turn end: the nudge runs at
+    // once on the new model.
+    let sid = rig
+        .manager
+        .create_session(create_spec("press on"))
+        .await
+        .unwrap();
+    queue_model_change(&rig, &sid).await;
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(retrying(&events).len(), 1);
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[1].model, "fake-2");
+    assert!(specs[1].prompt.contains("Continue the task"));
+    assert_eq!(specs[1].engine_session.as_deref(), Some("es-ov"));
+
+    // The rate-limit wait holds the queued model change behind it.
+    let sid = rig
+        .manager
+        .create_session(create_spec("press on"))
+        .await
+        .unwrap();
+    queue_model_change(&rig, &sid).await;
+    let row = wait_root_row(&rig.store, &sid, |r| r.retry.is_some()).await;
+    assert_eq!(row.retry.unwrap().kind, "rate_limit");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let row = rig.store.read_meta(&sid).unwrap().agents["a1"].clone();
+    assert_eq!(row.model, "fake-1", "the binding has not applied");
+    assert_eq!(row.queue.len(), 1, "the binding entry stays queued");
+    assert!(row.retry.is_some());
+    assert_eq!(rig.engine.specs().len(), 3);
+}
+
+#[tokio::test]
+async fn a_turn_flagged_both_rate_limited_and_overloaded_takes_the_rate_limit_path() {
+    let rig = rig(&[lines(&[
+        session_line("es-both"),
+        rate_limit_line(None, "usage limit reached"),
+        overload_line(CAPACITY),
+        EXIT_FAILED.to_owned(),
+    ])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("press on"))
+        .await
+        .unwrap();
+
+    let row = wait_root_row(&rig.store, &sid, |r| r.retry.is_some()).await;
+    assert_eq!(row.retry.unwrap().kind, "rate_limit");
+    assert_eq!((row.overload_waited_s, row.overload_backoff), (0, 0));
+    let events = decode(&rig.store.events_after(&sid, 0).unwrap());
+    assert_eq!(limits(&events).len(), 1);
+    assert!(retrying(&events).is_empty());
 }
 
 #[tokio::test]

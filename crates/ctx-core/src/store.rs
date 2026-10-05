@@ -180,6 +180,14 @@ pub struct AgentMeta {
     /// on adoption.
     #[serde(default, skip_serializing_if = "is_default")]
     pub rate_backoff: u32,
+    /// Seconds charged to capacity waits since the agent's last
+    /// completed turn; restored on adoption.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub overload_waited_s: u64,
+    /// Capacity waits scheduled since the agent's last completed turn,
+    /// each one step of the capacity backoff; restored on adoption.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub overload_backoff: u32,
 }
 
 /// A pending retry as the agent row records it. The nudge its turn
@@ -187,12 +195,14 @@ pub struct AgentMeta {
 /// dropped at adoption.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetryMeta {
-    /// What the retry waits out; `rate_limit` for a rate-limit wait.
+    /// What the retry waits out: `rate_limit` for a rate-limit wait,
+    /// `overload` for a capacity wait.
     pub kind: String,
     /// When the retry fires, as wall-clock unix milliseconds.
     pub due_ms: i64,
-    /// The policy seconds the wait charged to `rate_waited_s`, refunded
-    /// when an interrupt cancels it.
+    /// The seconds the wait charged to its kind's counter,
+    /// `rate_waited_s` or `overload_waited_s`, refunded when an
+    /// interrupt cancels it.
     pub charged_s: u64,
 }
 
@@ -357,6 +367,10 @@ struct AgentMetaCompat {
     rate_waited_s: u64,
     #[serde(default)]
     rate_backoff: u32,
+    #[serde(default)]
+    overload_waited_s: u64,
+    #[serde(default)]
+    overload_backoff: u32,
 }
 
 impl From<AgentMetaCompat> for AgentMeta {
@@ -395,6 +409,8 @@ impl From<AgentMetaCompat> for AgentMeta {
             retry: raw.retry,
             rate_waited_s: raw.rate_waited_s,
             rate_backoff: raw.rate_backoff,
+            overload_waited_s: raw.overload_waited_s,
+            overload_backoff: raw.overload_backoff,
         }
     }
 }

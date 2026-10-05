@@ -1897,6 +1897,7 @@ impl ClaudeParser {
                     agent_id: String::new(),
                     attempt,
                     detail,
+                    retry_at: None,
                 })]
             }
             // Request-cycle and thinking-budget telemetry,

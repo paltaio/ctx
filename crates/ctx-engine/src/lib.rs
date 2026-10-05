@@ -824,6 +824,12 @@ pub struct TurnOutcome {
     /// or dies, the session applies its rate-limit policy instead of the
     /// engine-death policy.
     pub rate_limit: Option<RateLimitSignal>,
+    /// The model or provider was at capacity when the turn failed. The
+    /// session then waits out the capacity backoff and resumes instead of
+    /// applying the engine-death policy. Set only when the overload is
+    /// the turn's terminal failure, and never together with
+    /// `rate_limit`; a completed turn ignores it.
+    pub overload: Option<OverloadSignal>,
     /// A failed turn whose engine error names a lost conversation: the
     /// resumed engine session no longer exists engine-side. The session
     /// layer clears the stored id, retries on a fresh conversation, and
@@ -842,6 +848,14 @@ pub struct RateLimitSignal {
     /// The reset instant as unix seconds, when the engine reported one.
     pub reset_unix: Option<i64>,
     /// The engine's own description of the limit.
+    pub detail: String,
+}
+
+/// An adapter-detected capacity failure: the turn's model or provider
+/// was overloaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverloadSignal {
+    /// The engine's own description of the failure.
     pub detail: String,
 }
 

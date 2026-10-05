@@ -699,6 +699,8 @@ async fn adoption_orphans_surviving_open_native_nodes() {
         retry: None,
         rate_waited_s: 0,
         rate_backoff: 0,
+        overload_waited_s: 0,
+        overload_backoff: 0,
     };
     let meta = SessionMeta {
         owner: None,

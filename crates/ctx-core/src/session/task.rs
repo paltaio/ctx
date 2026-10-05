@@ -30,7 +30,7 @@ use crate::store::{
     SessionMeta, Store, StoreError, UsageBaseline,
 };
 use ctx_engine::{
-    Compaction, Engine, ExecSpec, NativeEnd, NativeOp, NativeQuestion, ProfileAuth,
+    Compaction, Engine, ExecSpec, NativeEnd, NativeOp, NativeQuestion, OverloadSignal, ProfileAuth,
     RateLimitSignal, SessionFile, SteerAdvert, SteerClass, TurnCarry, TurnEnd, TurnOutcome,
     TurnParser, TurnSpec, now_unix_ms, rfc3339_utc,
 };
@@ -91,6 +91,29 @@ fn backoff_wait_s(n: u32) -> u64 {
     (60_u64 << n.min(6)).min(3600)
 }
 
+/// The first capacity wait, in policy seconds; each later one doubles.
+const OVERLOAD_FIRST_S: u64 = 30;
+
+/// The longest single capacity wait, in policy seconds.
+const OVERLOAD_CAP_S: u64 = 600;
+
+/// The most policy seconds one agent spends in capacity waits between
+/// completed turns; the wait that would pass it is cut to what is left.
+const OVERLOAD_TOTAL_S: u64 = 3600;
+
+/// The length, in policy seconds, of capacity wait number `n` (0-based)
+/// since the agent's last completed turn.
+fn overload_wait_s(n: u32) -> u64 {
+    (OVERLOAD_FIRST_S << n.min(5)).min(OVERLOAD_CAP_S)
+}
+
+/// The wall-clock due time of a wait of `wait_s` policy seconds starting
+/// at `now_ms`, each policy second lasting `unit`.
+fn due_after(now_ms: i64, unit: Duration, wait_s: u64) -> i64 {
+    let wait = unit.saturating_mul(u32::try_from(wait_s).unwrap_or(u32::MAX));
+    now_ms.saturating_add(i64::try_from(wait.as_millis()).unwrap_or(i64::MAX))
+}
+
 /// The one turn a schema-bound root agent gets when it ends its final
 /// turn without a valid result.
 const RESULT_NUDGE: &str = "[ctx] You have not submitted a result. Submit your final answer now \
@@ -118,8 +141,8 @@ pub(super) enum Cmd {
         /// only the wire path passes true.
         reopen: bool,
         /// Whether to interrupt the agent's running turn or pending
-        /// rate-limit retry once the entries are queued; the reply
-        /// carries whether anything was cancelled.
+        /// retry once the entries are queued; the reply carries whether
+        /// anything was cancelled.
         restart: bool,
         reply: Reply<bool>,
     },
@@ -431,7 +454,7 @@ enum TurnMsg {
         turn: u32,
         ended: TurnEnded,
     },
-    /// A rate-limit wait elapsed; the agent's turn retries now. The
+    /// A scheduled wait elapsed; the agent's turn retries now. The
     /// sleeper is not a turn task, so it carries no turn number; the
     /// retry slot settles its cancel races.
     RetryDue { agent: String },
@@ -592,6 +615,12 @@ struct Agent {
     /// Rate-limit waits with no usable reset, each one step of the
     /// backoff schedule; reset by a completed turn.
     rate_backoff: u32,
+    /// Seconds spent in capacity waits, counted against
+    /// [`OVERLOAD_TOTAL_S`]; reset by a completed turn.
+    overload_waited_s: u64,
+    /// Capacity waits scheduled, each one step of the capacity backoff;
+    /// reset by a completed turn.
+    overload_backoff: u32,
     /// A scheduled retry, when one is pending; projected into the meta.
     retry: Option<PendingRetry>,
     /// Whether the agent's latest turn resumed a stored engine session,
@@ -677,6 +706,29 @@ impl Agent {
             len += 1;
         }
         (len, shared.cloned())
+    }
+
+    /// Whether applying `binding` escapes the pending retry: an engine
+    /// change escapes a wait of either kind, and a model change on the
+    /// same engine escapes a capacity wait, since capacity is per model.
+    fn escapes_retry(&self, binding: &Binding) -> bool {
+        self.retry.as_ref().is_some_and(|retry| {
+            binding.engine != self.engine_name
+                || (retry.kind == RetryKind::Overload && binding.model != self.model)
+        })
+    }
+
+    /// Cancels the pending retry, if any, and gives its charge back to
+    /// the counter its kind charged. Returns the cancelled retry's kind.
+    fn cancel_retry(&mut self) -> Option<RetryKind> {
+        let retry = self.retry.take()?;
+        retry.token.cancel();
+        let counter = match retry.kind {
+            RetryKind::RateLimit => &mut self.rate_waited_s,
+            RetryKind::Overload => &mut self.overload_waited_s,
+        };
+        *counter = counter.saturating_sub(retry.charged_s);
+        Some(retry.kind)
     }
 
     fn is_native(&self) -> bool {
@@ -802,25 +854,29 @@ fn terminal_notice(id: &str, status: AgentStatus, detail: Option<&str>) -> Strin
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RetryKind {
     RateLimit,
+    /// The model or provider was at capacity.
+    Overload,
 }
 
 impl RetryKind {
     fn as_str(self) -> &'static str {
         match self {
             Self::RateLimit => "rate_limit",
+            Self::Overload => "overload",
         }
     }
 
     fn parse(name: &str) -> Option<Self> {
         match name {
             "rate_limit" => Some(Self::RateLimit),
+            "overload" => Some(Self::Overload),
             _ => None,
         }
     }
 
     fn nudge(self) -> &'static str {
         match self {
-            Self::RateLimit => CONTINUATION_NUDGE,
+            Self::RateLimit | Self::Overload => CONTINUATION_NUDGE,
         }
     }
 }
@@ -832,9 +888,9 @@ struct PendingRetry {
     kind: RetryKind,
     /// Cancels the retry's sleeper before it fires.
     token: CancellationToken,
-    /// The policy seconds charged to `rate_waited_s` when the retry was
-    /// scheduled; an operator interrupt refunds them, since the wait was
-    /// cut short.
+    /// The policy seconds charged to the kind's counter, `rate_waited_s`
+    /// or `overload_waited_s`, when the retry was scheduled; an operator
+    /// interrupt refunds them, since the wait was cut short.
     charged_s: u64,
     /// When the retry fires, as wall-clock unix milliseconds.
     due_ms: i64,
@@ -2182,6 +2238,8 @@ impl SessionTask {
             deaths: 0,
             rate_waited_s: 0,
             rate_backoff: 0,
+            overload_waited_s: 0,
+            overload_backoff: 0,
             retry: None,
             turn_resumed: false,
             last_raw: None,
@@ -2229,8 +2287,8 @@ impl SessionTask {
 
     /// Rebuilds the agent tree from stored meta. Live agents get fresh
     /// harness tokens, their stored engine session ids (so the next
-    /// message resumes their conversations), their persisted cap and
-    /// rate-limit wait accounting, and their pending retry, unarmed until
+    /// message resumes their conversations), their persisted cap and wait
+    /// accounting, and their pending retry, unarmed until
     /// [`Self::arm_restored_retries`]; question, approval, and callback
     /// waits from the previous process are gone.
     /// Every agent's queue is restored, each binding validated against
@@ -2310,11 +2368,17 @@ impl SessionTask {
                     armed: false,
                 })
             });
-            let (rate_waited_s, rate_backoff) = if stored.native.is_none() {
-                (stored.rate_waited_s, stored.rate_backoff)
-            } else {
-                (0, 0)
-            };
+            let (rate_waited_s, rate_backoff, overload_waited_s, overload_backoff) =
+                if stored.native.is_none() {
+                    (
+                        stored.rate_waited_s,
+                        stored.rate_backoff,
+                        stored.overload_waited_s,
+                        stored.overload_backoff,
+                    )
+                } else {
+                    (0, 0, 0, 0)
+                };
             self.agents.insert(
                 id.clone(),
                 Agent {
@@ -2347,6 +2411,8 @@ impl SessionTask {
                     deaths: 0,
                     rate_waited_s,
                     rate_backoff,
+                    overload_waited_s,
+                    overload_backoff,
                     retry,
                     turn_resumed: false,
                     last_raw: None,
@@ -2741,9 +2807,9 @@ impl SessionTask {
 
     /// Handles a `session.send` or `session.run`: queues the request's
     /// entries and, with `restart`, interrupts the target's running turn
-    /// or pending rate-limit retry in the same step, before anything
-    /// drains, so the cancel can only land on work that was running
-    /// when the request arrived. Returns whether it cancelled anything.
+    /// or pending retry in the same step, before anything drains, so the
+    /// cancel can only land on work that was running when the request
+    /// arrived. Returns whether it cancelled anything.
     #[expect(
         clippy::too_many_arguments,
         reason = "the parameters mirror the wire request's fields"
@@ -2867,8 +2933,8 @@ impl SessionTask {
     /// reviving.
     ///
     /// `restart` acts only on the queued degrade: a target with a running
-    /// turn or a pending rate-limit retry is interrupted once the text is
-    /// queued, as [`Self::handle_send`] does. The reply's `interrupted`
+    /// turn or a pending retry is interrupted once the text is queued, as
+    /// [`Self::handle_send`] does. The reply's `interrupted`
     /// is present exactly when `restart` is set.
     async fn handle_steer(
         &mut self,
@@ -3144,13 +3210,13 @@ impl SessionTask {
     /// exactly one event - `agent.engine` when the engine changes,
     /// `agent.model` when only the model or effort does - and rescales
     /// the ladder to the new model's window. An engine change also swaps
-    /// the adapter, expires the agent's pending waits, resets its
-    /// settings surface, and fires a scheduled rate-limit retry at once:
-    /// the new engine is not rate-limited, so the sleeper is cancelled,
-    /// the charged wait refunded, and the continuation nudge rides a
-    /// zero-wait retry. The agent row persists, and the next turn
-    /// resolves its engine session from the current engine's slot - a
-    /// stored session resumes, none starts fresh.
+    /// the adapter, expires the agent's pending waits, and resets its
+    /// settings surface. A binding that escapes the pending retry (see
+    /// [`Agent::escapes_retry`]) fires it at once: the sleeper is
+    /// cancelled, the charged wait refunded, and the continuation nudge
+    /// rides a zero-wait retry of the same kind. The agent row persists,
+    /// and the next turn resolves its engine session from the current
+    /// engine's slot - a stored session resumes, none starts fresh.
     async fn apply_binding(&mut self, id: &str, binding: Binding) {
         let (switched, rescale, escaped) = {
             let Some(agent) = self.agents.get_mut(id) else {
@@ -3160,7 +3226,7 @@ impl SessionTask {
                 return;
             }
             let switched = agent.engine_name != binding.engine;
-            let mut escaped = None;
+            let escape = agent.escapes_retry(&binding);
             if switched {
                 let Some(adapter) = self.profile_engines.get(&binding.engine) else {
                     tracing::warn!(
@@ -3181,12 +3247,8 @@ impl SessionTask {
                 // engine's file is authored at the next turn boundary.
                 agent.settings = None;
                 agent.settings_ready = false;
-                if let Some(retry) = agent.retry.take() {
-                    retry.token.cancel();
-                    agent.rate_waited_s = agent.rate_waited_s.saturating_sub(retry.charged_s);
-                    escaped = Some(retry.kind);
-                }
             }
+            let escaped = escape.then(|| agent.cancel_retry()).flatten();
             let rescale = switched || agent.model != binding.model;
             agent.model.clone_from(&binding.model);
             agent.effort.clone_from(&binding.effort);
@@ -3346,6 +3408,8 @@ impl SessionTask {
             deaths: 0,
             rate_waited_s: 0,
             rate_backoff: 0,
+            overload_waited_s: 0,
+            overload_backoff: 0,
             retry: None,
             turn_resumed: false,
             last_raw: None,
@@ -3563,6 +3627,8 @@ impl SessionTask {
                 deaths: 0,
                 rate_waited_s: 0,
                 rate_backoff: 0,
+                overload_waited_s: 0,
+                overload_backoff: 0,
                 retry: None,
                 turn_resumed: false,
                 last_raw: None,
@@ -3684,10 +3750,10 @@ impl SessionTask {
     }
 
     /// Interrupts work in flight without ending the session: a named
-    /// agent's running turn or pending rate-limit retry, or every
-    /// agent's when none is named. Cancelling a turn's token lands it on
-    /// the interrupt branch of [`Self::on_turn_ended`], which neither
-    /// finishes the agent nor arms the backstop; the queue, sandbox
+    /// agent's running turn or pending retry, or every agent's when none
+    /// is named. Cancelling a turn's token lands it on the interrupt
+    /// branch of [`Self::on_turn_ended`], which neither finishes the
+    /// agent nor arms the backstop; the queue, sandbox
     /// binding, helper token, and engine session all survive, so the
     /// next message resumes the same conversation. A target with
     /// nothing running or pending is a no-op that still returns ok.
@@ -3719,28 +3785,22 @@ impl SessionTask {
         Ok(())
     }
 
-    /// Cancels one agent's running turn and pending rate-limit retry, if
-    /// it has either. A running turn's cancel handle stays in place until
+    /// Cancels one agent's running turn and pending retry, if it has
+    /// either. A running turn's cancel handle stays in place until
     /// the turn task reports the process gone, so no follow-up turn
     /// starts while the old process is still terminating;
     /// [`Self::on_turn_ended`] clears it and settles the agent. A
     /// cancelled retry has no turn task to report back, so it settles
-    /// here: the up-front wait charge is refunded (the operator cut the
-    /// wait short) and the interrupt lands as it would for a running
-    /// turn - nothing auto-resumes. Returns whether this call cancelled
-    /// a turn or a retry; a turn whose cancel was already requested
-    /// does not count.
+    /// here: the up-front wait charge goes back to its kind's counter
+    /// (the operator cut the wait short) and the interrupt lands as it
+    /// would for a running turn - nothing auto-resumes. Returns whether
+    /// this call cancelled a turn or a retry; a turn whose cancel was
+    /// already requested does not count.
     async fn interrupt_agent(&mut self, id: &str) -> bool {
         let Some(agent) = self.agents.get_mut(id) else {
             return false;
         };
-        let retried = if let Some(retry) = agent.retry.take() {
-            retry.token.cancel();
-            agent.rate_waited_s = agent.rate_waited_s.saturating_sub(retry.charged_s);
-            true
-        } else {
-            false
-        };
+        let retried = agent.cancel_retry().is_some();
         if retried {
             // The record and the refund persist before anything else, so
             // no later start re-arms a wait the operator cut short.
@@ -5579,6 +5639,7 @@ impl SessionTask {
                         id,
                         "context-budget backstop interrupted the turn".to_owned(),
                         None,
+                        None,
                         true,
                         false,
                     )
@@ -5590,8 +5651,15 @@ impl SessionTask {
                 }
             }
             TurnEnded::NotRun { detail } => {
-                self.on_turn_death(id, detail, None, false, interrupt_requested && !backstop)
-                    .await;
+                self.on_turn_death(
+                    id,
+                    detail,
+                    None,
+                    None,
+                    false,
+                    interrupt_requested && !backstop,
+                )
+                .await;
             }
             TurnEnded::Stalled { outcome } => {
                 let detail = format!(
@@ -5602,6 +5670,7 @@ impl SessionTask {
                     id,
                     detail,
                     outcome.rate_limit,
+                    outcome.overload,
                     false,
                     interrupt_requested && !backstop,
                 )
@@ -5613,6 +5682,7 @@ impl SessionTask {
                     id,
                     detail,
                     outcome.rate_limit,
+                    outcome.overload,
                     false,
                     interrupt_requested && !backstop,
                 )
@@ -5620,6 +5690,7 @@ impl SessionTask {
             }
             TurnEnded::Finished { outcome, exit_ok } => {
                 let rate = outcome.rate_limit;
+                let overload = outcome.overload;
                 // A lost-session signal counts only on a resume: the
                 // engine says the resumed conversation is gone, so the
                 // stored id is cleared and the ordinary engine-death
@@ -5637,6 +5708,7 @@ impl SessionTask {
                             id,
                             "engine process exited with failure".to_owned(),
                             rate,
+                            overload,
                             false,
                             interrupt_requested && !backstop,
                         )
@@ -5647,6 +5719,7 @@ impl SessionTask {
                             id,
                             "engine stream ended mid-turn".to_owned(),
                             rate,
+                            overload,
                             false,
                             interrupt_requested && !backstop,
                         )
@@ -5660,6 +5733,7 @@ impl SessionTask {
                             id,
                             "engine reported a failed turn".to_owned(),
                             rate,
+                            overload,
                             false,
                             interrupt_requested && !backstop,
                         )
@@ -5671,6 +5745,7 @@ impl SessionTask {
                                 id,
                                 "context-budget backstop interrupted the turn".to_owned(),
                                 rate,
+                                overload,
                                 true,
                                 false,
                             )
@@ -5694,6 +5769,7 @@ impl SessionTask {
                                 "engine reported an interrupted turn with nothing queued"
                                     .to_owned(),
                                 rate,
+                                overload,
                                 false,
                                 false,
                             )
@@ -5705,6 +5781,8 @@ impl SessionTask {
                             agent.deaths = 0;
                             agent.rate_waited_s = 0;
                             agent.rate_backoff = 0;
+                            agent.overload_waited_s = 0;
+                            agent.overload_backoff = 0;
                         }
                         self.on_turn_completed(id).await;
                     }
@@ -5713,15 +5791,14 @@ impl SessionTask {
         }
         // An idle live agent drains its queue at the turn end even with
         // no queued work, so a binding entry queued during the turn
-        // applies now. A pending rate-limit retry keeps the queue waiting
-        // for its nudge, which runs on the binding of the turn that died,
-        // unless the head batch switches engines and so escapes the wait.
+        // applies now. A pending retry keeps the queue waiting for its
+        // nudge, which runs on the binding of the turn that died, unless
+        // the head batch's binding escapes the wait.
         if self.agents.get(id).is_some_and(|a| {
             a.live()
                 && a.running.is_none()
                 && !a.queue.is_empty()
-                && (a.retry.is_none()
-                    || a.head_batch().1.is_some_and(|b| b.engine != a.engine_name))
+                && (a.retry.is_none() || a.head_batch().1.is_some_and(|b| a.escapes_retry(&b)))
         }) {
             self.kick.push(id.to_owned());
         }
@@ -6072,17 +6149,19 @@ impl SessionTask {
     /// could not run, or the context-budget backstop's interrupt. An
     /// operator interrupt requested for the turn wins however its end
     /// report arrived: `interrupted` settles every death classification
-    /// as the interrupt - no rate-limit retry, no resume, no death
-    /// count. Otherwise a turn flagged as rate limited goes to the
-    /// rate-limit policy, and the engine-death policy resumes with a
-    /// continuation nudge (the handoff nudge for a backstop death) until
-    /// the attempts are spent, then fails the agent (and the session,
-    /// for the root agent).
+    /// as the interrupt - no retry, no resume, no death count. Otherwise
+    /// a turn flagged as rate limited goes to the rate-limit policy, one
+    /// that failed on a model at capacity waits out the capacity backoff
+    /// (a backstop death ignores that signal), and the engine-death
+    /// policy resumes with a continuation nudge (the handoff nudge for a
+    /// backstop death) until the attempts are spent, then fails the
+    /// agent (and the session, for the root agent).
     async fn on_turn_death(
         &mut self,
         id: &str,
         detail: String,
         rate: Option<RateLimitSignal>,
+        overload: Option<OverloadSignal>,
         handoff: bool,
         interrupted: bool,
     ) {
@@ -6092,6 +6171,10 @@ impl SessionTask {
         }
         if let Some(signal) = rate {
             self.on_rate_limited(id, signal).await;
+            return;
+        }
+        if !handoff && let Some(signal) = overload {
+            self.on_overloaded(id, signal).await;
             return;
         }
         let attempt = {
@@ -6105,6 +6188,7 @@ impl SessionTask {
             agent_id: id.to_owned(),
             attempt,
             detail: detail.clone(),
+            retry_at: None,
         }))
         .await;
         let resume_attempts = self
@@ -6128,6 +6212,7 @@ impl SessionTask {
                     agent_id: id.to_owned(),
                     attempt,
                     detail: format!("resuming with a {kind} nudge"),
+                    retry_at: None,
                 }))
                 .await;
                 self.start_turn(id, TurnInput::Nudge(nudge)).await;
@@ -6137,6 +6222,50 @@ impl SessionTask {
                 .await;
         }
         self.recompute("engine died").await;
+    }
+
+    /// Waits out a turn that died on a model at capacity for the next
+    /// [`overload_wait_s`] step, then resumes its engine session with the
+    /// continuation nudge; with nothing left of [`OVERLOAD_TOTAL_S`] the
+    /// agent fails. A capacity wait consumes no engine-death resume
+    /// attempt.
+    async fn on_overloaded(&mut self, id: &str, signal: OverloadSignal) {
+        if let Some(what) = self.exhausted_cap(id) {
+            self.finish_cap(id, what).await;
+            self.recompute("engine overloaded").await;
+            return;
+        }
+        let Some(agent) = self.agents.get_mut(id) else {
+            return;
+        };
+        agent.cancel_retry();
+        let step = overload_wait_s(agent.overload_backoff)
+            .min(OVERLOAD_TOTAL_S.saturating_sub(agent.overload_waited_s));
+        if step > 0 {
+            agent.overload_waited_s = agent.overload_waited_s.saturating_add(step);
+            agent.overload_backoff = agent.overload_backoff.saturating_add(1);
+            let attempt = agent.overload_backoff;
+            let due_ms = due_after(now_unix_ms(), self.manager.rate_limit_unit, step);
+            // The event lands before the meta records the retry: a crash
+            // between them loses the wait rather than re-arming one the
+            // log never announced.
+            self.emit(Event::EngineRetrying(EngineAttempt {
+                agent_id: id.to_owned(),
+                attempt,
+                detail: signal.detail,
+                retry_at: Some(rfc3339_utc(due_ms.div_euclid(1000))),
+            }))
+            .await;
+            self.schedule_retry(id, RetryKind::Overload, step, due_ms);
+            self.sync_meta().await;
+        } else {
+            let detail = format!(
+                "overloaded: {}; overload wait of {OVERLOAD_TOTAL_S}s exhausted",
+                signal.detail
+            );
+            self.fail_agent(id, &detail.clone(), detail).await;
+        }
+        self.recompute("engine overloaded").await;
     }
 
     /// Applies the session's rate-limit policy to a turn that died while
@@ -6187,6 +6316,7 @@ impl SessionTask {
                     agent_id: id.to_owned(),
                     attempt: 1,
                     detail: format!("failover to profile {fallback}"),
+                    retry_at: None,
                 }))
                 .await;
                 self.start_turn(id, TurnInput::Nudge(CONTINUATION_NUDGE))
@@ -6197,11 +6327,8 @@ impl SessionTask {
                 // reset: its sleeper is cancelled and its up-front charge
                 // refunded before the new wait is charged, so the budget
                 // never counts a wait that will not happen.
-                if let Some(agent) = self.agents.get_mut(id)
-                    && let Some(old) = agent.retry.take()
-                {
-                    old.token.cancel();
-                    agent.rate_waited_s = agent.rate_waited_s.saturating_sub(old.charged_s);
+                if let Some(agent) = self.agents.get_mut(id) {
+                    agent.cancel_retry();
                 }
                 let budget = self.rate_limit_wait_max_s();
                 let now_ms = now_unix_ms();
@@ -6227,12 +6354,7 @@ impl SessionTask {
                 };
                 if let Some(wait_s) = plan {
                     agent.rate_waited_s = agent.rate_waited_s.saturating_add(wait_s);
-                    let wait = self
-                        .manager
-                        .rate_limit_unit
-                        .saturating_mul(u32::try_from(wait_s).unwrap_or(u32::MAX));
-                    let wait_ms = i64::try_from(wait.as_millis()).unwrap_or(i64::MAX);
-                    let due_ms = now_ms.saturating_add(wait_ms);
+                    let due_ms = due_after(now_ms, self.manager.rate_limit_unit, wait_s);
                     let retry_at = rfc3339_utc(due_ms.div_euclid(1000));
                     // The event lands before the meta records the retry:
                     // a crash between them loses the wait rather than
@@ -6360,11 +6482,8 @@ impl SessionTask {
             armed |= self.arm_retry(&id);
         }
         if armed && self.state == SessionState::Orphaned {
-            self.set_state(
-                SessionState::Running,
-                "rate-limit retry re-armed after daemon restart",
-            )
-            .await;
+            self.set_state(SessionState::Running, "retry re-armed after daemon restart")
+                .await;
         }
     }
 
@@ -7121,8 +7240,8 @@ impl SessionTask {
 
     /// Whether the sandbox is idle: no turn executes, and no pending wait
     /// is inside its blocking window (a blocked helper process runs in
-    /// the container). Detached waits and scheduled rate-limit retries do
-    /// not hold the sandbox; the next turn recreates one when needed.
+    /// the container). Detached waits and scheduled retries do not hold
+    /// the sandbox; the next turn recreates one when needed.
     fn idle(&self) -> bool {
         self.agents.values().all(|a| a.running.is_none())
             && self.pendings.values().all(|p| p.detached)
@@ -7466,6 +7585,8 @@ impl SessionTask {
                         retry: a.retry.as_ref().map(PendingRetry::record),
                         rate_waited_s: a.rate_waited_s,
                         rate_backoff: a.rate_backoff,
+                        overload_waited_s: a.overload_waited_s,
+                        overload_backoff: a.overload_backoff,
                     },
                 )
             })

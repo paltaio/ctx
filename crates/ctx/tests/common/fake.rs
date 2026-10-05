@@ -23,7 +23,7 @@ use ctx::session::{
     LocalProcessRunner, ManagerConfig, OutputLine, ProcessError, ProcessRunner, RunningProcess,
     SessionManager, SpawnSpec,
 };
-use ctx::store::{FsStore, RawTurn, SessionListing, SessionMeta, Store, StoreError};
+use ctx::store::{AgentMeta, FsStore, RawTurn, SessionListing, SessionMeta, Store, StoreError};
 use ctx::wire::{Event, EventFrame, SessionCreate, SessionState};
 use tokio::sync::Semaphore;
 
@@ -90,6 +90,9 @@ pub(crate) struct ScriptEngine {
     /// engine's reported session totals too, standing in for an engine
     /// whose report is cumulative across invocations.
     reports_totals: bool,
+    /// Whether the fake parser accepts an engine-level interrupt, so the
+    /// turn keeps streaming and its script reports how it ended.
+    accepts_interrupt: bool,
     /// Reserved env keys the engine declares beyond [`SCRIPT_ENV`].
     extra_reserved: Vec<String>,
     /// Whether each turn declares one per-agent prompt file through
@@ -139,6 +142,7 @@ impl ScriptEngine {
             shell_ceiling: None,
             reports_cost: true,
             reports_totals: false,
+            accepts_interrupt: false,
             extra_reserved: Vec::new(),
             turn_files: false,
             base_urls: &[],
@@ -203,6 +207,14 @@ impl ScriptEngine {
     /// as well; call on a freshly built engine, before it is shared.
     pub(crate) fn with_reported_totals(mut self: Arc<Self>) -> Arc<Self> {
         Arc::get_mut(&mut self).unwrap().reports_totals = true;
+        self
+    }
+
+    /// Accepts an engine-level interrupt instead of having the turn
+    /// process terminated; call on a freshly built engine, before it is
+    /// shared.
+    pub(crate) fn accepting_interrupts(mut self: Arc<Self>) -> Arc<Self> {
+        Arc::get_mut(&mut self).unwrap().accepts_interrupt = true;
         self
     }
 
@@ -471,6 +483,7 @@ impl Engine for ScriptEngine {
                 refuses: self.refuses_steer,
                 resolutions: Arc::clone(&self.question_resolutions),
                 reports_totals: self.reports_totals,
+                accepts_interrupt: self.accepts_interrupt,
             }),
         }
     }
@@ -626,6 +639,7 @@ struct SteerRecordingParser {
     refuses: bool,
     resolutions: Arc<Mutex<Vec<String>>>,
     reports_totals: bool,
+    accepts_interrupt: bool,
 }
 
 impl TurnParser for SteerRecordingParser {
@@ -652,6 +666,10 @@ impl TurnParser for SteerRecordingParser {
     fn steer_native_text(&mut self, key: &str, text: &str) -> bool {
         self.steered.lock().unwrap().push(format!("{key}:{text}"));
         true
+    }
+
+    fn interrupt(&mut self) -> bool {
+        self.accepts_interrupt
     }
 
     fn take_native_ops(&mut self) -> Vec<NativeOp> {
@@ -1520,6 +1538,10 @@ pub(crate) fn rate_limit_line(reset_unix: Option<i64>, detail: &str) -> String {
     }
 }
 
+pub(crate) fn overload_line(detail: &str) -> String {
+    format!(r#"{{"overload":{{"detail":"{detail}"}}}}"#)
+}
+
 pub(crate) fn usage_line(cost: f64) -> String {
     format!(r#"{{"usage":{{"input_tokens":3,"output_tokens":2,"cost_usd":{cost}}}}}"#)
 }
@@ -1658,4 +1680,24 @@ pub(crate) async fn wait_state(store: &FsStore, sid: &str, state: SessionState) 
             .any(|e| matches!(e, Event::SessionState(s) if s.state == state))
     })
     .await
+}
+
+/// Polls the stored root row until it matches; panics after ten seconds.
+pub(crate) async fn wait_root_row(
+    store: &FsStore,
+    sid: &str,
+    pred: impl Fn(&AgentMeta) -> bool,
+) -> AgentMeta {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let row = store.read_meta(sid).unwrap().agents.get("a1").cloned();
+        if let Some(row) = row.as_ref().filter(|row| pred(row)) {
+            return row.clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting on the root row; got {row:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }

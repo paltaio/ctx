@@ -1088,6 +1088,8 @@ fn stored_meta(config: SessionCreate, engine_sessions: &[(&str, &str)]) -> Sessi
                 retry: None,
                 rate_waited_s: 0,
                 rate_backoff: 0,
+                overload_waited_s: 0,
+                overload_backoff: 0,
             },
         )]),
         pins: BTreeMap::new(),

@@ -75,10 +75,10 @@ pub struct Lineage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSendOk {
     /// Whether the request issued the cancel to a running turn whose
-    /// cancel was not already requested, or cancelled a pending
-    /// rate-limit retry. How the turn settled is on the log: a
-    /// `turn.interrupted`, or the turn's normal end when its end report
-    /// was already in flight, so a turn that completed stays completed.
+    /// cancel was not already requested, or cancelled a pending retry.
+    /// How the turn settled is on the log: a `turn.interrupted`, or the
+    /// turn's normal end when its end report was already in flight, so a
+    /// turn that completed stays completed.
     pub interrupted: bool,
 }
 

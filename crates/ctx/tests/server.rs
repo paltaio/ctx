@@ -184,6 +184,8 @@ fn fake_root(engine_session: &str) -> AgentMeta {
         retry: None,
         rate_waited_s: 0,
         rate_backoff: 0,
+        overload_waited_s: 0,
+        overload_backoff: 0,
     }
 }
 

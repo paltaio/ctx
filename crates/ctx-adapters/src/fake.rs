@@ -16,6 +16,8 @@
 //!   end classification.
 //! - `{"rate_limit": {"reset_unix": <secs>?, "detail": "<text>"}}` flags
 //!   the turn as rate limited.
+//! - `{"overload": {"detail": "<text>"}}` flags the turn as failed on a
+//!   model at capacity.
 //! - `{"lost_session": true}` flags the resumed engine session as gone
 //!   engine-side.
 //! - `{"native_open": {"key": "<k>", "parent": "<k>"?, "name": "<text>"?,
@@ -509,6 +511,16 @@ impl TurnParser for FakeParser {
                     .get("detail")
                     .and_then(Value::as_str)
                     .unwrap_or("rate limited")
+                    .to_owned(),
+            });
+            return Vec::new();
+        }
+        if let Some(signal) = record.get("overload") {
+            self.outcome.overload = Some(ctx_engine::OverloadSignal {
+                detail: signal
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .unwrap_or("overloaded")
                     .to_owned(),
             });
             return Vec::new();

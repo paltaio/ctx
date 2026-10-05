@@ -32,7 +32,7 @@ mod common_fake;
 use common_driver::FakeDriver;
 use common_fake::{
     EXIT_FAILED, EXIT_OK, ScriptEngine, bin_dir, create_spec, decode, final_line, interrupts,
-    lines, rate_limit_line, session_line, sleep_line, wait_state, wait_until,
+    lines, rate_limit_line, session_line, sleep_line, wait_root_row, wait_state, wait_until,
 };
 
 /// A stored session in the given state, with one live root agent bound
@@ -69,6 +69,8 @@ fn stored_meta(state: SessionState, engine_session: Option<&str>) -> SessionMeta
                 retry: None,
                 rate_waited_s: 0,
                 rate_backoff: 0,
+                overload_waited_s: 0,
+                overload_backoff: 0,
             },
         )]),
         pins: BTreeMap::new(),
@@ -891,22 +893,6 @@ fn no_reset_limit(session: &str) -> String {
     ])
 }
 
-/// Polls the stored root row until it matches.
-async fn wait_root_row(store: &FsStore, sid: &str, pred: impl Fn(&AgentMeta) -> bool) -> AgentMeta {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let row = store.read_meta(sid).unwrap().agents.get("a1").cloned();
-        if let Some(row) = row.as_ref().filter(|row| pred(row)) {
-            return row.clone();
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting on the root row; got {row:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-}
-
 /// A stored session in `state` whose root agent sits out a rate-limit
 /// wait due at `due_ms`, charged 500 s of a 700 s total, three backoff
 /// steps in.
@@ -1016,31 +1002,45 @@ async fn adoption_restores_a_retry_unarmed_and_an_overdue_one_fires_once_armed()
 }
 
 #[tokio::test]
-async fn an_interrupt_after_adoption_cancels_a_restored_retry_and_refunds_it() {
+async fn an_interrupt_refunds_a_cut_wait_to_the_counter_its_kind_charged() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(FsStore::open(dir.path()).unwrap());
-    store
-        .create_session(
-            "s-cut",
-            &waiting_meta(SessionState::Running, now_unix_ms() + 60_000),
-        )
-        .unwrap();
     let engine = ScriptEngine::new(&[]);
     let manager = manager_with(&store, dir.path(), &engine);
-    manager.adopt_session("s-cut").await.unwrap();
 
-    // Not yet armed, the restored retry is still the pending one.
-    manager.interrupt("s-cut", None).await.unwrap();
-    let events = wait_state(&store, "s-cut", SessionState::WaitingInput).await;
-    assert_eq!(interrupts(&events), vec!["a1"]);
-    let row = store.read_meta("s-cut").unwrap().agents["a1"].clone();
-    assert_eq!(row.retry, None);
-    assert_eq!(
-        (row.rate_waited_s, row.rate_backoff),
-        (200, 3),
-        "the full charge is refunded and the step kept"
-    );
-    manager.arm_retries("s-cut").await.unwrap();
+    // Both counters hold charges; the cut 500 s wait goes back only to
+    // the counter of its own kind, and neither step is refunded. Not yet
+    // armed, the restored retry is still the pending one.
+    for (kind, after) in [
+        ("rate_limit", (200, 3, 900, 2)),
+        ("overload", (700, 3, 400, 2)),
+    ] {
+        let mut meta = waiting_meta(SessionState::Running, now_unix_ms() + 60_000);
+        let row = meta.agents.get_mut("a1").unwrap();
+        row.retry.as_mut().unwrap().kind = kind.to_owned();
+        row.overload_waited_s = 900;
+        row.overload_backoff = 2;
+        let sid = format!("s-{kind}");
+        store.create_session(&sid, &meta).unwrap();
+        manager.adopt_session(&sid).await.unwrap();
+
+        manager.interrupt(&sid, None).await.unwrap();
+        let events = wait_state(&store, &sid, SessionState::WaitingInput).await;
+        assert_eq!(interrupts(&events), vec!["a1"]);
+        let row = store.read_meta(&sid).unwrap().agents["a1"].clone();
+        assert_eq!(row.retry, None);
+        assert_eq!(
+            (
+                row.rate_waited_s,
+                row.rate_backoff,
+                row.overload_waited_s,
+                row.overload_backoff
+            ),
+            after,
+            "{kind}"
+        );
+        manager.arm_retries(&sid).await.unwrap();
+    }
     assert!(engine.specs().is_empty());
 }
 

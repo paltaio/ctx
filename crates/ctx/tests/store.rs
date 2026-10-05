@@ -154,6 +154,8 @@ fn meta_rewrite_on_state_change_is_atomic() {
             retry: None,
             rate_waited_s: 0,
             rate_backoff: 0,
+            overload_waited_s: 0,
+            overload_backoff: 0,
         },
     );
     store.write_meta("s1", &updated).unwrap();
@@ -228,6 +230,8 @@ fn agent_meta_without_effort_deserializes_with_none() {
             retry: None,
             rate_waited_s: 0,
             rate_backoff: 0,
+            overload_waited_s: 0,
+            overload_backoff: 0,
         },
     );
     store.create_session("s1", &meta).unwrap();
@@ -382,6 +386,8 @@ fn agent_meta(engine_sessions: BTreeMap<String, String>) -> AgentMeta {
         retry: None,
         rate_waited_s: 0,
         rate_backoff: 0,
+        overload_waited_s: 0,
+        overload_backoff: 0,
     }
 }
 
@@ -543,6 +549,13 @@ fn a_queue_round_trips_in_accept_order_and_old_meta_without_it_loads_empty() {
 
 #[test]
 fn a_pending_retry_and_its_counters_round_trip_and_old_meta_without_them_loads_empty() {
+    const RETRY_FIELDS: [&str; 5] = [
+        "retry",
+        "rate_waited_s",
+        "rate_backoff",
+        "overload_waited_s",
+        "overload_backoff",
+    ];
     let tmp = TempDir::new().unwrap();
     let store = FsStore::open(tmp.path()).unwrap();
     let mut agent = agent_meta(BTreeMap::new());
@@ -553,6 +566,8 @@ fn a_pending_retry_and_its_counters_round_trip_and_old_meta_without_them_loads_e
     });
     agent.rate_waited_s = 180;
     agent.rate_backoff = 2;
+    agent.overload_waited_s = 90;
+    agent.overload_backoff = 2;
     let mut meta = meta();
     meta.agents.insert("a1".into(), agent);
     store.create_session("s1", &meta).unwrap();
@@ -567,6 +582,8 @@ fn a_pending_retry_and_its_counters_round_trip_and_old_meta_without_them_loads_e
     );
     assert_eq!(row["rate_waited_s"], 180);
     assert_eq!(row["rate_backoff"], 2);
+    assert_eq!(row["overload_waited_s"], 90);
+    assert_eq!(row["overload_backoff"], 2);
 
     // A kind this build does not know still loads; adoption drops it.
     row["retry"]["kind"] = serde_json::json!("capacity");
@@ -575,7 +592,7 @@ fn a_pending_retry_and_its_counters_round_trip_and_old_meta_without_them_loads_e
     assert_eq!(read.agents["a1"].retry.as_ref().unwrap().kind, "capacity");
 
     let row = value["agents"]["a1"].as_object_mut().unwrap();
-    for key in ["retry", "rate_waited_s", "rate_backoff"] {
+    for key in RETRY_FIELDS {
         assert!(row.remove(key).is_some());
     }
     fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
@@ -583,11 +600,13 @@ fn a_pending_retry_and_its_counters_round_trip_and_old_meta_without_them_loads_e
     assert_eq!(read.agents["a1"].retry, None);
     assert_eq!(read.agents["a1"].rate_waited_s, 0);
     assert_eq!(read.agents["a1"].rate_backoff, 0);
+    assert_eq!(read.agents["a1"].overload_waited_s, 0);
+    assert_eq!(read.agents["a1"].overload_backoff, 0);
 
     // Empty fields are omitted from the written row.
     store.write_meta("s1", &read).unwrap();
     let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    for key in ["retry", "rate_waited_s", "rate_backoff"] {
+    for key in RETRY_FIELDS {
         assert!(value["agents"]["a1"].get(key).is_none(), "{key} written");
     }
 }
