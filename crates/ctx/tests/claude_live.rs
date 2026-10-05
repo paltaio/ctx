@@ -1,9 +1,9 @@
 //! Live claude adapter test against the local daemon, ignored by
 //! default: the adapter's own turn commands run real claude turns in a
 //! sandbox, the parser normalizes the streams, and a second turn resumes
-//! the harvested engine session. One session-level test resumes a
-//! conversation whose transcript is gone and checks the core starts a
-//! fresh one.
+//! the harvested engine session. Session-level tests resume a
+//! conversation whose transcript is gone and check the core starts a
+//! fresh one, and run a turn under a configured output style.
 //!
 //! Run explicitly (needs claude auth and the sandbox image build
 //! context):
@@ -31,12 +31,12 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use ctx::config::{Config, SandboxConfig};
+use ctx::config::{Config, EngineConfig, EngineSettingsConfig, SandboxConfig};
 use ctx::engine::claude::{ClaudeEngine, is_uuid};
 use ctx::engine::{TurnEnd, TurnSpec, TurnUsage};
 use ctx::sandbox::{DockerDriver, SandboxDriver, SandboxId};
 use ctx::store::{FsStore, Store};
-use ctx::wire::Event;
+use ctx::wire::{Event, SessionState};
 use ctx::{Ctx, SessionSpec};
 use futures_util::FutureExt;
 
@@ -415,4 +415,79 @@ async fn a_resume_of_a_missing_conversation_starts_a_fresh_one() {
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
+}
+
+/// `output_style = "Concise"` under `[engines.claude.settings]` reaches
+/// the engine through the per-agent settings file: the turn completes and
+/// its `system/init` line in the raw log reports the style.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and claude credentials"]
+async fn a_configured_output_style_reaches_the_live_engine() {
+    build_test_image().await;
+    let (state, _profile) = seed_state(&LiveEngine::claude()).await;
+    let state_dir = state.path().to_owned();
+    let reads = FsStore::open(&state_dir).unwrap();
+
+    let ctx = Ctx::builder()
+        .config(Config {
+            state_dir: state_dir.clone(),
+            sandbox: SandboxConfig {
+                image: TEST_TAG.to_owned(),
+                ..SandboxConfig::default()
+            },
+            engines: BTreeMap::from([(
+                "claude".to_owned(),
+                EngineConfig {
+                    settings: EngineSettingsConfig {
+                        output_style: Some("Concise".to_owned()),
+                        ..EngineSettingsConfig::default()
+                    },
+                    ..EngineConfig::default()
+                },
+            )]),
+            ..Config::default()
+        })
+        .build()
+        .await
+        .unwrap();
+    let sess = ctx
+        .create_session(SessionSpec {
+            engine: "claude".to_owned(),
+            model: Some(claude_model().to_owned()),
+            prompt: FIRST_PROMPT.to_owned(),
+            profiles: BTreeMap::from([("claude".to_owned(), "default".to_owned())]),
+            ..SessionSpec::default()
+        })
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("output-style session {sid} created");
+
+    let outcome = AssertUnwindSafe(async {
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| {
+            events.iter().any(|e| {
+                matches!(e, Event::SessionState(s)
+                    if s.state == SessionState::Completed || s.state == SessionState::Failed)
+            })
+        })
+        .await;
+        assert_eq!(completions(&events), 1, "the turn completes: {events:#?}");
+
+        let raw =
+            fs::read_to_string(state_dir.join("sessions").join(&sid).join("raw/t0001-a1")).unwrap();
+        let init = raw
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|v| v["type"] == "system" && v["subtype"] == "init")
+            .expect("the raw log carries the init line");
+        assert_eq!(init["output_style"], "Concise", "init reports the style");
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
 }
