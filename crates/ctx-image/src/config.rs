@@ -173,8 +173,10 @@ pub struct EngineSettingsConfig {
     pub disable_bundled_skills: bool,
     /// Removes the engine's native workflow surface.
     pub disable_workflows: bool,
-    /// Blocks the engine's remote-control transport.
-    pub disable_remote_control: bool,
+    /// Blocks the engine's remote-control transport. An absent key
+    /// keeps the adapter's shipped default; `false` leaves the
+    /// transport on.
+    pub disable_remote_control: Option<bool>,
     /// Keeps the engine from auto-connecting provider-cloud MCP
     /// connectors.
     pub disable_claude_ai_connectors: bool,
@@ -267,7 +269,7 @@ impl EngineSettingsConfig {
             ("deny", deny.is_some()),
             ("disable_bundled_skills", *disable_bundled_skills),
             ("disable_workflows", *disable_workflows),
-            ("disable_remote_control", *disable_remote_control),
+            ("disable_remote_control", disable_remote_control.is_some()),
             (
                 "disable_claude_ai_connectors",
                 *disable_claude_ai_connectors,
@@ -544,9 +546,17 @@ mod tests {
         );
         assert!(settings.disable_workflows);
         assert!(!settings.disable_bundled_skills);
-        assert!(!settings.disable_remote_control);
+        assert_eq!(settings.disable_remote_control, None);
         assert!(!settings.disable_claude_ai_connectors);
         assert!(!settings.disable_artifact);
+
+        // An absent remote-control key leaves the adapter default; an
+        // explicit `false` is kept and counts as set.
+        let off: Config =
+            toml::from_str("[engines.claude.settings]\ndisable_remote_control = false").unwrap();
+        let off = &off.engines["claude"].settings;
+        assert_eq!(off.disable_remote_control, Some(false));
+        assert_eq!(off.set_keys(), ["disable_remote_control"]);
 
         // An absent deny key is distinct from an empty list: the former
         // keeps the adapter's shipped default, the latter means none.

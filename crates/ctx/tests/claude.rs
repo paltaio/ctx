@@ -146,6 +146,7 @@ fn a_first_turn_builds_the_headless_exec() {
         ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
         ("CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH", "1"),
         ("CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT", "1"),
+        ("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "1"),
         // Both variables at the spec's tool_timeout_s: the pair makes a
         // hard per-call ceiling, one alone does not.
         ("BASH_DEFAULT_TIMEOUT_MS", "120000"),
@@ -174,6 +175,7 @@ fn the_adapter_declares_its_env_key_vocabulary() {
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
         "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH",
         "CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT",
+        "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY",
         "BASH_DEFAULT_TIMEOUT_MS",
         "BASH_MAX_TIMEOUT_MS",
     ]
@@ -649,6 +651,15 @@ fn surface(deny: Option<&[&str]>) -> EngineSettingsConfig {
     }
 }
 
+/// A surface that contributes nothing: no deny entries and the
+/// remote-control block turned off.
+fn empty_surface() -> EngineSettingsConfig {
+    EngineSettingsConfig {
+        disable_remote_control: Some(false),
+        ..surface(Some(&[]))
+    }
+}
+
 #[test]
 fn an_absent_deny_key_ships_the_default_list() {
     let settings = ClaudeSettings::from_config(&EngineSettingsConfig::default()).unwrap();
@@ -743,15 +754,16 @@ fn the_merged_settings_file_carries_the_surface_and_the_hook() {
         serde_json::json!(DEFAULT_DENY)
     );
     assert!(merged["hooks"]["PostToolUse"].is_array());
+    assert_eq!(merged["disableRemoteControl"], true);
     assert_eq!(
         merged.as_object().unwrap().len(),
-        2,
-        "no switch keys while every switch is off: {merged}"
+        3,
+        "the remote-control block is the only default switch key: {merged}"
     );
 
     // Ladder active + surface empty: the hook-only file.
     let empty = ClaudeEngine::new()
-        .with_settings(ClaudeSettings::from_config(&surface(Some(&[]))).unwrap())
+        .with_settings(ClaudeSettings::from_config(&empty_surface()).unwrap())
         .steer_files("a1")
         .unwrap();
     let hook_only: serde_json::Value = serde_json::from_str(&empty.settings).unwrap();
@@ -772,13 +784,16 @@ fn the_settings_file_carries_the_surface_alone_or_nothing() {
     let content: serde_json::Value = serde_json::from_str(&file.content).unwrap();
     assert_eq!(
         content,
-        serde_json::json!({"permissions": {"deny": DEFAULT_DENY}})
+        serde_json::json!({
+            "permissions": {"deny": DEFAULT_DENY},
+            "disableRemoteControl": true,
+        })
     );
 
     // No ladder + surface empty: no file, so the exec carries no
     // `--settings` at all.
-    let empty = ClaudeEngine::new()
-        .with_settings(ClaudeSettings::from_config(&surface(Some(&[]))).unwrap());
+    let empty =
+        ClaudeEngine::new().with_settings(ClaudeSettings::from_config(&empty_surface()).unwrap());
     assert_eq!(empty.settings_file("a3"), None);
 }
 
@@ -788,7 +803,7 @@ fn switches_render_camel_case_keys_only_when_set() {
         deny: Some(vec!["DesignSync".to_owned()]),
         disable_bundled_skills: true,
         disable_workflows: true,
-        disable_remote_control: true,
+        disable_remote_control: Some(true),
         disable_claude_ai_connectors: true,
         disable_artifact: true,
         ..EngineSettingsConfig::default()
@@ -810,14 +825,23 @@ fn switches_render_camel_case_keys_only_when_set() {
 
     // A switch alone keeps the surface non-empty with no permissions key.
     let one = EngineSettingsConfig {
-        deny: Some(Vec::new()),
         disable_workflows: true,
-        ..EngineSettingsConfig::default()
+        ..empty_surface()
     };
     let engine = ClaudeEngine::new().with_settings(ClaudeSettings::from_config(&one).unwrap());
     let content: serde_json::Value =
         serde_json::from_str(&engine.settings_file("a1").unwrap().content).unwrap();
     assert_eq!(content, serde_json::json!({"disableWorkflows": true}));
+}
+
+#[test]
+fn an_absent_remote_control_key_writes_the_block_alone() {
+    // An absent key writes the block, even with no deny entries.
+    let engine = ClaudeEngine::new()
+        .with_settings(ClaudeSettings::from_config(&surface(Some(&[]))).unwrap());
+    let content: serde_json::Value =
+        serde_json::from_str(&engine.settings_file("a1").unwrap().content).unwrap();
+    assert_eq!(content, serde_json::json!({"disableRemoteControl": true}));
 }
 
 #[test]

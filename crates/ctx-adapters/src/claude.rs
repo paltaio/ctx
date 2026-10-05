@@ -235,13 +235,14 @@ pub struct ClaudeSettings {
 }
 
 impl Default for ClaudeSettings {
-    /// The shipped surface: the default deny list, every switch off.
+    /// The shipped surface: the default deny list and remote control
+    /// blocked, every other switch off.
     fn default() -> Self {
         Self {
             deny: DEFAULT_DENY.map(str::to_owned).to_vec(),
             disable_bundled_skills: false,
             disable_workflows: false,
-            disable_remote_control: false,
+            disable_remote_control: true,
             disable_claude_ai_connectors: false,
             disable_artifact: false,
         }
@@ -310,7 +311,7 @@ impl ClaudeSettings {
             deny,
             disable_bundled_skills: config.disable_bundled_skills,
             disable_workflows: config.disable_workflows,
-            disable_remote_control: config.disable_remote_control,
+            disable_remote_control: config.disable_remote_control.unwrap_or(true),
             disable_claude_ai_connectors: config.disable_claude_ai_connectors,
             disable_artifact: config.disable_artifact,
         })
@@ -1209,6 +1210,7 @@ fn claude_env() -> Vec<(String, String)> {
             ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
             ("CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH", "1"),
             ("CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT", "1"),
+            ("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "1"),
         ]
         .map(|(k, v)| (k.to_owned(), v.to_owned())),
     );

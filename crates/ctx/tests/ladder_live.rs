@@ -203,7 +203,7 @@ const HEADLESS_DENIED: [&str; 5] = [
 
 /// The engine-settings surface live, with the shipped default deny list
 /// active (no `[engines.claude.settings]` in config) and every switch
-/// off: one real session proves a default-denied tool that is
+/// at its default: one real session proves a default-denied tool that is
 /// observable headless (`SendMessage`) absent from the turn's
 /// `system/init` tools in the raw log, and the steer ladder still
 /// firing through the merged per-agent settings file - the
