@@ -34,6 +34,7 @@ fn turn(engine_session: Option<&str>) -> TurnSpec {
         watched: false,
         carry: None,
         usage_baseline: None,
+        native_ask: false,
     }
 }
 

@@ -3272,7 +3272,7 @@ async fn a_stop_under_ask_mode_waits_for_approval() {
 #[tokio::test]
 async fn approval_ops_outside_the_gateable_set_are_rejected_at_create() {
     let rig = rig(&[]);
-    for op in ["agents", "history", "bogus"] {
+    for op in ["agents", "history", "native_tool", "bogus"] {
         let mut spec = create_spec("bad policy");
         spec.policies = policies(|p| {
             p.approval = Some(approval_policy(120, ApprovalTimeout::Deny, &[op]));

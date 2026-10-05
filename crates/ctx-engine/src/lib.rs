@@ -198,6 +198,15 @@ pub trait Engine: Send + Sync {
         false
     }
 
+    /// Whether the ask mode is verified on this engine: under
+    /// [`TurnSpec::native_ask`] the engine's own shell-command asks reach
+    /// the [`PermissionHook`] its settings file registers, and the hook's
+    /// answer decides the call. `dangerous_commands = "ask"` is accepted
+    /// only for a declaring engine.
+    fn ask_verified(&self) -> bool {
+        false
+    }
+
     /// The env keys the adapter's own env construction sets on every
     /// exec, unioned with [`CORE_RESERVED_ENV_KEYS`] into the engine's
     /// contribution to the reserved set ([`reserved_env_union`]).
@@ -228,9 +237,11 @@ pub trait Engine: Send + Sync {
     /// The per-agent files a context-budget ladder needs in the session
     /// run dir, for engines steered mid-turn through them. `None` means
     /// the engine has no mid-turn channel and escalation messages queue
-    /// as turn-boundary injections.
-    fn steer_files(&self, agent: &str) -> Option<SteerFiles> {
-        let _ = agent;
+    /// as turn-boundary injections. A `hook` is the agent's held ask
+    /// mode, which the settings file must register beside the ladder's
+    /// own hook.
+    fn steer_files(&self, agent: &str, hook: Option<PermissionHook>) -> Option<SteerFiles> {
+        let _ = (agent, hook);
         None
     }
 
@@ -239,11 +250,12 @@ pub trait Engine: Send + Sync {
     /// landed steer settings file: when [`Engine::steer_files`] yields
     /// files and they land, that file must carry the settings surface
     /// itself (the adapter's merge responsibility), so at most one
-    /// settings file exists per agent. `None` for an engine or
-    /// deployment whose surface is empty, whose execs then carry no
-    /// settings flag.
-    fn settings_file(&self, agent: &str) -> Option<SettingsFile> {
-        let _ = agent;
+    /// settings file exists per agent. A `hook` is the agent's held ask
+    /// mode, which the file registers beside the surface. `None` for an
+    /// engine or deployment whose surface is empty and that holds no
+    /// hook, whose execs then carry no settings flag.
+    fn settings_file(&self, agent: &str, hook: Option<PermissionHook>) -> Option<SettingsFile> {
+        let _ = (agent, hook);
         None
     }
 
@@ -450,6 +462,22 @@ pub struct TurnSpec {
     /// fresh conversation, for engines that report per-turn usage, and
     /// when no baseline is stored for this exact session id.
     pub usage_baseline: Option<TurnUsage>,
+    /// Whether the agent holds the ask mode (`dangerous_commands =
+    /// "ask"`): the exec lets the engine's own command asks reach the
+    /// [`PermissionHook`] in the agent's settings file instead of
+    /// denying them.
+    pub native_ask: bool,
+}
+
+/// The permission hook an agent's settings file registers under
+/// `dangerous_commands = "ask"`: the engine's shell-command asks run
+/// `ctx-shim permission`, which raises a `native_tool` approval and
+/// prints the answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PermissionHook {
+    /// The hook's timeout in seconds, longer than the approval window so
+    /// the shim always answers before the engine gives up on it.
+    pub timeout_s: u64,
 }
 
 /// The two halves of a carrying turn's prompt.
@@ -488,7 +516,8 @@ pub struct ForkPrefix {
 pub struct SteerFiles {
     pub settings_name: String,
     /// The settings content: the delivery hook, merged with the
-    /// engine's settings surface when the adapter carries one.
+    /// engine's settings surface and the agent's permission hook when
+    /// the adapter carries them.
     pub settings: String,
     pub state_name: String,
     pub ack_name: String,

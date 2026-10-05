@@ -83,6 +83,7 @@ pub(crate) fn spec(model: &str, engine_session: Option<&str>) -> TurnSpec {
         watched: false,
         carry: None,
         usage_baseline: None,
+        native_ask: false,
     }
 }
 

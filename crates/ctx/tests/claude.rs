@@ -11,8 +11,8 @@ use std::time::Duration;
 use ctx::config::EngineSettingsConfig;
 use ctx::engine::claude::{ClaudeEngine, ClaudeParser, ClaudeSettings, is_uuid, run_login_flow};
 use ctx::engine::{
-    AccountInfo, Compaction, Engine, EngineError, NativeEnd, NativeOp, ProfileAuth, SteerClass,
-    TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage,
+    AccountInfo, Compaction, Engine, EngineError, NativeEnd, NativeOp, PermissionHook, ProfileAuth,
+    SteerClass, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage,
 };
 use ctx::kits::{KitManifest, KitSkill, McpServer, McpTransport, ResolvedKit};
 use ctx::profiles::ProfileKind;
@@ -608,7 +608,7 @@ fn default_window_covers_models_the_map_and_name_rule_miss() {
 #[test]
 fn steer_files_register_the_hook_with_container_paths_in_argv() {
     let files = ClaudeEngine::new()
-        .steer_files("a2")
+        .steer_files("a2", None)
         .expect("claude steers through hooks");
     assert_eq!(files.settings_name, "settings-a2.json");
     assert_eq!(files.state_name, "ladder-a2.state.json");
@@ -768,7 +768,7 @@ fn deny_duplicates_collapse_and_unknown_names_stay_legal() {
 fn the_merged_settings_file_carries_the_surface_and_the_hook() {
     // Ladder active + surface non-empty: one JSON object, the surface
     // owning `permissions`, the ladder owning `hooks`.
-    let files = ClaudeEngine::new().steer_files("a1").unwrap();
+    let files = ClaudeEngine::new().steer_files("a1", None).unwrap();
     let merged: serde_json::Value = serde_json::from_str(&files.settings).unwrap();
     assert_eq!(
         merged["permissions"]["deny"],
@@ -785,7 +785,7 @@ fn the_merged_settings_file_carries_the_surface_and_the_hook() {
     // Ladder active + surface empty: the hook-only file.
     let empty = ClaudeEngine::new()
         .with_settings(ClaudeSettings::from_config(&empty_surface()).unwrap())
-        .steer_files("a1")
+        .steer_files("a1", None)
         .unwrap();
     let hook_only: serde_json::Value = serde_json::from_str(&empty.settings).unwrap();
     assert_eq!(
@@ -798,7 +798,7 @@ fn the_merged_settings_file_carries_the_surface_and_the_hook() {
 fn the_settings_file_carries_the_surface_alone_or_nothing() {
     // No ladder + surface non-empty: the file carries the surface alone.
     let file = ClaudeEngine::new()
-        .settings_file("a3")
+        .settings_file("a3", None)
         .expect("the default surface is non-empty");
     assert_eq!(file.name, "settings-a3.json");
     assert_eq!(file.container, "/ctx/sock/settings-a3.json");
@@ -815,7 +815,101 @@ fn the_settings_file_carries_the_surface_alone_or_nothing() {
     // `--settings` at all.
     let empty =
         ClaudeEngine::new().with_settings(ClaudeSettings::from_config(&empty_surface()).unwrap());
-    assert_eq!(empty.settings_file("a3"), None);
+    assert_eq!(empty.settings_file("a3", None), None);
+}
+
+const ASK_HOOK: PermissionHook = PermissionHook { timeout_s: 150 };
+
+/// The ask mode's `PermissionRequest` entry as the settings file carries
+/// it.
+fn permission_entry() -> serde_json::Value {
+    serde_json::json!([{
+        "matcher": "Bash",
+        "hooks": [{
+            "type": "command",
+            "command": "/usr/local/bin/ctx-shim permission",
+            "timeout": 150,
+        }],
+    }])
+}
+
+#[test]
+fn only_the_ask_mode_runs_under_the_default_permission_mode() {
+    let mode = |native_ask: bool| {
+        let exec = sandbox_exec(ClaudeEngine::new().turn_command(&TurnSpec {
+            native_ask,
+            ..spec(None)
+        }));
+        flag_value(&exec.argv, "--permission-mode")
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(mode(false), "dontAsk");
+    assert_eq!(mode(true), "default");
+
+    let exec = sandbox_exec(ClaudeEngine::new().turn_command(&TurnSpec {
+        native_ask: true,
+        ..spec(None)
+    }));
+    assert_eq!(
+        flag_value(&exec.argv, "--allowedTools"),
+        Some("Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,TodoWrite,Task,Agent,Workflow"),
+        "the allowlist is unchanged"
+    );
+}
+
+#[test]
+fn the_ask_mode_adds_the_permission_hook_to_the_settings_file() {
+    let file = ClaudeEngine::new()
+        .settings_file("a1", Some(ASK_HOOK))
+        .unwrap();
+    let content: serde_json::Value = serde_json::from_str(&file.content).unwrap();
+    assert_eq!(
+        content,
+        serde_json::json!({
+            "permissions": {"deny": DEFAULT_DENY},
+            "disableRemoteControl": true,
+            "hooks": {"PermissionRequest": permission_entry()},
+        })
+    );
+
+    // The hook alone keeps the file: an empty surface still needs it.
+    let empty =
+        ClaudeEngine::new().with_settings(ClaudeSettings::from_config(&empty_surface()).unwrap());
+    let file = empty.settings_file("a1", Some(ASK_HOOK)).unwrap();
+    let content: serde_json::Value = serde_json::from_str(&file.content).unwrap();
+    assert_eq!(
+        content,
+        serde_json::json!({"hooks": {"PermissionRequest": permission_entry()}})
+    );
+}
+
+#[test]
+fn the_ask_mode_and_the_ladder_share_hooks_by_event() {
+    let files = ClaudeEngine::new()
+        .steer_files("a1", Some(ASK_HOOK))
+        .unwrap();
+    let merged: serde_json::Value = serde_json::from_str(&files.settings).unwrap();
+    assert_eq!(merged["hooks"]["PermissionRequest"], permission_entry());
+    assert_eq!(merged["hooks"]["PostToolUse"][0]["matcher"], "*");
+    assert_eq!(
+        merged["hooks"].as_object().unwrap().len(),
+        2,
+        "one entry per event: {merged}"
+    );
+    assert_eq!(
+        merged["permissions"]["deny"],
+        serde_json::json!(DEFAULT_DENY)
+    );
+
+    let ladder_only: serde_json::Value = serde_json::from_str(
+        &ClaudeEngine::new()
+            .steer_files("a1", None)
+            .unwrap()
+            .settings,
+    )
+    .unwrap();
+    assert!(ladder_only["hooks"].get("PermissionRequest").is_none());
 }
 
 #[test]
@@ -831,7 +925,7 @@ fn switches_render_camel_case_keys_only_when_set() {
     };
     let engine = ClaudeEngine::new().with_settings(ClaudeSettings::from_config(&config).unwrap());
     let content: serde_json::Value =
-        serde_json::from_str(&engine.settings_file("a1").unwrap().content).unwrap();
+        serde_json::from_str(&engine.settings_file("a1", None).unwrap().content).unwrap();
     assert_eq!(
         content,
         serde_json::json!({
@@ -851,7 +945,7 @@ fn switches_render_camel_case_keys_only_when_set() {
     };
     let engine = ClaudeEngine::new().with_settings(ClaudeSettings::from_config(&one).unwrap());
     let content: serde_json::Value =
-        serde_json::from_str(&engine.settings_file("a1").unwrap().content).unwrap();
+        serde_json::from_str(&engine.settings_file("a1", None).unwrap().content).unwrap();
     assert_eq!(content, serde_json::json!({"disableWorkflows": true}));
 }
 
@@ -861,7 +955,7 @@ fn an_absent_remote_control_key_writes_the_block_alone() {
     let engine = ClaudeEngine::new()
         .with_settings(ClaudeSettings::from_config(&surface(Some(&[]))).unwrap());
     let content: serde_json::Value =
-        serde_json::from_str(&engine.settings_file("a1").unwrap().content).unwrap();
+        serde_json::from_str(&engine.settings_file("a1", None).unwrap().content).unwrap();
     assert_eq!(content, serde_json::json!({"disableRemoteControl": true}));
 }
 
@@ -874,17 +968,22 @@ fn output_style_renders_only_when_set() {
     };
     let engine = ClaudeEngine::new().with_settings(ClaudeSettings::from_config(&config).unwrap());
     let content: serde_json::Value =
-        serde_json::from_str(&engine.settings_file("a1").unwrap().content).unwrap();
+        serde_json::from_str(&engine.settings_file("a1", None).unwrap().content).unwrap();
     assert_eq!(content, serde_json::json!({"outputStyle": "Concise"}));
 
     // Beside the hook in the merged file.
     let merged: serde_json::Value =
-        serde_json::from_str(&engine.steer_files("a1").unwrap().settings).unwrap();
+        serde_json::from_str(&engine.steer_files("a1", None).unwrap().settings).unwrap();
     assert_eq!(merged["outputStyle"], "Concise");
 
     // Unset, the key is absent.
-    let content: serde_json::Value =
-        serde_json::from_str(&ClaudeEngine::new().settings_file("a1").unwrap().content).unwrap();
+    let content: serde_json::Value = serde_json::from_str(
+        &ClaudeEngine::new()
+            .settings_file("a1", None)
+            .unwrap()
+            .content,
+    )
+    .unwrap();
     assert!(content.get("outputStyle").is_none(), "{content}");
 }
 

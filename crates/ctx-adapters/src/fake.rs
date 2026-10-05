@@ -136,6 +136,8 @@ pub struct FakeEngine {
     account: AccountInfo,
     /// Whether the engine declares the command guard verified.
     guard_verified: bool,
+    /// Whether the engine declares the ask mode verified.
+    ask_verified: bool,
 }
 
 impl FakeEngine {
@@ -146,6 +148,7 @@ impl FakeEngine {
             login_code: None,
             account: AccountInfo::default(),
             guard_verified: false,
+            ask_verified: false,
         }
     }
 
@@ -154,6 +157,14 @@ impl FakeEngine {
     #[must_use]
     pub fn with_guard_verified(mut self) -> Self {
         self.guard_verified = true;
+        self
+    }
+
+    /// Declares the ask mode verified, so `dangerous_commands = "ask"`
+    /// is accepted for the engine.
+    #[must_use]
+    pub fn with_ask_verified(mut self) -> Self {
+        self.ask_verified = true;
         self
     }
 
@@ -209,6 +220,10 @@ impl Engine for FakeEngine {
 
     fn guard_verified(&self) -> bool {
         self.guard_verified
+    }
+
+    fn ask_verified(&self) -> bool {
+        self.ask_verified
     }
 
     fn reports_cost(&self) -> bool {

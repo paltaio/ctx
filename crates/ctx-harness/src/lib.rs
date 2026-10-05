@@ -755,7 +755,8 @@ impl HarnessServer {
 
     /// Serves one helper invocation: exactly one request line is read and
     /// answered, then the connection closes. The `client` op instead
-    /// takes over the connection for its streaming relay. Anything sent
+    /// takes over the connection for its streaming relay, and the
+    /// `native_tool` op watches it for the hook going away. Anything sent
     /// after a one-line op's request is ignored.
     async fn handle_connection(self: &Arc<Self>, stream: UnixStream, sid: &str) {
         let (reader, mut writer) = stream.into_split();
@@ -768,57 +769,57 @@ impl HarnessServer {
                 Ok(None) | Err(_) => return,
             },
         };
-        if let Ok(request) = serde_json::from_str::<HelperRequest>(&line)
-            && request.op == "client"
-        {
-            match self.manager.resolve_agent_token(&request.token) {
-                Some((token_sid, agent)) if token_sid == sid => {
-                    self.client_op(sid, &agent, request.args, &mut lines, &mut writer)
-                        .await;
-                }
-                _ => {
-                    let denied = Response::err(ErrorCode::Denied, "unknown agent token");
-                    if let Ok(mut out) = serde_json::to_vec(&denied) {
-                        out.push(b'\n');
-                        let _ = writer.write_all(&out).await;
+        let response = match serde_json::from_str::<HelperRequest>(&line) {
+            Err(_) => Some(Response::err(ErrorCode::Invalid, "unparseable request")),
+            // Attribution: the token names the agent, and it must belong
+            // to the session whose socket the call arrived on.
+            Ok(request) => match self.manager.resolve_agent_token(&request.token) {
+                Some((token_sid, agent)) if token_sid == sid => match request.op.as_str() {
+                    "client" => {
+                        self.client_op(sid, &agent, request.args, &mut lines, &mut writer)
+                            .await;
+                        None
                     }
-                }
-            }
-            let _ = writer.shutdown().await;
-            return;
-        }
-        let response = self.handle_line(sid, &line).await;
-        let Ok(mut out) = serde_json::to_vec(&response) else {
-            return;
+                    "native_tool" => {
+                        // The hook sends nothing after its request, so the
+                        // read side ends only when the hook process is gone.
+                        let closed =
+                            async move { while let Ok(Some(_)) = lines.next_line().await {} };
+                        self.op_native_tool(sid, &agent, request.args, closed).await
+                    }
+                    _ => Some(self.dispatch(sid, &agent, request).await),
+                },
+                _ => Some(Response::err(ErrorCode::Denied, "unknown agent token")),
+            },
         };
-        out.push(b'\n');
-        let _ = writer.write_all(&out).await;
+        if let Some(response) = response
+            && let Ok(mut out) = serde_json::to_vec(&response)
+        {
+            out.push(b'\n');
+            let _ = writer.write_all(&out).await;
+        }
         let _ = writer.shutdown().await;
     }
 
-    async fn handle_line(self: &Arc<Self>, sid: &str, line: &str) -> Response {
-        let Ok(request) = serde_json::from_str::<HelperRequest>(line) else {
-            return Response::err(ErrorCode::Invalid, "unparseable request");
-        };
-        // Attribution: the token names the agent, and it must belong to
-        // the session whose socket the call arrived on.
-        let agent = match self.manager.resolve_agent_token(&request.token) {
-            Some((token_sid, agent)) if token_sid == sid => agent,
-            _ => return Response::err(ErrorCode::Denied, "unknown agent token"),
-        };
+    async fn dispatch(
+        self: &Arc<Self>,
+        sid: &str,
+        agent: &str,
+        request: HelperRequest,
+    ) -> Response {
         match request.op.as_str() {
-            "ask" => self.op_ask(sid, &agent, request.args).await,
-            "notify" => self.op_notify(sid, &agent, request.args).await,
-            "send" => self.op_send(sid, &agent, request.args).await,
+            "ask" => self.op_ask(sid, agent, request.args).await,
+            "notify" => self.op_notify(sid, agent, request.args).await,
+            "send" => self.op_send(sid, agent, request.args).await,
             "agents" => self.op_agents(sid).await,
-            "history" => self.op_history(sid, &agent, request.args).await,
-            "stop" => self.op_stop(sid, &agent, request.args).await,
-            "spawn" => self.op_spawn(sid, &agent, request.args).await,
-            "wait" => self.op_wait(sid, &agent, request.args).await,
-            "tool" => self.op_tool(sid, &agent, request.args).await,
-            "result" => self.op_result(sid, &agent, request.args).await,
-            "fetch" => self.op_fetch(sid, &agent, request.args).await,
-            "guard" => self.op_guard(sid, &agent, request.args).await,
+            "history" => self.op_history(sid, agent, request.args).await,
+            "stop" => self.op_stop(sid, agent, request.args).await,
+            "spawn" => self.op_spawn(sid, agent, request.args).await,
+            "wait" => self.op_wait(sid, agent, request.args).await,
+            "tool" => self.op_tool(sid, agent, request.args).await,
+            "result" => self.op_result(sid, agent, request.args).await,
+            "fetch" => self.op_fetch(sid, agent, request.args).await,
+            "guard" => self.op_guard(sid, agent, request.args).await,
             other => Response::err(ErrorCode::Unsupported, format!("unknown op {other}")),
         }
     }
@@ -1000,6 +1001,104 @@ impl HarnessServer {
             Ok(()) => Response::ok_empty(),
             Err(e) => session_err(&e),
         }
+    }
+
+    /// Raises a `native_tool` approval for an engine permission hook
+    /// (`ctx-shim permission`) and blocks the connection for the answer.
+    /// The window is exactly the session's `approval.block_s`: the engine
+    /// waits inside its permission check, so the approval never detaches
+    /// and nothing is injected. A lapse is the timeout deny. The
+    /// approval is bound to this connection: when `closed` resolves
+    /// first, the hook is gone, and the approval is cancelled with no
+    /// event and no response. The response data is `{"allow": true}` or
+    /// `{"allow": false, "message"}`, the message naming the denial for
+    /// the model.
+    async fn op_native_tool(
+        self: &Arc<Self>,
+        sid: &str,
+        agent: &str,
+        args: Value,
+        closed: impl Future<Output = ()>,
+    ) -> Option<Response> {
+        let args: NativeToolArgs = match parse(args) {
+            Ok(args) => args,
+            Err(response) => return Some(response),
+        };
+        let id = format!("ap{}", self.next_approval.fetch_add(1, Ordering::Relaxed));
+        let (tx, mut rx) = watch::channel(None);
+        self.approvals().insert(
+            id.clone(),
+            Approval {
+                sid: sid.to_owned(),
+                tx,
+            },
+        );
+        let mut payload = json!({
+            "tool": args.tool,
+            "command": args.command,
+            "cwd": args.cwd,
+        });
+        if let Some(description) = args.description {
+            payload["description"] = json!(description);
+        }
+        let block_s = match self
+            .manager
+            .request_native_approval(sid, agent, &id, payload)
+            .await
+        {
+            Ok(block_s) => block_s,
+            Err(e) => {
+                self.approvals().remove(&id);
+                return Some(session_err(&e));
+            }
+        };
+        let deadline = Instant::now() + self.window(block_s);
+        // The verdict is cloned out inside the wait, so no watch borrow
+        // is held across the awaits below.
+        let wait = async { rx.wait_for(Option::is_some).await.map(|v| v.clone()) };
+        let verdict = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return None,
+            () = closed => {
+                // The hook is gone. Claiming the watch makes any later
+                // answer stale; the pending was never detached, so
+                // resolving it injects nothing.
+                let _ = self.waits.claim_timeout_deny(&id);
+                let _ = self.manager.resolve_pending(sid, &id, "cancelled").await;
+                return None;
+            }
+            answered = tokio::time::timeout_at(deadline, wait) => match answered {
+                Ok(Ok(verdict)) => verdict,
+                Ok(Err(_)) => {
+                    return Some(Response::err(ErrorCode::Internal, "approval state dropped"));
+                }
+                Err(_elapsed) => self.waits.claim_lapse(&id),
+            },
+        };
+        // A native approval never detaches, so its resolution injects
+        // nothing and the text goes unused. A pending already gone was
+        // cancelled when the agent's turn ended.
+        let settled = self.manager.resolve_pending(sid, &id, "resolved").await;
+        if matches!(settled, Err(SessionError::PendingNotFound { .. })) {
+            return Some(Response::ok(json!({
+                "allow": false,
+                "message": "the turn ended before an answer; the command was not run",
+            })));
+        }
+        Some(Response::ok(match verdict {
+            Some(verdict) if verdict.allow => json!({"allow": true}),
+            Some(verdict) => {
+                let message = match verdict.reason.filter(|reason| !reason.is_empty()) {
+                    Some(reason) => format!("the operator denied this command: {reason}"),
+                    None => "the operator denied this command".to_owned(),
+                };
+                json!({"allow": false, "message": message})
+            }
+            None => json!({
+                "allow": false,
+                "message": format!("no approval within {block_s}s; the command was not run"),
+            }),
+        }))
     }
 
     /// Records a command-guard refusal: the shim's guard `rm` reports
@@ -2471,6 +2570,15 @@ struct NotifyArgs {
 
 fn default_level() -> String {
     "info".to_owned()
+}
+
+#[derive(Debug, Deserialize)]
+struct NativeToolArgs {
+    tool: String,
+    command: String,
+    cwd: String,
+    #[serde(default)]
+    description: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -221,7 +221,10 @@ impl CtxBuilder {
             )?,
         ];
         engines.extend(self.engines);
-        let guarded_engines = validate_dangerous_commands(&engine_configs, &engines)?;
+        let DangerousModes {
+            guarded: guarded_engines,
+            ask: ask_engines,
+        } = validate_dangerous_commands(&engine_configs, &engines)?;
         for id in &guarded_engines {
             tracing::warn!(
                 engine = %id,
@@ -240,6 +243,7 @@ impl CtxBuilder {
             helpers_mounted: sandbox.helpers_dir.is_some(),
             state_dir: state_dir.clone(),
             guarded_engines,
+            ask_engines,
             ..ManagerConfig::default()
         };
         let manager = Arc::new(SessionManager::new(
@@ -307,24 +311,35 @@ fn validate_egress_config(egress: &EgressConfig) -> Result<(), CtxError> {
     Ok(())
 }
 
+/// The engines running under each non-default `dangerous_commands`
+/// mode.
+struct DangerousModes {
+    guarded: BTreeSet<String>,
+    ask: BTreeSet<String>,
+}
+
 /// Refuses a `dangerous_commands` mode the engine does not support and
-/// returns the engines running under the guard. Every engine supports
-/// `engine`; `guard` only an engine whose adapter, the last one
-/// registered under its id, declares the guard verified; `ask` none.
+/// returns the engines running under the guard and the ask mode. Every
+/// engine supports `engine`; `guard` and `ask` only an engine whose
+/// adapter, the last one registered under its id, declares the mode
+/// verified.
 fn validate_dangerous_commands(
     engine_configs: &BTreeMap<String, crate::config::EngineConfig>,
     engines: &[Arc<dyn Engine>],
-) -> Result<BTreeSet<String>, CtxError> {
-    let mut guarded = BTreeSet::new();
+) -> Result<DangerousModes, CtxError> {
+    let mut modes = DangerousModes {
+        guarded: BTreeSet::new(),
+        ask: BTreeSet::new(),
+    };
     for (id, config) in engine_configs {
+        let adapter = engines
+            .iter()
+            .rev()
+            .find(|engine| engine.id().as_str() == id);
         let supported = match config.dangerous_commands {
             DangerousCommands::Engine => true,
-            DangerousCommands::Ask => false,
-            DangerousCommands::Guard => engines
-                .iter()
-                .rev()
-                .find(|engine| engine.id().as_str() == id)
-                .is_some_and(|engine| engine.guard_verified()),
+            DangerousCommands::Ask => adapter.is_some_and(|engine| engine.ask_verified()),
+            DangerousCommands::Guard => adapter.is_some_and(|engine| engine.guard_verified()),
         };
         if !supported {
             return Err(CtxError::Config {
@@ -334,11 +349,17 @@ fn validate_dangerous_commands(
                 ),
             });
         }
-        if config.dangerous_commands == DangerousCommands::Guard {
-            guarded.insert(id.clone());
+        match config.dangerous_commands {
+            DangerousCommands::Engine => {}
+            DangerousCommands::Ask => {
+                modes.ask.insert(id.clone());
+            }
+            DangerousCommands::Guard => {
+                modes.guarded.insert(id.clone());
+            }
         }
     }
-    Ok(guarded)
+    Ok(modes)
 }
 
 /// Builds one engine's login wiring when its binary is pinned; an

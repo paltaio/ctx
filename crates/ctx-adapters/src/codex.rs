@@ -4434,6 +4434,7 @@ mod tests {
             watched: true,
             carry: None,
             usage_baseline: None,
+            native_ask: false,
         });
         parser.exec.now = Some(NOW);
         parser

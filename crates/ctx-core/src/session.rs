@@ -139,6 +139,10 @@ pub enum SessionError {
     RootOnly,
     #[error("agent {agent} does not run under the command guard")]
     NotGuarded { agent: String },
+    #[error("agent {agent} does not route native command asks to approvals")]
+    NotAsking { agent: String },
+    #[error("agent {agent} has no running turn")]
+    NoRunningTurn { agent: String },
     #[error("already submitted")]
     ResultSubmitted,
     #[error("result rejected: {detail}")]
@@ -179,7 +183,9 @@ impl SessionError {
             | Self::NotDescendant { .. }
             | Self::NotAncestor { .. }
             | Self::RootOnly
-            | Self::NotGuarded { .. } => ErrorCode::Denied,
+            | Self::NotGuarded { .. }
+            | Self::NotAsking { .. }
+            | Self::NoRunningTurn { .. } => ErrorCode::Denied,
             Self::Killed { .. }
             | Self::RootFinished { .. }
             | Self::AgentFinished { .. }
@@ -255,6 +261,11 @@ pub struct ManagerConfig {
     /// directory first on `PATH`, and only their agents may report a
     /// guard refusal.
     pub guarded_engines: BTreeSet<String>,
+    /// The engines running under the ask mode (`dangerous_commands =
+    /// "ask"`). An agent on one of them holds the mode from its settings
+    /// authoring on: its execs let the engine's command asks reach the
+    /// permission hook, and only it may raise a `native_tool` approval.
+    pub ask_engines: BTreeSet<String>,
 }
 
 impl Default for ManagerConfig {
@@ -271,6 +282,7 @@ impl Default for ManagerConfig {
             helpers_mounted: false,
             state_dir: PathBuf::new(),
             guarded_engines: BTreeSet::new(),
+            ask_engines: BTreeSet::new(),
         }
     }
 }
@@ -2226,6 +2238,33 @@ impl SessionManager {
             agent: agent.to_owned(),
             id: id.to_owned(),
             op: op.to_owned(),
+            args,
+            reply,
+        })
+        .await
+    }
+
+    /// Registers a `native_tool` approval's pending wait and emits
+    /// `approval.requested` in one step, for an engine permission hook
+    /// asking on behalf of the agent's running turn. While the agent
+    /// holds one, its stall timer is suspended. Returns the session's
+    /// approval window in policy seconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session or agent, a finished agent,
+    /// an agent that does not hold the ask mode or runs no turn, or a
+    /// duplicate approval id.
+    pub async fn request_native_approval(
+        &self,
+        sid: &str,
+        agent: &str,
+        id: &str,
+        args: Value,
+    ) -> Result<u64, SessionError> {
+        self.command(sid, |reply| Cmd::RequestNativeApproval {
+            agent: agent.to_owned(),
+            id: id.to_owned(),
             args,
             reply,
         })

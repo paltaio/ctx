@@ -155,6 +155,17 @@ impl Waits {
         self.mark_denied(id).1
     }
 
+    /// Claims the standard timeout deny for an approval whose window
+    /// lapsed, as [`Waits::claim_timeout_deny`]: `None` when the deny won
+    /// (or the approval has no watch), the recorded answer when one raced
+    /// in first.
+    pub fn claim_lapse(&self, id: &str) -> Option<Verdict> {
+        match self.mark_denied(id) {
+            (Claim::Lost, verdict) => Some(verdict),
+            (Claim::Won | Claim::NoWatch, _) => None,
+        }
+    }
+
     /// Claims an approval's deny for an engine switch: the standard
     /// timeout deny's text when this call wins the claim (an approval
     /// with no watch is claimed trivially), `None` when an answer

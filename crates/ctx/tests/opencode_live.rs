@@ -34,6 +34,8 @@ use ctx::wire::Event;
 
 #[path = "common/credentials.rs"]
 mod common_credentials;
+#[path = "common/ctx_live.rs"]
+mod common_ctx_live;
 #[path = "common/exec.rs"]
 mod common_exec;
 #[path = "common/guard.rs"]
@@ -91,6 +93,7 @@ fn turn_spec_on(model: &str, engine_session: Option<&str>, prompt: &str) -> Turn
         watched: false,
         carry: None,
         usage_baseline: None,
+        native_ask: false,
     }
 }
 

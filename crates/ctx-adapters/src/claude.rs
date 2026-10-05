@@ -5,11 +5,14 @@
 //! dontAsk`, so native tools execute without prompts; the engine's own
 //! subagent and workflow tools stay on and allowlisted, while
 //! `AskUserQuestion` and `ExitPlanMode` are disallowed so questions go
-//! through the harness helpers. The prompt rides on stdin. Each exec
-//! loads at most one `--settings` file, the per-agent settings file:
-//! the `[engines.claude.settings]` surface ([`ClaudeSettings`]) and the
-//! context ladder's steer hook ride it as disjoint tenants, since the
-//! flag is last-wins whole-file replacement and never composes.
+//! through the harness helpers. Under `dangerous_commands = "ask"` the
+//! mode is `default` instead, and the engine's `Bash` asks reach a
+//! `PermissionRequest` hook that turns each into a ctx approval. The
+//! prompt rides on stdin. Each exec loads at most one `--settings` file,
+//! the per-agent settings file: the `[engines.claude.settings]` surface
+//! ([`ClaudeSettings`]), the context ladder's steer hook, and the ask
+//! mode's permission hook ride it as disjoint tenants, since the flag is
+//! last-wins whole-file replacement and never composes.
 //!
 //! First turns mint a fresh session id and pass it as `--session-id`, so
 //! the engine session is known from the exec's argv before the stream
@@ -31,12 +34,12 @@ use ctx_engine::{
     AccountInfo, AuthStatus, Compaction, Engine, EngineError, EngineId, ExecSpec, ForkPrefix,
     HealthReport, IoStep, LOGIN_CREDENTIAL_POLL, LOGIN_EXIT_GRACE, LOGIN_SILENCE_TIMEOUT, LoginCtx,
     LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo,
-    NativeEnd, NativeOp, OverloadSignal, Profile, ProfileAuth, RateLimitSignal, Sandbox,
-    SessionFile, SettingsFile, SilenceDeadline, SteerAdvert, SteerClass, SteerFiles, ToolSurface,
-    TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo, credentials_fresh,
-    credentials_mtime, degraded, error_message, failed, line_echoes_value, nonempty, now_unix_ms,
-    oauth_status, proxy_env, read_credentials_json, remove_credentials_file, rfc3339_utc,
-    run_login_scaffold, unsupported, uuid_v4,
+    NativeEnd, NativeOp, OverloadSignal, PermissionHook, Profile, ProfileAuth, RateLimitSignal,
+    Sandbox, SessionFile, SettingsFile, SilenceDeadline, SteerAdvert, SteerClass, SteerFiles,
+    ToolSurface, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
+    credentials_fresh, credentials_mtime, degraded, error_message, failed, line_echoes_value,
+    nonempty, now_unix_ms, oauth_status, proxy_env, read_credentials_json, remove_credentials_file,
+    rfc3339_utc, run_login_scaffold, unsupported, uuid_v4,
 };
 use ctx_image::config::EngineSettingsConfig;
 use ctx_sandbox::{ExecHandle, SandboxError, SandboxId};
@@ -379,6 +382,21 @@ fn is_bare_tool_name(entry: &str) -> bool {
         .next()
         .is_some_and(|first| first.is_ascii_alphabetic())
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The ask mode's `hooks.PermissionRequest` entry: every `Bash` ask
+/// runs `ctx-shim permission`, which raises a `native_tool` approval
+/// and prints the answer as the hook's decision. Other tools have no
+/// matching hook, so their asks are denied at once.
+fn permission_hook(hook: PermissionHook) -> Value {
+    json!([{
+        "matcher": "Bash",
+        "hooks": [{
+            "type": "command",
+            "command": format!("{SHIM_BIN} permission"),
+            "timeout": hook.timeout_s,
+        }],
+    }])
 }
 
 /// The per-agent settings file's name in the session run dir; one file
@@ -812,7 +830,7 @@ impl Engine for ClaudeEngine {
                 "--allowedTools",
                 &allowed,
                 "--permission-mode",
-                "dontAsk",
+                if t.native_ask { "default" } else { "dontAsk" },
                 "--setting-sources",
                 "",
                 // Hidden flag setting the API `thinking.display` request
@@ -866,8 +884,9 @@ impl Engine for ClaudeEngine {
             argv.push(append);
         }
         // The one exception to `--setting-sources ""`: the host-authored
-        // merged per-agent settings file, carrying the settings surface
-        // and the ladder's delivery hook as disjoint tenants.
+        // merged per-agent settings file, carrying the settings surface,
+        // the ladder's delivery hook, and the ask mode's permission hook
+        // as disjoint tenants.
         if let Some(settings) = &t.settings {
             argv.push("--settings".to_owned());
             argv.push(settings.clone());
@@ -941,7 +960,7 @@ impl Engine for ClaudeEngine {
         true
     }
 
-    fn steer_files(&self, agent: &str) -> Option<SteerFiles> {
+    fn steer_files(&self, agent: &str, hook: Option<PermissionHook>) -> Option<SteerFiles> {
         // Per-agent names, greppable in the run dir: the settings file
         // registers a PostToolUse hook whose command carries the agent's
         // state and ack container paths in argv, so the shim needs no
@@ -949,21 +968,25 @@ impl Engine for ClaudeEngine {
         // flag is last-wins whole-file replacement, so the hook and the
         // settings surface compose here into the one JSON object each
         // exec loads: the surface owns `permissions`, the switch keys,
-        // and `outputStyle`, the ladder owns `hooks`, no key is shared.
+        // and `outputStyle`, the ladder owns `hooks.PostToolUse`, the ask
+        // mode owns `hooks.PermissionRequest`, and no key is shared.
         let settings_name = settings_name(agent);
         let state_name = format!("ladder-{agent}.state.json");
         let ack_name = format!("ladder-{agent}.ack.json");
         let command = format!("{SHIM_BIN} hook {SOCK_MOUNT}/{state_name} {SOCK_MOUNT}/{ack_name}");
-        let mut merged = self.settings.tenants();
-        merged.insert(
-            "hooks".to_owned(),
-            json!({
-                "PostToolUse": [{
-                    "matcher": "*",
-                    "hooks": [{"type": "command", "command": command}],
-                }],
-            }),
+        let mut hooks = Map::new();
+        hooks.insert(
+            "PostToolUse".to_owned(),
+            json!([{
+                "matcher": "*",
+                "hooks": [{"type": "command", "command": command}],
+            }]),
         );
+        if let Some(hook) = hook {
+            hooks.insert("PermissionRequest".to_owned(), permission_hook(hook));
+        }
+        let mut merged = self.settings.tenants();
+        merged.insert("hooks".to_owned(), Value::Object(hooks));
         Some(SteerFiles {
             settings_container: format!("{SOCK_MOUNT}/{settings_name}"),
             settings_name,
@@ -973,8 +996,14 @@ impl Engine for ClaudeEngine {
         })
     }
 
-    fn settings_file(&self, agent: &str) -> Option<SettingsFile> {
-        let tenants = self.settings.tenants();
+    fn settings_file(&self, agent: &str, hook: Option<PermissionHook>) -> Option<SettingsFile> {
+        let mut tenants = self.settings.tenants();
+        if let Some(hook) = hook {
+            tenants.insert(
+                "hooks".to_owned(),
+                json!({ "PermissionRequest": permission_hook(hook) }),
+            );
+        }
         if tenants.is_empty() {
             return None;
         }
@@ -1033,6 +1062,10 @@ impl Engine for ClaudeEngine {
     }
 
     fn guard_verified(&self) -> bool {
+        true
+    }
+
+    fn ask_verified(&self) -> bool {
         true
     }
 

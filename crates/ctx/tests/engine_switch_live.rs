@@ -712,6 +712,7 @@ async fn a_switch_into_codex_injects_the_replay_and_resumes_recall_it() {
             watched: false,
             carry: None,
             usage_baseline: None,
+            native_ask: false,
         };
         let (_, outcome) = run_turn(&driver, &sandbox, &CodexEngine::new(), &resume).await;
         assert_eq!(

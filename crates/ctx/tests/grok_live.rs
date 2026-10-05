@@ -38,6 +38,8 @@ use ctx::wire::Event;
 
 #[path = "common/credentials.rs"]
 mod common_credentials;
+#[path = "common/ctx_live.rs"]
+mod common_ctx_live;
 #[path = "common/exec.rs"]
 mod common_exec;
 #[path = "common/grok.rs"]

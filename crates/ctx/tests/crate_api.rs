@@ -1177,7 +1177,7 @@ fn mode_config(dir: &Path, engine: &str, mode: DangerousCommands) -> Config {
 }
 
 #[tokio::test]
-async fn guard_is_accepted_only_for_an_engine_declaring_it_verified() {
+async fn guard_and_ask_are_accepted_only_for_an_engine_declaring_them_verified() {
     let dir = tempfile::tempdir().unwrap();
     let driver = Arc::new(FakeDriver::new());
     let build = |config: Config, engine: FakeEngine| {
@@ -1195,6 +1195,11 @@ async fn guard_is_accepted_only_for_an_engine_declaring_it_verified() {
         ),
         (
             "fake",
+            DangerousCommands::Guard,
+            FakeEngine::new(SLOW_SCRIPT).with_ask_verified(),
+        ),
+        (
+            "fake",
             DangerousCommands::Ask,
             FakeEngine::new(SLOW_SCRIPT).with_guard_verified(),
         ),
@@ -1204,10 +1209,16 @@ async fn guard_is_accepted_only_for_an_engine_declaring_it_verified() {
             FakeEngine::new(SLOW_SCRIPT).with_guard_verified(),
         ),
         (
-            "claude",
+            "codex",
             DangerousCommands::Ask,
             FakeEngine::new(SLOW_SCRIPT),
         ),
+        (
+            "opencode",
+            DangerousCommands::Ask,
+            FakeEngine::new(SLOW_SCRIPT),
+        ),
+        ("grok", DangerousCommands::Ask, FakeEngine::new(SLOW_SCRIPT)),
     ] {
         let err = build(mode_config(dir.path(), engine, mode), fake)
             .await
@@ -1222,12 +1233,20 @@ async fn guard_is_accepted_only_for_an_engine_declaring_it_verified() {
             "{engine} {mode:?}: {err}"
         );
     }
-    build(
-        mode_config(dir.path(), "fake", DangerousCommands::Guard),
-        FakeEngine::new(SLOW_SCRIPT).with_guard_verified(),
-    )
-    .await
-    .unwrap();
+    for (mode, fake) in [
+        (
+            DangerousCommands::Guard,
+            FakeEngine::new(SLOW_SCRIPT).with_guard_verified(),
+        ),
+        (
+            DangerousCommands::Ask,
+            FakeEngine::new(SLOW_SCRIPT).with_ask_verified(),
+        ),
+    ] {
+        build(mode_config(dir.path(), "fake", mode), fake)
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test]

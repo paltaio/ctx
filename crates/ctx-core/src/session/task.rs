@@ -30,9 +30,9 @@ use crate::store::{
     SessionMeta, Store, StoreError, UsageBaseline,
 };
 use ctx_engine::{
-    Compaction, Engine, ExecSpec, NativeEnd, NativeOp, NativeQuestion, OverloadSignal, ProfileAuth,
-    RateLimitSignal, SessionFile, SteerAdvert, SteerClass, TurnCarry, TurnEnd, TurnOutcome,
-    TurnParser, TurnSpec, now_unix_ms, rfc3339_utc,
+    Compaction, Engine, ExecSpec, NativeEnd, NativeOp, NativeQuestion, OverloadSignal,
+    PermissionHook, ProfileAuth, RateLimitSignal, SessionFile, SteerAdvert, SteerClass, TurnCarry,
+    TurnEnd, TurnOutcome, TurnParser, TurnSpec, now_unix_ms, rfc3339_utc,
 };
 use ctx_image::{GUARD_DIR, SANDBOX_PATH};
 use ctx_sandbox::{ExecStream, hostwrite};
@@ -84,6 +84,11 @@ const EXIT_GRACE: Duration = Duration::from_secs(5);
 
 /// How often a turn's open transcript tails are polled for new lines.
 const TRANSCRIPT_POLL: Duration = Duration::from_millis(250);
+
+/// How much longer than the approval window the ask mode's permission
+/// hook may run, so the shim always answers before the engine's own
+/// hook timeout fires.
+const PERMISSION_HOOK_MARGIN_S: u64 = 30;
 
 /// The length, in policy seconds, of rate-limit wait number `n`
 /// (0-based) with no usable reset since the agent's last completed turn:
@@ -279,6 +284,12 @@ pub(super) enum Cmd {
         op: String,
         args: Value,
         reply: Reply<()>,
+    },
+    RequestNativeApproval {
+        agent: String,
+        id: String,
+        args: Value,
+        reply: Reply<u64>,
     },
     ToolCallback {
         agent: String,
@@ -644,6 +655,18 @@ struct Agent {
     settings: Option<String>,
     /// Whether engine-settings authoring has been attempted.
     settings_ready: bool,
+    /// The agent's held ask mode: the permission hook its settings file
+    /// registers, resolved from the daemon config once per settings
+    /// authoring so the exec's permission mode and the file's hook
+    /// always agree. `None` for every other mode.
+    permission_hook: Option<PermissionHook>,
+    /// Whether the held ask mode has been resolved since the agent's
+    /// settings were last reset.
+    ask_resolved: bool,
+    /// The running turn's stall hold, alive exactly as long as `ctl`:
+    /// true while the agent holds a pending `native_tool` approval, which
+    /// suspends the turn's stall timer.
+    stall_hold: Option<watch::Sender<bool>>,
     /// The agent's context-budget ladder, when the policy is armed and
     /// the engine reports a window for its model.
     ladder: Option<Ladder>,
@@ -753,6 +776,7 @@ impl Agent {
         let token = self.running.take()?;
         token.cancel();
         self.ctl = None;
+        self.stall_hold = None;
         self.turn_steer = None;
         self.turn = None;
         self.carry_dirty = true;
@@ -1022,6 +1046,10 @@ struct Pending {
     detached: bool,
     /// Set on a question the asking engine does not wait on.
     async_form: Option<AsyncForm>,
+    /// Whether this is a `native_tool` approval: an engine permission
+    /// hook blocks the agent's running turn on it, so the turn's stall
+    /// timer is suspended while it is pending.
+    native: bool,
 }
 
 impl Pending {
@@ -1837,6 +1865,11 @@ struct TurnJob {
     /// session-owned state dir.
     tails: TranscriptTails,
     stall: Duration,
+    /// True while the agent holds a pending `native_tool` approval: the
+    /// engine is parked in its permission hook with its stream silent,
+    /// so the stall timer is suspended, and re-armed in full when the
+    /// hold drops.
+    stall_hold: watch::Receiver<bool>,
     turn_max: Duration,
     token: CancellationToken,
     tx: mpsc::Sender<TurnMsg>,
@@ -2019,6 +2052,7 @@ async fn run_turn(job: TurnJob) {
         mut raw,
         tails,
         stall,
+        mut stall_hold,
         turn_max,
         token,
         tx,
@@ -2063,6 +2097,7 @@ async fn run_turn(job: TurnJob) {
     // A drained control channel is disabled rather than re-polled: recv
     // on a closed channel resolves immediately and would spin the loop.
     let mut ctl_open = true;
+    let mut hold_open = true;
     // Transcript tails poll on their own clock: the parent stream can
     // sit quiet for a child's whole run while its file keeps growing.
     let mut tail_poll = tokio::time::interval(TRANSCRIPT_POLL);
@@ -2071,6 +2106,7 @@ async fn run_turn(job: TurnJob) {
     // through the whole streaming phase regardless of line activity.
     let deadline = tokio::time::Instant::now() + turn_max;
     loop {
+        let held = *stall_hold.borrow_and_update();
         let next = tokio::select! {
             biased;
             () = token.cancelled() => {
@@ -2109,6 +2145,15 @@ async fn run_turn(job: TurnJob) {
                 }
                 continue;
             }
+            // A hold change restarts the loop, so the stall timer below
+            // re-arms in full; a dropped sender means the turn is no
+            // longer current and its cancel is on the way.
+            changed = stall_hold.changed(), if hold_open => {
+                if changed.is_err() {
+                    hold_open = false;
+                }
+                continue;
+            }
             _ = tail_poll.tick(), if feed.tails.active() => {
                 match poll_transcripts(
                     &agent,
@@ -2131,19 +2176,25 @@ async fn run_turn(job: TurnJob) {
                 }
                 continue;
             }
-            next = tokio::time::timeout(stall, process.next_line()) => next,
+            next = async {
+                if held {
+                    Some(process.next_line().await)
+                } else {
+                    tokio::time::timeout(stall, process.next_line()).await.ok()
+                }
+            } => next,
         };
         let line = match next {
-            Err(_elapsed) => {
+            None => {
                 process.terminate().await;
                 let outcome = parser.finish();
                 report_end(&mut ctl, &tx, &agent, turn, TurnEnded::Stalled { outcome }).await;
                 return;
             }
-            Ok(Ok(Some(line))) => line,
+            Some(Ok(Some(line))) => line,
             // EOF and stream errors both end the stream; the exit status
             // and the parsed outcome classify what happened.
-            Ok(Ok(None) | Err(_)) => {
+            Some(Ok(None) | Err(_)) => {
                 let end = end_after_eof(process.as_mut(), &token, parser).await;
                 report_end(&mut ctl, &tx, &agent, turn, end).await;
                 return;
@@ -2315,6 +2366,9 @@ impl SessionTask {
             last_text: None,
             settings: None,
             settings_ready: false,
+            permission_hook: None,
+            ask_resolved: false,
+            stall_hold: None,
             ladder,
             finished: None,
             notice: None,
@@ -2488,6 +2542,9 @@ impl SessionTask {
                     last_text: None,
                     settings: None,
                     settings_ready: false,
+                    permission_hook: None,
+                    ask_resolved: false,
+                    stall_hold: None,
                     ladder,
                     finished: stored.status,
                     notice: None,
@@ -2764,6 +2821,15 @@ impl SessionTask {
                 let result = self.handle_request_approval(agent, id, op, args).await;
                 let _ = reply.send(result);
             }
+            Cmd::RequestNativeApproval {
+                agent,
+                id,
+                args,
+                reply,
+            } => {
+                let result = self.handle_request_native_approval(agent, id, args).await;
+                let _ = reply.send(result);
+            }
             Cmd::ToolCallback {
                 agent,
                 id,
@@ -2880,6 +2946,7 @@ impl SessionTask {
             Cmd::Spawn { reply, .. } => deny(reply),
             Cmd::Join { reply, .. } => deny(reply),
             Cmd::Ask { reply, .. } => deny(reply),
+            Cmd::RequestNativeApproval { reply, .. } => deny(reply),
             Cmd::ExpireQuestion { reply, .. } | Cmd::ResolvePending { reply, .. } => deny(reply),
         }
     }
@@ -3333,6 +3400,8 @@ impl SessionTask {
                 // engine's file is authored at the next turn boundary.
                 agent.settings = None;
                 agent.settings_ready = false;
+                agent.permission_hook = None;
+                agent.ask_resolved = false;
             }
             let escaped = escape.then(|| agent.cancel_retry()).flatten();
             let rescale = switched || agent.model != binding.model;
@@ -3502,6 +3571,9 @@ impl SessionTask {
             last_text: None,
             settings: None,
             settings_ready: false,
+            permission_hook: None,
+            ask_resolved: false,
+            stall_hold: None,
             ladder,
             finished: None,
             notice: None,
@@ -3721,6 +3793,9 @@ impl SessionTask {
                 last_text: None,
                 settings: None,
                 settings_ready: false,
+                permission_hook: None,
+                ask_resolved: false,
+                stall_hold: None,
                 ladder: None,
                 finished: None,
                 notice: None,
@@ -4214,6 +4289,7 @@ impl SessionTask {
                 kind,
                 detached: false,
                 async_form: None,
+                native: false,
             },
         );
         Ok(())
@@ -4758,6 +4834,113 @@ impl SessionTask {
         .await;
         self.recompute("approval requested").await;
         Ok(())
+    }
+
+    /// Registers a `native_tool` approval's pending wait and emits
+    /// `approval.requested` in one step. Only an agent that holds the ask
+    /// mode and runs a turn may raise one: the engine's permission hook
+    /// blocks that turn until the approval resolves. Returns the
+    /// session's approval window in policy seconds.
+    async fn handle_request_native_approval(
+        &mut self,
+        agent: String,
+        id: String,
+        args: Value,
+    ) -> Result<u64, SessionError> {
+        self.guard_killed()?;
+        let Some(entry) = self.agents.get(&agent) else {
+            return Err(SessionError::AgentNotFound { agent });
+        };
+        if !entry.live() {
+            return Err(SessionError::AgentFinished { agent });
+        }
+        if entry.permission_hook.is_none() {
+            return Err(SessionError::NotAsking { agent });
+        }
+        if entry.running.is_none() {
+            return Err(SessionError::NoRunningTurn { agent });
+        }
+        self.register_wait(&agent, PendingKind::Approval, &id)?;
+        if let Some(pending) = self.pendings.get_mut(&id) {
+            pending.native = true;
+        }
+        self.emit(Event::ApprovalRequested(ApprovalRequested {
+            approval_id: id,
+            agent_id: agent,
+            op: "native_tool".to_owned(),
+            args,
+        }))
+        .await;
+        self.recompute("approval requested").await;
+        Ok(self.approval_block_s())
+    }
+
+    /// The session's approval window, in policy seconds.
+    fn approval_block_s(&self) -> u64 {
+        self.meta
+            .config
+            .policies
+            .as_ref()
+            .and_then(|p| p.approval.clone())
+            .unwrap_or_default()
+            .block_s
+    }
+
+    /// Resolves the agent's held ask mode at a settings-authoring
+    /// instant: the first turn after the agent's settings were created
+    /// or reset. The permission hook's timeout outlasts the approval
+    /// window so the shim answers before the engine's own clock.
+    fn resolve_ask_mode(&mut self, id: &str) {
+        let block_s = self.approval_block_s();
+        let Some(agent) = self.agents.get_mut(id) else {
+            return;
+        };
+        if agent.ask_resolved {
+            return;
+        }
+        agent.ask_resolved = true;
+        agent.permission_hook = self
+            .manager
+            .ask_engines
+            .contains(&agent.engine_name)
+            .then(|| PermissionHook {
+                timeout_s: block_s.saturating_add(PERMISSION_HOOK_MARGIN_S),
+            });
+    }
+
+    /// Cancels the agent's `native_tool` approvals as its turn ends: the
+    /// permission hook that raised each one belonged to that turn. Each
+    /// watch is claimed first, so the waiting hook gets a deny and later
+    /// answers read as stale; nothing is emitted or injected. The caller
+    /// recomputes.
+    fn cancel_native_waits(&mut self, id: &str) {
+        let ids: Vec<String> = self
+            .pendings
+            .iter()
+            .filter(|(_, p)| p.native && p.agent == id)
+            .map(|(pid, _)| pid.clone())
+            .collect();
+        for pid in ids {
+            let _ = self.waits.claim_timeout_deny(&pid);
+            self.pendings.remove(&pid);
+        }
+    }
+
+    /// Points each running turn's stall hold at whether its agent holds
+    /// a pending `native_tool` approval. A hold that drops re-arms the
+    /// turn's stall timer in full.
+    fn sync_stall_holds(&self) {
+        for (id, agent) in &self.agents {
+            let Some(sender) = &agent.stall_hold else {
+                continue;
+            };
+            let held = self.pendings.values().any(|p| p.native && p.agent == *id);
+            sender.send_if_modified(|current| {
+                let changed = *current != held;
+                *current = held;
+                changed
+            });
+        }
     }
 
     /// Emits `tool.callback`; with `register`, the pending wait is created
@@ -5512,7 +5695,7 @@ impl SessionTask {
                 return;
             }
             ladder.steer_ready = true;
-            agent.engine.steer_files(id)
+            agent.engine.steer_files(id, agent.permission_hook)
         };
         let Some(files) = files else { return };
         let store = Arc::clone(&self.store);
@@ -5595,7 +5778,7 @@ impl SessionTask {
                 return;
             }
             agent.settings_ready = true;
-            agent.engine.settings_file(id)
+            agent.engine.settings_file(id, agent.permission_hook)
         };
         let Some(file) = file else { return };
         let store = Arc::clone(&self.store);
@@ -5819,9 +6002,11 @@ impl SessionTask {
                 .is_some_and(CancellationToken::is_cancelled);
             agent.running = None;
             agent.ctl = None;
+            agent.stall_hold = None;
             agent.turn_steer = None;
             (requested, agent.turn_resumed)
         };
+        self.cancel_native_waits(id);
         // The turn's streamed events all preceded this end report, so the
         // log seq here marks where the turn's engine last ran for the
         // agent; a later switch-back bridge starts past it, and the
@@ -6917,6 +7102,28 @@ impl SessionTask {
         }
     }
 
+    /// Brings an agent's authored files up to date ahead of its turn:
+    /// resolves its held ask mode, authors its steer and settings files,
+    /// and re-authors the session-owned files for a watched turn.
+    async fn prepare_agent_files(&mut self, id: &str) {
+        self.resolve_ask_mode(id);
+        self.ensure_steer(id).await;
+        self.ensure_settings(id).await;
+        // A watched turn runs under the engine's driven control surface,
+        // which takes no per-invocation settings and reads the
+        // session-owned files instead; those files are agent-writable
+        // in-sandbox, so they are re-authored here rather than trusted
+        // from the previous turn.
+        if self
+            .agents
+            .get(id)
+            .and_then(|a| a.ladder.as_ref())
+            .is_some_and(|ladder| ladder.backstop == Backstop::Armed)
+        {
+            self.write_session_files().await;
+        }
+    }
+
     /// Runs one engine invocation for an agent: builds the spec with the
     /// remaining allowances, opens the raw log, and spawns the turn task.
     async fn start_turn(&mut self, id: &str, input: TurnInput) {
@@ -6949,21 +7156,7 @@ impl SessionTask {
             None => (prompt, None, None),
         };
         let owes_carry = held.is_some();
-        self.ensure_steer(id).await;
-        self.ensure_settings(id).await;
-        // A watched turn runs under the engine's driven control surface,
-        // which takes no per-invocation settings and reads the
-        // session-owned files instead; those files are agent-writable
-        // in-sandbox, so they are re-authored here rather than trusted
-        // from the previous turn.
-        if self
-            .agents
-            .get(id)
-            .and_then(|a| a.ladder.as_ref())
-            .is_some_and(|ladder| ladder.backstop == Backstop::Armed)
-        {
-            self.write_session_files().await;
-        }
+        self.prepare_agent_files(id).await;
         let caps = self.meta.config.caps.clone().unwrap_or_default();
         let Some(prologue) = self.turn_prologue(id, &caps) else {
             return;
@@ -6989,10 +7182,12 @@ impl SessionTask {
         // interrupt ride it per turn, and try_send never blocks the
         // session task against the turn task.
         let (ctl_tx, ctl_rx) = mpsc::channel(8);
+        let (hold_tx, hold_rx) = watch::channel(false);
         if let Some(agent) = self.agents.get_mut(id) {
             agent.turn = Some(turn);
             agent.running = Some(token.clone());
             agent.ctl = Some(ctl_tx);
+            agent.stall_hold = Some(hold_tx);
             agent.turn_steer = Some(turn_steer);
             agent.last_raw = Some(turn_name.clone());
             agent.held_carry = held.map(|record| HeldCarry {
@@ -7013,6 +7208,7 @@ impl SessionTask {
             raw,
             tails: TranscriptTails::new(self.transcript_root(id).await),
             stall: self.manager.stall_timeout,
+            stall_hold: hold_rx,
             turn_max: Duration::from_secs(self.turn_max_s()),
             token,
             tx: self.turn_tx.clone(),
@@ -7383,6 +7579,7 @@ impl SessionTask {
             watched: armed,
             carry,
             usage_baseline,
+            native_ask: agent.permission_hook.is_some(),
         };
         agent.turn_resumed = spec.engine_session.is_some();
         agent.turns_used += 1;
@@ -7608,6 +7805,7 @@ impl SessionTask {
             }
             (notice, dropped, unprimed)
         };
+        self.cancel_native_waits(id);
         if let Some(session) = unprimed {
             self.log_unprimed_session(id, &session).await;
         }
@@ -7714,6 +7912,7 @@ impl SessionTask {
     /// outcome once the revived subtree goes quiet without reaching the
     /// root (its summary was discarded at a terminal parent).
     async fn recompute(&mut self, reason: &str) {
+        self.sync_stall_holds();
         let next = match self.state {
             SessionState::Killed | SessionState::Completed | SessionState::Failed => None,
             _ => {

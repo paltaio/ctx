@@ -13,8 +13,9 @@ use async_trait::async_trait;
 use ctx::engine::fake::{FakeParser, SCRIPT_ENV, plant_fork_prefix, resolve_fork_transcript};
 use ctx::engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, ForkPrefix, HealthReport,
-    LoginCtx, LoginFlow, ModelInfo, NativeOp, Profile, ProfileAuth, Sandbox, SessionFile,
-    SteerAdvert, SteerFiles, ToolSurface, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
+    LoginCtx, LoginFlow, ModelInfo, NativeOp, PermissionHook, Profile, ProfileAuth, Sandbox,
+    SessionFile, SteerAdvert, SteerFiles, ToolSurface, TurnOutcome, TurnParser, TurnSpec,
+    TurnUsage, UsageInfo,
 };
 use ctx::harness::{HarnessConfig, HarnessServer};
 use ctx::kits::ResolvedKit;
@@ -573,7 +574,7 @@ impl Engine for ScriptEngine {
             .and_then(|adapter| adapter.kit_skills_dir(kit_name))
     }
 
-    fn steer_files(&self, agent: &str) -> Option<SteerFiles> {
+    fn steer_files(&self, agent: &str, _hook: Option<PermissionHook>) -> Option<SteerFiles> {
         if !self.steer {
             return None;
         }
@@ -586,14 +587,23 @@ impl Engine for ScriptEngine {
         })
     }
 
-    fn settings_file(&self, agent: &str) -> Option<ctx::engine::SettingsFile> {
-        self.settings
-            .as_ref()
-            .map(|content| ctx::engine::SettingsFile {
-                name: format!("settings-{agent}.json"),
-                content: content.clone(),
-                container: format!("/ctx/sock/settings-{agent}.json"),
-            })
+    /// The configured content, else, for an agent holding the ask mode,
+    /// a stand-in naming the permission hook's timeout.
+    fn settings_file(
+        &self,
+        agent: &str,
+        hook: Option<PermissionHook>,
+    ) -> Option<ctx::engine::SettingsFile> {
+        let content = match (&self.settings, hook) {
+            (Some(content), _) => content.clone(),
+            (None, Some(hook)) => format!("{{\"permission_hook_timeout_s\":{}}}", hook.timeout_s),
+            (None, None) => return None,
+        };
+        Some(ctx::engine::SettingsFile {
+            name: format!("settings-{agent}.json"),
+            content,
+            container: format!("/ctx/sock/settings-{agent}.json"),
+        })
     }
 
     async fn login(&self, _l: LoginCtx<'_>) -> Result<LoginFlow, EngineError> {

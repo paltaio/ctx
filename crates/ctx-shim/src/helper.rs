@@ -76,7 +76,7 @@ pub(crate) fn run(op: &str, args: &[String]) -> ExitCode {
         eprintln!("ctx: {AGENT_TOKEN_ENV} is not set; helper calls need the agent token");
         return ExitCode::FAILURE;
     };
-    let response = match invoke(&socket, &token, &call) {
+    let response = match invoke(&socket, &token, call.op, &call.args) {
         Ok(response) => response,
         Err(message) => {
             eprintln!("ctx: {message}");
@@ -609,7 +609,7 @@ fn seconds(flag: &str, value: &str) -> Result<u64, String> {
 }
 
 /// The four shapes a response line can take.
-enum Outcome {
+pub(crate) enum Outcome {
     /// `{"ok": true}`, with data when the op returns any.
     Data(Option<Value>),
     /// `{"ok": true, "detached": ...}`: the blocking window lapsed. The
@@ -622,7 +622,7 @@ enum Outcome {
     Error(String),
 }
 
-fn classify(mut response: Value) -> Outcome {
+pub(crate) fn classify(mut response: Value) -> Outcome {
     if let Some(id) = response["expired"].as_str() {
         return Outcome::Expired(id.to_owned());
     }
@@ -824,17 +824,23 @@ fn write_fetch_out(path: &str, data: &Value) -> Result<String, String> {
     Ok(line)
 }
 
+/// Sends one harness request and blocks for its one response line.
 #[tokio::main(flavor = "current_thread")]
-async fn invoke(socket: &Path, token: &str, call: &Call) -> Result<Value, String> {
-    request(socket, token, call).await
+pub(crate) async fn invoke(
+    socket: &Path,
+    token: &str,
+    op: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    request(socket, token, op, args).await
 }
 
 /// Writes the one request line and reads the one response line.
-async fn request(socket: &Path, token: &str, call: &Call) -> Result<Value, String> {
+async fn request(socket: &Path, token: &str, op: &str, args: &Value) -> Result<Value, String> {
     let mut stream = UnixStream::connect(socket)
         .await
         .map_err(|e| format!("cannot connect to harness socket {}: {e}", socket.display()))?;
-    let mut line = json!({ "op": call.op, "token": token, "args": call.args }).to_string();
+    let mut line = json!({ "op": op, "token": token, "args": args }).to_string();
     line.push('\n');
     stream
         .write_all(line.as_bytes())
@@ -940,7 +946,7 @@ mod tests {
             args: json!({ "message": "done" }),
             out: None,
         };
-        request(&sock, "tok-1", &call).await.unwrap();
+        request(&sock, "tok-1", call.op, &call.args).await.unwrap();
         let seen = server.await.unwrap();
         assert_eq!(seen["op"], "notify");
         assert_eq!(seen["token"], "tok-1");
@@ -955,7 +961,7 @@ mod tests {
             "{\"ok\":true,\"data\":{\"answers\":{\"q\":{\"text\":\"yes\",\"source\":\"operator\"}}}}\n",
         );
         let call = build("ask", &["deploy?".to_owned()]).unwrap();
-        let response = request(&sock, "tok", &call).await.unwrap();
+        let response = request(&sock, "tok", call.op, &call.args).await.unwrap();
         let Outcome::Data(data) = classify(response) else {
             panic!("expected data");
         };
@@ -967,7 +973,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (sock, _server) = scripted_server(dir.path(), "{\"ok\":true,\"detached\":\"q7\"}\n");
         let call = build("ask", &["deploy?".to_owned()]).unwrap();
-        let response = request(&sock, "tok", &call).await.unwrap();
+        let response = request(&sock, "tok", call.op, &call.args).await.unwrap();
         let Outcome::Detached(ids) = classify(response) else {
             panic!("expected a detach notice");
         };
@@ -986,7 +992,7 @@ mod tests {
             args: json!({}),
             out: None,
         };
-        let response = request(&sock, "bad", &call).await.unwrap();
+        let response = request(&sock, "bad", call.op, &call.args).await.unwrap();
         let Outcome::Error(reason) = classify(response) else {
             panic!("expected an error");
         };
@@ -1001,7 +1007,7 @@ mod tests {
             args: json!({}),
             out: None,
         };
-        let err = request(&dir.path().join("gone.sock"), "tok", &call)
+        let err = request(&dir.path().join("gone.sock"), "tok", call.op, &call.args)
             .await
             .unwrap_err();
         assert!(err.contains("cannot connect"), "unexpected error: {err}");
@@ -1022,7 +1028,9 @@ mod tests {
             args: json!({}),
             out: None,
         };
-        let err = request(&path, "tok", &call).await.unwrap_err();
+        let err = request(&path, "tok", call.op, &call.args)
+            .await
+            .unwrap_err();
         assert!(
             err.contains("without a response"),
             "unexpected error: {err}"
