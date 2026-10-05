@@ -1045,6 +1045,38 @@ async fn an_interrupt_refunds_a_cut_wait_to_the_counter_its_kind_charged() {
 }
 
 #[tokio::test]
+async fn a_send_to_an_adopted_session_waits_behind_its_restored_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+    store
+        .create_session(
+            "s-held",
+            &waiting_meta(SessionState::Running, now_unix_ms() - 5_000),
+        )
+        .unwrap();
+    let engine = ScriptEngine::new(&[
+        lines(&[final_line("nudged"), EXIT_OK.to_owned()]),
+        lines(&[final_line("answered"), EXIT_OK.to_owned()]),
+    ]);
+    let manager = manager_with(&store, dir.path(), &engine);
+
+    // Adopted, the overdue retry is unarmed but still holds the queue.
+    manager.adopt_session("s-held").await.unwrap();
+    manager
+        .send("s-held", None, "and this", None, None, None, true, false)
+        .await
+        .unwrap();
+    assert!(engine.specs().is_empty(), "the send waits behind the retry");
+
+    manager.arm_retries("s-held").await.unwrap();
+    wait_state(&store, "s-held", SessionState::Completed).await;
+    let specs = engine.specs();
+    assert_eq!(specs.len(), 2);
+    assert!(specs[0].prompt.contains("Continue the task"));
+    assert_eq!(specs[1].prompt, "and this");
+}
+
+#[tokio::test]
 async fn adoption_drops_a_retry_of_an_unknown_kind_or_on_a_finished_agent_with_a_warning() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(FsStore::open(dir.path()).unwrap());

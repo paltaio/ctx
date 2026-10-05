@@ -5791,15 +5791,12 @@ impl SessionTask {
         }
         // An idle live agent drains its queue at the turn end even with
         // no queued work, so a binding entry queued during the turn
-        // applies now. A pending retry keeps the queue waiting for its
-        // nudge, which runs on the binding of the turn that died, unless
-        // the head batch's binding escapes the wait.
-        if self.agents.get(id).is_some_and(|a| {
-            a.live()
-                && a.running.is_none()
-                && !a.queue.is_empty()
-                && (a.retry.is_none() || a.head_batch().1.is_some_and(|b| a.escapes_retry(&b)))
-        }) {
+        // applies now; a pending retry holds it in `try_start`.
+        if self
+            .agents
+            .get(id)
+            .is_some_and(|a| a.live() && a.running.is_none() && !a.queue.is_empty())
+        {
             self.kick.push(id.to_owned());
         }
         self.pump().await;
@@ -6531,7 +6528,9 @@ impl SessionTask {
     /// queued work starts one turn, or finishes the agent as cap-exceeded
     /// when its allowance is spent. A batch without queued work starts
     /// nothing and leaves its tombstones at the head, and the next batch
-    /// drains at once.
+    /// drains at once. A pending retry holds the queue until its nudge
+    /// has run, unless the head batch's binding escapes the wait (see
+    /// [`Agent::escapes_retry`]).
     async fn try_start(&mut self, id: &str) {
         loop {
             let (mut len, binding) = {
@@ -6541,7 +6540,13 @@ impl SessionTask {
                 if !agent.live() || agent.running.is_some() || agent.queue.is_empty() {
                     return;
                 }
-                agent.head_batch()
+                let (len, binding) = agent.head_batch();
+                if agent.retry.is_some()
+                    && !binding.as_ref().is_some_and(|b| agent.escapes_retry(b))
+                {
+                    return;
+                }
+                (len, binding)
             };
             if let Some(binding) = binding {
                 let before = self.agents.get(id).map_or(0, |a| a.queue.len());

@@ -3431,6 +3431,137 @@ async fn a_model_change_escapes_an_overload_wait_but_not_a_rate_limit_wait() {
 }
 
 #[tokio::test]
+async fn a_send_during_a_wait_queues_behind_the_nudge() {
+    // Waits pass at 50 ms per policy second: 3 s for the 60 s
+    // rate-limit step, 1.5 s for the 30 s capacity step.
+    for signal in [
+        rate_limit_line(None, "usage limit reached"),
+        overload_line(CAPACITY),
+    ] {
+        let config = ManagerConfig {
+            rate_limit_unit: Duration::from_millis(50),
+            ..ManagerConfig::default()
+        };
+        let rig = rig_with(
+            &[
+                lines(&[session_line("es-q"), signal.clone(), EXIT_FAILED.to_owned()]),
+                lines(&[final_line("nudged"), EXIT_OK.to_owned()]),
+                lines(&[final_line("answered"), EXIT_OK.to_owned()]),
+            ],
+            config,
+        );
+        let sid = rig
+            .manager
+            .create_session(create_spec("press on"))
+            .await
+            .unwrap();
+        wait_root_row(&rig.store, &sid, |r| r.retry.is_some()).await;
+
+        rig.manager
+            .send(&sid, None, "and this", None, None, None, true, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            rig.engine.specs().len(),
+            1,
+            "the send waits behind the retry: {signal}"
+        );
+        wait_state(&rig.store, &sid, SessionState::Completed).await;
+        let specs = rig.engine.specs();
+        assert_eq!(specs.len(), 3);
+        assert!(
+            specs[1].prompt.contains("Continue the task"),
+            "the nudge runs first: {}",
+            specs[1].prompt
+        );
+        assert_eq!(specs[2].prompt, "and this");
+    }
+}
+
+#[tokio::test]
+async fn a_model_binding_send_escapes_an_overload_wait_at_once() {
+    // The 30 s wait runs in real policy seconds; the bound send starts
+    // its turn on the new model without waiting it out.
+    let rig = rig(&[
+        overloaded_turn("es-esc"),
+        lines(&[final_line("on fake-2"), EXIT_OK.to_owned()]),
+    ]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("press on"))
+        .await
+        .unwrap();
+    wait_root_row(&rig.store, &sid, |r| r.retry.is_some()).await;
+
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "switch models",
+            Some("fake-2"),
+            None,
+            None,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[1].model, "fake-2");
+    assert_eq!(specs[1].prompt, "switch models");
+}
+
+#[tokio::test]
+async fn a_child_notice_during_a_wait_queues_behind_the_nudge() {
+    // Waits pass at 50 ms per policy second: the root's 30 s capacity
+    // step lasts 1.5 s, and the child finishes inside it.
+    let config = ManagerConfig {
+        rate_limit_unit: Duration::from_millis(50),
+        ..ManagerConfig::default()
+    };
+    let rig = rig_with(
+        &[
+            lines(&[
+                session_line("es-root"),
+                sleep_line(200),
+                overload_line(CAPACITY),
+                EXIT_FAILED.to_owned(),
+            ]),
+            lines(&[sleep_line(800), final_line("side done"), EXIT_OK.to_owned()]),
+            lines(&[final_line("nudged"), EXIT_OK.to_owned()]),
+            lines(&[final_line("handled"), EXIT_OK.to_owned()]),
+        ],
+        config,
+    );
+    let sid = rig
+        .manager
+        .create_session(create_spec("orchestrate"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("side work"))
+        .await
+        .unwrap();
+
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 4);
+    assert!(
+        specs[2].prompt.contains("Continue the task"),
+        "the nudge runs before the notice: {}",
+        specs[2].prompt
+    );
+    assert!(
+        specs[3].prompt.contains("Agent a2"),
+        "the notice runs after the nudge: {}",
+        specs[3].prompt
+    );
+}
+
+#[tokio::test]
 async fn a_turn_flagged_both_rate_limited_and_overloaded_takes_the_rate_limit_path() {
     let rig = rig(&[lines(&[
         session_line("es-both"),
