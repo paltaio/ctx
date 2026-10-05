@@ -20,6 +20,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
+use std::ops::RangeInclusive;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -782,11 +783,13 @@ fn without_account_fields(mut detail: Value) -> Value {
     detail
 }
 
-/// The env every codex exec gets: the profile as home and the loopback
-/// proxy bridge.
+/// The env every codex exec gets: the profile as home, the loopback
+/// proxy bridge, and UTC as the local zone, the one [`retry_reset`]
+/// reads the usage-limit copy's reset time in.
 fn codex_env() -> Vec<(String, String)> {
     let mut env = vec![("CODEX_HOME".to_owned(), "/ctx/profile/codex".to_owned())];
     env.extend(proxy_env());
+    env.push(("TZ".to_owned(), "UTC".to_owned()));
     env
 }
 
@@ -1916,6 +1919,18 @@ pub(crate) fn now_unix_secs() -> i64 {
     i64::try_from(since_epoch.as_secs()).unwrap_or(i64::MAX)
 }
 
+/// A proleptic Gregorian date to days since 1970-01-01 (Howard
+/// Hinnant's `days_from_civil`).
+pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
 /// The codex `--json` stream normalizer; one per turn.
 ///
 /// Items arrive as `item.started`/`item.completed` envelopes, with
@@ -1944,6 +1959,9 @@ pub struct CodexParser {
     /// The latest async-delivery message, the turn's final text when no
     /// other message completes.
     async_text: Option<String>,
+    /// A fixed clock in unix seconds for reading a usage-limit reset;
+    /// `None` reads the wall clock.
+    now: Option<i64>,
 }
 
 /// Which item envelope a line carried; `item.updated` reads as a
@@ -2047,6 +2065,19 @@ impl TurnParser for CodexParser {
 }
 
 impl CodexParser {
+    /// Flags the turn for the rate-limit policy, keeping the reset an
+    /// earlier signal carried, else taking the one `detail` states.
+    fn flag_rate_limit(&mut self, detail: String) {
+        let now = self.now.unwrap_or_else(now_unix_secs);
+        let reset_unix = self
+            .outcome
+            .rate_limit
+            .as_ref()
+            .and_then(|s| s.reset_unix)
+            .or_else(|| retry_reset(&detail, now));
+        self.outcome.rate_limit = Some(RateLimitSignal { reset_unix, detail });
+    }
+
     fn into_outcome(self) -> TurnOutcome {
         let mut outcome = self.outcome;
         if outcome.final_text.is_none() {
@@ -2068,7 +2099,7 @@ impl CodexParser {
             self.outcome.lost_session = true;
         }
         if is_rate_limit_text(&message) {
-            flag_rate_limit(&mut self.outcome, message.clone());
+            self.flag_rate_limit(message.clone());
         }
         if self.fatal_logged.as_deref() == Some(message.as_str()) {
             return Vec::new();
@@ -2850,16 +2881,17 @@ impl CodexAppServerParser {
         });
         if typed || copy {
             let detail = message.map_or_else(|| "usage limit exceeded".to_owned(), str::to_owned);
-            flag_rate_limit(&mut self.exec.outcome, detail);
+            self.exec.flag_rate_limit(detail);
         }
     }
 
     /// A rolling rate-limit snapshot: a routine usage update carries
     /// nothing the turn needs, but one reporting a reached limit is the
     /// authoritative rate-limit signal - it flags the turn for the
-    /// rate-limit policy and logs the limit.
+    /// rate-limit policy and logs the limit. Its reset wins over one read
+    /// from an error's copy; a snapshot without a reset keeps that one.
     fn on_rate_limits(&mut self, params: Option<&Map<String, Value>>) -> Vec<Event> {
-        let Some(signal) = params
+        let Some(mut signal) = params
             .and_then(|p| p.get("rateLimits"))
             .and_then(Value::as_object)
             .and_then(rate_limit_signal)
@@ -2867,6 +2899,14 @@ impl CodexAppServerParser {
             return Vec::new();
         };
         let message = signal.detail.clone();
+        if signal.reset_unix.is_none() {
+            signal.reset_unix = self
+                .exec
+                .outcome
+                .rate_limit
+                .as_ref()
+                .and_then(|s| s.reset_unix);
+        }
         self.exec.outcome.rate_limit = Some(signal);
         vec![Event::Log(Log {
             level: "warn".to_owned(),
@@ -3617,11 +3657,72 @@ fn is_usage_limit_text(error: &str) -> bool {
         || error.contains("exceeded retry limit, last status: 429")
 }
 
-/// Flags the turn for the rate-limit policy, keeping the reset instant
-/// an earlier snapshot signal carried.
-fn flag_rate_limit(outcome: &mut TurnOutcome, detail: String) {
-    let reset_unix = outcome.rate_limit.as_ref().and_then(|s| s.reset_unix);
-    outcome.rate_limit = Some(RateLimitSignal { reset_unix, detail });
+/// Month abbreviations as the usage-limit copy spells them, lowercased.
+const MONTHS: [&str; 12] = [
+    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+];
+
+/// The reset a usage-limit copy states after "try again at " (any
+/// case), up to a `.` or the end of the text, as unix seconds: `H:MM AM`
+/// on `now`'s UTC date, or `Mon D[st|nd|rd|th], YYYY H:MM AM`, read as
+/// UTC. Codex prints the time without its seconds, so the reset is the
+/// end of the stated minute. Any other shape, a date its month does not
+/// have, or a reset at or before `now` yields none.
+fn retry_reset(text: &str, now: i64) -> Option<i64> {
+    let text = text.to_ascii_lowercase();
+    let (_, after) = text.split_once("try again at ")?;
+    let stamp = after.split_once('.').map_or(after, |(stamp, _)| stamp);
+    let instant = match stamp.split(' ').collect::<Vec<_>>()[..] {
+        [clock, meridiem] => now.div_euclid(86_400) * 86_400 + clock_secs(clock, meridiem)?,
+        [month, day, year, clock, meridiem] => {
+            let month = (1..).zip(MONTHS).find(|(_, m)| *m == month)?.0;
+            let day = day.strip_suffix(',')?;
+            let day = ["st", "nd", "rd", "th"]
+                .into_iter()
+                .find_map(|ordinal| day.strip_suffix(ordinal))
+                .unwrap_or(day);
+            let day = digits(day, 1..=2)?;
+            let year = digits(year, 4..=4)?;
+            if !(1..=days_in_month(year, month)).contains(&day) {
+                return None;
+            }
+            days_from_civil(year, month, day) * 86_400 + clock_secs(clock, meridiem)?
+        }
+        _ => return None,
+    };
+    let reset = instant + 60;
+    (reset > now).then_some(reset)
+}
+
+/// Seconds into the day of a lowercased 12-hour `H:MM` and `am`/`pm`.
+fn clock_secs(clock: &str, meridiem: &str) -> Option<i64> {
+    let (hour, minute) = clock.split_once(':')?;
+    let hour = digits(hour, 1..=2).filter(|hour| (1..=12).contains(hour))?;
+    let minute = digits(minute, 2..=2).filter(|minute| *minute < 60)?;
+    let hour = match meridiem {
+        "am" => hour % 12,
+        "pm" => hour % 12 + 12,
+        _ => return None,
+    };
+    Some(hour * 3_600 + minute * 60)
+}
+
+/// An unsigned decimal of `len` ASCII digits.
+fn digits(text: &str, len: RangeInclusive<usize>) -> Option<i64> {
+    if !len.contains(&text.len()) || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// The days in a Gregorian month.
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
 }
 
 /// The rate-limit signal in a `rateLimits` snapshot, when it reports a
@@ -4026,5 +4127,268 @@ mod tests {
         ch.cancel.cancel();
         let end = flow.await.expect("the io loop should end cleanly");
         assert!(matches!(end, LoginIoOutcome { exit: None, .. }));
+    }
+
+    /// 2026-10-05T12:00:00Z, the fixed clock the reset tests read against.
+    const NOW: i64 = 1_791_201_600;
+
+    /// The Plus plan's copy with a reset on another day.
+    const DATED_COPY: &str = "You\u{2019}ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at Oct 7th, 2026 3:28 AM.";
+    /// 2026-10-07T03:29:00Z.
+    const DATED_RESET: i64 = 1_791_343_740;
+
+    /// The plan-less copy with a reset later on the same day.
+    const TIME_COPY: &str = "You\u{2019}ve hit your usage limit. Try again at 9:33 PM.";
+    /// 2026-10-05T21:34:00Z.
+    const TIME_RESET: i64 = 1_791_236_040;
+
+    #[test]
+    fn retry_reset_reads_both_copy_forms_as_utc_through_the_stated_minute() {
+        assert_eq!(retry_reset(DATED_COPY, NOW), Some(DATED_RESET));
+        assert_eq!(retry_reset(TIME_COPY, NOW), Some(TIME_RESET));
+        assert_eq!(
+            retry_reset("You've hit your usage limit. Try again at 9:33 PM", NOW),
+            Some(TIME_RESET),
+            "the stamp may run to the end of the text"
+        );
+        assert_eq!(
+            retry_reset(
+                "You\u{2019}ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at Aug 11th, 2026 3:28 AM.",
+                NOW
+            ),
+            None,
+            "a dated reset already past is none"
+        );
+    }
+
+    #[test]
+    fn retry_reset_takes_any_ordinal_or_none() {
+        // 2026-11-01T13:06:00Z.
+        let first: i64 = 1_793_538_360;
+        for (day, ordinal) in [
+            (1, "st"),
+            (2, "nd"),
+            (3, "rd"),
+            (4, "th"),
+            (5, ""),
+            // The ordinal is not checked against the day.
+            (6, "st"),
+        ] {
+            let text = format!(
+                "You\u{2019}ve hit your usage limit. Try again at Nov {day}{ordinal}, 2026 1:05 PM."
+            );
+            assert_eq!(
+                retry_reset(&text, NOW),
+                Some(first + (day - 1) * 86_400),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn retry_reset_reads_twelve_am_as_midnight_and_twelve_pm_as_noon() {
+        // 2026-12-01T00:01:00Z and 2026-12-01T12:31:00Z.
+        assert_eq!(
+            retry_reset("Try again at Dec 1st, 2026 12:00 AM.", NOW),
+            Some(1_796_083_260)
+        );
+        assert_eq!(
+            retry_reset("Try again at Dec 1st, 2026 12:30 PM.", NOW),
+            Some(1_796_128_260)
+        );
+    }
+
+    #[test]
+    fn retry_reset_rejects_a_day_its_month_does_not_have() {
+        for text in [
+            "Try again at Feb 30th, 2028 9:00 AM.",
+            "Try again at Feb 29th, 2027 9:00 AM.",
+            "Try again at Feb 29th, 2100 9:00 AM.",
+            "Try again at Apr 31st, 2027 9:00 AM.",
+            "Try again at Oct 0th, 2027 9:00 AM.",
+        ] {
+            assert_eq!(retry_reset(text, NOW), None, "{text}");
+        }
+        // 2028-02-29T09:01:00Z.
+        assert_eq!(
+            retry_reset("Try again at Feb 29th, 2028 9:00 AM.", NOW),
+            Some(1_835_427_660)
+        );
+    }
+
+    #[test]
+    fn retry_reset_ignores_case() {
+        assert_eq!(
+            retry_reset(
+                "YOU\u{2019}VE HIT YOUR USAGE LIMIT. TRY AGAIN AT OCT 7TH, 2026 3:28 am.",
+                NOW
+            ),
+            Some(DATED_RESET)
+        );
+    }
+
+    #[test]
+    fn a_time_only_reset_falls_today_and_never_tomorrow() {
+        assert_eq!(retry_reset("Try again at 9:00 AM.", NOW), None);
+        // 2026-10-06T00:00:00Z: the day's last minute ends at midnight.
+        assert_eq!(
+            retry_reset("Try again at 11:59 PM.", NOW),
+            Some(1_791_244_800)
+        );
+        // 2026-10-05T12:01:00Z: inside the stated minute the reset is
+        // its end, and at that end it has passed.
+        assert_eq!(
+            retry_reset("Try again at 12:00 PM.", NOW + 30),
+            Some(1_791_201_660)
+        );
+        assert_eq!(retry_reset("Try again at 12:00 PM.", NOW + 60), None);
+    }
+
+    #[test]
+    fn retry_reset_reads_nothing_from_other_text() {
+        for text in [
+            "You\u{2019}ve hit your usage limit. Try again later.",
+            "Try again at 9:33 PM UTC.",
+            "Try again at 13:00 PM.",
+            "Try again at 9:5 PM.",
+            "Try again at 9:60 PM.",
+            "Try again at Oct 7th 2026 3:28 AM.",
+            "Try again at Octo 7th, 2026 3:28 AM.",
+            "Try again at Oct 7th, 26 3:28 AM.",
+            "Try again at Oct 7th, 2026 3:28 XM.",
+        ] {
+            assert_eq!(retry_reset(text, NOW), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_exec_usage_limit_failure_carries_the_stated_reset() {
+        let mut parser = CodexParser {
+            now: Some(NOW),
+            ..CodexParser::default()
+        };
+        for line in [
+            json!({"type": "turn.started"}),
+            json!({"type": "error", "message": DATED_COPY}),
+            json!({"type": "turn.failed", "error": {"message": DATED_COPY}}),
+        ] {
+            parser.feed_line(&line.to_string());
+        }
+        let signal = Box::new(parser)
+            .finish()
+            .rate_limit
+            .expect("the usage-limit copy is the signal");
+        assert_eq!(signal.reset_unix, Some(DATED_RESET));
+        assert_eq!(signal.detail, DATED_COPY);
+    }
+
+    /// A watched app-server drive reading resets against [`NOW`].
+    fn app_server_parser() -> CodexAppServerParser {
+        let mut parser = CodexAppServerParser::new(&TurnSpec {
+            engine_session: None,
+            agent: "a1".to_owned(),
+            prompt: "do the thing".to_owned(),
+            model: "gpt-5.1-codex".to_owned(),
+            effort: None,
+            max_turns: None,
+            max_budget_usd: None,
+            tool_timeout_s: 600,
+            prologue: None,
+            system_prompt_extra: None,
+            tools: None,
+            settings: None,
+            kit: None,
+            watched: true,
+            carry: None,
+            usage_baseline: None,
+        });
+        parser.exec.now = Some(NOW);
+        parser
+    }
+
+    fn error_notification(message: &str, will_retry: bool) -> String {
+        json!({
+            "method": "error",
+            "params": {
+                "error": {"message": message, "codexErrorInfo": "usageLimitExceeded"},
+                "willRetry": will_retry,
+            },
+        })
+        .to_string()
+    }
+
+    fn failed_turn(message: &str) -> String {
+        json!({
+            "method": "turn/completed",
+            "params": {"turn": {"id": "tu-1", "status": "failed", "error": {"message": message}}},
+        })
+        .to_string()
+    }
+
+    /// A reached-limit snapshot, with or without a reset.
+    fn snapshot(reset: Option<i64>) -> String {
+        let mut primary = json!({"usedPercent": 100, "windowDurationMins": 300});
+        if let Some(reset) = reset {
+            primary["resetsAt"] = json!(reset);
+        }
+        json!({
+            "method": "account/rateLimits/updated",
+            "params": {"rateLimits": {
+                "limitId": "codex",
+                "primary": primary,
+                "rateLimitReachedType": "rate_limit_reached",
+            }},
+        })
+        .to_string()
+    }
+
+    fn reset_after(lines: &[String]) -> Option<i64> {
+        let mut parser = app_server_parser();
+        for line in lines {
+            parser.feed_line(line);
+        }
+        Box::new(parser)
+            .finish()
+            .rate_limit
+            .expect("the turn is flagged")
+            .reset_unix
+    }
+
+    #[test]
+    fn an_app_server_usage_limit_carries_the_stated_reset() {
+        assert_eq!(
+            reset_after(&[error_notification(TIME_COPY, true)]),
+            Some(TIME_RESET)
+        );
+        assert_eq!(reset_after(&[failed_turn(TIME_COPY)]), Some(TIME_RESET));
+    }
+
+    #[test]
+    fn a_typed_reset_wins_over_a_stated_one_in_either_order() {
+        let typed = 1_791_300_000;
+        assert_eq!(
+            reset_after(&[
+                error_notification(TIME_COPY, true),
+                snapshot(Some(typed)),
+                failed_turn(TIME_COPY),
+            ]),
+            Some(typed)
+        );
+        assert_eq!(
+            reset_after(&[snapshot(Some(typed)), failed_turn(TIME_COPY)]),
+            Some(typed)
+        );
+    }
+
+    #[test]
+    fn a_typed_signal_without_a_reset_keeps_the_stated_one() {
+        assert_eq!(
+            reset_after(&[error_notification(TIME_COPY, true), snapshot(None)]),
+            Some(TIME_RESET)
+        );
+        assert_eq!(
+            reset_after(&[snapshot(None), failed_turn(TIME_COPY)]),
+            Some(TIME_RESET)
+        );
     }
 }

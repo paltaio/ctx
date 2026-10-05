@@ -99,6 +99,7 @@ fn a_first_turn_builds_the_headless_exec() {
         ("HTTP_PROXY", "http://127.0.0.1:18080"),
         ("HTTPS_PROXY", "http://127.0.0.1:18080"),
         ("NO_PROXY", "127.0.0.1,localhost"),
+        ("TZ", "UTC"),
     ];
     assert_eq!(
         env,
@@ -114,7 +115,7 @@ fn the_adapter_declares_its_env_key_vocabulary() {
 
     let mut reserved = engine.reserved_env_keys();
     reserved.sort();
-    let mut expected = ["CODEX_HOME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"]
+    let mut expected = ["CODEX_HOME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "TZ"]
         .map(str::to_owned)
         .to_vec();
     expected.sort();
@@ -1134,8 +1135,7 @@ fn lost_thread_failures_raise_the_lost_session_signal() {
 #[test]
 fn usage_limit_failures_flag_the_turn_for_the_rate_limit_policy() {
     // The backend's usage-limit copy on a failed turn is the exec
-    // stream's only rate-limit surface; it carries no machine-readable
-    // reset.
+    // stream's only rate-limit surface.
     let (_, outcome) = parse_lines(&[
         r#"{"type":"turn.started"}"#,
         r#"{"type":"turn.failed","error":{"message":"You've hit your usage limit. Try again at 3:45 PM."}}"#,
@@ -1144,7 +1144,6 @@ fn usage_limit_failures_flag_the_turn_for_the_rate_limit_policy() {
     let signal = outcome
         .rate_limit
         .expect("the usage-limit copy is the signal");
-    assert_eq!(signal.reset_unix, None);
     assert!(signal.detail.contains("usage limit"));
 
     // Later engine versions spell the copy with a typographic apostrophe.
@@ -1221,8 +1220,7 @@ fn a_usage_limited_turn_flags_the_rate_limit_and_logs_its_copy_once() {
     let signal = outcome
         .rate_limit
         .expect("the usage-limit copy is the signal");
-    // The reset rides the prose only; the exec stream carries no
-    // machine-readable instant to lift it from.
+    // The stated reset has passed, so the signal carries none.
     assert_eq!(signal.reset_unix, None);
     assert!(
         signal
@@ -1250,7 +1248,6 @@ fn a_usage_limited_turn_with_the_typographic_apostrophe_flags_the_rate_limit() {
     let signal = outcome
         .rate_limit
         .expect("the usage-limit copy is the signal");
-    assert_eq!(signal.reset_unix, None);
     assert!(signal.detail.contains("try again at 9:33 PM"));
 }
 

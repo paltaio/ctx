@@ -54,7 +54,9 @@ use ctx_wire::wire::{
     TaskUsage, ToolFinished, ToolStarted, error_chain,
 };
 
-use crate::codex::{drain_lines, frame, now_unix_secs, strip_ansi, verification_url};
+use crate::codex::{
+    days_from_civil, drain_lines, frame, now_unix_secs, strip_ansi, verification_url,
+};
 
 pub const ENGINE_ID: &str = "grok";
 
@@ -943,18 +945,6 @@ fn rfc3339_secs(value: &str) -> Option<i64> {
         return None;
     }
     Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
-}
-
-/// A proleptic Gregorian date to days since 1970-01-01 (Howard
-/// Hinnant's `days_from_civil`).
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let yoe = year - era * 400;
-    let mp = if month > 2 { month - 3 } else { month + 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
 }
 
 /// The streamed delta runs of one turn: `text`/`thought` chunks on the
