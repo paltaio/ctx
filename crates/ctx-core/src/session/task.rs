@@ -34,6 +34,7 @@ use ctx_engine::{
     RateLimitSignal, SessionFile, SteerAdvert, SteerClass, TurnCarry, TurnEnd, TurnOutcome,
     TurnParser, TurnSpec, now_unix_ms, rfc3339_utc,
 };
+use ctx_image::{GUARD_DIR, SANDBOX_PATH};
 use ctx_sandbox::{ExecStream, hostwrite};
 use ctx_wire::carry::{self, CarryFraming, CarryOutput, CarryRange};
 use ctx_wire::consume::{self, Consumer};
@@ -43,11 +44,11 @@ use ctx_wire::wire::{
     AgentCarry, AgentCompacted, AgentDefinition, AgentEngine, AgentFinished, AgentInput,
     AgentModel, AgentSource, AgentStarted, AgentStatus, AgentSteered, ApprovalRequested, Caps,
     CarryDelivery, CarryElision, ContextBudget, ContextBudgetPolicy, ContextStep, ContextUsage,
-    Delivery, EgressSpec, EngineAttempt, Event, EventFrame, KitSurface, LockConflict, Log, Notify,
-    Policies, QuestionAsked, QuestionExpired, RateLimitAction, RateLimitPolicy, RateLimited,
-    RateLimitedAction, SessionBroken, SessionCreate, SessionKit, SessionProfile, SessionResult,
-    SessionState, SessionStateChange, SessionSteerOk, TaskUpdate, ToolCallback, ToolFinished,
-    ToolSpec, ToolStarted, TurnInterrupted, TurnStarted, Usage,
+    Delivery, DenialKind, EgressSpec, EngineAttempt, Event, EventFrame, KitSurface, LockConflict,
+    Log, Notify, Policies, QuestionAsked, QuestionExpired, RateLimitAction, RateLimitPolicy,
+    RateLimited, RateLimitedAction, SessionBroken, SessionCreate, SessionKit, SessionProfile,
+    SessionResult, SessionState, SessionStateChange, SessionSteerOk, TaskUpdate, ToolCallback,
+    ToolDenied, ToolFinished, ToolSpec, ToolStarted, TurnInterrupted, TurnStarted, Usage,
 };
 
 /// The root agent's id; agents are numbered in spawn order.
@@ -236,6 +237,12 @@ pub(super) enum Cmd {
         level: String,
         message: String,
         id: Option<String>,
+        reply: Reply<()>,
+    },
+    GuardRefused {
+        agent: String,
+        command: String,
+        reason: String,
         reply: Reply<()>,
     },
     ListAgents {
@@ -807,6 +814,13 @@ fn merge_embedder_env(env: &mut Vec<(String, String)>, layers: [&BTreeMap<String
     }
     merged.extend(env.drain(..));
     *env = merged.into_iter().collect();
+}
+
+fn prepend_guard_dir(env: &mut Vec<(String, String)>) {
+    match env.iter_mut().find(|(key, _)| key == "PATH") {
+        Some((_, path)) => *path = format!("{GUARD_DIR}:{path}"),
+        None => env.push(("PATH".to_owned(), format!("{GUARD_DIR}:{SANDBOX_PATH}"))),
+    }
 }
 
 /// The agent's effective turn cap: the tighter of its definition's
@@ -2651,6 +2665,15 @@ impl SessionTask {
                 let result = self.handle_notify(agent, level, message, id).await;
                 let _ = reply.send(result);
             }
+            Cmd::GuardRefused {
+                agent,
+                command,
+                reason,
+                reply,
+            } => {
+                let result = self.handle_guard_refused(agent, command, reason).await;
+                let _ = reply.send(result);
+            }
             Cmd::ListAgents { reply } => {
                 let _ = reply.send(Ok(self.list_agents()));
             }
@@ -2790,6 +2813,7 @@ impl SessionTask {
             | Cmd::HelperToolStarted { reply, .. }
             | Cmd::HelperToolFinished { reply, .. }
             | Cmd::Notify { reply, .. }
+            | Cmd::GuardRefused { reply, .. }
             | Cmd::RequestApproval { reply, .. }
             | Cmd::ToolCallback { reply, .. }
             | Cmd::Stop { reply, .. }
@@ -4623,6 +4647,34 @@ impl SessionTask {
             level,
             message,
             id,
+        }))
+        .await;
+        Ok(())
+    }
+
+    async fn handle_guard_refused(
+        &mut self,
+        agent: String,
+        command: String,
+        reason: String,
+    ) -> Result<(), SessionError> {
+        self.guard_killed()?;
+        let Some(entry) = self.agents.get(&agent) else {
+            return Err(SessionError::AgentNotFound { agent });
+        };
+        if !entry.live() {
+            return Err(SessionError::AgentFinished { agent });
+        }
+        if !self.manager.guarded_engines.contains(&entry.engine_name) {
+            return Err(SessionError::NotGuarded { agent });
+        }
+        self.emit(Event::ToolDenied(ToolDenied {
+            agent_id: agent,
+            call_id: None,
+            tool: None,
+            command: Some(command),
+            reason,
+            kind: DenialKind::Guard,
         }))
         .await;
         Ok(())
@@ -7146,6 +7198,7 @@ impl SessionTask {
         let files = agent.engine.turn_files(&spec);
         let token = agent.token.clone();
         let engine_name = agent.engine_name.clone();
+        let guarded = self.manager.guarded_engines.contains(&engine_name);
         if let ExecSpec::Sandbox { env, .. } = &mut exec {
             env.push((AGENT_TOKEN_ENV.to_owned(), token));
             merge_embedder_env(
@@ -7156,6 +7209,9 @@ impl SessionTask {
                     &self.meta.config.env,
                 ],
             );
+            if guarded {
+                prepend_guard_dir(env);
+            }
         }
         Some((exec, parser, turn_steer, files))
     }

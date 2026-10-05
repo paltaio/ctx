@@ -2,9 +2,10 @@
 //! default: the adapter's own turn commands run real opencode turns in
 //! a sandbox on an env-kind profile, the parser normalizes the streams,
 //! a second turn resumes the harvested engine session, a turn on a
-//! reasoning-capable model streams reasoning, and a mid-turn kill
-//! leaves the stream unclassified for the truncation machinery without
-//! wedging the session.
+//! reasoning-capable model streams reasoning, a mid-turn kill leaves
+//! the stream unclassified for the truncation machinery without
+//! wedging the session, and the command guard refuses a protected `rm`
+//! from the engine's own shell tool.
 //!
 //! Run explicitly (needs `OPENROUTER_API_KEY` in the test process env
 //! and the sandbox image build context):
@@ -35,6 +36,8 @@ use ctx::wire::Event;
 mod common_credentials;
 #[path = "common/exec.rs"]
 mod common_exec;
+#[path = "common/guard.rs"]
+mod common_guard;
 #[path = "common/image.rs"]
 mod common_image;
 #[path = "common/live.rs"]
@@ -360,4 +363,10 @@ async fn a_kill_mid_turn_leaves_truncation_and_the_session_resumes() {
     })
     .await;
     assert_no_leftover(&sid).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon and an OPENROUTER_API_KEY"]
+async fn the_guard_refuses_a_protected_rm_live() {
+    common_guard::assert_guard_refuses_live(&LiveEngine::opencode(), None).await;
 }

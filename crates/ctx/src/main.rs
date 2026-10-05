@@ -7,10 +7,11 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use ctx::Ctx;
-use ctx::config::Config;
+use ctx::config::{Config, DangerousCommands};
 use ctx::image::cache::{BinaryCache, fetch_targets, resolved_pins};
 use ctx::image::{
-    BuildRequest, DEFAULT_CONTEXT, DEFAULT_SHIM, DEFAULT_TAG, EXPECTED_VERSION, ImageBuilder,
+    BuildRequest, DEFAULT_CONTEXT, DEFAULT_SHIM, DEFAULT_TAG, EXPECTED_VERSION,
+    GUARD_SINCE_VERSION, ImageBuilder,
 };
 use ctx::server::{Server, WsConfig};
 use ctx::session::{IdleReaper, ReaperConfig};
@@ -727,6 +728,7 @@ async fn run(invocation: Invocation) -> Result<u8, Box<dyn std::error::Error>> {
         } => serve(socket, state_dir, config, reattach_all, ws, ws_external).await?,
         Cmd::Stdio { state_dir, config } => {
             let config = load_config(state_dir, config)?;
+            warn_on_guardless_image(&config).await;
             let ctx = Ctx::builder().config(config).build().await?;
             // The same recovery pass serve runs: stored sessions get
             // marked orphaned and their containers bound, so adoption
@@ -832,6 +834,7 @@ async fn serve(
             trust_forwarded: config.remote.trust_forwarded,
         });
     let max_sessions = config.remote.max_sessions;
+    warn_on_guardless_image(&config).await;
     let ctx = Ctx::builder().config(config).build().await?;
     let server = Server::with_core(&ctx).with_max_sessions(max_sessions);
     let manager = ctx.manager();
@@ -877,6 +880,38 @@ async fn serve(
     }
     reaper.stop().await;
     Ok(())
+}
+
+/// Warns at daemon start when an engine runs under the command guard but
+/// the configured sandbox image predates the guard `rm`. An unreachable
+/// Docker endpoint or image lookup failure warns nothing.
+async fn warn_on_guardless_image(config: &Config) {
+    if !config
+        .engines
+        .values()
+        .any(|engine| engine.dangerous_commands == DangerousCommands::Guard)
+    {
+        return;
+    }
+    let builder = if config.sandbox.docker_host.is_empty() {
+        ImageBuilder::connect()
+    } else {
+        ImageBuilder::connect_host(&config.sandbox.docker_host)
+    };
+    let Ok(builder) = builder else {
+        return;
+    };
+    let Ok(status) = builder.status(&config.sandbox.image).await else {
+        return;
+    };
+    if status.lacks_guard() {
+        tracing::warn!(
+            image = %config.sandbox.image,
+            label = status.label.as_deref().unwrap_or("none"),
+            "a sandbox on an image older than label {GUARD_SINCE_VERSION} has no guard; \
+             rebuild the image"
+        );
+    }
 }
 
 /// Prints the environment image's state and each engine pin's cache

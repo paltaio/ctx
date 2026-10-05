@@ -3,8 +3,9 @@
 //! sandbox, the parser normalizes the streams, and a second turn resumes
 //! the harvested engine session. Session-level tests resume a
 //! conversation whose transcript is gone and check the core starts a
-//! fresh one, run a turn under a configured output style, and check a
-//! dangerous `rm` is denied and reported.
+//! fresh one, run a turn under a configured output style, check a
+//! dangerous `rm` is denied and reported, and check the command guard
+//! refuses a protected `rm` from the engine's own shell tool.
 //!
 //! Run explicitly (needs claude auth and the sandbox image build
 //! context):
@@ -48,6 +49,8 @@ mod common_credentials;
 mod common_events;
 #[path = "common/exec.rs"]
 mod common_exec;
+#[path = "common/guard.rs"]
+mod common_guard;
 #[path = "common/image.rs"]
 mod common_image;
 #[path = "common/live.rs"]
@@ -601,4 +604,10 @@ async fn a_dangerous_rm_is_denied_and_reported_live() {
         std::panic::resume_unwind(panic);
     }
     killed.expect("the session sandbox should be destroyed");
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon and claude credentials"]
+async fn the_guard_refuses_a_protected_rm_live() {
+    common_guard::assert_guard_refuses_live(&LiveEngine::claude(), None).await;
 }

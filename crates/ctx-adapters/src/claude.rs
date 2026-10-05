@@ -1032,6 +1032,10 @@ impl Engine for ClaudeEngine {
         crate::plant::plant_prefix(prefix, dst_state_dir)
     }
 
+    fn guard_verified(&self) -> bool {
+        true
+    }
+
     fn reserved_env_keys(&self) -> Vec<String> {
         let mut keys: Vec<String> = claude_env().into_iter().map(|(key, _)| key).collect();
         keys.extend(BASH_TIMEOUT_ENV_KEYS.map(str::to_owned));

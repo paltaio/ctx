@@ -137,6 +137,8 @@ pub enum SessionError {
     ReservedEnvKey { key: String },
     #[error("root agent only")]
     RootOnly,
+    #[error("agent {agent} does not run under the command guard")]
+    NotGuarded { agent: String },
     #[error("already submitted")]
     ResultSubmitted,
     #[error("result rejected: {detail}")]
@@ -176,7 +178,8 @@ impl SessionError {
             | Self::TotalSpawnsExceeded { .. }
             | Self::NotDescendant { .. }
             | Self::NotAncestor { .. }
-            | Self::RootOnly => ErrorCode::Denied,
+            | Self::RootOnly
+            | Self::NotGuarded { .. } => ErrorCode::Denied,
             Self::Killed { .. }
             | Self::RootFinished { .. }
             | Self::AgentFinished { .. }
@@ -247,6 +250,11 @@ pub struct ManagerConfig {
     /// live; the switch carry resolves the target engine's profile
     /// against it for the usable-window query.
     pub state_dir: PathBuf,
+    /// The engines running under the experimental command guard
+    /// (`dangerous_commands = "guard"`): their turn execs get the guard
+    /// directory first on `PATH`, and only their agents may report a
+    /// guard refusal.
+    pub guarded_engines: BTreeSet<String>,
 }
 
 impl Default for ManagerConfig {
@@ -262,6 +270,7 @@ impl Default for ManagerConfig {
             pins: ctx_image::cache::resolved_pins(&BTreeMap::new()),
             helpers_mounted: false,
             state_dir: PathBuf::new(),
+            guarded_engines: BTreeSet::new(),
         }
     }
 }
@@ -2272,6 +2281,29 @@ impl SessionManager {
             level: level.to_owned(),
             message: message.to_owned(),
             id: id.map(str::to_owned),
+            reply,
+        })
+        .await
+    }
+
+    /// Records a command-guard refusal inside one of the agent's shell
+    /// calls as `tool.denied` of kind `guard`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing session or agent, a finished
+    /// agent, and an agent whose engine does not run under the guard.
+    pub async fn report_guard(
+        &self,
+        sid: &str,
+        agent: &str,
+        command: &str,
+        reason: &str,
+    ) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::GuardRefused {
+            agent: agent.to_owned(),
+            command: command.to_owned(),
+            reason: reason.to_owned(),
             reply,
         })
         .await

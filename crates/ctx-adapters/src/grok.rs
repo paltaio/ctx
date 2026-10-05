@@ -417,6 +417,10 @@ impl Engine for GrokEngine {
         true
     }
 
+    fn guard_verified(&self) -> bool {
+        false
+    }
+
     fn reserved_env_keys(&self) -> Vec<String> {
         grok_env()
             .into_iter()

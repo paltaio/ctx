@@ -33,6 +33,8 @@ use ctx::wire::Event;
 mod common_credentials;
 #[path = "common/exec.rs"]
 mod common_exec;
+#[path = "common/guard.rs"]
+mod common_guard;
 #[path = "common/image.rs"]
 mod common_image;
 #[path = "common/live.rs"]
@@ -379,4 +381,11 @@ async fn models_answer_the_live_catalog_query() {
     );
     let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
     eprintln!("models ok: {ids:?}");
+}
+
+#[tokio::test]
+#[ignore = "fails at build until the codex adapter declares the guard verified: codex runs \
+            commands through `bash -lc`, which sources /etc/profile, which resets PATH"]
+async fn the_guard_refuses_a_protected_rm_live() {
+    common_guard::assert_guard_refuses_live(&LiveEngine::codex(), Some("low")).await;
 }

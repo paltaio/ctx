@@ -190,6 +190,14 @@ pub trait Engine: Send + Sync {
         false
     }
 
+    /// Whether the experimental command guard is verified on this
+    /// engine: its shell tool, as the engine spawns it, resolves `rm`
+    /// through the exec `PATH` to the guard. `dangerous_commands =
+    /// "guard"` is accepted only for a declaring engine.
+    fn guard_verified(&self) -> bool {
+        false
+    }
+
     /// The env keys the adapter's own env construction sets on every
     /// exec, unioned with [`CORE_RESERVED_ENV_KEYS`] into the engine's
     /// contribution to the reserved set ([`reserved_env_union`]).

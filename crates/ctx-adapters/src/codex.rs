@@ -587,6 +587,10 @@ impl Engine for CodexEngine {
         crate::plant::plant_prefix(prefix, dst_state_dir)
     }
 
+    fn guard_verified(&self) -> bool {
+        false
+    }
+
     fn reserved_env_keys(&self) -> Vec<String> {
         codex_env().into_iter().map(|(key, _)| key).collect()
     }

@@ -42,6 +42,8 @@ mod common_credentials;
 mod common_exec;
 #[path = "common/grok.rs"]
 mod common_grok;
+#[path = "common/guard.rs"]
+mod common_guard;
 #[path = "common/image.rs"]
 mod common_image;
 #[path = "common/live.rs"]
@@ -335,4 +337,11 @@ async fn env_kind_turns_settle_cost_on_the_api_key_alone() {
     })
     .await;
     assert_no_leftover(&sid).await;
+}
+
+#[tokio::test]
+#[ignore = "fails at build until the grok adapter declares the guard verified: the replayed \
+            shell snapshot puts the guard dir after /usr/bin on PATH"]
+async fn the_guard_refuses_a_protected_rm_live() {
+    common_guard::assert_guard_refuses_live(&LiveEngine::grok_env(), Some("low")).await;
 }

@@ -133,6 +133,8 @@ pub struct FakeEngine {
     login_code: Option<String>,
     /// What the account identity read reports; empty by default.
     account: AccountInfo,
+    /// Whether the engine declares the command guard verified.
+    guard_verified: bool,
 }
 
 impl FakeEngine {
@@ -142,7 +144,16 @@ impl FakeEngine {
             script: script.into(),
             login_code: None,
             account: AccountInfo::default(),
+            guard_verified: false,
         }
+    }
+
+    /// Declares the command guard verified, so `dangerous_commands =
+    /// "guard"` is accepted for the engine.
+    #[must_use]
+    pub fn with_guard_verified(mut self) -> Self {
+        self.guard_verified = true;
+        self
     }
 
     /// Arms the scripted login flow: it succeeds only on this exact
@@ -193,6 +204,10 @@ impl Engine for FakeEngine {
 
     fn reserved_env_keys(&self) -> Vec<String> {
         vec![SCRIPT_ENV.to_owned()]
+    }
+
+    fn guard_verified(&self) -> bool {
+        self.guard_verified
     }
 
     fn reports_cost(&self) -> bool {

@@ -11,7 +11,7 @@
 //! verbatim otherwise.
 
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use serde_json::{Value, json};
@@ -40,20 +40,13 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let token = std::env::var(crate::helper::AGENT_TOKEN_ENV)
-        .ok()
-        .filter(|token| !token.is_empty());
-    let Some(token) = token else {
+    let Some((token, socket)) = crate::helper::harness_target() else {
         eprintln!(
             "ctx: {} is not set; helper calls need the agent token",
             crate::helper::AGENT_TOKEN_ENV
         );
         return ExitCode::FAILURE;
     };
-    let socket = std::env::var(crate::helper::HARNESS_SOCK_ENV).map_or_else(
-        |_| PathBuf::from(crate::helper::DEFAULT_HARNESS_SOCK),
-        PathBuf::from,
-    );
     drive(&socket, &token, &call)
 }
 

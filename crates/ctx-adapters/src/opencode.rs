@@ -399,6 +399,10 @@ impl Engine for OpencodeEngine {
         true
     }
 
+    fn guard_verified(&self) -> bool {
+        true
+    }
+
     fn reserved_env_keys(&self) -> Vec<String> {
         // The model, prologue, and settings arguments shape only
         // values; the key set is fixed.

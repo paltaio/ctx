@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ctx::config::{Config, DangerousCommands, EngineSettingsConfig};
+use ctx::config::{Config, DangerousCommands, EngineConfig, EngineSettingsConfig};
 use ctx::engine::fake::FakeEngine;
 use ctx::engine::{ExecSpec, now_unix_ms};
 use ctx::harness::AnswerError;
@@ -18,7 +18,7 @@ use ctx::image::cache::FetchError;
 use ctx::sandbox::{SandboxDriver, SandboxId, SandboxInfo};
 use ctx::session::SessionError;
 use ctx::store::{FsStore, SessionMeta, Store};
-use ctx::wire::{ErrorCode, Event, Log, SessionState, ToolSpec};
+use ctx::wire::{DenialKind, ErrorCode, Event, Log, SessionState, ToolSpec};
 use ctx::{Ctx, CtxError, EventStream, SessionSpec};
 use serde_json::{Value, json};
 
@@ -1163,26 +1163,53 @@ async fn a_grok_session_without_any_model_fails_as_no_model() {
     );
 }
 
+/// A config whose only engine entry sets `engine` to `mode`.
+fn mode_config(dir: &Path, engine: &str, mode: DangerousCommands) -> Config {
+    let mut config = config(dir);
+    config.engines.insert(
+        engine.to_owned(),
+        EngineConfig {
+            dangerous_commands: mode,
+            ..EngineConfig::default()
+        },
+    );
+    config
+}
+
 #[tokio::test]
-async fn a_dangerous_commands_mode_other_than_engine_fails_the_build() {
+async fn guard_is_accepted_only_for_an_engine_declaring_it_verified() {
     let dir = tempfile::tempdir().unwrap();
     let driver = Arc::new(FakeDriver::new());
-    for (engine, mode) in [
-        ("claude", DangerousCommands::Ask),
-        ("grok", DangerousCommands::Guard),
-    ] {
-        let mut config = config(dir.path());
-        config.engines.insert(
-            engine.to_owned(),
-            ctx::config::EngineConfig {
-                dangerous_commands: mode,
-                ..ctx::config::EngineConfig::default()
-            },
-        );
-        let err = Ctx::builder()
+    let build = |config: Config, engine: FakeEngine| {
+        Ctx::builder()
             .config(config)
+            .engine(Arc::new(engine))
             .driver(Arc::clone(&driver) as Arc<dyn SandboxDriver>)
             .build()
+    };
+    for (engine, mode, fake) in [
+        (
+            "fake",
+            DangerousCommands::Guard,
+            FakeEngine::new(SLOW_SCRIPT),
+        ),
+        (
+            "fake",
+            DangerousCommands::Ask,
+            FakeEngine::new(SLOW_SCRIPT).with_guard_verified(),
+        ),
+        (
+            "absent",
+            DangerousCommands::Guard,
+            FakeEngine::new(SLOW_SCRIPT).with_guard_verified(),
+        ),
+        (
+            "claude",
+            DangerousCommands::Ask,
+            FakeEngine::new(SLOW_SCRIPT),
+        ),
+    ] {
+        let err = build(mode_config(dir.path(), engine, mode), fake)
             .await
             .err()
             .unwrap();
@@ -1195,6 +1222,92 @@ async fn a_dangerous_commands_mode_other_than_engine_fails_the_build() {
             "{engine} {mode:?}: {err}"
         );
     }
+    build(
+        mode_config(dir.path(), "fake", DangerousCommands::Guard),
+        FakeEngine::new(SLOW_SCRIPT).with_guard_verified(),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_guarded_engine_surfaces_guard_refusals() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    let ctx = Ctx::builder()
+        .config(mode_config(dir.path(), "fake", DangerousCommands::Guard))
+        .engine(Arc::new(FakeEngine::new(SLOW_SCRIPT).with_guard_verified()))
+        .driver(Arc::clone(&driver) as Arc<dyn SandboxDriver>)
+        .build()
+        .await
+        .unwrap();
+    let sess = ctx.create_session(spec("guarded")).await.unwrap();
+    let mut events = sess.events();
+
+    let token = root_token(&ctx, sess.id()).await;
+    let response = call(
+        harness_socket(&ctx, sess.id()),
+        request(
+            "guard",
+            &token,
+            json!({
+                "command": "rm -rf /workspace",
+                "reason": "refused rm of /workspace: a top-level directory",
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(response["ok"], json!(true), "got {response}");
+    let denied = wait_event(&mut events, |e| match e {
+        Event::ToolDenied(d) => Some(d),
+        _ => None,
+    })
+    .await;
+    assert_eq!(denied.agent_id, "a1");
+    assert_eq!(denied.kind, DenialKind::Guard);
+    assert_eq!(denied.call_id, None);
+    assert_eq!(denied.tool, None);
+    assert_eq!(denied.command.as_deref(), Some("rm -rf /workspace"));
+    assert_eq!(
+        denied.reason,
+        "refused rm of /workspace: a top-level directory"
+    );
+}
+
+#[tokio::test]
+async fn the_default_mode_refuses_guard_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    let ctx = Ctx::builder()
+        .config(config(dir.path()))
+        .engine(Arc::new(FakeEngine::new(SLOW_SCRIPT).with_guard_verified()))
+        .driver(Arc::clone(&driver) as Arc<dyn SandboxDriver>)
+        .build()
+        .await
+        .unwrap();
+    let sess = ctx.create_session(spec("unguarded")).await.unwrap();
+
+    let token = root_token(&ctx, sess.id()).await;
+    let response = call(
+        harness_socket(&ctx, sess.id()),
+        request(
+            "guard",
+            &token,
+            json!({"command": "rm -rf /", "reason": "refused rm of /: the root directory"}),
+        ),
+    )
+    .await;
+    assert_eq!(response["ok"], json!(false), "got {response}");
+    assert_eq!(response["error"]["code"], json!("denied"));
+    assert_eq!(
+        response["error"]["message"],
+        json!("agent a1 does not run under the command guard")
+    );
+    let frames = ctx.store().events_after(sess.id(), 0).unwrap();
+    assert!(
+        frames.iter().all(|f| f.r#type != "tool.denied"),
+        "no tool.denied is emitted"
+    );
 }
 
 #[tokio::test]

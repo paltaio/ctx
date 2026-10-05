@@ -818,6 +818,7 @@ impl HarnessServer {
             "tool" => self.op_tool(sid, &agent, request.args).await,
             "result" => self.op_result(sid, &agent, request.args).await,
             "fetch" => self.op_fetch(sid, &agent, request.args).await,
+            "guard" => self.op_guard(sid, &agent, request.args).await,
             other => Response::err(ErrorCode::Unsupported, format!("unknown op {other}")),
         }
     }
@@ -994,6 +995,25 @@ impl HarnessServer {
         match self
             .manager
             .notify(sid, agent, &args.level, &args.message, args.id.as_deref())
+            .await
+        {
+            Ok(()) => Response::ok_empty(),
+            Err(e) => session_err(&e),
+        }
+    }
+
+    /// Records a command-guard refusal: the shim's guard `rm` reports
+    /// each refused invocation here, and the session surfaces it as
+    /// `tool.denied` of kind `guard`. Accepted only from an agent whose
+    /// engine runs under the guard.
+    async fn op_guard(&self, sid: &str, agent: &str, args: Value) -> Response {
+        let args: GuardArgs = match parse(args) {
+            Ok(args) => args,
+            Err(response) => return response,
+        };
+        match self
+            .manager
+            .report_guard(sid, agent, &args.command, &args.reason)
             .await
         {
             Ok(()) => Response::ok_empty(),
@@ -2451,6 +2471,12 @@ struct NotifyArgs {
 
 fn default_level() -> String {
     "info".to_owned()
+}
+
+#[derive(Debug, Deserialize)]
+struct GuardArgs {
+    command: String,
+    reason: String,
 }
 
 #[derive(Debug, Deserialize)]

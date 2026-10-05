@@ -28,10 +28,21 @@ pub const VERSION_LABEL: &str = "ctx.image.version";
 
 /// The environment version this binary expects; a present image whose
 /// label differs is stale and should be rebuilt.
-pub const EXPECTED_VERSION: &str = "6";
+pub const EXPECTED_VERSION: &str = "7";
 
 /// The name the injected shim binary gets inside the build context.
 pub const SHIM_ENTRY: &str = "ctx-shim";
+
+/// The image's `PATH`, which an exec inherits unless its env sets one.
+pub const SANDBOX_PATH: &str =
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/ctx/bin";
+
+/// The image directory holding the command-guard `rm`, a symlink to the
+/// shim; a guarded exec puts it first on `PATH`.
+pub const GUARD_DIR: &str = "/usr/local/lib/ctx/guard";
+
+/// The first image label whose image ships the command-guard `rm`.
+pub const GUARD_SINCE_VERSION: u32 = 7;
 
 /// The engine-binary cache directory inside a state-dir build context,
 /// excluded from context assembly.
@@ -89,6 +100,19 @@ pub struct StatusReport {
     pub label: Option<String>,
     /// Present but labeled something other than [`EXPECTED_VERSION`].
     pub stale: bool,
+}
+
+impl StatusReport {
+    /// Whether the image is present but unlabeled or labeled older than
+    /// [`GUARD_SINCE_VERSION`]: its sandboxes have no command-guard `rm`.
+    pub fn lacks_guard(&self) -> bool {
+        let guarded = self
+            .label
+            .as_deref()
+            .and_then(|label| label.parse::<u32>().ok())
+            .is_some_and(|version| version >= GUARD_SINCE_VERSION);
+        self.present && !guarded
+    }
 }
 
 /// Builds and inspects the sandbox image through the Docker Engine API.
@@ -281,7 +305,10 @@ mod tests {
     use std::io::Read;
     use std::time::Duration;
 
-    use super::{EXPECTED_VERSION, ImageError, VERSION_LABEL, build_context, drain_build_stream};
+    use super::{
+        EXPECTED_VERSION, GUARD_DIR, ImageError, SANDBOX_PATH, StatusReport, VERSION_LABEL,
+        build_context, drain_build_stream,
+    };
 
     fn info_line(stream: &str) -> bollard::models::BuildInfo {
         bollard::models::BuildInfo {
@@ -316,6 +343,40 @@ mod tests {
             .map(str::trim)
             .unwrap();
         assert_eq!(label, EXPECTED_VERSION);
+    }
+
+    #[test]
+    fn the_sandbox_path_matches_the_dockerfile_env() {
+        let dockerfile = include_str!("../../../image/Dockerfile");
+        let path = dockerfile
+            .lines()
+            .find_map(|line| line.strip_prefix("ENV PATH="))
+            .map(str::trim)
+            .unwrap();
+        assert_eq!(path, SANDBOX_PATH);
+    }
+
+    #[test]
+    fn an_image_older_than_the_guard_label_lacks_the_guard() {
+        let status = |present: bool, label: Option<&str>| StatusReport {
+            present,
+            id: None,
+            label: label.map(str::to_owned),
+            stale: false,
+        };
+        assert!(status(true, Some("6")).lacks_guard());
+        assert!(status(true, None).lacks_guard());
+        assert!(status(true, Some("dev")).lacks_guard());
+        assert!(!status(true, Some("7")).lacks_guard());
+        assert!(!status(true, Some("8")).lacks_guard());
+        assert!(!status(false, None).lacks_guard());
+    }
+
+    #[test]
+    fn the_dockerfile_links_the_guard_rm_to_the_shim() {
+        let dockerfile = include_str!("../../../image/Dockerfile");
+        let link = format!("ln -s /usr/local/bin/ctx-shim {GUARD_DIR}/rm");
+        assert!(dockerfile.contains(&link), "missing `{link}`");
     }
 
     #[test]

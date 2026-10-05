@@ -24,6 +24,17 @@ pub(crate) const HARNESS_SOCK_ENV: &str = "CTX_HARNESS_SOCK";
 /// Where the harness socket is mounted in the sandbox.
 pub(crate) const DEFAULT_HARNESS_SOCK: &str = "/ctx/sock/harness.sock";
 
+/// The caller's agent token and the harness socket path, from the exec
+/// env; `None` when the token is unset or empty.
+pub(crate) fn harness_target() -> Option<(String, PathBuf)> {
+    let token = std::env::var(AGENT_TOKEN_ENV)
+        .ok()
+        .filter(|token| !token.is_empty())?;
+    let socket = std::env::var_os(HARNESS_SOCK_ENV)
+        .map_or_else(|| PathBuf::from(DEFAULT_HARNESS_SOCK), PathBuf::from);
+    Some((token, socket))
+}
+
 pub(crate) const USAGE: &str = "\
 usage: ctx ask <prompt> [--option TEXT]... [--multi] [--allow-other] [--block S]
        ctx form [--file PATH] [--block S]
@@ -61,15 +72,10 @@ pub(crate) fn run(op: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let token = std::env::var(AGENT_TOKEN_ENV)
-        .ok()
-        .filter(|token| !token.is_empty());
-    let Some(token) = token else {
+    let Some((token, socket)) = harness_target() else {
         eprintln!("ctx: {AGENT_TOKEN_ENV} is not set; helper calls need the agent token");
         return ExitCode::FAILURE;
     };
-    let socket = std::env::var(HARNESS_SOCK_ENV)
-        .map_or_else(|_| PathBuf::from(DEFAULT_HARNESS_SOCK), PathBuf::from);
     let response = match invoke(&socket, &token, &call) {
         Ok(response) => response,
         Err(message) => {

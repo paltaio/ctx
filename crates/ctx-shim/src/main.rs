@@ -3,12 +3,14 @@
 //! egress proxy socket. `ctx-shim hook` is the context-ladder delivery
 //! hook, pure local file IO. Every other subcommand is the `ctx` helper
 //! CLI (the shim is symlinked as `ctx` in the image), speaking the
-//! harness protocol over the mounted harness socket.
+//! harness protocol over the mounted harness socket. Run as `rm` (the
+//! image's guard symlink), the shim is the experimental command guard.
 
 #![expect(clippy::print_stdout, reason = "helper results go to stdout")]
 #![expect(clippy::print_stderr, reason = "CLI diagnostics go to stderr")]
 
 mod client;
+mod guard;
 mod helper;
 mod hook;
 mod init;
@@ -17,6 +19,14 @@ use std::path::Path;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    let mut raw = std::env::args_os();
+    let argv0 = raw.next().unwrap_or_default();
+    if Path::new(&argv0)
+        .file_name()
+        .is_some_and(|name| name == "rm")
+    {
+        return guard::run(&argv0, &raw.collect::<Vec<_>>());
+    }
     let mut args = std::env::args();
     let argv0 = args.next().unwrap_or_default();
     let rest: Vec<String> = args.collect();

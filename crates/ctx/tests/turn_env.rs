@@ -4,7 +4,7 @@
 
 #![expect(clippy::unwrap_used, clippy::panic, reason = "tests fail loudly")]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use ctx::engine::claude::ClaudeEngine;
@@ -13,15 +13,16 @@ use ctx::engine::fake::SCRIPT_ENV;
 use ctx::engine::grok::GrokEngine;
 use ctx::engine::opencode::OpencodeEngine;
 use ctx::engine::{Engine, ExecSpec};
+use ctx::harness::HarnessConfig;
 use ctx::profiles::{self, ProfileEnv};
-use ctx::session::AGENT_TOKEN_ENV;
+use ctx::session::{AGENT_TOKEN_ENV, ManagerConfig};
 use ctx::wire::SessionState;
 
 #[path = "common/fake.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
 use common_fake::{
-    EXIT_OK, create_spec, final_line, lines, rig, wait_state, wait_until, write_kit,
+    EXIT_OK, ScriptEngine, create_spec, final_line, lines, rig, wait_state, wait_until, write_kit,
 };
 
 /// The env of one recorded sandbox exec, as a map.
@@ -309,4 +310,60 @@ async fn embedder_env_reaches_a_grok_turn_exec() {
         );
     }
     assert!(!env[AGENT_TOKEN_ENV].is_empty());
+}
+
+/// A rig whose `fake` engine runs under the command guard.
+fn guarded_rig(script: &str) -> common_fake::Rig {
+    common_fake::rig_with(
+        ScriptEngine::new(&[script.to_owned()]),
+        ManagerConfig {
+            guarded_engines: BTreeSet::from(["fake".to_owned()]),
+            ..ManagerConfig::default()
+        },
+        HarnessConfig::default(),
+    )
+}
+
+#[tokio::test]
+async fn a_guarded_exec_puts_the_guard_ahead_of_the_image_path() {
+    let rig = guarded_rig(&lines(&[final_line("done"), EXIT_OK.to_owned()]));
+    let sid = rig
+        .manager
+        .create_session(create_spec("do it"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let env = env_of(&rig.runner.specs()[0]);
+    assert_eq!(
+        env["PATH"],
+        "/usr/local/lib/ctx/guard:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/ctx/bin"
+    );
+}
+
+#[tokio::test]
+async fn a_guarded_exec_puts_the_guard_ahead_of_an_embedder_path() {
+    let rig = guarded_rig(&lines(&[final_line("done"), EXIT_OK.to_owned()]));
+    let mut spec = create_spec("do it");
+    spec.env = BTreeMap::from([("PATH".to_owned(), "/opt/tools/bin:/usr/bin".to_owned())]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let env = env_of(&rig.runner.specs()[0]);
+    assert_eq!(
+        env["PATH"],
+        "/usr/local/lib/ctx/guard:/opt/tools/bin:/usr/bin"
+    );
+}
+
+#[tokio::test]
+async fn an_unguarded_exec_carries_no_path_of_its_own() {
+    let rig = rig(&[lines(&[final_line("done"), EXIT_OK.to_owned()])]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("do it"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert!(!env_of(&rig.runner.specs()[0]).contains_key("PATH"));
 }

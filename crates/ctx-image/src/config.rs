@@ -166,7 +166,8 @@ pub enum DangerousCommands {
     Engine,
     /// The engine's dangerous-command asks become ctx approvals.
     Ask,
-    /// A ctx-side guard refuses dangerous `rm` invocations.
+    /// An experimental ctx-side guard refuses dangerous `rm`
+    /// invocations.
     Guard,
 }
 
