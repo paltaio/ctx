@@ -182,6 +182,10 @@ pub struct EngineSettingsConfig {
     pub disable_claude_ai_connectors: bool,
     /// Disables the engine's artifact-publishing tool.
     pub disable_artifact: bool,
+    /// The claude `outputStyle`, one of the built-in style names at the
+    /// pinned CLI: `Concise`, `Explanatory`, `Learning`, or `Proactive`,
+    /// case-sensitive.
+    pub output_style: Option<String>,
     /// The codex `web_search` mode, replacing the adapter's `cached`
     /// default: `disabled`, `cached`, `indexed`, or `live`.
     pub web_search: Option<String>,
@@ -245,6 +249,7 @@ impl EngineSettingsConfig {
             disable_remote_control,
             disable_claude_ai_connectors,
             disable_artifact,
+            output_style,
             web_search,
             model_reasoning_summary,
             update_plan_enabled,
@@ -275,6 +280,7 @@ impl EngineSettingsConfig {
                 *disable_claude_ai_connectors,
             ),
             ("disable_artifact", *disable_artifact),
+            ("output_style", output_style.is_some()),
             ("web_search", web_search.is_some()),
             ("model_reasoning_summary", model_reasoning_summary.is_some()),
             ("update_plan_enabled", update_plan_enabled.is_some()),
@@ -549,6 +555,13 @@ mod tests {
         assert_eq!(settings.disable_remote_control, None);
         assert!(!settings.disable_claude_ai_connectors);
         assert!(!settings.disable_artifact);
+        assert_eq!(settings.output_style, None);
+
+        let style: Config =
+            toml::from_str("[engines.claude.settings]\noutput_style = \"Concise\"").unwrap();
+        let style = &style.engines["claude"].settings;
+        assert_eq!(style.output_style.as_deref(), Some("Concise"));
+        assert_eq!(style.set_keys(), ["output_style"]);
 
         // An absent remote-control key leaves the adapter default; an
         // explicit `false` is kept and counts as set.

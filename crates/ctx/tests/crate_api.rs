@@ -947,6 +947,10 @@ async fn a_grok_settings_key_fails_config_load() {
             disable_workflows: true,
             ..EngineSettingsConfig::default()
         },
+        EngineSettingsConfig {
+            output_style: Some("Concise".to_owned()),
+            ..EngineSettingsConfig::default()
+        },
     ] {
         let key = *settings.set_keys().first().unwrap();
         let mut config = grok_config(dir.path(), Some("grok-4.5"));

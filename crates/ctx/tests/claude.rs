@@ -729,6 +729,27 @@ fn a_foreign_engine_settings_key_is_refused() {
 }
 
 #[test]
+fn output_style_validation_takes_the_builtin_names_case_sensitively() {
+    let style = |name: &str| EngineSettingsConfig {
+        output_style: Some(name.to_owned()),
+        ..EngineSettingsConfig::default()
+    };
+    for name in ["Concise", "Explanatory", "Learning", "Proactive"] {
+        assert!(
+            ClaudeSettings::from_config(&style(name)).is_ok(),
+            "{name:?} is a built-in style"
+        );
+    }
+    for name in ["NoSuchStyle", "concise", "EXPLANATORY", "default", ""] {
+        let err = ClaudeSettings::from_config(&style(name)).unwrap_err();
+        assert!(
+            err.contains("output_style") && err.contains(&format!("{name:?}")),
+            "{name:?} rejects naming the value: {err}"
+        );
+    }
+}
+
+#[test]
 fn deny_duplicates_collapse_and_unknown_names_stay_legal() {
     let settings = ClaudeSettings::from_config(&surface(Some(&[
         "DesignSync",
@@ -842,6 +863,29 @@ fn an_absent_remote_control_key_writes_the_block_alone() {
     let content: serde_json::Value =
         serde_json::from_str(&engine.settings_file("a1").unwrap().content).unwrap();
     assert_eq!(content, serde_json::json!({"disableRemoteControl": true}));
+}
+
+#[test]
+fn output_style_renders_only_when_set() {
+    // Alone on an otherwise empty surface it still produces a file.
+    let config = EngineSettingsConfig {
+        output_style: Some("Concise".to_owned()),
+        ..empty_surface()
+    };
+    let engine = ClaudeEngine::new().with_settings(ClaudeSettings::from_config(&config).unwrap());
+    let content: serde_json::Value =
+        serde_json::from_str(&engine.settings_file("a1").unwrap().content).unwrap();
+    assert_eq!(content, serde_json::json!({"outputStyle": "Concise"}));
+
+    // Beside the hook in the merged file.
+    let merged: serde_json::Value =
+        serde_json::from_str(&engine.steer_files("a1").unwrap().settings).unwrap();
+    assert_eq!(merged["outputStyle"], "Concise");
+
+    // Unset, the key is absent.
+    let content: serde_json::Value =
+        serde_json::from_str(&ClaudeEngine::new().settings_file("a1").unwrap().content).unwrap();
+    assert!(content.get("outputStyle").is_none(), "{content}");
 }
 
 #[test]

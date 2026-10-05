@@ -86,6 +86,7 @@ fn a_foreign_engine_settings_key_is_refused() {
         "disable_remote_control = true",
         "disable_claude_ai_connectors = true",
         "disable_artifact = true",
+        "output_style = \"Concise\"",
         "web_search = \"live\"",
         "model_reasoning_summary = \"none\"",
         "update_plan_enabled = false",

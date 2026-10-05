@@ -525,8 +525,9 @@ fn foreign_and_invalid_settings_keys_are_refused() {
         "the foreign switch is named: {err}"
     );
 
-    // Each opencode-owned key, set alone.
+    // The claude output style and each opencode-owned key, set alone.
     for line in [
+        "output_style = \"Concise\"",
         "compaction_auto = false",
         "compaction_prune = true",
         "compaction_tail_turns = 3",

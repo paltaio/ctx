@@ -76,6 +76,11 @@ const DEFAULT_DENY: [&str; 12] = [
     "CronList",
 ];
 
+/// The built-in `outputStyle` names at the pinned CLI, matched
+/// case-sensitively. The CLI takes an unknown name without error and
+/// runs on the default prompt, so config load refuses it instead.
+const OUTPUT_STYLES: [&str; 4] = ["Concise", "Explanatory", "Learning", "Proactive"];
+
 /// The standard allowlist: native tools granted permission to run
 /// without prompts. A definition `tools` list narrows within it.
 /// `Task` and `Agent` name the same subagent tool; both ride the list
@@ -215,11 +220,12 @@ const WINDOW_1M: u64 = 1_000_000;
 const WINDOW_DEFAULT: u64 = 200_000;
 
 /// The engine-native settings surface from `[engines.claude.settings]`:
-/// a `permissions.deny` list of bare tool names plus the engine disable
-/// switches, rendered into the per-agent settings file every turn exec
-/// loads via `--settings`. A bare-name deny entry removes its tool from
-/// the model's context and beats the `--allowedTools` grant, the same
-/// removal semantics as the `--disallowedTools` argv beside it.
+/// a `permissions.deny` list of bare tool names, the engine disable
+/// switches, and an output style, rendered into the per-agent settings
+/// file every turn exec loads via `--settings`. A bare-name deny entry
+/// removes its tool from the model's context and beats the
+/// `--allowedTools` grant, the same removal semantics as the
+/// `--disallowedTools` argv beside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -232,6 +238,7 @@ pub struct ClaudeSettings {
     disable_remote_control: bool,
     disable_claude_ai_connectors: bool,
     disable_artifact: bool,
+    output_style: Option<String>,
 }
 
 impl Default for ClaudeSettings {
@@ -245,6 +252,7 @@ impl Default for ClaudeSettings {
             disable_remote_control: true,
             disable_claude_ai_connectors: false,
             disable_artifact: false,
+            output_style: None,
         }
     }
 }
@@ -259,21 +267,23 @@ impl ClaudeSettings {
     /// collapse; unknown names stay legal, since the deny surface is
     /// pin-fluid and legitimate entries name tools outside the
     /// documented surface. A configured `deny` replaces the shipped
-    /// default wholesale; an empty list means no deny entries. A key
-    /// another engine's surface owns is refused naming this engine.
+    /// default wholesale; an empty list means no deny entries.
+    /// `output_style` must name one of [`OUTPUT_STYLES`]. A key another
+    /// engine's surface owns is refused naming this engine.
     ///
     /// # Errors
     ///
     /// Returns the rejected entry's failure, for the caller to fail
     /// config load with.
     pub fn from_config(config: &EngineSettingsConfig) -> Result<Self, String> {
-        const SETTINGS_KEYS: [&str; 6] = [
+        const SETTINGS_KEYS: [&str; 7] = [
             "deny",
             "disable_bundled_skills",
             "disable_workflows",
             "disable_remote_control",
             "disable_claude_ai_connectors",
             "disable_artifact",
+            "output_style",
         ];
         for key in config.set_keys() {
             if !SETTINGS_KEYS.contains(&key) {
@@ -281,6 +291,14 @@ impl ClaudeSettings {
                     "[engines.claude.settings] key {key:?} is not a claude settings key"
                 ));
             }
+        }
+        if let Some(style) = &config.output_style
+            && !OUTPUT_STYLES.contains(&style.as_str())
+        {
+            return Err(format!(
+                "[engines.claude.settings] output_style {style:?} is not one of \
+                 Concise, Explanatory, Learning, Proactive"
+            ));
         }
         let deny = match &config.deny {
             None => DEFAULT_DENY.map(str::to_owned).to_vec(),
@@ -314,6 +332,7 @@ impl ClaudeSettings {
             disable_remote_control: config.disable_remote_control.unwrap_or(true),
             disable_claude_ai_connectors: config.disable_claude_ai_connectors,
             disable_artifact: config.disable_artifact,
+            output_style: config.output_style.clone(),
         })
     }
 
@@ -323,9 +342,10 @@ impl ClaudeSettings {
     }
 
     /// The surface's tenants of the per-agent settings file:
-    /// `permissions.deny` when the list is non-empty, plus each switch
-    /// set true under its engine key. Empty means the surface
-    /// contributes nothing and a hook-less exec carries no `--settings`.
+    /// `permissions.deny` when the list is non-empty, each switch set
+    /// true under its engine key, and `outputStyle` when an output style
+    /// is set. Empty means the surface contributes nothing and a
+    /// hook-less exec carries no `--settings`.
     fn tenants(&self) -> Map<String, Value> {
         let mut tenants = Map::new();
         if !self.deny.is_empty() {
@@ -344,6 +364,9 @@ impl ClaudeSettings {
             if on {
                 tenants.insert(key.to_owned(), Value::Bool(true));
             }
+        }
+        if let Some(style) = &self.output_style {
+            tenants.insert("outputStyle".to_owned(), Value::String(style.clone()));
         }
         tenants
     }
@@ -925,8 +948,8 @@ impl Engine for ClaudeEngine {
         // environment and no agent-matching logic. The `--settings`
         // flag is last-wins whole-file replacement, so the hook and the
         // settings surface compose here into the one JSON object each
-        // exec loads: the surface owns `permissions` and the switch
-        // keys, the ladder owns `hooks`, no key is shared.
+        // exec loads: the surface owns `permissions`, the switch keys,
+        // and `outputStyle`, the ladder owns `hooks`, no key is shared.
         let settings_name = settings_name(agent);
         let state_name = format!("ladder-{agent}.state.json");
         let ack_name = format!("ladder-{agent}.ack.json");
