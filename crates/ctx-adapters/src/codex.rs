@@ -238,8 +238,7 @@ const QUERY_EXIT_GRACE: Duration = Duration::from_secs(2);
 /// re-spawned, and callers get the last good reading when one exists or
 /// the remembered error otherwise. The window is short because the
 /// reading moves with every turn and the query spends no model tokens -
-/// what it bounds is the app-server spawn behind each read. Also the
-/// console's refresh cadence.
+/// what it bounds is the app-server spawn behind each read.
 const USAGE_WINDOW: Duration = Duration::from_mins(1);
 
 /// Host env overrides that could reroute an app-server query's auth
@@ -319,8 +318,8 @@ pub struct CodexEngine {
 /// The shared throttle behind [`CodexEngine::usage`]: callers
 /// serialize on the gate, with a per-profile cache read back within
 /// [`USAGE_WINDOW`]. Failed queries are cached for the same window, so
-/// a profile that cannot be read is not re-spawned on every console
-/// poll. The mutex is `tokio`'s because the guarded section awaits the
+/// a profile that cannot be read is not re-spawned on every call. The
+/// mutex is `tokio`'s because the guarded section awaits the
 /// query - that is what serializes callers. A caller cancelled
 /// mid-query drops the guard while its query finishes detached (see
 /// [`app_server_query`]), so that query may briefly overlap the next

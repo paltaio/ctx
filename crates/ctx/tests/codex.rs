@@ -1724,8 +1724,8 @@ async fn repeated_usage_within_the_window_spawns_the_app_server_once() {
     let profile = profile_in(dir.path());
     let expected = serde_json::from_str::<serde_json::Value>(RATE_LIMITS_RESULT).unwrap();
 
-    // Concurrent callers (the console's several chips) collapse onto
-    // one query rather than spawning app-servers in parallel.
+    // Concurrent callers collapse onto one query rather than spawning
+    // app-servers in parallel.
     let (a, b) = tokio::join!(engine.usage(&profile), engine.usage(&profile));
     assert_eq!(a.unwrap().detail, expected);
     assert_eq!(b.unwrap().detail, expected);

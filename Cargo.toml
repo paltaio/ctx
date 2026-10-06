@@ -3,7 +3,6 @@ resolver = "3"
 members = [
     "crates/ctx",
     "crates/ctx-adapters",
-    "crates/ctx-console",
     "crates/ctx-core",
     "crates/ctx-engine",
     "crates/ctx-fake-engine",

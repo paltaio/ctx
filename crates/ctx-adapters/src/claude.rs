@@ -196,7 +196,7 @@ const USAGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// reading when one exists or the remembered error otherwise. The
 /// background poller refreshes each logged-in profile once per window,
 /// spreading the requests across it; `usage` reads serve the cached
-/// value within it. Also the console's refresh cadence.
+/// value within it.
 pub const USAGE_WINDOW: Duration = Duration::from_mins(5);
 
 /// Least gap between two outbound usage requests. All callers pass

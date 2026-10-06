@@ -3106,8 +3106,8 @@ async fn repeated_usage_within_the_window_hits_the_endpoint_once() {
         ClaudeEngine::new().with_usage_url(format!("http://127.0.0.1:{port}/api/oauth/usage"));
     let profile = profile_in(dir.path());
 
-    // Concurrent callers (the console's several chips) collapse onto one
-    // cached request rather than hitting the endpoint together.
+    // Concurrent callers collapse onto one cached request rather than
+    // hitting the endpoint together.
     let (a, b) = tokio::join!(engine.usage(&profile), engine.usage(&profile));
     a.unwrap();
     b.unwrap();
@@ -3156,8 +3156,7 @@ async fn a_failed_usage_within_the_window_is_served_from_cache() {
 
     let first = engine.usage(&profile).await.unwrap_err().to_string();
     let second = engine.usage(&profile).await.unwrap_err().to_string();
-    // The stale marker survives the cache round trip: the console
-    // keepalive and the web quota chip both key on it.
+    // A cached failure replays the same error, stale marker included.
     assert!(first.contains("stale"), "{first}");
     assert_eq!(second, first);
     assert_eq!(heads.lock().unwrap().len(), 1);
