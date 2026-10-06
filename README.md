@@ -14,9 +14,9 @@ Docker sandboxes and exposes their sessions and events through one JSONL API.
 Run from the repository root:
 
 ```sh
-nix develop -c cargo build --release -p ctx
+nix develop -c cargo build --release -p ctx --target x86_64-unknown-linux-musl
 nix develop -c cargo build --release -p ctx-shim --target x86_64-unknown-linux-musl
-target/release/ctx image build
+target/x86_64-unknown-linux-musl/release/ctx image build
 ```
 
 `ctx image build` builds `image/Dockerfile` with the musl shim and tags the
