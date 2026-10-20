@@ -6,7 +6,7 @@ use serde::de::{self, Deserialize, Deserializer};
 use super::request::Effort;
 
 /// 2^53 - 1, the largest integer a JSON number carries exactly.
-const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+pub(crate) const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
 pub(super) fn or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -27,6 +27,15 @@ pub(super) fn safe_u64<'de, D: Deserializer<'de>>(
         Some(v) if v > MAX_SAFE_INTEGER => {
             Err(de::Error::custom(format_args!("{v} is above 2^53 - 1")))
         }
+        v => Ok(v),
+    }
+}
+
+pub(super) fn positive_safe_u64<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    match safe_u64(deserializer)? {
+        Some(0) => Err(de::Error::custom("0 is below 1")),
         v => Ok(v),
     }
 }

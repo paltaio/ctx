@@ -55,15 +55,49 @@ impl<'de> Deserialize<'de> for ProviderSpec {
     }
 }
 
+/// A credential string. `Debug` prints `Secret(..)`; on the wire it is the
+/// plain string.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
+/// Formats a header map as the list of its names, leaving the values out.
+pub(crate) fn header_names(headers: &BTreeMap<String, String>) -> impl fmt::Debug + '_ {
+    fmt::from_fn(|f| f.debug_list().entries(headers.keys()).finish())
+}
+
 /// A provider given in full by the client. The key is a literal; in a
 /// [`ProviderSpec`], `api_key_env` and `api_key_file` are rejected.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct InlineProvider {
     pub dialect: Dialect,
     pub base_url: String,
+    /// Allows a plain-text `base_url` to a host that is not loopback.
+    #[serde(
+        default,
+        deserialize_with = "field::or_default",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub allow_http: bool,
     /// Absent for keyless local servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key: Option<String>,
+    pub api_key: Option<Secret>,
     /// Anthropic only; `x-api-key` when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<Auth>,
@@ -86,6 +120,22 @@ pub struct InlineProvider {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub models: BTreeMap<String, Capabilities>,
+}
+
+impl fmt::Debug for InlineProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InlineProvider")
+            .field("dialect", &self.dialect)
+            .field("base_url", &self.base_url)
+            .field("allow_http", &self.allow_http)
+            .field("api_key", &self.api_key)
+            .field("auth", &self.auth)
+            .field("headers", &header_names(&self.headers))
+            .field("default_model", &self.default_model)
+            .field("capabilities", &self.capabilities)
+            .field("models", &self.models)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -112,21 +162,21 @@ pub struct Capabilities {
     /// Context window, in tokens.
     #[serde(
         default,
-        deserialize_with = "field::safe_u64",
+        deserialize_with = "field::positive_safe_u64",
         skip_serializing_if = "Option::is_none"
     )]
     pub window: Option<u64>,
     /// Provider output ceiling, in tokens.
     #[serde(
         default,
-        deserialize_with = "field::safe_u64",
+        deserialize_with = "field::positive_safe_u64",
         skip_serializing_if = "Option::is_none"
     )]
     pub max_output: Option<u64>,
     /// Output cap sent per request, in tokens.
     #[serde(
         default,
-        deserialize_with = "field::safe_u64",
+        deserialize_with = "field::positive_safe_u64",
         skip_serializing_if = "Option::is_none"
     )]
     pub max_tokens: Option<u64>,
@@ -248,6 +298,7 @@ mod tests {
             r#"{
                 "dialect": "anthropic",
                 "base_url": "https://openrouter.ai/api",
+                "allow_http": true,
                 "api_key": "sk-test",
                 "auth": "x-api-key",
                 "headers": {"X-OpenRouter-Title": "glkvm"},
@@ -269,6 +320,10 @@ mod tests {
             unreachable!("input is an inline provider");
         };
         assert_eq!(provider.dialect, Dialect::Anthropic);
+        assert_eq!(
+            provider.api_key.as_ref().map(Secret::expose),
+            Some("sk-test")
+        );
         assert_eq!(provider.auth, Some(Auth::XApiKey));
         assert_eq!(provider.models["*haiku*"].cache, Some(CacheMode::OpenaiKey));
     }
@@ -323,5 +378,23 @@ mod tests {
             |n: u64| serde_json::from_value::<Capabilities>(serde_json::json!({ "window": n }));
         assert!(window((1 << 53) - 1).is_ok());
         assert!(window(1 << 53).is_err());
+    }
+
+    #[test]
+    fn token_counts_of_zero_are_rejected() {
+        for field in ["window", "max_output", "max_tokens"] {
+            let err = serde_json::from_value::<Capabilities>(serde_json::json!({ field: 0 }))
+                .expect_err("0 is below the minimum");
+            assert!(err.to_string().contains("0 is below 1"), "{field}: {err}");
+            assert!(
+                serde_json::from_value::<Capabilities>(serde_json::json!({ field: 1 })).is_ok(),
+                "{field}"
+            );
+        }
+        let spec = serde_json::json!({
+            "dialect": "chat", "base_url": "https://api.deepseek.com",
+            "models": {"*": {"window": 0}}
+        });
+        assert!(serde_json::from_value::<ProviderSpec>(spec).is_err());
     }
 }

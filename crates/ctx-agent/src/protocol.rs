@@ -88,13 +88,15 @@ pub use event::{
     ToolFinished, ToolOutput, ToolStarted, TurnCause, TurnError, TurnFinished, TurnInterrupted,
     TurnStarted, TurnStatus, UsageReport,
 };
+pub(crate) use field::MAX_SAFE_INTEGER;
 pub use history::{
     AssistantItem, AssistantPart, CompactionItem, CompactionTrigger, HistoryItem, ItemPart,
     ItemRange, Origin, Stop, ToolResultItem, UserItem,
 };
+pub(crate) use provider::header_names;
 pub use provider::{
     Auth, CacheMode, Capabilities, ChatTools, Dialect, InlineProvider, MaxTokensField,
-    ProviderSpec, ReasoningEcho, SystemRole, Thinking, ThinkingOff,
+    ProviderSpec, ReasoningEcho, Secret, SystemRole, Thinking, ThinkingOff,
 };
 pub use request::{
     CallbackTool, ClientInfo, Content, Effort, Hello, HelloOk, Limits, Mode, Part, Request,
