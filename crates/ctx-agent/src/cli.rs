@@ -1,0 +1,433 @@
+use std::fmt;
+use std::path::PathBuf;
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Command {
+    Serve(Serve),
+    Stdio(Stdio),
+    Update(Update),
+    Version,
+    Worker(Worker),
+}
+
+impl Command {
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::Serve(_) => "serve",
+            Self::Stdio(_) => "stdio",
+            Self::Update(_) => "update",
+            Self::Version => "version",
+            Self::Worker(_) => "worker",
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Serve {
+    pub(crate) config: Option<PathBuf>,
+    pub(crate) state_dir: Option<PathBuf>,
+    pub(crate) listen: Option<String>,
+    pub(crate) listen_external: bool,
+    pub(crate) no_listen: bool,
+    pub(crate) connect: Option<String>,
+    pub(crate) log_level: Option<LogLevel>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Stdio {
+    pub(crate) config: Option<PathBuf>,
+    pub(crate) state_dir: Option<PathBuf>,
+    pub(crate) log_level: Option<LogLevel>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Update {
+    pub(crate) config: Option<PathBuf>,
+    pub(crate) url: Option<String>,
+    pub(crate) check: bool,
+    pub(crate) force: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct Worker {
+    pub(crate) state_dir: PathBuf,
+    pub(crate) session: String,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum LogLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UsageError {
+    NotUtf8,
+    NoSubcommand,
+    UnknownSubcommand(String),
+    UnknownArgument {
+        command: &'static str,
+        arg: String,
+    },
+    MissingValue {
+        command: &'static str,
+        flag: &'static str,
+    },
+    Repeated {
+        command: &'static str,
+        flag: &'static str,
+    },
+    MissingFlag {
+        command: &'static str,
+        flag: &'static str,
+    },
+    InvalidLogLevel {
+        command: &'static str,
+        value: String,
+    },
+}
+
+impl fmt::Display for UsageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotUtf8 => write!(f, "ctx-agent: arguments must be valid UTF-8"),
+            Self::NoSubcommand => write!(
+                f,
+                "ctx-agent: missing subcommand (serve, stdio, update, version)"
+            ),
+            Self::UnknownSubcommand(name) => write!(f, "ctx-agent: unknown subcommand '{name}'"),
+            Self::UnknownArgument { command, arg } => {
+                write!(f, "ctx-agent {command}: unknown argument '{arg}'")
+            }
+            Self::MissingValue { command, flag } => {
+                write!(f, "ctx-agent {command}: {flag} needs a value")
+            }
+            Self::Repeated { command, flag } => {
+                write!(f, "ctx-agent {command}: {flag} given more than once")
+            }
+            Self::MissingFlag { command, flag } => {
+                write!(f, "ctx-agent {command}: {flag} is required")
+            }
+            Self::InvalidLogLevel { command, value } => write!(
+                f,
+                "ctx-agent {command}: unknown log level '{value}' (error, warn, info, debug)"
+            ),
+        }
+    }
+}
+
+pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, UsageError> {
+    let mut args = args.into_iter();
+    let name = args.next().ok_or(UsageError::NoSubcommand)?;
+    match name.as_str() {
+        "serve" => parse_serve(Args::new("serve", args)).map(Command::Serve),
+        "stdio" => parse_stdio(Args::new("stdio", args)).map(Command::Stdio),
+        "update" => parse_update(Args::new("update", args)).map(Command::Update),
+        "version" => match args.next() {
+            Some(arg) => Err(UsageError::UnknownArgument {
+                command: "version",
+                arg,
+            }),
+            None => Ok(Command::Version),
+        },
+        "worker" => parse_worker(Args::new("worker", args)).map(Command::Worker),
+        _ => Err(UsageError::UnknownSubcommand(name)),
+    }
+}
+
+fn parse_serve(mut args: Args<impl Iterator<Item = String>>) -> Result<Serve, UsageError> {
+    let mut serve = Serve::default();
+    while let Some(arg) = args.rest.next() {
+        match arg.as_str() {
+            "--config" => args.set(&mut serve.config, "--config")?,
+            "--state-dir" => args.set(&mut serve.state_dir, "--state-dir")?,
+            "--listen" => args.set(&mut serve.listen, "--listen")?,
+            "--listen-external" => serve.listen_external = true,
+            "--no-listen" => serve.no_listen = true,
+            "--connect" => args.set(&mut serve.connect, "--connect")?,
+            "--log-level" => args.set_log_level(&mut serve.log_level)?,
+            _ => return Err(args.unknown(arg)),
+        }
+    }
+    Ok(serve)
+}
+
+fn parse_stdio(mut args: Args<impl Iterator<Item = String>>) -> Result<Stdio, UsageError> {
+    let mut stdio = Stdio::default();
+    while let Some(arg) = args.rest.next() {
+        match arg.as_str() {
+            "--config" => args.set(&mut stdio.config, "--config")?,
+            "--state-dir" => args.set(&mut stdio.state_dir, "--state-dir")?,
+            "--log-level" => args.set_log_level(&mut stdio.log_level)?,
+            _ => return Err(args.unknown(arg)),
+        }
+    }
+    Ok(stdio)
+}
+
+fn parse_update(mut args: Args<impl Iterator<Item = String>>) -> Result<Update, UsageError> {
+    let mut update = Update::default();
+    while let Some(arg) = args.rest.next() {
+        match arg.as_str() {
+            "--config" => args.set(&mut update.config, "--config")?,
+            "--url" => args.set(&mut update.url, "--url")?,
+            "--check" => update.check = true,
+            "--force" => update.force = true,
+            _ => return Err(args.unknown(arg)),
+        }
+    }
+    Ok(update)
+}
+
+fn parse_worker(mut args: Args<impl Iterator<Item = String>>) -> Result<Worker, UsageError> {
+    let mut state_dir = None;
+    let mut session = None;
+    while let Some(arg) = args.rest.next() {
+        match arg.as_str() {
+            "--state-dir" => args.set(&mut state_dir, "--state-dir")?,
+            "--session" => args.set(&mut session, "--session")?,
+            _ => return Err(args.unknown(arg)),
+        }
+    }
+    Ok(Worker {
+        state_dir: state_dir.ok_or_else(|| args.missing("--state-dir"))?,
+        session: session.ok_or_else(|| args.missing("--session"))?,
+    })
+}
+
+struct Args<I: Iterator> {
+    command: &'static str,
+    rest: std::iter::Peekable<I>,
+}
+
+impl<I: Iterator<Item = String>> Args<I> {
+    fn new(command: &'static str, rest: I) -> Self {
+        Self {
+            command,
+            rest: rest.peekable(),
+        }
+    }
+
+    fn value(&mut self, flag: &'static str) -> Result<String, UsageError> {
+        match self.rest.next_if(|next| !next.starts_with("--")) {
+            Some(value) => Ok(value),
+            None => Err(UsageError::MissingValue {
+                command: self.command,
+                flag,
+            }),
+        }
+    }
+
+    fn set<T: From<String>>(
+        &mut self,
+        slot: &mut Option<T>,
+        flag: &'static str,
+    ) -> Result<(), UsageError> {
+        let value = self.value(flag)?;
+        self.fill(slot, T::from(value), flag)
+    }
+
+    fn set_log_level(&mut self, slot: &mut Option<LogLevel>) -> Result<(), UsageError> {
+        let value = self.value("--log-level")?;
+        let level = match value.as_str() {
+            "error" => LogLevel::Error,
+            "warn" => LogLevel::Warn,
+            "info" => LogLevel::Info,
+            "debug" => LogLevel::Debug,
+            _ => {
+                return Err(UsageError::InvalidLogLevel {
+                    command: self.command,
+                    value,
+                });
+            }
+        };
+        self.fill(slot, level, "--log-level")
+    }
+
+    fn fill<T>(
+        &self,
+        slot: &mut Option<T>,
+        value: T,
+        flag: &'static str,
+    ) -> Result<(), UsageError> {
+        if slot.is_some() {
+            return Err(UsageError::Repeated {
+                command: self.command,
+                flag,
+            });
+        }
+        *slot = Some(value);
+        Ok(())
+    }
+
+    fn unknown(&self, arg: String) -> UsageError {
+        UsageError::UnknownArgument {
+            command: self.command,
+            arg,
+        }
+    }
+
+    fn missing(&self, flag: &'static str) -> UsageError {
+        UsageError::MissingFlag {
+            command: self.command,
+            flag,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(args: &[&str]) -> Result<Command, UsageError> {
+        parse(args.iter().map(ToString::to_string))
+    }
+
+    #[test]
+    fn version_takes_no_arguments() {
+        assert_eq!(run(&["version"]), Ok(Command::Version));
+        assert_eq!(
+            run(&["version", "--check"]),
+            Err(UsageError::UnknownArgument {
+                command: "version",
+                arg: "--check".into()
+            })
+        );
+    }
+
+    #[test]
+    fn serve_reads_every_flag() {
+        let parsed = run(&[
+            "serve",
+            "--config",
+            "/etc/a.toml",
+            "--state-dir",
+            "/var/a",
+            "--listen",
+            "0.0.0.0:7420",
+            "--listen-external",
+            "--no-listen",
+            "--connect",
+            "wss://example.com/ws",
+            "--log-level",
+            "debug",
+        ]);
+        assert_eq!(
+            parsed,
+            Ok(Command::Serve(Serve {
+                config: Some("/etc/a.toml".into()),
+                state_dir: Some("/var/a".into()),
+                listen: Some("0.0.0.0:7420".into()),
+                listen_external: true,
+                no_listen: true,
+                connect: Some("wss://example.com/ws".into()),
+                log_level: Some(LogLevel::Debug),
+            }))
+        );
+        assert_eq!(run(&["serve"]), Ok(Command::Serve(Serve::default())));
+    }
+
+    #[test]
+    fn stdio_reads_every_flag() {
+        assert_eq!(
+            run(&[
+                "stdio",
+                "--log-level",
+                "warn",
+                "--state-dir",
+                "s",
+                "--config",
+                "c"
+            ]),
+            Ok(Command::Stdio(Stdio {
+                config: Some("c".into()),
+                state_dir: Some("s".into()),
+                log_level: Some(LogLevel::Warn),
+            }))
+        );
+    }
+
+    #[test]
+    fn update_reads_every_flag() {
+        assert_eq!(
+            run(&[
+                "update",
+                "--check",
+                "--force",
+                "--url",
+                "https://u",
+                "--config",
+                "c"
+            ]),
+            Ok(Command::Update(Update {
+                config: Some("c".into()),
+                url: Some("https://u".into()),
+                check: true,
+                force: true,
+            }))
+        );
+    }
+
+    #[test]
+    fn worker_requires_state_dir_and_session() {
+        assert_eq!(
+            run(&["worker", "--session", "s0123456789ab", "--state-dir", "/s"]),
+            Ok(Command::Worker(Worker {
+                state_dir: "/s".into(),
+                session: "s0123456789ab".into(),
+            }))
+        );
+        assert_eq!(
+            run(&["worker", "--session", "x"]),
+            Err(UsageError::MissingFlag {
+                command: "worker",
+                flag: "--state-dir"
+            })
+        );
+        assert_eq!(
+            run(&["worker", "--state-dir", "/s"]),
+            Err(UsageError::MissingFlag {
+                command: "worker",
+                flag: "--session"
+            })
+        );
+    }
+
+    #[test]
+    fn usage_errors() {
+        assert_eq!(run(&[]), Err(UsageError::NoSubcommand));
+        assert_eq!(
+            run(&["bogus"]),
+            Err(UsageError::UnknownSubcommand("bogus".into()))
+        );
+        assert_eq!(
+            run(&["stdio", "--listen", "x"]),
+            Err(UsageError::UnknownArgument {
+                command: "stdio",
+                arg: "--listen".into()
+            })
+        );
+        let missing = Err(UsageError::MissingValue {
+            command: "serve",
+            flag: "--config",
+        });
+        assert_eq!(run(&["serve", "--config"]), missing);
+        assert_eq!(run(&["serve", "--config", "--no-listen"]), missing);
+        assert_eq!(
+            run(&["update", "--url", "a", "--url", "b"]),
+            Err(UsageError::Repeated {
+                command: "update",
+                flag: "--url"
+            })
+        );
+        assert_eq!(
+            run(&["serve", "--log-level", "trace"]),
+            Err(UsageError::InvalidLogLevel {
+                command: "serve",
+                value: "trace".into()
+            })
+        );
+    }
+}
