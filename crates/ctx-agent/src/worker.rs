@@ -7,6 +7,7 @@
 //! answer to its `internal.slot`), counts every grant it receives and
 //! reports the count in every `internal.state`.
 
+mod calls;
 mod conversation;
 mod link;
 mod report;
@@ -39,13 +40,15 @@ use crate::protocol::{
     SessionStateChanged, SessionTarget, SessionUpdate, Stop, Thinking, TurnCause, TurnFinished,
     TurnInterrupted, TurnStarted, Usage, WireError,
 };
+use crate::provider::ToolDef;
 use crate::provider::http::AttemptEvent;
 use crate::provider::{Accounting, check_binding};
 use crate::store::{
     ConfigRecord, InlineRef, InputPart, Item, Meta, NewProvider, ProviderRef, Queued, QueuedInput,
-    StateDir, StateRecord, StoreError, Totals, UserRecord, WorkerSession,
+    SpillCaps, StateDir, StateRecord, StoreError, Totals, UserRecord, WorkerSession,
 };
 use crate::tools::group::Groups;
+use crate::tools::{self, Backlog, Ledger, Spill, Window};
 use conversation::Conversation;
 use link::{Msg, Output};
 use resume::OpenTurn;
@@ -136,7 +139,7 @@ fn wait_for_init(rx: &Receiver<Msg>) -> Result<Option<(String, Init)>, String> {
                 .map(|init| Some((req.id, init)))
                 .map_err(|e| format!("cannot read internal.init: {e}"))
         }
-        Ok(Msg::Frame(_) | Msg::Provider { .. }) => {
+        Ok(Msg::Frame(_) | Msg::Provider { .. } | Msg::Tool { .. }) => {
             Err("the first frame is not internal.init".to_owned())
         }
         Ok(Msg::Eof) | Err(_) => Ok(None),
@@ -187,6 +190,8 @@ struct Turn {
     /// The provider the turn runs with, once resolved.
     binding: Option<Resolved>,
     step: Option<Step>,
+    /// The keys of the turn's last tool calls.
+    loops: Window,
 }
 
 impl Turn {
@@ -200,6 +205,7 @@ impl Turn {
             stop: None,
             binding: None,
             step: None,
+            loops: Window::default(),
         }
     }
 }
@@ -269,6 +275,15 @@ struct Worker {
     requests: u64,
     turn: Option<Turn>,
     groups: Groups,
+    /// The tools every request offers.
+    tools: Vec<ToolDef>,
+    /// Files read in this worker's life, for the read-before-edit check.
+    ledger: Ledger,
+    spill: Spill,
+    /// Shell calls started; each call's output carries its number.
+    shell_seq: u64,
+    /// Shell output in the queue, shared with the readers.
+    backlog: Backlog,
 }
 
 impl Worker {
@@ -285,6 +300,8 @@ impl Worker {
             .chain(init.resume_provider)
             .map(|resolved| (resolved.name.clone(), resolved))
             .collect();
+        let caps = SpillCaps::new(init.limits.max_store_bytes.unwrap_or(u64::MAX));
+        let spill = Spill::new(session.dir(), caps);
         Self {
             sid,
             session,
@@ -309,6 +326,11 @@ impl Worker {
             requests: 0,
             turn: None,
             groups: Groups::default(),
+            tools: tools::built_in(),
+            ledger: Ledger::default(),
+            spill,
+            shell_seq: 0,
+            backlog: Backlog::default(),
         }
     }
 
@@ -362,6 +384,7 @@ impl Worker {
             let flow = match msg {
                 Some(Msg::Frame(frame)) => self.on_frame(frame),
                 Some(Msg::Provider { attempt, event }) => self.on_provider(attempt, event),
+                Some(Msg::Tool { call, data }) => self.on_tool(call, data),
                 Some(Msg::Eof) => return self.supervisor_gone(),
                 None => self.on_deadline(),
             };
@@ -870,8 +893,9 @@ impl Worker {
     /// disk: a turn waiting for callback results goes on with a `running`
     /// record, and the init grant is used. Inputs its start took whose
     /// user items are not on disk become its user items. Its usage goes
-    /// on from the steps stored before. With `binding_error`, its binding
-    /// did not resolve and it fails.
+    /// on from the steps stored before. A turn whose last item is its final
+    /// answer ends completed without another step. With `binding_error`,
+    /// its binding did not resolve and it fails.
     fn resume_turn(
         &mut self,
         open: OpenTurn,
@@ -880,6 +904,7 @@ impl Worker {
         self.turn = Some(Turn {
             usage: open.usage,
             next_step: open.last_step + 1,
+            stop: open.stop,
             ..Turn::new(open.turn, self.limits.turn_max_s)
         });
         if open.waiting {
@@ -898,6 +923,17 @@ impl Worker {
         let users = self.append_inputs(open.turn, pending, None)?;
         let mut inputs = open.inputs;
         inputs.extend(users.iter().map(|u| u.id));
+        if open.answered {
+            self.emit(&Event::TurnStarted(TurnStarted {
+                agent_id: self.sid.clone(),
+                turn: open.turn,
+                cause: TurnCause::Resume,
+                inputs,
+            }));
+            self.end_turn(&End::Completed)?;
+            self.after_turn();
+            return Ok(());
+        }
         self.run_turn(open.turn, TurnCause::Resume, inputs, users, binding_error)
     }
 
@@ -1023,15 +1059,20 @@ impl Worker {
         })
     }
 
-    /// Stops the turn's attempt and tool groups and records how the turn
-    /// ended.
+    /// Stops the turn's attempt, gives the step's remaining tool calls
+    /// their results, stops the tool groups and records how the turn ended.
     fn end_turn(&mut self, end: &End) -> Result<(), StoreError> {
         let Some(turn) = &mut self.turn else {
             return Ok(());
         };
-        if let Some(mut step) = turn.step.take() {
+        if let Some(step) = &mut turn.step {
             step.abandon();
         }
+        self.close_calls(end)?;
+        let Some(turn) = &mut self.turn else {
+            return Ok(());
+        };
+        turn.step = None;
         let (number, usage, stop) = (turn.number, turn.usage, turn.stop);
         self.stop_groups(true);
         self.finish_turn(number, usage, stop, end, &EndRecord::WithUsage)?;

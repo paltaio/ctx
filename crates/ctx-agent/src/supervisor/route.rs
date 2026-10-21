@@ -18,6 +18,7 @@ use super::{
 };
 use crate::history;
 use crate::log;
+use crate::prompt;
 use crate::protocol::{
     AgentModel, DecodeError, ErrorCode, ErrorReason, Event, OkFrame, ReqFrame, Request, ResFrame,
     SessionCompact, SessionCreate, SessionCreateOk, SessionHistory, SessionList, SessionListOk,
@@ -25,7 +26,7 @@ use crate::protocol::{
     WireError,
 };
 use crate::provider::CapabilitySource;
-use crate::store::{ClientInput, IndexEntry, NewProvider, NewSession, ProviderRef};
+use crate::store::{self, ClientInput, IndexEntry, NewProvider, NewSession, ProviderRef};
 use crate::transport::Encoded;
 
 /// A session's worker as a request sees it.
@@ -158,6 +159,12 @@ impl Hub {
         };
         let attach = accepted.attach;
         let has_input = accepted.input.is_some();
+        let now = store::now();
+        let context = prompt::context_item(
+            &accepted.cwd,
+            self.config_dir(),
+            now.get(..10).unwrap_or_default(),
+        );
         let new = NewSession {
             parent: parent.as_ref().map(|p| p.sid.clone()),
             root: parent.as_ref().map(|p| p.root.clone()),
@@ -171,7 +178,7 @@ impl Hub {
             subagents: accepted.subagents,
             tools: accepted.tools,
             title: accepted.title,
-            context: accepted.context,
+            context,
             input: accepted.input,
         };
         let created = match self.lock.create_session(new) {

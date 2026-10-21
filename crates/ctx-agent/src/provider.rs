@@ -21,9 +21,10 @@ mod fake_tests;
 pub use capability::{BindingError, CapabilitySet, CapabilitySource, WINDOW_MARGIN, check_binding};
 pub use effort::{RequestFields, request_fields, sent_max_tokens};
 pub use message::{
-    AssistantMessage, Endpoint, Message, Replay, StepOutput, StepStop, ToolResultMessage,
+    AssistantMessage, Endpoint, Message, Replay, StepOutput, StepStop, ToolDef, ToolResultMessage,
     anthropic_tool_id, parse_arguments,
 };
 pub use response::{Outcome, Response};
+pub(crate) use retry::cut;
 pub use retry::{Failure, FailureKind, RetryAfter, random_draw, retry_delay};
 pub use tokens::{Accounting, Estimate, Projection, ceiling, normalize_usage};

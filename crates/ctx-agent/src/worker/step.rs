@@ -1,6 +1,6 @@
 //! A turn's steps. Each step sends the conversation to the provider on an
 //! attempt thread, streams what arrives to clients, sends the step again
-//! after a retryable failure, and stores the output.
+//! after a retryable failure, stores the output and runs its tool calls.
 //!
 //! Everything here runs on the worker's main thread, between frames taken
 //! off its queue; nothing blocks on a provider socket.
@@ -8,6 +8,7 @@
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use super::calls::{Calls, PendingCall};
 use super::link::Msg;
 use super::turn::End;
 use super::{Flow, Worker};
@@ -24,9 +25,7 @@ use crate::provider::{
     CapabilitySet, Estimate, Failure, FailureKind, Response, StepOutput, StepStop, random_draw,
     request_fields, retry_delay,
 };
-use crate::store::{
-    AssistantRecord, Item, NeutralPart, StoreError, StoredPart, ToolResultRecord, UserRecord,
-};
+use crate::store::{AssistantRecord, Item, NeutralPart, StoreError, StoredPart, UserRecord};
 
 /// An attempt that receives nothing for this long fails.
 const IDLE: Duration = Duration::from_mins(1);
@@ -35,8 +34,6 @@ const INFLIGHT_BYTES: usize = 64 << 10;
 /// Sent to the model after a Length stop cut one of its tool calls.
 const CUT_CALL_NOTE: &str =
     "[your last tool call was cut off by the output limit; make smaller calls]";
-/// Why the tool calls of a step get no run.
-const NO_TOOLS: &str = "tool calls are not available in this build";
 
 /// The provider a turn runs with.
 #[derive(Debug, Clone)]
@@ -63,6 +60,8 @@ pub(super) struct Step {
     /// Thinking modes the step was sent again with.
     thinking_tried: Vec<Thinking>,
     phase: Phase,
+    /// The tool calls of the stored item, once it is stored.
+    pub(super) calls: Option<Box<Calls>>,
 }
 
 #[derive(Debug)]
@@ -97,6 +96,7 @@ impl Step {
             retries: 0,
             thinking_tried: Vec::new(),
             phase: Phase::Settling,
+            calls: None,
         }
     }
 
@@ -151,8 +151,9 @@ enum Due {
 
 impl Worker {
     /// Work the main loop does between frames: provider events held back
-    /// while a cancel waited in the queue, then the next step of the turn.
-    /// Nothing moves while a cancel is on its way.
+    /// while a cancel waited in the queue, then the next step of the turn
+    /// or the next tool call of its step. Nothing moves while a cancel is
+    /// on its way.
     pub(super) fn advance(&mut self) -> Flow {
         if self.cancel.load(Ordering::SeqCst) > 0 {
             return Flow::Continue;
@@ -162,19 +163,45 @@ impl Worker {
                 return self.store_failed(&e, None);
             }
         }
-        let ready = self.turn.as_ref().is_some_and(|turn| turn.step.is_none());
-        if ready && let Err(e) = self.start_step() {
-            return self.store_failed(&e, None);
+        let done = match self.turn.as_ref().map(|turn| turn.step.as_ref()) {
+            Some(None) => self.start_step(),
+            Some(Some(step)) if step.calls.as_ref().is_some_and(|c| c.ready()) => {
+                self.run_next_call()
+            }
+            _ => Ok(()),
+        };
+        match done {
+            Ok(()) => Flow::Continue,
+            Err(e) => self.store_failed(&e, None),
         }
-        Flow::Continue
     }
 
     /// The nearest time something is due: the turn's end, the running
-    /// attempt's idle limit, or the next attempt.
+    /// attempt's idle limit, the next attempt, what a running shell call
+    /// needs, or now when a step or a tool call can start.
     pub(super) fn next_deadline(&self) -> Option<Instant> {
         let turn = self.turn.as_ref()?;
-        let step = turn.step.as_ref().and_then(Step::deadline);
-        Some(step.map_or(turn.deadline, |at| at.min(turn.deadline)))
+        let Some(step) = turn.step.as_ref() else {
+            return Some(self.now_unless_cancelled(turn.deadline));
+        };
+        if let Some(calls) = &step.calls {
+            return Some(match calls.deadline() {
+                Some(at) => at.min(turn.deadline),
+                None => self.now_unless_cancelled(turn.deadline),
+            });
+        }
+        let at = step.deadline();
+        Some(at.map_or(turn.deadline, |at| at.min(turn.deadline)))
+    }
+
+    /// Now, for work that can start at once; while a cancel is on its way
+    /// nothing starts, and `otherwise` is the deadline.
+    fn now_unless_cancelled(&self, otherwise: Instant) -> Instant {
+        if self.cancel.load(Ordering::SeqCst) > 0 {
+            otherwise
+        } else {
+            Instant::now()
+        }
     }
 
     /// Runs what [`Worker::next_deadline`] said is due.
@@ -198,7 +225,7 @@ impl Worker {
             }
         };
         let done = match due {
-            None => Ok(()),
+            None => self.shell_progress(),
             Some(Due::Timeout) => {
                 let limit_s = self.limits.turn_max_s;
                 self.end_with(&End::Timeout { limit_s })
@@ -243,7 +270,11 @@ impl Worker {
             reasoning,
             text_omitted,
             reasoning_omitted,
-            tools: Vec::new(),
+            tools: step
+                .calls
+                .as_ref()
+                .map(|c| c.inflight())
+                .unwrap_or_default(),
         })
     }
 
@@ -288,7 +319,7 @@ impl Worker {
     }
 
     /// Ends the turn and asks for a slot when inputs wait.
-    fn end_with(&mut self, end: &End) -> Result<(), StoreError> {
+    pub(super) fn end_with(&mut self, end: &End) -> Result<(), StoreError> {
         self.end_turn(end)?;
         self.after_turn();
         Ok(())
@@ -346,6 +377,7 @@ impl Worker {
             model: &binding.model,
             system: &system,
             messages: self.conversation.messages(),
+            tools: &self.tools,
             caps: &caps,
             fields: &fields.fields,
             cache_ttl: self.config.cache_ttl,
@@ -568,13 +600,20 @@ impl Worker {
             return self.end_with(&end);
         }
         let cut_call = matches!(output.stop, StepStop::Length { cut_call: true });
-        let calls: Vec<(String, String)> = output
+        let calls: Vec<PendingCall> = output
             .parts
             .iter()
             .filter_map(|part| match part {
-                NeutralPart::ToolCall { call_id, name, .. } => {
-                    Some((call_id.clone(), name.clone()))
-                }
+                NeutralPart::ToolCall {
+                    call_id,
+                    name,
+                    args,
+                    ..
+                } => Some(PendingCall {
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                    args: args.clone(),
+                }),
                 _ => None,
             })
             .collect();
@@ -599,11 +638,14 @@ impl Worker {
             self.emit_item(item);
         }
         self.step_usage(&binding, usage, estimated);
+        if !calls.is_empty() {
+            if let Some(step) = self.step_mut() {
+                step.calls = Some(Box::new(Calls::new(turn_number, number, calls, cut_call)));
+            }
+            return Ok(());
+        }
         if let Some(turn) = &mut self.turn {
             turn.step = None;
-        }
-        if !calls.is_empty() {
-            return self.skip_calls(turn_number, calls);
         }
         if cut_call {
             return self.note_cut_call(turn_number);
@@ -611,29 +653,8 @@ impl Worker {
         self.end_with(&End::Completed)
     }
 
-    /// Gives each tool call of the step a result saying it did not run,
-    /// and fails the turn: this build runs no tools.
-    fn skip_calls(&mut self, turn: u64, calls: Vec<(String, String)>) -> Result<(), StoreError> {
-        for (call_id, name) in calls {
-            let item = self.append(Item::ToolResult(ToolResultRecord {
-                at: String::new(),
-                id: 0,
-                turn,
-                call_id,
-                name,
-                ok: false,
-                content: vec![StoredPart::Text {
-                    text: format!("[not run: {NO_TOOLS}]"),
-                }],
-                spill: None,
-            }))?;
-            self.emit_item(item);
-        }
-        self.end_with(&End::failed(Reason::Internal, NO_TOOLS))
-    }
-
     /// Tells the model its last call was cut off; the next step follows.
-    fn note_cut_call(&mut self, turn: u64) -> Result<(), StoreError> {
+    pub(super) fn note_cut_call(&mut self, turn: u64) -> Result<(), StoreError> {
         let item = self.append(Item::User(UserRecord {
             at: String::new(),
             id: 0,

@@ -2,8 +2,8 @@
 
 use std::collections::BTreeSet;
 
-use crate::protocol::{SessionState, Usage};
-use crate::store::Record;
+use crate::protocol::{SessionState, Stop, Usage};
+use crate::store::{NeutralPart, Record};
 
 /// A turn the transcript shows in progress that a resume continues.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +21,11 @@ pub(super) struct OpenTurn {
     pub(super) usage: Usage,
     /// The highest `step` of its assistant items, 0 when it has none.
     pub(super) last_step: u64,
+    /// The stop of its last assistant item.
+    pub(super) stop: Option<Stop>,
+    /// The last item of the active segment is its assistant item with no
+    /// tool call: the turn has its final answer and needs no other step.
+    pub(super) answered: bool,
 }
 
 /// The turn in progress at the end of `records`, when a resume continues
@@ -55,22 +60,42 @@ pub(super) fn open_turn(records: &[Record], pending: &BTreeSet<u64>) -> Option<O
     let mut inputs = Vec::new();
     let mut usage = Usage::default();
     let mut last_step = 0;
+    let mut stop = None;
+    let mut answered = false;
     for record in records {
         match record {
-            Record::User(r) if r.turn == turn => {
-                has_item = true;
-                inputs.push(r.id);
+            Record::User(r) => {
+                if r.turn == turn {
+                    has_item = true;
+                    inputs.push(r.id);
+                }
+                answered = false;
             }
-            Record::Assistant(r) if r.turn == turn => {
-                has_item = true;
-                usage.add(&r.usage);
-                last_step = last_step.max(r.step);
+            Record::Assistant(r) => {
+                answered = false;
+                if r.turn == turn {
+                    has_item = true;
+                    answered = !r
+                        .parts
+                        .iter()
+                        .any(|p| matches!(p, NeutralPart::ToolCall { .. }));
+                    usage.add(&r.usage);
+                    last_step = last_step.max(r.step);
+                    stop = Some(r.stop);
+                }
             }
-            Record::ToolResult(r) if r.turn == turn => has_item = true,
-            Record::Compaction(r) if r.turn == turn => has_item = true,
+            Record::ToolResult(r) => {
+                has_item |= r.turn == turn;
+                answered = false;
+            }
+            Record::Compaction(r) => {
+                has_item |= r.turn == turn;
+                answered = false;
+            }
             _ => {}
         }
     }
+    let answered = answered && taken.is_empty();
     (!compact && (has_item || !taken.is_empty())).then(|| OpenTurn {
         turn,
         waiting: last.state == SessionState::WaitingInput,
@@ -78,6 +103,8 @@ pub(super) fn open_turn(records: &[Record], pending: &BTreeSet<u64>) -> Option<O
         taken,
         usage,
         last_step,
+        stop,
+        answered,
     })
 }
 
@@ -247,6 +274,70 @@ mod tests {
             compaction(2, 1),
         ];
         assert_eq!(open_turn(&records, &pending(&[1])), None);
+    }
+
+    fn with_parts(record: Record, parts: Vec<NeutralPart>, stop: Stop) -> Record {
+        match record {
+            Record::Assistant(mut a) => {
+                a.parts = parts;
+                a.stop = stop;
+                Record::Assistant(a)
+            }
+            other => other,
+        }
+    }
+
+    #[test]
+    fn a_final_answer_as_the_last_item_needs_no_other_step() {
+        let answer = with_parts(
+            assistant(3, 1, 1, 4),
+            vec![NeutralPart::Text {
+                text: "done".into(),
+            }],
+            Stop::End,
+        );
+        let records = [
+            user(1, 0, vec![]),
+            queued(1),
+            running(1),
+            user(2, 1, vec![1]),
+            answer.clone(),
+        ];
+        let open = open_turn(&records, &pending(&[])).expect("continues");
+        assert!(open.answered);
+        assert_eq!(open.stop, Some(Stop::End));
+
+        let call = NeutralPart::ToolCall {
+            call_id: "c1".into(),
+            name: "shell".into(),
+            args: "{}".into(),
+            extras: None,
+        };
+        let calling = with_parts(assistant(3, 1, 1, 4), vec![call], Stop::ToolUse);
+        let records = [user(1, 0, vec![]), running(1), user(2, 1, vec![]), calling];
+        let open = open_turn(&records, &pending(&[])).expect("continues");
+        assert!(!open.answered);
+        assert_eq!(open.stop, Some(Stop::ToolUse));
+
+        let earlier_turn = [user(1, 0, vec![]), answer, running(2), user(4, 2, vec![])];
+        let open = open_turn(&earlier_turn, &pending(&[])).expect("continues");
+        assert!(!open.answered);
+        assert_eq!(open.stop, None);
+    }
+
+    #[test]
+    fn inputs_still_to_take_mean_another_step() {
+        let answer = with_parts(
+            assistant(2, 1, 1, 4),
+            vec![NeutralPart::Text {
+                text: "done".into(),
+            }],
+            Stop::End,
+        );
+        let records = [user(1, 0, vec![]), queued(1), running(1), answer];
+        let open = open_turn(&records, &pending(&[1])).expect("continues");
+        assert_eq!(open.taken, [1]);
+        assert!(!open.answered);
     }
 
     #[test]

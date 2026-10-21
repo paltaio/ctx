@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -466,6 +467,12 @@ impl Hub {
                 log::error(format_args!("session {sid}: {e}"));
             }
         }
+    }
+
+    /// The directory of the config file, which holds the global
+    /// instruction file.
+    pub(super) fn config_dir(&self) -> &Path {
+        self.file.dir()
     }
 
     /// Reads the config file again; a failure keeps the last good settings

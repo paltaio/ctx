@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use super::capability::CapabilitySet;
 use super::http::HttpRequest;
 use super::message::{
-    Endpoint, Message, Replay, StepOutput, StepStop, ToolResultMessage, anthropic_tool_id,
+    Endpoint, Message, Replay, StepOutput, StepStop, ToolDef, ToolResultMessage, anthropic_tool_id,
     parse_arguments,
 };
 use super::retry::Failure;
@@ -35,6 +35,8 @@ pub struct RequestInput<'a> {
     /// Empty sends no system prompt.
     pub system: &'a str,
     pub messages: &'a [Message],
+    /// The tools the model may call, in the order they are sent.
+    pub tools: &'a [ToolDef],
     pub caps: &'a CapabilitySet,
     /// The effort and output cap fields of [`super::request_fields`].
     pub fields: &'a Map<String, Value>,
@@ -55,15 +57,34 @@ pub fn request(input: &RequestInput<'_>) -> HttpRequest {
     body.insert("model".into(), input.model.into());
     body.insert("stream".into(), true.into());
     let cache = input.caps.cache == CacheMode::Anthropic;
-    if !input.system.is_empty() {
+    let prefix_breakpoint = match input.cache_ttl {
+        CacheTtl::OneHour => json!({"type": "ephemeral", "ttl": "1h"}),
+        CacheTtl::FiveMinutes => json!({"type": "ephemeral"}),
+    };
+    let mut tools: Vec<Value> = input
+        .tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "name": tool.name,
+                "description": tool.description,
+                "input_schema": tool.schema,
+            })
+        })
+        .collect();
+    if input.system.is_empty() {
+        if cache && let Some(last) = tools.last_mut() {
+            last["cache_control"] = prefix_breakpoint;
+        }
+    } else {
         let mut block = json!({"type": "text", "text": input.system});
         if cache {
-            block["cache_control"] = match input.cache_ttl {
-                CacheTtl::OneHour => json!({"type": "ephemeral", "ttl": "1h"}),
-                CacheTtl::FiveMinutes => json!({"type": "ephemeral"}),
-            };
+            block["cache_control"] = prefix_breakpoint;
         }
         body.insert("system".into(), json!([block]));
+    }
+    if !tools.is_empty() {
+        body.insert("tools".into(), tools.into());
     }
     if cache {
         body.insert("cache_control".into(), json!({"type": "ephemeral"}));

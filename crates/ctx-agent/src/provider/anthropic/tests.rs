@@ -16,7 +16,7 @@ use crate::provider::fake::{
 };
 use crate::provider::http::{self, AttemptEvent};
 use crate::provider::{
-    CapabilitySource, FailureKind, Outcome, Response, ToolResultMessage, request_fields,
+    CapabilitySource, FailureKind, Outcome, Response, ToolDef, ToolResultMessage, request_fields,
 };
 use crate::store::AssistantRecord;
 
@@ -40,6 +40,21 @@ fn caps(provider: &InlineProvider, model: &str) -> CapabilitySet {
     CapabilitySet::resolve(CapabilitySource::from(provider), model)
 }
 
+fn tools() -> Vec<ToolDef> {
+    vec![
+        ToolDef {
+            name: "read".into(),
+            description: "Read a file.".into(),
+            schema: json!({"type": "object"}),
+        },
+        ToolDef {
+            name: "shell".into(),
+            description: "Run a command.".into(),
+            schema: json!({"type": "object"}),
+        },
+    ]
+}
+
 fn user(text: &str) -> Message {
     Message::User(vec![StoredPart::Text { text: text.into() }])
 }
@@ -55,6 +70,7 @@ fn step_request(fake: &FakeProvider, messages: &[Message]) -> HttpRequest {
         model: "claude-sonnet-5-5",
         system: "be brief",
         messages,
+        tools: &[],
         caps: &caps,
         fields: &fields.fields,
         cache_ttl: CacheTtl::FiveMinutes,
@@ -658,6 +674,7 @@ fn the_request_carries_auth_cache_breakpoints_and_the_conversation() {
         model,
         system: "be brief",
         messages: &messages,
+        tools: &tools(),
         caps: &caps,
         fields: &fields.fields,
         cache_ttl: CacheTtl::OneHour,
@@ -689,7 +706,14 @@ fn the_request_carries_auth_cache_breakpoints_and_the_conversation() {
                 "cache_control": {"type": "ephemeral", "ttl": "1h"}}])
     );
     assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
-    assert!(body.get("tools").is_none() && body.get("tool_choice").is_none());
+    assert_eq!(
+        body["tools"],
+        json!([
+            {"name": "read", "description": "Read a file.", "input_schema": {"type": "object"}},
+            {"name": "shell", "description": "Run a command.", "input_schema": {"type": "object"}}
+        ])
+    );
+    assert!(body.get("tool_choice").is_none());
     assert!(body.get("temperature").is_none());
     assert_eq!(
         body["messages"],
@@ -723,6 +747,7 @@ fn auth_follows_the_profile_and_no_cache_mode_sends_no_breakpoints() {
             model,
             system: "",
             messages: &[user("hi")],
+            tools: &tools(),
             caps: &caps,
             fields: &Map::new(),
             cache_ttl: CacheTtl::OneHour,
@@ -753,6 +778,41 @@ fn auth_follows_the_profile_and_no_cache_mode_sends_no_breakpoints() {
     let body: Value = serde_json::from_slice(&sent.body).expect("JSON body");
     assert!(body.get("system").is_none());
     assert!(body.get("cache_control").is_none());
+    assert!(body["tools"][1].get("cache_control").is_none());
+}
+
+#[test]
+fn without_system_text_the_prefix_breakpoint_goes_on_the_last_tool() {
+    let provider = provider("https://api.anthropic.com");
+    let model = "claude-sonnet-5-5";
+    let caps = caps(&provider, model);
+    let build = |system: &str, tools: &[ToolDef]| {
+        let sent = request(&RequestInput {
+            provider: &provider,
+            model,
+            system,
+            messages: &[user("hi")],
+            tools,
+            caps: &caps,
+            fields: &Map::new(),
+            cache_ttl: CacheTtl::FiveMinutes,
+            dir: Path::new("/nonexistent"),
+        });
+        serde_json::from_slice::<Value>(&sent.body).expect("JSON body")
+    };
+    let body = build("", &tools());
+    assert!(body.get("system").is_none());
+    assert!(body["tools"][0].get("cache_control").is_none());
+    assert_eq!(
+        body["tools"][1]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
+    let first = build("", &tools());
+    assert_eq!(body.to_string(), first.to_string());
+    let body = build("be brief", &tools());
+    assert!(body["tools"][1].get("cache_control").is_none());
+    assert!(build("", &[]).get("tools").is_none());
 }
 
 #[test]

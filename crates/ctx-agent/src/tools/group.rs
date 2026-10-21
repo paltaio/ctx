@@ -45,6 +45,13 @@ pub fn kill_group(id: u32) -> io::Result<()> {
     signal_group(group_pid(id)?, Signal::SIGKILL)
 }
 
+/// How a group's leader ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaderExit {
+    Code(i32),
+    Signal(i32),
+}
+
 /// A command running as the leader of its own process group.
 #[derive(Debug)]
 pub struct ProcessGroup {
@@ -67,11 +74,19 @@ impl ProcessGroup {
 
     /// Whether the leader has exited. The leader is left unreaped.
     pub fn leader_exited(&self) -> io::Result<bool> {
+        self.leader_exit().map(|exit| exit.is_some())
+    }
+
+    /// How the leader ended, once it has. The leader is left unreaped.
+    pub fn leader_exit(&self) -> io::Result<Option<LeaderExit>> {
         let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
         loop {
             match waitid(Id::Pid(self.pgid), flags) {
-                Ok(WaitStatus::StillAlive) => return Ok(false),
-                Ok(_) => return Ok(true),
+                Ok(WaitStatus::Exited(_, code)) => return Ok(Some(LeaderExit::Code(code))),
+                Ok(WaitStatus::Signaled(_, signal, _)) => {
+                    return Ok(Some(LeaderExit::Signal(signal as i32)));
+                }
+                Ok(_) => return Ok(None),
                 Err(Errno::EINTR) => {}
                 Err(e) => return Err(e.into()),
             }
@@ -81,6 +96,17 @@ impl ProcessGroup {
     /// Sends `signal` to every process of the group.
     pub fn signal(&self, signal: Signal) -> io::Result<()> {
         signal_group(self.pgid, signal)
+    }
+
+    /// SIGTERM to the group, then SIGKILL once the leader has exited or
+    /// `grace` has passed. The leader is left unreaped.
+    pub fn kill(&self, grace: Duration) {
+        let _ = self.signal(Signal::SIGTERM);
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline && !self.leader_exited().unwrap_or(true) {
+            thread::sleep(POLL);
+        }
+        let _ = self.signal(Signal::SIGKILL);
     }
 
     /// Waits for the leader and reaps it. The group is not signaled again.
@@ -252,6 +278,43 @@ mod tests {
         assert!(!exited(background), "a released group was signaled");
         kill(Pid::from_raw(background), Signal::SIGKILL).expect("clean up");
         wait_exited(background);
+    }
+
+    fn wait_leader(group: &ProcessGroup) -> LeaderExit {
+        let until = Instant::now() + WAIT;
+        loop {
+            if let Some(exit) = group.leader_exit().expect("waitid") {
+                return exit;
+            }
+            assert!(Instant::now() < until, "the leader did not exit");
+            thread::sleep(POLL);
+        }
+    }
+
+    #[test]
+    fn the_leader_exit_is_read_without_reaping() {
+        let mut groups = Groups::default();
+        let (id, _) = start(&mut groups, "echo ready > \"$OUT\"; exit 3");
+        let group = groups.get_mut(id).expect("group is running");
+        assert_eq!(wait_leader(group), LeaderExit::Code(3));
+        assert_eq!(wait_leader(group), LeaderExit::Code(3));
+        let status = groups.release(id).expect("running").expect("reaped");
+        assert_eq!(status.code(), Some(3));
+    }
+
+    #[test]
+    fn kill_leaves_the_killed_leader_unreaped() {
+        let mut groups = Groups::default();
+        let (id, _) = start(&mut groups, "trap '' TERM; echo ready > \"$OUT\"; sleep 30");
+        let group = groups.get_mut(id).expect("group is running");
+        let started = Instant::now();
+        group.kill(Duration::from_millis(300));
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert_eq!(
+            wait_leader(group),
+            LeaderExit::Signal(Signal::SIGKILL as i32)
+        );
+        assert!(groups.release(id).is_some());
     }
 
     #[test]

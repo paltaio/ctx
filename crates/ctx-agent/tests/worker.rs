@@ -20,9 +20,9 @@ use ctx_agent::protocol::{
     Usage,
 };
 use ctx_agent::store::{
-    AssistantRecord, InputPart, Item, Native, NewProvider, NewSession, QueuedInput, StateDir,
-    StateRecord, StoredPart, StoredSystem, StoredSystemMode, SupervisorLock, SupervisorMode,
-    Totals, UserRecord, WorkerSession,
+    AssistantRecord, InputPart, Item, Native, NeutralPart, NewProvider, NewSession, QueuedInput,
+    StateDir, StateRecord, StoredPart, StoredSystem, StoredSystemMode, SupervisorLock,
+    SupervisorMode, Totals, UserRecord, WorkerSession,
 };
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -1279,7 +1279,12 @@ fn a_resumed_turn_counts_the_usage_of_steps_stored_before() {
             dialect: Dialect::Chat,
             base_url: "http://127.0.0.1:9/v1".into(),
             model: "fake-model".into(),
-            parts: Vec::new(),
+            parts: vec![NeutralPart::ToolCall {
+                call_id: "call_1".into(),
+                name: "shell".into(),
+                args: "{}".into(),
+                extras: None,
+            }],
             native: Native {
                 dialect: Dialect::Chat,
                 json: json!({}),
@@ -1839,29 +1844,6 @@ fn a_cut_call_runs_another_step_and_the_step_cap_holds_across_a_kill() {
 }
 
 #[test]
-fn tool_calls_get_not_run_results_and_fail_the_turn() {
-    let setup = setup(Some("go"));
-    let call = Block::call("toolu_7", "shell", &["{\"command\": ", "\"ls\"}"]);
-    let fake = FakeProvider::start([Reply::sse(anthropic_stream(&[call], "tool_use", TOKENS))]);
-    let (finished, _) = run_turn(&setup, &init_for(&setup, &fake));
-    assert_eq!(
-        finished["data"]["error"],
-        json!({"kind": "internal", "message": "tool calls are not available in this build"})
-    );
-    assert_eq!(finished["data"]["stop"], "tool_use");
-    let results = setup.records_of("tool_result");
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0]["call_id"], "toolu_7");
-    assert_eq!(results[0]["ok"], false);
-    assert_eq!(
-        results[0]["content"],
-        json!([{"type": "text", "text": "[not run: tool calls are not available in this build]"}])
-    );
-    let assistant = &setup.records_of("assistant")[0];
-    assert_eq!(assistant["parts"][0]["args"], "{\"command\": \"ls\"}");
-}
-
-#[test]
 fn a_turn_over_turn_max_s_times_out() {
     let setup = setup(Some("go"));
     let fake = FakeProvider::start([held(LONG)]);
@@ -2005,15 +1987,21 @@ fn a_provider_over_https_is_trusted_through_ssl_cert_file() {
     assert_eq!(fake.requests().len(), 1);
 }
 
-/// The Anthropic API through a proxy: `CTX_LIVE_PROXY_ORIGIN` is its
-/// origin, without `/v1`, and `CTX_LIVE_PROXY_KEY` its key.
-#[test]
-#[ignore = "calls a live provider"]
-fn anthropic_text_turn() {
+/// The origin and key of a proxy to the Anthropic API:
+/// `CTX_LIVE_PROXY_ORIGIN` is its origin, without `/v1`, and
+/// `CTX_LIVE_PROXY_KEY` its key.
+fn live_proxy() -> (String, String) {
     let origin = std::env::var("CTX_LIVE_PROXY_ORIGIN")
         .unwrap_or_else(|_| unreachable!("set CTX_LIVE_PROXY_ORIGIN to the proxy origin"));
     let key = std::env::var("CTX_LIVE_PROXY_KEY")
         .unwrap_or_else(|_| unreachable!("set CTX_LIVE_PROXY_KEY to the proxy key"));
+    (origin, key)
+}
+
+#[test]
+#[ignore = "calls a live provider"]
+fn anthropic_text_turn() {
+    let (origin, key) = live_proxy();
     let setup = live_setup();
     let mut live = profile(&origin);
     live.provider.api_key = Some(Secret::new(key));
@@ -2037,6 +2025,33 @@ fn anthropic_text_turn() {
     assert!(!item_text(assistant).trim().is_empty());
 }
 
+/// A read the model is told to do and the edit after it, on a live
+/// provider: the file changes as asked and the turn completes.
+#[test]
+#[ignore = "calls a live provider"]
+fn anthropic_tool_turn() {
+    let (origin, key) = live_proxy();
+    let setup = setup_with(
+        "claude-sonnet-5-5",
+        Some(
+            "Read notes.txt, then use the edit tool to replace beta with gamma in it. Then reply done.",
+        ),
+    );
+    let notes = setup.tmp.path().join("notes.txt");
+    fs::write(&notes, "alpha\nbeta\n").expect("notes");
+    let mut live = profile(&origin);
+    live.provider.api_key = Some(Secret::new(key));
+    live.provider.default_model = Some("claude-sonnet-5-5".into());
+    let mut worker = spawn(&setup);
+    worker.init(&init_frame(&setup, Some(live), None, limits()));
+    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed", "{finished}");
+    assert_eq!(fs::read_to_string(&notes).expect("notes"), "alpha\ngamma\n");
+    let results = setup.records_of("tool_result");
+    let ran = |tool: &str| results.iter().any(|r| r["name"] == tool && r["ok"] == true);
+    assert!(ran("read") && ran("edit"), "{results:#?}");
+}
+
 /// A session on `claude-sonnet-5-5` whose input asks for a short answer
 /// without tools.
 fn live_setup() -> Setup {
@@ -2044,4 +2059,709 @@ fn live_setup() -> Setup {
         "claude-sonnet-5-5",
         Some("Reply with the single word ready. Do not use any tools."),
     )
+}
+
+/// One step that calls each `(id, tool, arguments)` in order.
+fn tool_step(calls: &[(&str, &str, &str)]) -> Reply {
+    let blocks: Vec<Block> = calls
+        .iter()
+        .map(|(id, name, args)| Block::call(id, name, &[args]))
+        .collect();
+    Reply::sse(anthropic_stream(&blocks, "tool_use", TOKENS))
+}
+
+/// The types of the frames from `call_id`'s `tool.started`, or from the
+/// first frame naming it, through its result's `item.added`.
+fn call_order(frames: &[Value], call_id: &str) -> Vec<String> {
+    let names =
+        |f: &Value| f["data"]["call_id"] == call_id || f["data"]["item"]["call_id"] == call_id;
+    let Some(start) = frames.iter().position(names) else {
+        return Vec::new();
+    };
+    let mut order = Vec::new();
+    for frame in &frames[start..] {
+        order.push(frame["type"].as_str().unwrap_or_default().to_owned());
+        if frame["type"] == "item.added" && frame["data"]["item"]["call_id"] == call_id {
+            break;
+        }
+    }
+    order
+}
+
+/// The result of `call_id` as `tool.finished` carried it.
+fn finished_call(frames: &[Value], call_id: &str) -> Value {
+    frames
+        .iter()
+        .find(|f| f["type"] == "tool.finished" && f["data"]["call_id"] == call_id)
+        .map_or_else(
+            || unreachable!("no tool.finished for {call_id}"),
+            |f| f["data"].clone(),
+        )
+}
+
+/// The stored result text of each tool call, by call id, in order.
+fn result_texts(setup: &Setup) -> Vec<(String, bool, String)> {
+    setup
+        .records_of("tool_result")
+        .iter()
+        .map(|r| {
+            (
+                r["call_id"].as_str().unwrap_or_default().to_owned(),
+                r["ok"] == true,
+                item_text(r),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_tool_turn_reads_edits_and_runs_a_shell_with_events_in_order() {
+    let setup = setup(Some("fix the notes"));
+    let notes = setup.tmp.path().join("notes.txt");
+    fs::write(&notes, "alpha\nbeta\n").expect("notes");
+    let command = "echo started; sleep 1; cat notes.txt";
+    let shell_args = json!({"command": command}).to_string();
+    let fake = FakeProvider::start([
+        tool_step(&[("toolu_r", "read", r#"{"path": "notes.txt"}"#)]),
+        tool_step(&[(
+            "toolu_e",
+            "edit",
+            r#"{"path": "notes.txt", "old_string": "beta", "new_string": "gamma"}"#,
+        )]),
+        tool_step(&[("toolu_s", "shell", shell_args.as_str())]),
+        text("done"),
+    ]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
+    let (output, mut frames) = worker.until("shell output", |f| {
+        is_event("tool.output")(f) && f["data"]["call_id"] == "toolu_s"
+    });
+    assert_eq!(output["data"]["chunk"], "started\n");
+    frames.push(output);
+    worker.request("w1", "session.attach", &json!({"session": setup.sid}));
+    let (snapshot, before) = worker.until("the snapshot", is_res("w1"));
+    frames.extend(before);
+    let inflight = &snapshot["data"]["inflight"];
+    assert_eq!(inflight["step"], 3);
+    assert_eq!(inflight["text"], "");
+    assert_eq!(
+        inflight["tools"],
+        json!([{"call_id": "toolu_s", "tool": "shell", "args": {"command": command},
+                "output_tail": "started\n"}])
+    );
+    let (finished, rest) = worker.until("turn end", is_event("turn.finished"));
+    frames.extend(rest);
+    assert_eq!(finished["data"]["status"], "completed");
+    assert_eq!(finished["data"]["stop"], "end");
+    assert_eq!(fs::read_to_string(&notes).expect("notes"), "alpha\ngamma\n");
+    check_tool_turn_frames(&setup, &frames);
+    check_tool_turn_records(&setup);
+    check_tool_turn_requests(&fake);
+    worker.request("w2", "session.attach", &json!({"session": setup.sid}));
+    assert_eq!(worker.ok("w2")["inflight"], Value::Null);
+}
+
+/// The calls' events: arguments, order within a call and after the
+/// step's usage, the group reports, and what `tool.finished` carries.
+fn check_tool_turn_frames(setup: &Setup, frames: &[Value]) {
+    let started = frames
+        .iter()
+        .find(|f| f["type"] == "tool.started" && f["data"]["call_id"] == "toolu_r")
+        .expect("read started");
+    assert_eq!(
+        started["data"],
+        json!({"agent_id": setup.sid, "call_id": "toolu_r", "tool": "read",
+               "args": {"path": "notes.txt"}})
+    );
+    assert_eq!(
+        call_order(frames, "toolu_r"),
+        [
+            "tool.started",
+            "internal.state",
+            "tool.finished",
+            "item.added"
+        ]
+    );
+    let shell_order = call_order(frames, "toolu_s");
+    assert_eq!(
+        shell_order.first().map(String::as_str),
+        Some("tool.started")
+    );
+    assert_eq!(
+        shell_order[shell_order.len() - 3..],
+        ["internal.state", "tool.finished", "item.added"]
+    );
+    assert!(shell_order.iter().any(|t| t == "tool.output"));
+    let pgids: Vec<bool> = frames
+        .iter()
+        .filter(|f| f["type"] == "internal.tool_pgid")
+        .map(|f| f["data"]["running"] == true)
+        .collect();
+    assert_eq!(pgids, [true, false]);
+    let usage_at = frames
+        .iter()
+        .position(|f| f["type"] == "usage")
+        .expect("step usage");
+    let first_call = frames
+        .iter()
+        .position(|f| f["type"] == "tool.started")
+        .expect("first call");
+    assert!(usage_at < first_call);
+    assert_eq!(
+        finished_call(frames, "toolu_r"),
+        json!({"call_id": "toolu_r", "ok": true, "result": "     1\talpha\n     2\tbeta"})
+    );
+    assert_eq!(
+        finished_call(frames, "toolu_e"),
+        json!({"call_id": "toolu_e", "ok": true,
+               "result": "Edited notes.txt: 1 replacement(s) at line(s) 2"})
+    );
+}
+
+/// The results stored in call order, between the assistant items.
+fn check_tool_turn_records(setup: &Setup) {
+    assert_eq!(
+        result_texts(setup),
+        [
+            ("toolu_r".into(), true, "     1\talpha\n     2\tbeta".into()),
+            (
+                "toolu_e".into(),
+                true,
+                "Edited notes.txt: 1 replacement(s) at line(s) 2".into()
+            ),
+            (
+                "toolu_s".into(),
+                true,
+                "started\nalpha\ngamma\n[exit code: 0]".into()
+            ),
+        ]
+    );
+    let kinds: Vec<String> = setup
+        .records()
+        .iter()
+        .map(|r| r["k"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "header",
+            "user",
+            "queued",
+            "state",
+            "user",
+            "assistant",
+            "tool_result",
+            "assistant",
+            "tool_result",
+            "assistant",
+            "tool_result",
+            "assistant",
+            "state"
+        ]
+    );
+}
+
+/// Every request offers the same four tools and no `tool_choice`; the
+/// next request carries the result.
+fn check_tool_turn_requests(fake: &FakeProvider) {
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 4);
+    let tools = requests[0].json()["tools"].clone();
+    let names: Vec<&str> = tools
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(names, ["read", "write", "edit", "shell"]);
+    for request in &requests {
+        let body = request.json();
+        assert_eq!(body["tools"], tools);
+        assert!(body.get("tool_choice").is_none());
+    }
+    let second = requests[1].json();
+    let messages = second["messages"].as_array().expect("messages");
+    assert_eq!(
+        messages.last().map(|m| m["content"].clone()),
+        Some(json!([{"type": "tool_result", "tool_use_id": "toolu_r",
+                     "content": [{"type": "text", "text": "     1\talpha\n     2\tbeta"}]}]))
+    );
+}
+
+#[test]
+fn unknown_tools_and_bad_arguments_get_error_results_and_the_turn_goes_on() {
+    let setup = setup(Some("go"));
+    let fake = FakeProvider::start([
+        tool_step(&[
+            ("t1", "grep", "{}"),
+            ("t2", "read", r#"{"path": "a"#),
+            ("t3", "read", "{}"),
+            ("t4", "write", r#"{"path": "new.txt", "content": "hi"}"#),
+        ]),
+        text("done"),
+    ]);
+    let (finished, frames) = run_turn(&setup, &init_for(&setup, &fake));
+    assert_eq!(finished["data"]["status"], "completed");
+    let unknown = "unknown tool grep; the tools are read, write, edit, shell";
+    let invalid = r#"{"INVALID_JSON":"{\"path\": \"a"}"#;
+    assert_eq!(
+        result_texts(&setup),
+        [
+            ("t1".into(), false, unknown.into()),
+            ("t2".into(), false, invalid.into()),
+            ("t3".into(), false, "missing required field path".into()),
+            (
+                "t4".into(),
+                true,
+                "Wrote 2 bytes to new.txt (new file)".into()
+            ),
+        ]
+    );
+    assert_eq!(
+        finished_call(&frames, "t1"),
+        json!({"call_id": "t1", "ok": false, "error": unknown})
+    );
+    for id in ["t1", "t2", "t3", "t4"] {
+        assert_eq!(
+            call_order(&frames, id),
+            [
+                "tool.started",
+                "internal.state",
+                "tool.finished",
+                "item.added"
+            ],
+            "{id}"
+        );
+    }
+    let started_t2 = frames
+        .iter()
+        .find(|f| f["type"] == "tool.started" && f["data"]["call_id"] == "t2")
+        .expect("t2 started");
+    assert_eq!(started_t2["data"]["args"], r#"{"path": "a"#);
+    assert_eq!(
+        fs::read_to_string(setup.tmp.path().join("new.txt")).expect("new file"),
+        "hi"
+    );
+    let second = fake.requests()[1].json();
+    let results = second["messages"]
+        .as_array()
+        .and_then(|m| m.last())
+        .map(|m| m["content"].clone())
+        .expect("results");
+    assert_eq!(results[0]["is_error"], true);
+    assert_eq!(results[0]["content"][0]["text"], unknown);
+    assert!(results[3].get("is_error").is_none());
+}
+
+#[test]
+fn the_shell_gets_its_three_streams_its_environment_and_the_working_directory() {
+    let setup = setup(Some("go"));
+    let command = r#"ls /proc/$$/fd; echo "$PAGER $GIT_PAGER $TERM $NO_COLOR $CTX_AGENT_SESSION"; pwd -P; echo oops >&2; exit 3"#;
+    let args = json!({"command": command}).to_string();
+    let fake = FakeProvider::start([tool_step(&[("s1", "shell", args.as_str())]), text("done")]);
+    run_turn(&setup, &init_for(&setup, &fake));
+    let cwd = fs::canonicalize(setup.tmp.path()).expect("cwd");
+    assert_eq!(
+        result_texts(&setup),
+        [(
+            "s1".into(),
+            true,
+            format!(
+                "0\n1\n2\ncat cat dumb 1 {}\n{}\noops\n[exit code: 3]",
+                setup.sid,
+                cwd.display()
+            )
+        )]
+    );
+}
+
+#[test]
+fn a_shell_past_its_timeout_is_killed_with_its_group() {
+    let setup = setup(Some("go"));
+    let args = json!({"command": "echo before; sleep 30 & sleep 30", "timeout_s": 1}).to_string();
+    let fake = FakeProvider::start([tool_step(&[("s1", "shell", args.as_str())]), text("done")]);
+    let started = Instant::now();
+    let (finished, frames) = run_turn(&setup, &init_for(&setup, &fake));
+    assert!(started.elapsed() < Duration::from_secs(8));
+    assert_eq!(finished["data"]["status"], "completed");
+    let text = "before\n[timed out after 1 s; process group killed]";
+    assert_eq!(
+        finished_call(&frames, "s1"),
+        json!({"call_id": "s1", "ok": false, "error": text})
+    );
+    assert_eq!(result_texts(&setup), [("s1".into(), false, text.into())]);
+}
+
+#[test]
+fn a_background_process_holding_the_output_is_drained_for_two_seconds() {
+    let setup = setup(Some("go"));
+    let args = json!({"command": "(sleep 5; echo late) & echo now"}).to_string();
+    let fake = FakeProvider::start([tool_step(&[("s1", "shell", args.as_str())]), text("done")]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
+    worker.until("the shell start", is_event("tool.started"));
+    let started = Instant::now();
+    worker.until("the shell end", is_event("tool.finished"));
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(2) && took < Duration::from_secs(5),
+        "{took:?}"
+    );
+    worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(
+        result_texts(&setup),
+        [(
+            "s1".into(),
+            true,
+            "now\n[a background process still held the output 2 s after sh exited; its later output is lost and its next write gets SIGPIPE. Redirect background output to a file.]\n[exit code: 0]".into()
+        )]
+    );
+}
+
+#[test]
+fn a_shell_whose_timeout_falls_while_its_output_drains_keeps_its_exit_code() {
+    let setup = setup(Some("go"));
+    let args = json!({"command": "(sleep 5; echo late) & echo now", "timeout_s": 1}).to_string();
+    let fake = FakeProvider::start([tool_step(&[("s1", "shell", args.as_str())]), text("done")]);
+    let (finished, _) = run_turn(&setup, &init_for(&setup, &fake));
+    assert_eq!(finished["data"]["status"], "completed");
+    assert_eq!(
+        result_texts(&setup),
+        [(
+            "s1".into(),
+            true,
+            "now\n[a background process still held the output 2 s after sh exited; its later output is lost and its next write gets SIGPIPE. Redirect background output to a file.]\n[exit code: 0]".into()
+        )]
+    );
+}
+
+#[test]
+fn shell_output_over_32_kib_is_spilled_to_a_file_named_by_turn_step_and_call() {
+    let setup = setup(Some("go"));
+    let command = "i=0; while [ $i -lt 1000 ]; do echo 0123456789012345678901234567890123456789; i=$((i+1)); done";
+    let args = json!({"command": command}).to_string();
+    let fake = FakeProvider::start([
+        tool_step(&[
+            ("s1", "shell", r#"{"command": "true"}"#),
+            ("s2", "shell", args.as_str()),
+        ]),
+        text("done"),
+    ]);
+    run_turn(&setup, &init_for(&setup, &fake));
+    let results = setup.records_of("tool_result");
+    assert_eq!(results[0].get("spill"), None);
+    assert_eq!(results[1]["spill"], "spill/t1-s1-c2.txt");
+    let session = setup.state.session(&setup.sid).expect("session dir");
+    let path = session.join("spill/t1-s1-c2.txt");
+    assert_eq!(fs::metadata(&path).expect("spill file").len(), 41_000);
+    let text = item_text(&results[1]);
+    let marker = format!(
+        "\n[... {} bytes omitted; full output (41000 bytes) saved to {} ...]\n",
+        41_000 - 2 * 8192,
+        path.display()
+    );
+    assert!(text.contains(&marker), "{text}");
+    assert!(text.ends_with("0123456789\n[exit code: 0]"));
+}
+
+#[test]
+fn an_interrupt_kills_the_running_shell_and_the_calls_after_it_do_not_run() {
+    let setup = setup(Some("go"));
+    fs::write(setup.tmp.path().join("a.txt"), "a\n").expect("file");
+    let args = json!({"command": "echo started; sleep 30"}).to_string();
+    let fake = FakeProvider::start([tool_step(&[
+        ("s1", "shell", args.as_str()),
+        ("r1", "read", r#"{"path": "a.txt"}"#),
+    ])]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
+    worker.until("shell output", is_event("tool.output"));
+    worker.request("w1", "session.interrupt", &json!({"session": setup.sid}));
+    let (res, frames) = worker.until("the interrupt answer", is_res("w1"));
+    assert_eq!(res["ok"], true);
+    let text = "started\n[interrupted; process group killed]";
+    assert_eq!(
+        finished_call(&frames, "s1"),
+        json!({"call_id": "s1", "ok": false, "error": text})
+    );
+    assert_eq!(call_order(&frames, "r1"), ["item.added"]);
+    assert!(
+        !frames
+            .iter()
+            .any(|f| f["type"] == "tool.started" && f["data"]["call_id"] == "r1")
+    );
+    let finished = frames
+        .iter()
+        .find(|f| f["type"] == "turn.finished")
+        .expect("turn end");
+    assert_eq!(finished["data"]["status"], "interrupted");
+    assert_eq!(finished["data"]["stop"], "tool_use");
+    assert_eq!(
+        result_texts(&setup),
+        [
+            ("s1".into(), false, text.into()),
+            (
+                "r1".into(),
+                false,
+                "[not run: the turn was interrupted]".into()
+            ),
+        ]
+    );
+    let records = setup.records();
+    let last_two: Vec<&str> = records[records.len() - 2..]
+        .iter()
+        .map(|r| r["k"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(last_two, ["tool_result", "state"]);
+}
+
+#[test]
+fn a_turn_timeout_during_the_calls_gives_them_timeout_results() {
+    let setup = setup(Some("go"));
+    let args = json!({"command": "sleep 30"}).to_string();
+    let fake = FakeProvider::start([tool_step(&[
+        ("s1", "shell", args.as_str()),
+        ("s2", "shell", args.as_str()),
+    ])]);
+    let limits = Limits {
+        turn_max_s: 2,
+        ..limits()
+    };
+    let (finished, _) = run_turn(
+        &setup,
+        &init_frame(&setup, Some(profile(&fake.base_url())), None, limits),
+    );
+    assert_eq!(finished["data"]["status"], "timeout");
+    assert_eq!(
+        result_texts(&setup),
+        [
+            (
+                "s1".into(),
+                false,
+                "[no output]\n[the turn timed out; process group killed]".into()
+            ),
+            ("s2".into(), false, "[not run: the turn timed out]".into()),
+        ]
+    );
+}
+
+#[test]
+fn a_call_repeated_five_times_is_warned_and_a_sixth_ends_the_turn() {
+    let setup = setup(Some("go"));
+    fs::write(setup.tmp.path().join("a.txt"), "a\n").expect("file");
+    let read = r#"{"path": "a.txt"}"#;
+    let same = r#"{"path":"a.txt"}"#;
+    let mut replies: Vec<Reply> = (1..=5)
+        .map(|i| {
+            let id = format!("r{i}");
+            let args = if i % 2 == 0 { same } else { read };
+            tool_step(&[(id.as_str(), "read", args)])
+        })
+        .collect();
+    replies.push(tool_step(&[
+        ("r6", "read", read),
+        ("s7", "shell", r#"{"command": "true"}"#),
+    ]));
+    let fake = FakeProvider::start(replies);
+    let (finished, frames) = run_turn(&setup, &init_for(&setup, &fake));
+    assert_eq!(finished["data"]["status"], "failed");
+    assert_eq!(
+        finished["data"]["error"],
+        json!({"kind": "loop_detected",
+               "message": "the same tool calls repeated after a loop warning"})
+    );
+    assert_eq!(finished["data"]["stop"], "tool_use");
+    let note = "\n\n[ctx-agent: this call and its arguments repeated 5 times in a row. Stop repeating it; check whether it makes progress and change approach.]";
+    let results = result_texts(&setup);
+    assert_eq!(results.len(), 7);
+    for (i, (id, ok, text)) in results.iter().enumerate().take(6) {
+        assert!(ok, "{id}");
+        assert_eq!(text.ends_with(note), i == 4, "{id}: {text}");
+    }
+    assert_eq!(
+        results[6],
+        (
+            "s7".into(),
+            false,
+            "[not run: the turn ended after a repeated tool call]".into()
+        )
+    );
+    assert!(
+        finished_call(&frames, "r5")["result"]
+            .as_str()
+            .is_some_and(|t| t.ends_with(note))
+    );
+    assert_eq!(setup.last_state()["reason"], "loop_detected");
+}
+
+#[expect(clippy::similar_names, reason = "step and stop name the record fields")]
+fn assistant_item(turn: u64, step: u64, parts: Vec<NeutralPart>, stop: Stop) -> Item {
+    Item::Assistant(AssistantRecord {
+        at: String::new(),
+        id: 0,
+        turn,
+        step,
+        provider: "fake".into(),
+        dialect: Dialect::Chat,
+        base_url: "http://127.0.0.1:9/v1".into(),
+        model: "fake-model".into(),
+        parts,
+        native: Native {
+            dialect: Dialect::Chat,
+            json: json!({}),
+        },
+        stop,
+        usage: Usage {
+            input_tokens: 10,
+            output_tokens: 4,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: None,
+        },
+    })
+}
+
+fn shell_call(id: &str) -> NeutralPart {
+    NeutralPart::ToolCall {
+        call_id: id.into(),
+        name: "shell".into(),
+        args: r#"{"command": "ls"}"#.into(),
+        extras: None,
+    }
+}
+
+const INTERRUPTED_CALL: &str = "[interrupted: the agent process restarted before this call finished; it may have partly run. Check its effects before retrying.]";
+
+#[test]
+fn a_resumed_turn_whose_final_answer_is_stored_ends_without_a_step() {
+    let setup = setup(Some("go"));
+    append_state(&setup, state_record(SessionState::Running, 1));
+    append_item(&setup, user_item(1, vec![1]));
+    append_item(
+        &setup,
+        assistant_item(
+            1,
+            1,
+            vec![NeutralPart::Text {
+                text: "all done".into(),
+            }],
+            Stop::End,
+        ),
+    );
+    let mut worker = spawn(&setup);
+    worker.init(&resume_frame(&setup, unreached()));
+    let (started, _) = worker.until("the resumed turn", is_event("turn.started"));
+    assert_eq!(
+        started["data"],
+        json!({"agent_id": setup.sid, "turn": 1, "cause": "resume", "inputs": [2]})
+    );
+    let (finished, before) = worker.until("turn end", is_event("turn.finished"));
+    assert!(!has_type(&before, "provider.retrying"));
+    assert!(!has_type(&before, "item.added"));
+    assert!(before.iter().any(|f| {
+        is_event("internal.state")(f)
+            && f["data"]["state"] == "completed"
+            && f["data"]["grants"] == 1
+    }));
+    assert_eq!(finished["data"]["status"], "completed");
+    assert_eq!(finished["data"]["stop"], "end");
+    assert_eq!(finished["data"]["usage"], step_usage());
+    let last = setup.last_state();
+    assert_eq!(last["state"], "completed");
+    assert_eq!(last["usage"], step_usage());
+    assert_eq!(setup.records_of("assistant").len(), 1);
+}
+
+#[test]
+fn calls_left_by_a_killed_turn_get_their_results_after_its_end_record() {
+    let setup = setup(Some("go"));
+    append_state(&setup, state_record(SessionState::Running, 1));
+    append_item(&setup, user_item(1, vec![1]));
+    append_item(
+        &setup,
+        assistant_item(
+            1,
+            1,
+            vec![shell_call("c1"), shell_call("c2")],
+            Stop::ToolUse,
+        ),
+    );
+    let mut end = setup.last_state();
+    end["state"] = json!("completed");
+    end["reason"] = json!("interrupted");
+    end["status"] = json!("interrupted");
+    let transcript = setup
+        .state
+        .session(&setup.sid)
+        .expect("session dir")
+        .join("transcript.jsonl");
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(&transcript)
+        .expect("transcript");
+    writeln!(file, "{end}").expect("the kill path's end record");
+    let mut worker = spawn(&setup);
+    worker.init(&init_frame(&setup, Some(unreached()), None, limits()));
+    let (_, before) = worker.until("the idle report", |f| {
+        is_event("internal.state")(f) && f["data"]["grants"] == 1
+    });
+    assert!(!has_type(&before, "turn.finished"));
+    assert!(!has_type(&before, "item.added"));
+    let records = setup.records();
+    let tail: Vec<(&str, Value)> = records[records.len() - 3..]
+        .iter()
+        .map(|r| (r["k"].as_str().unwrap_or_default(), r["turn"].clone()))
+        .collect();
+    assert_eq!(
+        tail,
+        [
+            ("state", json!(1)),
+            ("tool_result", json!(1)),
+            ("tool_result", json!(1))
+        ]
+    );
+    assert_eq!(
+        result_texts(&setup),
+        [
+            ("c1".into(), false, INTERRUPTED_CALL.into()),
+            ("c2".into(), false, INTERRUPTED_CALL.into()),
+        ]
+    );
+}
+
+#[test]
+fn a_resumed_turn_cut_during_a_call_sends_the_next_step_with_its_repaired_result() {
+    let setup = setup(Some("go"));
+    append_state(&setup, state_record(SessionState::Running, 1));
+    append_item(&setup, user_item(1, vec![1]));
+    append_item(
+        &setup,
+        assistant_item(1, 1, vec![shell_call("c1")], Stop::ToolUse),
+    );
+    let fake = FakeProvider::start([text("after")]);
+    let mut worker = spawn(&setup);
+    worker.init(&resume_frame(&setup, profile(&fake.base_url())));
+    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed");
+    assert_eq!(
+        result_texts(&setup),
+        [("c1".into(), false, INTERRUPTED_CALL.into())]
+    );
+    let steps: Vec<Value> = setup
+        .records_of("assistant")
+        .iter()
+        .map(|a| a["step"].clone())
+        .collect();
+    assert_eq!(steps, [json!(1), json!(2)]);
+    let sent = fake.requests()[0].json();
+    let last = sent["messages"]
+        .as_array()
+        .and_then(|m| m.last())
+        .cloned()
+        .expect("a last message");
+    assert_eq!(
+        last["content"],
+        json!([{"type": "tool_result", "tool_use_id": "c1", "is_error": true,
+                "content": [{"type": "text", "text": INTERRUPTED_CALL}]}])
+    );
 }

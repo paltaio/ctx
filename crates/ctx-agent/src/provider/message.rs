@@ -48,6 +48,42 @@ pub struct ToolResultMessage {
     pub content: Vec<StoredPart>,
 }
 
+impl ToolResultMessage {
+    /// The content as a dialect without an error flag sends it: a failed
+    /// result starts with `Error: `.
+    pub fn flagless_content(&self) -> Cow<'_, [StoredPart]> {
+        if self.ok {
+            return Cow::Borrowed(&self.content);
+        }
+        let mut content = self.content.clone();
+        match content.iter_mut().find_map(|part| match part {
+            StoredPart::Text { text } => Some(text),
+            _ => None,
+        }) {
+            Some(text) => text.insert_str(0, ERROR_PREFIX),
+            None => content.insert(
+                0,
+                StoredPart::Text {
+                    text: ERROR_PREFIX.to_owned(),
+                },
+            ),
+        }
+        Cow::Owned(content)
+    }
+}
+
+/// Starts a failed tool result on dialects without an error flag.
+const ERROR_PREFIX: &str = "Error: ";
+
+/// A tool a request offers the model: its name, description and JSON
+/// schema of its arguments.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolDef {
+    pub name: String,
+    pub description: String,
+    pub schema: Value,
+}
+
 /// How an assistant message is sent back to a provider.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Replay<'a> {
@@ -191,15 +227,20 @@ pub fn anthropic_tool_id(id: &str) -> Cow<'_, str> {
 }
 
 /// A tool call's arguments as a JSON object; empty or blank text is the
-/// empty object. Other text that is not a JSON object yields
-/// `{"INVALID_JSON": "<text>"}` as the error: the content of the call's
-/// error result, and the call's input when it is rendered to Anthropic.
+/// empty object, and a JSON string holding an object is that object.
+/// Other text that is not a JSON object yields `{"INVALID_JSON": "<text>"}`
+/// as the error: the content of the call's error result, and the call's
+/// input when it is rendered to Anthropic.
 pub fn parse_arguments(args: &str) -> Result<Map<String, Value>, Value> {
     if args.trim().is_empty() {
         return Ok(Map::new());
     }
     match serde_json::from_str::<Value>(args) {
         Ok(Value::Object(map)) => Ok(map),
+        Ok(Value::String(inner)) => match serde_json::from_str::<Value>(&inner) {
+            Ok(Value::Object(map)) => Ok(map),
+            _ => Err(json!({ "INVALID_JSON": args })),
+        },
         _ => Err(json!({ "INVALID_JSON": args })),
     }
 }
@@ -380,6 +421,43 @@ mod tests {
     fn blank_arguments_are_an_empty_object() {
         assert_eq!(parse_arguments(""), Ok(Map::new()));
         assert_eq!(parse_arguments(" \n\t"), Ok(Map::new()));
+    }
+
+    #[test]
+    fn a_json_string_holding_an_object_is_that_object() {
+        let map = parse_arguments(r#""{\"path\": \"a\"}""#).expect("the inner object");
+        assert_eq!(map["path"], "a");
+        assert_eq!(
+            parse_arguments(r#""[1]""#),
+            Err(json!({ "INVALID_JSON": r#""[1]""# }))
+        );
+    }
+
+    #[test]
+    fn failed_results_start_with_error_where_no_flag_carries_it() {
+        let result = |ok, content| ToolResultMessage {
+            call_id: "c".into(),
+            name: "read".into(),
+            ok,
+            content,
+        };
+        let text = |t: &str| StoredPart::Text { text: t.into() };
+        let image = StoredPart::Image {
+            media_type: "image/png".into(),
+            file: "files/1-1-a.png".into(),
+        };
+        let ok = result(true, vec![text("fine")]);
+        assert_eq!(ok.flagless_content().as_ref(), [text("fine")]);
+        let failed = result(false, vec![image.clone(), text("file not found: a")]);
+        assert_eq!(
+            failed.flagless_content().as_ref(),
+            [image.clone(), text("Error: file not found: a")]
+        );
+        let no_text = result(false, vec![image.clone()]);
+        assert_eq!(
+            no_text.flagless_content().as_ref(),
+            [text("Error: "), image]
+        );
     }
 
     #[test]

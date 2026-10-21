@@ -115,7 +115,6 @@ pub(super) struct NewInput {
     pub(super) subagents: bool,
     pub(super) tools: Vec<CallbackTool>,
     pub(super) title: Option<String>,
-    pub(super) context: String,
     pub(super) input: Option<Vec<InputPart>>,
     pub(super) attach: bool,
 }
@@ -174,10 +173,6 @@ pub(super) fn create(
         .map(input::decode)
         .transpose()
         .map_err(|e| invalid(e.to_string()))?;
-    let context = format!(
-        "<environment>\nworking_directory: {}\n</environment>",
-        cwd.display()
-    );
     Ok(NewInput {
         bound,
         model,
@@ -188,7 +183,6 @@ pub(super) fn create(
         subagents: create.subagents,
         tools: create.tools,
         title: create.title,
-        context,
         input,
         attach: create.attach,
     })
@@ -376,7 +370,6 @@ mod tests {
             Some("k")
         );
         assert_eq!(accepted.input, Some(vec![InputPart::Text("hi".into())]));
-        assert!(accepted.context.contains("working_directory: "));
     }
 
     #[test]

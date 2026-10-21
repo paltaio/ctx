@@ -1,6 +1,6 @@
 //! The worker's two pipes to its supervisor: frames in on stdin, read on a
-//! thread of their own, and frames out on stdout. The stdin thread and the
-//! provider attempt threads feed one queue.
+//! thread of their own, and frames out on stdout. The stdin thread, the
+//! provider attempt threads and the shell output readers feed one queue.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::Arc;
@@ -22,6 +22,11 @@ pub(super) enum Msg {
     Provider {
         attempt: u64,
         event: AttemptEvent,
+    },
+    /// Output of shell call `call`, or `None` at its end of file.
+    Tool {
+        call: u64,
+        data: Option<Vec<u8>>,
     },
 }
 

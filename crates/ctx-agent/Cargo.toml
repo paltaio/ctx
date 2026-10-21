@@ -12,7 +12,7 @@ embedded-roots = ["dep:webpki-roots"]
 
 [dependencies]
 getrandom.workspace = true
-nix = { workspace = true, features = ["fs", "process"] }
+nix = { workspace = true, features = ["fs", "poll", "process"] }
 ring.workspace = true
 rustls = { workspace = true, features = ["tls12"] }
 serde.workspace = true

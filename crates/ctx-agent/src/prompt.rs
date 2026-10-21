@@ -1,4 +1,9 @@
-//! The system prompt a session sends with every request.
+//! The system prompt a session sends with every request, and the session
+//! context item.
+
+mod context;
+
+pub(crate) use context::context_item;
 
 use crate::store::{StoredSystem, StoredSystemMode};
 
