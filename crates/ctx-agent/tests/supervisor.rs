@@ -1,0 +1,1093 @@
+//! `ctx-agent stdio` and `ctx-agent serve` driven end to end by a client
+//! over stdio or WebSocket, with real worker processes.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ctx_agent::transport::upgrade;
+use ctx_agent::transport::ws::{self, Endpoint, FrameReader, Message, Opcode};
+use nix::errno::Errno;
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const WAIT: Duration = Duration::from_secs(20);
+/// How long the supervisor waits for a worker to answer an interrupt or
+/// an end before it kills the worker.
+const KILL_AFTER: Duration = Duration::from_secs(5);
+const HOLD_VAR: &str = "CTX_AGENT_TEST_PLACEHOLDER_HOLD_S";
+const NO_HOLD: &str = "0";
+const LONG_HOLD: &str = "60";
+
+/// A config directory, a state directory and a working directory.
+struct Env {
+    tmp: TempDir,
+}
+
+impl Env {
+    /// `limits` holds lines for the `[limits]` table.
+    fn new(limits: &str) -> Self {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        fs::create_dir(tmp.path().join("etc")).expect("etc");
+        fs::create_dir(tmp.path().join("work")).expect("work");
+        let config = tmp.path().join("etc/config.toml");
+        fs::write(
+            &config,
+            format!(
+                "default_provider = \"fake\"\n\n[providers.fake]\ndialect = \"chat\"\n\
+                 base_url = \"http://127.0.0.1:9/v1\"\ndefault_model = \"fake-model\"\n\n\
+                 [providers.keyed]\ndialect = \"chat\"\nbase_url = \"http://127.0.0.1:9/v1\"\n\
+                 default_model = \"keyed-model\"\napi_key = \"sk-test\"\n\n\
+                 [limits]\n{limits}\n"
+            ),
+        )
+        .expect("config");
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).expect("chmod");
+        Self { tmp }
+    }
+
+    fn work(&self) -> String {
+        self.tmp.path().join("work").display().to_string()
+    }
+
+    fn state(&self) -> PathBuf {
+        self.tmp.path().join("state")
+    }
+
+    fn command(&self, subcommand: &str, hold: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ctx-agent"));
+        command
+            .arg(subcommand)
+            .arg("--config")
+            .arg(self.tmp.path().join("etc/config.toml"))
+            .arg("--state-dir")
+            .arg(self.state())
+            .args(["--log-level", "debug"])
+            .env(HOLD_VAR, hold)
+            .env("HOME", self.work());
+        command
+    }
+
+    fn records(&self, sid: &str) -> Vec<Value> {
+        let path = self
+            .state()
+            .join("sessions")
+            .join(sid)
+            .join("transcript.jsonl");
+        fs::read_to_string(path)
+            .expect("transcript reads")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("JSON line"))
+            .collect()
+    }
+
+    fn last_state(&self, sid: &str) -> Value {
+        self.records(sid)
+            .into_iter()
+            .rev()
+            .find(|r| r["k"] == "state")
+            .expect("a state record")
+    }
+}
+
+enum Link {
+    Stdio(Option<ChildStdin>),
+    Ws(TcpStream),
+}
+
+/// A protocol client and the frames it receives.
+struct Client {
+    link: Link,
+    frames: Receiver<Value>,
+    next: u32,
+}
+
+fn is_res(id: &str) -> impl Fn(&Value) -> bool + '_ {
+    move |f| f["kind"] == "res" && f["id"] == id
+}
+
+fn is_event<'a>(sid: &'a str, wire_type: &'a str) -> impl Fn(&Value) -> bool + 'a {
+    move |f| f["kind"] == "event" && f["sid"] == sid && f["type"] == wire_type
+}
+
+impl Client {
+    fn stdio(child: &mut Child) -> Self {
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let (tx, frames) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else {
+                    return;
+                };
+                let frame: Value = serde_json::from_str(&line).expect("JSON frames");
+                if tx.send(frame).is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            link: Link::Stdio(child.stdin.take()),
+            frames,
+            next: 0,
+        }
+    }
+
+    fn ws(addr: &str) -> Self {
+        let (stream, input, upgraded) = ws_upgrade(addr);
+        upgraded.expect("101");
+        let (tx, frames) = mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = FrameReader::new(input, Endpoint::Client, 64 << 20);
+            while let Ok(message) = reader.read_message() {
+                match message {
+                    Message::Text(text) => {
+                        let frame: Value = serde_json::from_str(&text).expect("JSON frames");
+                        if tx.send(frame).is_err() {
+                            return;
+                        }
+                    }
+                    Message::Close(_) => return,
+                    _ => {}
+                }
+            }
+        });
+        Self {
+            link: Link::Ws(stream),
+            frames,
+            next: 0,
+        }
+    }
+
+    fn send_text(&mut self, text: &str) {
+        match &mut self.link {
+            Link::Stdio(stdin) => {
+                let stdin = stdin.as_mut().expect("stdin is open");
+                writeln!(stdin, "{text}").expect("write");
+            }
+            Link::Ws(stream) => {
+                ws::write_frame(stream, Endpoint::Client, Opcode::Text, text.as_bytes())
+                    .expect("write");
+            }
+        }
+    }
+
+    fn close_stdin(&mut self) {
+        if let Link::Stdio(stdin) = &mut self.link {
+            drop(stdin.take());
+        }
+    }
+
+    fn request(&mut self, wire_type: &str, data: &Value) -> String {
+        self.next += 1;
+        let id = format!("c{}", self.next);
+        let frame = json!({"v": 1, "kind": "req", "id": id, "type": wire_type, "data": data});
+        self.send_text(&frame.to_string());
+        id
+    }
+
+    fn until(&mut self, what: &str, matches: impl Fn(&Value) -> bool) -> (Value, Vec<Value>) {
+        let deadline = Instant::now() + WAIT;
+        let mut before = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let frame = self
+                .frames
+                .recv_timeout(left)
+                .unwrap_or_else(|_| unreachable!("no {what} within {WAIT:?}; read {before:#?}"));
+            if matches(&frame) {
+                return (frame, before);
+            }
+            before.push(frame);
+        }
+    }
+
+    /// Every frame left until the connection ends.
+    fn drain(&mut self) -> Vec<Value> {
+        let deadline = Instant::now() + WAIT;
+        let mut frames = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.frames.recv_timeout(left) {
+                Ok(frame) => frames.push(frame),
+                Err(RecvTimeoutError::Disconnected) => return frames,
+                Err(RecvTimeoutError::Timeout) => {
+                    unreachable!("the connection did not end within {WAIT:?}")
+                }
+            }
+        }
+    }
+
+    /// Sends a request and returns its response and the frames before it.
+    fn call(&mut self, wire_type: &str, data: &Value) -> (Value, Vec<Value>) {
+        let id = self.request(wire_type, data);
+        self.until(wire_type, is_res(&id))
+    }
+
+    /// The data of a successful response.
+    fn ok(&mut self, wire_type: &str, data: &Value) -> Value {
+        let (res, _) = self.call(wire_type, data);
+        assert_eq!(res["ok"], true, "{wire_type}: {res}");
+        res.get("data").cloned().unwrap_or(Value::Null)
+    }
+
+    /// The error of a failed response.
+    fn error(&mut self, wire_type: &str, data: &Value) -> Value {
+        let (res, _) = self.call(wire_type, data);
+        assert_eq!(res["ok"], false, "{wire_type}: {res}");
+        res["error"].clone()
+    }
+
+    fn hello(&mut self, token: Option<&str>) {
+        let mut data = hello_data();
+        if let Some(token) = token {
+            data["token"] = json!(token);
+        }
+        self.ok("hello", &data);
+    }
+
+    fn create(&mut self, env: &Env, input: Option<&str>) -> String {
+        let mut data = json!({"cwd": env.work()});
+        if let Some(input) = input {
+            data["input"] = json!(input);
+        }
+        let created = self.ok("session.create", &data);
+        created["session"].as_str().expect("session id").to_owned()
+    }
+
+    /// Reads frames until every session of `sids` started a turn, in any
+    /// order.
+    fn all_started(&mut self, sids: &[&str]) {
+        let mut left = sids.to_vec();
+        while !left.is_empty() {
+            let (frame, _) = self.until("turns to start", |f| {
+                f["kind"] == "event"
+                    && f["type"] == "turn.started"
+                    && left.iter().any(|sid| f["sid"] == *sid)
+            });
+            left.retain(|sid| frame["sid"] != *sid);
+        }
+    }
+
+    fn list(&mut self) -> Vec<Value> {
+        self.ok("session.list", &json!({}))["sessions"]
+            .as_array()
+            .expect("rows")
+            .clone()
+    }
+
+    fn row(&mut self, sid: &str) -> Value {
+        self.list()
+            .into_iter()
+            .find(|row| row["session"] == sid)
+            .expect("the session is listed")
+    }
+}
+
+fn hello_data() -> Value {
+    json!({"proto": [1], "client": {"name": "test", "version": "1"}})
+}
+
+/// A `stdio` process and its client, before `hello`.
+fn stdio_unready(env: &Env, hold: &str) -> (Child, Client) {
+    let mut child = env
+        .command("stdio", hold)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("stdio starts");
+    let client = Client::stdio(&mut child);
+    (child, client)
+}
+
+fn stdio(env: &Env, hold: &str) -> (Child, Client) {
+    let (child, mut client) = stdio_unready(env, hold);
+    client.hello(None);
+    (child, client)
+}
+
+/// A `serve` process listening on a free port, its address and its token.
+fn serve(env: &Env, hold: &str) -> (Child, String, String) {
+    let mut child = env
+        .command("serve", hold)
+        .args(["--listen", "127.0.0.1:0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("serve starts");
+    let stderr = child.stderr.take().expect("stderr is piped");
+    let (tx, lines) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            let Ok(line) = line else {
+                return;
+            };
+            let _ = writeln!(std::io::stderr(), "{line}");
+            let _ = tx.send(line);
+        }
+    });
+    let deadline = Instant::now() + WAIT;
+    let addr = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let line = lines
+            .recv_timeout(left)
+            .unwrap_or_else(|_| unreachable!("serve logged no listen address"));
+        if let Some((_, addr)) = line.split_once(" listening on ") {
+            break addr.trim().to_owned();
+        }
+    };
+    let token = fs::read_to_string(env.tmp.path().join("etc/token")).expect("token");
+    (child, addr, token.trim().to_owned())
+}
+
+/// Sends a WebSocket upgrade request and reads the server's answer.
+fn ws_upgrade(
+    addr: &str,
+) -> (
+    TcpStream,
+    BufReader<TcpStream>,
+    Result<(), upgrade::ResponseError>,
+) {
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    let key = upgrade::new_key().expect("key");
+    stream
+        .write_all(upgrade::client_request(addr, "/ws", &key, &[]).as_bytes())
+        .expect("upgrade request");
+    let mut input = BufReader::new(stream.try_clone().expect("clone"));
+    let head = upgrade::read_head(&mut input).expect("response head");
+    let upgraded = upgrade::parse_response(&head, &key);
+    (stream, input, upgraded)
+}
+
+/// Calls `check` every 20 ms until it returns a value; fails after
+/// [`WAIT`].
+fn poll<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Some(found) = check() {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "{what}: not within {WAIT:?}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn signal(pid: u32, signal: Signal) {
+    let raw = i32::try_from(pid).expect("pid range");
+    kill(Pid::from_raw(raw), signal).expect("signal");
+}
+
+fn wait_exit(child: &mut Child) -> ExitStatus {
+    poll("the process exit", || child.try_wait().expect("try_wait"))
+}
+
+/// The process is gone or a zombie.
+fn exited(pid: u32) -> bool {
+    let raw = i32::try_from(pid).expect("pid range");
+    if kill(Pid::from_raw(raw), None) == Err(Errno::ESRCH) {
+        return true;
+    }
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            let (_, rest) = stat.rsplit_once(')')?;
+            rest.trim_start().chars().next()
+        })
+        .is_none_or(|state| state == 'Z')
+}
+
+fn wait_gone(pid: u32) {
+    poll(&format!("the exit of {pid}"), || exited(pid).then_some(()));
+}
+
+/// The child processes of `parent`, with their arguments.
+fn children(parent: u32) -> Vec<(u32, Vec<String>)> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir("/proc").expect("/proc").flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let owner = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+            .and_then(|p| p.parse::<u32>().ok());
+        if owner != Some(parent) {
+            continue;
+        }
+        let mut cmdline = Vec::new();
+        if fs::File::open(format!("/proc/{pid}/cmdline"))
+            .and_then(|mut f| f.read_to_end(&mut cmdline))
+            .is_err()
+        {
+            continue;
+        }
+        let args = cmdline
+            .split(|&b| b == 0)
+            .filter(|a| !a.is_empty())
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        found.push((pid, args));
+    }
+    found
+}
+
+/// `sid` has a worker under `supervisor`.
+fn has_worker(supervisor: u32, sid: &str) -> bool {
+    children(supervisor)
+        .iter()
+        .any(|(_, args)| args.iter().any(|a| a == sid))
+}
+
+/// Sets the soft limit on the processes of `pid`'s user that `pid` may
+/// start, and returns the soft limit it had.
+fn set_nproc(pid: u32, soft: &str) -> String {
+    let pid = pid.to_string();
+    let read = Command::new("prlimit")
+        .args(["--pid", &pid, "--nproc", "--output", "SOFT", "--noheadings"])
+        .output()
+        .expect("prlimit runs");
+    assert!(read.status.success(), "prlimit: {}", read.status);
+    let before = String::from_utf8(read.stdout)
+        .expect("UTF-8")
+        .trim()
+        .to_owned();
+    let set = Command::new("prlimit")
+        .args(["--pid", &pid, &format!("--nproc={soft}:")])
+        .status()
+        .expect("prlimit runs");
+    assert!(set.success(), "prlimit: {set}");
+    before
+}
+
+/// Whether `frames` hold the end of a turn of `sid` with `status`.
+fn finished_with(frames: &[Value], sid: &str, status: &str) -> bool {
+    let finished = is_event(sid, "turn.finished");
+    frames
+        .iter()
+        .any(|f| finished(f) && f["data"]["status"] == status)
+}
+
+/// The pid of the worker of `sid` under `supervisor`.
+fn worker_pid(supervisor: u32, sid: &str) -> u32 {
+    poll(&format!("the worker of {sid}"), || {
+        children(supervisor)
+            .into_iter()
+            .find(|(_, args)| {
+                args.get(1).is_some_and(|a| a == "worker") && args.iter().any(|a| a == sid)
+            })
+            .map(|(pid, _)| pid)
+    })
+}
+
+/// The pid of the process a held turn runs under `worker`.
+fn hold_pid(worker: u32) -> u32 {
+    poll(&format!("the hold process under {worker}"), || {
+        children(worker).into_iter().next().map(|(pid, _)| pid)
+    })
+}
+
+#[test]
+fn stdio_create_list_send_end_delete() {
+    let env = Env::new("");
+    let (mut child, mut client) = stdio(&env, NO_HOLD);
+    let created = client.ok(
+        "session.create",
+        &json!({"cwd": env.work(), "title": "first"}),
+    );
+    assert_eq!(created["state"], "created");
+    let sid = created["session"].as_str().expect("id").to_owned();
+    let row = client.row(&sid);
+    assert_eq!(row["state"], "created");
+    assert_eq!(row["title"], "first");
+    assert_eq!(row["scheduled"], false);
+    assert_eq!(row["owned_elsewhere"], false);
+    assert_eq!(row["provider"], "fake");
+    assert_eq!(row["model"], "fake-model");
+
+    let sent = client.ok("session.send", &json!({"session": sid, "text": "hi"}));
+    assert_eq!(sent, json!({"queued": false}));
+    let (finished, _) = client.until("turn 1 end", is_event(&sid, "turn.finished"));
+    assert_eq!(finished["data"]["turn"], 1);
+    assert_eq!(finished["data"]["status"], "completed");
+
+    client.ok("session.send", &json!({"session": sid, "text": "again"}));
+    let (finished, _) = client.until("turn 2 end", is_event(&sid, "turn.finished"));
+    assert_eq!(finished["data"]["turn"], 2);
+    assert!(finished["seq"].as_u64().is_some_and(|seq| seq > 1));
+
+    let (res, before) = client.call("session.end", &json!({"session": sid}));
+    assert_eq!(res["data"], json!({"skipped": []}), "{res}");
+    assert!(
+        before
+            .iter()
+            .any(|f| f["type"] == "session.state" && f["data"]["state"] == "killed")
+    );
+    let error = client.error("session.send", &json!({"session": sid, "text": "late"}));
+    assert_eq!(error["code"], "conflict");
+    assert_eq!(error["reason"], "ended");
+    assert_eq!(env.last_state(&sid)["state"], "killed");
+
+    let (res, before) = client.call("session.delete", &json!({"session": sid}));
+    assert_eq!(res["ok"], true, "{res}");
+    assert!(before.iter().any(|f| f["type"] == "session.deleted"));
+    assert!(client.list().is_empty());
+    assert!(!env.state().join("sessions").join(&sid).exists());
+
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn stdio_interrupt_ends_the_turn() {
+    let env = Env::new("");
+    let (mut child, mut client) = stdio(&env, LONG_HOLD);
+    let sid = client.create(&env, Some("go"));
+    client.until("turn start", is_event(&sid, "turn.started"));
+    let (res, before) = client.call("session.interrupt", &json!({"session": sid}));
+    assert_eq!(res["ok"], true, "{res}");
+    assert!(before.iter().any(|f| f["type"] == "turn.interrupted"));
+    assert!(
+        before
+            .iter()
+            .any(|f| f["type"] == "turn.finished" && f["data"]["status"] == "interrupted")
+    );
+    assert!(before.iter().any(|f| f["type"] == "session.state"
+        && f["data"] == json!({"state": "completed", "reason": "interrupted"})));
+    let last = env.last_state(&sid);
+    assert_eq!(last["state"], "completed");
+    assert_eq!(last["reason"], "interrupted");
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn a_full_run_slot_queues_the_next_session_until_it_frees() {
+    let env = Env::new("max_workers = 1");
+    let (mut child, mut client) = stdio(&env, LONG_HOLD);
+    let first = client.create(&env, Some("one"));
+    client.until("first turn", is_event(&first, "turn.started"));
+    let second = client.create(&env, Some("two"));
+    let row = client.row(&second);
+    assert_eq!(row["scheduled"], true);
+    assert_eq!(row["state"], "created");
+    assert_eq!(row["queued"], 1);
+
+    client.ok("session.interrupt", &json!({"session": first}));
+    client.until("second turn", is_event(&second, "turn.started"));
+    let row = client.row(&second);
+    assert_eq!(row["scheduled"], false);
+    assert_eq!(row["state"], "running");
+
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+    assert_eq!(env.last_state(&second)["reason"], "interrupted");
+}
+
+#[test]
+fn the_live_worker_cap_stops_an_idle_worker() {
+    let env = Env::new("max_live_workers = 1\nworker_idle_s = 600");
+    let (mut child, mut client) = stdio(&env, NO_HOLD);
+    let first = client.create(&env, Some("one"));
+    client.until("first turn end", is_event(&first, "turn.finished"));
+    let first_worker = worker_pid(child.id(), &first);
+    let second = client.create(&env, Some("two"));
+    client.until("second turn end", is_event(&second, "turn.finished"));
+    wait_gone(first_worker);
+    assert!(children(child.id()).len() <= 1);
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn an_unanswered_interrupt_kills_the_worker_and_records_the_turn() {
+    let env = Env::new("");
+    let (mut child, mut client) = stdio(&env, LONG_HOLD);
+    let sid = client.create(&env, Some("go"));
+    client.until("turn start", is_event(&sid, "turn.started"));
+    let worker = worker_pid(child.id(), &sid);
+    let hold = hold_pid(worker);
+    client.ok("session.attach", &json!({"session": sid}));
+    signal(worker, Signal::SIGSTOP);
+    let started = Instant::now();
+    let (res, before) = client.call("session.interrupt", &json!({"session": sid}));
+    assert_eq!(res["ok"], true, "{res}");
+    assert!(started.elapsed() >= KILL_AFTER);
+    assert!(before.iter().any(|f| f["type"] == "turn.interrupted"));
+    let finished = before
+        .iter()
+        .find(|f| f["type"] == "turn.finished")
+        .expect("turn end");
+    assert_eq!(finished["data"]["status"], "interrupted");
+    assert_eq!(finished["data"]["turn"], 1);
+    wait_gone(worker);
+    wait_gone(hold);
+    let last = env.last_state(&sid);
+    assert_eq!(last["state"], "completed");
+    assert_eq!(last["reason"], "interrupted");
+    assert_eq!(last["status"], "interrupted");
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn workers_exit_when_their_supervisor_dies() {
+    let env = Env::new("max_workers = 2");
+    let (mut child, mut client) = stdio(&env, LONG_HOLD);
+    let first = client.create(&env, Some("one"));
+    let second = client.create(&env, Some("two"));
+    client.all_started(&[&first, &second]);
+    let workers = [
+        worker_pid(child.id(), &first),
+        worker_pid(child.id(), &second),
+    ];
+    let holds = workers.map(hold_pid);
+    child.kill().expect("kill the supervisor");
+    let _ = child.wait();
+    for pid in workers.into_iter().chain(holds) {
+        wait_gone(pid);
+    }
+    assert_eq!(env.last_state(&first)["state"], "running");
+    assert_eq!(env.last_state(&second)["state"], "running");
+}
+
+#[test]
+fn stdin_end_interrupts_running_turns_and_exits_0() {
+    let env = Env::new("");
+    let (mut child, mut client) = stdio(&env, LONG_HOLD);
+    let sid = client.create(&env, Some("go"));
+    client.until("turn start", is_event(&sid, "turn.started"));
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+    let last = env.last_state(&sid);
+    assert_eq!(last["state"], "completed");
+    assert_eq!(last["reason"], "interrupted");
+}
+
+#[test]
+fn a_signal_to_stdio_interrupts_running_turns_and_exits_0() {
+    let env = Env::new("");
+    let (mut child, mut client) = stdio(&env, LONG_HOLD);
+    let sid = client.create(&env, Some("go"));
+    client.until("turn start", is_event(&sid, "turn.started"));
+    signal(child.id(), Signal::SIGTERM);
+    let frames = client.drain();
+    assert!(wait_exit(&mut child).success());
+    assert!(finished_with(&frames, &sid, "interrupted"), "{frames:#?}");
+    assert_eq!(env.last_state(&sid)["reason"], "interrupted");
+}
+
+#[test]
+fn a_stdio_client_that_stops_reading_makes_the_supervisor_exit_1() {
+    let env = Env::new("outbound_queue_bytes = 1");
+    let mut child = env
+        .command("stdio", NO_HOLD)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("stdio starts");
+    let _unread = child.stdout.take();
+    let mut stdin = child.stdin.take().expect("stdin");
+    let hello = json!({"v": 1, "kind": "req", "id": "h", "type": "hello", "data": {"proto": [1]}});
+    let _ = writeln!(stdin, "{hello}");
+    for i in 0..5000 {
+        let list = json!({"v": 1, "kind": "req", "id": format!("l{i}"), "type": "session.list",
+                          "data": {}});
+        if writeln!(stdin, "{list}").is_err() {
+            break;
+        }
+    }
+    let status = wait_exit(&mut child);
+    assert_eq!(status.code(), Some(1));
+}
+
+#[test]
+fn ending_a_parent_ends_its_children() {
+    let env = Env::new("max_workers = 2");
+    let (mut child, mut client) = stdio(&env, LONG_HOLD);
+    let parent = client.create(&env, Some("parent"));
+    let created = client.ok(
+        "session.create",
+        &json!({"cwd": env.work(), "parent": parent, "input": "child"}),
+    );
+    let kid = created["session"].as_str().expect("id").to_owned();
+    client.all_started(&[&parent, &kid]);
+    let rows = client.ok("session.list", &json!({"parent": parent}))["sessions"].clone();
+    assert_eq!(rows.as_array().map(Vec::len), Some(1));
+    assert_eq!(client.row(&parent)["children"], 1);
+    let ended = client.ok("session.end", &json!({"session": parent}));
+    assert_eq!(ended, json!({"skipped": []}));
+    assert_eq!(env.last_state(&parent)["state"], "killed");
+    assert_eq!(env.last_state(&kid)["state"], "killed");
+    let error = client.error(
+        "session.create",
+        &json!({"cwd": env.work(), "parent": parent}),
+    );
+    assert_eq!(error["reason"], "ended");
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn serve_over_websocket_and_one_supervisor_per_state_directory() {
+    let env = Env::new("");
+    let (mut child, addr, token) = serve(&env, NO_HOLD);
+    let mut client = Client::ws(&addr);
+    client.hello(Some(&token));
+    let sid = client.create(&env, Some("hi"));
+    let (finished, _) = client.until("turn end", is_event(&sid, "turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed");
+    assert_eq!(client.row(&sid)["state"], "completed");
+    assert_eq!(
+        client.ok("session.end", &json!({"session": sid})),
+        json!({"skipped": []})
+    );
+    client.ok("session.delete", &json!({"session": sid}));
+    assert!(client.list().is_empty());
+
+    let second = env
+        .command("serve", NO_HOLD)
+        .args(["--listen", "127.0.0.1:0"])
+        .stderr(Stdio::null())
+        .status()
+        .expect("second serve runs");
+    assert_eq!(second.code(), Some(2));
+    let stdio = env
+        .command("stdio", NO_HOLD)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("stdio runs");
+    assert_eq!(stdio.code(), Some(2));
+
+    signal(child.id(), Signal::SIGTERM);
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn sigterm_stops_serve_and_leaves_running_turns_to_resume() {
+    let env = Env::new("");
+    let (mut child, addr, token) = serve(&env, LONG_HOLD);
+    let mut client = Client::ws(&addr);
+    client.hello(Some(&token));
+    let sid = client.create(&env, Some("go"));
+    client.until("turn start", is_event(&sid, "turn.started"));
+    let worker = worker_pid(child.id(), &sid);
+    signal(child.id(), Signal::SIGTERM);
+    assert!(wait_exit(&mut child).success());
+    wait_gone(worker);
+    assert_eq!(env.last_state(&sid)["state"], "running");
+}
+
+#[test]
+fn an_idle_worker_exits_after_worker_idle_s() {
+    let env = Env::new("worker_idle_s = 1");
+    let (mut child, mut client) = stdio(&env, NO_HOLD);
+    let sid = client.create(&env, Some("hi"));
+    client.until("turn end", is_event(&sid, "turn.finished"));
+    poll("the idle worker's exit", || {
+        (!has_worker(child.id(), &sid)).then_some(())
+    });
+    let sent = client.ok("session.send", &json!({"session": sid, "text": "again"}));
+    assert_eq!(sent, json!({"queued": false}));
+    let (finished, _) = client.until("turn 2 end", is_event(&sid, "turn.finished"));
+    assert_eq!(finished["data"]["turn"], 2);
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn a_worker_that_cannot_take_its_session_never_started() {
+    let env = Env::new("max_workers = 1");
+    let (mut child, mut client) = stdio(&env, LONG_HOLD);
+    let first = client.create(&env, Some("one"));
+    client.until("first turn", is_event(&first, "turn.started"));
+    let second = client.create(&env, Some("two"));
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(env.state().join("sessions").join(&second).join("lock"))
+        .expect("lock file");
+    lock.try_lock().expect("the test takes the session lock");
+    client.ok("session.interrupt", &json!({"session": first}));
+    let row = poll("the failed start", || {
+        let row = client.row(&second);
+        (row["scheduled"] == false && row["owned_elsewhere"] == true).then_some(row)
+    });
+    assert_eq!(row["state"], "created");
+    let error = client.error("session.send", &json!({"session": second, "text": "again"}));
+    assert_eq!(error["reason"], "owned_elsewhere");
+    drop(lock);
+    let sent = client.ok("session.send", &json!({"session": second, "text": "again"}));
+    assert_eq!(sent, json!({"queued": false}));
+    client.until("second turn", is_event(&second, "turn.started"));
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn an_interrupt_left_unanswered_by_a_dead_worker_is_recorded() {
+    let env = Env::new("");
+    let (mut child, mut client) = stdio(&env, LONG_HOLD);
+    let sid = client.create(&env, Some("go"));
+    client.until("turn start", is_event(&sid, "turn.started"));
+    let worker = worker_pid(child.id(), &sid);
+    let hold = hold_pid(worker);
+    client.ok("session.attach", &json!({"session": sid}));
+    signal(worker, Signal::SIGSTOP);
+    let started = Instant::now();
+    let id = client.request("session.interrupt", &json!({"session": sid}));
+    client.list();
+    signal(worker, Signal::SIGKILL);
+    let (res, before) = client.until("the interrupt answer", is_res(&id));
+    assert_eq!(res["ok"], true, "{res}");
+    assert!(started.elapsed() < KILL_AFTER);
+    assert!(
+        before
+            .iter()
+            .any(|f| f["type"] == "turn.finished" && f["data"]["status"] == "interrupted")
+    );
+    wait_gone(hold);
+    assert_eq!(env.last_state(&sid)["reason"], "interrupted");
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn a_queued_provider_switch_is_the_binding_the_worker_starts_with() {
+    let env = Env::new("max_workers = 1");
+    let (mut child, mut client) = stdio(&env, LONG_HOLD);
+    let first = client.create(&env, Some("one"));
+    client.until("first turn", is_event(&first, "turn.started"));
+    let second = client.create(&env, None);
+    let sent = client.ok(
+        "session.send",
+        &json!({"session": second, "text": "switch", "provider": "keyed"}),
+    );
+    assert_eq!(sent, json!({"queued": true, "position": 1}));
+    client.ok("session.interrupt", &json!({"session": first}));
+    client.until("second turn", is_event(&second, "turn.started"));
+    let row = client.row(&second);
+    assert_eq!(row["state"], "running");
+    assert_eq!(row["provider"], "keyed");
+    assert_eq!(row["model"], "keyed-model");
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn child_sessions_are_capped() {
+    let env = Env::new("max_depth = 1\nmax_live_children = 1");
+    let (mut child, mut client) = stdio(&env, NO_HOLD);
+    let parent = client.create(&env, None);
+    let created = client.ok(
+        "session.create",
+        &json!({"cwd": env.work(), "parent": parent}),
+    );
+    let kid = created["session"].as_str().expect("id").to_owned();
+    let error = client.error(
+        "session.create",
+        &json!({"cwd": env.work(), "parent": parent}),
+    );
+    assert_eq!(error["code"], "denied");
+    assert_eq!(error["reason"], "at_capacity");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("max_live_children"))
+    );
+    let error = client.error("session.create", &json!({"cwd": env.work(), "parent": kid}));
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("max_depth"))
+    );
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn the_listener_refuses_upgrades_over_max_connections() {
+    let env = Env::new("max_connections = 1");
+    let (mut child, addr, token) = serve(&env, NO_HOLD);
+    let mut first = Client::ws(&addr);
+    first.hello(Some(&token));
+    let (_, _, upgraded) = ws_upgrade(&addr);
+    assert_eq!(upgraded, Err(upgrade::ResponseError::Status(503)));
+    first.list();
+    signal(child.id(), Signal::SIGTERM);
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn an_interrupt_whose_kill_record_fails_is_answered_with_the_error() {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let env = Env::new("");
+    let (mut child, mut client) = stdio(&env, LONG_HOLD);
+    let sid = client.create(&env, Some("go"));
+    client.until("turn start", is_event(&sid, "turn.started"));
+    let worker = worker_pid(child.id(), &sid);
+    hold_pid(worker);
+    client.ok("session.attach", &json!({"session": sid}));
+    signal(worker, Signal::SIGSTOP);
+    let transcript = env
+        .state()
+        .join("sessions")
+        .join(&sid)
+        .join("transcript.jsonl");
+    fs::set_permissions(&transcript, fs::Permissions::from_mode(0o400)).expect("chmod");
+    let error = client.error("session.interrupt", &json!({"session": sid}));
+    assert_eq!(error["code"], "internal", "{error}");
+    wait_gone(worker);
+    fs::set_permissions(&transcript, fs::Permissions::from_mode(0o600)).expect("chmod");
+    assert_eq!(env.last_state(&sid)["state"], "running");
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn an_end_whose_kill_record_fails_is_answered_with_the_error() {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let env = Env::new("");
+    let (mut child, mut client) = stdio(&env, LONG_HOLD);
+    let sid = client.create(&env, Some("go"));
+    client.until("turn start", is_event(&sid, "turn.started"));
+    let worker = worker_pid(child.id(), &sid);
+    hold_pid(worker);
+    client.ok("session.attach", &json!({"session": sid}));
+    signal(worker, Signal::SIGSTOP);
+    let transcript = env
+        .state()
+        .join("sessions")
+        .join(&sid)
+        .join("transcript.jsonl");
+    fs::set_permissions(&transcript, fs::Permissions::from_mode(0o400)).expect("chmod");
+    let error = client.error("session.end", &json!({"session": sid}));
+    assert_eq!(error["code"], "internal", "{error}");
+    wait_gone(worker);
+    fs::set_permissions(&transcript, fs::Permissions::from_mode(0o600)).expect("chmod");
+    assert_eq!(env.last_state(&sid)["state"], "running");
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn stdin_end_still_delivers_what_is_queued_before_exit() {
+    let env = Env::new("");
+    let (mut child, mut client) = stdio_unready(&env, LONG_HOLD);
+    client.request("hello", &hello_data());
+    let create = client.request("session.create", &json!({"cwd": env.work(), "input": "go"}));
+    client.close_stdin();
+    let frames = client.drain();
+    assert!(wait_exit(&mut child).success());
+    let created = frames
+        .iter()
+        .find(|f| is_res(&create)(f))
+        .expect("the create response");
+    assert_eq!(created["ok"], true, "{created}");
+    let sid = created["data"]["session"].as_str().expect("session id");
+    assert!(finished_with(&frames, sid, "interrupted"), "{frames:#?}");
+}
+
+#[test]
+fn stdin_end_with_a_stopped_worker_records_the_interrupt_and_exits_0() {
+    let env = Env::new("");
+    let (mut child, mut client) = stdio(&env, LONG_HOLD);
+    let sid = client.create(&env, Some("go"));
+    client.until("turn start", is_event(&sid, "turn.started"));
+    let worker = worker_pid(child.id(), &sid);
+    let hold = hold_pid(worker);
+    client.ok("session.attach", &json!({"session": sid}));
+    signal(worker, Signal::SIGSTOP);
+    let closed = Instant::now();
+    client.close_stdin();
+    let frames = client.drain();
+    assert!(wait_exit(&mut child).success());
+    assert!(closed.elapsed() < Duration::from_secs(10));
+    assert!(finished_with(&frames, &sid, "interrupted"), "{frames:#?}");
+    wait_gone(hold);
+    let last = env.last_state(&sid);
+    assert_eq!(last["state"], "completed");
+    assert_eq!(last["reason"], "interrupted");
+}
+
+#[test]
+fn a_worker_that_cannot_be_spawned_keeps_its_place_and_starts_later() {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let env = Env::new("");
+    let (mut child, mut client) = stdio(&env, NO_HOLD);
+    let sid = client.create(&env, None);
+    let nproc = set_nproc(child.id(), "1");
+    let sent = client.ok("session.send", &json!({"session": sid, "text": "hi"}));
+    assert_eq!(sent, json!({"queued": true, "position": 1}));
+    assert_eq!(client.row(&sid)["scheduled"], true);
+    set_nproc(child.id(), &nproc);
+    let (finished, _) = client.until("the turn end", is_event(&sid, "turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed");
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn a_run_queue_entry_starts_ahead_of_input_queued_after_it() {
+    let env = Env::new("max_workers = 1");
+    let (mut child, mut client) = stdio(&env, LONG_HOLD);
+    let first = client.create(&env, Some("one"));
+    client.until("first turn", is_event(&first, "turn.started"));
+    let second = client.create(&env, Some("two"));
+    assert_eq!(client.row(&second)["scheduled"], true);
+    let sent = client.ok("session.send", &json!({"session": first, "text": "again"}));
+    assert_eq!(sent, json!({"queued": true, "position": 1}));
+    let (_, mut before) = client.call("session.interrupt", &json!({"session": first}));
+    let (_, until_second) = client.until("second turn", is_event(&second, "turn.started"));
+    before.extend(until_second);
+    assert!(
+        !before.iter().any(is_event(&first, "turn.started")),
+        "{before:#?}"
+    );
+    client.ok("session.interrupt", &json!({"session": second}));
+    let (started, _) = client.until("first turn 2", is_event(&first, "turn.started"));
+    assert_eq!(started["data"]["turn"], 2);
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn input_for_an_idle_worker_without_a_free_slot_stops_it_and_queues() {
+    let env = Env::new("max_workers = 1\nworker_idle_s = 600");
+    let (mut child, mut client) = stdio(&env, LONG_HOLD);
+    let first = client.create(&env, Some("one"));
+    client.until("first turn", is_event(&first, "turn.started"));
+    let first_worker = worker_pid(child.id(), &first);
+    client.ok("session.interrupt", &json!({"session": first}));
+    let second = client.create(&env, Some("two"));
+    client.until("second turn", is_event(&second, "turn.started"));
+    let sent = client.ok("session.send", &json!({"session": first, "text": "again"}));
+    assert_eq!(sent, json!({"queued": true, "position": 1}));
+    wait_gone(first_worker);
+    assert_eq!(client.row(&first)["scheduled"], true);
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}

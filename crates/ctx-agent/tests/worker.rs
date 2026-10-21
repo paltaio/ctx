@@ -292,7 +292,7 @@ fn init_runs_the_pending_input_then_goes_idle() {
     let mut worker = spawn(&setup, NO_HOLD);
     worker.init(&init_frame(&setup, Some(fake()), None, limits()));
     let (state, _) = worker.until("the first report", is_event("internal.state"));
-    assert_eq!(state["data"]["grants"], 1);
+    assert_eq!(state["data"]["grants"], 0);
     assert_eq!(state["data"]["queued"], 1);
     assert_eq!(state["data"]["state"], "created");
     let (started, before) = worker.until("turn start", is_event("turn.started"));
@@ -664,4 +664,97 @@ fn a_malformed_resolved_profile_fails_the_send_and_its_grant_lapses() {
     assert_eq!(res["error"]["code"], "internal");
     worker.idle(2);
     assert_eq!(setup.last_state_or_none(), None);
+}
+
+/// Reads up to the report that shows the turn running with `grants`
+/// settled. Fails if an earlier report already covered `grants` in a state
+/// other than running, since the supervisor frees the slot on such a
+/// report.
+fn running_without_release(worker: &mut Worker, grants: u64) {
+    let (_, before) = worker.until("the running report", |f| {
+        is_event("internal.state")(f)
+            && f["data"]["state"] == "running"
+            && f["data"]["grants"] == grants
+    });
+    for frame in &before {
+        if is_event("internal.state")(frame) {
+            assert!(
+                frame["data"]["state"] == "running" || frame["data"]["grants"] != grants,
+                "a report released the slot before the turn ran: {frame}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_init_grant_settles_at_running_after_closing_an_open_turn() {
+    let setup = setup(Some("go"));
+    let (mut session, _) = WorkerSession::open(&setup.state, &setup.sid).expect("session opens");
+    session
+        .append_state(StateRecord {
+            at: String::new(),
+            state: SessionState::Running,
+            turn: 1,
+            reason: None,
+            status: None,
+            usage: None,
+            totals: Totals {
+                turns: 1,
+                usage: Usage::default(),
+            },
+        })
+        .expect("running");
+    drop(session);
+    let mut worker = spawn(&setup, NO_HOLD);
+    worker.init(&init_frame(&setup, Some(fake()), None, limits()));
+    running_without_release(&mut worker, 1);
+    let (finished, _) = worker.until("turn 2 end", |f| {
+        is_event("turn.finished")(f) && f["data"]["turn"] == 2
+    });
+    assert_eq!(finished["data"]["status"], "completed");
+}
+
+#[test]
+fn a_granted_send_that_switches_model_settles_at_running() {
+    let setup = setup(None);
+    let sid = setup.sid.clone();
+    let mut worker = spawn(&setup, NO_HOLD);
+    worker.init(&init_frame(&setup, Some(fake()), None, limits()));
+    worker.idle(1);
+    worker.request(
+        "w1",
+        "session.send",
+        &json!({"session": sid, "text": "a", "model": "other-model", "grant": true}),
+    );
+    running_without_release(&mut worker, 2);
+    assert_eq!(worker.ok("w1"), json!({"queued": false}));
+    worker.idle(2);
+    assert!(
+        setup
+            .records()
+            .iter()
+            .any(|r| r["k"] == "config" && r["model"] == "other-model")
+    );
+}
+
+#[test]
+fn a_slot_answer_that_switches_model_settles_at_running() {
+    let setup = setup(None);
+    let sid = setup.sid.clone();
+    let mut worker = spawn(&setup, NO_HOLD);
+    worker.init(&init_frame(&setup, Some(fake()), None, limits()));
+    worker.idle(1);
+    worker.request(
+        "w1",
+        "session.send",
+        &json!({"session": sid, "text": "a", "model": "other-model"}),
+    );
+    assert_eq!(worker.ok("w1"), json!({"queued": true, "position": 1}));
+    let (slot, _) = worker.until("a slot request", |f| {
+        f["kind"] == "req" && f["type"] == "internal.slot"
+    });
+    let slot_id = slot["id"].as_str().expect("slot id").to_owned();
+    worker.send(&json!({"v": 1, "kind": "res", "id": slot_id, "ok": true}));
+    running_without_release(&mut worker, 2);
+    worker.idle(2);
 }

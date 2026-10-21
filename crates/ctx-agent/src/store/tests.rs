@@ -5,6 +5,7 @@ use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{PoisonError, RwLockReadGuard};
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -19,14 +20,30 @@ use crate::protocol::{
 
 const CONTEXT: &str = "<environment>\n</environment>";
 
-fn supervisor(mode: SupervisorMode) -> (TempDir, SupervisorLock) {
-    let tmp = tempfile::tempdir().expect("temp dir");
+/// A test's temp directory. While it lives, no test forks.
+struct Scratch {
+    dir: TempDir,
+    _forks: RwLockReadGuard<'static, ()>,
+}
+
+impl Scratch {
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+fn supervisor(mode: SupervisorMode) -> (Scratch, SupervisorLock) {
+    let forks = crate::FORKS.read().unwrap_or_else(PoisonError::into_inner);
+    let tmp = Scratch {
+        dir: tempfile::tempdir().expect("temp dir"),
+        _forks: forks,
+    };
     let lock = SupervisorLock::acquire(StateDir::new(tmp.path().join("state")), mode)
         .expect("fresh state directory locks");
     (tmp, lock)
 }
 
-fn serve() -> (TempDir, SupervisorLock) {
+fn serve() -> (Scratch, SupervisorLock) {
     supervisor(SupervisorMode::Serve)
 }
 
@@ -1373,4 +1390,48 @@ fn session_ids_sort_by_creation() {
     ] {
         assert!(!is_session_id(bad), "{bad}");
     }
+}
+
+#[test]
+fn descendants_and_single_session_reads_come_from_disk() {
+    let (_tmp, sup) = serve();
+    let root = create(&sup, None);
+    let child = child_of(&sup, &root, None);
+    let grandchild = {
+        let mut new = new_session(None);
+        new.parent = Some(child.clone());
+        new.root = Some(root.clone());
+        new.depth = 2;
+        create_with(&sup, new)
+    };
+    let other = create(&sup, None);
+    assert_eq!(
+        sup.descendants(&root).expect("descendants"),
+        [grandchild.clone(), child.clone()]
+    );
+    assert_eq!(sup.descendants(&child).expect("descendants"), [grandchild]);
+    assert!(sup.descendants(&other).expect("descendants").is_empty());
+
+    let (summary, skipped) = sup
+        .read_summary(&root)
+        .expect("readable")
+        .expect("complete");
+    assert_eq!(summary.session(), root);
+    assert!(skipped.is_empty());
+    let mut session = sup.open_session(&root).expect("supervisor opens");
+    session
+        .queue_input(ClientInput {
+            provider: Some(NewProvider::Profile("other".into())),
+            ..client("switch")
+        })
+        .expect("queued");
+    drop(session);
+    let (summary, _) = sup
+        .read_summary(&root)
+        .expect("readable")
+        .expect("complete");
+    assert_eq!(
+        summary.pending()[0].provider,
+        Some(ProviderRef::Profile("other".into()))
+    );
 }

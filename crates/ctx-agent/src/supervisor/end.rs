@@ -1,0 +1,246 @@
+//! `session.end` on a session and its descendants, and `session.delete`.
+
+use std::collections::BTreeSet;
+
+use serde_json::json;
+
+use super::hub::{Hub, Waiting, announce_deleted};
+use super::workers::{ForwardKind, Worker};
+use super::{ConnId, conflict, gone, not_found, store_error};
+use crate::internal::ShutdownReason;
+use crate::log;
+use crate::protocol::{ErrorReason, Request, ResFrame, SessionTarget, WireError};
+use crate::store::{StoreError, SupervisorState};
+
+/// One `session.end` in progress.
+#[derive(Debug)]
+pub(super) struct EndOp {
+    client: (ConnId, String),
+    /// Members whose `killed` record is not written yet.
+    waiting: BTreeSet<String>,
+    /// Members whose lock another process holds.
+    skipped: Vec<String>,
+    error: Option<WireError>,
+}
+
+impl Hub {
+    /// Ends a session and every session whose parent chain reaches it, all
+    /// at once, and answers once each has its `killed` record.
+    pub(super) fn end(&mut self, conn: ConnId, id: String, target: SessionTarget) {
+        let sid = target.session;
+        let Some(has_worker) = self.sessions.rows.get(&sid).map(|row| row.worker.is_some()) else {
+            self.fail(conn, id, not_found(&sid));
+            return;
+        };
+        if !has_worker && self.lock.state().is_locked(&sid).unwrap_or(false) {
+            let error = conflict(
+                ErrorReason::OwnedElsewhere,
+                format!("session {sid} is locked by another process"),
+            );
+            self.fail(conn, id, error);
+            return;
+        }
+        let descendants = match self.lock.descendants(&sid) {
+            Ok(descendants) => descendants,
+            Err(e) => {
+                self.fail(conn, id, store_error(&e));
+                return;
+            }
+        };
+        self.next_end += 1;
+        let op = self.next_end;
+        self.ends.insert(
+            op,
+            EndOp {
+                client: (conn, id),
+                waiting: BTreeSet::new(),
+                skipped: Vec::new(),
+                error: None,
+            },
+        );
+        for member in std::iter::once(sid.clone()).chain(descendants) {
+            self.end_member(op, &member, member == sid);
+        }
+        self.finish_end_if_done(op);
+    }
+
+    fn end_member(&mut self, op: u64, sid: &str, target: bool) {
+        let (owner, worker) = match self.sessions.rows.get(sid) {
+            Some(row) => (row.ending, row.worker),
+            None => (None, None),
+        };
+        if owner.is_some() {
+            self.wait_for(op, sid);
+            return;
+        }
+        if let Some(wid) = worker {
+            let stopping = self.workers.get(&wid).is_some_and(|w| w.stopping);
+            if let Some(row) = self.sessions.rows.get_mut(sid) {
+                row.ending = Some(op);
+            }
+            self.wait_for(op, sid);
+            let target = SessionTarget {
+                session: sid.to_owned(),
+            };
+            if !stopping && !self.forward(wid, ForwardKind::End, None, "session.end", &target) {
+                self.member_error(sid, &gone());
+                self.member_done(sid);
+            }
+            return;
+        }
+        self.queue
+            .retain(|w| !matches!(w, Waiting::Run(s) if s == sid));
+        if let Some(row) = self.sessions.rows.get_mut(sid) {
+            row.scheduled = false;
+        }
+        match self.end_without_worker(sid) {
+            Ok(()) => {}
+            Err(StoreError::OwnedElsewhere { .. }) if !target => {
+                log::warn(format_args!(
+                    "session {sid}: not ended, its lock is held by another process"
+                ));
+                if let Some(end) = self.ends.get_mut(&op) {
+                    end.skipped.push(sid.to_owned());
+                }
+            }
+            Err(e) => {
+                if let Some(end) = self.ends.get_mut(&op) {
+                    end.error.get_or_insert_with(|| store_error(&e));
+                }
+            }
+        }
+    }
+
+    fn wait_for(&mut self, op: u64, sid: &str) {
+        if let Some(end) = self.ends.get_mut(&op) {
+            end.waiting.insert(sid.to_owned());
+        }
+    }
+
+    /// Writes `killed` for a session without a worker; nothing when it is
+    /// killed already.
+    pub(super) fn end_without_worker(&mut self, sid: &str) -> Result<(), StoreError> {
+        let (wrote, summary) = {
+            let mut session = self.lock.open_session(sid)?;
+            let wrote = session.record_state(SupervisorState::Killed)?;
+            (wrote, session.summary().clone())
+        };
+        if wrote {
+            self.killed(sid, summary);
+        }
+        Ok(())
+    }
+
+    /// A member's end failed; the ends waiting for it answer `internal`.
+    pub(super) fn member_failed(&mut self, sid: &str, e: &StoreError) {
+        self.member_error(sid, &store_error(e));
+    }
+
+    /// A member's end failed with `error`; the ends waiting for it answer
+    /// with the first such error.
+    pub(super) fn member_error(&mut self, sid: &str, error: &WireError) {
+        for end in self.ends.values_mut() {
+            if end.waiting.contains(sid) {
+                end.error.get_or_insert_with(|| error.clone());
+            }
+        }
+    }
+
+    /// A member has its `killed` record, or its end failed.
+    pub(super) fn member_done(&mut self, sid: &str) {
+        if let Some(row) = self.sessions.rows.get_mut(sid) {
+            row.ending = None;
+        }
+        let ops: Vec<u64> = self
+            .ends
+            .iter_mut()
+            .filter_map(|(&op, end)| end.waiting.remove(sid).then_some(op))
+            .collect();
+        for op in ops {
+            self.finish_end_if_done(op);
+        }
+    }
+
+    fn finish_end_if_done(&mut self, op: u64) {
+        if self.ends.get(&op).is_none_or(|end| !end.waiting.is_empty()) {
+            return;
+        }
+        let Some(end) = self.ends.remove(&op) else {
+            return;
+        };
+        let (conn, id) = end.client;
+        let res = match end.error {
+            Some(error) => ResFrame::err(id, error),
+            None => ResFrame::ok(id, Some(json!({ "skipped": end.skipped }))),
+        };
+        self.conns.respond(conn, res);
+    }
+
+    /// Removes a session and its descendants. Workers of the set that are
+    /// not in a turn are stopped first and the request waits for them; one
+    /// in a turn fails it `busy`.
+    pub(super) fn delete(&mut self, conn: ConnId, id: String, target: SessionTarget) {
+        let sid = target.session;
+        if !self.sessions.rows.contains_key(&sid) {
+            self.fail(conn, id, not_found(&sid));
+            return;
+        }
+        let tree = self.sessions.tree(&sid);
+        let workers: Vec<_> = tree
+            .iter()
+            .filter_map(|member| self.sessions.rows.get(member).and_then(|row| row.worker))
+            .collect();
+        if workers
+            .iter()
+            .any(|wid| self.workers.get(wid).is_some_and(Worker::busy))
+        {
+            let error = conflict(
+                ErrorReason::Busy,
+                format!("a session of {sid}'s tree has a turn in progress"),
+            );
+            self.fail(conn, id, error);
+            return;
+        }
+        if let Some(&wid) = workers.first() {
+            for &wid in &workers {
+                self.stop_worker(wid, ShutdownReason::Idle);
+            }
+            let waits_on = self
+                .workers
+                .get(&wid)
+                .map_or_else(|| sid.clone(), |w| w.sid.clone());
+            self.park(
+                &waits_on,
+                conn,
+                id,
+                Request::SessionDelete(SessionTarget { session: sid }),
+            );
+            return;
+        }
+        let deleted = {
+            let Self {
+                lock,
+                sessions,
+                conns,
+                ..
+            } = self;
+            lock.delete_session(&sid, |sids| announce_deleted(sessions, conns, sids))
+        };
+        match deleted {
+            Ok(sids) => {
+                for removed in &sids {
+                    let Some(row) = self.sessions.rows.remove(removed) else {
+                        continue;
+                    };
+                    for parked in row.parked {
+                        self.fail(parked.conn, parked.id, not_found(removed));
+                    }
+                }
+                self.queue
+                    .retain(|w| !matches!(w, Waiting::Run(s) if sids.contains(s)));
+                self.conns.respond(conn, ResFrame::ok(id, None));
+            }
+            Err(e) => self.fail(conn, id, store_error(&e)),
+        }
+    }
+}

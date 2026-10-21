@@ -29,17 +29,24 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let checked = match &command {
+    let started = match &command {
         Command::Serve(args) => start::serve(args),
         Command::Stdio(args) => start::stdio(args),
-        _ => Ok(()),
+        _ => {
+            report(&format!("ctx-agent {}: not implemented", command.name()));
+            return ExitCode::FAILURE;
+        }
     };
-    if let Err(err) = checked {
-        report(&format!("ctx-agent {}: {err}", command.name()));
-        return ExitCode::from(2);
+    match started {
+        Ok(options) => {
+            ctx_agent::log::set_level(options.log_level);
+            ctx_agent::supervisor::run(options)
+        }
+        Err(err) => {
+            report(&format!("ctx-agent {}: {err}", command.name()));
+            ExitCode::from(2)
+        }
     }
-    report(&format!("ctx-agent {}: not implemented", command.name()));
-    ExitCode::FAILURE
 }
 
 fn worker(args: cli::Worker) -> ExitCode {

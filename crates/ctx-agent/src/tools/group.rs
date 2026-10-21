@@ -145,6 +145,7 @@ impl Groups {
 mod tests {
     use std::os::unix::process::ExitStatusExt;
     use std::process::Stdio;
+    use std::sync::PoisonError;
 
     use nix::sys::signal::kill;
 
@@ -157,6 +158,7 @@ mod tests {
     fn start(groups: &mut Groups, script: &str) -> (u32, String) {
         let dir = tempfile::tempdir().expect("temp dir");
         let out = dir.path().join("out");
+        let forks = crate::FORKS.write().unwrap_or_else(PoisonError::into_inner);
         let id = groups
             .start(
                 Command::new("/bin/sh")
@@ -165,6 +167,7 @@ mod tests {
                     .stdin(Stdio::null()),
             )
             .expect("sh starts");
+        drop(forks);
         let until = Instant::now() + WAIT;
         loop {
             if let Ok(text) = std::fs::read_to_string(&out)

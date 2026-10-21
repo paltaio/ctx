@@ -1,0 +1,496 @@
+//! Client requests: decoded, checked, then served from the index, written
+//! by the supervisor for a session without a worker, or forwarded to the
+//! session's worker.
+
+use std::path::PathBuf;
+
+use serde::Serialize;
+use serde_json::json;
+
+use super::accept::{self, NewSend};
+use super::conn::publish_event;
+use super::hub::Hub;
+use super::rows::Row;
+use super::workers::ForwardKind;
+use super::{
+    ConnId, WorkerId, at_capacity, cap, conflict, ended, internal_error, invalid, not_available,
+    not_found, store_error, wire,
+};
+use crate::log;
+use crate::protocol::{
+    AgentModel, DecodeError, ErrorCode, ErrorReason, Event, ReqFrame, Request, ResFrame,
+    SessionCompact, SessionCreate, SessionCreateOk, SessionList, SessionListOk, SessionRow,
+    SessionSend, SessionSendOk, SessionState, SessionTarget, SessionUpdate, ToolResult, WireError,
+};
+use crate::store::{ClientInput, IndexEntry, NewProvider, NewSession};
+
+/// A session's worker as a request sees it.
+enum WorkerOf {
+    /// The index holds no such session.
+    Unknown,
+    None,
+    /// The worker was told to stop; requests wait for its exit.
+    Stopping,
+    Running(WorkerId),
+}
+
+/// What a new child session inherits from its parent.
+struct ParentInfo {
+    sid: String,
+    root: String,
+    depth: u32,
+}
+
+impl Hub {
+    pub(super) fn route(&mut self, conn: ConnId, req: ReqFrame) {
+        let ReqFrame {
+            id, r#type, data, ..
+        } = req;
+        match Request::decode(&r#type, data) {
+            Ok(request) => self.dispatch(conn, id, request),
+            Err(DecodeError::UnknownType(other)) => {
+                let message = format!("unknown request type {other:?}");
+                self.fail(conn, id, wire(ErrorCode::Unsupported, None, message));
+            }
+            Err(e) => self.fail(conn, id, invalid(e.to_string())),
+        }
+    }
+
+    pub(super) fn dispatch(&mut self, conn: ConnId, id: String, request: Request) {
+        if self.shutdown.is_some() {
+            self.fail(conn, id, internal_error("the supervisor is stopping"));
+            return;
+        }
+        match request {
+            Request::Hello(_) => self.fail(conn, id, invalid("hello was already accepted")),
+            Request::SessionCreate(create) => self.create(conn, id, *create),
+            Request::SessionList(list) => self.list(conn, id, &list),
+            Request::SessionAttach(target) => self.attach(conn, id, target),
+            Request::SessionDetach(target) => self.detach(conn, id, &target),
+            Request::SessionHistory(_) => self.unavailable(conn, id, "session.history"),
+            Request::SessionSend(send) => self.send(conn, id, send),
+            Request::SessionInterrupt(target) => self.interrupt(conn, id, target),
+            Request::SessionCompact(compact) => self.compact(conn, id, compact),
+            Request::SessionUpdate(update) => self.update(conn, id, update),
+            Request::ToolResult(result) => self.tool_result(conn, id, &result),
+            Request::SessionEnd(target) => self.end(conn, id, target),
+            Request::SessionDelete(target) => self.delete(conn, id, target),
+        }
+    }
+
+    pub(super) fn fail(&mut self, conn: ConnId, id: String, error: WireError) {
+        self.conns.respond(conn, ResFrame::err(id, error));
+    }
+
+    /// Answers a request this build does not serve.
+    fn unavailable(&mut self, conn: ConnId, id: String, wire_type: &str) {
+        self.fail(conn, id, not_available(wire_type));
+    }
+
+    fn reply(&mut self, conn: ConnId, id: String, data: &impl Serialize) {
+        let res = match serde_json::to_value(data) {
+            Ok(data) => ResFrame::ok(id, Some(data)),
+            Err(e) => ResFrame::err(id, internal_error(e.to_string())),
+        };
+        self.conns.respond(conn, res);
+    }
+
+    fn worker_of(&self, sid: &str) -> WorkerOf {
+        let Some(row) = self.sessions.rows.get(sid) else {
+            return WorkerOf::Unknown;
+        };
+        match row.worker {
+            None => WorkerOf::None,
+            Some(wid) if self.workers.get(&wid).is_none_or(|w| w.stopping) => WorkerOf::Stopping,
+            Some(wid) => WorkerOf::Running(wid),
+        }
+    }
+
+    fn check_parent(&self, parent: &str) -> Result<ParentInfo, WireError> {
+        let Some(row) = self.sessions.rows.get(parent) else {
+            return Err(not_found(parent));
+        };
+        if row.state() == SessionState::Killed {
+            return Err(ended(parent));
+        }
+        let limits = &self.limits;
+        let caps = [
+            ("max_depth", cap(row.depth()), limits.max_depth),
+            (
+                "max_live_children",
+                self.sessions.live_children(parent),
+                limits.max_live_children,
+            ),
+            (
+                "max_tree_spawns",
+                self.sessions.tree_size(row.root()),
+                limits.max_tree_spawns,
+            ),
+        ];
+        for (name, used, limit) in caps {
+            if used >= cap(limit) {
+                return Err(at_capacity(format!(
+                    "subagent limit reached: {name} = {limit}"
+                )));
+            }
+        }
+        Ok(ParentInfo {
+            sid: parent.to_owned(),
+            root: row.root().to_owned(),
+            depth: row.depth() + 1,
+        })
+    }
+
+    fn create(&mut self, conn: ConnId, id: String, create: SessionCreate) {
+        self.reload_config();
+        let parent = match create.parent.as_deref().map(|p| self.check_parent(p)) {
+            None => None,
+            Some(Ok(parent)) => Some(parent),
+            Some(Err(e)) => return self.fail(conn, id, e),
+        };
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let accepted = match accept::create(create, &self.live, home) {
+            Ok(accepted) => accepted,
+            Err(e) => return self.fail(conn, id, e),
+        };
+        let attach = accepted.attach;
+        let has_input = accepted.input.is_some();
+        let new = NewSession {
+            parent: parent.as_ref().map(|p| p.sid.clone()),
+            root: parent.as_ref().map(|p| p.root.clone()),
+            depth: parent.as_ref().map_or(0, |p| p.depth),
+            cwd: accepted.cwd,
+            provider: accepted.bound.provider,
+            model: accepted.model,
+            effort: accepted.effort,
+            system: accepted.system,
+            compaction: accepted.compaction,
+            subagents: accepted.subagents,
+            tools: accepted.tools,
+            title: accepted.title,
+            context: accepted.context,
+            input: accepted.input,
+        };
+        let created = match self.lock.create_session(new) {
+            Ok(created) => created,
+            Err(e) => return self.fail(conn, id, store_error(&e)),
+        };
+        let sid = created.summary.session().to_owned();
+        let state = created.summary.state();
+        let size = self.lock.state().session_size(&sid).unwrap_or(0);
+        let mut row = Row::new(IndexEntry {
+            summary: created.summary,
+            size,
+        });
+        if attach {
+            row.subscribers.insert(conn);
+        }
+        self.sessions.rows.insert(sid.clone(), row);
+        self.reply(
+            conn,
+            id,
+            &SessionCreateOk {
+                session: sid.clone(),
+                state,
+            },
+        );
+        if has_input {
+            self.schedule(&sid);
+            self.pump();
+        }
+    }
+
+    fn list(&mut self, conn: ConnId, id: String, list: &SessionList) {
+        let children = self.sessions.children();
+        let mut rows: Vec<SessionRow> = self
+            .sessions
+            .rows
+            .iter()
+            .filter(|(_, row)| match list {
+                SessionList::All => true,
+                SessionList::Roots => row.parent().is_none(),
+                SessionList::Children(parent) => row.parent() == Some(parent.as_str()),
+            })
+            .map(|(sid, row)| {
+                let owned_elsewhere =
+                    row.worker.is_none() && self.lock.state().is_locked(sid).unwrap_or(false);
+                let count = children.get(sid.as_str()).copied().unwrap_or(0);
+                row.list_row(count, owned_elsewhere)
+            })
+            .collect();
+        rows.sort_by(|a, b| b.updated.cmp(&a.updated));
+        self.reply(conn, id, &SessionListOk { sessions: rows });
+    }
+
+    fn attach(&mut self, conn: ConnId, id: String, target: SessionTarget) {
+        let sid = target.session;
+        match self.worker_of(&sid) {
+            WorkerOf::Unknown => self.fail(conn, id, not_found(&sid)),
+            WorkerOf::Stopping => {
+                let request = Request::SessionAttach(SessionTarget {
+                    session: sid.clone(),
+                });
+                self.park(&sid, conn, id, request);
+            }
+            WorkerOf::Running(wid) => {
+                let target = SessionTarget { session: sid };
+                self.forward(
+                    wid,
+                    ForwardKind::Attach,
+                    Some((conn, id)),
+                    "session.attach",
+                    &target,
+                );
+            }
+            WorkerOf::None => match self.sessions.rows.get_mut(&sid) {
+                Some(row) => {
+                    row.subscribers.insert(conn);
+                    let snapshot = row.snapshot();
+                    self.reply(conn, id, &snapshot);
+                }
+                None => self.fail(conn, id, not_found(&sid)),
+            },
+        }
+    }
+
+    fn detach(&mut self, conn: ConnId, id: String, target: &SessionTarget) {
+        match self.sessions.rows.get_mut(&target.session) {
+            Some(row) => {
+                row.subscribers.remove(&conn);
+                self.conns.respond(conn, ResFrame::ok(id, None));
+            }
+            None => self.fail(conn, id, not_found(&target.session)),
+        }
+    }
+
+    fn send(&mut self, conn: ConnId, id: String, send: SessionSend) {
+        let sid = send.session.clone();
+        if self
+            .sessions
+            .rows
+            .get(&sid)
+            .is_some_and(|row| row.state() == SessionState::Killed)
+        {
+            return self.fail(conn, id, ended(&sid));
+        }
+        let worker = match self.worker_of(&sid) {
+            WorkerOf::Unknown => return self.fail(conn, id, not_found(&sid)),
+            WorkerOf::Stopping => return self.park(&sid, conn, id, Request::SessionSend(send)),
+            WorkerOf::None => None,
+            WorkerOf::Running(wid) => Some(wid),
+        };
+        if send.provider.is_some() {
+            self.reload_config();
+        }
+        let accepted = match accept::send(send, &self.live) {
+            Ok(accepted) => accepted,
+            Err(e) => return self.fail(conn, id, e),
+        };
+        match worker {
+            Some(wid) => self.forward_input(
+                (conn, id),
+                wid,
+                "session.send",
+                accepted.send,
+                accepted.resolved.as_ref(),
+                Request::SessionSend,
+            ),
+            None => self.send_without_worker(conn, id, &sid, accepted),
+        }
+    }
+
+    /// Records the input as `queued`, then starts the worker at once or
+    /// puts the session in the run queue. A send that starts the worker is
+    /// answered once the worker took its session; when the worker cannot
+    /// start, the session waits in the queue for the next try.
+    fn send_without_worker(&mut self, conn: ConnId, id: String, sid: &str, accepted: NewSend) {
+        let Some(row) = self.sessions.rows.get(sid) else {
+            return self.fail(conn, id, not_found(sid));
+        };
+        let limit = self.limits.max_queued_inputs;
+        if row.client_pending() >= cap(limit) {
+            let message = format!("{limit} client inputs are already queued");
+            return self.fail(conn, id, at_capacity(message));
+        }
+        let NewSend { send, provider, .. } = accepted;
+        let parts = match accept::decode_input(send.input.clone()) {
+            Ok(parts) => parts,
+            Err(e) => return self.fail(conn, id, e),
+        };
+        let switch =
+            (provider.is_some() || send.model.is_some() || send.effort.is_some()).then(|| {
+                let summary = row.summary();
+                AgentModel {
+                    agent_id: sid.to_owned(),
+                    model: send
+                        .model
+                        .clone()
+                        .unwrap_or_else(|| summary.model().to_owned()),
+                    effort: send.effort.or(summary.effort()),
+                    provider: match &provider {
+                        Some(NewProvider::Profile(name)) => name.clone(),
+                        Some(NewProvider::Inline(_)) => "inline".to_owned(),
+                        None => summary.provider().name().to_owned(),
+                    },
+                }
+            });
+        let queued = self.lock.open_session(sid).and_then(|mut session| {
+            let at = session.queue_input(ClientInput {
+                parts,
+                provider,
+                model: send.model,
+                effort: send.effort,
+            })?;
+            Ok((at, session.summary().clone()))
+        });
+        let (at, summary) = match queued {
+            Ok(queued) => queued,
+            Err(e) => return self.fail(conn, id, store_error(&e)),
+        };
+        if let Some(row) = self.sessions.rows.get_mut(sid) {
+            row.replace_summary(summary);
+        }
+        let tried = self.can_start_now();
+        let started = tried && {
+            let reply = json!({ "queued": false });
+            self.start_worker(sid, Some((conn, id.clone(), reply)))
+        };
+        if !started {
+            self.schedule(sid);
+            self.reply(
+                conn,
+                id,
+                &SessionSendOk {
+                    queued: true,
+                    position: Some(at.position),
+                },
+            );
+            if tried {
+                self.retry_start();
+            } else {
+                self.pump();
+            }
+        }
+        if let Some(switch) = switch {
+            publish_event(
+                &mut self.sessions,
+                &mut self.conns,
+                sid,
+                &Event::AgentModel(switch),
+            );
+        }
+    }
+
+    fn interrupt(&mut self, conn: ConnId, id: String, target: SessionTarget) {
+        let sid = target.session;
+        match self.worker_of(&sid) {
+            WorkerOf::Unknown => self.fail(conn, id, not_found(&sid)),
+            WorkerOf::None | WorkerOf::Stopping => self.conns.respond(conn, ResFrame::ok(id, None)),
+            WorkerOf::Running(wid) => {
+                let target = SessionTarget { session: sid };
+                self.forward(
+                    wid,
+                    ForwardKind::Interrupt,
+                    Some((conn, id)),
+                    "session.interrupt",
+                    &target,
+                );
+            }
+        }
+    }
+
+    fn compact(&mut self, conn: ConnId, id: String, compact: SessionCompact) {
+        if let Err(e) = accept::check_instructions(compact.instructions.as_deref()) {
+            return self.fail(conn, id, e);
+        }
+        let sid = compact.session.clone();
+        let Some(row) = self.sessions.rows.get(&sid) else {
+            return self.fail(conn, id, not_found(&sid));
+        };
+        match row.state() {
+            SessionState::Killed => return self.fail(conn, id, ended(&sid)),
+            state if state.in_turn() => {
+                let error = conflict(ErrorReason::Busy, format!("session {sid} is in a turn"));
+                return self.fail(conn, id, error);
+            }
+            _ => {}
+        }
+        match self.worker_of(&sid) {
+            WorkerOf::Stopping => {
+                self.park(&sid, conn, id, Request::SessionCompact(compact));
+            }
+            WorkerOf::Running(wid) => self.forward_input(
+                (conn, id),
+                wid,
+                "session.compact",
+                compact,
+                None,
+                Request::SessionCompact,
+            ),
+            _ => self.unavailable(conn, id, "session.compact"),
+        }
+    }
+
+    fn update(&mut self, conn: ConnId, id: String, update: SessionUpdate) {
+        if let Err(e) = accept::check_title(update.title.as_deref()) {
+            return self.fail(conn, id, e);
+        }
+        let sid = update.session.clone();
+        let Some(row) = self.sessions.rows.get(&sid) else {
+            return self.fail(conn, id, not_found(&sid));
+        };
+        if row.state() == SessionState::Killed {
+            return self.fail(conn, id, ended(&sid));
+        }
+        match self.worker_of(&sid) {
+            WorkerOf::Stopping => {
+                self.park(&sid, conn, id, Request::SessionUpdate(update));
+            }
+            WorkerOf::Running(wid) => {
+                self.forward(
+                    wid,
+                    ForwardKind::Other,
+                    Some((conn, id)),
+                    "session.update",
+                    &update,
+                );
+            }
+            _ => {
+                let updated = self.lock.open_session(&sid).and_then(|mut session| {
+                    session.update(update.title, update.compaction)?;
+                    Ok(session.summary().clone())
+                });
+                match updated {
+                    Ok(summary) => {
+                        if let Some(row) = self.sessions.rows.get_mut(&sid) {
+                            row.replace_summary(summary);
+                        }
+                        self.conns.respond(conn, ResFrame::ok(id, None));
+                    }
+                    Err(e) => self.fail(conn, id, store_error(&e)),
+                }
+            }
+        }
+    }
+
+    fn tool_result(&mut self, conn: ConnId, id: String, result: &ToolResult) {
+        let sid = result.session.clone();
+        match self.worker_of(&sid) {
+            WorkerOf::Unknown => self.fail(conn, id, not_found(&sid)),
+            WorkerOf::Running(wid) => {
+                self.forward(
+                    wid,
+                    ForwardKind::Other,
+                    Some((conn, id)),
+                    "tool.result",
+                    result,
+                );
+            }
+            WorkerOf::None | WorkerOf::Stopping => {
+                let message = format!("no callback call {} is pending", result.call_id);
+                log::debug(format_args!("session {sid}: {message}"));
+                self.fail(conn, id, wire(ErrorCode::NotFound, None, message));
+            }
+        }
+    }
+}

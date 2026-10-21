@@ -4,7 +4,6 @@
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::config::{CacheTtl, Compaction, Limits, Retry};
 use crate::protocol::{
@@ -119,32 +118,19 @@ pub enum ShutdownReason {
     Interrupt,
 }
 
-/// What the supervisor adds to a `session.send`, `session.compact` or
-/// `internal.wake` it forwards to a worker: `grant` always, and `resolved`
-/// on a send that names a profile.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct Forwarded {
+/// A `session.send`, `session.compact` or `internal.wake` as the
+/// supervisor forwards it: the request's fields, `grant`, and `resolved` on
+/// a send that names a profile. Fields of the same names a client sent are
+/// not part of the typed request, so they never reach the worker.
+#[derive(Debug, Serialize)]
+pub struct Forwarded<'a, T: Serialize> {
+    #[serde(flatten)]
+    pub request: &'a T,
     /// The frame grants a run slot.
     pub grant: bool,
     /// The profile the send names, resolved.
-    pub resolved: Option<ResolvedProvider>,
-}
-
-impl Forwarded {
-    /// Puts these fields into `data`, replacing any a client sent.
-    pub fn apply(&self, data: &mut Value) -> Result<(), serde_json::Error> {
-        if !data.is_object() {
-            *data = Value::Object(serde_json::Map::new());
-        }
-        if let Value::Object(map) = data {
-            map.remove("resolved");
-            map.insert("grant".to_owned(), Value::Bool(self.grant));
-            if let Some(resolved) = &self.resolved {
-                map.insert("resolved".to_owned(), serde_json::to_value(resolved)?);
-            }
-        }
-        Ok(())
-    }
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<&'a ResolvedProvider>,
 }
 
 /// A worker asks for a run slot. The ok answer is a grant.
@@ -213,7 +199,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::protocol::{DecodeError, Dialect, Frame, Secret, decode_data};
+    use crate::protocol::{DecodeError, Dialect, Frame, Secret, SessionSend, decode_data};
 
     fn init(provider: Option<ResolvedProvider>, provider_error: Option<String>) -> Init {
         Init {
@@ -361,22 +347,32 @@ mod tests {
     }
 
     #[test]
-    fn forwarded_fields_replace_what_a_client_sent() {
-        let mut data = json!({"session": "s1", "text": "hi", "grant": true,
-                              "resolved": {"name": "x"}});
-        Forwarded::default().apply(&mut data).expect("apply");
-        assert_eq!(data, json!({"session": "s1", "text": "hi", "grant": false}));
-        let forwarded = Forwarded {
-            grant: true,
-            resolved: Some(resolved()),
+    fn a_forwarded_send_carries_only_the_supervisors_grant_and_resolved() {
+        let send: SessionSend = decode_data(json!({
+            "session": "s1", "text": "hi", "grant": true, "resolved": {"name": "x"}
+        }))
+        .expect("send decodes");
+        let plain = Forwarded {
+            request: &send,
+            grant: false,
+            resolved: None,
         };
-        forwarded.apply(&mut data).expect("apply");
+        assert_eq!(
+            serde_json::to_value(&plain).expect("encodes"),
+            json!({"session": "s1", "text": "hi", "grant": false})
+        );
+        let profile = resolved();
+        let full = Forwarded {
+            request: &send,
+            grant: true,
+            resolved: Some(&profile),
+        };
+        let data = serde_json::to_value(&full).expect("encodes");
         assert_eq!(data["grant"], true);
-        assert_eq!(data["resolved"]["name"], "anthropic");
         assert_eq!(data["resolved"]["api_key"], "sk-test");
         let decoded: ResolvedProvider =
             serde_json::from_value(data["resolved"].clone()).expect("resolved decodes");
-        assert_eq!(decoded, resolved());
+        assert_eq!(decoded, profile);
     }
 
     #[test]

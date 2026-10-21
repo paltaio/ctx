@@ -226,22 +226,9 @@ fn settled(state: &StateDir, sids: &[String]) -> Result<bool, StoreError> {
 }
 
 impl SupervisorLock {
-    /// Removes a session and every session whose `parent` chain reaches
-    /// it, as their headers on disk say, under every one of their locks
-    /// taken without waiting. `before_remove` runs once all locks are
-    /// held. Returns the removed sessions, descendants first. A held lock
-    /// fails with [`StoreError::OwnedElsewhere`] and removes nothing.
-    pub fn delete_session(
-        &self,
-        sid: &str,
-        before_remove: impl FnOnce(&[String]),
-    ) -> Result<Vec<String>, StoreError> {
-        let not_found = || StoreError::NotFound {
-            session: sid.to_owned(),
-        };
-        if !segment::exists(&self.state().session(sid)?)? {
-            return Err(not_found());
-        }
+    /// Every session whose `parent` chain reaches `sid`, as the headers on
+    /// disk say now, the deepest first.
+    pub fn descendants(&self, sid: &str) -> Result<Vec<String>, StoreError> {
         let headers = headers(self.state())?;
         let parents: HashMap<&str, Option<&str>> = headers
             .iter()
@@ -258,7 +245,28 @@ impl SupervisorLock {
             }
             false
         };
-        let mut sids = deepest_first(headers.iter().filter(|(s, _)| s != sid && reaches(s)));
+        Ok(deepest_first(
+            headers.iter().filter(|(s, _)| s != sid && reaches(s)),
+        ))
+    }
+
+    /// Removes a session and every session whose `parent` chain reaches
+    /// it, as their headers on disk say, under every one of their locks
+    /// taken without waiting. `before_remove` runs once all locks are
+    /// held. Returns the removed sessions, descendants first. A held lock
+    /// fails with [`StoreError::OwnedElsewhere`] and removes nothing.
+    pub fn delete_session(
+        &self,
+        sid: &str,
+        before_remove: impl FnOnce(&[String]),
+    ) -> Result<Vec<String>, StoreError> {
+        let not_found = || StoreError::NotFound {
+            session: sid.to_owned(),
+        };
+        if !segment::exists(&self.state().session(sid)?)? {
+            return Err(not_found());
+        }
+        let mut sids = self.descendants(sid)?;
         sids.push(sid.to_owned());
         let locked = lock_all(self.state(), sids)?
             .map_err(|session| StoreError::OwnedElsewhere { session })?;

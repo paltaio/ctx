@@ -1,0 +1,538 @@
+//! The hub: the supervisor's one thread of state, its loop, its timers,
+//! and starting and stopping the whole supervisor.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::{self, Write};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use super::conn::{Conn, Conns, handler, publish_event};
+use super::end::EndOp;
+use super::rows::{Parked, Sessions};
+use super::workers::{KILL_AFTER, Worker};
+use super::{ConnId, Mode, Msg, Options, STDIO_CONN, WorkerId, listen, signals};
+use crate::config::{ConfigFile, Limits, Live, Start};
+use crate::internal::ShutdownReason;
+use crate::log::{self, Level};
+use crate::protocol::{Event, Log, LogLevel, Request, SessionDeleted};
+use crate::store::{
+    Activity, IndexEntry, StateDir, StoreError, SupervisorLock, SupervisorMode, store_cap,
+};
+use crate::transport::{Settings, serve_stdio};
+
+/// How long a `stdio` supervisor gives its workers to finish once its
+/// client is gone.
+const STDIO_SHUTDOWN: Duration = Duration::from_secs(10);
+
+/// Something waiting for a run slot.
+#[derive(Debug)]
+pub(super) enum Waiting {
+    /// A worker's `internal.slot {cause: "input"}`.
+    Slot(WorkerId),
+    /// A session without a worker that has work.
+    Run(String),
+}
+
+#[derive(Debug)]
+pub(super) enum Timer {
+    /// A forwarded interrupt, end or interrupting shutdown is due.
+    Answer {
+        worker: WorkerId,
+        forward: String,
+    },
+    /// A worker told to stop is due to exit.
+    StopKill {
+        worker: WorkerId,
+    },
+    Idle {
+        worker: WorkerId,
+        since: Instant,
+    },
+    Reap {
+        worker: WorkerId,
+    },
+    /// The shutdown deadline: every worker left is killed.
+    Shutdown,
+    /// A worker failed to start: the run queue is tried again.
+    StartRetry,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Timers {
+    seq: u64,
+    map: BTreeMap<(Instant, u64), Timer>,
+}
+
+impl Timers {
+    pub(super) fn add(&mut self, at: Instant, timer: Timer) {
+        self.seq += 1;
+        self.map.insert((at, self.seq), timer);
+    }
+
+    fn next(&self) -> Option<Instant> {
+        self.map.keys().next().map(|&(at, _)| at)
+    }
+
+    fn due(&mut self, now: Instant) -> Vec<Timer> {
+        let later = self.map.split_off(&(now, u64::MAX));
+        std::mem::replace(&mut self.map, later)
+            .into_values()
+            .collect()
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Hub {
+    pub(super) stdio: bool,
+    pub(super) lock: SupervisorLock,
+    file: ConfigFile,
+    pub(super) live: Live,
+    /// The start limits, `max_store_bytes` set to the value in use.
+    pub(super) limits: Limits,
+    pub(super) level: Level,
+    pub(super) stack: usize,
+    pub(super) tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    pub(super) sessions: Sessions,
+    pub(super) conns: Conns,
+    pub(super) workers: BTreeMap<WorkerId, Worker>,
+    /// The number of the last worker started.
+    pub(super) next_worker: u64,
+    pub(super) next_forward: u64,
+    pub(super) queue: VecDeque<Waiting>,
+    pub(super) callbacks: VecDeque<WorkerId>,
+    pub(super) timers: Timers,
+    pub(super) ends: BTreeMap<u64, EndOp>,
+    pub(super) next_end: u64,
+    /// Set once the supervisor is stopping, with its exit code.
+    pub(super) shutdown: Option<ExitCode>,
+    /// When the workers left at shutdown are killed.
+    shutdown_deadline: Option<Instant>,
+    /// A [`Timer::StartRetry`] is set.
+    pub(super) start_retry: bool,
+    /// The stdio connection's input ended.
+    stdin_closed: bool,
+    /// Disconnects once the stdio writer is done with stdout.
+    stdout_done: Option<Receiver<()>>,
+    /// The listener admits connections while this holds.
+    accepting: Arc<AtomicBool>,
+}
+
+impl Hub {
+    /// Takes `supervisor.lock`, builds the index and starts the
+    /// connections. A held lock is exit code 2, any other failure 1.
+    pub(super) fn start(options: Options) -> Result<Self, ExitCode> {
+        let Options {
+            mode,
+            config,
+            start: boot,
+            live,
+            state_dir,
+            log_level,
+        } = options;
+        let stack = usize::try_from(boot.limits.thread_stack_bytes).unwrap_or(usize::MAX);
+        let (tx, rx) = mpsc::channel();
+        if let Err(e) = signals::start(tx.clone(), stack) {
+            log::error(format_args!("cannot watch for signals: {e}"));
+            return Err(ExitCode::FAILURE);
+        }
+        let stdio = matches!(mode, Mode::Stdio);
+        let lock_mode = if stdio {
+            SupervisorMode::Stdio
+        } else {
+            SupervisorMode::Serve
+        };
+        let fatal = |e: StoreError| {
+            log::error(&e);
+            if matches!(e, StoreError::StateDirLocked { .. }) {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
+        };
+        let lock = SupervisorLock::acquire(StateDir::new(state_dir), lock_mode).map_err(fatal)?;
+        let cap = store_cap(lock.state(), boot.limits.max_store_bytes).map_err(fatal)?;
+        if cap.tmpfs && !stdio {
+            log::warn(format_args!(
+                "{} is on tmpfs: sessions do not survive a reboot",
+                lock.state().path().display()
+            ));
+        }
+        let scan = lock.scan().map_err(fatal)?;
+        for line in &scan.skipped {
+            log::warn(line);
+        }
+        for sid in &scan.removed {
+            log::info(format_args!(
+                "removed the incomplete session directory {sid}"
+            ));
+        }
+        let limits = Limits {
+            max_store_bytes: Some(cap.max_store_bytes),
+            ..boot.limits.clone()
+        };
+        let settings = Settings::new(&limits);
+        let mut hub = Self {
+            stdio,
+            lock,
+            file: config,
+            live,
+            limits,
+            level: log_level,
+            stack,
+            tx,
+            rx,
+            sessions: Sessions::new(scan.entries),
+            conns: Conns::default(),
+            workers: BTreeMap::new(),
+            next_worker: 0,
+            next_forward: 0,
+            queue: VecDeque::new(),
+            callbacks: VecDeque::new(),
+            timers: Timers::default(),
+            ends: BTreeMap::new(),
+            next_end: 0,
+            shutdown: None,
+            shutdown_deadline: None,
+            start_retry: false,
+            stdin_closed: false,
+            stdout_done: None,
+            accepting: Arc::new(AtomicBool::new(true)),
+        };
+        hub.evict();
+        hub.connect(mode, &boot, settings)?;
+        Ok(hub)
+    }
+
+    /// Starts the listener of `serve`, or the stdio connection.
+    fn connect(&mut self, mode: Mode, boot: &Start, settings: Settings) -> Result<(), ExitCode> {
+        match mode {
+            Mode::Serve { token: Some(token) } if boot.listen.enabled => {
+                let reserved = u32::from(boot.connect.url.is_some());
+                let listener = listen::Listener {
+                    addr: boot.listen.addr,
+                    token,
+                    settings,
+                    limit: self.limits.max_connections.saturating_sub(reserved),
+                    max_outstanding: self.limits.max_outstanding_requests,
+                    stack: self.stack,
+                    accepting: Arc::clone(&self.accepting),
+                };
+                if let Err(e) = listen::start(listener, self.tx.clone()) {
+                    log::error(format_args!("cannot listen on {}: {e}", boot.listen.addr));
+                    return Err(ExitCode::FAILURE);
+                }
+            }
+            Mode::Serve { .. } => {}
+            Mode::Stdio => {
+                let tx = self.tx.clone();
+                let max_outstanding = self.limits.max_outstanding_requests;
+                let (done, stdout_done) = mpsc::channel();
+                let output = StdioOutput {
+                    out: io::stdout(),
+                    _done: done,
+                };
+                let started = std::thread::Builder::new()
+                    .name("stdio".to_owned())
+                    .stack_size(self.stack)
+                    .spawn(move || {
+                        let handler = handler(STDIO_CONN, tx, max_outstanding, None);
+                        if let Err(e) = serve_stdio(io::stdin(), output, &settings, handler) {
+                            log::warn(format_args!("stdin: {e}"));
+                        }
+                    });
+                if let Err(e) = started {
+                    log::error(format_args!("cannot start the stdio connection: {e}"));
+                    return Err(ExitCode::FAILURE);
+                }
+                self.stdout_done = Some(stdout_done);
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs until the supervisor has stopped and every worker has exited.
+    pub(super) fn serve(mut self) -> ExitCode {
+        loop {
+            if let Some(code) = self.shutdown
+                && self.workers.is_empty()
+            {
+                self.finish_stdout();
+                return code;
+            }
+            let msg = match self.timers.next() {
+                Some(at) => self
+                    .rx
+                    .recv_timeout(at.saturating_duration_since(Instant::now()))
+                    .ok(),
+                None => self.rx.recv().ok(),
+            };
+            if let Some(msg) = msg {
+                self.handle(msg);
+            }
+            self.fire_timers();
+            self.drop_slow();
+        }
+    }
+
+    fn handle(&mut self, msg: Msg) {
+        match msg {
+            Msg::Ready {
+                conn,
+                deltas,
+                outbound,
+                outstanding,
+            } => self
+                .conns
+                .add(conn, Conn::new(outbound, deltas, outstanding)),
+            Msg::Request { conn, req } => self.route(conn, req),
+            Msg::Closed { conn } => self.closed(conn),
+            Msg::Worker { worker, frame } => self.worker_frame(worker, frame),
+            Msg::WorkerEof { worker } => self.worker_eof(worker),
+            Msg::Signal => self.begin_shutdown(ExitCode::SUCCESS),
+        }
+    }
+
+    fn fire_timers(&mut self) {
+        for timer in self.timers.due(Instant::now()) {
+            match timer {
+                Timer::Answer { worker, forward } => self.answer_timeout(worker, &forward),
+                Timer::StopKill { worker } => self.stop_timeout(worker),
+                Timer::Idle { worker, since } => self.idle_timeout(worker, since),
+                Timer::Reap { worker } => self.reap(worker),
+                Timer::Shutdown => {
+                    let ids: Vec<WorkerId> = self.workers.keys().copied().collect();
+                    for wid in ids {
+                        self.stop_timeout(wid);
+                    }
+                }
+                Timer::StartRetry => {
+                    self.start_retry = false;
+                    self.pump();
+                }
+            }
+        }
+    }
+
+    fn unsubscribe_all(&mut self, conn: ConnId) {
+        for row in self.sessions.rows.values_mut() {
+            row.subscribers.remove(&conn);
+        }
+    }
+
+    /// A connection's input ended. The stdio connection keeps its
+    /// responses and events until the supervisor exits.
+    fn closed(&mut self, conn: ConnId) {
+        if self.stdio {
+            self.stdin_closed = true;
+            self.begin_shutdown(ExitCode::SUCCESS);
+            return;
+        }
+        self.conns.remove(conn);
+        self.unsubscribe_all(conn);
+    }
+
+    /// Closes the stdio connection after the frames queued on it and waits
+    /// for its writer until the shutdown deadline. With neither a
+    /// connection nor ended input, the writer may never finish: stdin is
+    /// still open and no `hello` succeeded.
+    fn finish_stdout(&mut self) {
+        let Some(done) = self.stdout_done.take() else {
+            return;
+        };
+        let conn = self.conns.remove(STDIO_CONN);
+        if let Some(conn) = &conn {
+            conn.close();
+        }
+        if conn.is_none() && !self.stdin_closed {
+            return;
+        }
+        drop(conn);
+        let left = self.shutdown_deadline.map_or(Duration::ZERO, |at| {
+            at.saturating_duration_since(Instant::now())
+        });
+        let _ = done.recv_timeout(left);
+    }
+
+    /// Ends the subscriptions of connections that stopped taking frames.
+    /// A `stdio` supervisor whose client is slow shuts down and exits 1.
+    fn drop_slow(&mut self) {
+        for conn in self.conns.take_slow() {
+            log::warn(format_args!("connection {conn}: slow consumer"));
+            self.unsubscribe_all(conn);
+            if self.stdio {
+                self.begin_shutdown(ExitCode::FAILURE);
+            }
+        }
+    }
+
+    /// Stops the supervisor. Workers in a turn are told to stop (`serve`,
+    /// the turn resumes at the next start) or to interrupt it (`stdio`);
+    /// the rest are told they are idle. Workers still running at the
+    /// deadline are killed.
+    pub(super) fn begin_shutdown(&mut self, code: ExitCode) {
+        if let Some(current) = &mut self.shutdown {
+            if code == ExitCode::FAILURE {
+                *current = code;
+            }
+            return;
+        }
+        self.shutdown = Some(code);
+        self.accepting.store(false, Ordering::SeqCst);
+        self.queue.clear();
+        self.callbacks.clear();
+        for row in self.sessions.rows.values_mut() {
+            row.scheduled = false;
+        }
+        let ids: Vec<(WorkerId, bool)> = self
+            .workers
+            .iter()
+            .map(|(&wid, worker)| (wid, worker.busy()))
+            .collect();
+        for (wid, busy) in ids {
+            let reason = match (busy, self.stdio) {
+                (true, true) => ShutdownReason::Interrupt,
+                (true, false) => ShutdownReason::Stop,
+                (false, _) => ShutdownReason::Idle,
+            };
+            self.stop_worker(wid, reason);
+        }
+        let deadline = if self.stdio {
+            STDIO_SHUTDOWN
+        } else {
+            KILL_AFTER
+        };
+        let at = Instant::now() + deadline;
+        self.shutdown_deadline = Some(at);
+        self.timers.add(at, Timer::Shutdown);
+    }
+
+    /// Reads the config file again; a failure keeps the last good settings
+    /// and is announced to every connection.
+    pub(super) fn reload_config(&mut self) {
+        if let Err(e) = self.file.reload(&mut self.live) {
+            log::warn(format_args!("config reload: {e}"));
+            self.conns.broadcast(&Event::Log(Log {
+                level: LogLevel::Warn,
+                message: format!("config reload failed, the last good settings stay: {e}"),
+            }));
+        }
+    }
+
+    pub(super) fn park(&mut self, sid: &str, conn: ConnId, id: String, request: Request) {
+        match self.sessions.rows.get_mut(sid) {
+            Some(row) => row.parked.push_back(Parked { conn, id, request }),
+            None => self.dispatch(conn, id, request),
+        }
+    }
+
+    /// Measures a session's files again.
+    pub(super) fn measure(&mut self, sid: &str) {
+        match self.lock.state().session_size(sid) {
+            Ok(size) => {
+                if let Some(row) = self.sessions.rows.get_mut(sid) {
+                    row.entry.size = size;
+                }
+            }
+            Err(e) => log::debug(format_args!("session {sid}: {e}")),
+        }
+    }
+
+    /// Brings the store under its cap; removed trees are announced with
+    /// `session.deleted` first.
+    pub(super) fn evict(&mut self) {
+        let Some(cap) = self.limits.max_store_bytes else {
+            return;
+        };
+        let entries: Vec<IndexEntry> = self
+            .sessions
+            .rows
+            .values()
+            .map(|row| row.entry.clone())
+            .collect();
+        let activity: HashMap<String, Activity> = self
+            .sessions
+            .rows
+            .iter()
+            .map(|(sid, row)| {
+                (
+                    sid.clone(),
+                    Activity {
+                        worker: row.worker.is_some(),
+                        scheduled: row.scheduled,
+                    },
+                )
+            })
+            .collect();
+        let Self {
+            lock,
+            sessions,
+            conns,
+            ..
+        } = self;
+        let evicted = lock.evict(
+            &entries,
+            cap,
+            |sid| activity.get(sid).copied().unwrap_or_default(),
+            |sids| announce_deleted(sessions, conns, sids),
+        );
+        match evicted {
+            Ok(eviction) => {
+                for removed in &eviction.archives {
+                    if let Some(row) = sessions.rows.get_mut(&removed.session) {
+                        row.entry.size = row.entry.size.saturating_sub(removed.bytes);
+                    }
+                }
+                for sid in eviction.trees.iter().flatten() {
+                    sessions.rows.remove(sid);
+                }
+                if eviction.over_cap() {
+                    log::warn(format_args!(
+                        "the store holds {} bytes, over its cap of {} bytes, and nothing more \
+                         can be evicted",
+                        eviction.store_bytes, eviction.cap
+                    ));
+                }
+            }
+            Err(e) => log::warn(format_args!("eviction: {e}")),
+        }
+    }
+}
+
+/// The stdio connection's stdout. The hub cannot join the thread that
+/// writes it, which may be blocked reading stdin; dropping this tells it
+/// the writer is done.
+#[derive(Debug)]
+struct StdioOutput {
+    out: io::Stdout,
+    _done: Sender<()>,
+}
+
+impl Write for StdioOutput {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.out.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// Sends `session.deleted` to the subscribers of each session about to be
+/// removed and ends their subscriptions.
+pub(super) fn announce_deleted(sessions: &mut Sessions, conns: &mut Conns, sids: &[String]) {
+    for sid in sids {
+        publish_event(
+            sessions,
+            conns,
+            sid,
+            &Event::SessionDeleted(SessionDeleted {}),
+        );
+        if let Some(row) = sessions.rows.get_mut(sid) {
+            row.subscribers.clear();
+        }
+    }
+}

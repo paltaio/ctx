@@ -4,6 +4,8 @@
 use std::fmt;
 
 use ctx_agent::config::{ConfigError, ConfigFile, Reader, ServeFlags};
+use ctx_agent::log::Level;
+use ctx_agent::supervisor::{Mode, Options};
 use ctx_agent::token::{Token, TokenError};
 
 use crate::cli::{Serve, Stdio};
@@ -37,27 +39,45 @@ impl fmt::Display for StartError {
 
 /// Loads the config file, applies the flags, resolves the state directory
 /// and, with the listener on, creates or checks the token.
-pub(crate) fn serve(args: &Serve) -> Result<(), StartError> {
+pub(crate) fn serve(args: &Serve) -> Result<Options, StartError> {
     let file = ConfigFile::locate(args.config.as_deref(), Reader::Supervisor)?;
-    let mut start = file.load()?.start;
+    let config = file.load()?;
+    let mut start = config.start;
     start.apply_serve_flags(ServeFlags {
         listen: args.listen.as_deref(),
         listen_external: args.listen_external,
         no_listen: args.no_listen,
         connect: args.connect.as_deref(),
     })?;
-    start.state_dir(args.state_dir.as_deref())?;
-    if start.listen.enabled {
-        Token::load_or_create(file.dir())?;
-    }
-    Ok(())
+    let state_dir = start.state_dir(args.state_dir.as_deref())?;
+    let token = if start.listen.enabled {
+        Some(Token::load_or_create(file.dir())?)
+    } else {
+        None
+    };
+    Ok(Options {
+        mode: Mode::Serve { token },
+        config: file,
+        start,
+        live: config.live,
+        state_dir,
+        log_level: args.log_level.unwrap_or(Level::Info),
+    })
 }
 
 /// Loads the config file and resolves the state directory.
-pub(crate) fn stdio(args: &Stdio) -> Result<(), StartError> {
+pub(crate) fn stdio(args: &Stdio) -> Result<Options, StartError> {
     let file = ConfigFile::locate(args.config.as_deref(), Reader::Supervisor)?;
-    file.load()?.start.state_dir(args.state_dir.as_deref())?;
-    Ok(())
+    let config = file.load()?;
+    let state_dir = config.start.state_dir(args.state_dir.as_deref())?;
+    Ok(Options {
+        mode: Mode::Stdio,
+        config: file,
+        start: config.start,
+        live: config.live,
+        state_dir,
+        log_level: args.log_level.unwrap_or(Level::Info),
+    })
 }
 
 #[cfg(test)]

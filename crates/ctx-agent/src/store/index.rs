@@ -92,6 +92,17 @@ impl SupervisorLock {
         Ok(scan)
     }
 
+    /// Reads one session's active segment the way the scan does, without a
+    /// lock. `None` when the session has no complete header and context
+    /// item.
+    pub fn read_summary(
+        &self,
+        sid: &str,
+    ) -> Result<Option<(Summary, Vec<SkippedLine>)>, StoreError> {
+        let dir = self.state().session(sid)?;
+        segment::scan_active(&dir, sid)
+    }
+
     fn complete_or_remove(
         &self,
         sid: &str,

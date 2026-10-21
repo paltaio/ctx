@@ -8,10 +8,17 @@ pub mod internal;
 pub mod log;
 pub mod protocol;
 pub mod store;
+pub mod supervisor;
 pub mod token;
 pub mod tools;
 pub mod transport;
 pub mod worker;
+
+/// Until it execs, a child forked by a test holds every lock file open in
+/// the test process. Tests that fork hold this exclusively while they
+/// spawn; tests that expect a lock to be free hold it shared.
+#[cfg(test)]
+pub(crate) static FORKS: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// The build string sent in the `hello` response and in `agent.hello`.
 pub const BUILD: &str = concat!(

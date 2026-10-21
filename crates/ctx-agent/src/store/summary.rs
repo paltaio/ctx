@@ -22,6 +22,8 @@ pub struct PendingInput {
     pub origin: Origin,
     pub child: Option<String>,
     pub child_turn: Option<u64>,
+    /// The binding the input switches to.
+    pub provider: Option<ProviderRef>,
     pub(super) cred: Option<CredId>,
 }
 
@@ -78,6 +80,7 @@ impl Summary {
                     origin: r.origin,
                     child: r.child.clone(),
                     child_turn: r.child_turn,
+                    provider: r.provider.clone(),
                     cred: r.provider.as_ref().and_then(ProviderRef::cred),
                 };
                 self.queued(pending, first_text(&r.content));
@@ -112,6 +115,7 @@ impl Summary {
                     origin: r.origin,
                     child: r.child.clone(),
                     child_turn: r.child_turn,
+                    provider: r.provider.clone(),
                     cred: r.provider.as_ref().and_then(ProviderRef::cred),
                 };
                 self.queued(pending, r.text());

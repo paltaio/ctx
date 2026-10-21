@@ -178,7 +178,12 @@ struct Worker {
     provider_error: Option<String>,
     /// Resolved profiles by name, from `internal.init` and forwarded sends.
     profiles: BTreeMap<String, ResolvedProvider>,
+    /// Grants settled: used by a turn whose `running` record is written,
+    /// or lapsed. Every report carries this count.
     grants: u64,
+    /// A grant received and not settled yet. It settles before the next
+    /// frame is taken off the queue.
+    unsettled: bool,
     /// The id of the outstanding `internal.slot`.
     slot_request: Option<String>,
     requests: u64,
@@ -210,7 +215,8 @@ impl Worker {
             limits: init.limits,
             provider_error: init.provider_error,
             profiles,
-            grants: 1,
+            grants: 0,
+            unsettled: true,
             slot_request: None,
             requests: 0,
             turn: None,
@@ -220,9 +226,13 @@ impl Worker {
     }
 
     /// Answers `internal.init`, closes a turn the transcript left open, and
-    /// starts a turn on the init grant when inputs are pending.
+    /// starts a turn on the init grant when inputs are pending; with
+    /// nothing pending the grant lapses.
     fn start(&mut self, id: String) -> Flow {
         self.reply(ResFrame::ok(id, None));
+        if !self.has_pending() {
+            self.settle();
+        }
         self.send_state();
         let begun = self.close_open_turn().and_then(|()| {
             if self.has_pending() {
@@ -351,11 +361,15 @@ impl Worker {
             ));
             return Flow::Continue;
         }
-        self.grants += 1;
-        let used = if self.turn.is_none() && self.has_pending() {
+        self.unsettled = true;
+        let waiting =
+            self.turn.is_some() && self.session.summary().state() == SessionState::WaitingInput;
+        let used = if waiting {
+            self.leave_waiting_input()
+        } else if self.turn.is_none() && self.has_pending() {
             self.start_turn(None)
         } else {
-            self.send_state();
+            self.lapse();
             Ok(())
         };
         match used {
@@ -364,14 +378,55 @@ impl Worker {
         }
     }
 
-    /// Counts the grant a forwarded request carries, read on its own so a
-    /// malformed request still counts it.
+    /// Takes the grant a forwarded request carries, read on its own so a
+    /// malformed request still settles it.
     fn take_grant(&mut self, data: &Value) -> bool {
         let grant = data.get("grant").and_then(Value::as_bool).unwrap_or(false);
         if grant {
-            self.grants += 1;
+            self.unsettled = true;
         }
         grant
+    }
+
+    /// Settles the grant in hand, if any: counts it in `grants`. Returns
+    /// whether there was one.
+    fn settle(&mut self) -> bool {
+        let unsettled = std::mem::take(&mut self.unsettled);
+        if unsettled {
+            self.grants += 1;
+        }
+        unsettled
+    }
+
+    /// The grant in hand finds nothing to run: it settles and the new count
+    /// is reported.
+    fn lapse(&mut self) {
+        if self.settle() {
+            self.send_state();
+        }
+    }
+
+    /// A slot granted to a turn waiting for callback results: the turn
+    /// goes on with a `running` record that keeps its turn and totals.
+    fn leave_waiting_input(&mut self) -> Result<(), StoreError> {
+        let summary = self.session.summary();
+        let record = StateRecord {
+            at: String::new(),
+            state: SessionState::Running,
+            turn: summary.turn(),
+            reason: None,
+            status: None,
+            usage: None,
+            totals: summary.totals(),
+        };
+        self.session.append_state(record)?;
+        self.settle();
+        self.send_state();
+        self.emit(&Event::SessionState(SessionStateChanged {
+            state: SessionState::Running,
+            reason: None,
+        }));
+        Ok(())
     }
 
     fn on_send(&mut self, id: String, data: Value) -> Result<Flow, StoreError> {
@@ -464,6 +519,7 @@ impl Worker {
                     position: Some(at.position),
                 },
             );
+            self.settle();
             self.send_state();
             if self.turn.is_none() {
                 self.request_slot(SlotCause::Input);
@@ -567,7 +623,7 @@ impl Worker {
     /// Requests this build does not serve. A grant they carry lapses.
     fn not_available(&mut self, id: &str, data: &Value, wire_type: &str) {
         if self.take_grant(data) {
-            self.send_state();
+            self.lapse();
         }
         let message = format!("{wire_type} is not available in this build");
         self.reply_error(id, ErrorCode::Internal, None, message);
@@ -677,6 +733,7 @@ impl Worker {
             number,
             group: None,
         });
+        self.settle();
         self.send_state();
         self.emit(&Event::SessionState(SessionStateChanged {
             state: SessionState::Running,
@@ -852,8 +909,10 @@ impl Worker {
         }
         if !self.session.is_stopped() {
             log::warn(format_args!("session {}: {err}", self.sid));
+            self.lapse();
             return Flow::Continue;
         }
+        self.settle();
         log::error(format_args!("session {}: {err}", self.sid));
         self.stop_groups(true);
         let mut state = report::state(self.session.summary(), self.grants);
@@ -902,7 +961,7 @@ impl Worker {
     /// A grant the request carried lapses: the new count is reported.
     fn lapsed(&mut self, grant: bool) -> Flow {
         if grant {
-            self.send_state();
+            self.lapse();
         }
         Flow::Continue
     }
