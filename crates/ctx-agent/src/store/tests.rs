@@ -14,8 +14,8 @@ use tempfile::TempDir;
 use super::lock::SessionLock;
 use super::*;
 use crate::protocol::{
-    CompactionTrigger, Dialect, InlineProvider, ItemRange, Origin, Reason, SessionState, Stop,
-    Usage,
+    CompactionTrigger, Dialect, Effort, InlineProvider, ItemRange, Origin, Reason, SessionState,
+    Stop, Usage,
 };
 
 const CONTEXT: &str = "<environment>\n</environment>";
@@ -438,6 +438,52 @@ fn pending_queued_inputs_drain_into_the_next_turn() {
     let (worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker reopens");
     assert_eq!(worker.pending_inputs().count(), 0);
     assert_eq!(worker.summary().state(), SessionState::Running);
+}
+
+#[test]
+fn pending_inputs_carry_their_binding_switches() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, Some("first"));
+    let mut session = sup.open_session(&sid).expect("supervisor opens");
+    let switch = |model: Option<&str>, effort| ClientInput {
+        model: model.map(str::to_owned),
+        effort,
+        ..client("switch")
+    };
+    session
+        .queue_input(switch(Some("claude-opus-5-5"), Some(Effort::High)))
+        .expect("queued");
+    session
+        .queue_input(switch(None, Some(Effort::Low)))
+        .expect("queued");
+    let check = |summary: &Summary| {
+        let switches: Vec<(Option<&str>, Option<Effort>)> = summary
+            .pending()
+            .iter()
+            .map(|p| (p.model.as_deref(), p.effort))
+            .collect();
+        assert_eq!(
+            switches,
+            [
+                (None, None),
+                (Some("claude-opus-5-5"), Some(Effort::High)),
+                (None, Some(Effort::Low))
+            ]
+        );
+        assert_eq!(
+            summary.next_binding(),
+            BindingRef {
+                provider: &ProviderRef::Profile("anthropic".into()),
+                model: "claude-opus-5-5",
+                effort: Some(Effort::Low),
+            }
+        );
+        assert_eq!(summary.model(), "claude-sonnet-5-5");
+    };
+    check(session.summary());
+    drop(session);
+    let scan = sup.scan().expect("scan");
+    check(&scan.entries[0].summary);
 }
 
 #[test]

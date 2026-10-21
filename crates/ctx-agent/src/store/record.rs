@@ -472,6 +472,10 @@ pub(super) struct ScanQueued {
     #[serde(default)]
     pub(super) provider: Option<ProviderRef>,
     #[serde(default)]
+    pub(super) model: Option<String>,
+    #[serde(default)]
+    pub(super) effort: Option<Effort>,
+    #[serde(default)]
     pub(super) child: Option<String>,
     #[serde(default)]
     pub(super) child_turn: Option<u64>,

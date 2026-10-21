@@ -37,6 +37,7 @@ use crate::protocol::{
     SessionStateChanged, SessionTarget, SessionUpdate, TurnCause, TurnFinished, TurnInterrupted,
     TurnStarted, Usage, WireError,
 };
+use crate::provider::check_binding;
 use crate::store::{
     ConfigRecord, InlineRef, InputPart, Item, Meta, NewProvider, ProviderRef, Queued, QueuedInput,
     StateDir, StateRecord, StoreError, Totals, UserRecord, WorkerSession,
@@ -480,6 +481,7 @@ impl Worker {
         if self.wrong_session(&id, &send.session) {
             return Ok(self.lapsed(grant));
         }
+        let switches = send.changes_binding();
         let parts = match input::decode(send.input) {
             Ok(parts) => parts,
             Err(e) => {
@@ -487,20 +489,16 @@ impl Worker {
                 return Ok(self.lapsed(grant));
             }
         };
-        let switches = send.provider.is_some() || send.model.is_some() || send.effort.is_some();
         let switch = switches.then(|| {
-            let summary = self.session.summary();
+            let next = self.session.summary().next_binding();
             AgentModel {
                 agent_id: self.sid.clone(),
-                model: send
-                    .model
-                    .clone()
-                    .unwrap_or_else(|| summary.model().to_owned()),
-                effort: send.effort.or(summary.effort()),
+                model: send.model.as_deref().unwrap_or(next.model).to_owned(),
+                effort: send.effort.or(next.effort),
                 provider: match &send.provider {
                     Some(ProviderSpec::Profile(name)) => name.clone(),
                     Some(ProviderSpec::Inline(_)) => "inline".to_owned(),
-                    None => summary.provider().name().to_owned(),
+                    None => next.provider.name().to_owned(),
                 },
             }
         });
@@ -907,23 +905,43 @@ impl Worker {
     }
 
     /// Why the turn's binding cannot run, if it cannot: a profile that did
-    /// not resolve, or an inline binding whose credentials entry is gone.
+    /// not resolve, an inline binding whose credentials entry is gone, or a
+    /// model that fails the binding checks with the turn's effort.
     fn binding_unavailable(&self) -> Option<String> {
-        match self.session.summary().provider() {
-            ProviderRef::Profile(name) if self.profiles.contains_key(name) => None,
-            ProviderRef::Profile(name) => Some(
-                self.provider_error
-                    .clone()
-                    .unwrap_or_else(|| format!("profile {name} did not resolve")),
-            ),
-            ProviderRef::Inline(inline) => match self.session.credentials() {
-                Ok(Some(entries)) if entries.contains_key(&inline.cred) => None,
-                _ => Some(format!(
-                    "the session's credentials have no entry {}",
-                    inline.cred
-                )),
+        let summary = self.session.summary();
+        let credentials;
+        let provider = match summary.provider() {
+            ProviderRef::Profile(name) => match self.profiles.get(name) {
+                Some(resolved) => &resolved.provider,
+                None => {
+                    return Some(
+                        self.provider_error
+                            .clone()
+                            .unwrap_or_else(|| format!("profile {name} did not resolve")),
+                    );
+                }
             },
-        }
+            ProviderRef::Inline(inline) => {
+                credentials = self.session.credentials();
+                match credentials
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .and_then(|entries| entries.get(&inline.cred))
+                {
+                    Some(provider) => provider,
+                    None => {
+                        return Some(format!(
+                            "the session's credentials have no entry {}",
+                            inline.cred
+                        ));
+                    }
+                }
+            }
+        };
+        check_binding(provider.into(), summary.model(), summary.effort())
+            .err()
+            .map(|e| e.to_string())
     }
 
     /// Runs the turn's steps. No provider runs them: the turn ends at once,

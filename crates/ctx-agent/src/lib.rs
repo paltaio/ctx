@@ -8,6 +8,7 @@ pub mod input;
 pub mod internal;
 pub mod log;
 pub mod protocol;
+pub mod provider;
 pub mod store;
 pub mod supervisor;
 pub mod token;

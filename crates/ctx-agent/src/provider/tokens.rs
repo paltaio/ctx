@@ -1,0 +1,407 @@
+//! Token accounting: how large the session's context is projected to be
+//! before the next step, and the usage a provider reports, normalized.
+//!
+//! The provider's count for the last step is the base, and everything
+//! appended since is estimated: a token per `BYTES_PER_TOKEN` bytes of
+//! rendered JSON, `IMAGE_TOKENS` per image, and `PDF_TOKENS` per started
+//! `PDF_CHUNK_BYTES` of a PDF. With no step counted yet, or after a
+//! compaction, the whole request is estimated.
+
+use std::io;
+
+use serde_json::Value;
+
+use super::capability::CapabilitySet;
+use super::effort::sent_max_tokens;
+use crate::protocol::{ContextUsage, Dialect, Effort, Usage};
+
+const BYTES_PER_TOKEN: u64 = 4;
+const IMAGE_TOKENS: u64 = 1600;
+const PDF_TOKENS: u64 = 3000;
+const PDF_CHUNK_BYTES: u64 = 100 << 10;
+/// Tokens the compaction ceiling keeps free besides the output cap.
+const CEILING_RESERVE: u64 = 4096;
+
+/// A token estimate of rendered request content.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Estimate {
+    bytes: u64,
+    /// Tokens counted per attachment rather than per byte.
+    fixed: u64,
+}
+
+impl Estimate {
+    /// Adds the length of `value` serialized as JSON.
+    pub fn json(&mut self, value: &Value) {
+        let mut counter = Counter(0);
+        if serde_json::to_writer(&mut counter, value).is_ok() {
+            self.bytes(counter.0);
+        }
+    }
+
+    /// Adds rendered bytes counted at the per-byte rate.
+    pub fn bytes(&mut self, bytes: u64) {
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+
+    pub fn image(&mut self) {
+        self.fixed = self.fixed.saturating_add(IMAGE_TOKENS);
+    }
+
+    /// Adds a PDF of `bytes` decoded bytes.
+    pub fn pdf(&mut self, bytes: u64) {
+        let chunks = bytes.div_ceil(PDF_CHUNK_BYTES);
+        self.fixed = self.fixed.saturating_add(chunks.saturating_mul(PDF_TOKENS));
+    }
+
+    pub fn add(&mut self, other: Estimate) {
+        self.bytes(other.bytes);
+        self.fixed = self.fixed.saturating_add(other.fixed);
+    }
+
+    pub fn tokens(&self) -> u64 {
+        self.bytes
+            .div_ceil(BYTES_PER_TOKEN)
+            .saturating_add(self.fixed)
+    }
+}
+
+/// Counts bytes written.
+struct Counter(u64);
+
+impl io::Write for Counter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len() as u64);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The projected context size of a session between steps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Accounting {
+    /// Input plus output tokens of the last step.
+    base: Option<Projection>,
+    /// Items appended since the last step.
+    appended: Estimate,
+}
+
+/// A projected context size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Projection {
+    pub tokens: u64,
+    /// No provider usage contributed.
+    pub estimated: bool,
+}
+
+impl Accounting {
+    /// Counts a finished step; `estimated` when its usage came from the
+    /// estimate because the stream reported none.
+    pub fn step(&mut self, usage: &Usage, estimated: bool) {
+        self.base = Some(Projection {
+            tokens: usage.input_tokens.saturating_add(usage.output_tokens),
+            estimated,
+        });
+        self.appended = Estimate::default();
+    }
+
+    /// Counts an item appended after the last step.
+    pub fn append(&mut self, item: Estimate) {
+        self.appended.add(item);
+    }
+
+    /// Forgets the counts: the next projection estimates the whole
+    /// request.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The projected size of the next request. `whole_request` estimates
+    /// all of it, and is called only when no step has been counted since
+    /// the last reset.
+    pub fn projected(&self, whole_request: impl FnOnce() -> Estimate) -> Projection {
+        match self.base {
+            Some(base) => Projection {
+                tokens: base.tokens.saturating_add(self.appended.tokens()),
+                estimated: base.estimated,
+            },
+            None => Projection {
+                tokens: whole_request().tokens(),
+                estimated: true,
+            },
+        }
+    }
+}
+
+impl Projection {
+    /// The context usage to report for `effort` on a model with `caps`.
+    /// `compaction` is the trigger percent, `None` when compaction is off.
+    pub fn context_usage(
+        self,
+        dialect: Dialect,
+        caps: &CapabilitySet,
+        effort: Option<Effort>,
+        compaction: Option<u32>,
+    ) -> ContextUsage {
+        ContextUsage {
+            tokens: self.tokens,
+            window: caps.window,
+            ceiling: compaction.map_or(caps.window, |percent| {
+                ceiling(dialect, caps, effort, percent)
+            }),
+            estimated: self.estimated,
+        }
+    }
+}
+
+/// The projected size above which a session compacts: `percent` of the
+/// window, and at most the window less the output cap the request sends
+/// for `effort` and `CEILING_RESERVE`. No output cap counts as 0.
+pub fn ceiling(
+    dialect: Dialect,
+    caps: &CapabilitySet,
+    effort: Option<Effort>,
+    percent: u32,
+) -> u64 {
+    let share = caps.window.saturating_mul(u64::from(percent)) / 100;
+    let room = caps
+        .window
+        .saturating_sub(sent_max_tokens(dialect, caps, effort).unwrap_or(0))
+        .saturating_sub(CEILING_RESERVE);
+    share.min(room)
+}
+
+/// A provider's usage object as one step's usage. Missing counts are 0,
+/// and reasoning tokens are absent when the provider does not report
+/// them. For Anthropic, `usage` is the `message_start` usage with the last
+/// `message_delta` usage's fields over it.
+pub fn normalize_usage(dialect: Dialect, usage: &Value) -> Usage {
+    let count = |path: &[&str]| -> Option<u64> {
+        path.iter()
+            .try_fold(usage, |value, key| value.get(key))
+            .and_then(Value::as_u64)
+    };
+    let zero = |path: &[&str]| count(path).unwrap_or(0);
+    match dialect {
+        Dialect::Anthropic => {
+            let cache_read = zero(&["cache_read_input_tokens"]);
+            let cache_write = zero(&["cache_creation_input_tokens"]);
+            Usage {
+                input_tokens: zero(&["input_tokens"])
+                    .saturating_add(cache_read)
+                    .saturating_add(cache_write),
+                output_tokens: zero(&["output_tokens"]),
+                cache_read_tokens: cache_read,
+                cache_write_tokens: cache_write,
+                reasoning_tokens: None,
+            }
+        }
+        Dialect::Responses => Usage {
+            input_tokens: zero(&["input_tokens"]),
+            output_tokens: zero(&["output_tokens"]),
+            cache_read_tokens: zero(&["input_tokens_details", "cached_tokens"]),
+            cache_write_tokens: zero(&["input_tokens_details", "cache_write_tokens"]),
+            reasoning_tokens: count(&["output_tokens_details", "reasoning_tokens"]),
+        },
+        Dialect::Chat => Usage {
+            input_tokens: zero(&["prompt_tokens"]),
+            output_tokens: zero(&["completion_tokens"]),
+            cache_read_tokens: count(&["prompt_tokens_details", "cached_tokens"])
+                .or_else(|| count(&["prompt_cache_hit_tokens"]))
+                .unwrap_or(0),
+            cache_write_tokens: zero(&["prompt_tokens_details", "cache_write_tokens"]),
+            reasoning_tokens: count(&["completion_tokens_details", "reasoning_tokens"]),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::protocol::Thinking;
+
+    #[test]
+    fn estimates_count_a_token_per_four_bytes_and_attachments_by_kind() {
+        let mut estimate = Estimate::default();
+        assert_eq!(estimate.tokens(), 0);
+        estimate.bytes(1);
+        assert_eq!(estimate.tokens(), 1);
+        estimate.bytes(7);
+        assert_eq!(estimate.tokens(), 2);
+        estimate.json(&json!({"type": "text", "text": "hello"}));
+        // {"text":"hello","type":"text"} is 30 bytes.
+        assert_eq!(estimate.tokens(), (8_u64 + 30).div_ceil(4));
+        let mut attachments = Estimate::default();
+        attachments.image();
+        attachments.image();
+        attachments.pdf(1);
+        attachments.pdf(100 << 10);
+        attachments.pdf((100 << 10) + 1);
+        attachments.pdf(0);
+        assert_eq!(attachments.tokens(), 2 * 1600 + 3000 + 3000 + 2 * 3000);
+        estimate.add(attachments);
+        assert_eq!(estimate.tokens(), 10 + 2 * 1600 + 4 * 3000);
+    }
+
+    fn not_called() -> Estimate {
+        unreachable!("a counted step needs no whole estimate")
+    }
+
+    #[test]
+    fn projections_add_appended_items_to_the_last_step() {
+        let mut accounting = Accounting::default();
+        let whole = || {
+            let mut estimate = Estimate::default();
+            estimate.bytes(4000);
+            estimate
+        };
+        assert_eq!(
+            accounting.projected(whole),
+            Projection {
+                tokens: 1000,
+                estimated: true
+            }
+        );
+        let usage = Usage {
+            input_tokens: 5000,
+            output_tokens: 300,
+            ..Usage::default()
+        };
+        accounting.step(&usage, false);
+        let mut result = Estimate::default();
+        result.bytes(400);
+        accounting.append(result);
+        accounting.append(result);
+        assert_eq!(
+            accounting.projected(not_called),
+            Projection {
+                tokens: 5300 + 200,
+                estimated: false
+            }
+        );
+        accounting.step(&usage, true);
+        assert_eq!(
+            accounting.projected(not_called),
+            Projection {
+                tokens: 5300,
+                estimated: true
+            }
+        );
+        accounting.reset();
+        assert_eq!(accounting.projected(whole).tokens, 1000);
+    }
+
+    #[test]
+    fn ceilings() {
+        let anthropic = |caps: &CapabilitySet, effort, percent| {
+            ceiling(Dialect::Anthropic, caps, effort, percent)
+        };
+        let mut caps = CapabilitySet::defaults(Dialect::Anthropic);
+        caps.window = 1_000_000;
+        caps.max_tokens = Some(32_000);
+        assert_eq!(anthropic(&caps, None, 85), 850_000);
+        assert_eq!(anthropic(&caps, None, 100), 1_000_000 - 32_000 - 4096);
+        caps.window = 32_768;
+        caps.max_tokens = Some(8192);
+        assert_eq!(anthropic(&caps, None, 85), 32_768 - 8192 - 4096);
+        let mut budget = caps.clone();
+        budget.thinking = Thinking::Budget;
+        budget.window = 40_000;
+        assert_eq!(
+            anthropic(&budget, Some(Effort::Max), 100),
+            40_000 - 35_840 - 4096
+        );
+        assert_eq!(
+            anthropic(&budget, Some(Effort::Low), 100),
+            40_000 - 8192 - 4096
+        );
+        let mut chat = CapabilitySet::defaults(Dialect::Chat);
+        chat.window = 32_768;
+        assert_eq!(ceiling(Dialect::Chat, &chat, None, 100), 32_768 - 4096);
+        let projection = Projection {
+            tokens: 10,
+            estimated: true,
+        };
+        assert_eq!(
+            projection.context_usage(Dialect::Chat, &chat, None, None),
+            ContextUsage {
+                tokens: 10,
+                window: 32_768,
+                ceiling: 32_768,
+                estimated: true
+            }
+        );
+        assert_eq!(
+            projection
+                .context_usage(Dialect::Chat, &chat, None, Some(50))
+                .ceiling,
+            16_384
+        );
+    }
+
+    #[test]
+    fn usage_is_normalized_per_dialect() {
+        let anthropic = normalize_usage(
+            Dialect::Anthropic,
+            &json!({"input_tokens": 10, "cache_read_input_tokens": 1000,
+                    "cache_creation_input_tokens": 200, "output_tokens": 55}),
+        );
+        assert_eq!(
+            anthropic,
+            Usage {
+                input_tokens: 1210,
+                output_tokens: 55,
+                cache_read_tokens: 1000,
+                cache_write_tokens: 200,
+                reasoning_tokens: None,
+            }
+        );
+        let responses = normalize_usage(
+            Dialect::Responses,
+            &json!({"input_tokens": 1210, "input_tokens_details": {"cached_tokens": 1000},
+                    "output_tokens": 55, "output_tokens_details": {"reasoning_tokens": 40},
+                    "total_tokens": 1265}),
+        );
+        assert_eq!(
+            responses,
+            Usage {
+                input_tokens: 1210,
+                output_tokens: 55,
+                cache_read_tokens: 1000,
+                cache_write_tokens: 0,
+                reasoning_tokens: Some(40),
+            }
+        );
+        let chat = normalize_usage(
+            Dialect::Chat,
+            &json!({"prompt_tokens": 900, "completion_tokens": 20,
+                    "prompt_tokens_details": {"cached_tokens": 512, "cache_write_tokens": 64},
+                    "completion_tokens_details": {"reasoning_tokens": 0}}),
+        );
+        assert_eq!(
+            chat,
+            Usage {
+                input_tokens: 900,
+                output_tokens: 20,
+                cache_read_tokens: 512,
+                cache_write_tokens: 64,
+                reasoning_tokens: Some(0),
+            }
+        );
+        let deepseek = normalize_usage(
+            Dialect::Chat,
+            &json!({"prompt_tokens": 900, "completion_tokens": 20, "prompt_cache_hit_tokens": 800}),
+        );
+        assert_eq!(deepseek.cache_read_tokens, 800);
+        assert_eq!(deepseek.reasoning_tokens, None);
+        assert_eq!(
+            normalize_usage(Dialect::Chat, &json!(null)),
+            Usage::default()
+        );
+    }
+}

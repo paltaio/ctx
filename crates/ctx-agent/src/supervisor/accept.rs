@@ -11,8 +11,10 @@ use crate::config::{Live, check_headers, check_http_url};
 use crate::input;
 use crate::internal::ResolvedProvider;
 use crate::protocol::{
-    CallbackTool, Content, Effort, ProviderSpec, SessionCreate, SessionSend, SystemMode, WireError,
+    CallbackTool, Content, Effort, InlineProvider, ProviderSpec, SessionCreate, SessionSend,
+    SystemMode, WireError,
 };
+use crate::provider::{CapabilitySource, check_binding};
 use crate::store::{InputPart, NewProvider, StoredSystem, StoredSystemMode};
 
 const MAX_TITLE_BYTES: usize = 200;
@@ -36,11 +38,37 @@ const BUILT_IN_TOOLS: [&str; 8] = [
 
 /// A provider binding that resolved.
 #[derive(Debug)]
-pub(super) struct Bound {
-    pub(super) provider: NewProvider,
-    /// The profile with its key, for a profile binding.
-    pub(super) resolved: Option<ResolvedProvider>,
-    pub(super) default_model: Option<String>,
+pub(super) enum Bound {
+    /// A profile, with its key read.
+    Profile(Box<ResolvedProvider>),
+    Inline(Box<InlineProvider>),
+}
+
+impl Bound {
+    fn provider(&self) -> &InlineProvider {
+        match self {
+            Self::Profile(resolved) => &resolved.provider,
+            Self::Inline(inline) => inline,
+        }
+    }
+
+    /// What the session records, and the resolved profile the worker gets.
+    pub(super) fn into_parts(self) -> (NewProvider, Option<ResolvedProvider>) {
+        match self {
+            Self::Profile(resolved) => {
+                (NewProvider::Profile(resolved.name.clone()), Some(*resolved))
+            }
+            Self::Inline(inline) => (NewProvider::Inline(inline), None),
+        }
+    }
+}
+
+fn check_capabilities(
+    source: CapabilitySource<'_>,
+    model: &str,
+    effort: Option<Effort>,
+) -> Result<(), WireError> {
+    check_binding(source, model, effort).map_err(|e| invalid(e.to_string()))
 }
 
 /// Resolves a binding: a profile from the config file with its key read
@@ -60,25 +88,17 @@ pub(super) fn bind(spec: &ProviderSpec, live: &Live) -> Result<Bound, WireError>
                 )));
             };
             let provider = profile.resolve(name).map_err(|e| invalid(e.to_string()))?;
-            Ok(Bound {
-                provider: NewProvider::Profile(name.clone()),
-                default_model: provider.default_model.clone(),
-                resolved: Some(ResolvedProvider {
-                    name: name.clone(),
-                    provider,
-                }),
-            })
+            Ok(Bound::Profile(Box::new(ResolvedProvider {
+                name: name.clone(),
+                provider,
+            })))
         }
         ProviderSpec::Inline(inline) => {
             check_http_url(&inline.base_url, inline.allow_http)
                 .map_err(|e| invalid(format!("provider base_url: {e}")))?;
             check_headers(&inline.headers)
                 .map_err(|(name, e)| invalid(format!("provider header {name}: {e}")))?;
-            Ok(Bound {
-                provider: NewProvider::Inline(inline.clone()),
-                resolved: None,
-                default_model: inline.default_model.clone(),
-            })
+            Ok(Bound::Inline(inline.clone()))
         }
     }
 }
@@ -115,8 +135,9 @@ pub(super) fn create(
     let bound = bind(&spec, live)?;
     let model = create
         .model
-        .or_else(|| bound.default_model.clone())
+        .or_else(|| bound.provider().default_model.clone())
         .ok_or_else(|| invalid("no model given and the provider has no default_model"))?;
+    check_capabilities(bound.provider().into(), &model, create.effort)?;
     let system = match create.system {
         None => StoredSystem {
             mode: StoredSystemMode::Default,
@@ -247,18 +268,51 @@ pub(super) struct NewSend {
     pub(super) resolved: Option<ResolvedProvider>,
 }
 
-pub(super) fn send(mut send: SessionSend, live: &Live) -> Result<NewSend, WireError> {
-    let (provider, resolved) = match &send.provider {
-        None => (None, None),
-        Some(spec) => {
-            let bound = bind(spec, live)?;
-            if send.model.is_none() {
-                send.model = Some(bound.default_model.clone().ok_or_else(|| {
-                    invalid("the new provider has no default_model; send a model too")
-                })?);
-            }
-            (Some(bound.provider), bound.resolved)
+/// The binding the session's next turn starts with before a send applies:
+/// the current one with its pending inputs' switches.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Current<'a> {
+    /// The session's provider; `None` when it cannot be read, such as a
+    /// profile removed from the config file.
+    pub(super) provider: Option<CapabilitySource<'a>>,
+    pub(super) model: &'a str,
+    pub(super) effort: Option<Effort>,
+}
+
+/// A send that changes the binding is checked against the binding it
+/// leads to: its own fields over the session's current ones.
+pub(super) fn send(
+    mut send: SessionSend,
+    live: &Live,
+    current: Option<Current<'_>>,
+) -> Result<NewSend, WireError> {
+    let bound = send
+        .provider
+        .as_ref()
+        .map(|spec| bind(spec, live))
+        .transpose()?;
+    if let Some(bound) = &bound
+        && send.model.is_none()
+    {
+        send.model =
+            Some(bound.provider().default_model.clone().ok_or_else(|| {
+                invalid("the new provider has no default_model; send a model too")
+            })?);
+    }
+    if send.changes_binding() {
+        let source = match &bound {
+            Some(bound) => Some(bound.provider().into()),
+            None => current.and_then(|c| c.provider),
+        };
+        let model = send.model.as_deref().or(current.map(|c| c.model));
+        let effort = send.effort.or(current.and_then(|c| c.effort));
+        if let (Some(source), Some(model)) = (source, model) {
+            check_capabilities(source, model, effort)?;
         }
+    }
+    let (provider, resolved) = match bound.map(Bound::into_parts) {
+        Some((provider, resolved)) => (Some(provider), resolved),
+        None => (None, None),
     };
     Ok(NewSend {
         send,
@@ -279,7 +333,7 @@ mod tests {
 
     use super::*;
     use crate::config::{KeySource, Profile};
-    use crate::protocol::{Dialect, ErrorCode, Secret};
+    use crate::protocol::{Capabilities, Dialect, ErrorCode, Secret};
 
     fn live() -> Live {
         let profile = Profile {
@@ -313,8 +367,9 @@ mod tests {
         let accepted =
             create(decode_create(json!({"input": "hi"})), &live(), Some(home())).expect("accepted");
         assert_eq!(accepted.model, "fake-model");
-        assert_eq!(accepted.bound.provider, NewProvider::Profile("fake".into()));
-        let resolved = accepted.bound.resolved.expect("resolved profile");
+        let (provider, resolved) = accepted.bound.into_parts();
+        assert_eq!(provider, NewProvider::Profile("fake".into()));
+        let resolved = resolved.expect("resolved profile");
         assert_eq!(resolved.name, "fake");
         assert_eq!(
             resolved.provider.api_key.as_ref().map(Secret::expose),
@@ -369,12 +424,142 @@ mod tests {
     }
 
     #[test]
+    fn create_checks_the_model_capabilities() {
+        let refused = |data: Value| {
+            create(decode_create(data), &live(), Some(home()))
+                .expect_err("refused")
+                .message
+        };
+        let openai = json!({"dialect": "chat", "base_url": "https://api.openai.com/v1"});
+        assert_eq!(
+            refused(json!({"provider": openai, "model": "gpt-6-astra"})),
+            "model gpt-6-astra cannot call tools on the chat dialect; use a responses profile"
+        );
+        assert!(
+            refused(json!({"provider": openai, "model": "gpt-6-luna", "effort": "minimal"}))
+                .contains("does not accept effort minimal")
+        );
+        let routed = json!({"dialect": "anthropic", "base_url": "https://openrouter.ai/api"});
+        assert!(
+            refused(
+                json!({"provider": routed, "model": "anthropic/claude-opus-5-5",
+                           "effort": "none"})
+            )
+            .contains("does not accept effort none")
+        );
+        let small = json!({"dialect": "anthropic", "base_url": "http://127.0.0.1:8080",
+                           "capabilities": {"window": 16384}});
+        assert_eq!(
+            refused(json!({"provider": small, "model": "local"})),
+            "model local: window 16384 must be greater than max_tokens 8192 + 8192"
+        );
+        let mut profile_limits = live();
+        let profile = profile_limits
+            .providers
+            .get_mut("fake")
+            .expect("the fake profile");
+        profile.models = BTreeMap::from([(
+            "fake-*".to_owned(),
+            Capabilities {
+                window: Some(8192),
+                ..Capabilities::default()
+            },
+        )]);
+        let err = create(decode_create(json!({})), &profile_limits, Some(home()))
+            .expect_err("the profile's window is too small");
+        assert!(err.message.contains("window 8192"), "{}", err.message);
+        let accepted = create(
+            decode_create(
+                json!({"provider": routed, "model": "anthropic/claude-sonnet-5-5",
+                                 "effort": "none"}),
+            ),
+            &live(),
+            Some(home()),
+        );
+        assert!(
+            accepted.is_ok(),
+            "sonnet 5.5 turns thinking off between tools"
+        );
+    }
+
+    #[test]
+    fn a_send_is_checked_against_the_binding_it_leads_to() {
+        let anthropic = InlineProvider {
+            dialect: Dialect::Anthropic,
+            base_url: "https://api.anthropic.com".into(),
+            allow_http: false,
+            api_key: None,
+            auth: None,
+            headers: BTreeMap::new(),
+            default_model: None,
+            capabilities: Some(Capabilities {
+                efforts: Some(vec![Effort::None, Effort::Low]),
+                ..Capabilities::default()
+            }),
+            models: BTreeMap::new(),
+        };
+        let current = Current {
+            provider: Some((&anthropic).into()),
+            model: "claude-opus-5-5",
+            effort: Some(Effort::Low),
+        };
+        let send = |data: Value| {
+            let send: SessionSend = serde_json::from_value(data).expect("send decodes");
+            super::send(send, &live(), Some(current))
+        };
+        let err = send(json!({"session": "s1", "text": "hi", "effort": "none"}))
+            .expect_err("opus 5.5 keeps thinking on");
+        assert!(
+            err.message.contains("cannot turn thinking off"),
+            "{}",
+            err.message
+        );
+        assert!(
+            send(
+                json!({"session": "s1", "text": "hi", "model": "claude-haiku-5-5",
+                            "effort": "none"})
+            )
+            .is_ok()
+        );
+        let err = send(
+            json!({"session": "s1", "text": "hi", "model": "claude-mythos-5-1",
+                              "effort": "none"}),
+        )
+        .expect_err("mythos keeps thinking on");
+        assert!(err.message.contains("claude-mythos-5-1"), "{}", err.message);
+        assert!(
+            send(json!({"session": "s1", "text": "hi", "provider": "fake", "effort": "none"}))
+                .is_ok(),
+            "the new provider's model takes effort none"
+        );
+        let err = send(
+            json!({"session": "s1", "text": "hi", "model": "gpt-6-astra",
+                              "provider": {"dialect": "chat",
+                                           "base_url": "https://api.openai.com/v1"}}),
+        )
+        .expect_err("astra has no tools on chat");
+        assert!(err.message.contains("chat dialect"), "{}", err.message);
+        assert!(
+            send(json!({"session": "s1", "text": "no binding change"})).is_ok(),
+            "a send that changes nothing is not checked"
+        );
+        let unreadable = Current {
+            provider: None,
+            ..current
+        };
+        let send: SessionSend =
+            serde_json::from_value(json!({"session": "s1", "text": "hi", "effort": "none"}))
+                .expect("send decodes");
+        assert!(super::send(send, &live(), Some(unreadable)).is_ok());
+    }
+
+    #[test]
     fn a_send_that_switches_provider_gets_its_default_model() {
         let send: SessionSend = serde_json::from_value(json!({
             "session": "s1", "text": "hi", "provider": "fake"
         }))
         .expect("send decodes");
-        let accepted = super::send(send, &live()).expect("accepted");
+        let accepted = super::send(send, &live(), None).expect("accepted");
         assert_eq!(accepted.send.model.as_deref(), Some("fake-model"));
         assert_eq!(accepted.provider, Some(NewProvider::Profile("fake".into())));
         assert!(accepted.resolved.is_some());
@@ -384,6 +569,6 @@ mod tests {
             "provider": {"dialect": "chat", "base_url": "https://example.com"}
         }))
         .expect("send decodes");
-        assert!(super::send(inline, &live()).is_err());
+        assert!(super::send(inline, &live(), None).is_err());
     }
 }

@@ -97,6 +97,22 @@ pub enum Effort {
     Unknown,
 }
 
+impl Effort {
+    /// The wire name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// Fields left absent take the configured or built-in default when the
 /// session is created.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -284,6 +300,13 @@ pub struct SessionSend {
     pub provider: Option<ProviderSpec>,
     pub model: Option<String>,
     pub effort: Option<Effort>,
+}
+
+impl SessionSend {
+    /// The send sets the provider, the model or the effort.
+    pub fn changes_binding(&self) -> bool {
+        self.provider.is_some() || self.model.is_some() || self.effort.is_some()
+    }
 }
 
 #[derive(Serialize, Deserialize)]

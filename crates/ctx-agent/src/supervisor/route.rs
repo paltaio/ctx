@@ -24,7 +24,8 @@ use crate::protocol::{
     SessionRow, SessionSend, SessionSendOk, SessionState, SessionTarget, SessionUpdate, ToolResult,
     WireError,
 };
-use crate::store::{ClientInput, IndexEntry, NewProvider, NewSession};
+use crate::provider::CapabilitySource;
+use crate::store::{ClientInput, IndexEntry, NewProvider, NewSession, ProviderRef};
 use crate::transport::Encoded;
 
 /// A session's worker as a request sees it.
@@ -162,7 +163,7 @@ impl Hub {
             root: parent.as_ref().map(|p| p.root.clone()),
             depth: parent.as_ref().map_or(0, |p| p.depth),
             cwd: accepted.cwd,
-            provider: accepted.bound.provider,
+            provider: accepted.bound.into_parts().0,
             model: accepted.model,
             effort: accepted.effort,
             system: accepted.system,
@@ -359,7 +360,39 @@ impl Hub {
         if send.provider.is_some() {
             self.reload_config();
         }
-        let accepted = match accept::send(send, &self.live) {
+        let next = self
+            .sessions
+            .rows
+            .get(&sid)
+            .map(|row| row.summary().next_binding());
+        let credentials = match next.map(|binding| binding.provider) {
+            Some(ProviderRef::Inline(_)) if send.provider.is_none() && send.changes_binding() => {
+                match self.lock.state().credentials(&sid) {
+                    Ok(entries) => entries,
+                    Err(e) => {
+                        log::warn(format_args!(
+                            "session {sid}: cannot read the inline provider to check a send: {e}"
+                        ));
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        let current = next.map(|binding| accept::Current {
+            provider: match binding.provider {
+                ProviderRef::Profile(name) => {
+                    self.live.providers.get(name).map(CapabilitySource::from)
+                }
+                ProviderRef::Inline(inline) => credentials
+                    .as_ref()
+                    .and_then(|entries| entries.get(&inline.cred))
+                    .map(CapabilitySource::from),
+            },
+            model: binding.model,
+            effort: binding.effort,
+        });
+        let accepted = match accept::send(send, &self.live, current) {
             Ok(accepted) => accepted,
             Err(e) => return self.fail(conn, id, e),
         };
@@ -395,23 +428,19 @@ impl Hub {
             Ok(parts) => parts,
             Err(e) => return self.fail(conn, id, e),
         };
-        let switch =
-            (provider.is_some() || send.model.is_some() || send.effort.is_some()).then(|| {
-                let summary = row.summary();
-                AgentModel {
-                    agent_id: sid.to_owned(),
-                    model: send
-                        .model
-                        .clone()
-                        .unwrap_or_else(|| summary.model().to_owned()),
-                    effort: send.effort.or(summary.effort()),
-                    provider: match &provider {
-                        Some(NewProvider::Profile(name)) => name.clone(),
-                        Some(NewProvider::Inline(_)) => "inline".to_owned(),
-                        None => summary.provider().name().to_owned(),
-                    },
-                }
-            });
+        let switch = send.changes_binding().then(|| {
+            let next = row.summary().next_binding();
+            AgentModel {
+                agent_id: sid.to_owned(),
+                model: send.model.as_deref().unwrap_or(next.model).to_owned(),
+                effort: send.effort.or(next.effort),
+                provider: match &provider {
+                    Some(NewProvider::Profile(name)) => name.clone(),
+                    Some(NewProvider::Inline(_)) => "inline".to_owned(),
+                    None => next.provider.name().to_owned(),
+                },
+            }
+        });
         if let Err(e) = self.settle_owed(sid) {
             return self.fail(conn, id, store_error(&e));
         }

@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use ctx_agent::config::{CacheTtl, Compaction, Limits, Retry};
 use ctx_agent::internal::{self, Init, InitConfig, ResolvedProvider};
-use ctx_agent::protocol::{Dialect, Frame, InlineProvider, Origin, SessionState, Stop, Usage};
+use ctx_agent::protocol::{
+    Capabilities, Dialect, Frame, InlineProvider, Origin, SessionState, Stop, Usage,
+};
 use ctx_agent::store::{
     AssistantRecord, InputPart, Item, Native, NewProvider, NewSession, QueuedInput, StateDir,
     StateRecord, StoredPart, StoredSystem, StoredSystemMode, SupervisorLock, SupervisorMode,
@@ -343,6 +345,32 @@ fn init_runs_the_pending_input_then_goes_idle() {
 }
 
 #[test]
+fn agent_model_reports_the_binding_after_queued_switches() {
+    let setup = setup(None);
+    let sid = setup.sid.clone();
+    let mut worker = spawn(&setup, NO_HOLD);
+    worker.init(&init_frame(&setup, Some(fake()), None, limits()));
+    worker.idle(1);
+    worker.request(
+        "w1",
+        "session.send",
+        &json!({"session": sid, "text": "a", "model": "other-model"}),
+    );
+    assert_eq!(worker.ok("w1"), json!({"queued": true, "position": 1}));
+    worker.until("the first switch", is_event("agent.model"));
+    worker.request(
+        "w2",
+        "session.send",
+        &json!({"session": sid, "text": "b", "effort": "high"}),
+    );
+    assert_eq!(worker.ok("w2"), json!({"queued": true, "position": 2}));
+    let (model, _) = worker.until("the second switch", is_event("agent.model"));
+    assert_eq!(model["data"]["model"], "other-model");
+    assert_eq!(model["data"]["effort"], "high");
+    assert_eq!(model["data"]["provider"], "fake");
+}
+
+#[test]
 fn a_granted_send_runs_now_and_one_without_a_grant_asks_for_a_slot() {
     let setup = setup(None);
     let sid = setup.sid.clone();
@@ -557,6 +585,30 @@ fn an_unresolved_profile_fails_the_turn() {
         is_event("session.state")(f) && f["data"]["state"] == "failed"
     });
     assert_eq!(state["data"]["reason"], "provider_unavailable");
+}
+
+#[test]
+fn a_binding_that_fails_the_capability_checks_fails_the_turn() {
+    let setup = setup(Some("go"));
+    let mut worker = spawn(&setup, NO_HOLD);
+    let mut narrow = fake();
+    narrow.provider.models = BTreeMap::from([(
+        "fake-*".to_owned(),
+        Capabilities {
+            window: Some(8192),
+            ..Capabilities::default()
+        },
+    )]);
+    worker.init(&init_frame(&setup, Some(narrow), None, limits()));
+    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "failed");
+    assert_eq!(
+        finished["data"]["error"],
+        json!({
+            "kind": "provider_unavailable",
+            "message": "model fake-model: window 8192 must be greater than max_tokens 0 + 8192"
+        })
+    );
 }
 
 #[test]

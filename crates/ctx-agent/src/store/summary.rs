@@ -22,9 +22,19 @@ pub struct PendingInput {
     pub origin: Origin,
     pub child: Option<String>,
     pub child_turn: Option<u64>,
-    /// The binding the input switches to.
+    /// The binding the input switches to, per field.
     pub provider: Option<ProviderRef>,
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
     pub(super) cred: Option<CredId>,
+}
+
+/// A session binding by reference: provider, model and effort.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BindingRef<'a> {
+    pub provider: &'a ProviderRef,
+    pub model: &'a str,
+    pub effort: Option<Effort>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -81,6 +91,8 @@ impl Summary {
                     child: r.child.clone(),
                     child_turn: r.child_turn,
                     provider: r.provider.clone(),
+                    model: r.model.clone(),
+                    effort: r.effort,
                     cred: r.provider.as_ref().and_then(ProviderRef::cred),
                 };
                 self.queued(pending, first_text(&r.content));
@@ -116,6 +128,8 @@ impl Summary {
                     child: r.child.clone(),
                     child_turn: r.child_turn,
                     provider: r.provider.clone(),
+                    model: r.model.clone(),
+                    effort: r.effort,
                     cred: r.provider.as_ref().and_then(ProviderRef::cred),
                 };
                 self.queued(pending, r.text());
@@ -330,6 +344,31 @@ impl Summary {
 
     pub fn pending(&self) -> &[PendingInput] {
         &self.pending
+    }
+
+    /// The binding the next turn starts with: the current one with the
+    /// switches of the pending inputs applied in `q` order, the last one
+    /// winning per field.
+    pub fn next_binding(&self) -> BindingRef<'_> {
+        let mut pending: Vec<&PendingInput> = self.pending.iter().collect();
+        pending.sort_by_key(|p| p.q);
+        let mut binding = BindingRef {
+            provider: &self.provider,
+            model: &self.model,
+            effort: self.effort,
+        };
+        for input in pending {
+            if let Some(provider) = &input.provider {
+                binding.provider = provider;
+            }
+            if let Some(model) = &input.model {
+                binding.model = model;
+            }
+            if input.effort.is_some() {
+                binding.effort = input.effort;
+            }
+        }
+        binding
     }
 
     pub(super) fn is_pending(&self, q: u64) -> bool {

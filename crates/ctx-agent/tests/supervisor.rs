@@ -985,6 +985,47 @@ fn a_queued_provider_switch_is_the_binding_the_worker_starts_with() {
 }
 
 #[test]
+fn a_send_is_checked_against_the_queued_switches_before_it() {
+    let env = Env::with_tables(
+        "",
+        "max_workers = 1",
+        "[providers.fake.models.\"narrow-*\"]\nefforts = [\"low\"]\n",
+    );
+    let (mut child, mut client) = stdio(&env, LONG_HOLD);
+    let first = client.create(&env, Some("one"));
+    client.until("first turn", is_event(&first, "turn.started"));
+    let high = |sid: &str| json!({"session": sid, "text": "high", "effort": "high"});
+
+    let wide = client.create(&env, None);
+    client.ok(
+        "session.send",
+        &json!({"session": wide, "text": "switch", "model": "narrow-model"}),
+    );
+    let error = client.error("session.send", &high(&wide));
+    assert_eq!(error["code"], "invalid");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("narrow-model does not accept effort high")),
+        "{error}"
+    );
+
+    let created = client.ok(
+        "session.create",
+        &json!({"cwd": env.work(), "model": "narrow-model"}),
+    );
+    let narrow = created["session"].as_str().expect("session id").to_owned();
+    client.ok(
+        "session.send",
+        &json!({"session": narrow, "text": "switch", "model": "fake-model"}),
+    );
+    let sent = client.ok("session.send", &high(&narrow));
+    assert_eq!(sent, json!({"queued": true, "position": 2}));
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
 fn child_sessions_are_capped() {
     let env = Env::new("max_depth = 1\nmax_live_children = 1");
     let (mut child, mut client) = stdio(&env, NO_HOLD);

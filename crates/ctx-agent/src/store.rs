@@ -42,7 +42,7 @@ pub use session::{
     Attachment, ClientInput, Created, InputPart, Loaded, NewCompaction, NewProvider, NewSession,
     QueuedAt, QueuedInput, SupervisorSession, SupervisorState, TailRecord, WorkerSession,
 };
-pub use summary::{PendingInput, Summary};
+pub use summary::{BindingRef, PendingInput, Summary};
 
 /// Text of the result recorded for a tool call that had started when its
 /// worker died.
@@ -99,6 +99,11 @@ impl StateDir {
     pub fn session_size(&self, sid: &str) -> Result<u64, StoreError> {
         let dir = self.session(sid)?;
         evict::tree_size(&dir).map_err(|source| StoreError::io(&dir, source))
+    }
+
+    /// A session's inline providers; `None` when it has none.
+    pub fn credentials(&self, sid: &str) -> Result<Option<Credentials>, StoreError> {
+        credentials::read(&self.session(sid)?)
     }
 
     /// Whether another open file description holds the session's lock.
