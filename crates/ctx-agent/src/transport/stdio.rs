@@ -78,7 +78,7 @@ fn write_lines(output: impl Write, rx: &Receiver<Out>, queue: &Queue) {
         }
         match out {
             Out::Text(text) => {
-                queue.taken(text.len());
+                queue.taken();
                 let written = w
                     .write_all(text.as_bytes())
                     .and_then(|()| w.write_all(b"\n"))

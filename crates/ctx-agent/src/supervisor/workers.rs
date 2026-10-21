@@ -63,7 +63,11 @@ pub(super) enum KillCause {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ForwardKind {
     Init,
-    Attach,
+    /// A client's attach; `subscribe` is cleared by a detach from the same
+    /// connection that arrives before the worker answers.
+    Attach {
+        subscribe: bool,
+    },
     Interrupt,
     End,
     /// `internal.shutdown {reason: "interrupt"}`.
@@ -652,12 +656,14 @@ impl Hub {
                 }
                 self.member_done(sid);
             }
-            ForwardKind::Attach => {
+            ForwardKind::Attach { subscribe } => {
                 if let Some((conn, id)) = forward.client {
                     if res.ok
                         && let Some(row) = self.sessions.rows.get_mut(sid)
                     {
-                        row.subscribers.insert(conn);
+                        if subscribe {
+                            row.subscribe(&self.conns, conn);
+                        }
                         if let Some(Value::Object(data)) = &mut res.data {
                             data.insert("seq".to_owned(), Value::from(row.seq));
                             let context = serde_json::to_value(row.context).unwrap_or(Value::Null);
@@ -960,7 +966,7 @@ impl Hub {
             .map(|row| std::mem::take(&mut row.parked))
             .unwrap_or_default();
         for parked in parked {
-            self.dispatch(parked.conn, parked.id, parked.request);
+            self.redispatch(parked);
         }
         self.pump();
     }

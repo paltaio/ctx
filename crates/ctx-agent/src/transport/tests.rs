@@ -832,6 +832,61 @@ fn a_slow_websocket_consumer_is_closed_with_1008() {
     server.finish().expect("clean end");
 }
 
+/// A response of about `bytes` bytes.
+fn sized(id: &str, bytes: usize) -> Frame {
+    Frame::Res(ResFrame::ok(id, Some(json!("x".repeat(bytes)))))
+}
+
+/// The writer takes the next frame off the queue.
+fn take(outbound: &Outbound, queued: &Receiver<Out>) {
+    assert_matches!(queued.recv_timeout(WAIT), Ok(Out::Text(_)));
+    outbound.queue.taken();
+}
+
+#[test]
+fn the_frame_the_writer_takes_next_does_not_count_toward_the_cap() {
+    let mut settings = settings();
+    settings.outbound_queue_bytes = 1000;
+    let (outbound, queued) = Outbound::new(&settings);
+    outbound
+        .send(&sized("written", 5000))
+        .expect("an empty queue takes it");
+    take(&outbound, &queued);
+    outbound
+        .send(&sized("head", 5000))
+        .expect("an empty queue takes it");
+    outbound
+        .send(&sized("a", 100))
+        .expect("only the head is queued");
+    outbound
+        .send(&sized("b", 100))
+        .expect("the head is left out");
+    outbound
+        .send(&sized("big", 5000))
+        .expect("under the cap without the head");
+    assert_matches!(
+        outbound.send(&sized("late", 10)),
+        Err(SendError::SlowConsumer)
+    );
+    assert!(outbound.is_slow());
+
+    let (outbound, queued) = Outbound::new(&settings);
+    outbound
+        .send(&sized("first", 5000))
+        .expect("an empty queue takes it");
+    outbound
+        .send(&sized("second", 5000))
+        .expect("only the head is queued");
+    take(&outbound, &queued);
+    outbound
+        .send(&sized("third", 5000))
+        .expect("only the head is queued");
+    assert_matches!(
+        outbound.send(&sized("fourth", 10)),
+        Err(SendError::SlowConsumer)
+    );
+}
+
 #[test]
 fn a_slow_stdio_consumer_gets_nothing_more() {
     let mut settings = settings();

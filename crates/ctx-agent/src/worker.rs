@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::Limits;
+use crate::history::{self, Attachments};
 use crate::input;
 use crate::internal::{
     self, Init, Payload, ResolvedProvider, Shutdown, ShutdownReason, Slot, SlotCause, ToolPgid,
@@ -751,8 +752,14 @@ impl Worker {
             cause,
             inputs: users.iter().map(|u| u.id).collect(),
         }));
-        for user in &users {
-            let item = report::user_item(self.session.dir(), user, self.limits.max_frame_bytes);
+        for user in users {
+            let (item, _) = history::fit(
+                self.session.dir(),
+                Item::User(user),
+                Attachments::Sizes,
+                self.limits.max_frame_bytes,
+            )
+            .load();
             self.emit(&Event::ItemAdded(ItemAdded { item }));
         }
         if let Some(message) = self.binding_unavailable() {

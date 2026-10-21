@@ -3,6 +3,7 @@
 
 mod base64;
 pub mod config;
+mod history;
 pub mod input;
 pub mod internal;
 pub mod log;

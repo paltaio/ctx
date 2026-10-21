@@ -271,7 +271,7 @@ fn write_frames(
         };
         let written = match out {
             Out::Text(text) => {
-                queue.taken(text.len());
+                queue.taken();
                 ws::write_frame(&mut w, endpoint, Opcode::Text, text.as_bytes())
             }
             Out::Ping => ws::write_frame(&mut w, endpoint, Opcode::Ping, &[]),

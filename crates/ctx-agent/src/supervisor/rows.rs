@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
+use super::conn::Conns;
 use super::{ConnId, WorkerId, count};
 use crate::internal::State;
 use crate::protocol::{ContextUsage, Origin, Reason, Request, SessionRow, SessionState, Snapshot};
@@ -15,6 +16,9 @@ pub(super) struct Parked {
     pub(super) conn: ConnId,
     pub(super) id: String,
     pub(super) request: Request,
+    /// For an attach: whether it subscribes the connection. A detach
+    /// that arrives while it waits clears it.
+    pub(super) subscribe: bool,
 }
 
 #[derive(Debug)]
@@ -51,6 +55,14 @@ impl Row {
             parked: VecDeque::new(),
             ending: None,
             end_on_exit: false,
+        }
+    }
+
+    /// Subscribes the connection to the session's events, unless it is
+    /// closed or stopped taking frames.
+    pub(super) fn subscribe(&mut self, conns: &Conns, conn: ConnId) {
+        if conns.is_live(conn) {
+            self.subscribers.insert(conn);
         }
     }
 

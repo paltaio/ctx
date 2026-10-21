@@ -12,7 +12,7 @@ use super::rows::Sessions;
 use super::{ConnId, Msg, at_capacity, internal_error};
 use crate::log;
 use crate::protocol::{Event, EventFrame, Frame, ResFrame};
-use crate::transport::{Inbound, Outbound, SendError};
+use crate::transport::{Encoded, Inbound, Outbound, QueueError};
 
 /// The handler a connection's reader thread runs. It counts the requests
 /// in flight and answers `denied` itself once `max_outstanding` are.
@@ -107,34 +107,51 @@ impl Conns {
         std::mem::take(&mut self.slow)
     }
 
-    fn deliver(&mut self, id: ConnId, frame: &Frame) -> Delivery {
+    /// Whether the connection is open and still takes frames.
+    pub(super) fn is_live(&self, id: ConnId) -> bool {
+        self.map.get(&id).is_some_and(|conn| !conn.slow)
+    }
+
+    fn deliver_encoded(&mut self, id: ConnId, frame: &Encoded) -> Delivery {
         let Some(conn) = self.map.get_mut(&id) else {
             return Delivery::Lost;
         };
         if conn.slow {
             return Delivery::Lost;
         }
-        match conn.outbound.send(frame) {
+        match conn.outbound.send_encoded(frame) {
             Ok(()) => Delivery::Sent,
-            Err(SendError::SlowConsumer) => {
+            Err(QueueError::SlowConsumer) => {
                 conn.slow = true;
                 self.slow.push(id);
                 Delivery::Lost
             }
-            Err(SendError::TooLarge { bytes }) => Delivery::TooLarge(bytes),
-            Err(SendError::Closed | SendError::Encode(_)) => Delivery::Lost,
+            Err(QueueError::TooLarge { bytes }) => Delivery::TooLarge(bytes),
+            Err(QueueError::Closed) => Delivery::Lost,
         }
     }
 
-    /// Answers a request and counts it out of the connection's requests in
-    /// flight. A response over the frame limit is replaced by an error.
-    pub(super) fn respond(&mut self, id: ConnId, res: ResFrame) {
-        let request = res.id.clone();
-        if let Delivery::TooLarge(bytes) = self.deliver(id, &Frame::Res(res)) {
-            let error = internal_error(format!(
+    /// Answers request `request` with `frame` and counts it out of the
+    /// connection's requests in flight. A response that did not encode or
+    /// is over the frame limit is replaced by an error.
+    pub(super) fn answer(
+        &mut self,
+        id: ConnId,
+        request: String,
+        frame: Result<Encoded, serde_json::Error>,
+    ) {
+        let failed = match frame.map(|frame| self.deliver_encoded(id, &frame)) {
+            Ok(Delivery::TooLarge(bytes)) => Some(format!(
                 "the response of {bytes} bytes is over max_frame_bytes"
-            ));
-            self.deliver(id, &Frame::Res(ResFrame::err(request, error)));
+            )),
+            Err(e) => Some(format!("cannot encode the response: {e}")),
+            Ok(Delivery::Sent | Delivery::Lost) => None,
+        };
+        if let Some(message) = failed {
+            let error = Frame::Res(ResFrame::err(request, internal_error(message)));
+            if let Ok(error) = Encoded::new(&error) {
+                self.deliver_encoded(id, &error);
+            }
         }
         if let Some(conn) = self.map.get(&id) {
             let _ = conn
@@ -143,10 +160,18 @@ impl Conns {
         }
     }
 
+    /// Answers a request with `res`, as [`Conns::answer`] does.
+    pub(super) fn respond(&mut self, id: ConnId, res: ResFrame) {
+        let request = res.id.clone();
+        self.answer(id, request, Encoded::new(&Frame::Res(res)));
+    }
+
     /// Sends an event that belongs to no session to every connection.
     pub(super) fn broadcast(&mut self, event: &Event) {
-        let frame = match EventFrame::new("", 0, event) {
-            Ok(frame) => Frame::Event(frame),
+        let encoded =
+            EventFrame::new("", 0, event).and_then(|frame| Encoded::new(&Frame::Event(frame)));
+        let frame = match encoded {
+            Ok(frame) => frame,
             Err(e) => {
                 log::error(format_args!("cannot encode an event: {e}"));
                 return;
@@ -154,7 +179,7 @@ impl Conns {
         };
         let ids: Vec<ConnId> = self.map.keys().copied().collect();
         for id in ids {
-            self.deliver(id, &frame);
+            self.deliver_encoded(id, &frame);
         }
     }
 
@@ -164,8 +189,8 @@ impl Conns {
 }
 
 /// Stamps the session's next `seq` on an event and sends it to the
-/// session's subscribers. Text and reasoning deltas go only to connections
-/// that asked for them.
+/// session's subscribers, serialized once for all of them. Text and
+/// reasoning deltas go only to connections that asked for them.
 pub(super) fn publish(
     sessions: &mut Sessions,
     conns: &mut Conns,
@@ -180,15 +205,22 @@ pub(super) fn publish(
     sid.clone_into(&mut frame.sid);
     let delta = matches!(frame.r#type.as_str(), "agent.text" | "agent.reasoning")
         && frame.data.get("final") != Some(&Value::Bool(true));
-    let frame = Frame::Event(frame);
+    let frame = match Encoded::new(&Frame::Event(frame)) {
+        Ok(frame) => frame,
+        Err(e) => {
+            log::error(format_args!("session {sid}: cannot encode an event: {e}"));
+            return;
+        }
+    };
     for &conn in &row.subscribers {
         if delta && !conns.wants_deltas(conn) {
             continue;
         }
-        if let Delivery::TooLarge(bytes) = conns.deliver(conn, &frame) {
+        if let Delivery::TooLarge(bytes) = conns.deliver_encoded(conn, &frame) {
             log::warn(format_args!(
                 "session {sid}: dropped an event of {bytes} bytes, over max_frame_bytes"
             ));
+            return;
         }
     }
 }

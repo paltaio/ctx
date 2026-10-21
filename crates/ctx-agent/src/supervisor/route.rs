@@ -10,19 +10,22 @@ use serde_json::json;
 use super::accept::{self, NewSend};
 use super::conn::publish_event;
 use super::hub::Hub;
-use super::rows::Row;
+use super::rows::{Parked, Row};
 use super::workers::ForwardKind;
 use super::{
     ConnId, WorkerId, at_capacity, cap, conflict, ended, internal_error, invalid, not_available,
     not_found, store_error, wire,
 };
+use crate::history;
 use crate::log;
 use crate::protocol::{
-    AgentModel, DecodeError, ErrorCode, ErrorReason, Event, ReqFrame, Request, ResFrame,
-    SessionCompact, SessionCreate, SessionCreateOk, SessionList, SessionListOk, SessionRow,
-    SessionSend, SessionSendOk, SessionState, SessionTarget, SessionUpdate, ToolResult, WireError,
+    AgentModel, DecodeError, ErrorCode, ErrorReason, Event, OkFrame, ReqFrame, Request, ResFrame,
+    SessionCompact, SessionCreate, SessionCreateOk, SessionHistory, SessionList, SessionListOk,
+    SessionRow, SessionSend, SessionSendOk, SessionState, SessionTarget, SessionUpdate, ToolResult,
+    WireError,
 };
 use crate::store::{ClientInput, IndexEntry, NewProvider, NewSession};
+use crate::transport::Encoded;
 
 /// A session's worker as a request sees it.
 enum WorkerOf {
@@ -65,9 +68,9 @@ impl Hub {
             Request::Hello(_) => self.fail(conn, id, invalid("hello was already accepted")),
             Request::SessionCreate(create) => self.create(conn, id, *create),
             Request::SessionList(list) => self.list(conn, id, &list),
-            Request::SessionAttach(target) => self.attach(conn, id, target),
+            Request::SessionAttach(target) => self.attach(conn, id, target, true),
             Request::SessionDetach(target) => self.detach(conn, id, &target),
-            Request::SessionHistory(_) => self.unavailable(conn, id, "session.history"),
+            Request::SessionHistory(history) => self.history(conn, id, &history),
             Request::SessionSend(send) => self.send(conn, id, send),
             Request::SessionInterrupt(target) => self.interrupt(conn, id, target),
             Request::SessionCompact(compact) => self.compact(conn, id, compact),
@@ -87,12 +90,11 @@ impl Hub {
         self.fail(conn, id, not_available(wire_type));
     }
 
+    /// Answers a request with its result, serialized straight into the
+    /// response frame.
     fn reply(&mut self, conn: ConnId, id: String, data: &impl Serialize) {
-        let res = match serde_json::to_value(data) {
-            Ok(data) => ResFrame::ok(id, Some(data)),
-            Err(e) => ResFrame::err(id, internal_error(e.to_string())),
-        };
-        self.conns.respond(conn, res);
+        let frame = Encoded::new(&OkFrame::new(&id, data));
+        self.conns.answer(conn, id, frame);
     }
 
     fn worker_of(&self, sid: &str) -> WorkerOf {
@@ -183,7 +185,7 @@ impl Hub {
             size,
         });
         if attach {
-            row.subscribers.insert(conn);
+            row.subscribe(&self.conns, conn);
         }
         self.sessions.rows.insert(sid.clone(), row);
         self.reply(
@@ -222,7 +224,25 @@ impl Hub {
         self.reply(conn, id, &SessionListOk { sessions: rows });
     }
 
-    fn attach(&mut self, conn: ConnId, id: String, target: SessionTarget) {
+    /// Handles a request that waited for its session's worker to exit.
+    pub(super) fn redispatch(&mut self, parked: Parked) {
+        let Parked {
+            conn,
+            id,
+            request,
+            subscribe,
+        } = parked;
+        match request {
+            Request::SessionAttach(target) if self.shutdown.is_none() => {
+                self.attach(conn, id, target, subscribe);
+            }
+            request => self.dispatch(conn, id, request),
+        }
+    }
+
+    /// Answers with the session's snapshot. With `subscribe`, the
+    /// connection gets the session's events from that snapshot on.
+    fn attach(&mut self, conn: ConnId, id: String, target: SessionTarget, subscribe: bool) {
         let sid = target.session;
         match self.worker_of(&sid) {
             WorkerOf::Unknown => self.fail(conn, id, not_found(&sid)),
@@ -230,13 +250,19 @@ impl Hub {
                 let request = Request::SessionAttach(SessionTarget {
                     session: sid.clone(),
                 });
-                self.park(&sid, conn, id, request);
+                let parked = Parked {
+                    conn,
+                    id,
+                    request,
+                    subscribe,
+                };
+                self.park_request(&sid, parked);
             }
             WorkerOf::Running(wid) => {
                 let target = SessionTarget { session: sid };
                 self.forward(
                     wid,
-                    ForwardKind::Attach,
+                    ForwardKind::Attach { subscribe },
                     Some((conn, id)),
                     "session.attach",
                     &target,
@@ -244,7 +270,9 @@ impl Hub {
             }
             WorkerOf::None => match self.sessions.rows.get_mut(&sid) {
                 Some(row) => {
-                    row.subscribers.insert(conn);
+                    if subscribe {
+                        row.subscribe(&self.conns, conn);
+                    }
                     let snapshot = row.snapshot();
                     self.reply(conn, id, &snapshot);
                 }
@@ -253,13 +281,59 @@ impl Hub {
         }
     }
 
+    /// Ends the connection's subscription to the session, and that of
+    /// every attach from the connection to the session still waiting for
+    /// its answer; those are still answered with their snapshot.
     fn detach(&mut self, conn: ConnId, id: String, target: &SessionTarget) {
-        match self.sessions.rows.get_mut(&target.session) {
-            Some(row) => {
-                row.subscribers.remove(&conn);
-                self.conns.respond(conn, ResFrame::ok(id, None));
+        let Some(row) = self.sessions.rows.get_mut(&target.session) else {
+            return self.fail(conn, id, not_found(&target.session));
+        };
+        row.subscribers.remove(&conn);
+        for parked in &mut row.parked {
+            if parked.conn == conn && matches!(parked.request, Request::SessionAttach(_)) {
+                parked.subscribe = false;
             }
-            None => self.fail(conn, id, not_found(&target.session)),
+        }
+        if let Some(worker) = row.worker.and_then(|wid| self.workers.get_mut(&wid)) {
+            for forward in worker.forwards.values_mut() {
+                if let ForwardKind::Attach { subscribe } = &mut forward.kind
+                    && forward.client.as_ref().is_some_and(|(c, _)| *c == conn)
+                {
+                    *subscribe = false;
+                }
+            }
+        }
+        self.conns.respond(conn, ResFrame::ok(id, None));
+    }
+
+    /// Serves a page of history from the session's files, whether or not
+    /// it has a worker.
+    fn history(&mut self, conn: ConnId, id: String, request: &SessionHistory) {
+        let max_frame_bytes = self.limits.max_frame_bytes;
+        let most = history::item_limit(max_frame_bytes);
+        if u64::from(request.limit_bytes) > most {
+            let message = format!("limit_bytes is over {most}");
+            return self.fail(conn, id, invalid(message));
+        }
+        let sid = &request.session;
+        if !self.sessions.rows.contains_key(sid) {
+            return self.fail(conn, id, not_found(sid));
+        }
+        let read = history::page(
+            self.lock.state(),
+            sid,
+            request.after,
+            request.limit_bytes,
+            max_frame_bytes,
+        );
+        match read {
+            Ok((page, skipped)) => {
+                for line in &skipped {
+                    log::warn(line);
+                }
+                self.reply(conn, id, &page);
+            }
+            Err(e) => self.fail(conn, id, store_error(&e)),
         }
     }
 

@@ -423,9 +423,21 @@ impl Hub {
     }
 
     pub(super) fn park(&mut self, sid: &str, conn: ConnId, id: String, request: Request) {
+        self.park_request(
+            sid,
+            Parked {
+                conn,
+                id,
+                request,
+                subscribe: true,
+            },
+        );
+    }
+
+    pub(super) fn park_request(&mut self, sid: &str, parked: Parked) {
         match self.sessions.rows.get_mut(sid) {
-            Some(row) => row.parked.push_back(Parked { conn, id, request }),
-            None => self.dispatch(conn, id, request),
+            Some(row) => row.parked.push_back(parked),
+            None => self.redispatch(parked),
         }
     }
 

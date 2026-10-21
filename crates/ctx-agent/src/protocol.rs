@@ -170,6 +170,29 @@ impl ResFrame {
     }
 }
 
+/// A successful response serialized straight from its typed result: the
+/// same JSON as a [`Frame::Res`] whose `data` holds that result.
+#[derive(Debug, Serialize)]
+pub struct OkFrame<'a, T> {
+    kind: &'static str,
+    v: u32,
+    id: &'a str,
+    ok: bool,
+    data: &'a T,
+}
+
+impl<'a, T: Serialize> OkFrame<'a, T> {
+    pub fn new(id: &'a str, data: &'a T) -> Self {
+        Self {
+            kind: "res",
+            v: PROTO_VERSION,
+            id,
+            ok: true,
+            data,
+        }
+    }
+}
+
 /// An event. `sid` is `""` for events not tied to a session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventFrame {
@@ -243,6 +266,19 @@ mod tests {
 
     fn parse(text: &str) -> Value {
         serde_json::from_str(text).expect("test JSON should parse")
+    }
+
+    #[test]
+    fn an_ok_frame_is_a_response_frame() {
+        let data = SessionCreateOk {
+            session: "s0192f3a1b2c3d4e5f6a7".into(),
+            state: SessionState::Created,
+        };
+        let typed = serde_json::to_string(&OkFrame::new("c1", &data)).expect("encodes");
+        let value = serde_json::to_value(&data).expect("encodes");
+        let framed =
+            serde_json::to_string(&Frame::Res(ResFrame::ok("c1", Some(value)))).expect("encodes");
+        assert_eq!(typed, framed);
     }
 
     /// Parses a request frame, decodes and re-encodes its payload, checks

@@ -1,16 +1,21 @@
 //! `ctx-agent stdio` and `ctx-agent serve` driven end to end by a client
 //! over stdio or WebSocket, with real worker processes.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ctx_agent::protocol::{CompactionTrigger, ItemRange};
+use ctx_agent::store::{Item, NewCompaction, Record, StateDir, TailRecord, WorkerSession};
 use ctx_agent::transport::upgrade;
 use ctx_agent::transport::ws::{self, Endpoint, FrameReader, Message, Opcode};
 use nix::errno::Errno;
@@ -26,6 +31,8 @@ const KILL_AFTER: Duration = Duration::from_secs(5);
 const HOLD_VAR: &str = "CTX_AGENT_TEST_PLACEHOLDER_HOLD_S";
 const NO_HOLD: &str = "0";
 const LONG_HOLD: &str = "60";
+/// The largest `limit_bytes` the default `max_frame_bytes` allows.
+const MOST_LIMIT_BYTES: u32 = (8 << 20) - (64 << 10);
 
 /// A config directory, a state directory and a working directory.
 struct Env {
@@ -108,6 +115,11 @@ struct Client {
     link: Link,
     frames: Receiver<Value>,
     next: u32,
+    /// Every frame read so far, in order.
+    seen: Vec<Value>,
+    /// While set, a WebSocket client reads nothing more off its socket
+    /// after the message it is reading.
+    held: Arc<AtomicBool>,
 }
 
 fn is_res(id: &str) -> impl Fn(&Value) -> bool + '_ {
@@ -137,6 +149,8 @@ impl Client {
             link: Link::Stdio(child.stdin.take()),
             frames,
             next: 0,
+            seen: Vec::new(),
+            held: Arc::default(),
         }
     }
 
@@ -144,9 +158,17 @@ impl Client {
         let (stream, input, upgraded) = ws_upgrade(addr);
         upgraded.expect("101");
         let (tx, frames) = mpsc::channel();
+        let held = Arc::new(AtomicBool::new(false));
+        let reading = Arc::clone(&held);
         thread::spawn(move || {
             let mut reader = FrameReader::new(input, Endpoint::Client, 64 << 20);
-            while let Ok(message) = reader.read_message() {
+            loop {
+                while reading.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                let Ok(message) = reader.read_message() else {
+                    return;
+                };
                 match message {
                     Message::Text(text) => {
                         let frame: Value = serde_json::from_str(&text).expect("JSON frames");
@@ -163,6 +185,8 @@ impl Client {
             link: Link::Ws(stream),
             frames,
             next: 0,
+            seen: Vec::new(),
+            held,
         }
     }
 
@@ -202,6 +226,7 @@ impl Client {
                 .frames
                 .recv_timeout(left)
                 .unwrap_or_else(|_| unreachable!("no {what} within {WAIT:?}; read {before:#?}"));
+            self.seen.push(frame.clone());
             if matches(&frame) {
                 return (frame, before);
             }
@@ -1088,6 +1113,419 @@ fn input_for_an_idle_worker_without_a_free_slot_stops_it_and_queues() {
     assert_eq!(sent, json!({"queued": true, "position": 1}));
     wait_gone(first_worker);
     assert_eq!(client.row(&first)["scheduled"], true);
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+/// The events of `sid` among `frames`, in order.
+fn session_events<'a>(frames: &'a [Value], sid: &str) -> Vec<&'a Value> {
+    frames
+        .iter()
+        .filter(|f| f["kind"] == "event" && f["sid"] == sid)
+        .collect()
+}
+
+fn seq_of(frame: &Value) -> u64 {
+    frame["seq"].as_u64().expect("seq")
+}
+
+fn id_of(item: &Value) -> u64 {
+    item["id"].as_u64().expect("item id")
+}
+
+/// The item ids of the session's active segment, in file order.
+fn transcript_items(env: &Env, sid: &str) -> Vec<u64> {
+    env.records(sid)
+        .iter()
+        .filter(|r| {
+            matches!(
+                r["k"].as_str(),
+                Some("user" | "assistant" | "tool_result" | "compaction")
+            )
+        })
+        .map(id_of)
+        .collect()
+}
+
+/// Every history item from the start, read in pages of `limit_bytes`,
+/// with the first page's response.
+fn history_pages(client: &mut Client, sid: &str, limit_bytes: u32) -> (Vec<Value>, Value) {
+    let request = |after: u64| json!({"session": sid, "after": after, "limit_bytes": limit_bytes});
+    let first = client.ok("session.history", &request(0));
+    let mut page = first.clone();
+    let mut items: Vec<Value> = Vec::new();
+    loop {
+        let got = page["items"].as_array().expect("items").clone();
+        assert!(!got.is_empty() || page["more"] == false, "{page}");
+        items.extend(got);
+        if page["more"] != true {
+            return (items, first);
+        }
+        let after = items.last().map_or(0, id_of);
+        page = client.ok("session.history", &request(after));
+    }
+}
+
+fn ascending(ids: &[u64]) -> bool {
+    ids.array_windows().all(|[a, b]| a < b)
+}
+
+/// What the events of `events` up to `seq` say the session is: its state,
+/// its last turn and its last item.
+fn state_at(events: &[&Value], seq: u64) -> (Value, u64, u64) {
+    let mut state = json!("created");
+    let (mut turn, mut last_item) = (0, 1);
+    for event in events.iter().take_while(|f| seq_of(f) <= seq) {
+        match event["type"].as_str() {
+            Some("session.state") => state = event["data"]["state"].clone(),
+            Some("turn.started") => turn = event["data"]["turn"].as_u64().expect("turn"),
+            Some("item.added") => last_item = id_of(&event["data"]["item"]),
+            _ => {}
+        }
+    }
+    (state, turn, last_item)
+}
+
+#[test]
+fn clients_attaching_mid_turn_get_every_event_and_item_once() {
+    const ROUNDS: u64 = 3;
+    let env = Env::new("max_connections = 8");
+    let (mut child, addr, token) = serve(&env, LONG_HOLD);
+    let mut driver = Client::ws(&addr);
+    driver.hello(Some(&token));
+    let sid = driver.create(&env, Some("input 1"));
+    driver.until("turn 1", is_event(&sid, "turn.started"));
+
+    let mut watchers = Vec::new();
+    for round in 1..=ROUNDS {
+        let sent = driver.ok(
+            "session.send",
+            &json!({"session": sid, "text": format!("input {}", round + 1)}),
+        );
+        assert_eq!(sent, json!({"queued": true, "position": 1}));
+        let mut pair: Vec<Client> = (0..2)
+            .map(|_| {
+                let mut watcher = Client::ws(&addr);
+                watcher.hello(Some(&token));
+                watcher
+            })
+            .collect();
+        let interrupt = driver.request("session.interrupt", &json!({"session": sid}));
+        let attaches: Vec<String> = pair
+            .iter_mut()
+            .map(|w| w.request("session.attach", &json!({"session": sid})))
+            .collect();
+        for (mut watcher, id) in pair.into_iter().zip(attaches) {
+            let (res, before) = watcher.until("the attach answer", is_res(&id));
+            assert_eq!(res["ok"], true, "{res}");
+            assert!(!before.iter().any(|f| f["kind"] == "event"), "{before:#?}");
+            let (history, _) = history_pages(&mut watcher, &sid, 1);
+            watchers.push((watcher, res["data"].clone(), history));
+        }
+        driver.until("the interrupt answer", is_res(&interrupt));
+        driver.until("the next turn", |f| {
+            is_event(&sid, "turn.started")(f) && f["data"]["turn"] == round + 1
+        });
+    }
+    driver.ok("session.interrupt", &json!({"session": sid}));
+
+    let all = session_events(&driver.seen, &sid);
+    let end = all.last().map_or(0, |f| seq_of(f));
+    assert_eq!(
+        all.iter().map(|f| seq_of(f)).collect::<Vec<_>>(),
+        (1..=end).collect::<Vec<_>>()
+    );
+    let items = transcript_items(&env, &sid);
+    assert_eq!(items, (1..=ROUNDS + 2).collect::<Vec<_>>());
+    for (watcher, snapshot, history) in &mut watchers {
+        let from = seq_of(snapshot);
+        let (state, turn, last_item) = state_at(&all, from);
+        assert_eq!(snapshot["state"], state, "{snapshot}");
+        assert_eq!(snapshot["turn"], turn, "{snapshot}");
+        assert_eq!(snapshot["last_item"], last_item, "{snapshot}");
+
+        watcher.until("the last event", |f| {
+            f["kind"] == "event" && f["sid"] == sid && f["seq"] == end
+        });
+        let live = session_events(&watcher.seen, &sid);
+        assert_eq!(
+            live.iter().map(|f| seq_of(f)).collect::<Vec<_>>(),
+            (from + 1..=end).collect::<Vec<_>>()
+        );
+        for event in &live {
+            let index = usize::try_from(seq_of(event) - 1).expect("index");
+            assert_eq!(*event, all[index]);
+        }
+
+        let added: Vec<&Value> = live
+            .iter()
+            .filter(|f| f["type"] == "item.added")
+            .map(|f| &f["data"]["item"])
+            .collect();
+        let added_ids: Vec<u64> = added.iter().map(|item| id_of(item)).collect();
+        assert!(ascending(&added_ids), "{added_ids:?}");
+        assert!(added_ids.iter().all(|&id| id > last_item), "{added_ids:?}");
+        let history_ids: Vec<u64> = history.iter().map(id_of).collect();
+        assert!(ascending(&history_ids), "{history_ids:?}");
+        assert_eq!(history_ids.first(), Some(&1));
+        assert!(history_ids.last().is_some_and(|&id| id >= last_item));
+        let union: BTreeSet<u64> = history_ids.iter().chain(&added_ids).copied().collect();
+        assert_eq!(union.into_iter().collect::<Vec<_>>(), items);
+        for item in added {
+            if let Some(read) = history.iter().find(|h| h["id"] == item["id"]) {
+                assert_eq!(read, item);
+            }
+        }
+    }
+    signal(child.id(), Signal::SIGTERM);
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn a_large_attachment_reaches_watchers_without_its_data() {
+    const BYTES: usize = (4 << 20) - 1;
+    let env = Env::new("outbound_queue_bytes = 65536");
+    let (mut child, addr, token) = serve(&env, NO_HOLD);
+    let mut sender = Client::ws(&addr);
+    sender.hello(Some(&token));
+    let sid = sender.create(&env, None);
+    let mut watcher = Client::ws(&addr);
+    watcher.hello(Some(&token));
+    watcher.ok("session.attach", &json!({"session": sid}));
+
+    let encoded = "A".repeat(BYTES / 3 * 4);
+    let part = json!({"type": "file", "name": "big.bin", "media_type": "application/octet-stream",
+                      "data": encoded});
+    for turn in 1..=2 {
+        let sent = sender.ok("session.send", &json!({"session": sid, "content": [part]}));
+        assert_eq!(sent, json!({"queued": false}));
+        let (added, _) = watcher.until("item.added", is_event(&sid, "item.added"));
+        assert_eq!(
+            added["data"]["item"]["content"],
+            json!([{"type": "file", "name": "big.bin", "media_type": "application/octet-stream",
+                    "bytes": BYTES}])
+        );
+        let (finished, _) = watcher.until("turn end", is_event(&sid, "turn.finished"));
+        assert_eq!(finished["data"]["turn"], turn);
+    }
+
+    for (after, more) in [(1, true), (2, false)] {
+        let page = watcher.ok("session.history", &json!({"session": sid, "after": after}));
+        assert_eq!(page["more"], more);
+        let items = page["items"].as_array().expect("items");
+        assert_eq!(items.len(), 1);
+        let file = &items[0]["content"][0];
+        assert_eq!(file["bytes"], BYTES);
+        assert!(file["data"] == encoded.as_str());
+    }
+    assert_eq!(watcher.row(&sid)["state"], "completed");
+    signal(child.id(), Signal::SIGTERM);
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn history_pages_across_archived_segments_without_a_worker() {
+    let env = Env::new("");
+    let (mut child, mut client) = stdio(&env, NO_HOLD);
+    let sid = client.create(&env, Some("one"));
+    client.until("turn 1 end", is_event(&sid, "turn.finished"));
+    for text in ["two", "three"] {
+        client.ok("session.send", &json!({"session": sid, "text": text}));
+        client.until("turn end", is_event(&sid, "turn.finished"));
+    }
+    let error = client.error(
+        "session.history",
+        &json!({"session": "s0000000000000000dead"}),
+    );
+    assert_eq!(error["code"], "not_found");
+    let error = client.error(
+        "session.history",
+        &json!({"session": sid, "limit_bytes": MOST_LIMIT_BYTES + 1}),
+    );
+    assert_eq!(error["code"], "invalid");
+    client.ok(
+        "session.history",
+        &json!({"session": sid, "limit_bytes": MOST_LIMIT_BYTES}),
+    );
+    let (items, page) = history_pages(&mut client, &sid, 262_144);
+    assert_eq!(items.iter().map(id_of).collect::<Vec<_>>(), [1, 2, 3, 4]);
+    assert_eq!(page["more"], false);
+    assert_eq!(page["first_item"], 1);
+    assert_eq!(page["last_item"], 4);
+    assert_eq!(items[0]["origin"], "context");
+    assert_eq!(
+        items[3]["content"],
+        json!([{"type": "text", "text": "three"}])
+    );
+    let (paged, page) = history_pages(&mut client, &sid, 1);
+    assert_eq!(paged, items);
+    assert_eq!(page["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(page["more"], true);
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+
+    let state = StateDir::new(env.state());
+    let (mut session, loaded) =
+        WorkerSession::open(&state, &sid).expect("the session lock is free");
+    let last = loaded
+        .records
+        .iter()
+        .rev()
+        .find_map(|r| match r {
+            Record::User(user) => Some(user.clone()),
+            _ => None,
+        })
+        .expect("a user item");
+    let compaction = session
+        .rewrite(
+            NewCompaction {
+                turn: 3,
+                replaces: ItemRange { from: 2, to: 3 },
+                summary: "1. Task: count.".into(),
+                trigger: CompactionTrigger::Manual,
+                tokens_before: 9,
+                tokens_after: 1,
+                provider: "fake".into(),
+                model: "fake-model".into(),
+            },
+            vec![TailRecord::Item(Item::User(last))],
+        )
+        .expect("rotation");
+    assert_eq!(compaction, 5);
+    drop(session);
+
+    let (mut child, mut client) = stdio(&env, NO_HOLD);
+    let (items, page) = history_pages(&mut client, &sid, 262_144);
+    assert_eq!(items.iter().map(id_of).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
+    assert_eq!(items[4]["kind"], "compaction");
+    assert_eq!(items[4]["replaces"], json!({"from": 2, "to": 3}));
+    assert_eq!(page["first_item"], 1);
+    assert_eq!(page["last_item"], 5);
+    assert!(!has_worker(child.id(), &sid));
+
+    let session_dir = env.state().join("sessions").join(&sid);
+    fs::remove_file(session_dir.join("transcript.1.jsonl")).expect("archive 1");
+    let (items, page) = history_pages(&mut client, &sid, 262_144);
+    assert_eq!(items.iter().map(id_of).collect::<Vec<_>>(), [1, 4, 5]);
+    assert_eq!(page["first_item"], 4);
+    assert_eq!(page["last_item"], 5);
+    assert!(!has_worker(child.id(), &sid));
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn a_reply_over_the_cap_queued_behind_a_blocked_write_keeps_the_connection() {
+    const FILES: usize = 6;
+    const BYTES: usize = (4 << 20) - 1;
+    let env = Env::new("max_frame_bytes = 67108864");
+    let (mut child, addr, token) = serve(&env, NO_HOLD);
+    let mut sender = Client::ws(&addr);
+    sender.hello(Some(&token));
+    let sid = sender.create(&env, None);
+    let part = json!({"type": "file", "name": "big.bin", "media_type": "application/octet-stream",
+                      "data": "A".repeat(BYTES / 3 * 4)});
+    for turn in 1..=FILES {
+        sender.ok("session.send", &json!({"session": sid, "content": [part]}));
+        sender.until("the turn end", |f| {
+            is_event(&sid, "turn.finished")(f) && f["data"]["turn"] == turn
+        });
+    }
+
+    let mut reader = Client::ws(&addr);
+    reader.hello(Some(&token));
+    reader.ok("session.attach", &json!({"session": sid}));
+    reader.held.store(true, Ordering::SeqCst);
+    reader.list();
+    let page = json!({"session": sid, "after": 1, "limit_bytes": (64 << 20) - (64 << 10)});
+    let pages = [
+        reader.request("session.history", &page),
+        reader.request("session.history", &page),
+    ];
+    thread::sleep(Duration::from_millis(500));
+    sender.ok("session.send", &json!({"session": sid, "text": "after"}));
+    let (finished, _) = sender.until("the last turn end", is_event(&sid, "turn.finished"));
+    thread::sleep(Duration::from_millis(200));
+    reader.held.store(false, Ordering::SeqCst);
+
+    for id in pages {
+        let (res, _) = reader.until("a history page", is_res(&id));
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["data"]["items"].as_array().map(Vec::len), Some(FILES));
+    }
+    reader.until("the last turn end", |f| *f == finished);
+    reader.list();
+    signal(child.id(), Signal::SIGTERM);
+    assert!(wait_exit(&mut child).success());
+}
+
+/// Creates a session with `input` that no connection is attached to.
+fn create_unattached(client: &mut Client, env: &Env, input: &str) -> String {
+    let created = client.ok(
+        "session.create",
+        &json!({"cwd": env.work(), "input": input, "attach": false}),
+    );
+    created["session"].as_str().expect("session id").to_owned()
+}
+
+#[test]
+fn a_detach_cancels_an_attach_the_worker_has_not_answered() {
+    let env = Env::new("");
+    let (mut child, mut client) = stdio(&env, LONG_HOLD);
+    let sid = create_unattached(&mut client, &env, "go");
+    let worker = worker_pid(child.id(), &sid);
+    hold_pid(worker);
+    signal(worker, Signal::SIGSTOP);
+    let attach = client.request("session.attach", &json!({"session": sid}));
+    client.ok("session.detach", &json!({"session": sid}));
+    signal(worker, Signal::SIGCONT);
+    let (res, _) = client.until("the attach answer", is_res(&attach));
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(res["data"]["state"], "running");
+
+    client.ok("session.interrupt", &json!({"session": sid}));
+    assert_eq!(env.last_state(&sid)["reason"], "interrupted");
+    assert!(session_events(&client.seen, &sid).is_empty());
+
+    client.ok("session.attach", &json!({"session": sid}));
+    let (_, before) = client.call("session.send", &json!({"session": sid, "text": "again"}));
+    assert!(
+        before
+            .iter()
+            .any(|f| is_event(&sid, "turn.started")(f) && f["data"]["turn"] == 2),
+        "{before:#?}"
+    );
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn a_detach_cancels_an_attach_parked_behind_a_stopping_worker() {
+    let env = Env::new("worker_idle_s = 2");
+    let (mut child, mut client) = stdio(&env, NO_HOLD);
+    let sid = create_unattached(&mut client, &env, "go");
+    let worker = worker_pid(child.id(), &sid);
+    poll("the turn end", || {
+        (client.row(&sid)["state"] == "completed").then_some(())
+    });
+    signal(worker, Signal::SIGSTOP);
+    // The idle stop reaches a worker that cannot answer; it is killed
+    // KILL_AFTER later.
+    thread::sleep(Duration::from_secs(3));
+    let attach = client.request("session.attach", &json!({"session": sid}));
+    client.ok("session.detach", &json!({"session": sid}));
+    let (res, _) = client.until("the attach answer", is_res(&attach));
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(res["data"]["state"], "completed");
+    wait_gone(worker);
+
+    client.ok("session.send", &json!({"session": sid, "text": "again"}));
+    poll("turn 2", || {
+        let last = env.last_state(&sid);
+        (last["turn"] == 2 && last["state"] == "completed").then_some(())
+    });
+    client.list();
+    assert!(session_events(&client.seen, &sid).is_empty());
     client.close_stdin();
     assert!(wait_exit(&mut child).success());
 }
