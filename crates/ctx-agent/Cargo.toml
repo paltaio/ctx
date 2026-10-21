@@ -8,7 +8,7 @@ workspace = true
 
 [features]
 default = ["embedded-roots"]
-embedded-roots = ["ureq/rustls-webpki-roots", "dep:webpki-roots"]
+embedded-roots = ["dep:webpki-roots"]
 
 [dependencies]
 getrandom.workspace = true

@@ -1,0 +1,157 @@
+//! The reading of one attempt's response on the worker's main thread: the
+//! head picks an event stream, a JSON body or an error body, and every
+//! chunk goes through the SSE reader and the dialect's decoder.
+
+use std::time::SystemTime;
+
+use serde_json::Value;
+
+use super::anthropic::{Emit, Stream};
+use super::http::{AttemptEvent, Head};
+use super::message::StepOutput;
+use super::retry::Failure;
+use super::sse::{MAX_EVENT_BYTES, SseReader};
+
+#[derive(Debug, Default)]
+enum Body {
+    /// No head yet.
+    #[default]
+    Waiting,
+    Stream {
+        sse: SseReader,
+        decoder: Stream,
+    },
+    /// A 200 that is not an event stream.
+    Json(Vec<u8>),
+    Error {
+        head: Head,
+        body: Vec<u8>,
+    },
+    Done,
+}
+
+/// What an attempt's response came to.
+pub type Outcome = Result<StepOutput, Failure>;
+
+/// One attempt's response as read so far.
+#[derive(Debug, Default)]
+pub struct Response {
+    body: Body,
+    /// The stream's decoder, kept once the stream is done so its text
+    /// stays readable.
+    decoder: Option<Stream>,
+}
+
+impl Response {
+    /// Reads one event of the attempt. What it shows clients goes to
+    /// `out`; the outcome is returned once the response is complete or
+    /// failed, and later events are ignored.
+    pub fn on_event(&mut self, event: AttemptEvent, out: &mut Vec<Emit>) -> Option<Outcome> {
+        let outcome = match event {
+            AttemptEvent::Head(head) => {
+                self.body = match head.status {
+                    200 if is_event_stream(head.content_type.as_deref()) => Body::Stream {
+                        sse: SseReader::default(),
+                        decoder: Stream::default(),
+                    },
+                    200 => Body::Json(Vec::new()),
+                    _ => Body::Error {
+                        head,
+                        body: Vec::new(),
+                    },
+                };
+                None
+            }
+            AttemptEvent::Chunk(bytes) => self.chunk(&bytes, out),
+            AttemptEvent::End => Some(self.end()),
+            AttemptEvent::Failed(message) => Some(Err(Failure::network(message))),
+        };
+        if outcome.is_some()
+            && let Body::Stream { decoder, .. } = std::mem::replace(&mut self.body, Body::Done)
+        {
+            self.decoder = Some(decoder);
+        }
+        outcome
+    }
+
+    fn chunk(&mut self, bytes: &[u8], out: &mut Vec<Emit>) -> Option<Outcome> {
+        match &mut self.body {
+            Body::Stream { sse, decoder } => {
+                let events = match sse.feed(bytes) {
+                    Ok(events) => events,
+                    Err(e) => {
+                        return Some(Err(Failure::network(e.to_string())));
+                    }
+                };
+                for data in events {
+                    if let Err(failure) = decoder.event(&data, out) {
+                        return Some(Err(failure));
+                    }
+                    if decoder.is_done() {
+                        return Some(Ok(decoder.finish()));
+                    }
+                }
+                None
+            }
+            Body::Json(body) => {
+                body.extend_from_slice(bytes);
+                (body.len() > MAX_EVENT_BYTES).then(|| {
+                    Err(Failure::network(
+                        "the provider sent a response body that is too large",
+                    ))
+                })
+            }
+            Body::Error { body, .. } => {
+                body.extend_from_slice(bytes);
+                None
+            }
+            Body::Waiting | Body::Done => None,
+        }
+    }
+
+    fn end(&mut self) -> Outcome {
+        match std::mem::take(&mut self.body) {
+            Body::Stream { .. } | Body::Waiting | Body::Done => Err(Failure::network(
+                "the stream ended before the message was complete",
+            )),
+            Body::Json(body) => {
+                let json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                if json.get("error").is_some_and(|e| !e.is_null()) {
+                    return Err(Failure::from_error_body(&json));
+                }
+                let mut failure = Failure::http(200, &body, None, SystemTime::now());
+                "the provider answered without an event stream".clone_into(&mut failure.message);
+                Err(failure)
+            }
+            Body::Error { head, body } => Err(Failure::http(
+                head.status,
+                &body,
+                head.retry_after.as_deref(),
+                SystemTime::now(),
+            )),
+        }
+    }
+
+    /// The step's streamed text so far.
+    pub fn text(&self) -> String {
+        self.stream().map(Stream::text).unwrap_or_default()
+    }
+
+    /// The step's streamed reasoning so far.
+    pub fn reasoning(&self) -> String {
+        self.stream().map(Stream::reasoning).unwrap_or_default()
+    }
+
+    fn stream(&self) -> Option<&Stream> {
+        match &self.body {
+            Body::Stream { decoder, .. } => Some(decoder),
+            _ => self.decoder.as_ref(),
+        }
+    }
+}
+
+fn is_event_stream(content_type: Option<&str>) -> bool {
+    content_type
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+}

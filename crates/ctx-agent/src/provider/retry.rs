@@ -1,0 +1,606 @@
+//! Provider failures: the class of each one, and how long a step waits
+//! before it is sent again.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
+
+use crate::protocol::{RetryReason, Thinking};
+
+/// Provider messages are kept up to this many bytes.
+const MESSAGE_BYTES: usize = 2048;
+/// The longest wait between two attempts, `retry-after` aside.
+const MAX_BACKOFF: Duration = Duration::from_mins(1);
+
+/// Why an attempt failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub kind: FailureKind,
+    pub message: String,
+    pub status: Option<u16>,
+    pub retry_after: Option<RetryAfter>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FailureKind {
+    /// The step is sent again after a delay.
+    Retryable(RetryReason),
+    /// The request does not fit the model's context.
+    Overflow,
+    /// The model takes another thinking mode; the step is sent again once
+    /// with this one.
+    Thinking(Thinking),
+    /// Spend or quota limits.
+    Billing,
+    Auth,
+    /// Any other error: the turn fails with the provider's message.
+    Other,
+}
+
+/// The time a `retry-after` header points to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryAfter {
+    pub delay: Duration,
+    pub at: SystemTime,
+}
+
+impl Failure {
+    /// Connecting, TLS, sending or reading failed, or the stream broke.
+    pub fn network(message: impl Into<String>) -> Self {
+        Self {
+            kind: FailureKind::Retryable(RetryReason::Network),
+            message: message.into(),
+            status: None,
+            retry_after: None,
+        }
+    }
+
+    /// The provider sent nothing for `idle`.
+    pub fn idle(idle: Duration) -> Self {
+        Self {
+            kind: FailureKind::Retryable(RetryReason::IdleTimeout),
+            message: format!("the provider sent nothing for {} s", idle.as_secs()),
+            status: None,
+            retry_after: None,
+        }
+    }
+
+    /// An error response: `status`, its body and its `retry-after`.
+    pub fn http(status: u16, body: &[u8], retry_after: Option<&str>, now: SystemTime) -> Self {
+        let json: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let message = match error_message(&json) {
+            Some(message) => message.to_owned(),
+            None => String::from_utf8_lossy(body).trim().to_owned(),
+        };
+        let message = if message.is_empty() {
+            format!("the provider answered {status}")
+        } else {
+            cut(&message, MESSAGE_BYTES).to_owned()
+        };
+        let retry_after = retry_after.and_then(|value| parse_retry_after(value, now));
+        Self {
+            kind: classify(status, &json, &message, retry_after.is_some()),
+            message,
+            status: Some(status),
+            retry_after,
+        }
+    }
+
+    /// An Anthropic error body, sent as a stream event or as a response,
+    /// classified as a response of the status its `error.type` stands for.
+    pub fn from_error_body(body: &Value) -> Self {
+        let kind = body
+            .pointer("/error/type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let body = serde_json::to_vec(body).unwrap_or_default();
+        let mut failure = Self::http(error_status(kind), &body, None, SystemTime::now());
+        failure.status = None;
+        failure
+    }
+
+    /// A 429: a failing turn reports `rate_limited`.
+    pub fn is_rate_limit(&self) -> bool {
+        self.status == Some(429)
+            || matches!(self.kind, FailureKind::Retryable(RetryReason::RateLimited))
+    }
+}
+
+/// The status an Anthropic error type is answered with.
+pub(crate) fn error_status(kind: &str) -> u16 {
+    match kind {
+        "invalid_request_error" => 400,
+        "authentication_error" => 401,
+        "billing_error" => 402,
+        "permission_error" => 403,
+        "not_found_error" => 404,
+        "conflict_error" => 409,
+        "request_too_large" => 413,
+        "rate_limit_error" => 429,
+        "timeout_error" => 504,
+        "overloaded_error" => 529,
+        _ => 500,
+    }
+}
+
+fn error_message(json: &Value) -> Option<&str> {
+    text(json, "/error/message")
+        .or_else(|| text(json, "/message"))
+        .or_else(|| text(json, "/error"))
+}
+
+fn text<'a>(json: &'a Value, pointer: &str) -> Option<&'a str> {
+    json.pointer(pointer).and_then(Value::as_str)
+}
+
+/// The class of an error response.
+fn classify(status: u16, json: &Value, message: &str, has_retry_after: bool) -> FailureKind {
+    let error_type = text(json, "/error/type");
+    let code = text(json, "/error/code");
+    let router_type =
+        text(json, "/error/metadata/error_type").or_else(|| text(json, "/error_type"));
+    if is_overflow(status, message, error_type, code, router_type) {
+        return FailureKind::Overflow;
+    }
+    if status == 400 && message.starts_with("\"thinking.type.enabled\" is not supported") {
+        return FailureKind::Thinking(Thinking::Adaptive);
+    }
+    if status == 400 && message.contains("adaptive thinking is not supported on this model") {
+        return FailureKind::Thinking(Thinking::Budget);
+    }
+    if let Some(reason) = router_retry(router_type) {
+        return FailureKind::Retryable(reason);
+    }
+    let in_flight = text(json, "/error/metadata/limit_source")
+        .or_else(|| text(json, "/limit_source"))
+        == Some("openrouter_in_flight_budget");
+    if status == 402 && in_flight && has_retry_after {
+        return FailureKind::Retryable(RetryReason::RateLimited);
+    }
+    let billing_code = matches!(
+        code,
+        Some(
+            "credit_balance_exhausted"
+                | "organization_spend_limit_exceeded"
+                | "project_spend_limit_exceeded"
+                | "organization_usage_limit_exceeded"
+        )
+    ) || error_type == Some("insufficient_quota")
+        || text(json, "/error/details/error_code") == Some("enforced_spend_limit_reached");
+    let usage_limit = status == 400
+        && message.contains("You have reached your specified")
+        && message.contains("API usage limits");
+    if (status == 429 && billing_code) || usage_limit || status == 402 {
+        return FailureKind::Billing;
+    }
+    match status {
+        401 | 403 => FailureKind::Auth,
+        429 => FailureKind::Retryable(RetryReason::RateLimited),
+        529 => FailureKind::Retryable(RetryReason::Overloaded),
+        408 | 409 | 500 | 502 | 503 | 504 => FailureKind::Retryable(match error_type {
+            Some("overloaded_error") => RetryReason::Overloaded,
+            _ => RetryReason::Server,
+        }),
+        _ => FailureKind::Other,
+    }
+}
+
+/// Error types of `openrouter.ai` that are sent again whatever the status.
+fn router_retry(router_type: Option<&str>) -> Option<RetryReason> {
+    match router_type? {
+        "rate_limit_exceeded" => Some(RetryReason::RateLimited),
+        "provider_overloaded" => Some(RetryReason::Overloaded),
+        "server" => Some(RetryReason::Server),
+        _ => None,
+    }
+}
+
+fn is_overflow(
+    status: u16,
+    message: &str,
+    error_type: Option<&str>,
+    code: Option<&str>,
+    router_type: Option<&str>,
+) -> bool {
+    if router_type == Some("context_length_exceeded") {
+        return true;
+    }
+    if status == 413 && error_type == Some("request_too_large") {
+        return true;
+    }
+    if status != 400 && status != 413 {
+        return false;
+    }
+    if code == Some("context_length_exceeded") || error_type == Some("exceed_context_size_error") {
+        return true;
+    }
+    let message = message.to_ascii_lowercase();
+    [
+        "prompt is too long",
+        "context length",
+        "context window",
+        "exceeds the context",
+        "exceeds the available context",
+        "too many tokens",
+    ]
+    .iter()
+    .any(|signal| message.contains(signal))
+}
+
+/// `value` cut to at most `max` bytes at a character boundary.
+pub(crate) fn cut(value: &str, max: usize) -> &str {
+    if value.len() <= max {
+        return value;
+    }
+    let mut end = max;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+/// A delay in seconds, or an HTTP date.
+fn parse_retry_after(value: &str, now: SystemTime) -> Option<RetryAfter> {
+    let value = value.trim();
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        let delay = Duration::from_secs(value.parse().ok()?);
+        return Some(RetryAfter {
+            delay,
+            at: now.checked_add(delay)?,
+        });
+    }
+    let at = parse_http_date(value)?;
+    Some(RetryAfter {
+        delay: at.duration_since(now).unwrap_or_default(),
+        at,
+    })
+}
+
+/// An IMF-fixdate, such as `Sun, 06 Nov 1994 08:49:37 GMT`.
+fn parse_http_date(value: &str) -> Option<SystemTime> {
+    let rest = value.split_once(", ")?.1;
+    let mut fields = rest.split(' ');
+    let day: u64 = fields.next()?.parse().ok()?;
+    let month = match fields.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: u64 = fields.next()?.parse().ok()?;
+    let mut clock = fields.next()?.split(':');
+    let hour: u64 = clock.next()?.parse().ok()?;
+    let minute: u64 = clock.next()?.parse().ok()?;
+    let second: u64 = clock.next()?.parse().ok()?;
+    if fields.next()? != "GMT" || fields.next().is_some() || !(1970..=9999).contains(&year) {
+        return None;
+    }
+    if !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let secs = days * 86_400 + hour * 3600 + minute * 60 + second;
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs))
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date in or after 1970.
+fn days_from_civil(year: u64, month: u64, day: u64) -> u64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year / 400;
+    let yoe = year % 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The wait before retry `n`, the first retry being 0: at least
+/// `retry_after`, else a uniform draw from zero to `2^n` seconds, at most
+/// 60 s. `draw(max)` returns a number from 0 to `max` milliseconds.
+pub fn retry_delay(
+    n: u32,
+    retry_after: Option<Duration>,
+    draw: impl FnOnce(u64) -> u64,
+) -> Duration {
+    let backoff = Duration::from_secs(1u64.checked_shl(n).unwrap_or(u64::MAX)).min(MAX_BACKOFF);
+    let max = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX);
+    let jitter = Duration::from_millis(draw(max).min(max));
+    retry_after.map_or(jitter, |after| after.max(jitter))
+}
+
+/// A uniform draw from 0 to `max`.
+pub fn random_draw(max: u64) -> u64 {
+    let mut bytes = [0u8; 8];
+    if getrandom::fill(&mut bytes).is_err() {
+        return max;
+    }
+    u64::from_le_bytes(bytes) % max.saturating_add(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn http(status: u16, body: &Value) -> Failure {
+        Failure::http(status, body.to_string().as_bytes(), None, SystemTime::now())
+    }
+
+    fn anthropic(kind: &str, message: &str) -> Value {
+        json!({"type": "error", "error": {"type": kind, "message": message}})
+    }
+
+    #[test]
+    fn retryable_statuses_carry_their_reason() {
+        for (status, reason) in [
+            (408, RetryReason::Server),
+            (409, RetryReason::Server),
+            (429, RetryReason::RateLimited),
+            (500, RetryReason::Server),
+            (502, RetryReason::Server),
+            (503, RetryReason::Server),
+            (504, RetryReason::Server),
+            (529, RetryReason::Overloaded),
+        ] {
+            let failure = http(status, &anthropic("x", "busy"));
+            assert_eq!(failure.kind, FailureKind::Retryable(reason), "{status}");
+            assert_eq!(failure.message, "busy");
+            assert_eq!(failure.status, Some(status));
+        }
+    }
+
+    #[test]
+    fn stream_errors_take_the_status_of_their_type() {
+        let overloaded = Failure::from_error_body(&anthropic("overloaded_error", "Overloaded"));
+        assert_eq!(
+            overloaded.kind,
+            FailureKind::Retryable(RetryReason::Overloaded)
+        );
+        assert_eq!(overloaded.message, "Overloaded");
+        assert_eq!(overloaded.status, None);
+        let api = Failure::from_error_body(&anthropic("api_error", "Internal"));
+        assert_eq!(api.kind, FailureKind::Retryable(RetryReason::Server));
+        let unknown = Failure::from_error_body(&anthropic("new_error", "?"));
+        assert_eq!(unknown.kind, FailureKind::Retryable(RetryReason::Server));
+        let rate = Failure::from_error_body(&anthropic("rate_limit_error", "slow down"));
+        assert_eq!(rate.kind, FailureKind::Retryable(RetryReason::RateLimited));
+        assert!(rate.is_rate_limit());
+        for (kind, expected) in [
+            ("invalid_request_error", FailureKind::Other),
+            ("authentication_error", FailureKind::Auth),
+            ("billing_error", FailureKind::Billing),
+            ("permission_error", FailureKind::Auth),
+            ("not_found_error", FailureKind::Other),
+            ("timeout_error", FailureKind::Retryable(RetryReason::Server)),
+            (
+                "conflict_error",
+                FailureKind::Retryable(RetryReason::Server),
+            ),
+        ] {
+            let failure = Failure::from_error_body(&anthropic(kind, "m"));
+            assert_eq!(failure.kind, expected, "{kind}");
+        }
+        assert_eq!(
+            Failure::from_error_body(&anthropic("request_too_large", "big")).kind,
+            FailureKind::Overflow
+        );
+    }
+
+    #[test]
+    fn context_overflow_is_read_from_every_signal() {
+        let overflows = [
+            (
+                400,
+                anthropic(
+                    "invalid_request_error",
+                    "prompt is too long: 210000 tokens > 200000 maximum",
+                ),
+            ),
+            (
+                413,
+                anthropic("request_too_large", "Request exceeds the maximum size"),
+            ),
+            (
+                400,
+                json!({"error": {"code": "context_length_exceeded", "message": "x"}}),
+            ),
+            (
+                400,
+                json!({"error": {"message": "This model's maximum context length is 8192 tokens"}}),
+            ),
+            (
+                400,
+                json!({"error": {"type": "exceed_context_size_error", "message": "x"}}),
+            ),
+            (
+                400,
+                json!({"error": {"message": "x", "metadata": {"error_type": "context_length_exceeded"}}}),
+            ),
+            (
+                400,
+                json!({"error": {"message": "input exceeds the available context size"}}),
+            ),
+            (413, json!({"error": {"message": "Too many tokens"}})),
+        ];
+        for (status, body) in overflows {
+            assert_eq!(http(status, &body).kind, FailureKind::Overflow, "{body}");
+        }
+        assert_eq!(
+            http(500, &anthropic("api_error", "prompt is too long")).kind,
+            FailureKind::Retryable(RetryReason::Server)
+        );
+    }
+
+    #[test]
+    fn thinking_mode_errors_name_the_mode_to_use() {
+        let enabled = anthropic(
+            "invalid_request_error",
+            "\"thinking.type.enabled\" is not supported for this model. Use \"thinking.type.adaptive\"",
+        );
+        assert_eq!(
+            http(400, &enabled).kind,
+            FailureKind::Thinking(Thinking::Adaptive)
+        );
+        let adaptive = anthropic(
+            "invalid_request_error",
+            "adaptive thinking is not supported on this model",
+        );
+        assert_eq!(
+            http(400, &adaptive).kind,
+            FailureKind::Thinking(Thinking::Budget)
+        );
+    }
+
+    #[test]
+    fn billing_auth_and_other_errors_end_the_turn() {
+        let spend = json!({"type": "error", "error": {"type": "rate_limit_error", "message": "x",
+                          "details": {"error_code": "enforced_spend_limit_reached"}}});
+        assert_eq!(http(429, &spend).kind, FailureKind::Billing);
+        let quota = json!({"error": {"type": "insufficient_quota", "code": null, "message": "q"}});
+        assert_eq!(http(429, &quota).kind, FailureKind::Billing);
+        for code in [
+            "credit_balance_exhausted",
+            "organization_spend_limit_exceeded",
+            "project_spend_limit_exceeded",
+            "organization_usage_limit_exceeded",
+        ] {
+            let body = json!({"error": {"type": "requests", "code": code, "message": "x"}});
+            assert_eq!(http(429, &body).kind, FailureKind::Billing, "{code}");
+        }
+        let limits = anthropic(
+            "invalid_request_error",
+            "You have reached your specified workspace API usage limits.",
+        );
+        assert_eq!(http(400, &limits).kind, FailureKind::Billing);
+        assert_eq!(http(402, &json!({})).kind, FailureKind::Billing);
+        assert_eq!(http(401, &json!({})).kind, FailureKind::Auth);
+        assert_eq!(http(403, &json!({})).kind, FailureKind::Auth);
+        let other = http(404, &anthropic("not_found_error", "model: nope"));
+        assert_eq!(other.kind, FailureKind::Other);
+        assert_eq!(other.message, "model: nope");
+        assert_eq!(http(301, &json!({})).kind, FailureKind::Other);
+    }
+
+    #[test]
+    fn openrouter_types_and_the_in_flight_budget_are_retried() {
+        for (kind, reason) in [
+            ("rate_limit_exceeded", RetryReason::RateLimited),
+            ("provider_overloaded", RetryReason::Overloaded),
+            ("server", RetryReason::Server),
+        ] {
+            let body = json!({"error": {"message": "x", "metadata": {"error_type": kind}}});
+            assert_eq!(
+                http(400, &body).kind,
+                FailureKind::Retryable(reason),
+                "{kind}"
+            );
+        }
+        let budget = json!({"error": {"message": "x",
+                           "metadata": {"limit_source": "openrouter_in_flight_budget"}}});
+        let failure = Failure::http(
+            402,
+            budget.to_string().as_bytes(),
+            Some("3"),
+            SystemTime::now(),
+        );
+        assert_eq!(
+            failure.kind,
+            FailureKind::Retryable(RetryReason::RateLimited)
+        );
+        assert_eq!(http(402, &budget).kind, FailureKind::Billing);
+    }
+
+    #[test]
+    fn messages_are_cut_and_bodies_without_json_kept() {
+        let long = "é".repeat(2000);
+        let failure = http(400, &anthropic("invalid_request_error", &long));
+        assert_eq!(failure.message.len(), 2048);
+        let plain = Failure::http(400, b"  bad gateway text ", None, SystemTime::now());
+        assert_eq!(plain.message, "bad gateway text");
+        let empty = Failure::http(503, b"", None, SystemTime::now());
+        assert_eq!(empty.message, "the provider answered 503");
+        let odd = format!("a{long}");
+        let failure = http(400, &anthropic("invalid_request_error", &odd));
+        assert_eq!(failure.message.len(), 2047);
+    }
+
+    #[test]
+    fn the_message_falls_back_to_the_first_text_field_then_the_body() {
+        for (body, message) in [
+            (
+                json!({"error": {"message": "inner"}, "message": "outer"}),
+                "inner",
+            ),
+            (
+                json!({"error": {"message": 7}, "message": "outer"}),
+                "outer",
+            ),
+            (json!({"error": "flat", "message": {"text": "x"}}), "flat"),
+            (json!({"error": {"code": 7}}), r#"{"error":{"code":7}}"#),
+        ] {
+            assert_eq!(http(502, &body).message, message, "{body}");
+        }
+    }
+
+    #[test]
+    fn retry_after_takes_seconds_or_an_http_date() {
+        let now = UNIX_EPOCH + Duration::from_secs(784_111_000);
+        let seconds = parse_retry_after("30", now).expect("seconds");
+        assert_eq!(seconds.delay, Duration::from_secs(30));
+        assert_eq!(seconds.at, now + Duration::from_secs(30));
+        let date = parse_retry_after("Sun, 06 Nov 1994 08:49:37 GMT", now).expect("a date");
+        assert_eq!(date.at, UNIX_EPOCH + Duration::from_secs(784_111_777));
+        assert_eq!(date.delay, Duration::from_secs(777));
+        let past = parse_retry_after("Thu, 01 Jan 1970 00:00:00 GMT", now).expect("a date");
+        assert_eq!(past.delay, Duration::ZERO);
+        for bad in [
+            "",
+            "soon",
+            "-1",
+            "1.5",
+            "Sun, 06 Nov 1994 08:49:37 UTC",
+            "Sun, 32 Nov 1994 08:49:37 GMT",
+            "Sun, 06 Nov 99999999999999999 08:49:37 GMT",
+        ] {
+            assert_eq!(parse_retry_after(bad, now), None, "{bad}");
+        }
+        let failure = Failure::http(429, b"{}", Some("12"), now);
+        assert_eq!(
+            failure.retry_after.map(|r| r.delay),
+            Some(Duration::from_secs(12))
+        );
+    }
+
+    #[test]
+    fn retry_delays_grow_to_a_minute_and_honor_retry_after() {
+        let top = |n| retry_delay(n, None, |max| max);
+        assert_eq!(top(0), Duration::from_secs(1));
+        assert_eq!(top(1), Duration::from_secs(2));
+        assert_eq!(top(5), Duration::from_secs(32));
+        assert_eq!(top(6), Duration::from_mins(1));
+        assert_eq!(top(80), Duration::from_mins(1));
+        assert_eq!(retry_delay(3, None, |_| 0), Duration::ZERO);
+        assert_eq!(
+            retry_delay(0, Some(Duration::from_secs(5)), |max| max),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            retry_delay(4, Some(Duration::from_secs(5)), |max| max),
+            Duration::from_secs(16)
+        );
+        for _ in 0..100 {
+            assert!(random_draw(1000) <= 1000);
+        }
+        assert_eq!(random_draw(0), 0);
+    }
+}

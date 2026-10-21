@@ -2,15 +2,16 @@
 //! `internal.state` report and the attach snapshot.
 
 use crate::internal::State;
-use crate::protocol::Snapshot;
+use crate::protocol::{ContextUsage, Inflight, Snapshot};
 use crate::store::Summary;
 
 fn count(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
-/// The full report of the session as its transcript stands.
-pub(super) fn state(summary: &Summary, grants: u64) -> State {
+/// The full report of the session as its transcript stands, with the
+/// context usage after the last step.
+pub(super) fn state(summary: &Summary, grants: u64, context: Option<ContextUsage>) -> State {
     State {
         state: summary.state(),
         reason: summary.reason(),
@@ -23,14 +24,14 @@ pub(super) fn state(summary: &Summary, grants: u64) -> State {
         provider: summary.provider().name().to_owned(),
         totals: summary.totals(),
         last_item: summary.last_item(),
-        context: None,
+        context,
         grants,
     }
 }
 
-/// The attach snapshot; the supervisor sets `seq` when it subscribes the
-/// connection.
-pub(super) fn snapshot(summary: &Summary) -> Snapshot {
+/// The attach snapshot with the step in progress; the supervisor sets
+/// `seq` and `context` when it subscribes the connection.
+pub(super) fn snapshot(summary: &Summary, inflight: Option<Inflight>) -> Snapshot {
     Snapshot {
         session: summary.session().to_owned(),
         seq: 0,
@@ -46,6 +47,6 @@ pub(super) fn snapshot(summary: &Summary) -> Snapshot {
         usage: summary.totals().usage,
         context: None,
         pending: Vec::new(),
-        inflight: None,
+        inflight,
     }
 }

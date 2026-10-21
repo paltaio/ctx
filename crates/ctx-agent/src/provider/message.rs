@@ -147,8 +147,11 @@ impl StepOutput {
 pub enum StepStop {
     End,
     ToolUse,
-    /// The output limit was reached.
-    Length,
+    /// The output limit was reached. `cut_call`: it cut a tool call,
+    /// which the output's parts leave out.
+    Length {
+        cut_call: bool,
+    },
     /// The provider refused; `message` names the category.
     Refusal {
         message: String,
@@ -166,7 +169,7 @@ impl StepStop {
         match self {
             Self::End => Some(Stop::End),
             Self::ToolUse => Some(Stop::ToolUse),
-            Self::Length => Some(Stop::Length),
+            Self::Length { .. } => Some(Stop::Length),
             Self::Refusal { .. } | Self::Error { .. } => None,
         }
     }

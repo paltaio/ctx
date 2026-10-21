@@ -7,51 +7,54 @@
 //! answer to its `internal.slot`), counts every grant it receives and
 //! reports the count in every `internal.state`.
 
+mod conversation;
 mod link;
 mod report;
 mod resume;
+mod step;
 mod turn;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::time::Duration;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::Limits;
-use crate::history::{self, Attachments};
 use crate::input;
 use crate::internal::{
-    self, Init, Payload, ResolvedProvider, Shutdown, ShutdownReason, Slot, SlotCause, ToolPgid,
+    self, Init, InitConfig, Payload, ResolvedProvider, Shutdown, ShutdownReason, Slot, SlotCause,
+    ToolPgid,
 };
 use crate::log;
 use crate::protocol::{
-    self, AgentModel, Effort, ErrorCode, ErrorReason, Event, EventFrame, Frame, ItemAdded, Origin,
-    ProviderSpec, Reason, ReqFrame, ResFrame, SessionSend, SessionSendOk, SessionState,
-    SessionStateChanged, SessionTarget, SessionUpdate, TurnCause, TurnFinished, TurnInterrupted,
-    TurnStarted, Usage, WireError,
+    self, AgentModel, ContextUsage, Effort, ErrorCode, ErrorReason, Event, EventFrame, Frame,
+    Origin, ProviderSpec, Reason, ReqFrame, ResFrame, SessionSend, SessionSendOk, SessionState,
+    SessionStateChanged, SessionTarget, SessionUpdate, Stop, Thinking, TurnCause, TurnFinished,
+    TurnInterrupted, TurnStarted, Usage, WireError,
 };
-use crate::provider::check_binding;
+use crate::provider::http::AttemptEvent;
+use crate::provider::{Accounting, check_binding};
 use crate::store::{
     ConfigRecord, InlineRef, InputPart, Item, Meta, NewProvider, ProviderRef, Queued, QueuedInput,
     StateDir, StateRecord, StoreError, Totals, UserRecord, WorkerSession,
 };
 use crate::tools::group::Groups;
+use conversation::Conversation;
 use link::{Msg, Output};
 use resume::OpenTurn;
+use step::{Resolved, Step};
 use turn::{Binding, End};
 
 /// Stack size of the stdin thread, which starts before `internal.init`
 /// says the configured size.
 const STACK_BYTES: usize = 256 << 10;
-/// How often a running turn checks its tool group.
-const POLL: Duration = Duration::from_millis(20);
 /// Between SIGTERM and SIGKILL when a tool group is stopped.
 const GROUP_GRACE: Duration = Duration::from_secs(2);
 
@@ -59,7 +62,12 @@ const GROUP_GRACE: Duration = Duration::from_secs(2);
 pub fn run(state_dir: PathBuf, sid: String) -> ExitCode {
     let cancel = Arc::new(AtomicU32::new(0));
     let (tx, rx) = mpsc::channel();
-    if let Err(e) = link::spawn(std::io::stdin(), tx, Arc::clone(&cancel), STACK_BYTES) {
+    if let Err(e) = link::spawn(
+        std::io::stdin(),
+        tx.clone(),
+        Arc::clone(&cancel),
+        STACK_BYTES,
+    ) {
         log::error(format_args!(
             "session {sid}: cannot start the stdin reader: {e}"
         ));
@@ -100,7 +108,19 @@ pub fn run(state_dir: PathBuf, sid: String) -> ExitCode {
         None
     };
     let resume_error = init.resume_provider_error.take();
-    let mut worker = Worker::new(sid, session, out, rx, cancel, init);
+    let conversation = Conversation::from_records(&loaded.records);
+    let mut worker = Worker::new(
+        sid,
+        session,
+        Pipes {
+            out,
+            tx,
+            rx,
+            cancel,
+        },
+        init,
+        conversation,
+    );
     match worker.start(id, open, resume_error) {
         Flow::Exit(code) => code,
         Flow::Continue => worker.serve(),
@@ -116,7 +136,9 @@ fn wait_for_init(rx: &Receiver<Msg>) -> Result<Option<(String, Init)>, String> {
                 .map(|init| Some((req.id, init)))
                 .map_err(|e| format!("cannot read internal.init: {e}"))
         }
-        Ok(Msg::Frame(_)) => Err("the first frame is not internal.init".to_owned()),
+        Ok(Msg::Frame(_) | Msg::Provider { .. }) => {
+            Err("the first frame is not internal.init".to_owned())
+        }
         Ok(Msg::Eof) | Err(_) => Ok(None),
     }
 }
@@ -151,23 +173,43 @@ enum Flow {
     Exit(ExitCode),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct Turn {
     number: u64,
-    /// The tool group the turn waits on.
-    group: Option<u32>,
-    /// The usage of the turn's stored steps.
+    /// The usage of the turn's steps.
     usage: Usage,
+    /// The number of the turn's next step.
+    next_step: u64,
+    /// When the turn times out.
+    deadline: Instant,
+    /// The stop of the last assistant item the turn stored.
+    stop: Option<Stop>,
+    /// The provider the turn runs with, once resolved.
+    binding: Option<Resolved>,
+    step: Option<Step>,
 }
 
 impl Turn {
-    fn new(number: u64) -> Self {
+    /// Turn `number`, whose clock runs `limit_s` seconds from now.
+    fn new(number: u64, limit_s: u32) -> Self {
         Self {
             number,
-            group: None,
             usage: Usage::default(),
+            next_step: 1,
+            deadline: Instant::now() + Duration::from_secs(limit_s.into()),
+            stop: None,
+            binding: None,
+            step: None,
         }
     }
+}
+
+/// The worker's queue and output.
+struct Pipes {
+    out: Output,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    cancel: Arc<AtomicU32>,
 }
 
 /// How [`Worker::finish_turn`] records a turn's end.
@@ -192,11 +234,26 @@ struct Worker {
     sid: String,
     session: WorkerSession,
     out: Output,
+    /// Handed to attempt threads, which feed the queue.
+    tx: Sender<Msg>,
     rx: Receiver<Msg>,
     /// Interrupts, ends and shutdowns read from stdin and not yet taken
     /// off the queue, plus 1 once stdin ended.
     cancel: Arc<AtomicU32>,
     limits: Limits,
+    config: InitConfig,
+    conversation: Conversation,
+    /// Attempts started; each attempt's events carry its number.
+    attempts: u64,
+    /// Provider events that arrived while a cancel waited in the queue.
+    deferred: VecDeque<(u64, AttemptEvent)>,
+    /// Thinking modes providers asked for, by model.
+    thinking: BTreeMap<String, Thinking>,
+    accounting: Accounting,
+    /// The context usage after the last step.
+    context: Option<ContextUsage>,
+    /// Models the session's effort was reported as having no effect on.
+    effort_warned: BTreeSet<String>,
     /// Why the profile binding of `internal.init` did not resolve.
     provider_error: Option<String>,
     /// Resolved profiles by name, from `internal.init` and forwarded sends.
@@ -212,17 +269,15 @@ struct Worker {
     requests: u64,
     turn: Option<Turn>,
     groups: Groups,
-    hold: Option<String>,
 }
 
 impl Worker {
     fn new(
         sid: String,
         session: WorkerSession,
-        out: Output,
-        rx: Receiver<Msg>,
-        cancel: Arc<AtomicU32>,
+        pipes: Pipes,
         init: Init,
+        conversation: Conversation,
     ) -> Self {
         let profiles = init
             .provider
@@ -233,10 +288,19 @@ impl Worker {
         Self {
             sid,
             session,
-            out,
-            rx,
-            cancel,
+            out: pipes.out,
+            tx: pipes.tx,
+            rx: pipes.rx,
+            cancel: pipes.cancel,
             limits: init.limits,
+            config: init.config,
+            conversation,
+            attempts: 0,
+            deferred: VecDeque::new(),
+            thinking: BTreeMap::new(),
+            accounting: Accounting::default(),
+            context: None,
+            effort_warned: BTreeSet::new(),
             provider_error: init.provider_error,
             profiles,
             grants: 0,
@@ -245,7 +309,6 @@ impl Worker {
             requests: 0,
             turn: None,
             groups: Groups::default(),
-            hold: turn::test_hold(),
         }
     }
 
@@ -277,26 +340,32 @@ impl Worker {
         }
     }
 
+    /// The main loop: the only thread that runs the turn, writes the
+    /// transcript and writes stdout. It waits on its queue no longer than
+    /// the nearest deadline.
     fn serve(mut self) -> ExitCode {
         loop {
-            let msg = if self.turn.is_some() {
-                match self.rx.recv_timeout(POLL) {
+            if let Flow::Exit(code) = self.advance() {
+                return code;
+            }
+            let msg = match self.next_deadline() {
+                Some(at) => match self
+                    .rx
+                    .recv_timeout(at.saturating_duration_since(Instant::now()))
+                {
                     Ok(msg) => Some(msg),
                     Err(RecvTimeoutError::Timeout) => None,
                     Err(RecvTimeoutError::Disconnected) => Some(Msg::Eof),
-                }
-            } else {
-                Some(self.rx.recv().unwrap_or(Msg::Eof))
+                },
+                None => Some(self.rx.recv().unwrap_or(Msg::Eof)),
             };
             let flow = match msg {
                 Some(Msg::Frame(frame)) => self.on_frame(frame),
+                Some(Msg::Provider { attempt, event }) => self.on_provider(attempt, event),
                 Some(Msg::Eof) => return self.supervisor_gone(),
-                None => Flow::Continue,
+                None => self.on_deadline(),
             };
             if let Flow::Exit(code) = flow {
-                return code;
-            }
-            if let Flow::Exit(code) = self.poll_turn() {
                 return code;
             }
             if self.out.is_broken() {
@@ -629,7 +698,7 @@ impl Worker {
             return Flow::Continue;
         };
         if !self.wrong_session(&id, &target.session) {
-            let snapshot = report::snapshot(self.session.summary());
+            let snapshot = report::snapshot(self.session.summary(), self.inflight());
             self.reply_data(id, &snapshot);
         }
         Flow::Continue
@@ -668,20 +737,23 @@ impl Worker {
         self.finish_turn(
             turn,
             Usage::default(),
+            None,
             &End::Stale,
             &EndRecord::WithoutUsage,
         )
     }
 
-    /// Announces the end of turn `turn`, whose steps used `usage`:
-    /// `turn.interrupted` for an interrupt or an end, then `turn.finished`
-    /// and `session.state`. Unless `record` says to skip it, the end is
-    /// first written as a state record and reported; a record with usage
-    /// adds it to the session's totals.
+    /// Announces the end of turn `turn`, whose steps used `usage` and whose
+    /// last stored assistant item stopped with `stop`: `turn.interrupted`
+    /// for an interrupt or an end, then `turn.finished` and
+    /// `session.state`. Unless `record` says to skip it, the end is first
+    /// written as a state record and reported; a record with usage adds it
+    /// to the session's totals.
     fn finish_turn(
         &mut self,
         turn: u64,
         usage: Usage,
+        stop: Option<Stop>,
         end: &End,
         record: &EndRecord,
     ) -> Result<(), StoreError> {
@@ -714,7 +786,7 @@ impl Worker {
             agent_id: self.sid.clone(),
             turn,
             status,
-            stop: None,
+            stop,
             error: end.error(),
             usage,
         }));
@@ -776,7 +848,7 @@ impl Worker {
             },
             compact: false,
         })?;
-        self.turn = Some(Turn::new(number));
+        self.turn = Some(Turn::new(number, self.limits.turn_max_s));
         self.settle();
         self.send_state();
         self.emit(&Event::SessionState(SessionStateChanged {
@@ -791,8 +863,7 @@ impl Worker {
             TurnCause::Input
         };
         let inputs = users.iter().map(|u| u.id).collect();
-        let unavailable = self.binding_unavailable();
-        self.run_turn(number, cause, inputs, users, unavailable)
+        self.run_turn(number, cause, inputs, users, None)
     }
 
     /// Continues a turn the transcript shows in progress on the binding on
@@ -808,7 +879,8 @@ impl Worker {
     ) -> Result<(), StoreError> {
         self.turn = Some(Turn {
             usage: open.usage,
-            ..Turn::new(open.turn)
+            next_step: open.last_step + 1,
+            ..Turn::new(open.turn, self.limits.turn_max_s)
         });
         if open.waiting {
             self.send_state();
@@ -826,20 +898,20 @@ impl Worker {
         let users = self.append_inputs(open.turn, pending, None)?;
         let mut inputs = open.inputs;
         inputs.extend(users.iter().map(|u| u.id));
-        let unavailable = binding_error.or_else(|| self.binding_unavailable());
-        self.run_turn(open.turn, TurnCause::Resume, inputs, users, unavailable)
+        self.run_turn(open.turn, TurnCause::Resume, inputs, users, binding_error)
     }
 
-    /// Announces turn `number` with its new user items, then runs its
-    /// steps; with `unavailable`, the turn's binding cannot run and the
-    /// turn fails instead.
+    /// Announces turn `number` with its new user items and resolves the
+    /// provider its steps run with; the main loop starts the steps. With
+    /// `binding_error`, or a binding that cannot run, the turn fails
+    /// instead.
     fn run_turn(
         &mut self,
         number: u64,
         cause: TurnCause,
         inputs: Vec<u64>,
         users: Vec<UserRecord>,
-        unavailable: Option<String>,
+        binding_error: Option<String>,
     ) -> Result<(), StoreError> {
         self.emit(&Event::TurnStarted(TurnStarted {
             agent_id: self.sid.clone(),
@@ -848,22 +920,21 @@ impl Worker {
             inputs,
         }));
         for user in users {
-            let (item, _) = history::fit(
-                self.session.dir(),
-                Item::User(user),
-                Attachments::Sizes,
-                self.limits.max_frame_bytes,
-            )
-            .load();
-            self.emit(&Event::ItemAdded(ItemAdded { item }));
+            self.emit_item(Item::User(user));
         }
-        if let Some(message) = unavailable {
-            return self.end_turn(&End::Failed {
-                kind: Reason::ProviderUnavailable,
-                message,
-            });
+        let binding = match binding_error {
+            Some(message) => Err(message),
+            None => self.resolve_binding(),
+        };
+        match binding {
+            Ok(binding) => {
+                if let Some(turn) = &mut self.turn {
+                    turn.binding = Some(binding);
+                }
+                Ok(())
+            }
+            Err(message) => self.end_turn(&End::failed(Reason::ProviderUnavailable, message)),
         }
-        self.hold()
     }
 
     /// Appends `pending` in `q` order, then `direct`, each as a user item
@@ -876,7 +947,7 @@ impl Worker {
     ) -> Result<Vec<UserRecord>, StoreError> {
         let mut items = Vec::new();
         for queued in pending {
-            items.push(self.session.append_item(Item::User(UserRecord {
+            items.push(self.append(Item::User(UserRecord {
                 at: String::new(),
                 id: 0,
                 turn: number,
@@ -886,13 +957,13 @@ impl Worker {
                 child: queued.child,
                 child_turn: queued.child_turn,
             }))?);
-            self.send_state();
         }
         if let Some(parts) = direct {
-            items.push(
-                self.session
-                    .append_input(number, Origin::Client, parts, None)?,
-            );
+            let item = self
+                .session
+                .append_input(number, Origin::Client, parts, None)?;
+            self.conversation.add(item.clone());
+            items.push(item);
             self.send_state();
         }
         Ok(items
@@ -904,21 +975,21 @@ impl Worker {
             .collect())
     }
 
-    /// Why the turn's binding cannot run, if it cannot: a profile that did
-    /// not resolve, an inline binding whose credentials entry is gone, or a
-    /// model that fails the binding checks with the turn's effort.
-    fn binding_unavailable(&self) -> Option<String> {
+    /// The provider the turn runs with, or why it cannot run: a profile
+    /// that did not resolve, an inline binding whose credentials entry is
+    /// gone, a model that fails the binding checks with the turn's effort,
+    /// or a dialect this build has no codec for.
+    fn resolve_binding(&self) -> Result<Resolved, String> {
         let summary = self.session.summary();
         let credentials;
         let provider = match summary.provider() {
             ProviderRef::Profile(name) => match self.profiles.get(name) {
                 Some(resolved) => &resolved.provider,
                 None => {
-                    return Some(
-                        self.provider_error
-                            .clone()
-                            .unwrap_or_else(|| format!("profile {name} did not resolve")),
-                    );
+                    return Err(self
+                        .provider_error
+                        .clone()
+                        .unwrap_or_else(|| format!("profile {name} did not resolve")));
                 }
             },
             ProviderRef::Inline(inline) => {
@@ -931,7 +1002,7 @@ impl Worker {
                 {
                     Some(provider) => provider,
                     None => {
-                        return Some(format!(
+                        return Err(format!(
                             "the session's credentials have no entry {}",
                             inline.cred
                         ));
@@ -940,75 +1011,30 @@ impl Worker {
             }
         };
         check_binding(provider.into(), summary.model(), summary.effort())
-            .err()
-            .map(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if let Some(message) = step::unsupported(provider.dialect) {
+            return Err(message);
+        }
+        Ok(Resolved {
+            name: summary.provider().name().to_owned(),
+            provider: provider.clone(),
+            model: summary.model().to_owned(),
+            effort: summary.effort(),
+        })
     }
 
-    /// Runs the turn's steps. No provider runs them: the turn ends at once,
-    /// or holds in a tool group when the test hook asks for it.
-    fn hold(&mut self) -> Result<(), StoreError> {
-        let Some(seconds) = self.hold.clone() else {
-            return Ok(());
-        };
-        match self.groups.start(&mut turn::hold_command(&seconds)) {
-            Ok(id) => {
-                if let Some(turn) = &mut self.turn {
-                    turn.group = Some(id);
-                }
-                self.emit_internal(&ToolPgid {
-                    pgid: id,
-                    running: true,
-                });
-                Ok(())
-            }
-            Err(e) => self.end_turn(&End::Failed {
-                kind: Reason::Internal,
-                message: format!("cannot start the turn's process: {e}"),
-            }),
-        }
-    }
-
-    /// Ends the running turn once its tool group has exited, unless a
-    /// cancel is on its way.
-    fn poll_turn(&mut self) -> Flow {
-        let Some(turn) = self.turn else {
-            return Flow::Continue;
-        };
-        if self.cancel.load(Ordering::SeqCst) > 0 {
-            return Flow::Continue;
-        }
-        if let Some(id) = turn.group {
-            let exited = self
-                .groups
-                .get_mut(id)
-                .is_none_or(|group| group.leader_exited().unwrap_or(true));
-            if !exited {
-                return Flow::Continue;
-            }
-            if let Some(Err(e)) = self.groups.release(id) {
-                log::warn(format_args!("session {}: tool group {id}: {e}", self.sid));
-            }
-            self.emit_internal(&ToolPgid {
-                pgid: id,
-                running: false,
-            });
-        }
-        match self.end_turn(&End::Completed) {
-            Ok(()) => {
-                self.after_turn();
-                Flow::Continue
-            }
-            Err(e) => self.store_failed(&e, None),
-        }
-    }
-
-    /// Stops the turn's tool groups and records how the turn ended.
+    /// Stops the turn's attempt and tool groups and records how the turn
+    /// ended.
     fn end_turn(&mut self, end: &End) -> Result<(), StoreError> {
-        let Some(turn) = self.turn else {
+        let Some(turn) = &mut self.turn else {
             return Ok(());
         };
+        if let Some(mut step) = turn.step.take() {
+            step.abandon();
+        }
+        let (number, usage, stop) = (turn.number, turn.usage, turn.stop);
         self.stop_groups(true);
-        self.finish_turn(turn.number, turn.usage, end, &EndRecord::WithUsage)?;
+        self.finish_turn(number, usage, stop, end, &EndRecord::WithUsage)?;
         self.turn = None;
         Ok(())
     }
@@ -1037,13 +1063,13 @@ impl Worker {
         self.settle();
         log::error(format_args!("session {}: {err}", self.sid));
         self.stop_groups(true);
-        let mut state = report::state(self.session.summary(), self.grants);
-        if let Some(turn) = self.turn.take() {
-            let end = End::Failed {
-                kind: Reason::Storage,
-                message: err.to_string(),
-            };
-            let _ = self.finish_turn(turn.number, turn.usage, &end, &EndRecord::Skip);
+        let mut state = report::state(self.session.summary(), self.grants, self.context);
+        if let Some(mut turn) = self.turn.take() {
+            if let Some(step) = &mut turn.step {
+                step.abandon();
+            }
+            let end = End::failed(Reason::Storage, err.to_string());
+            let _ = self.finish_turn(turn.number, turn.usage, turn.stop, &end, &EndRecord::Skip);
             state.state = SessionState::Failed;
             state.reason = Some(Reason::Storage);
         }
@@ -1102,7 +1128,7 @@ impl Worker {
     }
 
     fn send_state(&mut self) {
-        let state = report::state(self.session.summary(), self.grants);
+        let state = report::state(self.session.summary(), self.grants, self.context);
         self.emit_internal(&state);
     }
 

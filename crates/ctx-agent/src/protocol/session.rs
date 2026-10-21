@@ -146,6 +146,10 @@ pub struct Inflight {
     pub text: String,
     /// The step's streamed reasoning summary so far, last 64 KiB.
     pub reasoning: String,
+    /// Leading bytes of the step's text left out of `text`.
+    pub text_omitted: u64,
+    /// Leading bytes of the step's reasoning left out of `reasoning`.
+    pub reasoning_omitted: u64,
     pub tools: Vec<InflightTool>,
 }
 
@@ -216,6 +220,8 @@ mod tests {
                 "step": 4,
                 "text": "Reading the config next.",
                 "reasoning": "",
+                "text_omitted": 0,
+                "reasoning_omitted": 0,
                 "tools": [{"call_id": "toolu_01B", "tool": "shell", "args": {"command": "make"}, "output_tail": "cc -O2 ..."}]
               }
             }"#,

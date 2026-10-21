@@ -19,6 +19,8 @@ pub(super) struct OpenTurn {
     pub(super) taken: Vec<u64>,
     /// The sum of its assistant items' usage.
     pub(super) usage: Usage,
+    /// The highest `step` of its assistant items, 0 when it has none.
+    pub(super) last_step: u64,
 }
 
 /// The turn in progress at the end of `records`, when a resume continues
@@ -52,6 +54,7 @@ pub(super) fn open_turn(records: &[Record], pending: &BTreeSet<u64>) -> Option<O
     let mut has_item = false;
     let mut inputs = Vec::new();
     let mut usage = Usage::default();
+    let mut last_step = 0;
     for record in records {
         match record {
             Record::User(r) if r.turn == turn => {
@@ -61,6 +64,7 @@ pub(super) fn open_turn(records: &[Record], pending: &BTreeSet<u64>) -> Option<O
             Record::Assistant(r) if r.turn == turn => {
                 has_item = true;
                 usage.add(&r.usage);
+                last_step = last_step.max(r.step);
             }
             Record::ToolResult(r) if r.turn == turn => has_item = true,
             Record::Compaction(r) if r.turn == turn => has_item = true,
@@ -73,6 +77,7 @@ pub(super) fn open_turn(records: &[Record], pending: &BTreeSet<u64>) -> Option<O
         inputs,
         taken,
         usage,
+        last_step,
     })
 }
 
@@ -257,6 +262,7 @@ mod tests {
         ];
         let open = open_turn(&records, &pending(&[])).expect("continues");
         assert!(open.waiting);
+        assert_eq!(open.last_step, 2);
         assert_eq!(open.usage.input_tokens, 20);
         assert_eq!(open.usage.output_tokens, 12);
         assert_eq!(open.usage.reasoning_tokens, None);

@@ -4,10 +4,9 @@
 use std::fmt;
 use std::io::{self, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rustls::{CertificateError, ClientConfig, ClientConnection};
+use rustls::{CertificateError, ClientConnection};
 
 use super::conn::{Input, Output, Sockets, Upgraded, run, sockets};
 use super::hello::Gate;
@@ -19,15 +18,13 @@ use crate::config::WsUrl;
 use crate::log;
 use crate::protocol::{Frame, Mode};
 
-/// What every dial of one link sends, and its TLS configuration once
-/// built.
+/// What every dial of one link sends.
 pub struct Dialer {
     url: WsUrl,
     /// Sent after `Host` and the WebSocket fields of the upgrade request.
     headers: Vec<(String, String)>,
     /// `agent.hello`, the first frame on every connection.
     hello: Frame,
-    tls: Option<Arc<ClientConfig>>,
 }
 
 impl Dialer {
@@ -36,22 +33,11 @@ impl Dialer {
             url,
             headers,
             hello,
-            tls: None,
         }
     }
 
     pub fn url(&self) -> &WsUrl {
         &self.url
-    }
-
-    /// Built at the first `wss` dial and kept.
-    fn tls_config(&mut self) -> Result<Arc<ClientConfig>, DialError> {
-        if let Some(config) = &self.tls {
-            return Ok(Arc::clone(config));
-        }
-        let config = tls::client_config().map_err(DialError::Setup)?;
-        self.tls = Some(Arc::clone(&config));
-        Ok(config)
     }
 }
 
@@ -116,7 +102,7 @@ pub fn dial(
     } = sockets(stream, settings.timeouts).map_err(DialError::Io)?;
     let (input, mut output) = match dialer.url.server_name().cloned() {
         Some(name) => {
-            let config = dialer.tls_config()?;
+            let config = crate::tls::client_config().map_err(DialError::Setup)?;
             let mut conn = ClientConnection::new(config, name).map_err(DialError::Tls)?;
             handshake(&mut conn, &mut input, &output)?;
             let (reader, writer) = tls::split(conn, input, output);

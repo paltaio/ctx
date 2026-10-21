@@ -1,8 +1,8 @@
 //! A provider HTTP server for tests. Each request gets the next scripted
 //! reply: an SSE stream or a JSON body with any status, optionally delayed,
 //! paused between frames, or cut off after a number of body bytes. Every
-//! request is captured for assertions. A request with no reply left gets a
-//! 400.
+//! request is captured for assertions. A request with no reply left gets
+//! the default reply when one is set, else a 400.
 //!
 //! SSE replies use chunked transfer encoding with one chunk per frame, so
 //! a cut stream ends without the terminating chunk and reads as an error,
@@ -44,6 +44,8 @@ struct Shared {
 #[derive(Default)]
 struct State {
     replies: VecDeque<Reply>,
+    /// Served once the scripted replies run out.
+    default: Option<Reply>,
     requests: Vec<Request>,
     connections: Vec<JoinHandle<()>>,
 }
@@ -89,6 +91,12 @@ impl FakeProvider {
     /// Scripts one more reply after the ones still queued.
     pub(crate) fn push(&self, reply: Reply) {
         self.shared.lock().replies.push_back(reply);
+    }
+
+    /// Sets the reply served once the scripted ones run out; `None` serves
+    /// a 400.
+    pub(crate) fn set_default(&self, reply: Option<Reply>) {
+        self.shared.lock().default = reply;
     }
 
     /// Scripted replies not served yet.
@@ -161,7 +169,7 @@ fn serve(stream: &TcpStream, shared: &Shared) {
         let mut state = shared.lock();
         state.requests.push(request);
         shared.arrived.notify_all();
-        state.replies.pop_front()
+        state.replies.pop_front().or_else(|| state.default.clone())
     };
     let reply = reply.unwrap_or_else(|| {
         Reply::json(

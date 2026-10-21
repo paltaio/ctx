@@ -1,10 +1,16 @@
 //! Provider requests: the neutral conversation a request is rendered from,
 //! the capability set of a model, the fields that carry effort and the
-//! output cap, and the token accounting that sizes the context.
+//! output cap, the token accounting that sizes the context, the dialect
+//! codecs, and the attempts that carry a step to the provider.
 
+pub mod anthropic;
 mod capability;
 mod effort;
+pub mod http;
 mod message;
+mod response;
+mod retry;
+mod sse;
 mod tokens;
 
 #[cfg(test)]
@@ -18,4 +24,6 @@ pub use message::{
     AssistantMessage, Endpoint, Message, Replay, StepOutput, StepStop, ToolResultMessage,
     anthropic_tool_id, parse_arguments,
 };
+pub use response::{Outcome, Response};
+pub use retry::{Failure, FailureKind, RetryAfter, random_draw, retry_delay};
 pub use tokens::{Accounting, Estimate, Projection, ceiling, normalize_usage};

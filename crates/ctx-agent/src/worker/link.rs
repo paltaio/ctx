@@ -1,5 +1,6 @@
 //! The worker's two pipes to its supervisor: frames in on stdin, read on a
-//! thread of their own, and frames out on stdout.
+//! thread of their own, and frames out on stdout. The stdin thread and the
+//! provider attempt threads feed one queue.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::Arc;
@@ -9,13 +10,19 @@ use std::thread::{self, JoinHandle};
 
 use crate::log;
 use crate::protocol::Frame;
+use crate::provider::http::AttemptEvent;
 
-/// What the stdin thread hands to the worker.
+/// What the stdin thread and the attempt threads hand to the worker.
 #[derive(Debug)]
 pub(super) enum Msg {
     Frame(Frame),
     /// stdin ended: the supervisor is gone.
     Eof,
+    /// An event of provider request attempt `attempt`.
+    Provider {
+        attempt: u64,
+        event: AttemptEvent,
+    },
 }
 
 /// Requests that stop the work in progress. The stdin thread counts each

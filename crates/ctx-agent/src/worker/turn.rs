@@ -1,39 +1,8 @@
-//! Turn pieces that do not depend on the worker's state: the end records,
-//! the binding a turn runs with, and the hold that stands in for a turn's
-//! steps.
-
-use std::process::{Command, Stdio};
+//! Turn pieces that do not depend on the worker's state: the end records
+//! and the binding a turn runs with.
 
 use crate::protocol::{Effort, Reason, SessionState, TurnError, TurnStatus};
 use crate::store::{ProviderRef, Queued};
-
-/// Test hook, read from the worker's environment: while no provider runs
-/// turns, a turn holds for this many seconds in a `sleep` process group,
-/// so tests can interrupt it and watch its group. Unset or zero: the turn
-/// ends at once.
-const TEST_HOLD_VAR: &str = "CTX_AGENT_TEST_PLACEHOLDER_HOLD_S";
-
-/// The hold in seconds, as `sleep` takes it, when the hook is set to a
-/// positive decimal.
-pub(super) fn test_hold() -> Option<String> {
-    let value = std::env::var(TEST_HOLD_VAR).ok()?;
-    let decimal = !value.is_empty()
-        && value.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        && value.bytes().filter(|&b| b == b'.').count() <= 1
-        && value.bytes().any(|b| matches!(b, b'1'..=b'9'));
-    decimal.then_some(value)
-}
-
-/// The command a held turn runs as its tool group.
-pub(super) fn hold_command(seconds: &str) -> Command {
-    let mut command = Command::new("sleep");
-    command
-        .arg(seconds)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    command
-}
 
 /// How a turn ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +11,12 @@ pub(super) enum End {
     Failed {
         kind: Reason,
         message: String,
+        /// The status of the provider response that failed it.
+        http_status: Option<u16>,
+    },
+    /// The turn ran longer than `turn_max_s`.
+    Timeout {
+        limit_s: u32,
     },
     /// A client or the supervisor interrupted it.
     Interrupted,
@@ -52,11 +27,25 @@ pub(super) enum End {
 }
 
 impl End {
+    /// A failure with no provider status.
+    pub(super) fn failed(kind: Reason, message: impl Into<String>) -> Self {
+        Self::Failed {
+            kind,
+            message: message.into(),
+            http_status: None,
+        }
+    }
+
     /// The state, reason and turn status its record carries.
     pub(super) fn record(&self) -> (SessionState, Option<Reason>, TurnStatus) {
         match self {
             Self::Completed => (SessionState::Completed, None, TurnStatus::Completed),
             Self::Failed { kind, .. } => (SessionState::Failed, Some(*kind), TurnStatus::Failed),
+            Self::Timeout { .. } => (
+                SessionState::Failed,
+                Some(Reason::TurnTimeout),
+                TurnStatus::Timeout,
+            ),
             Self::Interrupted | Self::Stale => (
                 SessionState::Completed,
                 Some(Reason::Interrupted),
@@ -69,9 +58,18 @@ impl End {
     /// The `error` of the turn's `turn.finished`.
     pub(super) fn error(&self) -> Option<TurnError> {
         match self {
-            Self::Failed { kind, message } => Some(TurnError {
+            Self::Failed {
+                kind,
+                message,
+                http_status,
+            } => Some(TurnError {
                 kind: *kind,
                 message: message.clone(),
+                http_status: *http_status,
+            }),
+            Self::Timeout { limit_s } => Some(TurnError {
+                kind: Reason::TurnTimeout,
+                message: format!("the turn ran longer than turn_max_s ({limit_s} s)"),
                 http_status: None,
             }),
             _ => None,

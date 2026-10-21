@@ -311,6 +311,17 @@ fn unscripted_requests_get_a_400_and_replies_can_be_pushed() {
 }
 
 #[test]
+fn the_default_reply_follows_the_scripted_ones() {
+    let fake = FakeProvider::start([Reply::json(201, &json!({}))]);
+    fake.set_default(Some(Reply::json(202, &json!({}))));
+    assert_eq!(post(&fake, "/a", &json!({})).status().as_u16(), 201);
+    assert_eq!(post(&fake, "/b", &json!({})).status().as_u16(), 202);
+    assert_eq!(post(&fake, "/c", &json!({})).status().as_u16(), 202);
+    fake.set_default(None);
+    assert_eq!(post(&fake, "/d", &json!({})).status().as_u16(), 400);
+}
+
+#[test]
 fn dropping_the_server_cuts_a_paused_stream() {
     let fake = FakeProvider::start([Reply::sse([
         Frame::data(&json!({"first": true})),

@@ -1,10 +1,14 @@
 //! The `worker` subcommand, driven over its pipes the way a supervisor
-//! drives it, on a session created through the store.
+//! drives it, on a session created through the store, against the fake
+//! provider.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,34 +16,57 @@ use std::time::{Duration, Instant};
 use ctx_agent::config::{CacheTtl, Compaction, Limits, Retry};
 use ctx_agent::internal::{self, Init, InitConfig, ResolvedProvider};
 use ctx_agent::protocol::{
-    Capabilities, Dialect, Frame, InlineProvider, Origin, SessionState, Stop, Usage,
+    Capabilities, Dialect, Frame as WireFrame, InlineProvider, Origin, Secret, SessionState, Stop,
+    Usage,
 };
 use ctx_agent::store::{
     AssistantRecord, InputPart, Item, Native, NewProvider, NewSession, QueuedInput, StateDir,
     StateRecord, StoredPart, StoredSystem, StoredSystemMode, SupervisorLock, SupervisorMode,
     Totals, UserRecord, WorkerSession,
 };
-use nix::errno::Errno;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+#[path = "../src/provider/fake.rs"]
+#[expect(
+    dead_code,
+    reason = "these tests use the Anthropic part of the fake provider"
+)]
+mod fake;
+
+use fake::{Block, FakeProvider, Frame, Reply, Tokens, anthropic_error, anthropic_stream};
+
 const WAIT: Duration = Duration::from_secs(10);
-const HOLD_VAR: &str = "CTX_AGENT_TEST_PLACEHOLDER_HOLD_S";
-const NO_HOLD: &str = "0";
-const SHORT_HOLD: &str = "1";
-const LONG_HOLD: &str = "30";
+/// Token counts every scripted step reports.
+const TOKENS: Tokens = Tokens {
+    input: 10,
+    output: 4,
+    cache_read: 0,
+    cache_write: 0,
+    reasoning: 0,
+};
+/// A pause no test outlasts.
+const LONG: Duration = Duration::from_mins(1);
 
 /// A state directory with one session in it.
 struct Setup {
-    _tmp: TempDir,
+    tmp: TempDir,
     _lock: SupervisorLock,
     state: StateDir,
     sid: String,
 }
 
 fn setup(input: Option<&str>) -> Setup {
+    setup_with("fake-model", input)
+}
+
+/// A session on `model` whose pending input is `input`.
+fn setup_with(model: &str, input: Option<&str>) -> Setup {
     let tmp = tempfile::tempdir().expect("temp dir");
     let state = StateDir::new(tmp.path().join("state"));
     let lock = SupervisorLock::acquire(state.clone(), SupervisorMode::Stdio).expect("state lock");
@@ -50,7 +77,7 @@ fn setup(input: Option<&str>) -> Setup {
             depth: 0,
             cwd: tmp.path().to_owned(),
             provider: NewProvider::Profile("fake".into()),
-            model: "fake-model".into(),
+            model: model.into(),
             effort: None,
             system: StoredSystem {
                 mode: StoredSystemMode::Default,
@@ -66,7 +93,7 @@ fn setup(input: Option<&str>) -> Setup {
         .expect("session is created");
     let sid = created.summary.session().to_owned();
     Setup {
-        _tmp: tmp,
+        tmp,
         _lock: lock,
         state,
         sid,
@@ -87,6 +114,13 @@ impl Setup {
             .collect()
     }
 
+    fn records_of(&self, kind: &str) -> Vec<Value> {
+        self.records()
+            .into_iter()
+            .filter(|r| r["k"] == kind)
+            .collect()
+    }
+
     fn last_state_or_none(&self) -> Option<Value> {
         self.records().into_iter().rev().find(|r| r["k"] == "state")
     }
@@ -96,12 +130,13 @@ impl Setup {
     }
 }
 
-fn fake() -> ResolvedProvider {
+/// The `fake` profile on the Anthropic dialect at `base_url`.
+fn profile(base_url: &str) -> ResolvedProvider {
     ResolvedProvider {
         name: "fake".into(),
         provider: InlineProvider {
-            dialect: Dialect::Chat,
-            base_url: "http://127.0.0.1:9/v1".into(),
+            dialect: Dialect::Anthropic,
+            base_url: base_url.into(),
             allow_http: false,
             api_key: None,
             auth: None,
@@ -111,6 +146,11 @@ fn fake() -> ResolvedProvider {
             models: BTreeMap::new(),
         },
     }
+}
+
+/// A profile no request reaches.
+fn unreached() -> ResolvedProvider {
+    profile("http://127.0.0.1:9")
 }
 
 fn limits() -> Limits {
@@ -143,7 +183,41 @@ fn init_frame(
         resume_provider_error: None,
     };
     let frame = internal::request("w0", &init).expect("init encodes");
-    serde_json::to_value(Frame::Req(frame)).expect("frame encodes")
+    serde_json::to_value(WireFrame::Req(frame)).expect("frame encodes")
+}
+
+/// `internal.init` for `fake`.
+fn init_for(setup: &Setup, fake: &FakeProvider) -> Value {
+    init_frame(setup, Some(profile(&fake.base_url())), None, limits())
+}
+
+/// `internal.init` for `provider` with `retry` as the retry settings.
+fn init_retry(setup: &Setup, provider: ResolvedProvider, retry: &Retry) -> Value {
+    let mut frame = init_frame(setup, Some(provider), None, limits());
+    frame["data"]["config"]["retry"] = serde_json::to_value(retry).expect("retry encodes");
+    frame
+}
+
+/// One step that answers `text`.
+fn text(text: &str) -> Reply {
+    Reply::sse(anthropic_stream(
+        &[Block::text(&[text])],
+        "end_turn",
+        TOKENS,
+    ))
+}
+
+/// A step that sends `"working"`, stays quiet for `pause`, then sends
+/// `" more"` and ends.
+fn held(pause: Duration) -> Reply {
+    let mut frames = anthropic_stream(&[Block::text(&["working", " more"])], "end_turn", TOKENS);
+    frames.insert(4, Frame::pause(pause));
+    Reply::sse(frames)
+}
+
+/// The usage every scripted step reports, as events and records carry it.
+fn step_usage() -> Value {
+    json!({"input_tokens": 10, "output_tokens": 4, "cache_read_tokens": 0, "cache_write_tokens": 0})
 }
 
 /// A running `ctx-agent worker` and the frames it writes.
@@ -153,18 +227,22 @@ struct Worker {
     frames: Receiver<Value>,
 }
 
-fn spawn(setup: &Setup, hold: &str) -> Worker {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ctx-agent"))
+fn spawn(setup: &Setup) -> Worker {
+    spawn_with(setup, |_| {})
+}
+
+fn spawn_with(setup: &Setup, configure: impl FnOnce(&mut Command)) -> Worker {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ctx-agent"));
+    command
         .arg("worker")
         .arg("--state-dir")
         .arg(setup.state.path())
         .args(["--session", &setup.sid, "--log-level", "debug"])
-        .env(HOLD_VAR, hold)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("worker starts");
+        .stderr(Stdio::inherit());
+    configure(&mut command);
+    let mut child = command.spawn().expect("worker starts");
     let stdout = child.stdout.take().expect("stdout is piped");
     let (tx, frames) = mpsc::channel();
     thread::spawn(move || {
@@ -251,13 +329,41 @@ impl Worker {
         });
     }
 
-    /// The pgid of the next tool group the worker starts.
-    fn group(&mut self) -> i32 {
-        let (frame, _) = self.until("a tool group", |f| {
-            is_event("internal.tool_pgid")(f) && f["data"]["running"] == true
+    /// Waits for the first text delta: the step is streaming.
+    fn streaming(&mut self) -> Value {
+        let (delta, _) = self.until("a text delta", |f| {
+            is_event("agent.text")(f) && f["data"].get("final").is_none()
         });
-        let pgid = frame["data"]["pgid"].as_i64().expect("pgid");
-        i32::try_from(pgid).expect("pid range")
+        delta
+    }
+
+    /// Answers the next `internal.slot` with ok.
+    fn grant_slot(&mut self) {
+        let (slot, _) = self.until("a slot request", |f| {
+            f["kind"] == "req" && f["type"] == "internal.slot"
+        });
+        let slot_id = slot["id"].as_str().expect("slot id").to_owned();
+        self.send(&json!({"v": 1, "kind": "res", "id": slot_id, "ok": true}));
+    }
+
+    /// The worker's threads named `provider`: its running attempts.
+    fn attempt_threads(&self) -> usize {
+        let tasks = format!("/proc/{}/task", self.child.id());
+        fs::read_dir(tasks).map_or(0, |entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|task| {
+                    fs::read_to_string(task.path().join("comm"))
+                        .is_ok_and(|comm| comm.trim() == "provider")
+                })
+                .count()
+        })
+    }
+
+    fn kill(&mut self) {
+        let pid = Pid::from_raw(self.child.id().try_into().expect("pid"));
+        kill(pid, Signal::SIGKILL).expect("kill the worker");
+        let _ = self.wait_exit();
     }
 
     fn wait_exit(&mut self) -> ExitStatus {
@@ -279,23 +385,28 @@ impl Drop for Worker {
     }
 }
 
-fn wait_gone(pid: i32) {
-    let deadline = Instant::now() + WAIT;
-    while kill(Pid::from_raw(pid), None) != Err(Errno::ESRCH) {
-        assert!(Instant::now() < deadline, "process {pid} still runs");
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-
 fn zero_usage() -> Value {
     serde_json::to_value(Usage::default()).expect("usage encodes")
+}
+
+/// The text of every text part of `item`.
+fn item_text(item: &Value) -> String {
+    item["parts"]
+        .as_array()
+        .or_else(|| item["content"].as_array())
+        .into_iter()
+        .flatten()
+        .filter(|p| p["type"] == "text")
+        .filter_map(|p| p["text"].as_str())
+        .collect()
 }
 
 #[test]
 fn init_runs_the_pending_input_then_goes_idle() {
     let setup = setup(Some("hi"));
-    let mut worker = spawn(&setup, NO_HOLD);
-    worker.init(&init_frame(&setup, Some(fake()), None, limits()));
+    let fake = FakeProvider::start([text("hello")]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
     let (state, _) = worker.until("the first report", is_event("internal.state"));
     assert_eq!(state["data"]["grants"], 0);
     assert_eq!(state["data"]["queued"], 1);
@@ -311,15 +422,50 @@ fn init_runs_the_pending_input_then_goes_idle() {
         added["data"]["item"]["content"],
         json!([{"type": "text", "text": "hi"}])
     );
+    let (delta, _) = worker.until("the delta", is_event("agent.text"));
+    assert_eq!(
+        delta["data"],
+        json!({"agent_id": setup.sid, "text": "hello"})
+    );
+    let (last, _) = worker.until("the final text", is_event("agent.text"));
+    assert_eq!(
+        last["data"],
+        json!({"agent_id": setup.sid, "text": "hello", "final": true})
+    );
+    let (report, _) = worker.until("the assistant item report", is_event("internal.state"));
+    assert_eq!(report["data"]["last_item"], 3);
+    let (added, _) = worker.until("the assistant item", is_event("item.added"));
+    assert_eq!(added["data"]["item"]["kind"], "assistant");
+    assert_eq!(added["data"]["item"]["stop"], "end");
+    assert_eq!(item_text(&added["data"]["item"]), "hello");
+    let (usage, before) = worker.until("the step usage", is_event("usage"));
+    assert!(before.is_empty(), "{before:#?}");
+    let mut expected = step_usage();
+    for (name, value) in [
+        ("agent_id", json!(setup.sid)),
+        ("provider", json!("fake")),
+        ("model", json!("fake-model")),
+        ("estimated", json!(false)),
+    ] {
+        expected[name] = value;
+    }
+    assert_eq!(usage["data"], expected);
+    let (context, before) = worker.until("the context usage", is_event("context.usage"));
+    assert!(before.is_empty(), "{before:#?}");
+    assert_eq!(context["data"]["tokens"], 14);
+    assert_eq!(context["data"]["window"], 128_000);
+    assert_eq!(context["data"]["estimated"], false);
     let (state, _) = worker.until("the end report", |f| {
         is_event("internal.state")(f) && f["data"]["state"] == "completed"
     });
     assert_eq!(state["data"]["grants"], 1);
     assert_eq!(state["data"]["queued"], 0);
     assert_eq!(state["data"]["totals"]["turns"], 1);
+    assert_eq!(state["data"]["context"]["tokens"], 14);
     let (finished, _) = worker.until("turn end", is_event("turn.finished"));
     assert_eq!(finished["data"]["status"], "completed");
-    assert_eq!(finished["data"]["usage"], zero_usage());
+    assert_eq!(finished["data"]["stop"], "end");
+    assert_eq!(finished["data"]["usage"], step_usage());
 
     let records = setup.records();
     let kinds: Vec<_> = records.iter().map(|r| r["k"].as_str()).collect();
@@ -331,13 +477,30 @@ fn init_runs_the_pending_input_then_goes_idle() {
             Some("queued"),
             Some("state"),
             Some("user"),
+            Some("assistant"),
             Some("state")
         ]
     );
     assert_eq!(records[3]["state"], "running");
     assert_eq!(records[3]["totals"]["turns"], 1);
     assert_eq!(records[4]["q"], json!([1]));
-    assert_eq!(records[5]["status"], "completed");
+    assert_eq!(records[5]["step"], 1);
+    assert_eq!(records[5]["dialect"], "anthropic");
+    assert_eq!(records[6]["status"], "completed");
+    assert_eq!(records[6]["usage"], step_usage());
+
+    let sent = fake.requests()[0].json();
+    assert_eq!(sent["model"], "fake-model");
+    assert_eq!(sent["stream"], true);
+    let system = sent["system"][0]["text"].as_str().unwrap_or_default();
+    assert!(system.starts_with("You are ctx-agent"), "{system}");
+    assert_eq!(
+        sent["messages"],
+        json!([
+            {"role": "user", "content": [{"type": "text", "text": "<environment>\n</environment>"}]},
+            {"role": "user", "content": [{"type": "text", "text": "hi"}]}
+        ])
+    );
 
     worker.request("w1", "internal.shutdown", &json!({"reason": "idle"}));
     worker.ok("w1");
@@ -348,8 +511,8 @@ fn init_runs_the_pending_input_then_goes_idle() {
 fn agent_model_reports_the_binding_after_queued_switches() {
     let setup = setup(None);
     let sid = setup.sid.clone();
-    let mut worker = spawn(&setup, NO_HOLD);
-    worker.init(&init_frame(&setup, Some(fake()), None, limits()));
+    let mut worker = spawn(&setup);
+    worker.init(&init_frame(&setup, Some(unreached()), None, limits()));
     worker.idle(1);
     worker.request(
         "w1",
@@ -374,8 +537,9 @@ fn agent_model_reports_the_binding_after_queued_switches() {
 fn a_granted_send_runs_now_and_one_without_a_grant_asks_for_a_slot() {
     let setup = setup(None);
     let sid = setup.sid.clone();
-    let mut worker = spawn(&setup, NO_HOLD);
-    worker.init(&init_frame(&setup, Some(fake()), None, limits()));
+    let fake = FakeProvider::start([text("one"), text("two")]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
     worker.idle(1);
 
     worker.request(
@@ -417,7 +581,7 @@ fn a_granted_send_runs_now_and_one_without_a_grant_asks_for_a_slot() {
     assert_eq!(res["ok"], true);
     let state = before
         .iter()
-        .find(|f| f["type"] == "internal.state")
+        .find(|f| f["type"] == "internal.state" && f["data"]["title"] == "Two turns")
         .expect("a report after the meta record");
     assert_eq!(state["data"]["title"], "Two turns");
     worker.request(
@@ -432,22 +596,31 @@ fn a_granted_send_runs_now_and_one_without_a_grant_asks_for_a_slot() {
     worker.ok("w5");
     assert!(worker.wait_exit().success());
     let users: Vec<Value> = setup
-        .records()
+        .records_of("user")
         .into_iter()
-        .filter(|r| r["k"] == "user" && r["origin"] == "client")
+        .filter(|r| r["origin"] == "client")
         .collect();
     assert_eq!(users.len(), 2);
     assert!(users[0].get("q").is_none());
     assert_eq!(users[1]["q"], json!([1]));
+    let second = fake.requests()[1].json();
+    let roles: Vec<&str> = second["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter_map(|m| m["role"].as_str())
+        .collect();
+    assert_eq!(roles, ["user", "user", "assistant", "user"]);
 }
 
 #[test]
 fn interrupt_ends_the_turn_and_a_grant_during_it_lapses() {
     let setup = setup(Some("go"));
     let sid = setup.sid.clone();
-    let mut worker = spawn(&setup, LONG_HOLD);
-    worker.init(&init_frame(&setup, Some(fake()), None, limits()));
-    let first = worker.group();
+    let fake = FakeProvider::start([held(LONG), held(LONG)]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
+    worker.streaming();
 
     worker.request(
         "w1",
@@ -464,7 +637,11 @@ fn interrupt_ends_the_turn_and_a_grant_during_it_lapses() {
     assert_eq!(snapshot["seq"], 0);
     assert_eq!(snapshot["queued"], 1);
     assert_eq!(snapshot["context"], Value::Null);
-    assert_eq!(snapshot["inflight"], Value::Null);
+    assert_eq!(
+        snapshot["inflight"],
+        json!({"step": 1, "text": "working", "reasoning": "", "text_omitted": 0,
+               "reasoning_omitted": 0, "tools": []})
+    );
     assert_eq!(snapshot["pending"], json!([]));
 
     worker.request("w3", "session.interrupt", &json!({"session": sid}));
@@ -476,29 +653,25 @@ fn interrupt_ends_the_turn_and_a_grant_during_it_lapses() {
         .find(|f| f["type"] == "turn.finished")
         .expect("turn end");
     assert_eq!(finished["data"]["status"], "interrupted");
+    assert!(finished["data"].get("stop").is_none());
     assert!(before.iter().any(|f| f["type"] == "session.state"
         && f["data"] == json!({"state": "completed", "reason": "interrupted"})));
-    assert!(before.iter().any(|f| f["type"] == "internal.tool_pgid"
-        && f["data"] == json!({"pgid": first, "running": false})));
     let slot = before
         .iter()
         .find(|f| f["type"] == "internal.slot")
         .expect("the pending input asks for a slot");
-    wait_gone(first);
     let last = setup.last_state();
     assert_eq!(last["state"], "completed");
     assert_eq!(last["reason"], "interrupted");
     assert_eq!(last["status"], "interrupted");
+    assert!(setup.records_of("assistant").is_empty());
 
     let slot_id = slot["id"].as_str().expect("slot id").to_owned();
     worker.send(&json!({"v": 1, "kind": "res", "id": slot_id, "ok": true}));
-    let second = worker.group();
+    worker.streaming();
     worker.request("w4", "internal.shutdown", &json!({"reason": "stop"}));
-    let (_, before) = worker.until("the stop answer", is_res("w4"));
-    assert!(before.iter().any(|f| f["type"] == "internal.tool_pgid"
-        && f["data"] == json!({"pgid": second, "running": false})));
+    worker.ok("w4");
     assert!(worker.wait_exit().success());
-    wait_gone(second);
     let last = setup.last_state();
     assert_eq!(last["state"], "running");
     assert_eq!(last["turn"], 2);
@@ -508,9 +681,10 @@ fn interrupt_ends_the_turn_and_a_grant_during_it_lapses() {
 fn end_records_killed_and_exits() {
     let setup = setup(Some("go"));
     let sid = setup.sid.clone();
-    let mut worker = spawn(&setup, LONG_HOLD);
-    worker.init(&init_frame(&setup, Some(fake()), None, limits()));
-    let group = worker.group();
+    let fake = FakeProvider::start([held(LONG)]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
+    worker.streaming();
     worker.request("w1", "session.end", &json!({"session": sid}));
     let (res, before) = worker.until("the end answer", is_res("w1"));
     assert_eq!(res["ok"], true);
@@ -528,7 +702,6 @@ fn end_records_killed_and_exits() {
         ]
     );
     assert!(worker.wait_exit().success());
-    wait_gone(group);
     let last = setup.last_state();
     assert_eq!(last["state"], "killed");
     assert_eq!(last["status"], "interrupted");
@@ -537,12 +710,12 @@ fn end_records_killed_and_exits() {
 #[test]
 fn stdin_end_leaves_the_turn_open() {
     let setup = setup(Some("go"));
-    let mut worker = spawn(&setup, LONG_HOLD);
-    worker.init(&init_frame(&setup, Some(fake()), None, limits()));
-    let group = worker.group();
+    let fake = FakeProvider::start([held(LONG)]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
+    worker.streaming();
     drop(worker.stdin.take());
     assert!(worker.wait_exit().success());
-    wait_gone(group);
     assert_eq!(setup.last_state()["state"], "running");
 }
 
@@ -550,8 +723,8 @@ fn stdin_end_leaves_the_turn_open() {
 fn a_start_closes_an_open_turn() {
     let setup = setup(None);
     append_state(&setup, state_record(SessionState::Running, 1));
-    let mut worker = spawn(&setup, NO_HOLD);
-    worker.init(&init_frame(&setup, Some(fake()), None, limits()));
+    let mut worker = spawn(&setup);
+    worker.init(&init_frame(&setup, Some(unreached()), None, limits()));
     let (finished, _) = worker.until("the closed turn", is_event("turn.finished"));
     assert_eq!(finished["data"]["turn"], 1);
     assert_eq!(finished["data"]["status"], "interrupted");
@@ -571,7 +744,7 @@ fn a_start_closes_an_open_turn() {
 #[test]
 fn an_unresolved_profile_fails_the_turn() {
     let setup = setup(Some("go"));
-    let mut worker = spawn(&setup, NO_HOLD);
+    let mut worker = spawn(&setup);
     let message = "profile fake: environment variable FAKE_KEY is not set";
     worker.init(&init_frame(&setup, None, Some(message), limits()));
     let (finished, before) = worker.until("turn end", is_event("turn.finished"));
@@ -590,8 +763,8 @@ fn an_unresolved_profile_fails_the_turn() {
 #[test]
 fn a_binding_that_fails_the_capability_checks_fails_the_turn() {
     let setup = setup(Some("go"));
-    let mut worker = spawn(&setup, NO_HOLD);
-    let mut narrow = fake();
+    let mut worker = spawn(&setup);
+    let mut narrow = unreached();
     narrow.provider.models = BTreeMap::from([(
         "fake-*".to_owned(),
         Capabilities {
@@ -606,7 +779,24 @@ fn a_binding_that_fails_the_capability_checks_fails_the_turn() {
         finished["data"]["error"],
         json!({
             "kind": "provider_unavailable",
-            "message": "model fake-model: window 8192 must be greater than max_tokens 0 + 8192"
+            "message": "model fake-model: window 8192 must be greater than max_tokens 8192 + 8192"
+        })
+    );
+}
+
+#[test]
+fn a_dialect_without_a_codec_fails_the_turn() {
+    let setup = setup(Some("go"));
+    let mut worker = spawn(&setup);
+    let mut chat = unreached();
+    chat.provider.dialect = Dialect::Chat;
+    worker.init(&init_frame(&setup, Some(chat), None, limits()));
+    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(
+        finished["data"]["error"],
+        json!({
+            "kind": "provider_unavailable",
+            "message": "the chat dialect is not available in this build"
         })
     );
 }
@@ -615,13 +805,19 @@ fn a_binding_that_fails_the_capability_checks_fails_the_turn() {
 fn client_sends_over_the_queue_cap_are_refused() {
     let setup = setup(Some("go"));
     let sid = setup.sid.clone();
-    let mut worker = spawn(&setup, LONG_HOLD);
+    let fake = FakeProvider::start([held(LONG)]);
+    let mut worker = spawn(&setup);
     let limits = Limits {
         max_queued_inputs: 1,
         ..limits()
     };
-    worker.init(&init_frame(&setup, Some(fake()), None, limits));
-    worker.group();
+    worker.init(&init_frame(
+        &setup,
+        Some(profile(&fake.base_url())),
+        None,
+        limits,
+    ));
+    worker.streaming();
     worker.request("w1", "session.send", &json!({"session": sid, "text": "a"}));
     assert_eq!(worker.ok("w1"), json!({"queued": true, "position": 1}));
     worker.request("w2", "session.send", &json!({"session": sid, "text": "b"}));
@@ -636,9 +832,10 @@ fn client_sends_over_the_queue_cap_are_refused() {
 #[test]
 fn refused_interrupts_leave_the_turn_to_complete() {
     let setup = setup(Some("go"));
-    let mut worker = spawn(&setup, SHORT_HOLD);
-    worker.init(&init_frame(&setup, Some(fake()), None, limits()));
-    worker.group();
+    let fake = FakeProvider::start([held(Duration::from_secs(1))]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
+    worker.streaming();
     worker.request("w1", "session.interrupt", &json!({}));
     worker.request(
         "w2",
@@ -652,15 +849,18 @@ fn refused_interrupts_leave_the_turn_to_complete() {
     let (finished, _) = worker.until("turn end", is_event("turn.finished"));
     assert_eq!(finished["data"]["status"], "completed");
     assert_eq!(setup.last_state()["status"], "completed");
+    let assistant = &setup.records_of("assistant")[0];
+    assert_eq!(item_text(assistant), "working more");
 }
 
 #[test]
 fn interrupts_around_a_send_leave_the_next_turn_to_complete() {
     let setup = setup(Some("go"));
     let sid = setup.sid.clone();
-    let mut worker = spawn(&setup, SHORT_HOLD);
-    worker.init(&init_frame(&setup, Some(fake()), None, limits()));
-    worker.group();
+    let fake = FakeProvider::start([held(Duration::from_secs(1)), text("two")]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
+    worker.streaming();
     worker.request("w1", "session.interrupt", &json!({"session": sid}));
     worker.request(
         "w2",
@@ -692,8 +892,8 @@ fn interrupts_around_a_send_leave_the_next_turn_to_complete() {
 fn a_malformed_resolved_profile_fails_the_send_and_its_grant_lapses() {
     let setup = setup(None);
     let sid = setup.sid.clone();
-    let mut worker = spawn(&setup, NO_HOLD);
-    worker.init(&init_frame(&setup, Some(fake()), None, limits()));
+    let mut worker = spawn(&setup);
+    worker.init(&init_frame(&setup, Some(unreached()), None, limits()));
     worker.idle(1);
     worker.request(
         "w1",
@@ -730,8 +930,9 @@ fn running_without_release(worker: &mut Worker, grants: u64) {
 fn the_init_grant_settles_at_running_after_closing_an_open_turn() {
     let setup = setup(Some("go"));
     append_state(&setup, state_record(SessionState::Running, 1));
-    let mut worker = spawn(&setup, NO_HOLD);
-    worker.init(&init_frame(&setup, Some(fake()), None, limits()));
+    let fake = FakeProvider::start([text("ok")]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
     running_without_release(&mut worker, 1);
     let (finished, _) = worker.until("turn 2 end", |f| {
         is_event("turn.finished")(f) && f["data"]["turn"] == 2
@@ -743,8 +944,9 @@ fn the_init_grant_settles_at_running_after_closing_an_open_turn() {
 fn a_granted_send_that_switches_model_settles_at_running() {
     let setup = setup(None);
     let sid = setup.sid.clone();
-    let mut worker = spawn(&setup, NO_HOLD);
-    worker.init(&init_frame(&setup, Some(fake()), None, limits()));
+    let fake = FakeProvider::start([text("ok")]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
     worker.idle(1);
     worker.request(
         "w1",
@@ -760,14 +962,16 @@ fn a_granted_send_that_switches_model_settles_at_running() {
             .iter()
             .any(|r| r["k"] == "config" && r["model"] == "other-model")
     );
+    assert_eq!(fake.requests()[0].json()["model"], "other-model");
 }
 
 #[test]
 fn a_slot_answer_that_switches_model_settles_at_running() {
     let setup = setup(None);
     let sid = setup.sid.clone();
-    let mut worker = spawn(&setup, NO_HOLD);
-    worker.init(&init_frame(&setup, Some(fake()), None, limits()));
+    let fake = FakeProvider::start([text("ok")]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
     worker.idle(1);
     worker.request(
         "w1",
@@ -775,18 +979,55 @@ fn a_slot_answer_that_switches_model_settles_at_running() {
         &json!({"session": sid, "text": "a", "model": "other-model"}),
     );
     assert_eq!(worker.ok("w1"), json!({"queued": true, "position": 1}));
-    let (slot, _) = worker.until("a slot request", |f| {
-        f["kind"] == "req" && f["type"] == "internal.slot"
-    });
-    let slot_id = slot["id"].as_str().expect("slot id").to_owned();
-    worker.send(&json!({"v": 1, "kind": "res", "id": slot_id, "ok": true}));
+    worker.grant_slot();
     running_without_release(&mut worker, 2);
     worker.idle(2);
 }
 
-/// `internal.init` with `resume: true`.
-fn resume_frame(setup: &Setup) -> Value {
-    let mut frame = init_frame(setup, Some(fake()), None, limits());
+#[test]
+fn the_no_effort_control_warning_goes_out_once_per_model() {
+    let setup = setup(None);
+    let sid = setup.sid.clone();
+    let fake = FakeProvider::start([text("one"), text("two"), text("three")]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
+    worker.idle(1);
+    let sends = [
+        json!({"session": sid, "text": "a", "effort": "high", "grant": true}),
+        json!({"session": sid, "text": "b", "model": "other-model", "grant": true}),
+        json!({"session": sid, "text": "c", "model": "fake-model", "grant": true}),
+    ];
+    let mut warnings = Vec::new();
+    for (n, send) in sends.iter().enumerate() {
+        let id = format!("w{}", n + 1);
+        worker.request(&id, "session.send", send);
+        let (_, before) = worker.until("turn end", is_event("turn.finished"));
+        warnings.push(
+            before
+                .iter()
+                .filter(|f| is_event("log")(f) && f["data"]["level"] == "warn")
+                .filter_map(|f| f["data"]["message"].as_str().map(str::to_owned))
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(
+        warnings,
+        [
+            vec!["model fake-model has no effort control; the session's effort is not sent"],
+            vec!["model other-model has no effort control; the session's effort is not sent"],
+            vec![],
+        ]
+    );
+    assert_eq!(fake.requests().len(), 3);
+}
+
+/// `internal.init` with `resume: true` for `provider`.
+fn resume_frame(setup: &Setup, provider: ResolvedProvider) -> Value {
+    resume_frame_with(setup, provider, limits())
+}
+
+fn resume_frame_with(setup: &Setup, provider: ResolvedProvider, limits: Limits) -> Value {
+    let mut frame = init_frame(setup, Some(provider), None, limits);
     frame["data"]["resume"] = json!(true);
     frame
 }
@@ -848,20 +1089,14 @@ fn user_item(turn: u64, q: Vec<u64>) -> Item {
 #[test]
 fn a_resumed_start_continues_the_turn_a_killed_worker_left_open() {
     let setup = setup(Some("go"));
-    let mut first = spawn(&setup, LONG_HOLD);
-    first.init(&init_frame(&setup, Some(fake()), None, limits()));
-    let group = first.group();
-    kill(
-        Pid::from_raw(first.child.id().try_into().expect("pid")),
-        Signal::SIGKILL,
-    )
-    .expect("kill the worker");
-    let _ = first.wait_exit();
-    kill(Pid::from_raw(-group), Signal::SIGKILL).expect("kill the hold");
-    wait_gone(group);
+    let fake = FakeProvider::start([held(LONG), text("resumed")]);
+    let mut first = spawn(&setup);
+    first.init(&init_for(&setup, &fake));
+    first.streaming();
+    first.kill();
 
-    let mut worker = spawn(&setup, SHORT_HOLD);
-    worker.init(&resume_frame(&setup));
+    let mut worker = spawn(&setup);
+    worker.init(&resume_frame(&setup, profile(&fake.base_url())));
     let (state, _) = worker.until("the first report", is_event("internal.state"));
     assert_eq!(state["data"]["state"], "running");
     assert_eq!(state["data"]["grants"], 1);
@@ -870,21 +1105,20 @@ fn a_resumed_start_continues_the_turn_a_killed_worker_left_open() {
         started["data"],
         json!({"agent_id": setup.sid, "turn": 1, "cause": "resume", "inputs": [2]})
     );
-    worker.group();
     let (finished, _) = worker.until("turn end", is_event("turn.finished"));
     assert_eq!(finished["data"]["turn"], 1);
     assert_eq!(finished["data"]["status"], "completed");
 
-    let states: Vec<Value> = setup
-        .records()
-        .into_iter()
-        .filter(|r| r["k"] == "state")
-        .collect();
+    let states = setup.records_of("state");
     assert_eq!(states.len(), 2, "{states:#?}");
     assert_eq!(states[0]["state"], "running");
     assert_eq!(states[1]["state"], "completed");
     assert_eq!(states[1]["turn"], 1);
     assert_eq!(states[1]["totals"]["turns"], 1);
+    let assistants = setup.records_of("assistant");
+    assert_eq!(assistants.len(), 1);
+    assert_eq!(item_text(&assistants[0]), "resumed");
+    assert_eq!(assistants[0]["step"], 1);
 }
 
 #[test]
@@ -892,9 +1126,10 @@ fn a_resumed_start_cut_off_before_its_user_items_takes_its_inputs() {
     let setup = setup(Some("first"));
     append_state(&setup, state_record(SessionState::Running, 1));
     queue_text(&setup, "later");
+    let fake = FakeProvider::start([text("ok")]);
 
-    let mut worker = spawn(&setup, NO_HOLD);
-    worker.init(&resume_frame(&setup));
+    let mut worker = spawn(&setup);
+    worker.init(&resume_frame(&setup, profile(&fake.base_url())));
     let (started, _) = worker.until("the resumed turn", is_event("turn.started"));
     assert_eq!(
         started["data"],
@@ -913,9 +1148,9 @@ fn a_resumed_start_cut_off_before_its_user_items_takes_its_inputs() {
     assert_eq!(slot["data"], json!({"cause": "input"}));
 
     let users: Vec<Value> = setup
-        .records()
+        .records_of("user")
         .into_iter()
-        .filter(|r| r["k"] == "user" && r["origin"] == "client")
+        .filter(|r| r["origin"] == "client")
         .collect();
     assert_eq!(users.len(), 1);
     assert_eq!(users[0]["turn"], 1);
@@ -925,16 +1160,17 @@ fn a_resumed_start_cut_off_before_its_user_items_takes_its_inputs() {
 #[test]
 fn a_resumed_start_of_a_waiting_turn_records_running_and_settles_there() {
     let setup = setup(Some("go"));
-    let mut first = spawn(&setup, NO_HOLD);
-    first.init(&init_frame(&setup, Some(fake()), None, limits()));
+    let fake = FakeProvider::start([text("one"), text("two")]);
+    let mut first = spawn(&setup);
+    first.init(&init_for(&setup, &fake));
     first.idle(1);
     drop(first);
     append_state(&setup, state_record(SessionState::Running, 2));
     append_item(&setup, user_item(2, Vec::new()));
     append_state(&setup, state_record(SessionState::WaitingInput, 2));
 
-    let mut worker = spawn(&setup, NO_HOLD);
-    worker.init(&resume_frame(&setup));
+    let mut worker = spawn(&setup);
+    worker.init(&resume_frame(&setup, profile(&fake.base_url())));
     let (state, _) = worker.until("the first report", is_event("internal.state"));
     assert_eq!(state["data"]["state"], "waiting_input");
     assert_eq!(state["data"]["grants"], 0);
@@ -950,11 +1186,7 @@ fn a_resumed_start_of_a_waiting_turn_records_running_and_settles_there() {
     let (finished, _) = worker.until("turn end", is_event("turn.finished"));
     assert_eq!(finished["data"]["turn"], 2);
 
-    let states: Vec<Value> = setup
-        .records()
-        .into_iter()
-        .filter(|r| r["k"] == "state")
-        .collect();
+    let states = setup.records_of("state");
     let resumed = &states[states.len() - 2];
     assert_eq!(resumed["state"], "running");
     assert_eq!(resumed["turn"], 2);
@@ -966,8 +1198,9 @@ fn a_resumed_start_closes_an_open_turn_with_nothing_on_disk_and_runs_later_input
     let setup = setup(None);
     append_state(&setup, state_record(SessionState::Running, 1));
     queue_text(&setup, "after");
-    let mut worker = spawn(&setup, NO_HOLD);
-    worker.init(&resume_frame(&setup));
+    let fake = FakeProvider::start([text("ok")]);
+    let mut worker = spawn(&setup);
+    worker.init(&resume_frame(&setup, profile(&fake.base_url())));
     let (finished, _) = worker.until("the closed turn", is_event("turn.finished"));
     assert_eq!(finished["data"]["turn"], 1);
     assert_eq!(finished["data"]["status"], "interrupted");
@@ -988,8 +1221,9 @@ fn an_open_compact_turn_is_closed_and_takes_no_inputs() {
             ..state_record(SessionState::Running, 1)
         },
     );
-    let mut worker = spawn(&setup, NO_HOLD);
-    worker.init(&resume_frame(&setup));
+    let fake = FakeProvider::start([text("ok")]);
+    let mut worker = spawn(&setup);
+    worker.init(&resume_frame(&setup, profile(&fake.base_url())));
     let (finished, _) = worker.until("the closed turn", is_event("turn.finished"));
     assert_eq!(finished["data"]["turn"], 1);
     assert_eq!(finished["data"]["status"], "interrupted");
@@ -997,9 +1231,9 @@ fn an_open_compact_turn_is_closed_and_takes_no_inputs() {
     assert_eq!(started["data"]["turn"], 2);
     assert_eq!(started["data"]["cause"], "input");
     let users: Vec<Value> = setup
-        .records()
+        .records_of("user")
         .into_iter()
-        .filter(|r| r["k"] == "user" && r["origin"] == "client")
+        .filter(|r| r["origin"] == "client")
         .collect();
     assert_eq!(users.len(), 1);
     assert_eq!(users[0]["turn"], 2);
@@ -1010,9 +1244,9 @@ fn a_resumed_turn_whose_profile_does_not_resolve_fails() {
     let setup = setup(Some("go"));
     append_state(&setup, state_record(SessionState::Running, 1));
     let message = "profile old: not in the config file";
-    let mut frame = resume_frame(&setup);
+    let mut frame = resume_frame(&setup, unreached());
     frame["data"]["resume_provider_error"] = json!(message);
-    let mut worker = spawn(&setup, NO_HOLD);
+    let mut worker = spawn(&setup);
     worker.init(&frame);
     let (started, _) = worker.until("the resumed turn", is_event("turn.started"));
     assert_eq!(started["data"]["cause"], "resume");
@@ -1054,14 +1288,760 @@ fn a_resumed_turn_counts_the_usage_of_steps_stored_before() {
             usage,
         }),
     );
-    let mut worker = spawn(&setup, NO_HOLD);
-    worker.init(&resume_frame(&setup));
+    let fake = FakeProvider::start([text("ok")]);
+    let mut worker = spawn(&setup);
+    worker.init(&resume_frame(&setup, profile(&fake.base_url())));
     let (finished, _) = worker.until("turn end", is_event("turn.finished"));
     assert_eq!(finished["data"]["status"], "completed");
-    let expected = serde_json::to_value(usage).expect("usage encodes");
+    let expected = json!({"input_tokens": 20, "output_tokens": 9, "cache_read_tokens": 2,
+                          "cache_write_tokens": 1});
     assert_eq!(finished["data"]["usage"], expected);
     let last = setup.last_state();
     assert_eq!(last["usage"], expected);
     assert_eq!(last["totals"]["usage"], expected);
     assert_eq!(last["totals"]["turns"], 1);
+    let steps: Vec<Value> = setup
+        .records_of("assistant")
+        .iter()
+        .map(|a| a["step"].clone())
+        .collect();
+    assert_eq!(steps, [json!(1), json!(2)]);
+}
+
+/// The `provider.retrying` and `rate.limited` events of `frames`.
+fn retry_events(frames: &[Value]) -> Vec<Value> {
+    frames
+        .iter()
+        .filter(|f| f["type"] == "provider.retrying" || f["type"] == "rate.limited")
+        .map(|f| {
+            let mut data = f["data"].clone();
+            if let Some(data) = data.as_object_mut() {
+                data.remove("agent_id");
+                data.insert("type".into(), f["type"].clone());
+            }
+            data
+        })
+        .collect()
+}
+
+/// The frames of one turn from its start through its `turn.finished`.
+fn run_turn(setup: &Setup, init: &Value) -> (Value, Vec<Value>) {
+    let mut worker = spawn(setup);
+    worker.init(init);
+    worker.until("turn end", is_event("turn.finished"))
+}
+
+#[test]
+fn thinking_and_its_signature_are_replayed_verbatim_on_the_next_request() {
+    let setup = setup(Some("first"));
+    let sid = setup.sid.clone();
+    let blocks = [
+        Block::thinking(&["weigh ", "it"], "sig-abc"),
+        Block::text(&["One."]),
+    ];
+    let fake = FakeProvider::start([
+        Reply::sse(anthropic_stream(&blocks, "end_turn", TOKENS)),
+        text("Two."),
+    ]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
+    let (finished, before) = worker.until("turn 1 end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed");
+    let reasoning: Vec<&Value> = before
+        .iter()
+        .filter(|f| f["type"] == "agent.reasoning")
+        .map(|f| &f["data"])
+        .collect();
+    assert_eq!(
+        reasoning,
+        [
+            &json!({"agent_id": sid, "summary": "weigh "}),
+            &json!({"agent_id": sid, "summary": "it"}),
+            &json!({"agent_id": sid, "summary": "weigh it", "final": true}),
+        ]
+    );
+    let added = before
+        .iter()
+        .find(|f| f["type"] == "item.added" && f["data"]["item"]["kind"] == "assistant")
+        .expect("the assistant item");
+    assert_eq!(
+        added["data"]["item"]["parts"],
+        json!([{"type": "reasoning", "summary": "weigh it"}, {"type": "text", "text": "One."}])
+    );
+    worker.request(
+        "w1",
+        "session.send",
+        &json!({"session": sid, "text": "second", "grant": true}),
+    );
+    worker.until("turn 2 end", |f| {
+        is_event("turn.finished")(f) && f["data"]["turn"] == 2
+    });
+    let second = fake.requests()[1].json();
+    assert_eq!(
+        second["messages"][2],
+        json!({"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "weigh it", "signature": "sig-abc"},
+            {"type": "text", "text": "One."}
+        ]})
+    );
+    let stored = &setup.records_of("assistant")[0];
+    assert_eq!(stored["native"]["json"], second["messages"][2]["content"]);
+}
+
+#[test]
+fn retryable_failures_are_sent_again_and_a_partial_attempt_is_discarded() {
+    let setup = setup(Some("go"));
+    let mut partial = anthropic_stream(&[Block::text(&["partial"])], "end_turn", TOKENS);
+    partial.truncate(4);
+    let fake = FakeProvider::start([
+        Reply::json(529, &anthropic_error("overloaded_error", "Overloaded")),
+        Reply::sse(partial),
+        text("whole"),
+    ]);
+    let (finished, before) = run_turn(&setup, &init_for(&setup, &fake));
+    assert_eq!(finished["data"]["status"], "completed");
+    let retries = retry_events(&before);
+    assert_eq!(retries.len(), 2, "{retries:#?}");
+    assert_eq!(
+        (
+            &retries[0]["attempt"],
+            &retries[0]["reason"],
+            &retries[0]["discard_partial"]
+        ),
+        (&json!(2), &json!("overloaded"), &json!(false))
+    );
+    assert_eq!(
+        (
+            &retries[1]["attempt"],
+            &retries[1]["reason"],
+            &retries[1]["discard_partial"]
+        ),
+        (&json!(3), &json!("network"), &json!(true))
+    );
+    assert!(retries[0]["delay_ms"].as_u64().is_some_and(|d| d <= 1000));
+    assert!(retries[1]["delay_ms"].as_u64().is_some_and(|d| d <= 2000));
+    let partial_at = before
+        .iter()
+        .position(|f| f["type"] == "agent.text" && f["data"]["text"] == "partial")
+        .expect("the partial delta");
+    let discard_at = before
+        .iter()
+        .position(|f| f["type"] == "provider.retrying" && f["data"]["discard_partial"] == true)
+        .expect("the discard");
+    assert!(partial_at < discard_at);
+    let usages: Vec<&Value> = before.iter().filter(|f| f["type"] == "usage").collect();
+    assert_eq!(usages.len(), 1);
+    let assistants = setup.records_of("assistant");
+    assert_eq!(assistants.len(), 1);
+    assert_eq!(item_text(&assistants[0]), "whole");
+    assert_eq!(fake.requests().len(), 3);
+}
+
+#[test]
+fn a_429_is_waited_out_with_rate_limited_events() {
+    let setup = setup(Some("go"));
+    let fake = FakeProvider::start([
+        Reply::json(429, &anthropic_error("rate_limit_error", "slow down"))
+            .header("retry-after", "1"),
+        text("ok"),
+    ]);
+    let started = Instant::now();
+    let (finished, before) = run_turn(&setup, &init_for(&setup, &fake));
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert_eq!(finished["data"]["status"], "completed");
+    let retries = retry_events(&before);
+    assert_eq!(retries.len(), 2, "{retries:#?}");
+    assert_eq!(retries[0]["type"], "provider.retrying");
+    assert_eq!(retries[0]["reason"], "rate_limited");
+    assert!(retries[0]["delay_ms"].as_u64().is_some_and(|d| d >= 1000));
+    assert_eq!(retries[1]["type"], "rate.limited");
+    assert_eq!(retries[1]["action"], "waiting");
+    assert_eq!(retries[1]["engine"], "ctx-agent");
+    assert_eq!(retries[1]["profile"], "fake");
+    assert!(
+        retries[1]["reset_at"]
+            .as_str()
+            .is_some_and(|t| t.ends_with('Z'))
+    );
+}
+
+#[test]
+fn exhausted_attempts_fail_the_turn_with_the_last_failure() {
+    let retry = Retry {
+        max_attempts: 2,
+        ..Retry::default()
+    };
+    let setup_503 = setup(Some("go"));
+    let fake = FakeProvider::start([
+        Reply::json(503, &anthropic_error("api_error", "down")),
+        Reply::json(503, &anthropic_error("api_error", "still down")),
+    ]);
+    let (finished, before) = run_turn(
+        &setup_503,
+        &init_retry(&setup_503, profile(&fake.base_url()), &retry),
+    );
+    assert_eq!(finished["data"]["status"], "failed");
+    assert_eq!(
+        finished["data"]["error"],
+        json!({"kind": "provider", "message": "after 2 attempts: still down", "http_status": 503})
+    );
+    let retries = retry_events(&before);
+    assert_eq!(retries.len(), 1);
+    assert_eq!(retries[0]["reason"], "server");
+    assert_eq!(setup_503.last_state()["reason"], "provider");
+
+    let setup_429 = setup(Some("go"));
+    let fake = FakeProvider::start([
+        Reply::json(429, &anthropic_error("rate_limit_error", "a")),
+        Reply::json(429, &anthropic_error("rate_limit_error", "b")),
+    ]);
+    let (finished, before) = run_turn(
+        &setup_429,
+        &init_retry(&setup_429, profile(&fake.base_url()), &retry),
+    );
+    assert_eq!(
+        finished["data"]["error"],
+        json!({"kind": "rate_limited", "message": "after 2 attempts: b", "http_status": 429})
+    );
+    let actions: Vec<Value> = retry_events(&before)
+        .into_iter()
+        .filter(|e| e["type"] == "rate.limited")
+        .map(|e| e["action"].clone())
+        .collect();
+    assert_eq!(actions, [json!("waiting"), json!("failing")]);
+}
+
+#[test]
+fn a_retry_after_above_max_wait_ends_the_turn() {
+    let setup = setup(Some("go"));
+    let fake =
+        FakeProvider::start([
+            Reply::json(429, &anthropic_error("rate_limit_error", "later"))
+                .header("retry-after", "600"),
+        ]);
+    let (finished, before) = run_turn(&setup, &init_for(&setup, &fake));
+    assert_eq!(
+        finished["data"]["error"],
+        json!({"kind": "rate_limited", "message": "after 1 attempt: later", "http_status": 429})
+    );
+    let retries = retry_events(&before);
+    assert_eq!(retries.len(), 1);
+    assert_eq!(retries[0]["type"], "rate.limited");
+    assert_eq!(retries[0]["action"], "failing");
+}
+
+#[test]
+fn errors_that_are_not_retried_end_the_turn_by_class() {
+    let refusal = Reply::sse([
+        Frame::event(
+            "message_start",
+            &json!({"type": "message_start", "message": {"usage": {"input_tokens": 3, "output_tokens": 0}}}),
+        ),
+        Frame::event(
+            "message_delta",
+            &json!({"type": "message_delta",
+                    "delta": {"stop_reason": "refusal", "stop_details": {"category": "cyber"}},
+                    "usage": {"output_tokens": 1}}),
+        ),
+        Frame::event("message_stop", &json!({"type": "message_stop"})),
+    ]);
+    let cases = [
+        (
+            Reply::json(
+                401,
+                &anthropic_error("authentication_error", "invalid x-api-key"),
+            ),
+            json!({"kind": "auth", "message": "invalid x-api-key", "http_status": 401}),
+        ),
+        (
+            Reply::json(
+                404,
+                &anthropic_error("not_found_error", "model: fake-model"),
+            ),
+            json!({"kind": "provider", "message": "model: fake-model", "http_status": 404}),
+        ),
+        (
+            Reply::json(
+                402,
+                &anthropic_error("billing_error", "credit balance is too low"),
+            ),
+            json!({"kind": "rate_limited", "message": "credit balance is too low", "http_status": 402}),
+        ),
+        (
+            Reply::json(
+                400,
+                &anthropic_error(
+                    "invalid_request_error",
+                    "prompt is too long: 200001 tokens > 200000 maximum",
+                ),
+            ),
+            json!({"kind": "context_overflow",
+                   "message": "prompt is too long: 200001 tokens > 200000 maximum",
+                   "http_status": 400}),
+        ),
+        (
+            refusal,
+            json!({"kind": "refusal", "message": "the model refused the request (category cyber)"}),
+        ),
+    ];
+    for (reply, error) in cases {
+        let setup = setup(Some("go"));
+        let fake = FakeProvider::start([reply]);
+        let (finished, before) = run_turn(&setup, &init_for(&setup, &fake));
+        assert_eq!(finished["data"]["status"], "failed");
+        assert_eq!(finished["data"]["error"], error);
+        assert!(
+            retry_events(&before)
+                .iter()
+                .all(|e| e["type"] == "rate.limited")
+        );
+        assert!(setup.records_of("assistant").is_empty());
+        assert_eq!(setup.last_state()["reason"], error["kind"]);
+        assert_eq!(fake.requests().len(), 1);
+    }
+}
+
+#[test]
+fn a_refused_step_still_reports_its_usage() {
+    let setup = setup(Some("go"));
+    let fake = FakeProvider::start([Reply::sse(anthropic_stream(&[], "refusal", TOKENS))]);
+    let (finished, before) = run_turn(&setup, &init_for(&setup, &fake));
+    assert_eq!(finished["data"]["error"]["kind"], "refusal");
+    assert_eq!(finished["data"]["usage"], step_usage());
+    assert!(has_type(&before, "usage"));
+    assert_eq!(setup.last_state()["usage"], step_usage());
+}
+
+#[test]
+fn a_thinking_mode_error_is_sent_again_once_with_the_mode_it_names() {
+    let setup = setup(Some("go"));
+    let enabled = anthropic_error(
+        "invalid_request_error",
+        "\"thinking.type.enabled\" is not supported for this model",
+    );
+    let fake = FakeProvider::start([Reply::json(400, &enabled), text("ok")]);
+    let (finished, before) = run_turn(&setup, &init_for(&setup, &fake));
+    assert_eq!(finished["data"]["status"], "completed");
+    let retries = retry_events(&before);
+    assert_eq!(
+        retries,
+        [
+            json!({"type": "provider.retrying", "attempt": 2, "delay_ms": 0,
+                "reason": "thinking_mode", "discard_partial": false})
+        ]
+    );
+    let requests = fake.requests();
+    assert!(requests[0].json().get("thinking").is_none());
+    assert_eq!(requests[1].json()["thinking"]["type"], "adaptive");
+}
+
+#[test]
+fn a_mid_stream_error_is_retried_as_its_type() {
+    let setup = setup(Some("go"));
+    let mut broken = anthropic_stream(&[Block::text(&["par"])], "end_turn", TOKENS);
+    broken.truncate(4);
+    broken.push(Frame::event(
+        "error",
+        &anthropic_error("overloaded_error", "Overloaded"),
+    ));
+    let fake = FakeProvider::start([Reply::sse(broken), text("ok")]);
+    let (finished, before) = run_turn(&setup, &init_for(&setup, &fake));
+    assert_eq!(finished["data"]["status"], "completed");
+    let retries = retry_events(&before);
+    assert_eq!(retries.len(), 1);
+    assert_eq!(
+        (&retries[0]["reason"], &retries[0]["discard_partial"]),
+        (&json!("overloaded"), &json!(true))
+    );
+}
+
+#[test]
+fn the_attach_snapshot_and_an_interrupt_are_served_while_the_stream_is_quiet() {
+    let setup = setup(Some("go"));
+    let sid = setup.sid.clone();
+    let fake = FakeProvider::start([held(LONG)]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
+    worker.streaming();
+    assert_eq!(worker.attempt_threads(), 1);
+    thread::sleep(Duration::from_millis(200));
+
+    let asked = Instant::now();
+    worker.request("w1", "session.attach", &json!({"session": sid}));
+    let snapshot = worker.ok("w1");
+    assert!(asked.elapsed() < Duration::from_secs(1));
+    assert_eq!(snapshot["inflight"]["step"], 1);
+    assert_eq!(snapshot["inflight"]["text"], "working");
+
+    let asked = Instant::now();
+    worker.request("w2", "session.interrupt", &json!({"session": sid}));
+    let (res, before) = worker.until("the interrupt answer", is_res("w2"));
+    assert!(
+        asked.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(res["ok"], true);
+    assert!(finished_interrupted(&before));
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while worker.attempt_threads() > 0 {
+        assert!(Instant::now() < deadline, "the attempt thread still runs");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(worker.child.try_wait().expect("try_wait").is_none());
+    assert_eq!(setup.last_state()["status"], "interrupted");
+}
+
+fn finished_interrupted(frames: &[Value]) -> bool {
+    frames
+        .iter()
+        .any(|f| f["type"] == "turn.finished" && f["data"]["status"] == "interrupted")
+}
+
+#[test]
+fn a_step_over_64_kib_shows_its_tail_and_the_bytes_left_out() {
+    let setup = setup(Some("go"));
+    let sid = setup.sid.clone();
+    let piece = "0123456789abcdef".repeat(64);
+    let mut fragments: Vec<String> = (0..80).map(|_| piece.clone()).collect();
+    fragments[16].insert(23, 'é');
+    fragments[79].push_str(" end of the first part");
+    let first: Vec<&str> = fragments.iter().map(String::as_str).collect();
+    let later = ["tail one", " tail two"];
+    let mut frames = anthropic_stream(
+        &[Block::text(&[first.as_slice(), &later[..]].concat())],
+        "end_turn",
+        TOKENS,
+    );
+    frames.insert(3 + first.len(), Frame::pause(Duration::from_secs(1)));
+    let fake = FakeProvider::start([Reply::sse(frames)]);
+    let whole: String = first.iter().chain(&later).copied().collect();
+    let streamed: String = first.concat();
+
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
+    worker.until("the last delta before the pause", |f| {
+        is_event("agent.text")(f) && f["data"]["text"] == first[first.len() - 1]
+    });
+    worker.request("w1", "session.attach", &json!({"session": sid}));
+    let snapshot = worker.ok("w1");
+    let inflight = &snapshot["inflight"];
+    let omitted = usize::try_from(inflight["text_omitted"].as_u64().expect("omitted count"))
+        .expect("an omitted count in range");
+    let shown = inflight["text"].as_str().expect("text");
+    assert_eq!(omitted, 16_409);
+    assert_eq!(omitted + shown.len(), streamed.len());
+    assert!(shown.len() <= 64 << 10);
+    assert_eq!(&streamed[omitted..], shown);
+    assert_eq!(inflight["reasoning_omitted"], 0);
+
+    let (added, before) = worker.until("the assistant item", |f| {
+        is_event("item.added")(f) && f["data"]["item"]["kind"] == "assistant"
+    });
+    let mut rebuilt = shown.to_owned();
+    for frame in &before {
+        if is_event("agent.text")(frame) && frame["data"].get("final").is_none() {
+            rebuilt.push_str(frame["data"]["text"].as_str().expect("delta"));
+        }
+    }
+    assert_eq!(rebuilt, &whole[omitted..]);
+    assert_eq!(item_text(&added["data"]["item"]), whole);
+}
+
+/// A step that writes `text`, then a tool call the output limit cuts.
+fn cut_call(text: &str) -> Reply {
+    let event = |data: Value| Frame::event(data["type"].as_str().unwrap_or_default(), &data);
+    Reply::sse([
+        event(
+            json!({"type": "message_start", "message": {"usage": {"input_tokens": 10, "output_tokens": 1}}}),
+        ),
+        event(
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        ),
+        event(
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+        ),
+        event(json!({"type": "content_block_stop", "index": 0})),
+        event(json!({"type": "content_block_start", "index": 1,
+                     "content_block": {"type": "tool_use", "id": "toolu_x", "name": "write", "input": {}}})),
+        event(json!({"type": "content_block_delta", "index": 1,
+                     "delta": {"type": "input_json_delta", "partial_json": "{\"path\": \"/tmp/a"}})),
+        event(json!({"type": "content_block_stop", "index": 1})),
+        event(
+            json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 4}}),
+        ),
+        event(json!({"type": "message_stop"})),
+    ])
+}
+
+#[test]
+fn a_cut_call_runs_another_step_and_the_step_cap_holds_across_a_kill() {
+    let setup = setup(Some("go"));
+    let limits = Limits {
+        max_steps_per_turn: 2,
+        ..limits()
+    };
+    let fake = FakeProvider::start([cut_call("one"), held(LONG), cut_call("two")]);
+    let mut first = spawn(&setup);
+    first.init(&init_frame(
+        &setup,
+        Some(profile(&fake.base_url())),
+        None,
+        limits.clone(),
+    ));
+    let (note, _) = first.until("the note", |f| {
+        is_event("item.added")(f) && f["data"]["item"]["origin"] == "note"
+    });
+    assert_eq!(
+        note["data"]["item"]["content"],
+        json!([{"type": "text", "text": "[your last tool call was cut off by the output limit; make smaller calls]"}])
+    );
+    first.streaming();
+    first.request("w1", "session.attach", &json!({"session": setup.sid}));
+    assert_eq!(first.ok("w1")["inflight"]["step"], 2);
+    first.kill();
+
+    let mut worker = spawn(&setup);
+    worker.init(&resume_frame_with(
+        &setup,
+        profile(&fake.base_url()),
+        limits,
+    ));
+    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "failed");
+    assert_eq!(
+        finished["data"]["error"],
+        json!({"kind": "step_limit", "message": "the turn reached max_steps_per_turn (2 steps)"})
+    );
+    assert_eq!(finished["data"]["stop"], "length");
+    let steps: Vec<(Value, String)> = setup
+        .records_of("assistant")
+        .iter()
+        .map(|a| (a["step"].clone(), item_text(a)))
+        .collect();
+    assert_eq!(
+        steps,
+        [(json!(1), "one".to_owned()), (json!(2), "two".to_owned())]
+    );
+    let stored = &setup.records_of("assistant")[0];
+    assert_eq!(stored["parts"].as_array().map(Vec::len), Some(1));
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 3);
+    let resumed = requests[2].json();
+    let messages = resumed["messages"].as_array().expect("messages");
+    assert_eq!(
+        messages.last().map(|m| m["content"][0]["text"].clone()),
+        Some(json!(
+            "[your last tool call was cut off by the output limit; make smaller calls]"
+        ))
+    );
+    assert_eq!(setup.last_state()["reason"], "step_limit");
+}
+
+#[test]
+fn tool_calls_get_not_run_results_and_fail_the_turn() {
+    let setup = setup(Some("go"));
+    let call = Block::call("toolu_7", "shell", &["{\"command\": ", "\"ls\"}"]);
+    let fake = FakeProvider::start([Reply::sse(anthropic_stream(&[call], "tool_use", TOKENS))]);
+    let (finished, _) = run_turn(&setup, &init_for(&setup, &fake));
+    assert_eq!(
+        finished["data"]["error"],
+        json!({"kind": "internal", "message": "tool calls are not available in this build"})
+    );
+    assert_eq!(finished["data"]["stop"], "tool_use");
+    let results = setup.records_of("tool_result");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["call_id"], "toolu_7");
+    assert_eq!(results[0]["ok"], false);
+    assert_eq!(
+        results[0]["content"],
+        json!([{"type": "text", "text": "[not run: tool calls are not available in this build]"}])
+    );
+    let assistant = &setup.records_of("assistant")[0];
+    assert_eq!(assistant["parts"][0]["args"], "{\"command\": \"ls\"}");
+}
+
+#[test]
+fn a_turn_over_turn_max_s_times_out() {
+    let setup = setup(Some("go"));
+    let fake = FakeProvider::start([held(LONG)]);
+    let limits = Limits {
+        turn_max_s: 1,
+        ..limits()
+    };
+    let (finished, _) = run_turn(
+        &setup,
+        &init_frame(&setup, Some(profile(&fake.base_url())), None, limits),
+    );
+    assert_eq!(finished["data"]["status"], "timeout");
+    assert_eq!(
+        finished["data"]["error"],
+        json!({"kind": "turn_timeout", "message": "the turn ran longer than turn_max_s (1 s)"})
+    );
+    assert_eq!(setup.last_state()["reason"], "turn_timeout");
+}
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+/// Terminates TLS with the test server certificate and passes each
+/// request on to `target` over plain TCP, the response back.
+struct TlsFront {
+    port: u16,
+}
+
+impl TlsFront {
+    fn start(target: String) -> Self {
+        let certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_file_iter(fixture("test-server-cert.pem"))
+                .expect("cert file")
+                .map(|c| c.expect("cert"))
+                .collect();
+        let key = PrivateKeyDer::from_pem_file(fixture("test-server-key.pem")).expect("key");
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("server config");
+        let config = Arc::new(config);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a loopback port");
+        let port = listener.local_addr().expect("address").port();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else {
+                    return;
+                };
+                let config = Arc::clone(&config);
+                let target = target.clone();
+                thread::spawn(move || {
+                    let Ok(conn) = ServerConnection::new(config) else {
+                        return;
+                    };
+                    let _ = relay(StreamOwned::new(conn, stream), &target);
+                });
+            }
+        });
+        Self { port }
+    }
+}
+
+/// Reads one request off `tls`, sends it to `target` and copies the
+/// response back until `target` closes.
+fn relay(mut tls: StreamOwned<ServerConnection, TcpStream>, target: &str) -> std::io::Result<()> {
+    let mut request = Vec::new();
+    let mut byte = [0; 1];
+    while !request.ends_with(b"\r\n\r\n") {
+        if tls.read(&mut byte)? == 0 {
+            return Ok(());
+        }
+        request.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&request).to_ascii_lowercase();
+    let length: usize = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    let mut body = vec![0; length];
+    tls.read_exact(&mut body)?;
+    let mut upstream = TcpStream::connect(target)?;
+    upstream.write_all(&request)?;
+    upstream.write_all(&body)?;
+    let mut chunk = [0; 8192];
+    loop {
+        let n = upstream.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        tls.write_all(&chunk[..n])?;
+        tls.flush()?;
+    }
+    tls.conn.send_close_notify();
+    tls.flush()?;
+    let _ = tls.sock.shutdown(Shutdown::Both);
+    Ok(())
+}
+
+#[test]
+fn a_provider_over_https_is_trusted_through_ssl_cert_file() {
+    let fake = FakeProvider::start([text("secure")]);
+    let target = fake.base_url().trim_start_matches("http://").to_owned();
+    let front = TlsFront::start(target);
+    let https = profile(&format!("https://localhost:{}", front.port));
+
+    let trusted = setup(Some("go"));
+    let mut worker = spawn_with(&trusted, |c| {
+        c.env("SSL_CERT_FILE", fixture("test-ca.pem"));
+    });
+    worker.init(&init_frame(&trusted, Some(https.clone()), None, limits()));
+    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed");
+    assert_eq!(item_text(&trusted.records_of("assistant")[0]), "secure");
+    assert_eq!(fake.requests().len(), 1);
+
+    let untrusted = setup(Some("go"));
+    let empty = untrusted.tmp.path().join("empty.pem");
+    fs::write(&empty, "").expect("empty bundle");
+    let retry = Retry {
+        max_attempts: 1,
+        ..Retry::default()
+    };
+    let frame = init_retry(&untrusted, https, &retry);
+    let mut worker = spawn_with(&untrusted, |c| {
+        c.env("SSL_CERT_FILE", &empty);
+    });
+    worker.init(&frame);
+    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "failed");
+    let message = finished["data"]["error"]["message"]
+        .as_str()
+        .expect("message");
+    assert!(message.contains("certificate"), "{message}");
+    assert_eq!(fake.requests().len(), 1);
+}
+
+/// The Anthropic API through a proxy: `CTX_LIVE_PROXY_ORIGIN` is its
+/// origin, without `/v1`, and `CTX_LIVE_PROXY_KEY` its key.
+#[test]
+#[ignore = "calls a live provider"]
+fn anthropic_text_turn() {
+    let origin = std::env::var("CTX_LIVE_PROXY_ORIGIN")
+        .unwrap_or_else(|_| unreachable!("set CTX_LIVE_PROXY_ORIGIN to the proxy origin"));
+    let key = std::env::var("CTX_LIVE_PROXY_KEY")
+        .unwrap_or_else(|_| unreachable!("set CTX_LIVE_PROXY_KEY to the proxy key"));
+    let setup = live_setup();
+    let mut live = profile(&origin);
+    live.provider.api_key = Some(Secret::new(key));
+    live.provider.default_model = Some("claude-sonnet-5-5".into());
+    let mut worker = spawn(&setup);
+    worker.init(&init_frame(&setup, Some(live), None, limits()));
+    let (finished, before) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed", "{finished}");
+    let usage = before
+        .iter()
+        .find(|f| f["type"] == "usage")
+        .expect("a usage event");
+    assert_eq!(usage["data"]["model"], "claude-sonnet-5-5");
+    assert!(
+        usage["data"]["output_tokens"]
+            .as_u64()
+            .is_some_and(|n| n > 0)
+    );
+    assert_eq!(usage["data"]["estimated"], false);
+    let assistant = &setup.records_of("assistant")[0];
+    assert!(!item_text(assistant).trim().is_empty());
+}
+
+/// A session on `claude-sonnet-5-5` whose input asks for a short answer
+/// without tools.
+fn live_setup() -> Setup {
+    setup_with(
+        "claude-sonnet-5-5",
+        Some("Reply with the single word ready. Do not use any tools."),
+    )
 }

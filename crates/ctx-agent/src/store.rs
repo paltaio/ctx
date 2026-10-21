@@ -153,7 +153,8 @@ pub(crate) fn now() -> String {
     rfc3339(SystemTime::now())
 }
 
-fn rfc3339(time: SystemTime) -> String {
+/// `time` as RFC 3339 UTC with milliseconds.
+pub(crate) fn rfc3339(time: SystemTime) -> String {
     let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
     let secs = since.as_secs();
     let (year, month, day) = civil_from_days(secs / 86_400);
