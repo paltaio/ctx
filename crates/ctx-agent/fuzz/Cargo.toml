@@ -1,0 +1,29 @@
+[package]
+name = "ctx-agent-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+ctx-agent = { path = "..", default-features = false }
+libfuzzer-sys = "0.4"
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "ws_frames"
+path = "fuzz_targets/ws_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "upgrade"
+path = "fuzz_targets/upgrade.rs"
+test = false
+doc = false
+bench = false

@@ -43,17 +43,7 @@ macro_rules! wire_enum {
                 wire_type: &str,
                 data: serde_json::Value,
             ) -> Result<Self, crate::protocol::DecodeError> {
-                let data = match data {
-                    serde_json::Value::Null => serde_json::Value::Object(serde_json::Map::new()),
-                    serde_json::Value::Object(_) => data,
-                    _ => {
-                        return Err(crate::protocol::DecodeError::Payload(
-                            <serde_json::Error as serde::de::Error>::custom(
-                                "data must be an object",
-                            ),
-                        ));
-                    }
-                };
+                let data = crate::protocol::object_data(data)?;
                 match wire_type {
                     $($wire => serde::Deserialize::deserialize(data)
                         .map(Self::$variant)
@@ -224,6 +214,24 @@ impl fmt::Display for DecodeError {
 }
 
 impl std::error::Error for DecodeError {}
+
+/// Reads absent or `null` data as an empty object; any other non-object
+/// data is a payload error.
+fn object_data(data: Value) -> Result<Value, DecodeError> {
+    match data {
+        Value::Null => Ok(Value::Object(serde_json::Map::new())),
+        Value::Object(_) => Ok(data),
+        _ => Err(DecodeError::Payload(serde::de::Error::custom(
+            "data must be an object",
+        ))),
+    }
+}
+
+/// Decodes the `data` of a frame whose type the caller already knows, by
+/// the rules of [`Request::decode`].
+pub(crate) fn decode_data<T: serde::de::DeserializeOwned>(data: Value) -> Result<T, DecodeError> {
+    T::deserialize(object_data(data)?).map_err(DecodeError::Payload)
+}
 
 #[cfg(test)]
 mod tests {

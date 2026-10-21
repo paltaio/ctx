@@ -2,6 +2,7 @@
 //! clients over a WebSocket or stdio JSONL protocol.
 
 mod cli;
+mod start;
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -19,17 +20,25 @@ fn main() -> ExitCode {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| UsageError::NotUtf8)
         .and_then(cli::parse);
-    match args {
-        Ok(Command::Version) => version(),
-        Ok(command) => {
-            report(&format!("ctx-agent {}: not implemented", command.name()));
-            ExitCode::FAILURE
-        }
+    let command = match args {
+        Ok(Command::Version) => return version(),
+        Ok(command) => command,
         Err(err) => {
             report(&err.to_string());
-            ExitCode::from(2)
+            return ExitCode::from(2);
         }
+    };
+    let checked = match &command {
+        Command::Serve(args) => start::serve(args),
+        Command::Stdio(args) => start::stdio(args),
+        _ => Ok(()),
+    };
+    if let Err(err) = checked {
+        report(&format!("ctx-agent {}: {err}", command.name()));
+        return ExitCode::from(2);
     }
+    report(&format!("ctx-agent {}: not implemented", command.name()));
+    ExitCode::FAILURE
 }
 
 fn version() -> ExitCode {
