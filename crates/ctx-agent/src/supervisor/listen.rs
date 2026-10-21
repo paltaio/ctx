@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use super::conn::handler;
-use super::{ConnId, Msg};
+use super::{ConnIds, Msg};
 use crate::log;
 use crate::token::Token;
 use crate::transport::{ServeError, Settings, serve_ws};
@@ -30,6 +30,7 @@ pub(super) struct Listener {
     /// Cleared when the supervisor stops; new connections are then closed
     /// at once.
     pub(super) accepting: Arc<AtomicBool>,
+    pub(super) ids: Arc<ConnIds>,
 }
 
 /// Binds the address and starts the accept thread. The bound address is
@@ -53,11 +54,11 @@ fn accept(socket: &TcpListener, listener: Listener, tx: &Sender<Msg>) {
         max_outstanding,
         stack,
         accepting,
+        ids,
         ..
     } = listener;
     let token = Arc::new(token);
     let open = Arc::new(AtomicU32::new(0));
-    let mut next: u64 = 0;
     for stream in socket.incoming() {
         let stream = match stream {
             Ok(stream) => stream,
@@ -70,8 +71,7 @@ fn accept(socket: &TcpListener, listener: Listener, tx: &Sender<Msg>) {
         if !accepting.load(Ordering::SeqCst) {
             continue;
         }
-        next += 1;
-        let conn = ConnId(next);
+        let conn = ids.next();
         let token = Arc::clone(&token);
         let open = Arc::clone(&open);
         let tx = tx.clone();

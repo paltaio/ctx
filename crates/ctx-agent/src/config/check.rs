@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use rustls::pki_types::ServerName;
 use ureq::http::Uri;
 
 /// Why an outbound URL is refused.
@@ -19,6 +20,12 @@ pub enum UrlError {
     },
     /// A plain-text URL to a host that is not loopback.
     PlainText { scheme: &'static str },
+    /// A port that is not a number from 0 to 65535.
+    Port,
+    /// A user name or password in the URL.
+    UserInfo,
+    /// A `wss` host that a certificate cannot name.
+    ServerName,
 }
 
 impl fmt::Display for UrlError {
@@ -29,6 +36,11 @@ impl fmt::Display for UrlError {
             Self::PlainText { scheme } => {
                 write!(f, "{scheme} needs a loopback host or allow_http = true")
             }
+            Self::Port => f.write_str("the port is not a number from 0 to 65535"),
+            Self::UserInfo => f.write_str(
+                "the URL carries a user name or password; put credentials in connect.headers",
+            ),
+            Self::ServerName => f.write_str("the host is not a valid TLS server name"),
         }
     }
 }
@@ -38,21 +50,130 @@ impl std::error::Error for UrlError {}
 /// Checks a provider `base_url` or an update URL: `https` passes, `http`
 /// passes for a loopback host or when `allow_http` is set.
 pub fn check_http_url(url: &str, allow_http: bool) -> Result<(), UrlError> {
-    check_url(url, "https", "http", allow_http)
+    check_url(url, "https", "http", allow_http).map(drop)
 }
 
-/// Checks a connect-out URL: `wss` passes, `ws` passes for a loopback host
-/// or when `allow_http` is set.
-pub fn check_ws_url(url: &str, allow_http: bool) -> Result<(), UrlError> {
-    check_url(url, "wss", "ws", allow_http)
+/// Checks a connect-out URL and returns what a dial needs from it: `wss`
+/// passes when its host can be named by a certificate, `ws` passes for a
+/// loopback host or when `allow_http` is set. The URL carries no user info,
+/// and a port is a number from 0 to 65535.
+pub fn check_ws_url(url: &str, allow_http: bool) -> Result<WsUrl, UrlError> {
+    let (uri, secure) = check_url(url, "wss", "ws", allow_http)?;
+    let authority = uri.authority().map_or("", |a| a.as_str());
+    if authority.contains('@') {
+        return Err(UrlError::UserInfo);
+    }
+    if has_bad_port(&uri, authority) {
+        return Err(UrlError::Port);
+    }
+    let host = uri.host().unwrap_or_default().to_owned();
+    let server_name = if secure {
+        Some(ServerName::try_from(bare(&host).to_owned()).map_err(|_| UrlError::ServerName)?)
+    } else {
+        None
+    };
+    let (port, authority) = match uri.port() {
+        Some(port) => (port.as_u16(), format!("{host}:{}", port.as_str())),
+        None => (if secure { 443 } else { 80 }, host.clone()),
+    };
+    let path = match uri.path() {
+        "" => "/",
+        path => path,
+    };
+    let path = match uri.query() {
+        Some(query) => format!("{path}?{query}"),
+        None => path.to_owned(),
+    };
+    Ok(WsUrl {
+        text: url.to_owned(),
+        server_name,
+        host,
+        port,
+        authority,
+        path,
+    })
 }
 
+/// A connect-out URL that passed [`check_ws_url`], read from its text as
+/// written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsUrl {
+    text: String,
+    /// The name the certificate must carry; `None` for `ws`.
+    server_name: Option<ServerName<'static>>,
+    /// As in the URL: an IPv6 address keeps its brackets.
+    host: String,
+    port: u16,
+    /// The `Host` header: the host, and the port when the URL has one.
+    authority: String,
+    /// The request target: the path, `/` when empty, and the query.
+    path: String,
+}
+
+impl WsUrl {
+    /// The URL as configured.
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    pub fn server_name(&self) -> Option<&ServerName<'static>> {
+        self.server_name.as_ref()
+    }
+
+    /// The host without the brackets of an IPv6 address.
+    pub fn host(&self) -> &str {
+        bare(&self.host)
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn authority(&self) -> &str {
+        &self.authority
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+/// The scheme, host and port: never the path or query, which may carry
+/// credentials.
+impl fmt::Display for WsUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scheme = if self.server_name.is_some() {
+            "wss"
+        } else {
+            "ws"
+        };
+        write!(f, "{scheme}://{}:{}", self.host, self.port)
+    }
+}
+
+/// Whether the authority names a port that the parse dropped because it is
+/// not a `u16`. An empty port, as in `ws://h:/`, is the default one.
+fn has_bad_port(uri: &Uri, authority: &str) -> bool {
+    let port_text = match authority.rsplit_once(']') {
+        Some((_, after)) => after.strip_prefix(':'),
+        None => authority.rsplit_once(':').map(|(_, port)| port),
+    };
+    port_text.is_some_and(|text| !text.is_empty()) && uri.port().is_none()
+}
+
+fn bare(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+/// The parsed URL, and whether its scheme is the secure one.
 fn check_url(
     url: &str,
     secure: &'static str,
     plain: &'static str,
     allow_http: bool,
-) -> Result<(), UrlError> {
+) -> Result<(Uri, bool), UrlError> {
     let uri: Uri = url.parse().map_err(|_| UrlError::Malformed)?;
     let (Some(scheme), Some(host)) = (uri.scheme_str(), uri.host()) else {
         return Err(UrlError::Malformed);
@@ -61,13 +182,13 @@ fn check_url(
         return Err(UrlError::Malformed);
     }
     if scheme.eq_ignore_ascii_case(secure) {
-        return Ok(());
+        return Ok((uri, true));
     }
     if !scheme.eq_ignore_ascii_case(plain) {
         return Err(UrlError::Scheme { secure, plain });
     }
     if allow_http || is_loopback_host(host) {
-        Ok(())
+        Ok((uri, false))
     } else {
         Err(UrlError::PlainText { scheme: plain })
     }
@@ -177,10 +298,7 @@ mod tests {
     fn secure_schemes_always_pass() {
         assert_eq!(check_http_url("https://api.anthropic.com", false), Ok(()));
         assert_eq!(check_http_url("HTTPS://api.openai.com/v1", false), Ok(()));
-        assert_eq!(
-            check_ws_url("wss://fleet.example/agents/connect", false),
-            Ok(())
-        );
+        assert!(check_ws_url("wss://fleet.example/agents/connect", false).is_ok());
     }
 
     #[test]
@@ -211,7 +329,69 @@ mod tests {
             check_ws_url("ws://fleet.example/connect", false),
             Err(UrlError::PlainText { scheme: "ws" })
         );
-        assert_eq!(check_ws_url("ws://127.0.0.1:9000/connect", false), Ok(()));
+        assert!(check_ws_url("ws://127.0.0.1:9000/connect", false).is_ok());
+    }
+
+    fn ws(url: &str) -> WsUrl {
+        check_ws_url(url, true).expect("a connect-out URL")
+    }
+
+    #[test]
+    fn connect_out_urls_keep_their_text_as_written() {
+        let u = ws("wss://fleet.example/agents/connect?site=7");
+        assert!(u.server_name().is_some());
+        assert_eq!(u.port(), 443);
+        assert_eq!(u.authority(), "fleet.example");
+        assert_eq!(u.path(), "/agents/connect?site=7");
+        assert_eq!(u.to_string(), "wss://fleet.example:443");
+        assert_eq!(u.as_str(), "wss://fleet.example/agents/connect?site=7");
+
+        let u = ws("WS://127.0.0.1:7000");
+        assert!(u.server_name().is_none());
+        assert_eq!((u.host(), u.port()), ("127.0.0.1", 7000));
+        assert_eq!(u.authority(), "127.0.0.1:7000");
+        assert_eq!(u.path(), "/");
+
+        let u = ws("ws://[::1]:80/a/../b?x");
+        assert_eq!(u.host(), "::1");
+        assert_eq!(u.authority(), "[::1]:80");
+        assert_eq!(u.path(), "/a/../b?x");
+        assert_eq!(ws("ws://h").port(), 80);
+        assert_eq!(ws("ws://h:/").port(), 80);
+        assert!(ws("wss://[::1]/").server_name().is_some());
+    }
+
+    #[test]
+    fn connect_out_ports_are_numbers_that_fit_16_bits() {
+        for url in [
+            "ws://127.0.0.1:70000/",
+            "wss://h:4430x/",
+            "ws://h:8x/",
+            "ws://[::1]:65536/",
+        ] {
+            assert_eq!(check_ws_url(url, true), Err(UrlError::Port), "{url}");
+        }
+        assert_eq!(ws("ws://h:65535/").port(), 65535);
+        assert_eq!(ws("ws://h:0/").port(), 0);
+    }
+
+    #[test]
+    fn connect_out_urls_carry_no_user_info() {
+        for url in [
+            "wss://user:secret@fleet.example/c",
+            "ws://user@127.0.0.1:9/",
+        ] {
+            assert_eq!(check_ws_url(url, true), Err(UrlError::UserInfo), "{url}");
+        }
+    }
+
+    #[test]
+    fn wss_hosts_must_be_tls_server_names() {
+        assert_eq!(
+            check_ws_url("wss://bad_name!/", false),
+            Err(UrlError::ServerName)
+        );
+        assert!(check_ws_url("ws://bad_name/", true).is_ok());
     }
 
     #[test]

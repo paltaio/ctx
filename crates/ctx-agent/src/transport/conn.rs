@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use super::hello::{Gate, PRE_HELLO_FRAME_BYTES, Verdict, too_large};
 use super::upgrade::{self, HeadError, Rejection};
 use super::ws::{self, CloseCode, CloseFrame, Endpoint, FrameReader, Message, Opcode, ReadError};
-use super::{Inbound, Out, Outbound, Queue, Settings, Timeouts, deliver, spawn};
+use super::{Inbound, Out, Outbound, Queue, Settings, Timeouts, deliver, spawn, tls};
 use crate::protocol::{Frame, Mode, ResFrame};
 use crate::token::Token;
 
@@ -60,10 +60,13 @@ pub fn serve_ws(
     mut handler: impl FnMut(Inbound),
 ) -> Result<(), ServeError> {
     let timeouts = settings.timeouts;
-    stream.set_nodelay(true)?;
-    stream.set_write_timeout(Some(timeouts.silence))?;
-    let socket = stream.try_clone()?;
-    let mut input = BufReader::new(Timed::new(stream, timeouts.hello));
+    let Sockets {
+        control: socket,
+        input,
+        output,
+    } = sockets(stream, timeouts)?;
+    let output = Output::Plain(output);
+    let mut input = BufReader::new(Input::Plain(input));
     let request = match upgrade::read_head(&mut input) {
         Ok(head) => upgrade::parse_request(&head),
         Err(HeadError::TooLong) => Err(Rejection::BadRequest),
@@ -89,37 +92,144 @@ pub fn serve_ws(
     let started = (&socket)
         .write_all(upgrade::switching_response(&request.key).as_bytes())
         .and_then(|()| {
-            run(
-                &socket,
+            let upgraded = Upgraded {
+                socket,
                 input,
-                Endpoint::Server,
-                gate,
-                settings,
-                &mut handler,
-            )
+                output,
+                endpoint: Endpoint::Server,
+            };
+            run(upgraded, gate, None, settings, &mut handler)
         });
     handler(Inbound::Closed);
     started.map_err(ServeError::Io)
 }
 
-/// Runs an upgraded connection until it ends. Fails only when the writer
-/// thread cannot start.
-fn run(
-    stream: &TcpStream,
-    input: BufReader<Timed>,
-    endpoint: Endpoint,
+/// The handles of one socket.
+pub(super) struct Sockets {
+    /// Shut down to end the connection.
+    pub(super) control: TcpStream,
+    /// Reads time out after the hello timeout until a deadline is set.
+    pub(super) input: Timed,
+    pub(super) output: TcpStream,
+}
+
+/// Prepares an accepted or dialed socket: no Nagle delay, and the silence
+/// limit as its write timeout.
+pub(super) fn sockets(stream: TcpStream, timeouts: Timeouts) -> io::Result<Sockets> {
+    stream.set_nodelay(true)?;
+    stream.set_write_timeout(Some(timeouts.silence))?;
+    Ok(Sockets {
+        control: stream.try_clone()?,
+        output: stream.try_clone()?,
+        input: Timed::new(stream, timeouts.hello),
+    })
+}
+
+/// The read side of a connection: the socket, or TLS over it.
+pub(super) enum Input {
+    Plain(Timed),
+    Tls(tls::Reader),
+}
+
+impl Input {
+    fn timed(&mut self) -> &mut Timed {
+        match self {
+            Self::Plain(timed) => timed,
+            Self::Tls(reader) => reader.get_mut(),
+        }
+    }
+}
+
+impl Read for Input {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(timed) => timed.read(buf),
+            Self::Tls(reader) => reader.read(buf),
+        }
+    }
+}
+
+/// The write side of a connection.
+pub(super) enum Output {
+    Plain(TcpStream),
+    Tls(tls::Writer),
+}
+
+impl Output {
+    fn socket(&self) -> &TcpStream {
+        match self {
+            Self::Plain(stream) => stream,
+            Self::Tls(writer) => writer.socket(),
+        }
+    }
+
+    /// Ends TLS with `close_notify`; nothing to do on a plain socket.
+    fn close_notify(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(_) => Ok(()),
+            Self::Tls(writer) => writer.close_notify(),
+        }
+    }
+}
+
+impl Write for Output {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.write(buf),
+            Self::Tls(writer) => writer.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.flush(),
+            Self::Tls(writer) => writer.flush(),
+        }
+    }
+}
+
+/// A connection past its HTTP upgrade. Bytes the peer sent after the
+/// upgrade head may wait in `input`'s buffer.
+pub(super) struct Upgraded {
+    /// Shut down to end the connection.
+    pub(super) socket: TcpStream,
+    pub(super) input: BufReader<Input>,
+    pub(super) output: Output,
+    pub(super) endpoint: Endpoint,
+}
+
+/// Runs an upgraded connection until it ends, sending `first` before any
+/// response. Fails when `first` cannot be queued or the writer thread
+/// cannot start.
+pub(super) fn run(
+    upgraded: Upgraded,
     mut gate: Gate<'_>,
+    first: Option<&Frame>,
     settings: &Settings,
     handler: &mut impl FnMut(Inbound),
 ) -> io::Result<()> {
+    let Upgraded {
+        socket,
+        mut input,
+        output,
+        endpoint,
+    } = upgraded;
+    let stream = &socket;
     let timeouts = settings.timeouts;
     let (outbound, rx) = Outbound::new(settings);
+    if let Input::Tls(reader) = input.get_mut() {
+        reader.wake_with(outbound.tx.clone());
+    }
+    if let Some(frame) = first {
+        outbound
+            .send(frame)
+            .map_err(|e| io::Error::other(format!("cannot queue the first frame: {e}")))?;
+    }
     let pong = Arc::new(Mutex::new(None));
-    let out = stream.try_clone()?;
     let writer_pong = Arc::clone(&pong);
     let queue = Arc::clone(&outbound.queue);
     let writer = spawn("ws-writer", settings.thread_stack_bytes, move || {
-        write_frames(&out, &rx, &writer_pong, &queue, endpoint, timeouts);
+        write_frames(output, &rx, &writer_pong, &queue, endpoint, timeouts);
     })?;
     let mut frames = FrameReader::new(input, endpoint, PRE_HELLO_FRAME_BYTES);
     match read_frames(&mut frames, &mut gate, &outbound, &pong, handler, settings) {
@@ -178,14 +288,14 @@ fn take_pong(slot: &PongSlot) -> Option<Vec<u8>> {
 }
 
 fn read_frames(
-    frames: &mut FrameReader<BufReader<Timed>>,
+    frames: &mut FrameReader<BufReader<Input>>,
     gate: &mut Gate<'_>,
     outbound: &Outbound,
     pong: &PongSlot,
     handler: &mut impl FnMut(Inbound),
     settings: &Settings,
 ) -> End {
-    let timed = frames.get_mut().get_mut();
+    let timed = frames.get_mut().get_mut().timed();
     timed.deadline = Some(Instant::now() + settings.timeouts.hello);
     timed.silence = Some(Silence::new(settings.timeouts.silence));
     let mut limit = PRE_HELLO_FRAME_BYTES;
@@ -210,7 +320,7 @@ fn read_frames(
         if outbound.is_slow() {
             return End::Slow;
         }
-        frames.get_mut().get_mut().deadline = None;
+        frames.get_mut().get_mut().timed().deadline = None;
         let verdict = gate.on_text(&text);
         if matches!(verdict, Verdict::Ready(..)) {
             limit = settings.limits.max_frame_bytes;
@@ -246,14 +356,14 @@ fn queue_pong(slot: &PongSlot, outbound: &Outbound, payload: Vec<u8>) {
 /// dropped. A failed write shuts the socket down at once, without a close
 /// frame.
 fn write_frames(
-    stream: &TcpStream,
+    output: Output,
     rx: &Receiver<Out>,
     pong: &PongSlot,
     queue: &Queue,
     endpoint: Endpoint,
     timeouts: Timeouts,
 ) {
-    let mut w = BufWriter::new(stream);
+    let mut w = BufWriter::new(output);
     let mut next_ping = Instant::now() + timeouts.ping;
     loop {
         let out = match rx.recv_timeout(next_ping.saturating_duration_since(Instant::now())) {
@@ -284,14 +394,15 @@ fn write_frames(
                     Some(code) => ws::write_close(&mut w, endpoint, code, ""),
                     None => ws::write_frame(&mut w, endpoint, Opcode::Close, &[]),
                 }
-                .and_then(|()| w.flush());
-                let _ = stream.shutdown(Shutdown::Write);
+                .and_then(|()| w.flush())
+                .and_then(|()| w.get_mut().close_notify());
+                let _ = w.get_ref().socket().shutdown(Shutdown::Write);
                 linger(rx, timeouts.linger);
-                let _ = stream.shutdown(Shutdown::Both);
+                let _ = w.get_ref().socket().shutdown(Shutdown::Both);
                 return;
             }
             Out::Done => return,
-            Out::Slow => Ok(()),
+            Out::Slow | Out::Flush => Ok(()),
         };
         let written = written.and_then(|()| {
             let now = Instant::now();
@@ -302,7 +413,7 @@ fn write_frames(
             ws::write_frame(&mut w, endpoint, Opcode::Ping, &[])
         });
         if written.and_then(|()| w.flush()).is_err() {
-            let _ = stream.shutdown(Shutdown::Both);
+            let _ = w.get_ref().socket().shutdown(Shutdown::Both);
             return;
         }
     }
@@ -322,8 +433,8 @@ fn linger(rx: &Receiver<Out>, limit: Duration) {
 /// Reads and drops input until the peer closes or `limit` passes, so
 /// unread input does not turn the close into a reset that loses the frames
 /// sent last.
-fn discard(input: &mut BufReader<Timed>, limit: Duration) {
-    let timed = input.get_mut();
+fn discard(input: &mut BufReader<Input>, limit: Duration) {
+    let timed = input.get_mut().timed();
     timed.deadline = Some(Instant::now() + limit);
     timed.silence = None;
     let _ = io::copy(input, &mut io::sink());
@@ -333,7 +444,7 @@ fn discard(input: &mut BufReader<Timed>, limit: Duration) {
 /// silence timer runs out, whichever comes first. With neither set, reads
 /// wait without a limit. A read that starts after the silence timer ran
 /// out still returns bytes that have already arrived.
-struct Timed {
+pub(super) struct Timed {
     stream: TcpStream,
     deadline: Option<Instant>,
     silence: Option<Silence>,
@@ -355,7 +466,7 @@ impl Silence {
 }
 
 impl Timed {
-    fn new(stream: TcpStream, limit: Duration) -> Self {
+    pub(super) fn new(stream: TcpStream, limit: Duration) -> Self {
         Self {
             stream,
             deadline: Some(Instant::now() + limit),

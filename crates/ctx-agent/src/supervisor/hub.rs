@@ -14,7 +14,7 @@ use super::end::EndOp;
 use super::recovery::restart_backoff;
 use super::rows::{Parked, Sessions};
 use super::workers::{KILL_AFTER, Worker};
-use super::{ConnId, Mode, Msg, Options, STDIO_CONN, WorkerId, listen, signals};
+use super::{ConnId, ConnIds, Mode, Msg, Options, STDIO_CONN, WorkerId, connect, listen, signals};
 use crate::config::{ConfigFile, Limits, Live, Start};
 use crate::internal::ShutdownReason;
 use crate::log::{self, Level};
@@ -220,26 +220,44 @@ impl Hub {
         Ok(hub)
     }
 
-    /// Starts the listener of `serve`, or the stdio connection.
+    /// Starts the listener and the connect-out link of `serve`, or the
+    /// stdio connection.
     fn connect(&mut self, mode: Mode, boot: &Start, settings: Settings) -> Result<(), ExitCode> {
         match mode {
-            Mode::Serve { token: Some(token) } if boot.listen.enabled => {
-                let reserved = u32::from(boot.connect.url.is_some());
-                let listener = listen::Listener {
-                    addr: boot.listen.addr,
-                    token,
-                    settings,
-                    limit: self.limits.max_connections.saturating_sub(reserved),
-                    max_outstanding: self.limits.max_outstanding_requests,
-                    stack: self.stack,
-                    accepting: Arc::clone(&self.accepting),
-                };
-                if let Err(e) = listen::start(listener, self.tx.clone()) {
-                    log::error(format_args!("cannot listen on {}: {e}", boot.listen.addr));
-                    return Err(ExitCode::FAILURE);
+            Mode::Serve { token, connect } => {
+                let ids = Arc::new(ConnIds::default());
+                if let Some(token) = token {
+                    let reserved = u32::from(connect.is_some());
+                    let listener = listen::Listener {
+                        addr: boot.listen.addr,
+                        token,
+                        settings,
+                        limit: self.limits.max_connections.saturating_sub(reserved),
+                        max_outstanding: self.limits.max_outstanding_requests,
+                        stack: self.stack,
+                        accepting: Arc::clone(&self.accepting),
+                        ids: Arc::clone(&ids),
+                    };
+                    if let Err(e) = listen::start(listener, self.tx.clone()) {
+                        log::error(format_args!("cannot listen on {}: {e}", boot.listen.addr));
+                        return Err(ExitCode::FAILURE);
+                    }
+                }
+                if let Some(identity) = connect {
+                    let link = connect::Link {
+                        settings,
+                        max_outstanding: self.limits.max_outstanding_requests,
+                        stack: self.stack,
+                        ids,
+                        accepting: Arc::clone(&self.accepting),
+                    };
+                    if let Err(e) = connect::start(&boot.connect, &identity, link, self.tx.clone())
+                    {
+                        log::error(format_args!("cannot start the connect-out link: {e}"));
+                        return Err(ExitCode::FAILURE);
+                    }
                 }
             }
-            Mode::Serve { .. } => {}
             Mode::Stdio => {
                 let tx = self.tx.clone();
                 let max_outstanding = self.limits.max_outstanding_requests;

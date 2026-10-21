@@ -1,12 +1,13 @@
 //! `ctx-agent stdio` and `ctx-agent serve` driven end to end by a client
 //! over stdio or WebSocket, with real worker processes.
 
+use std::assert_matches;
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,10 +18,13 @@ use std::time::{Duration, Instant};
 use ctx_agent::protocol::{CompactionTrigger, ItemRange};
 use ctx_agent::store::{Item, NewCompaction, Record, StateDir, TailRecord, WorkerSession};
 use ctx_agent::transport::upgrade;
-use ctx_agent::transport::ws::{self, Endpoint, FrameReader, Message, Opcode};
+use ctx_agent::transport::ws::{self, CloseFrame, Endpoint, FrameReader, Message, Opcode};
 use nix::errno::Errno;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -30,6 +34,7 @@ const WAIT: Duration = Duration::from_secs(20);
 const KILL_AFTER: Duration = Duration::from_secs(5);
 const HOLD_VAR: &str = "CTX_AGENT_TEST_PLACEHOLDER_HOLD_S";
 const BACKOFF_VAR: &str = "CTX_AGENT_TEST_CRASH_BACKOFF_MS";
+const REDIAL_VAR: &str = "CTX_AGENT_TEST_REDIAL_MS";
 /// A turn held long enough to kill its worker during it, short enough
 /// for its resumed run to finish.
 const CRASH_HOLD: &str = "3";
@@ -54,6 +59,12 @@ impl Env {
     /// `top` holds top-level config lines, `limits` lines for the
     /// `[limits]` table.
     fn with_config(top: &str, limits: &str) -> Self {
+        Self::with_tables(top, limits, "")
+    }
+
+    /// Like [`Env::with_config`], with `tables` written after the
+    /// `[limits]` table.
+    fn with_tables(top: &str, limits: &str, tables: &str) -> Self {
         let tmp = tempfile::tempdir().expect("temp dir");
         fs::create_dir(tmp.path().join("etc")).expect("etc");
         fs::create_dir(tmp.path().join("work")).expect("work");
@@ -65,7 +76,7 @@ impl Env {
                  base_url = \"http://127.0.0.1:9/v1\"\ndefault_model = \"fake-model\"\n\n\
                  [providers.keyed]\ndialect = \"chat\"\nbase_url = \"http://127.0.0.1:9/v1\"\n\
                  default_model = \"keyed-model\"\napi_key = \"sk-test\"\n\n\
-                 [limits]\n{limits}\n"
+                 [limits]\n{limits}\n\n{tables}\n"
             ),
         )
         .expect("config");
@@ -95,6 +106,7 @@ impl Env {
             .args(["--log-level", "debug"])
             .env(HOLD_VAR, hold)
             .env(BACKOFF_VAR, self.backoff_ms)
+            .env(REDIAL_VAR, "50")
             .env("HOME", self.work());
         command
     }
@@ -368,6 +380,19 @@ fn serve(env: &Env, hold: &str) -> (Child, String, String) {
         .stderr(Stdio::piped())
         .spawn()
         .expect("serve starts");
+    let lines = log_lines(&mut child);
+    let line = log_line(&lines, " listening on ");
+    let (_, addr) = line
+        .split_once(" listening on ")
+        .expect("the listen address");
+    let addr = addr.trim().to_owned();
+    let token = fs::read_to_string(env.tmp.path().join("etc/token")).expect("token");
+    (child, addr, token.trim().to_owned())
+}
+
+/// The lines a child writes to its piped stderr, also copied to the test's
+/// stderr.
+fn log_lines(child: &mut Child) -> Receiver<String> {
     let stderr = child.stderr.take().expect("stderr is piped");
     let (tx, lines) = mpsc::channel();
     thread::spawn(move || {
@@ -379,18 +404,21 @@ fn serve(env: &Env, hold: &str) -> (Child, String, String) {
             let _ = tx.send(line);
         }
     });
+    lines
+}
+
+/// The first line from `lines` that contains `needle`.
+fn log_line(lines: &Receiver<String>, needle: &str) -> String {
     let deadline = Instant::now() + WAIT;
-    let addr = loop {
+    loop {
         let left = deadline.saturating_duration_since(Instant::now());
         let line = lines
             .recv_timeout(left)
-            .unwrap_or_else(|_| unreachable!("serve logged no listen address"));
-        if let Some((_, addr)) = line.split_once(" listening on ") {
-            break addr.trim().to_owned();
+            .unwrap_or_else(|_| unreachable!("no log line with {needle:?} within {WAIT:?}"));
+        if line.contains(needle) {
+            return line;
         }
-    };
-    let token = fs::read_to_string(env.tmp.path().join("etc/token")).expect("token");
-    (child, addr, token.trim().to_owned())
+    }
 }
 
 /// Sends a WebSocket upgrade request and reads the server's answer.
@@ -404,7 +432,7 @@ fn ws_upgrade(
     let mut stream = TcpStream::connect(addr).expect("connect");
     let key = upgrade::new_key().expect("key");
     stream
-        .write_all(upgrade::client_request(addr, "/ws", &key, &[]).as_bytes())
+        .write_all(upgrade::client_request(addr, "/ws", &key, []).as_bytes())
         .expect("upgrade request");
     let mut input = BufReader::new(stream.try_clone().expect("clone"));
     let head = upgrade::read_head(&mut input).expect("response head");
@@ -1941,4 +1969,404 @@ fn stdin_end_during_a_backoff_interrupts_the_turn_and_exits_0() {
     assert_eq!(last["state"], "completed");
     assert_eq!(last["reason"], "interrupted");
     assert_eq!(last["status"], "interrupted");
+}
+
+type TlsStream = StreamOwned<ServerConnection, TcpStream>;
+
+trait Duplex: Read + Write + Send {
+    fn tls(&mut self) -> Option<&mut TlsStream> {
+        None
+    }
+}
+
+impl Duplex for TcpStream {}
+
+impl Duplex for TlsStream {
+    fn tls(&mut self) -> Option<&mut TlsStream> {
+        Some(self)
+    }
+}
+
+/// What a connect-out link dials: a server that accepts the upgrade, then
+/// plays the client.
+struct Remote {
+    listener: TcpListener,
+    tls: Option<Arc<ServerConfig>>,
+}
+
+/// One accepted upgrade.
+struct Dialed {
+    /// The request line.
+    start: String,
+    /// The header fields in the order sent, names as sent.
+    fields: Vec<(String, String)>,
+    peer: Peer,
+}
+
+impl Dialed {
+    /// The values of the fields named `name`, compared case-insensitively.
+    fn field(&self, name: &str) -> Vec<&str> {
+        self.fields
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+            .collect()
+    }
+}
+
+/// The remote's end of an upgraded connection.
+struct Peer {
+    frames: FrameReader<BufReader<Box<dyn Duplex>>>,
+    next: u32,
+}
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+fn hostname() -> String {
+    fs::read_to_string("/proc/sys/kernel/hostname")
+        .expect("hostname")
+        .trim_end()
+        .to_owned()
+}
+
+impl Remote {
+    fn plain() -> Self {
+        Self::bind(None)
+    }
+
+    /// Serves TLS with the test server certificate, issued by the test CA
+    /// for `localhost` and `127.0.0.1`.
+    fn tls() -> Self {
+        let certs = CertificateDer::pem_file_iter(fixture("test-server-cert.pem"))
+            .expect("certificate file")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("certificate");
+        let key = PrivateKeyDer::from_pem_file(fixture("test-server-key.pem")).expect("key");
+        let config =
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("versions")
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .expect("server config");
+        Self::bind(Some(Arc::new(config)))
+    }
+
+    fn bind(tls: Option<Arc<ServerConfig>>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        Self { listener, tls }
+    }
+
+    fn port(&self) -> u16 {
+        self.listener.local_addr().expect("local addr").port()
+    }
+
+    fn accept(&self) -> Dialed {
+        self.try_accept().expect("the upgrade request")
+    }
+
+    /// Waits for a dial, reads its upgrade request and answers 101.
+    fn try_accept(&self) -> io::Result<Dialed> {
+        let stream = poll("a dial", || match self.listener.accept() {
+            Ok((stream, _)) => Some(stream),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
+            Err(e) => unreachable!("accept: {e}"),
+        });
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(WAIT))?;
+        let stream: Box<dyn Duplex> = match &self.tls {
+            Some(config) => {
+                let conn = ServerConnection::new(Arc::clone(config)).map_err(io::Error::other)?;
+                Box::new(StreamOwned::new(conn, stream))
+            }
+            None => Box::new(stream),
+        };
+        let mut input = BufReader::new(stream);
+        let head = upgrade::read_head(&mut input).map_err(io::Error::other)?;
+        let head = String::from_utf8(head).expect("ASCII head");
+        let mut lines = head.split("\r\n").filter(|line| !line.is_empty());
+        let start = lines.next().expect("request line").to_owned();
+        let fields: Vec<(String, String)> = lines
+            .map(|line| {
+                let (name, value) = line.split_once(':').expect("a header field");
+                (name.to_owned(), value.trim().to_owned())
+            })
+            .collect();
+        let mut dialed = Dialed {
+            start,
+            fields,
+            peer: Peer {
+                frames: FrameReader::new(input, Endpoint::Server, 64 << 20),
+                next: 0,
+            },
+        };
+        let key = dialed.field("sec-websocket-key")[0].to_owned();
+        let out = dialed.peer.frames.get_mut().get_mut();
+        out.write_all(upgrade::switching_response(&key).as_bytes())?;
+        out.flush()?;
+        Ok(dialed)
+    }
+}
+
+impl Peer {
+    fn send_text(&mut self, text: &str) {
+        let out = self.frames.get_mut().get_mut();
+        ws::write_frame(out, Endpoint::Server, Opcode::Text, text.as_bytes()).expect("write");
+        out.flush().expect("flush");
+    }
+
+    /// The next message other than a ping or a pong.
+    fn message(&mut self) -> Message {
+        loop {
+            match self.frames.read_message().expect("a message") {
+                Message::Ping(_) | Message::Pong(_) | Message::Fragment => {}
+                message => return message,
+            }
+        }
+    }
+
+    fn json(&mut self) -> Value {
+        match self.message() {
+            Message::Text(text) => serde_json::from_str(&text).expect("JSON frames"),
+            other => unreachable!("expected a text message, got {other:?}"),
+        }
+    }
+
+    fn until(&mut self, matches: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let frame = self.json();
+            if matches(&frame) {
+                return frame;
+            }
+        }
+    }
+
+    fn request(&mut self, wire_type: &str, data: &Value) -> String {
+        self.next += 1;
+        let id = format!("r{}", self.next);
+        let frame = json!({"v": 1, "kind": "req", "id": id, "type": wire_type, "data": data});
+        self.send_text(&frame.to_string());
+        id
+    }
+
+    fn ok(&mut self, wire_type: &str, data: &Value) -> Value {
+        let id = self.request(wire_type, data);
+        let res = self.until(is_res(&id));
+        assert_eq!(res["ok"], true, "{wire_type}: {res}");
+        res.get("data").cloned().unwrap_or(Value::Null)
+    }
+
+    /// Reads `agent.hello`, then sends `hello` without a token.
+    fn open(&mut self, id: &str) {
+        let first = self.json();
+        assert_eq!(first["type"], "agent.hello", "{first}");
+        assert_eq!(first["data"]["id"], id, "{first}");
+        assert_eq!(self.ok("hello", &hello_data())["mode"], "connect");
+    }
+}
+
+/// A `serve` process with only the connect-out link; `configure` adds to
+/// its command.
+fn serve_connected(env: &Env, configure: impl FnOnce(&mut Command)) -> Child {
+    let mut command = env.command("serve", NO_HOLD);
+    command
+        .arg("--no-listen")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    configure(&mut command);
+    command.spawn().expect("serve starts")
+}
+
+fn connect_table(url: &str, extra: &str) -> String {
+    format!("[connect]\nurl = \"{url}\"\n{extra}\n")
+}
+
+#[test]
+fn connect_out_presents_itself_and_serves_the_remote_as_a_client() {
+    let remote = Remote::plain();
+    let port = remote.port();
+    let env = Env::with_tables(
+        "",
+        "",
+        &connect_table(
+            &format!("ws://127.0.0.1:{port}/agents/connect?site=7"),
+            "id = \"kvm-test\"\n\
+             headers = { \"user-agent\" = \"fleet-test/1\", Authorization = \"Bearer t0\" }",
+        ),
+    );
+    let mut child = serve_connected(&env, |_| {});
+    let mut dialed = remote.accept();
+    assert_eq!(dialed.start, "GET /agents/connect?site=7 HTTP/1.1");
+    assert_eq!(dialed.field("host"), [format!("127.0.0.1:{port}")]);
+    assert_eq!(dialed.field("user-agent"), ["fleet-test/1"]);
+    assert_eq!(dialed.field("x-ctx-agent-id"), ["kvm-test"]);
+    assert_eq!(dialed.field("authorization"), ["Bearer t0"]);
+    assert_eq!(dialed.field("sec-websocket-version"), ["13"]);
+    assert!(!env.tmp.path().join("etc/token").exists());
+
+    let peer = &mut dialed.peer;
+    peer.open("kvm-test");
+    let created = peer.ok("session.create", &json!({"cwd": env.work(), "input": "hi"}));
+    let sid = created["session"].as_str().expect("session id").to_owned();
+    let finished = peer.until(is_event(&sid, "turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed");
+    signal(child.id(), Signal::SIGTERM);
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn connect_out_redials_after_a_bad_first_frame_and_after_a_drop() {
+    let remote = Remote::plain();
+    let env = Env::with_tables(
+        "",
+        "",
+        &connect_table(&format!("ws://localhost:{}/", remote.port()), ""),
+    );
+    let mut child = serve_connected(&env, |_| {});
+
+    let mut first = remote.accept();
+    assert_eq!(first.start, "GET / HTTP/1.1");
+    assert_eq!(first.field("x-ctx-agent-id"), [hostname()]);
+    let hello = first.peer.json();
+    assert_eq!(hello["type"], "agent.hello");
+    let id = first.peer.request("session.list", &json!({}));
+    let res = first.peer.json();
+    assert_eq!(
+        (&res["id"], &res["ok"]),
+        (&json!(id), &json!(false)),
+        "{res}"
+    );
+    assert_eq!(res["error"]["code"], "invalid");
+    assert_matches!(
+        first.peer.message(),
+        Message::Close(Some(CloseFrame { code, .. })) if code.0 == 1008
+    );
+    drop(first);
+
+    let mut second = remote.accept();
+    second.peer.open(&hostname());
+    let created = second
+        .peer
+        .ok("session.create", &json!({"cwd": env.work(), "input": "hi"}));
+    let sid = created["session"].as_str().expect("session id").to_owned();
+    second.peer.until(is_event(&sid, "turn.finished"));
+    drop(second);
+
+    let mut third = remote.accept();
+    third.peer.open(&hostname());
+    let listed = third.peer.ok("session.list", &json!({}));
+    let rows = listed["sessions"].as_array().expect("rows");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        (&rows[0]["session"], &rows[0]["state"]),
+        (&json!(sid), &json!("completed"))
+    );
+    signal(child.id(), Signal::SIGTERM);
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn the_listener_leaves_a_slot_for_the_connect_out_link() {
+    let remote = Remote::plain();
+    let env = Env::with_tables(
+        "",
+        "max_connections = 1",
+        &connect_table(&format!("ws://127.0.0.1:{}/", remote.port()), ""),
+    );
+    let (mut child, addr, _token) = serve(&env, NO_HOLD);
+    let mut dialed = remote.accept();
+    dialed.peer.open(&hostname());
+    let (_, _, upgraded) = ws_upgrade(&addr);
+    assert_eq!(upgraded, Err(upgrade::ResponseError::Status(503)));
+    dialed.peer.ok("session.list", &json!({}));
+    signal(child.id(), Signal::SIGTERM);
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn serve_refuses_plain_ws_to_a_host_that_is_not_loopback() {
+    let refused = |env: &Env, connect: Option<&str>| {
+        let mut command = env.command("serve", NO_HOLD);
+        command.arg("--no-listen");
+        if let Some(url) = connect {
+            command.args(["--connect", url]);
+        }
+        let out = command.stdin(Stdio::null()).output().expect("serve runs");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(2), "{stderr}");
+        assert!(stderr.contains("allow_http"), "{stderr}");
+    };
+    let remote = Remote::plain();
+    let any = format!("ws://0.0.0.0:{}/agents", remote.port());
+    refused(&Env::new(""), Some("ws://10.1.2.3:7000/agents"));
+    refused(&Env::new(""), Some(&any));
+    let in_file = Env::with_tables("", "", &connect_table("ws://10.1.2.3:7000/", ""));
+    refused(&in_file, None);
+
+    let allowed = Env::with_tables("", "", "[connect]\nallow_http = true\n");
+    let mut child = serve_connected(&allowed, |c| {
+        c.args(["--connect", &any]);
+    });
+    let mut dialed = remote.accept();
+    assert_eq!(dialed.start, "GET /agents HTTP/1.1");
+    dialed.peer.open(&hostname());
+    signal(child.id(), Signal::SIGTERM);
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn connect_out_over_wss_checks_the_certificate_against_ssl_cert_file() {
+    let remote = Remote::tls();
+    let url = format!("wss://localhost:{}/agents", remote.port());
+    let env = Env::with_tables("", "", &connect_table(&url, ""));
+    let mut child = serve_connected(&env, |c| {
+        c.env("SSL_CERT_FILE", fixture("test-ca.pem"))
+            .stderr(Stdio::piped());
+    });
+    let lines = log_lines(&mut child);
+    let mut dialed = remote.accept();
+    let roots = log_line(&lines, "TLS roots: ");
+    assert!(
+        roots.ends_with(&format!(
+            "TLS roots: {}, certificates: 1",
+            fixture("test-ca.pem").display()
+        )),
+        "{roots}"
+    );
+    assert_eq!(
+        dialed.field("host"),
+        [format!("localhost:{}", remote.port())]
+    );
+    dialed.peer.open(&hostname());
+
+    // A key update that asks for one back: the supervisor answers with its
+    // next record, and both sides go on with new keys.
+    let tls = dialed.peer.frames.get_mut().get_mut().tls().expect("TLS");
+    tls.conn.refresh_traffic_keys().expect("TLS 1.3");
+    tls.flush().expect("send the key update");
+    dialed.peer.ok("session.list", &json!({}));
+    signal(child.id(), Signal::SIGTERM);
+    assert!(wait_exit(&mut child).success());
+
+    // A bundle without usable certificates leaves the built-in roots, which
+    // do not hold the test CA.
+    let empty = env.tmp.path().join("empty.pem");
+    fs::write(&empty, "").expect("empty bundle");
+    let mut child = serve_connected(&env, |c| {
+        c.env("SSL_CERT_FILE", &empty).stderr(Stdio::piped());
+    });
+    let lines = log_lines(&mut child);
+    assert!(remote.try_accept().is_err());
+    let warned = log_line(&lines, "SSL_CERT_FILE ");
+    assert!(warned.contains("holds no certificate"), "{warned}");
+    let line = log_line(&lines, "connect-out to ");
+    assert!(line.contains("TLS handshake failed"), "{line}");
+    signal(child.id(), Signal::SIGTERM);
+    assert!(wait_exit(&mut child).success());
 }

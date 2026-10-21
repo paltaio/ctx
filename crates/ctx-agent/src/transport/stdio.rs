@@ -88,7 +88,7 @@ fn write_lines(output: impl Write, rx: &Receiver<Out>, queue: &Queue) {
                 }
             }
             Out::Close(..) | Out::Done | Out::Slow => return,
-            Out::Ping | Out::Pong => {}
+            Out::Ping | Out::Pong | Out::Flush => {}
         }
     }
 }

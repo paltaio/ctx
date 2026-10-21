@@ -109,7 +109,7 @@ impl Client {
     fn connect(addr: SocketAddr) -> Self {
         let mut stream = TcpStream::connect(addr).expect("connect");
         stream.set_read_timeout(Some(WAIT)).expect("timeout");
-        let request = upgrade::client_request(&addr.to_string(), "/ws", SAMPLE_KEY, &[]);
+        let request = upgrade::client_request(&addr.to_string(), "/ws", SAMPLE_KEY, []);
         stream.write_all(request.as_bytes()).expect("send request");
         let mut input = BufReader::new(stream.try_clone().expect("clone"));
         let head = upgrade::read_head(&mut input).expect("response head");
@@ -289,7 +289,7 @@ fn http(addr: SocketAddr, request: &str) -> String {
 
 #[test]
 fn other_requests_get_http_errors_with_empty_bodies() {
-    let upgrade = upgrade::client_request("x", "/ws", SAMPLE_KEY, &[]);
+    let upgrade = upgrade::client_request("x", "/ws", SAMPLE_KEY, []);
     for (request, admit, status, rejection) in [
         (
             "GET / HTTP/1.1\r\nHost: x\r\n\r\n".to_owned(),

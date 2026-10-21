@@ -103,10 +103,11 @@ fn listen(key: &str, value: Value) -> Result<Listen> {
 
 fn connect(key: &str, value: Value) -> Result<Connect> {
     let mut connect = Connect::default();
+    let mut url = None;
     for (name, value) in table(key, value)? {
         let path = join(key, &name);
         match name.as_str() {
-            "url" => connect.url = Some(string(&path, value)?),
+            "url" => url = Some(string(&path, value)?),
             "id" => {
                 let id = string(&path, value)?;
                 check::check_header_value(&id).map_err(|e| invalid(&path, e.to_string()))?;
@@ -117,9 +118,10 @@ fn connect(key: &str, value: Value) -> Result<Connect> {
             _ => return Err(unknown(&path)),
         }
     }
-    if let Some(url) = &connect.url {
-        check::check_ws_url(url, connect.allow_http)
+    if let Some(url) = url {
+        let checked = check::check_ws_url(&url, connect.allow_http)
             .map_err(|e| invalid(&join(key, "url"), e.to_string()))?;
+        connect.url = Some(checked);
     }
     Ok(connect)
 }

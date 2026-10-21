@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub use check::{
-    HeaderError, UrlError, check_header, check_header_value, check_headers, check_http_url,
+    HeaderError, UrlError, WsUrl, check_header, check_header_value, check_headers, check_http_url,
     check_ws_url, is_profile_name,
 };
 
@@ -160,7 +160,7 @@ impl Default for Listen {
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Connect {
-    pub url: Option<String>,
+    pub url: Option<WsUrl>,
     /// The hostname when absent.
     pub id: Option<String>,
     pub headers: BTreeMap<String, String>,
@@ -493,11 +493,12 @@ impl Start {
             self.listen.enabled = false;
         }
         if let Some(url) = flags.connect {
-            check_ws_url(url, self.connect.allow_http).map_err(|e| ConfigError::Flag {
-                flag: "--connect",
-                reason: e.to_string(),
-            })?;
-            self.connect.url = Some(url.to_owned());
+            let url =
+                check_ws_url(url, self.connect.allow_http).map_err(|e| ConfigError::Flag {
+                    flag: "--connect",
+                    reason: e.to_string(),
+                })?;
+            self.connect.url = Some(url);
         }
         if self.listen.enabled && !self.listen.addr.ip().is_loopback() && !self.listen.external {
             return Err(ConfigError::NotLoopback(self.listen.addr));

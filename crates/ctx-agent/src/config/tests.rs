@@ -360,6 +360,38 @@ fn urls_follow_the_plain_text_rule() {
 }
 
 #[test]
+fn a_connect_url_with_user_info_is_refused_without_echoing_it() {
+    let (key, reason) = invalid("[connect]\nurl = \"wss://agent:s3cret@fleet.example/c\"\n");
+    assert_eq!(key, "connect.url");
+    assert!(
+        !reason.contains("s3cret") && !reason.contains("fleet.example"),
+        "{reason}"
+    );
+
+    let err = load("")
+        .expect("empty file")
+        .start
+        .apply_serve_flags(ServeFlags {
+            connect: Some("ws://agent:s3cret@127.0.0.1:9/c"),
+            no_listen: true,
+            ..ServeFlags::default()
+        })
+        .expect_err("user info in --connect");
+    assert_matches!(
+        err,
+        ConfigError::Flag {
+            flag: "--connect",
+            ..
+        }
+    );
+    let text = err.to_string();
+    assert!(
+        text.starts_with("--connect: ") && !text.contains("s3cret"),
+        "{text}"
+    );
+}
+
+#[test]
 fn headers_and_connect_id_are_checked() {
     for (text, key) in [
         (
@@ -635,7 +667,10 @@ fn serve_flags_override_the_file() {
     })
     .expect("connect only");
     assert!(!s.listen.enabled);
-    assert_eq!(s.connect.url.as_deref(), Some("wss://fleet.example/c"));
+    assert_eq!(
+        s.connect.url.as_ref().map(WsUrl::as_str),
+        Some("wss://fleet.example/c")
+    );
 
     let mut s = start("[connect]\nurl = \"wss://a.example/c\"\n");
     s.apply_serve_flags(ServeFlags {
@@ -643,7 +678,10 @@ fn serve_flags_override_the_file() {
         ..ServeFlags::default()
     })
     .expect("--connect replaces connect.url");
-    assert_eq!(s.connect.url.as_deref(), Some("ws://127.0.0.1:9/c"));
+    assert_eq!(
+        s.connect.url.as_ref().map(WsUrl::as_str),
+        Some("ws://127.0.0.1:9/c")
+    );
 
     let mut s = start("");
     s.apply_serve_flags(ServeFlags {

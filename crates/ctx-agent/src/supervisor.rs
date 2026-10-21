@@ -7,6 +7,7 @@
 
 mod accept;
 mod conn;
+mod connect;
 mod end;
 mod hub;
 mod listen;
@@ -19,8 +20,8 @@ mod workers;
 use std::fmt;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::config::{ConfigFile, Live, Start};
 use crate::log::Level;
@@ -46,11 +47,21 @@ pub struct Options {
 
 #[derive(Debug)]
 pub enum Mode {
-    /// The listener is on when the token is present.
+    /// The listener is on when the token is present; the connect-out link
+    /// runs when `connect` is.
     Serve {
         token: Option<Token>,
+        connect: Option<ConnectOut>,
     },
     Stdio,
+}
+
+/// The identity the connect-out link presents, settled at start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectOut {
+    /// `connect.id`, else the hostname.
+    pub id: String,
+    pub hostname: String,
 }
 
 /// Runs a supervisor until it stops, and returns the process exit code.
@@ -81,8 +92,21 @@ impl fmt::Display for WorkerId {
     }
 }
 
-/// The stdio connection's id; listener connections count up from 1.
+/// The stdio connection's id; listener and connect-out connections count
+/// up from 1.
 const STDIO_CONN: ConnId = ConnId(0);
+
+/// Hands out the ids of listener and connect-out connections.
+#[derive(Debug, Default)]
+struct ConnIds(Mutex<u64>);
+
+impl ConnIds {
+    fn next(&self) -> ConnId {
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *last += 1;
+        ConnId(*last)
+    }
+}
 
 /// A `u32` limit as a count to compare against.
 fn cap(limit: u32) -> usize {

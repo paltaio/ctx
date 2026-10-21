@@ -1,5 +1,5 @@
-//! Client connections: the WebSocket listener, the stdio pair, and the
-//! framing and `hello` rules they share.
+//! Client connections: the WebSocket listener, the connect-out link, the
+//! stdio pair, and the framing and `hello` rules they share.
 //!
 //! A connection reads on the thread that serves it and writes on a thread
 //! of its own. Requests that arrive after a successful `hello` go to a
@@ -7,8 +7,10 @@
 //! hold.
 
 mod conn;
+mod dial;
 mod hello;
 mod stdio;
+mod tls;
 pub mod upgrade;
 pub mod ws;
 
@@ -24,6 +26,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 pub use conn::{ServeError, serve_ws};
+pub use dial::{DialError, Dialer, dial};
 pub use stdio::serve_stdio;
 
 use serde::Serialize;
@@ -37,7 +40,7 @@ use ws::CloseCode;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timeouts {
     /// From accept until the HTTP head is read, and from the upgrade until
-    /// the first message arrives.
+    /// the first message arrives. A dial's timers use it too.
     pub hello: Duration,
     /// Between two pings.
     pub ping: Duration,
@@ -118,6 +121,8 @@ enum Out {
     Done,
     /// The connection became a slow consumer; wakes the writer.
     Slow,
+    /// TLS records made by the reading side wait to be written.
+    Flush,
 }
 
 /// The text frames a connection's writer has not taken yet.

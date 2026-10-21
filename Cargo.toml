@@ -45,6 +45,7 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.20", default-features = false, features = ["env-filter", "fmt"] }
 ureq = { version = "3.4.2", default-features = false, features = ["rustls-no-provider"] }
 url = "2.5.8"
+webpki-roots = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

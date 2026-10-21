@@ -249,7 +249,12 @@ pub fn new_key() -> io::Result<String> {
 
 /// A client's upgrade request. `headers` follow the fixed ones; the caller
 /// checks their names and values.
-pub fn client_request(host: &str, target: &str, key: &str, headers: &[(&str, &str)]) -> String {
+pub fn client_request<'a>(
+    host: &str,
+    target: &str,
+    key: &str,
+    headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> String {
     let mut out = format!(
         "GET {target} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
          Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
@@ -492,7 +497,7 @@ mod tests {
 
     #[test]
     fn client_request_round_trips_through_the_server_checks() {
-        let text = client_request("h:1", "/ws", SAMPLE_KEY, &[("X-Ctx-Agent-Id", "kvm")]);
+        let text = client_request("h:1", "/ws", SAMPLE_KEY, [("X-Ctx-Agent-Id", "kvm")]);
         assert_eq!(
             parse_request(text.as_bytes()),
             Ok(UpgradeRequest {
