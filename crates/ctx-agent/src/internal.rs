@@ -1,0 +1,400 @@
+//! Frames that only a supervisor and its workers exchange. They use the
+//! client envelope; their types start with `internal.` and never reach a
+//! client.
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::config::{CacheTtl, Compaction, Limits, Retry};
+use crate::protocol::{
+    ContextUsage, EventFrame, InlineProvider, PROTO_VERSION, Reason, ReqFrame, SessionState,
+};
+use crate::store::Totals;
+
+const PREFIX: &str = "internal.";
+
+/// Whether a frame type is one of the frames in this module.
+pub fn is_internal(wire_type: &str) -> bool {
+    wire_type.starts_with(PREFIX)
+}
+
+/// The data of an internal frame and the type it travels under.
+pub trait Payload: Serialize + DeserializeOwned {
+    const TYPE: &'static str;
+}
+
+/// A request frame carrying `payload`.
+pub fn request<P: Payload>(
+    id: impl Into<String>,
+    payload: &P,
+) -> Result<ReqFrame, serde_json::Error> {
+    Ok(ReqFrame {
+        v: PROTO_VERSION,
+        id: id.into(),
+        r#type: P::TYPE.to_owned(),
+        data: serde_json::to_value(payload)?,
+    })
+}
+
+/// An event frame a worker sends for session `sid`; the supervisor stamps
+/// its `seq`.
+pub fn event<P: Payload>(
+    sid: impl Into<String>,
+    payload: &P,
+) -> Result<EventFrame, serde_json::Error> {
+    Ok(EventFrame {
+        v: PROTO_VERSION,
+        sid: sid.into(),
+        seq: 0,
+        r#type: P::TYPE.to_owned(),
+        data: serde_json::to_value(payload)?,
+    })
+}
+
+/// The first request a worker receives, and its first run slot grant. The
+/// worker answers it once its session is loaded and repaired.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Init {
+    pub proto: u32,
+    pub session: String,
+    /// The session's profile binding with its key resolved. Absent for an
+    /// inline binding, which the worker reads from the session's
+    /// credentials, and for a profile that did not resolve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ResolvedProvider>,
+    /// Why the profile binding did not resolve, naming the profile and the
+    /// cause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_error: Option<String>,
+    /// Every limit with its value at supervisor start; `max_store_bytes`
+    /// holds the value in use.
+    pub limits: Limits,
+    pub config: InitConfig,
+    /// The worker continues a turn its transcript shows in progress.
+    pub resume: bool,
+}
+
+impl Payload for Init {
+    const TYPE: &'static str = "internal.init";
+}
+
+/// A profile binding with its key resolved.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedProvider {
+    /// The profile name.
+    pub name: String,
+    #[serde(flatten)]
+    pub provider: InlineProvider,
+}
+
+/// The settings from the config file loaded for this worker start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitConfig {
+    pub compaction: Compaction,
+    pub retry: Retry,
+    pub show_reasoning: bool,
+    pub cache_ttl: CacheTtl,
+}
+
+/// Asks a worker to exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shutdown {
+    pub reason: ShutdownReason,
+}
+
+impl Payload for Shutdown {
+    const TYPE: &'static str = "internal.shutdown";
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShutdownReason {
+    /// No turn runs: flush and exit.
+    Idle,
+    /// Kill the running tool groups and exit without recording the turn's
+    /// end; the turn resumes at the next start.
+    Stop,
+    /// End the running turn as interrupted, record it, then exit.
+    Interrupt,
+}
+
+/// What the supervisor adds to a `session.send`, `session.compact` or
+/// `internal.wake` it forwards to a worker: `grant` always, and `resolved`
+/// on a send that names a profile.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Forwarded {
+    /// The frame grants a run slot.
+    pub grant: bool,
+    /// The profile the send names, resolved.
+    pub resolved: Option<ResolvedProvider>,
+}
+
+impl Forwarded {
+    /// Puts these fields into `data`, replacing any a client sent.
+    pub fn apply(&self, data: &mut Value) -> Result<(), serde_json::Error> {
+        if !data.is_object() {
+            *data = Value::Object(serde_json::Map::new());
+        }
+        if let Value::Object(map) = data {
+            map.remove("resolved");
+            map.insert("grant".to_owned(), Value::Bool(self.grant));
+            if let Some(resolved) = &self.resolved {
+                map.insert("resolved".to_owned(), serde_json::to_value(resolved)?);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A worker asks for a run slot. The ok answer is a grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Slot {
+    pub cause: SlotCause,
+}
+
+impl Payload for Slot {
+    const TYPE: &'static str = "internal.slot";
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotCause {
+    /// The turn leaves `waiting_input`.
+    Callback,
+    /// Pending inputs or a held compaction wait for a turn.
+    Input,
+}
+
+/// A worker's full report of its session, sent after every record it
+/// appends and whenever its grant count changes. Every field is present;
+/// the ones with no value are `null`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct State {
+    pub state: SessionState,
+    pub reason: Option<Reason>,
+    pub turn: u64,
+    /// Pending inputs.
+    pub queued: u32,
+    pub pending_callbacks: u32,
+    pub title: Option<String>,
+    pub preview: Option<String>,
+    pub model: String,
+    /// The profile name, or `inline`.
+    pub provider: String,
+    pub totals: Totals,
+    pub last_item: u64,
+    pub context: Option<ContextUsage>,
+    /// Every grant the worker has received, `internal.init` included.
+    pub grants: u64,
+}
+
+impl Payload for State {
+    const TYPE: &'static str = "internal.state";
+}
+
+/// A tool process group started (`running`) or its leader exited and the
+/// group was released; a released group is never signaled again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolPgid {
+    pub pgid: u32,
+    pub running: bool,
+}
+
+impl Payload for ToolPgid {
+    const TYPE: &'static str = "internal.tool_pgid";
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::protocol::{DecodeError, Dialect, Frame, Secret, decode_data};
+
+    fn init(provider: Option<ResolvedProvider>, provider_error: Option<String>) -> Init {
+        Init {
+            proto: 1,
+            session: "s0192f3a1b2c3d4e5f6a7".into(),
+            provider,
+            provider_error,
+            limits: Limits {
+                max_store_bytes: Some(8 << 20),
+                ..Limits::default()
+            },
+            config: InitConfig {
+                compaction: Compaction::default(),
+                retry: Retry::default(),
+                show_reasoning: true,
+                cache_ttl: CacheTtl::OneHour,
+            },
+            resume: false,
+        }
+    }
+
+    fn resolved() -> ResolvedProvider {
+        ResolvedProvider {
+            name: "anthropic".into(),
+            provider: InlineProvider {
+                dialect: Dialect::Anthropic,
+                base_url: "https://api.anthropic.com".into(),
+                allow_http: false,
+                api_key: Some(Secret::new("sk-test")),
+                auth: None,
+                headers: BTreeMap::from([("X-Title".into(), "ctx-agent".into())]),
+                default_model: Some("claude-sonnet-5-5".into()),
+                capabilities: None,
+                models: BTreeMap::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn init_carries_the_resolved_profile_limits_and_config() {
+        let sent = init(Some(resolved()), None);
+        let frame = request("w1", &sent).expect("init encodes");
+        let wire = serde_json::to_value(Frame::Req(frame.clone())).expect("frame encodes");
+        assert_eq!(wire["type"], "internal.init");
+        assert_eq!(wire["id"], "w1");
+        let data = &wire["data"];
+        assert_eq!(data["provider"]["name"], "anthropic");
+        assert_eq!(data["provider"]["dialect"], "anthropic");
+        assert_eq!(data["provider"]["api_key"], "sk-test");
+        assert_eq!(data["provider"]["headers"], json!({"X-Title": "ctx-agent"}));
+        assert!(data.get("provider_error").is_none());
+        assert_eq!(data["limits"]["max_store_bytes"], 8 << 20);
+        assert_eq!(
+            data["limits"],
+            serde_json::to_value(&sent.limits).expect("limits encode")
+        );
+        assert_eq!(data["config"]["cache_ttl"], "1h");
+        assert_eq!(
+            data["config"]["retry"],
+            serde_json::to_value(&sent.config.retry).expect("retry encodes")
+        );
+        assert_eq!(data["resume"], false);
+        assert_eq!(decode_data::<Init>(frame.data).expect("init decodes"), sent);
+    }
+
+    #[test]
+    fn init_with_an_unresolved_profile_carries_the_error_instead() {
+        let sent = init(
+            None,
+            Some("profile anthropic: environment variable ANTHROPIC_API_KEY is not set".into()),
+        );
+        let frame = request("w2", &sent).expect("init encodes");
+        assert!(frame.data.get("provider").is_none());
+        assert_eq!(
+            frame.data["provider_error"],
+            "profile anthropic: environment variable ANTHROPIC_API_KEY is not set"
+        );
+        assert_eq!(decode_data::<Init>(frame.data).expect("init decodes"), sent);
+    }
+
+    #[test]
+    fn shutdown_reasons_are_closed() {
+        for (reason, wire) in [
+            (ShutdownReason::Idle, "idle"),
+            (ShutdownReason::Stop, "stop"),
+            (ShutdownReason::Interrupt, "interrupt"),
+        ] {
+            let frame = request("w3", &Shutdown { reason }).expect("shutdown encodes");
+            assert_eq!(frame.r#type, "internal.shutdown");
+            assert_eq!(frame.data, json!({"reason": wire}));
+            assert_eq!(
+                decode_data::<Shutdown>(frame.data)
+                    .expect("shutdown decodes")
+                    .reason,
+                reason
+            );
+        }
+        assert_matches!(
+            decode_data::<Shutdown>(json!({"reason": "later"})),
+            Err(DecodeError::Payload(_))
+        );
+    }
+
+    #[test]
+    fn state_reports_carry_every_field() {
+        let report = State {
+            state: SessionState::Completed,
+            reason: None,
+            turn: 2,
+            queued: 1,
+            pending_callbacks: 0,
+            title: None,
+            preview: Some("hi".into()),
+            model: "m".into(),
+            provider: "inline".into(),
+            totals: Totals::default(),
+            last_item: 5,
+            context: None,
+            grants: 3,
+        };
+        let frame = event("s1", &report).expect("state encodes");
+        assert_eq!(frame.r#type, "internal.state");
+        assert_eq!(
+            frame.data,
+            json!({"state": "completed", "reason": null, "turn": 2, "queued": 1,
+                   "pending_callbacks": 0, "title": null, "preview": "hi", "model": "m",
+                   "provider": "inline",
+                   "totals": {"turns": 0, "usage": {"input_tokens": 0, "output_tokens": 0,
+                              "cache_read_tokens": 0, "cache_write_tokens": 0}},
+                   "last_item": 5, "context": null, "grants": 3})
+        );
+        assert_eq!(
+            decode_data::<State>(frame.data).expect("state decodes"),
+            report
+        );
+        let slot = request(
+            "k1",
+            &Slot {
+                cause: SlotCause::Input,
+            },
+        )
+        .expect("slot encodes");
+        assert_eq!(slot.r#type, "internal.slot");
+        assert_eq!(slot.data, json!({"cause": "input"}));
+    }
+
+    #[test]
+    fn forwarded_fields_replace_what_a_client_sent() {
+        let mut data = json!({"session": "s1", "text": "hi", "grant": true,
+                              "resolved": {"name": "x"}});
+        Forwarded::default().apply(&mut data).expect("apply");
+        assert_eq!(data, json!({"session": "s1", "text": "hi", "grant": false}));
+        let forwarded = Forwarded {
+            grant: true,
+            resolved: Some(resolved()),
+        };
+        forwarded.apply(&mut data).expect("apply");
+        assert_eq!(data["grant"], true);
+        assert_eq!(data["resolved"]["name"], "anthropic");
+        assert_eq!(data["resolved"]["api_key"], "sk-test");
+        let decoded: ResolvedProvider =
+            serde_json::from_value(data["resolved"].clone()).expect("resolved decodes");
+        assert_eq!(decoded, resolved());
+    }
+
+    #[test]
+    fn tool_pgid_is_a_session_event_with_seq_0() {
+        let frame = event(
+            "s0192f3a1b2c3d4e5f6a7",
+            &ToolPgid {
+                pgid: 4242,
+                running: true,
+            },
+        )
+        .expect("event encodes");
+        assert_eq!(
+            serde_json::to_value(Frame::Event(frame)).expect("frame encodes"),
+            json!({"v": 1, "kind": "event", "sid": "s0192f3a1b2c3d4e5f6a7", "seq": 0,
+                   "type": "internal.tool_pgid", "data": {"pgid": 4242, "running": true}})
+        );
+        assert!(is_internal("internal.tool_pgid"));
+        assert!(!is_internal("tool.started"));
+    }
+}

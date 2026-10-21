@@ -1,6 +1,8 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use ctx_agent::log::Level;
+
 #[derive(Debug, PartialEq)]
 pub(crate) enum Command {
     Serve(Serve),
@@ -30,14 +32,14 @@ pub(crate) struct Serve {
     pub(crate) listen_external: bool,
     pub(crate) no_listen: bool,
     pub(crate) connect: Option<String>,
-    pub(crate) log_level: Option<LogLevel>,
+    pub(crate) log_level: Option<Level>,
 }
 
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Stdio {
     pub(crate) config: Option<PathBuf>,
     pub(crate) state_dir: Option<PathBuf>,
-    pub(crate) log_level: Option<LogLevel>,
+    pub(crate) log_level: Option<Level>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -52,14 +54,7 @@ pub(crate) struct Update {
 pub(crate) struct Worker {
     pub(crate) state_dir: PathBuf,
     pub(crate) session: String,
-}
-
-#[derive(Debug, PartialEq)]
-pub(crate) enum LogLevel {
-    Error,
-    Warn,
-    Info,
-    Debug,
+    pub(crate) log_level: Level,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -184,16 +179,19 @@ fn parse_update(mut args: Args<impl Iterator<Item = String>>) -> Result<Update, 
 fn parse_worker(mut args: Args<impl Iterator<Item = String>>) -> Result<Worker, UsageError> {
     let mut state_dir = None;
     let mut session = None;
+    let mut log_level = None;
     while let Some(arg) = args.rest.next() {
         match arg.as_str() {
             "--state-dir" => args.set(&mut state_dir, "--state-dir")?,
             "--session" => args.set(&mut session, "--session")?,
+            "--log-level" => args.set_log_level(&mut log_level)?,
             _ => return Err(args.unknown(arg)),
         }
     }
     Ok(Worker {
         state_dir: state_dir.ok_or_else(|| args.missing("--state-dir"))?,
         session: session.ok_or_else(|| args.missing("--session"))?,
+        log_level: log_level.ok_or_else(|| args.missing("--log-level"))?,
     })
 }
 
@@ -229,19 +227,13 @@ impl<I: Iterator<Item = String>> Args<I> {
         self.fill(slot, T::from(value), flag)
     }
 
-    fn set_log_level(&mut self, slot: &mut Option<LogLevel>) -> Result<(), UsageError> {
+    fn set_log_level(&mut self, slot: &mut Option<Level>) -> Result<(), UsageError> {
         let value = self.value("--log-level")?;
-        let level = match value.as_str() {
-            "error" => LogLevel::Error,
-            "warn" => LogLevel::Warn,
-            "info" => LogLevel::Info,
-            "debug" => LogLevel::Debug,
-            _ => {
-                return Err(UsageError::InvalidLogLevel {
-                    command: self.command,
-                    value,
-                });
-            }
+        let Some(level) = Level::parse(&value) else {
+            return Err(UsageError::InvalidLogLevel {
+                command: self.command,
+                value,
+            });
         };
         self.fill(slot, level, "--log-level")
     }
@@ -323,7 +315,7 @@ mod tests {
                 listen_external: true,
                 no_listen: true,
                 connect: Some("wss://example.com/ws".into()),
-                log_level: Some(LogLevel::Debug),
+                log_level: Some(Level::Debug),
             }))
         );
         assert_eq!(run(&["serve"]), Ok(Command::Serve(Serve::default())));
@@ -344,7 +336,7 @@ mod tests {
             Ok(Command::Stdio(Stdio {
                 config: Some("c".into()),
                 state_dir: Some("s".into()),
-                log_level: Some(LogLevel::Warn),
+                log_level: Some(Level::Warn),
             }))
         );
     }
@@ -371,13 +363,29 @@ mod tests {
     }
 
     #[test]
-    fn worker_requires_state_dir_and_session() {
+    fn worker_requires_state_dir_session_and_log_level() {
         assert_eq!(
-            run(&["worker", "--session", "s0123456789ab", "--state-dir", "/s"]),
+            run(&[
+                "worker",
+                "--session",
+                "s0123456789ab",
+                "--state-dir",
+                "/s",
+                "--log-level",
+                "error"
+            ]),
             Ok(Command::Worker(Worker {
                 state_dir: "/s".into(),
                 session: "s0123456789ab".into(),
+                log_level: Level::Error,
             }))
+        );
+        assert_eq!(
+            run(&["worker", "--session", "x", "--state-dir", "/s"]),
+            Err(UsageError::MissingFlag {
+                command: "worker",
+                flag: "--log-level"
+            })
         );
         assert_eq!(
             run(&["worker", "--session", "x"]),

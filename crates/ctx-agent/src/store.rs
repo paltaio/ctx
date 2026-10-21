@@ -248,8 +248,8 @@ pub enum StoreError {
         path: PathBuf,
         wanted: SupervisorMode,
     },
-    /// An attachment name that is empty, `.`, `..`, holds `/` or NUL, or
-    /// makes its file name under `files/` longer than 255 bytes.
+    /// An attachment name that is empty or holds `/` or NUL. A long name is
+    /// cut to fit.
     BadFileName {
         name: String,
     },

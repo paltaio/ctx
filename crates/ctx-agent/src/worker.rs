@@ -1,0 +1,983 @@
+//! Worker mode: one process per session, started by a supervisor and
+//! driven over stdin and stdout with the client envelope.
+//!
+//! The worker holds the session lock for its life and is the only writer
+//! of the session's files while it runs. It starts a turn only on a run
+//! slot grant (`internal.init`, a forwarded input marked `grant`, or the
+//! answer to its `internal.slot`), counts every grant it receives and
+//! reports the count in every `internal.state`.
+
+mod link;
+mod report;
+mod turn;
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::Duration;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::config::Limits;
+use crate::input;
+use crate::internal::{
+    self, Init, Payload, ResolvedProvider, Shutdown, ShutdownReason, Slot, SlotCause, ToolPgid,
+};
+use crate::log;
+use crate::protocol::{
+    self, AgentModel, Effort, ErrorCode, ErrorReason, Event, EventFrame, Frame, ItemAdded, Origin,
+    ProviderSpec, Reason, ReqFrame, ResFrame, SessionSend, SessionSendOk, SessionState,
+    SessionStateChanged, SessionTarget, SessionUpdate, TurnCause, TurnFinished, TurnInterrupted,
+    TurnStarted, Usage, WireError,
+};
+use crate::store::{
+    ConfigRecord, InlineRef, InputPart, Item, Meta, NewProvider, ProviderRef, Queued, QueuedInput,
+    StateDir, StateRecord, StoreError, Totals, UserRecord, WorkerSession,
+};
+use crate::tools::group::Groups;
+use link::{Msg, Output};
+use turn::{Binding, End};
+
+/// Stack size of the stdin thread, which starts before `internal.init`
+/// says the configured size.
+const STACK_BYTES: usize = 256 << 10;
+/// How often a running turn checks its tool group.
+const POLL: Duration = Duration::from_millis(20);
+/// Between SIGTERM and SIGKILL when a tool group is stopped.
+const GROUP_GRACE: Duration = Duration::from_secs(2);
+
+/// Serves session `sid` until the supervisor ends it or goes away.
+pub fn run(state_dir: PathBuf, sid: String) -> ExitCode {
+    let cancel = Arc::new(AtomicU32::new(0));
+    let (tx, rx) = mpsc::channel();
+    if let Err(e) = link::spawn(std::io::stdin(), tx, Arc::clone(&cancel), STACK_BYTES) {
+        log::error(format_args!(
+            "session {sid}: cannot start the stdin reader: {e}"
+        ));
+        return ExitCode::FAILURE;
+    }
+    let mut out = Output::new();
+    let (id, init) = match wait_for_init(&rx) {
+        Ok(Some(found)) => found,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(message) => {
+            log::error(format_args!("session {sid}: {message}"));
+            return ExitCode::FAILURE;
+        }
+    };
+    if init.session != sid {
+        let message = format!("this worker serves session {sid}");
+        out.send(&Frame::Res(ResFrame::err(
+            id,
+            error(ErrorCode::Invalid, None, message),
+        )));
+        return ExitCode::FAILURE;
+    }
+    let (session, loaded) = match WorkerSession::open(&StateDir::new(state_dir), &sid) {
+        Ok(opened) => opened,
+        Err(e) => {
+            log::error(format_args!("session {sid}: cannot open the session: {e}"));
+            out.send(&Frame::Res(ResFrame::err(id, store_error(&e))));
+            return ExitCode::FAILURE;
+        }
+    };
+    for skipped in &loaded.skipped {
+        log::warn(skipped);
+    }
+    let mut worker = Worker::new(sid, session, out, rx, cancel, init);
+    match worker.start(id) {
+        Flow::Exit(code) => code,
+        Flow::Continue => worker.serve(),
+    }
+}
+
+/// The id and data of the first frame, which must be `internal.init`;
+/// `None` when stdin ends first.
+fn wait_for_init(rx: &Receiver<Msg>) -> Result<Option<(String, Init)>, String> {
+    match rx.recv() {
+        Ok(Msg::Frame(Frame::Req(req))) if req.r#type == Init::TYPE => {
+            protocol::decode_data::<Init>(req.data)
+                .map(|init| Some((req.id, init)))
+                .map_err(|e| format!("cannot read internal.init: {e}"))
+        }
+        Ok(Msg::Frame(_)) => Err("the first frame is not internal.init".to_owned()),
+        Ok(Msg::Eof) | Err(_) => Ok(None),
+    }
+}
+
+fn error(code: ErrorCode, reason: Option<ErrorReason>, message: impl Into<String>) -> WireError {
+    WireError {
+        code,
+        message: message.into(),
+        reason,
+    }
+}
+
+fn store_error(e: &StoreError) -> WireError {
+    match e {
+        StoreError::OwnedElsewhere { .. } => error(
+            ErrorCode::Conflict,
+            Some(ErrorReason::OwnedElsewhere),
+            e.to_string(),
+        ),
+        StoreError::NotFound { .. } | StoreError::Incomplete { .. } => {
+            error(ErrorCode::NotFound, None, e.to_string())
+        }
+        StoreError::Ended { .. } => {
+            error(ErrorCode::Conflict, Some(ErrorReason::Ended), e.to_string())
+        }
+        _ => error(ErrorCode::Internal, None, e.to_string()),
+    }
+}
+
+enum Flow {
+    Continue,
+    Exit(ExitCode),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Turn {
+    number: u64,
+    /// The tool group the turn waits on.
+    group: Option<u32>,
+}
+
+/// How [`Worker::finish_turn`] records a turn's end.
+enum EndRecord {
+    /// A state record with the turn's usage.
+    WithUsage,
+    /// A state record without usage.
+    WithoutUsage,
+    /// No record: the writer has stopped.
+    Skip,
+}
+
+/// An input that starts a turn directly instead of waiting as `queued`.
+struct Direct {
+    parts: Vec<InputPart>,
+    provider: Option<NewProvider>,
+    model: Option<String>,
+    effort: Option<Effort>,
+}
+
+struct Worker {
+    sid: String,
+    session: WorkerSession,
+    out: Output,
+    rx: Receiver<Msg>,
+    /// Interrupts, ends and shutdowns read from stdin and not yet taken
+    /// off the queue, plus 1 once stdin ended.
+    cancel: Arc<AtomicU32>,
+    limits: Limits,
+    /// Why the profile binding of `internal.init` did not resolve.
+    provider_error: Option<String>,
+    /// Resolved profiles by name, from `internal.init` and forwarded sends.
+    profiles: BTreeMap<String, ResolvedProvider>,
+    grants: u64,
+    /// The id of the outstanding `internal.slot`.
+    slot_request: Option<String>,
+    requests: u64,
+    turn: Option<Turn>,
+    groups: Groups,
+    hold: Option<String>,
+}
+
+impl Worker {
+    fn new(
+        sid: String,
+        session: WorkerSession,
+        out: Output,
+        rx: Receiver<Msg>,
+        cancel: Arc<AtomicU32>,
+        init: Init,
+    ) -> Self {
+        let profiles = init
+            .provider
+            .into_iter()
+            .map(|resolved| (resolved.name.clone(), resolved))
+            .collect();
+        Self {
+            sid,
+            session,
+            out,
+            rx,
+            cancel,
+            limits: init.limits,
+            provider_error: init.provider_error,
+            profiles,
+            grants: 1,
+            slot_request: None,
+            requests: 0,
+            turn: None,
+            groups: Groups::default(),
+            hold: turn::test_hold(),
+        }
+    }
+
+    /// Answers `internal.init`, closes a turn the transcript left open, and
+    /// starts a turn on the init grant when inputs are pending.
+    fn start(&mut self, id: String) -> Flow {
+        self.reply(ResFrame::ok(id, None));
+        self.send_state();
+        let begun = self.close_open_turn().and_then(|()| {
+            if self.has_pending() {
+                self.start_turn(None)
+            } else {
+                Ok(())
+            }
+        });
+        match begun {
+            Ok(()) => Flow::Continue,
+            Err(e) => self.store_failed(&e, None),
+        }
+    }
+
+    fn serve(mut self) -> ExitCode {
+        loop {
+            let msg = if self.turn.is_some() {
+                match self.rx.recv_timeout(POLL) {
+                    Ok(msg) => Some(msg),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => Some(Msg::Eof),
+                }
+            } else {
+                Some(self.rx.recv().unwrap_or(Msg::Eof))
+            };
+            let flow = match msg {
+                Some(Msg::Frame(frame)) => self.on_frame(frame),
+                Some(Msg::Eof) => return self.supervisor_gone(),
+                None => Flow::Continue,
+            };
+            if let Flow::Exit(code) = flow {
+                return code;
+            }
+            if let Flow::Exit(code) = self.poll_turn() {
+                return code;
+            }
+            if self.out.is_broken() {
+                return self.supervisor_gone();
+            }
+        }
+    }
+
+    /// stdin ended or stdout broke: the running tool groups are stopped and
+    /// nothing is recorded, so the turn stays open for a later resume.
+    fn supervisor_gone(&mut self) -> ExitCode {
+        log::info(format_args!("session {}: the supervisor is gone", self.sid));
+        self.stop_groups(false);
+        ExitCode::SUCCESS
+    }
+
+    fn on_frame(&mut self, frame: Frame) -> Flow {
+        match frame {
+            Frame::Req(req) => {
+                if link::CANCELS.contains(&req.r#type.as_str()) {
+                    let _ = self
+                        .cancel
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+                }
+                let id = req.id.clone();
+                match self.request(req) {
+                    Ok(flow) => flow,
+                    Err(e) => self.store_failed(&e, Some(id)),
+                }
+            }
+            Frame::Res(res) => self.on_response(&res),
+            Frame::Event(_) => Flow::Continue,
+        }
+    }
+
+    fn request(&mut self, req: ReqFrame) -> Result<Flow, StoreError> {
+        let ReqFrame {
+            id, r#type, data, ..
+        } = req;
+        match r#type.as_str() {
+            "session.send" => self.on_send(id, data),
+            "session.interrupt" => self.on_interrupt(id, data),
+            "session.end" => self.on_end(id, data),
+            "session.update" => self.on_update(id, data),
+            "session.attach" => Ok(self.on_attach(id, data)),
+            "session.compact" | "internal.wake" => {
+                self.not_available(&id, &data, &r#type);
+                Ok(Flow::Continue)
+            }
+            "tool.result" => {
+                self.reply_error(
+                    &id,
+                    ErrorCode::NotFound,
+                    None,
+                    "no callback call is pending",
+                );
+                Ok(Flow::Continue)
+            }
+            t if t == Shutdown::TYPE => self.on_shutdown(id, data),
+            t if t == Init::TYPE => {
+                self.reply_error(
+                    &id,
+                    ErrorCode::Invalid,
+                    None,
+                    "the worker is already started",
+                );
+                Ok(Flow::Continue)
+            }
+            other => {
+                let message = format!("unknown request type {other:?}");
+                self.reply_error(&id, ErrorCode::Unsupported, None, message);
+                Ok(Flow::Continue)
+            }
+        }
+    }
+
+    /// The answer to `internal.slot`: an ok is a grant, used at once or
+    /// lapsed.
+    fn on_response(&mut self, res: &ResFrame) -> Flow {
+        if self.slot_request.as_deref() != Some(res.id.as_str()) {
+            log::debug(format_args!(
+                "session {}: ignored a response to {}",
+                self.sid, res.id
+            ));
+            return Flow::Continue;
+        }
+        self.slot_request = None;
+        if !res.ok {
+            log::warn(format_args!(
+                "session {}: the supervisor refused a run slot: {:?}",
+                self.sid, res.error
+            ));
+            return Flow::Continue;
+        }
+        self.grants += 1;
+        let used = if self.turn.is_none() && self.has_pending() {
+            self.start_turn(None)
+        } else {
+            self.send_state();
+            Ok(())
+        };
+        match used {
+            Ok(()) => Flow::Continue,
+            Err(e) => self.store_failed(&e, None),
+        }
+    }
+
+    /// Counts the grant a forwarded request carries, read on its own so a
+    /// malformed request still counts it.
+    fn take_grant(&mut self, data: &Value) -> bool {
+        let grant = data.get("grant").and_then(Value::as_bool).unwrap_or(false);
+        if grant {
+            self.grants += 1;
+        }
+        grant
+    }
+
+    fn on_send(&mut self, id: String, data: Value) -> Result<Flow, StoreError> {
+        let grant = self.take_grant(&data);
+        match data.get("resolved").filter(|r| !r.is_null()) {
+            None => {}
+            Some(resolved) => match ResolvedProvider::deserialize(resolved) {
+                Ok(resolved) => {
+                    self.profiles.insert(resolved.name.clone(), resolved);
+                }
+                Err(e) => {
+                    let message = format!("cannot read the resolved provider: {e}");
+                    self.reply_error(&id, ErrorCode::Internal, None, message);
+                    return Ok(self.lapsed(grant));
+                }
+            },
+        }
+        let Some(send) = self.decode::<SessionSend>(&id, data) else {
+            return Ok(self.lapsed(grant));
+        };
+        if self.wrong_session(&id, &send.session) {
+            return Ok(self.lapsed(grant));
+        }
+        let parts = match input::decode(send.input) {
+            Ok(parts) => parts,
+            Err(e) => {
+                self.reply_error(&id, ErrorCode::Invalid, None, e.to_string());
+                return Ok(self.lapsed(grant));
+            }
+        };
+        let switches = send.provider.is_some() || send.model.is_some() || send.effort.is_some();
+        let switch = switches.then(|| {
+            let summary = self.session.summary();
+            AgentModel {
+                agent_id: self.sid.clone(),
+                model: send
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| summary.model().to_owned()),
+                effort: send.effort.or(summary.effort()),
+                provider: match &send.provider {
+                    Some(ProviderSpec::Profile(name)) => name.clone(),
+                    Some(ProviderSpec::Inline(_)) => "inline".to_owned(),
+                    None => summary.provider().name().to_owned(),
+                },
+            }
+        });
+        let provider = send.provider.map(|spec| match spec {
+            ProviderSpec::Profile(name) => NewProvider::Profile(name),
+            ProviderSpec::Inline(inline) => NewProvider::Inline(inline),
+        });
+        if grant && self.turn.is_none() {
+            self.start_turn(Some(Direct {
+                parts,
+                provider,
+                model: send.model,
+                effort: send.effort,
+            }))?;
+            self.reply_data(
+                id,
+                &SessionSendOk {
+                    queued: false,
+                    position: None,
+                },
+            );
+        } else {
+            let cap = usize::try_from(self.limits.max_queued_inputs).unwrap_or(usize::MAX);
+            if self.client_inputs_pending() >= cap {
+                let message = format!("{cap} client inputs are already queued");
+                self.reply_error(
+                    &id,
+                    ErrorCode::Denied,
+                    Some(ErrorReason::AtCapacity),
+                    message,
+                );
+                return Ok(self.lapsed(grant));
+            }
+            let at = self.session.queue_input(QueuedInput {
+                origin: Origin::Client,
+                parts,
+                provider,
+                model: send.model,
+                effort: send.effort,
+                wake: None,
+            })?;
+            self.reply_data(
+                id,
+                &SessionSendOk {
+                    queued: true,
+                    position: Some(at.position),
+                },
+            );
+            self.send_state();
+            if self.turn.is_none() {
+                self.request_slot(SlotCause::Input);
+            }
+        }
+        if let Some(switch) = switch {
+            self.emit(&Event::AgentModel(switch));
+        }
+        Ok(Flow::Continue)
+    }
+
+    fn on_interrupt(&mut self, id: String, data: Value) -> Result<Flow, StoreError> {
+        let Some(target) = self.decode::<SessionTarget>(&id, data) else {
+            return Ok(Flow::Continue);
+        };
+        if self.wrong_session(&id, &target.session) {
+            return Ok(Flow::Continue);
+        }
+        if self.turn.is_some() {
+            self.end_turn(&End::Interrupted)?;
+            self.after_turn();
+        }
+        self.reply(ResFrame::ok(id, None));
+        Ok(Flow::Continue)
+    }
+
+    /// Records `killed`, answers and exits.
+    fn on_end(&mut self, id: String, data: Value) -> Result<Flow, StoreError> {
+        let Some(target) = self.decode::<SessionTarget>(&id, data) else {
+            return Ok(Flow::Continue);
+        };
+        if self.wrong_session(&id, &target.session) {
+            return Ok(Flow::Continue);
+        }
+        if self.turn.is_some() {
+            self.end_turn(&End::Killed)?;
+        } else if self.session.summary().state() != SessionState::Killed {
+            let summary = self.session.summary();
+            let record = StateRecord {
+                at: String::new(),
+                state: SessionState::Killed,
+                turn: summary.turn(),
+                reason: None,
+                status: None,
+                usage: None,
+                totals: summary.totals(),
+            };
+            self.session.append_state(record)?;
+            self.send_state();
+            self.emit(&Event::SessionState(SessionStateChanged {
+                state: SessionState::Killed,
+                reason: None,
+            }));
+        }
+        self.reply(ResFrame::ok(id, None));
+        Ok(Flow::Exit(ExitCode::SUCCESS))
+    }
+
+    fn on_update(&mut self, id: String, data: Value) -> Result<Flow, StoreError> {
+        let Some(update) = self.decode::<SessionUpdate>(&id, data) else {
+            return Ok(Flow::Continue);
+        };
+        if self.wrong_session(&id, &update.session) {
+            return Ok(Flow::Continue);
+        }
+        self.session.append_meta(Meta {
+            at: String::new(),
+            title: update.title,
+            compaction: update.compaction,
+        })?;
+        self.send_state();
+        self.reply(ResFrame::ok(id, None));
+        Ok(Flow::Continue)
+    }
+
+    fn on_attach(&mut self, id: String, data: Value) -> Flow {
+        let Some(target) = self.decode::<SessionTarget>(&id, data) else {
+            return Flow::Continue;
+        };
+        if !self.wrong_session(&id, &target.session) {
+            let snapshot = report::snapshot(self.session.summary());
+            self.reply_data(id, &snapshot);
+        }
+        Flow::Continue
+    }
+
+    fn on_shutdown(&mut self, id: String, data: Value) -> Result<Flow, StoreError> {
+        let Some(shutdown) = self.decode::<Shutdown>(&id, data) else {
+            return Ok(Flow::Continue);
+        };
+        match shutdown.reason {
+            ShutdownReason::Interrupt if self.turn.is_some() => self.end_turn(&End::Interrupted)?,
+            ShutdownReason::Interrupt | ShutdownReason::Idle | ShutdownReason::Stop => {
+                self.stop_groups(true);
+            }
+        }
+        self.reply(ResFrame::ok(id, None));
+        Ok(Flow::Exit(ExitCode::SUCCESS))
+    }
+
+    /// Requests this build does not serve. A grant they carry lapses.
+    fn not_available(&mut self, id: &str, data: &Value, wire_type: &str) {
+        if self.take_grant(data) {
+            self.send_state();
+        }
+        let message = format!("{wire_type} is not available in this build");
+        self.reply_error(id, ErrorCode::Internal, None, message);
+    }
+
+    /// Closes a turn the transcript shows in progress as interrupted.
+    fn close_open_turn(&mut self) -> Result<(), StoreError> {
+        let summary = self.session.summary();
+        if !summary.state().in_turn() {
+            return Ok(());
+        }
+        let turn = summary.turn();
+        self.finish_turn(turn, &End::Stale, &EndRecord::WithoutUsage)
+    }
+
+    /// Announces the end of turn `turn`: `turn.interrupted` for an interrupt
+    /// or an end, then `turn.finished` and `session.state`. Unless `record`
+    /// says to skip it, the end is first written as a state record and
+    /// reported.
+    fn finish_turn(&mut self, turn: u64, end: &End, record: &EndRecord) -> Result<(), StoreError> {
+        let (state, reason, status) = end.record();
+        if !matches!(record, EndRecord::Skip) {
+            let usage = matches!(record, EndRecord::WithUsage).then(Usage::default);
+            let totals = self.session.summary().totals();
+            self.session.append_state(StateRecord {
+                at: String::new(),
+                state,
+                turn,
+                reason,
+                status: Some(status),
+                usage,
+                totals,
+            })?;
+            self.send_state();
+        }
+        if matches!(end, End::Interrupted | End::Killed) {
+            self.emit(&Event::TurnInterrupted(TurnInterrupted {
+                agent_id: self.sid.clone(),
+            }));
+        }
+        self.emit(&Event::TurnFinished(TurnFinished {
+            agent_id: self.sid.clone(),
+            turn,
+            status,
+            stop: None,
+            error: end.error(),
+            usage: Usage::default(),
+        }));
+        self.emit(&Event::SessionState(SessionStateChanged { state, reason }));
+        Ok(())
+    }
+
+    /// Starts a turn on a grant: the binding switch, the `running` record,
+    /// then one user item per pending input and one for `direct`.
+    fn start_turn(&mut self, direct: Option<Direct>) -> Result<(), StoreError> {
+        let summary = self.session.summary();
+        let number = summary.turn() + 1;
+        let current = Binding {
+            provider: summary.provider().clone(),
+            model: summary.model().to_owned(),
+            effort: summary.effort(),
+        };
+        let mut binding = current.clone();
+        for queued in self.session.pending_inputs() {
+            binding.apply_queued(queued);
+        }
+        let mut direct_parts = None;
+        if let Some(direct) = direct {
+            let provider = match direct.provider {
+                None => None,
+                Some(NewProvider::Profile(name)) => Some(ProviderRef::Profile(name)),
+                Some(NewProvider::Inline(inline)) => {
+                    let cred = self.session.add_credential(&inline)?;
+                    Some(ProviderRef::Inline(InlineRef {
+                        dialect: inline.dialect,
+                        base_url: inline.base_url.clone(),
+                        cred,
+                    }))
+                }
+            };
+            binding.apply(provider.as_ref(), direct.model.as_deref(), direct.effort);
+            direct_parts = Some(direct.parts);
+        }
+        if binding != current {
+            self.session.append_config(ConfigRecord {
+                at: String::new(),
+                provider: binding.provider,
+                model: binding.model,
+                effort: binding.effort,
+            })?;
+            self.send_state();
+        }
+        let totals = self.session.summary().totals();
+        self.session.append_state(StateRecord {
+            at: String::new(),
+            state: SessionState::Running,
+            turn: number,
+            reason: None,
+            status: None,
+            usage: None,
+            totals: Totals {
+                turns: totals.turns.saturating_add(1),
+                usage: totals.usage,
+            },
+        })?;
+        self.turn = Some(Turn {
+            number,
+            group: None,
+        });
+        self.send_state();
+        self.emit(&Event::SessionState(SessionStateChanged {
+            state: SessionState::Running,
+            reason: None,
+        }));
+        let users = self.append_inputs(number, direct_parts)?;
+        let cause = if !users.is_empty() && users.iter().all(|u| u.origin == Origin::Wake) {
+            TurnCause::Wake
+        } else {
+            TurnCause::Input
+        };
+        self.emit(&Event::TurnStarted(TurnStarted {
+            agent_id: self.sid.clone(),
+            turn: number,
+            cause,
+            inputs: users.iter().map(|u| u.id).collect(),
+        }));
+        for user in &users {
+            let item = report::user_item(self.session.dir(), user, self.limits.max_frame_bytes);
+            self.emit(&Event::ItemAdded(ItemAdded { item }));
+        }
+        if let Some(message) = self.binding_unavailable() {
+            return self.end_turn(&End::Failed {
+                kind: Reason::ProviderUnavailable,
+                message,
+            });
+        }
+        self.hold()
+    }
+
+    /// Appends the pending inputs in `q` order, then `direct`, each as a
+    /// user item of turn `number`.
+    fn append_inputs(
+        &mut self,
+        number: u64,
+        direct: Option<Vec<InputPart>>,
+    ) -> Result<Vec<UserRecord>, StoreError> {
+        let pending: Vec<Queued> = self.session.pending_inputs().cloned().collect();
+        let mut items = Vec::new();
+        for queued in pending {
+            items.push(self.session.append_item(Item::User(UserRecord {
+                at: String::new(),
+                id: 0,
+                turn: number,
+                origin: queued.origin,
+                content: queued.content,
+                q: vec![queued.q],
+                child: queued.child,
+                child_turn: queued.child_turn,
+            }))?);
+            self.send_state();
+        }
+        if let Some(parts) = direct {
+            items.push(
+                self.session
+                    .append_input(number, Origin::Client, parts, None)?,
+            );
+            self.send_state();
+        }
+        Ok(items
+            .into_iter()
+            .filter_map(|item| match item {
+                Item::User(user) => Some(user),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// Why the turn's binding cannot run, if it cannot: a profile that did
+    /// not resolve, or an inline binding whose credentials entry is gone.
+    fn binding_unavailable(&self) -> Option<String> {
+        match self.session.summary().provider() {
+            ProviderRef::Profile(name) if self.profiles.contains_key(name) => None,
+            ProviderRef::Profile(name) => Some(
+                self.provider_error
+                    .clone()
+                    .unwrap_or_else(|| format!("profile {name} did not resolve")),
+            ),
+            ProviderRef::Inline(inline) => match self.session.credentials() {
+                Ok(Some(entries)) if entries.contains_key(&inline.cred) => None,
+                _ => Some(format!(
+                    "the session's credentials have no entry {}",
+                    inline.cred
+                )),
+            },
+        }
+    }
+
+    /// Runs the turn's steps. No provider runs them: the turn ends at once,
+    /// or holds in a tool group when the test hook asks for it.
+    fn hold(&mut self) -> Result<(), StoreError> {
+        let Some(seconds) = self.hold.clone() else {
+            return Ok(());
+        };
+        match self.groups.start(&mut turn::hold_command(&seconds)) {
+            Ok(id) => {
+                if let Some(turn) = &mut self.turn {
+                    turn.group = Some(id);
+                }
+                self.emit_internal(&ToolPgid {
+                    pgid: id,
+                    running: true,
+                });
+                Ok(())
+            }
+            Err(e) => self.end_turn(&End::Failed {
+                kind: Reason::Internal,
+                message: format!("cannot start the turn's process: {e}"),
+            }),
+        }
+    }
+
+    /// Ends the running turn once its tool group has exited, unless a
+    /// cancel is on its way.
+    fn poll_turn(&mut self) -> Flow {
+        let Some(turn) = self.turn else {
+            return Flow::Continue;
+        };
+        if self.cancel.load(Ordering::SeqCst) > 0 {
+            return Flow::Continue;
+        }
+        if let Some(id) = turn.group {
+            let exited = self
+                .groups
+                .get_mut(id)
+                .is_none_or(|group| group.leader_exited().unwrap_or(true));
+            if !exited {
+                return Flow::Continue;
+            }
+            if let Some(Err(e)) = self.groups.release(id) {
+                log::warn(format_args!("session {}: tool group {id}: {e}", self.sid));
+            }
+            self.emit_internal(&ToolPgid {
+                pgid: id,
+                running: false,
+            });
+        }
+        match self.end_turn(&End::Completed) {
+            Ok(()) => {
+                self.after_turn();
+                Flow::Continue
+            }
+            Err(e) => self.store_failed(&e, None),
+        }
+    }
+
+    /// Stops the turn's tool groups and records how the turn ended.
+    fn end_turn(&mut self, end: &End) -> Result<(), StoreError> {
+        let Some(turn) = self.turn else {
+            return Ok(());
+        };
+        self.stop_groups(true);
+        self.finish_turn(turn.number, end, &EndRecord::WithUsage)?;
+        self.turn = None;
+        Ok(())
+    }
+
+    /// After a turn, pending inputs ask for a slot.
+    fn after_turn(&mut self) {
+        if self.has_pending() {
+            self.request_slot(SlotCause::Input);
+        }
+    }
+
+    /// A store operation failed. The request it served, if any, is answered
+    /// with the error. When the session's writer has stopped, the worker
+    /// writes nothing more: a turn whose `running` record is on disk is
+    /// reported failed for storage, and the worker exits. Otherwise it goes
+    /// on.
+    fn store_failed(&mut self, err: &StoreError, request: Option<String>) -> Flow {
+        if let Some(id) = request {
+            self.reply(ResFrame::err(id, store_error(err)));
+        }
+        if !self.session.is_stopped() {
+            log::warn(format_args!("session {}: {err}", self.sid));
+            return Flow::Continue;
+        }
+        log::error(format_args!("session {}: {err}", self.sid));
+        self.stop_groups(true);
+        let mut state = report::state(self.session.summary(), self.grants);
+        if let Some(turn) = self.turn.take() {
+            let end = End::Failed {
+                kind: Reason::Storage,
+                message: err.to_string(),
+            };
+            let _ = self.finish_turn(turn.number, &end, &EndRecord::Skip);
+            state.state = SessionState::Failed;
+            state.reason = Some(Reason::Storage);
+        }
+        self.emit_internal(&state);
+        Flow::Exit(ExitCode::SUCCESS)
+    }
+
+    fn stop_groups(&mut self, report: bool) {
+        for (id, status) in self.groups.terminate_all(GROUP_GRACE) {
+            if let Err(e) = status {
+                log::warn(format_args!("session {}: tool group {id}: {e}", self.sid));
+            }
+            if report {
+                self.emit_internal(&ToolPgid {
+                    pgid: id,
+                    running: false,
+                });
+            }
+        }
+    }
+
+    fn request_slot(&mut self, cause: SlotCause) {
+        if self.slot_request.is_some() {
+            return;
+        }
+        self.requests += 1;
+        let id = format!("k{}", self.requests);
+        match internal::request(id.clone(), &Slot { cause }) {
+            Ok(frame) => {
+                self.out.send(&Frame::Req(frame));
+                self.slot_request = Some(id);
+            }
+            Err(e) => log::error(format_args!("session {}: {e}", self.sid)),
+        }
+    }
+
+    /// A grant the request carried lapses: the new count is reported.
+    fn lapsed(&mut self, grant: bool) -> Flow {
+        if grant {
+            self.send_state();
+        }
+        Flow::Continue
+    }
+
+    fn has_pending(&self) -> bool {
+        self.session.pending_inputs().next().is_some()
+    }
+
+    fn client_inputs_pending(&self) -> usize {
+        self.session
+            .summary()
+            .pending()
+            .iter()
+            .filter(|p| p.origin == Origin::Client)
+            .count()
+    }
+
+    fn send_state(&mut self) {
+        let state = report::state(self.session.summary(), self.grants);
+        self.emit_internal(&state);
+    }
+
+    fn emit(&mut self, event: &Event) {
+        match EventFrame::new(self.sid.as_str(), 0, event) {
+            Ok(frame) => self.out.send(&Frame::Event(frame)),
+            Err(e) => log::error(format_args!("session {}: {e}", self.sid)),
+        }
+    }
+
+    fn emit_internal<P: Payload>(&mut self, payload: &P) {
+        match internal::event(self.sid.as_str(), payload) {
+            Ok(frame) => self.out.send(&Frame::Event(frame)),
+            Err(e) => log::error(format_args!("session {}: {e}", self.sid)),
+        }
+    }
+
+    fn reply(&mut self, res: ResFrame) {
+        self.out.send(&Frame::Res(res));
+    }
+
+    fn reply_data(&mut self, id: String, data: &impl Serialize) {
+        let res = match serde_json::to_value(data) {
+            Ok(data) => ResFrame::ok(id, Some(data)),
+            Err(e) => ResFrame::err(id, error(ErrorCode::Internal, None, e.to_string())),
+        };
+        self.reply(res);
+    }
+
+    fn reply_error(
+        &mut self,
+        id: &str,
+        code: ErrorCode,
+        reason: Option<ErrorReason>,
+        message: impl Into<String>,
+    ) {
+        self.reply(ResFrame::err(id, error(code, reason, message)));
+    }
+
+    fn decode<T: DeserializeOwned>(&mut self, id: &str, data: Value) -> Option<T> {
+        match protocol::decode_data(data) {
+            Ok(value) => Some(value),
+            Err(e) => {
+                self.reply_error(id, ErrorCode::Invalid, None, e.to_string());
+                None
+            }
+        }
+    }
+
+    /// Answers `not_found` for a request about another session.
+    fn wrong_session(&mut self, id: &str, session: &str) -> bool {
+        if session == self.sid {
+            return false;
+        }
+        let message = format!("no session {session} in this worker");
+        self.reply_error(id, ErrorCode::NotFound, None, message);
+        true
+    }
+}

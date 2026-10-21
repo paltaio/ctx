@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use super::hello::{Gate, PRE_HELLO_FRAME_BYTES, Verdict, too_large};
 use super::upgrade::{self, HeadError, Rejection};
 use super::ws::{self, CloseCode, CloseFrame, Endpoint, FrameReader, Message, Opcode, ReadError};
-use super::{Inbound, Out, Outbound, Settings, Timeouts, deliver, spawn};
+use super::{Inbound, Out, Outbound, Queue, Settings, Timeouts, deliver, spawn};
 use crate::protocol::{Frame, Mode, ResFrame};
 use crate::token::Token;
 
@@ -113,12 +113,13 @@ fn run(
     handler: &mut impl FnMut(Inbound),
 ) -> io::Result<()> {
     let timeouts = settings.timeouts;
-    let (outbound, rx) = Outbound::new(settings.limits.max_frame_bytes);
+    let (outbound, rx) = Outbound::new(settings);
     let pong = Arc::new(Mutex::new(None));
     let out = stream.try_clone()?;
     let writer_pong = Arc::clone(&pong);
+    let queue = Arc::clone(&outbound.queue);
     let writer = spawn("ws-writer", settings.thread_stack_bytes, move || {
-        write_frames(&out, &rx, &writer_pong, endpoint, timeouts);
+        write_frames(&out, &rx, &writer_pong, &queue, endpoint, timeouts);
     })?;
     let mut frames = FrameReader::new(input, endpoint, PRE_HELLO_FRAME_BYTES);
     match read_frames(&mut frames, &mut gate, &outbound, &pong, handler, settings) {
@@ -139,6 +140,14 @@ fn run(
             let _ = outbound.push(Out::Close(frame.map(|f| f.code)));
             let _ = outbound.push(Out::Done);
         }
+        End::Slow => {
+            // The writer sends the close once a write in progress ends, then
+            // waits out the linger and shuts the socket down, which ends
+            // this drain.
+            discard(frames.get_mut(), timeouts.silence + timeouts.linger);
+            let _ = outbound.push(Out::Done);
+            let _ = stream.shutdown(Shutdown::Both);
+        }
     }
     let _ = writer.join();
     Ok(())
@@ -155,6 +164,8 @@ enum End {
     },
     /// The peer sent a close frame; its code is echoed.
     PeerClosed(Option<CloseFrame>),
+    /// The peer did not read fast enough; the writer sends the close.
+    Slow,
 }
 
 /// The latest unanswered ping payload, shared by a connection's reader and
@@ -196,6 +207,9 @@ fn read_frames(
             Message::Close(frame) => return End::PeerClosed(frame),
             Message::Pong(_) | Message::Fragment => continue,
         };
+        if outbound.is_slow() {
+            return End::Slow;
+        }
         frames.get_mut().get_mut().deadline = None;
         let verdict = gate.on_text(&text);
         if matches!(verdict, Verdict::Ready(..)) {
@@ -227,12 +241,15 @@ fn queue_pong(slot: &PongSlot, outbound: &Outbound, payload: Vec<u8>) {
 /// Writes queued frames and a ping every `timeouts.ping`, also while the
 /// queue never runs empty. After a close frame it stops writing, waits up
 /// to `timeouts.linger` for the reader to finish, then shuts the socket
-/// down so the reader stops too. A failed write shuts the socket down at
-/// once, without a close frame.
+/// down so the reader stops too. Once the connection is a slow consumer,
+/// the next frame written is a close with 1008 and the queued frames are
+/// dropped. A failed write shuts the socket down at once, without a close
+/// frame.
 fn write_frames(
     stream: &TcpStream,
     rx: &Receiver<Out>,
     pong: &PongSlot,
+    queue: &Queue,
     endpoint: Endpoint,
     timeouts: Timeouts,
 ) {
@@ -247,8 +264,16 @@ fn write_frames(
             }
             Err(RecvTimeoutError::Disconnected) => return,
         };
+        let out = if queue.is_slow() {
+            Out::Close(Some(CloseCode::POLICY_VIOLATION))
+        } else {
+            out
+        };
         let written = match out {
-            Out::Text(text) => ws::write_frame(&mut w, endpoint, Opcode::Text, text.as_bytes()),
+            Out::Text(text) => {
+                queue.taken(text.len());
+                ws::write_frame(&mut w, endpoint, Opcode::Text, text.as_bytes())
+            }
             Out::Ping => ws::write_frame(&mut w, endpoint, Opcode::Ping, &[]),
             Out::Pong => match take_pong(pong) {
                 Some(payload) => ws::write_frame(&mut w, endpoint, Opcode::Pong, &payload),
@@ -266,6 +291,7 @@ fn write_frames(
                 return;
             }
             Out::Done => return,
+            Out::Slow => Ok(()),
         };
         let written = written.and_then(|()| {
             let now = Instant::now();

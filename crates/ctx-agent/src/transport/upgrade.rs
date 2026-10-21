@@ -4,6 +4,8 @@
 use std::fmt;
 use std::io::{self, BufRead, Read};
 
+use crate::base64;
+
 /// The longest request or response head read, empty line included.
 pub const MAX_HEAD_BYTES: usize = 8192;
 
@@ -209,7 +211,7 @@ pub fn parse_request(head: &[u8]) -> Result<UpgradeRequest, Rejection> {
     let key = head
         .single("sec-websocket-key")
         .and_then(|key| std::str::from_utf8(key).ok())
-        .filter(|key| base64_decode(key).is_some_and(|bytes| bytes.len() == 16))
+        .filter(|key| base64::decode(key).is_some_and(|bytes| bytes.len() == 16))
         .ok_or(Rejection::BadRequest)?;
     match head.single("sec-websocket-version") {
         Some(b"13") => {}
@@ -226,7 +228,7 @@ pub fn accept_key(key: &str) -> String {
     let mut sha1 = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
     sha1.update(key.as_bytes());
     sha1.update(GUID.as_bytes());
-    base64_encode(sha1.finish().as_ref())
+    base64::encode(sha1.finish().as_ref())
 }
 
 /// The 101 response accepting `key`.
@@ -242,7 +244,7 @@ pub fn switching_response(key: &str) -> String {
 pub fn new_key() -> io::Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(io::Error::other)?;
-    Ok(base64_encode(&bytes))
+    Ok(base64::encode(&bytes))
 }
 
 /// A client's upgrade request. `headers` follow the fixed ones; the caller
@@ -316,58 +318,6 @@ pub fn parse_response(head: &[u8], key: &str) -> Result<(), ResponseError> {
         }
     }
     Ok(())
-}
-
-const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn base64_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk[0],
-            chunk.get(1).copied().unwrap_or(0),
-            chunk.get(2).copied().unwrap_or(0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(char::from(BASE64[(n >> (18 - 6 * i)) as usize & 0x3F]));
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
-/// Strict padded base64: no whitespace, padding only at the end, and zero
-/// bits after the last byte.
-fn base64_decode(text: &str) -> Option<Vec<u8>> {
-    let bytes = text.as_bytes();
-    if !bytes.len().is_multiple_of(4) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    let quads = bytes.len() / 4;
-    for (index, quad) in bytes.chunks(4).enumerate() {
-        let pad = quad.iter().rev().take_while(|&&b| b == b'=').count();
-        if pad > 2 || (pad > 0 && index + 1 != quads) {
-            return None;
-        }
-        let mut n = 0u32;
-        for &b in &quad[..4 - pad] {
-            let value = BASE64.iter().position(|&c| c == b)?;
-            n = (n << 6) | u32::try_from(value).ok()?;
-        }
-        n <<= 6 * pad;
-        let decoded = n.to_be_bytes();
-        let keep = 3 - pad;
-        if decoded[1 + keep..].iter().any(|&b| b != 0) {
-            return None;
-        }
-        out.extend_from_slice(&decoded[1..=keep]);
-    }
-    Some(out)
 }
 
 #[cfg(test)]
@@ -585,19 +535,8 @@ mod tests {
     }
 
     #[test]
-    fn base64_round_trips_and_is_strict() {
-        for len in 0u8..20 {
-            let bytes: Vec<u8> = (0..len)
-                .map(|i| i.wrapping_mul(37).wrapping_add(11))
-                .collect();
-            let text = base64_encode(&bytes);
-            assert_eq!(base64_decode(&text), Some(bytes), "{text}");
-        }
-        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
-        assert_eq!(base64_encode(b"fo"), "Zm8=");
-        for bad in ["Zm8", "Zm9=", "Z===", "Zm==Zm8=", "Zm8 ", "Zm8!"] {
-            assert_eq!(base64_decode(bad), None, "{bad}");
-        }
-        assert_eq!(new_key().expect("random key").len(), 24);
+    fn new_keys_are_16_bytes_of_base64() {
+        let key = new_key().expect("random key");
+        assert_eq!(base64::decode(&key).map(|bytes| bytes.len()), Some(16));
     }
 }

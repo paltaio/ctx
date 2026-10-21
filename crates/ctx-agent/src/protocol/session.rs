@@ -100,7 +100,9 @@ pub struct Snapshot {
     pub queued: u32,
     /// The session's cumulative total.
     pub usage: Usage,
-    pub context: ContextUsage,
+    /// Null until a worker reports context usage after the supervisor
+    /// starts.
+    pub context: Option<ContextUsage>,
     /// Callback calls awaiting a `tool.result`.
     pub pending: Vec<PendingCallback>,
     /// Null when no step is in progress.

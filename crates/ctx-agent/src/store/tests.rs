@@ -459,6 +459,60 @@ fn killed_record_cancels_earlier_queued_inputs() {
 }
 
 #[test]
+fn an_interrupt_record_needs_a_turn_in_progress() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, Some("go"));
+    let before = lines(&transcript(&sup, &sid)).len();
+    let mut session = sup.open_session(&sid).expect("supervisor opens");
+    assert!(
+        !session
+            .record_state(SupervisorState::Interrupted)
+            .expect("nothing to interrupt")
+    );
+    drop(session);
+    assert_eq!(lines(&transcript(&sup, &sid)).len(), before);
+
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    worker
+        .append_state(state(SessionState::Running, 1))
+        .expect("running");
+    worker
+        .append_state(state(SessionState::Completed, 1))
+        .expect("completed");
+    drop(worker);
+    let mut session = sup.open_session(&sid).expect("supervisor opens");
+    assert!(
+        !session
+            .record_state(SupervisorState::Interrupted)
+            .expect("the turn already ended")
+    );
+    drop(session);
+
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    worker
+        .append_state(state(SessionState::Running, 2))
+        .expect("running");
+    drop(worker);
+    let mut session = sup.open_session(&sid).expect("supervisor opens");
+    assert!(
+        session
+            .record_state(SupervisorState::Interrupted)
+            .expect("the open turn ends")
+    );
+    assert_eq!(session.summary().state(), SessionState::Completed);
+    assert_eq!(session.summary().reason(), Some(Reason::Interrupted));
+    assert!(
+        !session
+            .record_state(SupervisorState::Interrupted)
+            .expect("no second end")
+    );
+    drop(session);
+    let last = lines(&transcript(&sup, &sid)).pop().expect("a line");
+    assert_eq!(last["status"], "interrupted");
+    assert_eq!(last["turn"], 2);
+}
+
+#[test]
 fn supervisor_turn_ends_keep_turn_and_totals() {
     let (_tmp, sup) = serve();
     let sid = create(&sup, Some("go"));
@@ -499,6 +553,7 @@ fn failed_append_stops_the_worker_handle() {
         unreachable!("a write failure is an I/O error: {err}");
     };
     assert_eq!(source.raw_os_error(), Some(28), "{source}");
+    assert!(worker.is_stopped());
     assert_matches!(
         worker.append_meta(Meta::default()),
         Err(StoreError::Stopped)
@@ -1204,7 +1259,7 @@ fn stdio_cannot_share_the_state_directory_with_serve() {
 fn attachment_names_cannot_leave_the_files_directory() {
     let (_tmp, sup) = serve();
     let sid = create(&sup, None);
-    for name in ["", ".", "..", "a/b", "nul\0"] {
+    for name in ["", "a/b", "nul\0"] {
         let mut session = sup.open_session(&sid).expect("supervisor opens");
         let input = ClientInput {
             parts: vec![InputPart::File {
@@ -1246,15 +1301,23 @@ fn attachment_file_names_fit_one_path_component() {
         model: None,
         effort: None,
     };
-    assert_matches!(
-        session.queue_input(input("a".repeat(251))),
-        Err(StoreError::BadFileName { .. })
-    );
     let at = session
-        .queue_input(input("a".repeat(250)))
-        .expect("a 255-byte file name is written");
+        .queue_input(input("a".repeat(300)))
+        .expect("a long name is cut");
     assert_eq!(at.q, 1);
     let written = format!("q1-1-{}", "a".repeat(250));
+    assert_eq!(written.len(), 255);
+    assert!(dir(&sup, &sid).join(FILES).join(&written).exists());
+    let lines = lines(&transcript(&sup, &sid));
+    assert_eq!(
+        lines.last().expect("queued record")["content"][0]["file"],
+        format!("files/{written}")
+    );
+
+    session
+        .queue_input(input("\u{e9}".repeat(200)))
+        .expect("a long name is cut at a character boundary");
+    let written = format!("q2-1-{}", "\u{e9}".repeat(125));
     assert_eq!(written.len(), 255);
     assert!(dir(&sup, &sid).join(FILES).join(written).exists());
 }

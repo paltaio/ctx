@@ -18,6 +18,7 @@ pub(crate) mod tests;
 use std::fmt;
 use std::io;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -62,6 +63,10 @@ pub struct Settings {
     /// outbound frame and the inbound frames after `hello` succeeds.
     pub limits: Limits,
     pub timeouts: Timeouts,
+    /// Bytes of text frames queued for a connection and not yet taken by
+    /// its writer. A frame sent while the queue holds this much or more
+    /// marks the connection a slow consumer.
+    pub outbound_queue_bytes: u64,
     /// Stack size of the threads a connection spawns.
     pub thread_stack_bytes: usize,
 }
@@ -75,6 +80,7 @@ impl Settings {
                 max_queued_inputs: limits.max_queued_inputs,
             },
             timeouts: Timeouts::default(),
+            outbound_queue_bytes: limits.outbound_queue_bytes,
             thread_stack_bytes: usize::try_from(limits.thread_stack_bytes).unwrap_or(usize::MAX),
         }
     }
@@ -106,6 +112,40 @@ enum Out {
     Close(Option<CloseCode>),
     /// The reading side is done; stop writing.
     Done,
+    /// The connection became a slow consumer; wakes the writer.
+    Slow,
+}
+
+/// The bytes of text frames a connection's writer has not taken yet.
+#[derive(Debug, Default)]
+struct Backlog {
+    bytes: u64,
+    /// A frame arrived with the backlog at the cap: the connection takes
+    /// no further frames and its writer discards what is queued.
+    slow: bool,
+}
+
+/// The backlog a connection's sending handles and its writer share.
+#[derive(Debug)]
+struct Queue {
+    cap: u64,
+    backlog: Mutex<Backlog>,
+}
+
+impl Queue {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Backlog> {
+        self.backlog.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_slow(&self) -> bool {
+        self.lock().slow
+    }
+
+    /// The writer took a text frame of `bytes` off the queue.
+    fn taken(&self, bytes: usize) {
+        let mut backlog = self.lock();
+        backlog.bytes = backlog.bytes.saturating_sub(bytes as u64);
+    }
 }
 
 /// Sends frames to one connection, in the order they are queued.
@@ -113,27 +153,55 @@ enum Out {
 pub struct Outbound {
     tx: Sender<Out>,
     max_frame_bytes: u64,
+    queue: Arc<Queue>,
 }
 
 impl Outbound {
-    fn new(max_frame_bytes: u64) -> (Self, Receiver<Out>) {
+    fn new(settings: &Settings) -> (Self, Receiver<Out>) {
         let (tx, rx) = mpsc::channel();
         (
             Self {
                 tx,
-                max_frame_bytes,
+                max_frame_bytes: settings.limits.max_frame_bytes,
+                queue: Arc::new(Queue {
+                    cap: settings.outbound_queue_bytes,
+                    backlog: Mutex::new(Backlog::default()),
+                }),
             },
             rx,
         )
     }
 
-    /// Queues one frame.
+    /// Queues one frame. A frame that arrives while the frames queued
+    /// before it and not yet written hold `outbound_queue_bytes` or more
+    /// is refused with [`SendError::SlowConsumer`], and so is every frame
+    /// after it: a WebSocket closes with 1008 without writing what was
+    /// queued, and stdio stops writing.
     pub fn send(&self, frame: &Frame) -> Result<(), SendError> {
         let text = serde_json::to_string(frame).map_err(SendError::Encode)?;
         if text.len() as u64 > self.max_frame_bytes {
             return Err(SendError::TooLarge { bytes: text.len() });
         }
+        {
+            let mut backlog = self.queue.lock();
+            if backlog.slow {
+                return Err(SendError::SlowConsumer);
+            }
+            if backlog.bytes >= self.queue.cap {
+                backlog.slow = true;
+                drop(backlog);
+                let _ = self.push(Out::Slow);
+                return Err(SendError::SlowConsumer);
+            }
+            backlog.bytes += text.len() as u64;
+        }
         self.push(Out::Text(text))
+    }
+
+    /// Whether the connection stopped taking frames because its peer did
+    /// not read them fast enough.
+    pub fn is_slow(&self) -> bool {
+        self.queue.is_slow()
     }
 
     /// Closes the connection after the frames already queued: WebSocket
@@ -155,6 +223,9 @@ pub enum SendError {
     },
     /// The connection stopped writing.
     Closed,
+    /// The peer did not read fast enough; the connection takes no further
+    /// frames.
+    SlowConsumer,
     Encode(serde_json::Error),
 }
 
@@ -163,6 +234,7 @@ impl fmt::Display for SendError {
         match self {
             Self::TooLarge { bytes } => write!(f, "frame of {bytes} bytes is over max_frame_bytes"),
             Self::Closed => f.write_str("connection is closed"),
+            Self::SlowConsumer => f.write_str("slow consumer"),
             Self::Encode(e) => write!(f, "cannot encode frame: {e}"),
         }
     }

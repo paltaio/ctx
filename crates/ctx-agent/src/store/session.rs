@@ -140,18 +140,25 @@ fn attachment(part: &InputPart) -> Option<&Attachment> {
     }
 }
 
+/// The longest file name a directory entry takes.
+const MAX_FILE_NAME_BYTES: usize = 255;
+
+/// `<prefix>-<n>-<name>`, with the name cut at a character boundary so the
+/// whole file name is at most 255 bytes.
 fn file_name(prefix: &str, attachment: &Attachment) -> String {
-    format!("{prefix}-{}-{}", attachment.n, attachment.name)
+    let head = format!("{prefix}-{}-", attachment.n);
+    let room = MAX_FILE_NAME_BYTES.saturating_sub(head.len());
+    let end = attachment.name.floor_char_boundary(room);
+    format!("{head}{}", &attachment.name[..end])
 }
 
-/// The name stays one path component of at most 255 bytes.
+/// The name stays inside `files/` and keeps at least one byte after the
+/// cut of [`file_name`].
 fn file_name_ok(prefix: &str, attachment: &Attachment) -> bool {
     let name = attachment.name.as_str();
     !name.is_empty()
-        && name != "."
-        && name != ".."
         && !name.contains(['/', '\0'])
-        && file_name(prefix, attachment).len() <= 255
+        && format!("{prefix}-{}-", attachment.n).len() < MAX_FILE_NAME_BYTES
 }
 
 /// Writes one attachment under `files/` and syncs it. The first call
@@ -443,6 +450,11 @@ impl WorkerSession {
 
     pub fn summary(&self) -> &Summary {
         &self.w.summary
+    }
+
+    /// An earlier write failed; the handle writes nothing more.
+    pub fn is_stopped(&self) -> bool {
+        self.w.stopped
     }
 
     pub fn dir(&self) -> &Path {
@@ -933,12 +945,18 @@ impl SupervisorSession<'_> {
     }
 
     /// Appends a state record with the last record's turn and totals.
-    /// `Killed` on a killed session writes nothing and returns false; the
-    /// other states are refused on one. A `killed` record that ends a turn
+    /// `Killed` on a killed session and `Interrupted` on a session with no
+    /// turn in progress write nothing and return false; the other states
+    /// are refused on a killed session. A `killed` record that ends a turn
     /// in progress carries status `interrupted`.
     pub fn record_state(&mut self, state: SupervisorState) -> Result<bool, StoreError> {
         let summary = &self.w.summary;
-        if state == SupervisorState::Killed && summary.state() == SessionState::Killed {
+        let nothing_to_end = match state {
+            SupervisorState::Killed => summary.state() == SessionState::Killed,
+            SupervisorState::Interrupted => !summary.state().in_turn(),
+            SupervisorState::CrashLoop | SupervisorState::Storage => false,
+        };
+        if nothing_to_end {
             return Ok(false);
         }
         self.w.refuse_ended()?;

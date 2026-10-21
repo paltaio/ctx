@@ -41,6 +41,7 @@ fn settings() -> Settings {
             max_queued_inputs: 16,
         },
         timeouts: Timeouts::default(),
+        outbound_queue_bytes: u64::MAX,
         thread_stack_bytes: 256 << 10,
     }
 }
@@ -207,6 +208,21 @@ fn flood(outbound: &Outbound, prefix: &str) {
             )))
             .expect("queue");
     }
+}
+
+/// Queues 64 KiB responses with ids `<prefix>0` and up until the connection
+/// refuses one as a slow consumer, and returns how many it took.
+fn fill(outbound: &Outbound, prefix: &str) -> usize {
+    let pad = "x".repeat(64 << 10);
+    for i in 0..FLOOD_FRAMES * 4 {
+        let frame = Frame::Res(ResFrame::ok(format!("{prefix}{i}"), Some(json!(pad))));
+        match outbound.send(&frame) {
+            Ok(()) => {}
+            Err(SendError::SlowConsumer) => return i,
+            Err(e) => unreachable!("expected a slow consumer, got {e}"),
+        }
+    }
+    unreachable!("the queue never reached its cap");
 }
 
 #[test]
@@ -782,12 +798,81 @@ fn stdio_drops_long_lines_and_keeps_going() {
 }
 
 #[test]
+fn a_slow_websocket_consumer_is_closed_with_1008() {
+    let mut settings = settings();
+    settings.outbound_queue_bytes = 256 << 10;
+    let server = server(settings, true);
+    let mut client = Client::connect(server.addr);
+    let outbound = client.hello(&server);
+    let queued = fill(&outbound, "f");
+    assert!(outbound.is_slow());
+    assert_matches!(
+        outbound.send(&Frame::Res(ResFrame::ok("late", None))),
+        Err(SendError::SlowConsumer)
+    );
+    client.send(&list_text("after"));
+    let mut texts = 0;
+    let close = loop {
+        match client.recv() {
+            Message::Text(_) => texts += 1,
+            Message::Ping(_) => {}
+            Message::Close(frame) => break frame,
+            other => unreachable!("expected responses and the close, got {other:?}"),
+        }
+    };
+    assert!(
+        texts < queued,
+        "{texts} of {queued} queued frames were written"
+    );
+    let close = close.expect("the close carries a code");
+    assert_eq!(close.code, CloseCode::POLICY_VIOLATION);
+    assert_eq!(close.reason, "");
+    client.expect_end();
+    assert_matches!(server.next(), Inbound::Closed);
+    server.finish().expect("clean end");
+}
+
+#[test]
+fn a_slow_stdio_consumer_gets_nothing_more() {
+    let mut settings = settings();
+    settings.outbound_queue_bytes = 256 << 10;
+    let Stdio {
+        mut input,
+        lines,
+        events,
+        done,
+    } = stdio(settings);
+    writeln!(input, "{}", hello_text("h", "")).expect("write");
+    let Ok(Inbound::Ready { outbound, .. }) = events.recv_timeout(WAIT) else {
+        unreachable!("hello hands the connection on");
+    };
+    let queued = fill(&outbound, "f");
+    assert_matches!(
+        outbound.send(&Frame::Res(ResFrame::ok("late", None))),
+        Err(SendError::SlowConsumer)
+    );
+    let written = lines
+        .map(|line| line.expect("readable"))
+        .filter(|line| line.contains("\"id\":\"f"))
+        .count();
+    assert!(
+        written < queued,
+        "{written} of {queued} queued frames were written"
+    );
+    writeln!(input, "{}", list_text("after")).expect("write");
+    drop((input, outbound));
+    assert_matches!(events.recv_timeout(WAIT), Ok(Inbound::Closed));
+    done.join().expect("stdio thread").expect("clean end");
+}
+
+#[test]
 fn settings_follow_the_config_limits() {
     let limits = crate::config::Limits {
         max_frame_bytes: 2 << 20,
         max_outstanding_requests: 5,
         max_queued_inputs: 3,
         thread_stack_bytes: 128 << 10,
+        outbound_queue_bytes: 4096,
         ..crate::config::Limits::default()
     };
     let settings = Settings::new(&limits);
@@ -800,4 +885,5 @@ fn settings_follow_the_config_limits() {
         }
     );
     assert_eq!(settings.thread_stack_bytes, 128 << 10);
+    assert_eq!(settings.outbound_queue_bytes, 4096);
 }

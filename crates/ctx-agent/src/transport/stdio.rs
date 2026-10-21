@@ -1,10 +1,11 @@
 //! The stdio connection: one JSON frame per line on each side.
 
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use super::hello::{Gate, PRE_HELLO_FRAME_BYTES, Verdict, invalid, too_large};
-use super::{Inbound, Out, Outbound, Settings, deliver, spawn};
+use super::{Inbound, Out, Outbound, Queue, Settings, deliver, spawn};
 use crate::protocol::{Frame, Mode};
 
 /// Serves the stdio connection on the calling thread.
@@ -15,16 +16,18 @@ use crate::protocol::{Frame, Mode};
 /// thread, so no input is read while it runs. When `input` ends, `handler`
 /// receives [`Inbound::Closed`] and output keeps flowing until every
 /// [`Outbound`] is dropped or closed; this returns after that. A read error
-/// ends the input like end of file and is returned.
+/// ends the input like end of file and is returned. Once the connection is
+/// a slow consumer, lines are read and dropped.
 pub fn serve_stdio(
     input: impl Read,
     output: impl Write + Send + 'static,
     settings: &Settings,
     mut handler: impl FnMut(Inbound),
 ) -> io::Result<()> {
-    let (outbound, rx) = Outbound::new(settings.limits.max_frame_bytes);
+    let (outbound, rx) = Outbound::new(settings);
+    let queue = Arc::clone(&outbound.queue);
     let writer = spawn("stdio-writer", settings.thread_stack_bytes, move || {
-        write_lines(output, &rx);
+        write_lines(output, &rx, &queue);
     })?;
     let mut gate = Gate::new(Mode::Stdio, None, settings.limits);
     let mut lines = LineReader::new(BufReader::new(input), PRE_HELLO_FRAME_BYTES);
@@ -34,6 +37,9 @@ pub fn serve_stdio(
             Ok(None) => break Ok(()),
             Err(e) => break Err(e),
         };
+        if outbound.is_slow() {
+            continue;
+        }
         let text = match line {
             Line::TooLong => {
                 let _ = outbound.send(&Frame::Res(too_large(lines.max)));
@@ -62,11 +68,17 @@ pub fn serve_stdio(
     result
 }
 
-fn write_lines(output: impl Write, rx: &Receiver<Out>) {
+/// Writes queued frames as lines. Once the connection is a slow consumer
+/// nothing more is written.
+fn write_lines(output: impl Write, rx: &Receiver<Out>, queue: &Queue) {
     let mut w = BufWriter::new(output);
     for out in rx {
+        if queue.is_slow() {
+            return;
+        }
         match out {
             Out::Text(text) => {
+                queue.taken(text.len());
                 let written = w
                     .write_all(text.as_bytes())
                     .and_then(|()| w.write_all(b"\n"))
@@ -75,7 +87,7 @@ fn write_lines(output: impl Write, rx: &Receiver<Out>) {
                     return;
                 }
             }
-            Out::Close(..) | Out::Done => return,
+            Out::Close(..) | Out::Done | Out::Slow => return,
             Out::Ping | Out::Pong => {}
         }
     }

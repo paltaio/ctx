@@ -16,6 +16,8 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 pub use check::{
     HeaderError, UrlError, check_header, check_header_value, check_headers, check_http_url,
     check_ws_url, is_profile_name,
@@ -176,7 +178,7 @@ impl fmt::Debug for Connect {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
     pub max_connections: u32,
     pub max_workers: u32,
@@ -247,13 +249,15 @@ impl Default for Live {
 }
 
 /// The Anthropic system prompt cache breakpoint lifetime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CacheTtl {
+    #[serde(rename = "5m")]
     FiveMinutes,
+    #[serde(rename = "1h")]
     OneHour,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Retry {
     /// 1 means no retry.
     pub max_attempts: u32,
@@ -271,7 +275,7 @@ impl Default for Retry {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Compaction {
     /// 1 to 100.
     pub percent: u32,

@@ -5,7 +5,7 @@ mod cli;
 mod start;
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 
 use cli::{Command, UsageError};
@@ -22,6 +22,7 @@ fn main() -> ExitCode {
         .and_then(cli::parse);
     let command = match args {
         Ok(Command::Version) => return version(),
+        Ok(Command::Worker(args)) => return worker(args),
         Ok(command) => command,
         Err(err) => {
             report(&err.to_string());
@@ -39,6 +40,15 @@ fn main() -> ExitCode {
     }
     report(&format!("ctx-agent {}: not implemented", command.name()));
     ExitCode::FAILURE
+}
+
+fn worker(args: cli::Worker) -> ExitCode {
+    ctx_agent::log::set_level(args.log_level);
+    if std::io::stdin().is_terminal() {
+        report("ctx-agent worker: stdin is a terminal; a supervisor starts workers");
+        return ExitCode::from(2);
+    }
+    ctx_agent::worker::run(args.state_dir, args.session)
 }
 
 fn version() -> ExitCode {
