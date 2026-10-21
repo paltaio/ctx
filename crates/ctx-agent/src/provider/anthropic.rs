@@ -1,49 +1,28 @@
 //! The Anthropic Messages dialect: the request a step sends and the
 //! decoder of its event stream.
 
-use std::fs;
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
 
+use super::attachment::{self, PDF};
 use super::capability::CapabilitySet;
 use super::http::HttpRequest;
 use super::message::{
-    Endpoint, Message, Replay, StepOutput, StepStop, ToolDef, ToolResultMessage, anthropic_tool_id,
-    parse_arguments,
+    Emit, Endpoint, Message, Replay, RequestInput, StepOutput, StepStop, ToolResultMessage,
+    anthropic_tool_id, parse_arguments,
 };
 use super::retry::Failure;
 use super::tokens::normalize_usage;
 use crate::base64;
 use crate::config::CacheTtl;
-use crate::log;
-use crate::protocol::{Auth, CacheMode, Dialect, InlineProvider};
+use crate::protocol::{Auth, CacheMode, Dialect};
 use crate::store::{Native, NeutralPart, StoredPart};
 
 const VERSION: &str = "2023-06-01";
 /// Sent on every request to a model whose thinking blocks are bound to
 /// the unchanged prefix.
 const BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
-/// Text files up to this size are sent inline.
-const INLINE_FILE_BYTES: usize = 256 << 10;
-
-/// Everything a request is built from.
-#[derive(Debug, Clone, Copy)]
-pub struct RequestInput<'a> {
-    pub provider: &'a InlineProvider,
-    pub model: &'a str,
-    /// Empty sends no system prompt.
-    pub system: &'a str,
-    pub messages: &'a [Message],
-    /// The tools the model may call, in the order they are sent.
-    pub tools: &'a [ToolDef],
-    pub caps: &'a CapabilitySet,
-    /// The effort and output cap fields of [`super::request_fields`].
-    pub fields: &'a Map<String, Value>,
-    pub cache_ttl: CacheTtl,
-    /// The session directory attachment paths are relative to.
-    pub dir: &'a Path,
-}
 
 /// The `POST /v1/messages` request of a step.
 pub fn request(input: &RequestInput<'_>) -> HttpRequest {
@@ -214,67 +193,35 @@ fn text_block(text: &str) -> Value {
     json!({"type": "text", "text": text})
 }
 
-/// An attachment's bytes; a file that cannot be read counts as empty and
-/// is logged.
-fn read(path: &Path) -> Option<Vec<u8>> {
-    match fs::read(path) {
-        Ok(bytes) => Some(bytes),
-        Err(e) => {
-            log::warn(format_args!("cannot read {}: {e}", path.display()));
-            None
-        }
-    }
-}
-
 fn image(media_type: &str, path: &Path, caps: &CapabilitySet) -> Value {
-    let bytes = read(path);
-    if caps.image_input
-        && let Some(bytes) = &bytes
-    {
-        return json!({"type": "image", "source": {
-            "type": "base64", "media_type": media_type, "data": base64::encode(bytes)
-        }});
+    match attachment::read(path) {
+        Some(bytes) if caps.image_input => json!({"type": "image", "source": {
+            "type": "base64", "media_type": media_type, "data": base64::encode(&bytes)
+        }}),
+        bytes => text_block(&attachment::image_note(
+            media_type,
+            path,
+            bytes.map_or(0, |b| b.len()),
+        )),
     }
-    let size = bytes.map_or(0, |b| b.len());
-    text_block(&format!(
-        "[image attached: {} ({media_type}, {size} bytes); the current model cannot view images]",
-        path.display()
-    ))
 }
 
 fn attached_file(name: &str, media_type: &str, path: &Path, caps: &CapabilitySet) -> Value {
-    let bytes = read(path);
-    let size = bytes.as_ref().map_or(0, Vec::len);
-    if let Some(bytes) = &bytes {
-        if media_type == "application/pdf" && caps.pdf_input {
-            return json!({"type": "document", "source": {
-                "type": "base64", "media_type": media_type, "data": base64::encode(bytes)
-            }});
-        }
-        if size <= INLINE_FILE_BYTES
-            && let Ok(text) = std::str::from_utf8(bytes)
-        {
-            return text_block(&format!(
-                "<file name=\"{name}\" path=\"{}\">\n{text}\n</file>",
-                path.display()
-            ));
-        }
+    let bytes = attachment::read(path);
+    if let Some(bytes) = &bytes
+        && media_type == PDF
+        && caps.pdf_input
+    {
+        return json!({"type": "document", "source": {
+            "type": "base64", "media_type": media_type, "data": base64::encode(bytes)
+        }});
     }
-    text_block(&format!(
-        "[file attached: {} ({media_type}, {size} bytes)]",
-        path.display()
+    text_block(&attachment::file_text(
+        name,
+        media_type,
+        path,
+        bytes.as_deref(),
     ))
-}
-
-/// What a stream event adds to the clients' view of the step.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Emit {
-    Text(String),
-    Reasoning(String),
-    /// A text block's full text.
-    TextFinal(String),
-    /// A thinking block's full text.
-    ReasoningFinal(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

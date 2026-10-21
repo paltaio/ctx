@@ -6,11 +6,77 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 
-use super::anthropic::{Emit, Stream};
 use super::http::{AttemptEvent, Head};
-use super::message::StepOutput;
+use super::message::{Emit, StepOutput};
 use super::retry::Failure;
 use super::sse::{MAX_EVENT_BYTES, SseReader};
+use super::{anthropic, chat};
+
+/// The dialect codec a response is read with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Codec {
+    Anthropic,
+    Chat,
+}
+
+#[derive(Debug)]
+enum Decoder {
+    Anthropic(anthropic::Stream),
+    Chat(chat::Stream),
+}
+
+impl Decoder {
+    fn new(codec: Codec) -> Self {
+        match codec {
+            Codec::Anthropic => Self::Anthropic(anthropic::Stream::default()),
+            Codec::Chat => Self::Chat(chat::Stream::default()),
+        }
+    }
+
+    fn event(&mut self, data: &str, out: &mut Vec<Emit>) -> Result<(), Failure> {
+        match self {
+            Self::Anthropic(stream) => stream.event(data, out),
+            Self::Chat(stream) => stream.event(data, out),
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        match self {
+            Self::Anthropic(stream) => stream.is_done(),
+            Self::Chat(stream) => stream.is_done(),
+        }
+    }
+
+    /// The output of a stream that is done.
+    fn finish(&self, out: &mut Vec<Emit>) -> Outcome {
+        match self {
+            Self::Anthropic(stream) => Ok(stream.finish()),
+            Self::Chat(stream) => stream.finish(out),
+        }
+    }
+
+    /// The outcome of a stream whose body ended.
+    fn end_of_body(&self, out: &mut Vec<Emit>) -> Outcome {
+        match self {
+            Self::Anthropic(_) => Err(incomplete()),
+            Self::Chat(stream) => stream.end_of_body(out),
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Self::Anthropic(stream) => stream.text(),
+            Self::Chat(stream) => stream.text().to_owned(),
+        }
+    }
+
+    fn reasoning(&self) -> String {
+        match self {
+            Self::Anthropic(stream) => stream.reasoning(),
+            Self::Chat(stream) => stream.reasoning().to_owned(),
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 enum Body {
@@ -19,7 +85,7 @@ enum Body {
     Waiting,
     Stream {
         sse: SseReader,
-        decoder: Stream,
+        decoder: Decoder,
     },
     /// A 200 that is not an event stream.
     Json(Vec<u8>),
@@ -34,15 +100,24 @@ enum Body {
 pub type Outcome = Result<StepOutput, Failure>;
 
 /// One attempt's response as read so far.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Response {
+    codec: Codec,
     body: Body,
     /// The stream's decoder, kept once the stream is done so its text
     /// stays readable.
-    decoder: Option<Stream>,
+    decoder: Option<Decoder>,
 }
 
 impl Response {
+    pub fn new(codec: Codec) -> Self {
+        Self {
+            codec,
+            body: Body::Waiting,
+            decoder: None,
+        }
+    }
+
     /// Reads one event of the attempt. What it shows clients goes to
     /// `out`; the outcome is returned once the response is complete or
     /// failed, and later events are ignored.
@@ -52,7 +127,7 @@ impl Response {
                 self.body = match head.status {
                     200 if is_event_stream(head.content_type.as_deref()) => Body::Stream {
                         sse: SseReader::default(),
-                        decoder: Stream::default(),
+                        decoder: Decoder::new(self.codec),
                     },
                     200 => Body::Json(Vec::new()),
                     _ => Body::Error {
@@ -63,7 +138,7 @@ impl Response {
                 None
             }
             AttemptEvent::Chunk(bytes) => self.chunk(&bytes, out),
-            AttemptEvent::End => Some(self.end()),
+            AttemptEvent::End => Some(self.end(out)),
             AttemptEvent::Failed(message) => Some(Err(Failure::network(message))),
         };
         if outcome.is_some()
@@ -88,7 +163,7 @@ impl Response {
                         return Some(Err(failure));
                     }
                     if decoder.is_done() {
-                        return Some(Ok(decoder.finish()));
+                        return Some(decoder.finish(out));
                     }
                 }
                 None
@@ -109,11 +184,14 @@ impl Response {
         }
     }
 
-    fn end(&mut self) -> Outcome {
+    fn end(&mut self, out: &mut Vec<Emit>) -> Outcome {
         match std::mem::take(&mut self.body) {
-            Body::Stream { .. } | Body::Waiting | Body::Done => Err(Failure::network(
-                "the stream ended before the message was complete",
-            )),
+            Body::Stream { decoder, .. } => {
+                let outcome = decoder.end_of_body(out);
+                self.decoder = Some(decoder);
+                outcome
+            }
+            Body::Waiting | Body::Done => Err(incomplete()),
             Body::Json(body) => {
                 let json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 if json.get("error").is_some_and(|e| !e.is_null()) {
@@ -134,20 +212,24 @@ impl Response {
 
     /// The step's streamed text so far.
     pub fn text(&self) -> String {
-        self.stream().map(Stream::text).unwrap_or_default()
+        self.stream().map(Decoder::text).unwrap_or_default()
     }
 
     /// The step's streamed reasoning so far.
     pub fn reasoning(&self) -> String {
-        self.stream().map(Stream::reasoning).unwrap_or_default()
+        self.stream().map(Decoder::reasoning).unwrap_or_default()
     }
 
-    fn stream(&self) -> Option<&Stream> {
+    fn stream(&self) -> Option<&Decoder> {
         match &self.body {
             Body::Stream { decoder, .. } => Some(decoder),
             _ => self.decoder.as_ref(),
         }
     }
+}
+
+fn incomplete() -> Failure {
+    Failure::network("the stream ended before the message was complete")
 }
 
 fn is_event_stream(content_type: Option<&str>) -> bool {

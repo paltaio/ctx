@@ -10,13 +10,14 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::protocol::{RetryReason, Stop, Thinking, Usage};
+use crate::protocol::{InlineProvider, RetryReason, Stop, Thinking, Usage};
 use crate::provider::fake::{
     Block as FakeBlock, FakeProvider, Frame, Reply, Tokens, anthropic_error, anthropic_stream,
 };
 use crate::provider::http::{self, AttemptEvent};
 use crate::provider::{
-    CapabilitySource, FailureKind, Outcome, Response, ToolDef, ToolResultMessage, request_fields,
+    CapabilitySource, Codec, FailureKind, Outcome, Response, ToolDef, ToolResultMessage,
+    request_fields,
 };
 use crate::store::AssistantRecord;
 
@@ -68,6 +69,7 @@ fn step_request(fake: &FakeProvider, messages: &[Message]) -> HttpRequest {
     request(&RequestInput {
         provider: &provider,
         model: "claude-sonnet-5-5",
+        session: "s1",
         system: "be brief",
         messages,
         tools: &[],
@@ -86,7 +88,7 @@ fn run(reply: Reply) -> (Vec<Emit>, Outcome, FakeProvider) {
     let (tx, rx) = mpsc::channel();
     let _attempt = http::start(request, 256 << 10, move |event| tx.send(event).is_ok())
         .expect("the attempt starts");
-    let mut response = Response::default();
+    let mut response = Response::new(Codec::Anthropic);
     let mut emits = Vec::new();
     loop {
         let event: AttemptEvent = rx.recv_timeout(WAIT).expect("the attempt goes on");
@@ -672,6 +674,7 @@ fn the_request_carries_auth_cache_breakpoints_and_the_conversation() {
     let sent = request(&RequestInput {
         provider: &provider,
         model,
+        session: "s1",
         system: "be brief",
         messages: &messages,
         tools: &tools(),
@@ -745,6 +748,7 @@ fn auth_follows_the_profile_and_no_cache_mode_sends_no_breakpoints() {
         request(&RequestInput {
             provider,
             model,
+            session: "s1",
             system: "",
             messages: &[user("hi")],
             tools: &tools(),
@@ -790,6 +794,7 @@ fn without_system_text_the_prefix_breakpoint_goes_on_the_last_tool() {
         let sent = request(&RequestInput {
             provider: &provider,
             model,
+            session: "s1",
             system,
             messages: &[user("hi")],
             tools,

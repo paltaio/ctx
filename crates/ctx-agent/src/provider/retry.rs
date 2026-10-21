@@ -33,6 +33,8 @@ pub enum FailureKind {
     /// Spend or quota limits.
     Billing,
     Auth,
+    /// The provider's content policy refused the request.
+    Refusal,
     /// Any other error: the turn fails with the provider's message.
     Other,
 }
@@ -86,15 +88,25 @@ impl Failure {
         }
     }
 
-    /// An Anthropic error body, sent as a stream event or as a response,
-    /// classified as a response of the status its `error.type` stands for.
+    /// An error object, sent as a stream event, as the `error` of a Chat
+    /// chunk or as a 200 body, classified as a response of the status its
+    /// `error.code` gives when that is an integer from 400 to 599, else of
+    /// the status its `error.type` stands for.
     pub fn from_error_body(body: &Value) -> Self {
-        let kind = body
-            .pointer("/error/type")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let status = body
+            .pointer("/error/code")
+            .and_then(Value::as_u64)
+            .and_then(|code| u16::try_from(code).ok())
+            .filter(|code| (400..=599).contains(code))
+            .unwrap_or_else(|| {
+                error_status(
+                    body.pointer("/error/type")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                )
+            });
         let body = serde_json::to_vec(body).unwrap_or_default();
-        let mut failure = Self::http(error_status(kind), &body, None, SystemTime::now());
+        let mut failure = Self::http(status, &body, None, SystemTime::now());
         failure.status = None;
         failure
     }
@@ -139,6 +151,9 @@ fn classify(status: u16, json: &Value, message: &str, has_retry_after: bool) -> 
     let code = text(json, "/error/code");
     let router_type =
         text(json, "/error/metadata/error_type").or_else(|| text(json, "/error_type"));
+    if matches!(router_type, Some("content_policy_violation" | "refusal")) {
+        return FailureKind::Refusal;
+    }
     if is_overflow(status, message, error_type, code, router_type) {
         return FailureKind::Overflow;
     }
@@ -393,6 +408,59 @@ mod tests {
         assert_eq!(
             Failure::from_error_body(&anthropic("request_too_large", "big")).kind,
             FailureKind::Overflow
+        );
+    }
+
+    #[test]
+    fn error_objects_take_the_status_of_a_numeric_code() {
+        let object = |error: Value| Failure::from_error_body(&json!({ "error": error }));
+        for (error, kind) in [
+            (
+                json!({"code": 429, "message": "x"}),
+                FailureKind::Retryable(RetryReason::RateLimited),
+            ),
+            (json!({"code": 402, "message": "x"}), FailureKind::Billing),
+            (json!({"code": 401, "message": "x"}), FailureKind::Auth),
+            (json!({"code": 404, "message": "x"}), FailureKind::Other),
+            (
+                json!({"code": 600, "type": "authentication_error"}),
+                FailureKind::Auth,
+            ),
+            (
+                json!({"code": "429", "message": "x"}),
+                FailureKind::Retryable(RetryReason::Server),
+            ),
+            (
+                json!({"code": 4.29e2, "message": "x"}),
+                FailureKind::Retryable(RetryReason::Server),
+            ),
+        ] {
+            let failure = object(error.clone());
+            assert_eq!(failure.kind, kind, "{error}");
+            assert_eq!(failure.status, None, "{error}");
+        }
+    }
+
+    #[test]
+    fn openrouter_content_policy_errors_are_refusals() {
+        for body in [
+            json!({"error": {"code": 403, "message": "flagged",
+                             "metadata": {"error_type": "content_policy_violation"}}}),
+            json!({"error": {"message": "no"}, "error_type": "refusal"}),
+        ] {
+            let failure = http(403, &body);
+            assert_eq!(failure.kind, FailureKind::Refusal, "{body}");
+            assert_eq!(failure.status, Some(403));
+        }
+        let moderated = Failure::from_error_body(&json!({"error": {"code": 403,
+            "message": "flagged", "metadata": {"error_type": "content_policy_violation"}}}));
+        assert_eq!(
+            (moderated.kind, moderated.message.as_str()),
+            (FailureKind::Refusal, "flagged")
+        );
+        assert_eq!(
+            http(403, &json!({"error": {"message": "no"}})).kind,
+            FailureKind::Auth
         );
     }
 

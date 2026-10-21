@@ -7,10 +7,13 @@
 //! else, so reasoning never crosses a model or provider switch.
 
 use std::borrow::Cow;
+use std::path::Path;
 
 use serde_json::{Map, Value, json};
 
-use crate::protocol::{Dialect, Stop, Usage};
+use super::capability::CapabilitySet;
+use crate::config::CacheTtl;
+use crate::protocol::{Dialect, InlineProvider, Stop, Usage};
 use crate::store::{
     AssistantRecord, Native, NeutralPart, StoredPart, ToolResultRecord, UserRecord,
 };
@@ -82,6 +85,27 @@ pub struct ToolDef {
     pub name: String,
     pub description: String,
     pub schema: Value,
+}
+
+/// Everything a step's request is built from.
+#[derive(Debug, Clone, Copy)]
+pub struct RequestInput<'a> {
+    pub provider: &'a InlineProvider,
+    pub model: &'a str,
+    /// The session id, sent as the prompt cache key where the provider
+    /// takes one.
+    pub session: &'a str,
+    /// Empty sends no system prompt.
+    pub system: &'a str,
+    pub messages: &'a [Message],
+    /// The tools the model may call, in the order they are sent.
+    pub tools: &'a [ToolDef],
+    pub caps: &'a CapabilitySet,
+    /// The effort and output cap fields of [`super::request_fields`].
+    pub fields: &'a Map<String, Value>,
+    pub cache_ttl: CacheTtl,
+    /// The session directory attachment paths are relative to.
+    pub dir: &'a Path,
 }
 
 /// How an assistant message is sent back to a provider.
@@ -176,6 +200,17 @@ impl StepOutput {
             NeutralPart::Reasoning { .. } => false,
         })
     }
+}
+
+/// What a stream event adds to the clients' view of the step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Emit {
+    Text(String),
+    Reasoning(String),
+    /// A text block's full text.
+    TextFinal(String),
+    /// A reasoning block's full text.
+    ReasoningFinal(String),
 }
 
 /// How a step's stream ended.

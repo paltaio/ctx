@@ -35,11 +35,13 @@ use tempfile::TempDir;
 #[path = "../src/provider/fake.rs"]
 #[expect(
     dead_code,
-    reason = "these tests use the Anthropic part of the fake provider"
+    reason = "these tests use the Anthropic and Chat parts of the fake provider"
 )]
 mod fake;
 
-use fake::{Block, FakeProvider, Frame, Reply, Tokens, anthropic_error, anthropic_stream};
+use fake::{
+    Block, FakeProvider, Frame, Reply, Tokens, anthropic_error, anthropic_stream, chat_stream,
+};
 
 const WAIT: Duration = Duration::from_secs(10);
 /// Token counts every scripted step reports.
@@ -788,15 +790,15 @@ fn a_binding_that_fails_the_capability_checks_fails_the_turn() {
 fn a_dialect_without_a_codec_fails_the_turn() {
     let setup = setup(Some("go"));
     let mut worker = spawn(&setup);
-    let mut chat = unreached();
-    chat.provider.dialect = Dialect::Chat;
-    worker.init(&init_frame(&setup, Some(chat), None, limits()));
+    let mut responses = unreached();
+    responses.provider.dialect = Dialect::Responses;
+    worker.init(&init_frame(&setup, Some(responses), None, limits()));
     let (finished, _) = worker.until("turn end", is_event("turn.finished"));
     assert_eq!(
         finished["data"]["error"],
         json!({
             "kind": "provider_unavailable",
-            "message": "the chat dialect is not available in this build"
+            "message": "the responses dialect is not available in this build"
         })
     );
 }
@@ -2050,6 +2052,172 @@ fn anthropic_tool_turn() {
     let results = setup.records_of("tool_result");
     let ran = |tool: &str| results.iter().any(|r| r["name"] == tool && r["ok"] == true);
     assert!(ran("read") && ran("edit"), "{results:#?}");
+}
+
+/// The `fake` profile on the Chat dialect at `base_url`.
+fn chat_profile(base_url: &str) -> ResolvedProvider {
+    let mut chat = profile(base_url);
+    chat.provider.dialect = Dialect::Chat;
+    chat
+}
+
+#[test]
+fn a_chat_binding_runs_a_tool_turn_with_events_in_order() {
+    let setup = setup(Some("what do the notes say"));
+    fs::write(setup.tmp.path().join("notes.txt"), "alpha\n").expect("notes");
+    let fake = FakeProvider::start([
+        Reply::sse(chat_stream(
+            &[
+                Block::thinking(&["look"], ""),
+                Block::call("call_r", "read", &[r#"{"path": "#, r#""notes.txt"}"#]),
+            ],
+            "tool_calls",
+            TOKENS,
+        )),
+        Reply::sse(chat_stream(&[Block::text(&["al", "pha"])], "stop", TOKENS)),
+    ]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_frame(
+        &setup,
+        Some(chat_profile(&fake.base_url())),
+        None,
+        limits(),
+    ));
+    let (finished, frames) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed", "{finished}");
+    assert_eq!(finished["data"]["stop"], "end");
+    let start = frames
+        .iter()
+        .position(|f| f["type"] == "turn.started")
+        .expect("turn start");
+    let events: Vec<String> = frames[start..]
+        .iter()
+        .filter_map(|f| f["type"].as_str())
+        .filter(|t| !t.starts_with("internal.") && *t != "session.state")
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        events,
+        [
+            "turn.started",
+            "item.added",
+            "agent.reasoning",
+            "agent.reasoning",
+            "item.added",
+            "usage",
+            "context.usage",
+            "tool.started",
+            "tool.finished",
+            "item.added",
+            "agent.text",
+            "agent.text",
+            "agent.text",
+            "item.added",
+            "usage",
+            "context.usage",
+        ]
+    );
+    let texts: Vec<Value> = frames
+        .iter()
+        .filter(|f| f["type"] == "agent.text" || f["type"] == "agent.reasoning")
+        .map(|f| f["data"].clone())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            json!({"agent_id": setup.sid, "summary": "look"}),
+            json!({"agent_id": setup.sid, "summary": "look", "final": true}),
+            json!({"agent_id": setup.sid, "text": "al"}),
+            json!({"agent_id": setup.sid, "text": "pha"}),
+            json!({"agent_id": setup.sid, "text": "alpha", "final": true}),
+        ]
+    );
+    assert_eq!(
+        finished_call(&frames, "call_r"),
+        json!({"call_id": "call_r", "ok": true, "result": "     1\talpha"})
+    );
+    let assistant = &setup.records_of("assistant")[0];
+    assert_eq!(assistant["dialect"], "chat");
+    assert_eq!(assistant["stop"], "tool_use");
+    assert_eq!(
+        assistant["native"]["json"],
+        json!({"role": "assistant", "content": null, "reasoning_content": "look",
+               "tool_calls": [{"id": "call_r", "type": "function",
+                               "function": {"name": "read", "arguments": "{\"path\": \"notes.txt\"}"}}]})
+    );
+    check_chat_requests(&fake);
+}
+
+/// The Chat requests of the turn: the tools wrapped as functions, the
+/// usage option, and the call and its result replayed in the second.
+fn check_chat_requests(fake: &FakeProvider) {
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(request.path, "/chat/completions");
+        let body = request.json();
+        let names: Vec<&str> = body["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert_eq!(names, ["read", "write", "edit", "shell"]);
+        assert_eq!(body["tool_choice"], "auto");
+        assert_eq!(body["stream_options"], json!({"include_usage": true}));
+    }
+    let second = requests[1].json();
+    let messages = second["messages"].as_array().expect("messages");
+    assert_eq!(messages[0]["role"], "system");
+    assert!(
+        messages[0]["content"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("You are ctx-agent"))
+    );
+    assert_eq!(
+        messages[1..],
+        [
+            json!({"role": "user", "content": "<environment>\n</environment>"}),
+            json!({"role": "user", "content": "what do the notes say"}),
+            json!({"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_r", "type": "function",
+                 "function": {"name": "read", "arguments": "{\"path\": \"notes.txt\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "call_r", "content": "     1\talpha"}),
+        ]
+    );
+}
+
+/// A read the model is told to do and the answer after it, on the Chat
+/// dialect at `openrouter.ai`: `OPENROUTER_API_KEY` is the key.
+#[test]
+#[ignore = "calls a live provider"]
+fn chat_tool_turn() {
+    let key = std::env::var("OPENROUTER_API_KEY")
+        .unwrap_or_else(|_| unreachable!("set OPENROUTER_API_KEY to an OpenRouter API key"));
+    let model = "openai/gpt-4.1-nano";
+    let setup = setup_with(
+        model,
+        Some("Use the read tool to read notes.txt, then reply with the word it contains."),
+    );
+    fs::write(setup.tmp.path().join("notes.txt"), "pineapple\n").expect("notes");
+    let mut live = chat_profile("https://openrouter.ai/api/v1");
+    live.provider.api_key = Some(Secret::new(key));
+    live.provider.default_model = Some(model.into());
+    let mut worker = spawn(&setup);
+    worker.init(&init_frame(&setup, Some(live), None, limits()));
+    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed", "{finished}");
+    let results = setup.records_of("tool_result");
+    assert!(
+        results
+            .iter()
+            .any(|r| r["name"] == "read" && r["ok"] == true),
+        "{results:#?}"
+    );
+    let assistants = setup.records_of("assistant");
+    assert!(assistants.iter().all(|a| a["dialect"] == "chat"));
+    let answer = assistants.last().expect("an answer");
+    assert!(!item_text(answer).trim().is_empty(), "{answer:#?}");
 }
 
 /// A session on `claude-sonnet-5-5` whose input asks for a short answer
