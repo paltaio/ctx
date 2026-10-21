@@ -1,6 +1,7 @@
 //! Segment files: reading complete lines, crash repair of the active
 //! segment, archive listing and history across segments.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
@@ -8,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::de::IgnoredAny;
 
-use super::record::{Header, Item, Kind, Probe, Record, ScanLine, item_id};
+use super::record::{Header, Item, Kind, Probe, Record, ScanLine, StoredPart, item_id};
 use super::summary::Summary;
 use super::{
     CREDENTIALS_TMP, SkippedLine, StateDir, StoreError, TRANSCRIPT, TRANSCRIPT_TMP,
@@ -219,6 +220,42 @@ pub(super) fn archives(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
     }
     found.sort_unstable_by_key(|&(number, _)| number);
     Ok(found)
+}
+
+/// The paths, relative to the session directory, of every attachment and
+/// spill file a record of a segment on disk references: archives, the
+/// active segment and a rewrite's temp file.
+pub(super) fn referenced_files(dir: &Path) -> Result<HashSet<String>, StoreError> {
+    let mut paths: Vec<PathBuf> = archives(dir)
+        .map_err(|source| StoreError::io(dir, source))?
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect();
+    paths.extend([dir.join(TRANSCRIPT), dir.join(TRANSCRIPT_TMP)]);
+    let mut found = HashSet::new();
+    for path in paths {
+        let Some(file) = open_existing(&path)? else {
+            continue;
+        };
+        for_each_line(&file, |_, _, line| match Record::parse(line) {
+            Some(Record::User(r)) => found.extend(part_files(&r.content)),
+            Some(Record::Queued(r)) => found.extend(part_files(&r.content)),
+            Some(Record::ToolResult(r)) => {
+                found.extend(part_files(&r.content));
+                found.extend(r.spill);
+            }
+            _ => {}
+        })
+        .map_err(|source| StoreError::io(&path, source))?;
+    }
+    Ok(found)
+}
+
+fn part_files(content: &[StoredPart]) -> impl Iterator<Item = String> + '_ {
+    content.iter().filter_map(|part| match part {
+        StoredPart::Image { file, .. } | StoredPart::File { file, .. } => Some(file.clone()),
+        StoredPart::Text { .. } => None,
+    })
 }
 
 /// The header of an open segment file.

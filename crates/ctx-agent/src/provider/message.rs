@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 
 use super::capability::CapabilitySet;
 use crate::config::CacheTtl;
-use crate::protocol::{Dialect, InlineProvider, Stop, Usage};
+use crate::protocol::{Dialect, InlineProvider, ItemRange, Stop, Usage};
 use crate::store::{
     AssistantRecord, CredId, Native, NeutralPart, StoredPart, ToolResultRecord, UserRecord,
 };
@@ -61,7 +61,10 @@ pub struct AssistantMessage {
     pub from: Endpoint,
     pub parts: Vec<NeutralPart>,
     pub native: Native,
-    /// Leave Anthropic thinking blocks out of a verbatim replay.
+    /// A tool-output clear or a compaction changed an item at or before
+    /// this one after it was produced: a model whose thinking blocks are
+    /// bound to the unchanged prefix gets them left out of a verbatim
+    /// replay.
     pub drop_thinking: bool,
 }
 
@@ -100,6 +103,18 @@ impl ToolResultMessage {
 /// Starts a failed tool result on dialects without an error flag.
 const ERROR_PREFIX: &str = "Error: ";
 
+/// Replaces the content of a tool result a `clear` record lists.
+pub const CLEARED_RESULT: &str =
+    "[output cleared by ctx-agent to save context; run the tool again if you need it]";
+
+/// A compaction item as requests send it, as the text of a user message.
+pub fn compaction_text(replaces: ItemRange, summary: &str) -> String {
+    format!(
+        "[Summary of earlier work in this session; items {}-{} were compacted.]\n\n{}",
+        replaces.from, replaces.to, summary
+    )
+}
+
 /// A tool a request offers the model: its name, description and JSON
 /// schema of its arguments.
 #[derive(Debug, Clone, PartialEq)]
@@ -107,6 +122,15 @@ pub struct ToolDef {
     pub name: String,
     pub description: String,
     pub schema: Value,
+}
+
+/// Whether the model may call the tools a request offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolChoice {
+    /// The model decides: the dialect's default.
+    Auto,
+    /// The model answers with text alone.
+    None,
 }
 
 /// Everything a step's request is built from.
@@ -126,6 +150,7 @@ pub struct RequestInput<'a> {
     pub messages: &'a [Message],
     /// The tools the model may call, in the order they are sent.
     pub tools: &'a [ToolDef],
+    pub tool_choice: ToolChoice,
     pub caps: &'a CapabilitySet,
     /// The effort and output cap fields of [`super::request_fields`].
     pub fields: &'a Map<String, Value>,
@@ -163,7 +188,9 @@ impl AssistantMessage {
         self.from == *to && self.native.dialect == to.dialect
     }
 
-    pub fn replay(&self, to: &Endpoint) -> Replay<'_> {
+    /// How the message goes to `to`. `binding`: the request's model binds
+    /// thinking blocks to the unchanged prefix.
+    pub fn replay(&self, to: &Endpoint, binding: bool) -> Replay<'_> {
         if !self.replays_native(to) {
             let parts = self
                 .parts
@@ -174,6 +201,7 @@ impl AssistantMessage {
         }
         let native = &self.native.json;
         if self.drop_thinking
+            && binding
             && to.dialect == Dialect::Anthropic
             && let Some(blocks) = native.as_array()
         {
@@ -245,6 +273,28 @@ impl StepOutput {
             NeutralPart::ToolCall { .. } => true,
             NeutralPart::Reasoning { .. } => false,
         })
+    }
+
+    /// A Length stop with no text and no tool call, cut or whole, and no
+    /// output token reported: how some servers answer a request over the
+    /// context window. A real cut at the output limit has produced output.
+    pub fn is_length_overflow(&self) -> bool {
+        self.stop == StepStop::Length { cut_call: false }
+            && self.is_empty()
+            && self.usage.is_none_or(|usage| usage.output_tokens == 0)
+    }
+
+    /// The text parts joined with blank lines.
+    pub fn text(&self) -> String {
+        let texts: Vec<&str> = self
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                NeutralPart::Text { text } if !text.is_empty() => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        texts.join("\n\n")
     }
 }
 
@@ -442,7 +492,7 @@ mod tests {
         let message = message(assistant());
         let same = endpoint(Dialect::Anthropic, "claude-opus-5-5");
         assert_eq!(
-            message.replay(&same),
+            message.replay(&same, false),
             Replay::Native(Cow::Borrowed(&message.native.json))
         );
     }
@@ -467,7 +517,7 @@ mod tests {
                 ..endpoint(Dialect::Anthropic, "claude-opus-5-5")
             },
         ] {
-            let Replay::Neutral(parts) = message.replay(&to) else {
+            let Replay::Neutral(parts) = message.replay(&to, false) else {
                 unreachable!("{to:?} replays neutral parts");
             };
             assert_eq!(parts, [&message.parts[1], &message.parts[2]], "{to:?}");
@@ -486,13 +536,13 @@ mod tests {
             cred: Some(CredId::new(cred)),
             ..endpoint(Dialect::Anthropic, "claude-opus-5-5")
         };
-        assert_matches!(message.replay(&inline(2)), Replay::Native(_));
-        assert_matches!(message.replay(&inline(3)), Replay::Neutral(_));
+        assert_matches!(message.replay(&inline(2), false), Replay::Native(_));
+        assert_matches!(message.replay(&inline(3), false), Replay::Neutral(_));
         let profile = Endpoint {
             provider: "inline".into(),
             ..endpoint(Dialect::Anthropic, "claude-opus-5-5")
         };
-        assert_matches!(message.replay(&profile), Replay::Neutral(_));
+        assert_matches!(message.replay(&profile, false), Replay::Neutral(_));
     }
 
     #[test]
@@ -502,12 +552,15 @@ mod tests {
     }
 
     #[test]
-    fn dropped_thinking_leaves_the_other_native_blocks() {
+    fn dropped_thinking_leaves_the_other_native_blocks_on_a_binding_model() {
         let mut message = message(assistant());
         message.drop_thinking = true;
-        let Replay::Native(native) =
-            message.replay(&endpoint(Dialect::Anthropic, "claude-opus-5-5"))
-        else {
+        let same = endpoint(Dialect::Anthropic, "claude-opus-5-5");
+        assert_eq!(
+            message.replay(&same, false),
+            Replay::Native(Cow::Borrowed(&message.native.json))
+        );
+        let Replay::Native(native) = message.replay(&same, true) else {
             unreachable!("the same endpoint replays native output");
         };
         assert_eq!(

@@ -1,9 +1,11 @@
-//! The system prompt a session sends with every request, and the session
-//! context item.
+//! The system prompt a session sends with every request, the session
+//! context item, and the prompt of a summary request.
 
 mod context;
+mod summary;
 
 pub(crate) use context::context_item;
+pub(crate) use summary::{TOO_LARGE, summary_prompt};
 
 use crate::store::{StoredSystem, StoredSystemMode};
 

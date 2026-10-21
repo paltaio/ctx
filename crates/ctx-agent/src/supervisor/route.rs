@@ -10,11 +10,11 @@ use serde_json::json;
 use super::accept::{self, NewSend};
 use super::conn::publish_event;
 use super::hub::Hub;
-use super::rows::{Parked, Row};
+use super::rows::{HeldCompact, Parked, Row};
 use super::workers::{ForwardKind, Start};
 use super::{
-    ConnId, WorkerId, at_capacity, cap, conflict, ended, internal_error, invalid, not_available,
-    not_found, store_error, wire,
+    ConnId, WorkerId, at_capacity, cap, conflict, ended, internal_error, invalid, not_found,
+    store_error, wire,
 };
 use crate::history;
 use crate::log;
@@ -85,11 +85,6 @@ impl Hub {
 
     pub(super) fn fail(&mut self, conn: ConnId, id: String, error: WireError) {
         self.conns.respond(conn, ResFrame::err(id, error));
-    }
-
-    /// Answers a request this build does not serve.
-    fn unavailable(&mut self, conn: ConnId, id: String, wire_type: &str) {
-        self.fail(conn, id, not_available(wire_type));
     }
 
     /// Answers a request with its result, serialized straight into the
@@ -541,6 +536,15 @@ impl Hub {
             }
             _ => {}
         }
+        // A held compact waits for its worker to take the session, so a
+        // worker may already be running or stopping while it is held.
+        if row.held_compact.is_some() {
+            let error = conflict(
+                ErrorReason::Busy,
+                format!("session {sid} has a compact waiting"),
+            );
+            return self.fail(conn, id, error);
+        }
         match self.worker_of(&sid) {
             WorkerOf::Stopping => {
                 self.park(&sid, conn, id, Request::SessionCompact(compact));
@@ -553,7 +557,41 @@ impl Hub {
                 None,
                 Request::SessionCompact,
             ),
-            _ => self.unavailable(conn, id, "session.compact"),
+            WorkerOf::None => self.compact_without_worker(conn, id, compact),
+            WorkerOf::Unknown => self.fail(conn, id, not_found(&sid)),
+        }
+    }
+
+    /// Holds a `session.compact` for a session without a worker and starts
+    /// one, at once or from the run queue; the worker gets the request once
+    /// it has taken its session. With inputs pending, the session is busy.
+    fn compact_without_worker(&mut self, conn: ConnId, id: String, compact: SessionCompact) {
+        let sid = compact.session.clone();
+        let Some(row) = self.sessions.rows.get(&sid) else {
+            return self.fail(conn, id, not_found(&sid));
+        };
+        if !row.summary().pending().is_empty() {
+            let error = conflict(
+                ErrorReason::Busy,
+                format!("session {sid} has inputs waiting"),
+            );
+            return self.fail(conn, id, error);
+        }
+        if let Err(e) = self.settle_owed(&sid) {
+            return self.fail(conn, id, store_error(&e));
+        }
+        if let Some(row) = self.sessions.rows.get_mut(&sid) {
+            row.held_compact = Some(HeldCompact { conn, id, compact });
+        }
+        let tried = self.can_start_now();
+        let started = tried && self.start_worker(&sid, None) == Start::Started;
+        if !started {
+            self.schedule(&sid);
+            if tried {
+                self.retry_start();
+            } else {
+                self.pump();
+            }
         }
     }
 

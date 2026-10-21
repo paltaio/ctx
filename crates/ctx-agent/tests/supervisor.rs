@@ -15,7 +15,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ctx_agent::protocol::{CompactionTrigger, ItemRange};
+use ctx_agent::protocol::{CompactionTrigger, ItemRange, Usage};
 use ctx_agent::store::{Item, NewCompaction, Record, StateDir, TailRecord, WorkerSession};
 use ctx_agent::transport::upgrade;
 use ctx_agent::transport::ws::{self, CloseFrame, Endpoint, FrameReader, Message, Opcode};
@@ -1639,11 +1639,13 @@ fn history_pages_across_archived_segments_without_a_worker() {
                 tokens_after: 1,
                 provider: "fake".into(),
                 model: "fake-model".into(),
+                turn_step: 0,
+                turn_usage: Usage::default(),
             },
             vec![TailRecord::Item(Item::User(last))],
         )
         .expect("rotation");
-    assert_eq!(compaction, 8);
+    assert_eq!(compaction.id, 8);
     drop(session);
 
     let (mut child, mut client) = stdio(&env, Hold::None);
@@ -2557,5 +2559,76 @@ fn connect_out_over_wss_checks_the_certificate_against_ssl_cert_file() {
     let line = log_line(&lines, "connect-out to ");
     assert!(line.contains("TLS handshake failed"), "{line}");
     signal(child.id(), Signal::SIGTERM);
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn a_compact_for_a_session_without_a_worker_starts_one_for_its_turn() {
+    let env = Env::new("");
+    let (mut child, mut client) = stdio(&env, Hold::None);
+    let sid = client.create(&env, None);
+    assert!(!has_worker(child.id(), &sid));
+    client.ok("session.compact", &json!({"session": sid}));
+    let (finished, frames) =
+        client.until("the compact turn's end", is_event(&sid, "turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed");
+    let started = frames
+        .iter()
+        .find(|f| f["type"] == "turn.started")
+        .expect("turn.started");
+    assert_eq!(started["data"]["cause"], "compact");
+    assert!(frames.iter().any(|f| f["type"] == "log"
+        && f["data"] == json!({"level": "info", "message": "nothing to compact"})));
+    assert_eq!(env.last_state(&sid)["state"], "completed");
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn a_compact_is_busy_during_a_turn_and_with_input_or_a_compact_waiting_for_a_slot() {
+    let env = Env::new("max_workers = 1");
+    let (mut child, mut client) = stdio(&env, Hold::Long);
+    let first = client.create(&env, Some("one"));
+    client.until("first turn", is_event(&first, "turn.started"));
+    let second = client.create(&env, Some("two"));
+    assert_eq!(client.row(&second)["scheduled"], true);
+    let third = client.create(&env, None);
+    let held = client.request("session.compact", &json!({"session": third}));
+    assert_eq!(client.row(&third)["scheduled"], true);
+    for (sid, busy) in [
+        (&first, "is in a turn"),
+        (&second, "has inputs waiting"),
+        (&third, "has a compact waiting"),
+    ] {
+        let error = client.error("session.compact", &json!({"session": sid}));
+        assert_eq!(error["code"], "conflict", "{sid}");
+        assert_eq!(error["reason"], "busy", "{sid}");
+        assert_eq!(error["message"], format!("session {sid} {busy}"));
+    }
+    client.close_stdin();
+    let (res, _) = client.until("the held compact's answer", is_res(&held));
+    assert_eq!(res["ok"], false, "{res}");
+    assert_eq!(res["error"]["code"], "internal", "{res}");
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn a_compact_while_one_waits_for_its_worker_to_start_is_busy() {
+    let env = Env::new("");
+    let (mut child, mut client) = stdio(&env, Hold::None);
+    let sid = client.create(&env, None);
+    let first = client.request("session.compact", &json!({"session": sid}));
+    let second = client.request("session.compact", &json!({"session": sid}));
+    let (res, _) = client.until("the second compact's answer", is_res(&second));
+    assert_eq!(res["ok"], false, "{res}");
+    assert_eq!(res["error"]["reason"], "busy", "{res}");
+    assert_eq!(
+        res["error"]["message"],
+        format!("session {sid} has a compact waiting")
+    );
+    let (res, _) = client.until("the first compact's answer", is_res(&first));
+    assert_eq!(res["ok"], true, "{res}");
+    client.until("the compact turn's end", is_event(&sid, "turn.finished"));
+    client.close_stdin();
     assert!(wait_exit(&mut child).success());
 }

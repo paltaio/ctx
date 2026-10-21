@@ -10,6 +10,7 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::credentials::{self, CredId, Credentials};
 use super::lock::{SessionLock, SupervisorLock};
@@ -25,7 +26,7 @@ use super::{
 };
 use crate::protocol::{
     CallbackTool, CompactionTrigger, Effort, InlineProvider, ItemRange, Origin, Reason,
-    SessionState, TurnStatus,
+    SessionState, TurnStatus, Usage,
 };
 
 /// A binding as a request gives it.
@@ -410,6 +411,8 @@ pub struct NewCompaction {
     pub tokens_after: u64,
     pub provider: String,
     pub model: String,
+    pub turn_step: u64,
+    pub turn_usage: Usage,
 }
 
 impl WorkerSession {
@@ -572,17 +575,17 @@ impl WorkerSession {
         self.append(&Record::Meta(meta))
     }
 
-    /// Appends a `clear` record and returns its rewrite id: the next item
-    /// id not yet assigned.
-    pub fn append_clear(&mut self, first: u64, items: Vec<u64>) -> Result<u64, StoreError> {
-        let rewrite = self.w.summary.next_item_id();
-        self.append(&Record::Clear(Clear {
+    /// Appends a `clear` record whose rewrite id is the next item id not
+    /// yet assigned, and returns it as written.
+    pub fn append_clear(&mut self, first: u64, items: Vec<u64>) -> Result<Clear, StoreError> {
+        let clear = Clear {
             at: now(),
-            rewrite,
+            rewrite: self.w.summary.next_item_id(),
             first,
             items,
-        }))?;
-        Ok(rewrite)
+        };
+        self.append(&Record::Clear(clear.clone()))?;
+        Ok(clear)
     }
 
     /// Rotates the active segment. The new segment holds, in order: the
@@ -592,16 +595,30 @@ impl WorkerSession {
     /// record; the pending `queued` records. It is written and synced as
     /// `transcript.jsonl.tmp`, the active segment is renamed to
     /// `transcript.<s>.jsonl` (its header `segment`), and the temp file
-    /// becomes the active segment. Returns the compaction item's id.
+    /// becomes the active segment. Returns the compaction item as written.
     pub fn rewrite(
         &mut self,
         compaction: NewCompaction,
         tail: Vec<TailRecord>,
-    ) -> Result<u64, StoreError> {
+    ) -> Result<CompactionRecord, StoreError> {
         self.w.refuse_ended()?;
         let summary = &self.w.summary;
         let id = summary.next_item_id();
         let at = now();
+        let item = CompactionRecord {
+            at: at.clone(),
+            id,
+            turn: compaction.turn,
+            replaces: compaction.replaces,
+            summary: compaction.summary,
+            trigger: compaction.trigger,
+            tokens_before: compaction.tokens_before,
+            tokens_after: compaction.tokens_after,
+            provider: compaction.provider,
+            model: compaction.model,
+            turn_step: compaction.turn_step,
+            turn_usage: compaction.turn_usage,
+        };
         let old = summary.header();
         let header = Header {
             at: at.clone(),
@@ -618,18 +635,7 @@ impl WorkerSession {
         };
         let mut records = vec![
             Record::User(self.context.clone()),
-            Record::Compaction(CompactionRecord {
-                at,
-                id,
-                turn: compaction.turn,
-                replaces: compaction.replaces,
-                summary: compaction.summary,
-                trigger: compaction.trigger,
-                tokens_before: compaction.tokens_before,
-                tokens_after: compaction.tokens_after,
-                provider: compaction.provider,
-                model: compaction.model,
-            }),
+            Record::Compaction(item.clone()),
         ];
         records.extend(tail.into_iter().map(|t| match t {
             TailRecord::Item(item) => item.into(),
@@ -647,7 +653,7 @@ impl WorkerSession {
             w.summary = fresh;
             Ok(())
         })?;
-        Ok(id)
+        Ok(item)
     }
 
     /// Points appends at another file, so a test can make them fail.
@@ -655,6 +661,17 @@ impl WorkerSession {
     pub(super) fn redirect_appends(&mut self, path: &Path) {
         self.w.file = append_fd(path).expect("test append target opens");
     }
+}
+
+/// Test hook, read from the worker's environment: a rotation waits this
+/// many milliseconds before each of its two renames.
+const TEST_ROTATE_PAUSE_VAR: &str = "CTX_AGENT_TEST_ROTATE_PAUSE_MS";
+
+fn rotate_pause() -> Duration {
+    std::env::var(TEST_ROTATE_PAUSE_VAR)
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(Duration::ZERO, Duration::from_millis)
 }
 
 fn rotate(
@@ -692,7 +709,10 @@ fn rotate(
             io::Error::from(io::ErrorKind::AlreadyExists),
         ));
     }
+    let pause = rotate_pause();
+    std::thread::sleep(pause);
     fs::rename(&active, &archive).map_err(|source| StoreError::io(&archive, source))?;
+    std::thread::sleep(pause);
     fs::rename(&tmp, &active).map_err(|source| StoreError::io(&active, source))?;
     sync_dir(&w.dir)?;
     w.file = append_fd(&active)?;

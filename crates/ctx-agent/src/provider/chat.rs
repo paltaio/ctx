@@ -5,11 +5,11 @@ use serde_json::{Map, Value, json};
 
 use super::attachment::{Attachments, Rendered};
 use super::capability::CapabilitySet;
-use super::codec::{bearer_request, content_filter_stop, refusal_stop};
+use super::codec::{bearer_request, content_filter_stop, refusal_stop, tool_choice};
 use super::http::HttpRequest;
 use super::message::{
     AssistantMessage, Emit, Endpoint, Message, Replay, RequestInput, ResultIds, StepId, StepOutput,
-    StepStop, ToolResultMessage, parse_arguments, wire_tool_id,
+    StepStop, ToolDef, ToolResultMessage, parse_arguments, wire_tool_id,
 };
 use super::response::Outcome;
 use super::retry::{Failure, FailureKind};
@@ -55,19 +55,8 @@ pub fn request(input: &RequestInput<'_>) -> HttpRequest {
         ("messages", Value::Array(messages)),
     ];
     if !input.tools.is_empty() {
-        let tools = input
-            .tools
-            .iter()
-            .map(|tool| {
-                json!({"type": "function", "function": {
-                    "name": tool.name,
-                    "description": tool.description,
-                    "parameters": tool.schema,
-                }})
-            })
-            .collect();
-        body.push(("tools", Value::Array(tools)));
-        body.push(("tool_choice", "auto".into()));
+        body.push(("tools", Value::Array(tools(input.tools))));
+        body.push(("tool_choice", tool_choice(input.tool_choice)));
     }
     body.push(("stream", true.into()));
     if caps.stream_usage {
@@ -83,6 +72,20 @@ pub fn request(input: &RequestInput<'_>) -> HttpRequest {
     }
 
     bearer_request(provider, "/chat/completions", &body)
+}
+
+/// The `tools` array of a request offering `tools`.
+pub(super) fn tools(tools: &[ToolDef]) -> Vec<Value> {
+    tools
+        .iter()
+        .map(|tool| {
+            json!({"type": "function", "function": {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.schema,
+            }})
+        })
+        .collect()
 }
 
 fn ephemeral() -> Value {
@@ -201,7 +204,7 @@ fn echo_field(echo: ReasoningEcho) -> Option<&'static str> {
 /// requires the echoed field gets it empty when the message has none.
 fn assistant_message(message: &AssistantMessage, to: &Endpoint, caps: &CapabilitySet) -> Value {
     let echo = echo_field(caps.reasoning_echo);
-    let mut rendered = match message.replay(to) {
+    let mut rendered = match message.replay(to, false) {
         Replay::Native(native) => {
             let mut native = native.into_owned();
             if let Some(fields) = native.as_object_mut() {

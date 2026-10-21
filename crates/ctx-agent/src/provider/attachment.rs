@@ -107,13 +107,7 @@ impl<'a> Attachments<'a> {
             StoredPart::File {
                 media_type, file, ..
             } if media_type == PDF && self.pdf_input && self.pdf_block => {
-                let mut opened = File::open(self.dir.join(file)).ok()?;
-                let mut magic = [0; PDF_MAGIC.len()];
-                opened.read_exact(&mut magic).ok()?;
-                if &magic != PDF_MAGIC {
-                    return None;
-                }
-                Some((file, opened.metadata().ok()?.len()))
+                pdf_bytes(&self.dir.join(file)).map(|size| (file.as_str(), size))
             }
             StoredPart::Text { .. } | StoredPart::Image { .. } | StoredPart::File { .. } => None,
         }
@@ -184,6 +178,28 @@ impl<'a> Attachments<'a> {
         }
         file_note(media_type, &path, bytes.len() as u64)
     }
+}
+
+/// The size of the file at `path` when a request sends it as inline text:
+/// valid UTF-8 and at most [`INLINE_FILE_BYTES`].
+pub(crate) fn inline_text_bytes(path: &Path) -> Option<u64> {
+    let size = fs::metadata(path).ok()?.len();
+    if size > INLINE_FILE_BYTES as u64 {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    std::str::from_utf8(&bytes).ok().map(|_| size)
+}
+
+/// The size of the file at `path` when its bytes start like a PDF.
+pub(crate) fn pdf_bytes(path: &Path) -> Option<u64> {
+    let mut opened = File::open(path).ok()?;
+    let mut magic = [0; PDF_MAGIC.len()];
+    opened.read_exact(&mut magic).ok()?;
+    if &magic != PDF_MAGIC {
+        return None;
+    }
+    Some(opened.metadata().ok()?.len())
 }
 
 /// An attachment's bytes; a file that cannot be read is logged.

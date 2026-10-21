@@ -20,9 +20,9 @@ use ctx_agent::protocol::{
     SessionState, Stop, Usage,
 };
 use ctx_agent::store::{
-    AssistantRecord, InputPart, Item, Native, NeutralPart, NewProvider, NewSession, QueuedInput,
-    StateDir, StateRecord, StoredPart, StoredSystem, StoredSystemMode, SupervisorLock,
-    SupervisorMode, Totals, UserRecord, WorkerSession,
+    AssistantRecord, InputPart, Item, Meta, Native, NeutralPart, NewProvider, NewSession,
+    QueuedInput, StateDir, StateRecord, StoredPart, StoredSystem, StoredSystemMode, SupervisorLock,
+    SupervisorMode, ToolResultRecord, Totals, UserRecord, WorkerSession, read_history,
 };
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -1082,6 +1082,18 @@ fn append_state(setup: &Setup, record: StateRecord) {
     session.append_state(record).expect("state record");
 }
 
+/// Turns the session's compaction off, as `session.update` does.
+fn compaction_off(setup: &Setup) {
+    let (mut session, _) = WorkerSession::open(&setup.state, &setup.sid).expect("session opens");
+    session
+        .append_meta(Meta {
+            at: String::new(),
+            title: None,
+            compaction: Some(false),
+        })
+        .expect("meta record");
+}
+
 fn append_item(setup: &Setup, item: Item) {
     let (mut session, _) = WorkerSession::open(&setup.state, &setup.sid).expect("session opens");
     session.append_item(item).expect("item");
@@ -1620,6 +1632,7 @@ fn errors_that_are_not_retried_end_the_turn_by_class() {
     ];
     for (reply, error) in cases {
         let setup = setup(Some("go"));
+        compaction_off(&setup);
         let fake = FakeProvider::start([reply]);
         let (finished, before) = run_turn(&setup, &init_for(&setup, &fake));
         assert_eq!(finished["data"]["status"], "failed");
@@ -3592,4 +3605,860 @@ fn a_resumed_turn_cut_during_a_call_sends_the_next_step_with_its_repaired_result
         json!([{"type": "tool_result", "tool_use_id": "c1", "is_error": true,
                 "content": [{"type": "text", "text": INTERRUPTED_CALL}]}])
     );
+}
+
+const SUMMARY_OPENING: &str = "This session is being compacted to free context.";
+const CLEARED: &str =
+    "[output cleared by ctx-agent to save context; run the tool again if you need it]";
+const TOO_LARGE: &str =
+    "The earlier part of this session was too large to summarize and was removed from context.";
+/// The ceiling of a 32,768-token window whose requests cap output at
+/// 8,192 tokens: the window less the cap and 4,096.
+const CEILING_32K: u64 = 32_768 - 8192 - 4096;
+
+/// The `fake` profile with a window of `window` tokens and an output cap
+/// of `max_tokens`; `binding` binds thinking to the unchanged prefix.
+fn windowed(base_url: &str, window: u64, max_tokens: u64, binding: bool) -> ResolvedProvider {
+    let mut resolved = profile(base_url);
+    resolved.provider.capabilities = Some(Capabilities {
+        window: Some(window),
+        max_tokens: Some(max_tokens),
+        binding: Some(binding),
+        ..Capabilities::default()
+    });
+    resolved
+}
+
+/// `internal.init` for `provider` with `compaction` as the compaction
+/// settings.
+fn init_compaction(setup: &Setup, provider: ResolvedProvider, compaction: &Compaction) -> Value {
+    let mut frame = init_frame(setup, Some(provider), None, limits());
+    frame["data"]["config"]["compaction"] =
+        serde_json::to_value(compaction).expect("compaction encodes");
+    frame
+}
+
+fn usage_of(input: u64, output: u64) -> Tokens {
+    Tokens {
+        input,
+        output,
+        ..TOKENS
+    }
+}
+
+/// A step that runs `command` in the shell as call `id` and reports
+/// `input` input tokens.
+fn shell_step(id: &str, command: &str, input: u64) -> Reply {
+    shell_steps(&[(id, command)], input)
+}
+
+/// A step that runs one shell command per `(id, command)` and reports
+/// `input` input tokens.
+fn shell_steps(calls: &[(&str, &str)], input: u64) -> Reply {
+    let args: Vec<String> = calls
+        .iter()
+        .map(|(_, command)| json!({ "command": command }).to_string())
+        .collect();
+    let blocks: Vec<Block> = calls
+        .iter()
+        .zip(&args)
+        .map(|((id, _), args)| Block::call(id, "shell", &[args]))
+        .collect();
+    Reply::sse(anthropic_stream(&blocks, "tool_use", usage_of(input, 10)))
+}
+
+/// One step that answers `text` and reports `input` input and 10 output
+/// tokens.
+fn answer(text: &str, input: u64) -> Reply {
+    Reply::sse(anthropic_stream(
+        &[Block::text(&[text])],
+        "end_turn",
+        usage_of(input, 10),
+    ))
+}
+
+/// The answer to a request over the window.
+fn too_long() -> Reply {
+    Reply::json(
+        400,
+        &anthropic_error(
+            "invalid_request_error",
+            "prompt is too long: 40000 tokens > 32768 maximum",
+        ),
+    )
+}
+
+fn shell_result(turn: u64, call_id: &str, bytes: usize) -> Item {
+    Item::ToolResult(ToolResultRecord {
+        at: String::new(),
+        id: 0,
+        turn,
+        call_id: call_id.into(),
+        name: "shell".into(),
+        ok: true,
+        content: vec![StoredPart::Text {
+            text: "a".repeat(bytes),
+        }],
+        spill: None,
+    })
+}
+
+fn text_part(text: &str) -> NeutralPart {
+    NeutralPart::Text { text: text.into() }
+}
+
+/// Finished turn `turn` on disk: an input, a shell call per entry of
+/// `results` with an output of that many bytes, then a final answer.
+fn finished_turn(setup: &Setup, turn: u64, results: &[usize]) {
+    let (mut session, _) = WorkerSession::open(&setup.state, &setup.sid).expect("session opens");
+    session
+        .append_state(state_record(SessionState::Running, turn))
+        .expect("state record");
+    let mut items = vec![user_item(turn, Vec::new())];
+    for (step, &bytes) in (1..).zip(results) {
+        let id = format!("t{turn}c{step}");
+        items.push(assistant_item(
+            turn,
+            step,
+            vec![shell_call(&id)],
+            Stop::ToolUse,
+        ));
+        items.push(shell_result(turn, &id, bytes));
+    }
+    let last = u64::try_from(results.len()).expect("step count") + 1;
+    items.push(assistant_item(
+        turn,
+        last,
+        vec![text_part("done")],
+        Stop::End,
+    ));
+    for item in items {
+        session.append_item(item).expect("item");
+    }
+    session
+        .append_state(state_record(SessionState::Completed, turn))
+        .expect("state record");
+}
+
+/// The messages of an Anthropic request body.
+fn messages(body: &Value) -> Vec<Value> {
+    body["messages"].as_array().cloned().unwrap_or_default()
+}
+
+/// Every `tool_result` block of `body` follows a `tool_use` block with its
+/// id.
+fn results_follow_their_calls(body: &Value) -> bool {
+    let mut calls = Vec::new();
+    for message in messages(body) {
+        for block in message["content"].as_array().into_iter().flatten() {
+            match block["type"].as_str() {
+                Some("tool_use") => calls.push(block["id"].clone()),
+                Some("tool_result") if !calls.contains(&block["tool_use_id"]) => return false,
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+/// The text of every text block of a message, tool results included.
+fn message_text(message: &Value) -> String {
+    let mut text = String::new();
+    for block in message["content"].as_array().into_iter().flatten() {
+        if let Some(t) = block["text"].as_str() {
+            text.push_str(t);
+        }
+        for inner in block["content"].as_array().into_iter().flatten() {
+            text.push_str(inner["text"].as_str().unwrap_or_default());
+        }
+    }
+    text
+}
+
+/// Whether `body` is a summary request: its last message holds the
+/// summary prompt.
+fn is_summary(body: &Value) -> bool {
+    messages(body)
+        .last()
+        .is_some_and(|m| message_text(m).starts_with(SUMMARY_OPENING))
+}
+
+/// The text of the tool result for `call_id` in `body`.
+fn sent_result(body: &Value, call_id: &str) -> String {
+    messages(body)
+        .iter()
+        .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+        .find(|b| b["type"] == "tool_result" && b["tool_use_id"] == call_id)
+        .map(|b| message_text(&json!({ "content": [b] })))
+        .unwrap_or_default()
+}
+
+fn data_of<'a>(frames: &'a [Value], wire_type: &str) -> Vec<&'a Value> {
+    frames
+        .iter()
+        .filter(|f| f["type"] == wire_type)
+        .map(|f| &f["data"])
+        .collect()
+}
+
+#[test]
+fn a_32k_window_clears_read_tool_output_and_keeps_the_unread() {
+    let setup = setup(Some("go"));
+    finished_turn(&setup, 1, &[30_000, 2_000]);
+    let fake = FakeProvider::start([shell_step("new", "echo fresh", 21_000), answer("ok", 100)]);
+    let compaction = Compaction {
+        keep_tool_results: 0,
+        ..Compaction::default()
+    };
+    let provider = windowed(&fake.base_url(), 32_768, 8192, false);
+    let (finished, frames) = run_turn(&setup, &init_compaction(&setup, provider, &compaction));
+    assert_eq!(finished["data"]["status"], "completed");
+    let compacted = data_of(&frames, "agent.compacted");
+    assert_eq!(compacted.len(), 1, "{compacted:#?}");
+    let compacted = compacted[0];
+    assert_eq!(compacted["trigger"], "auto");
+    assert_eq!(compacted["window"], 32_768);
+    assert_eq!(compacted["elision"], json!({"cleared_tool_results": 2}));
+    let before = compacted["tokens_before"].as_u64().expect("before");
+    let after = compacted["tokens_after"].as_u64().expect("after");
+    assert!(before > CEILING_32K, "{before}");
+    assert!(after * 4 <= CEILING_32K * 3, "{after}");
+    let context = data_of(&frames, "context.usage");
+    assert_eq!(context[0]["ceiling"], CEILING_32K);
+
+    let clears = setup.records_of("clear");
+    assert_eq!(clears.len(), 1);
+    assert_eq!(clears[0]["items"], json!([4, 6]));
+    assert_eq!(clears[0]["first"], 4);
+    assert_eq!(clears[0]["rewrite"], 11);
+    assert!(setup.records_of("compaction").is_empty());
+
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2);
+    let second = requests[1].json();
+    assert_eq!(sent_result(&second, "t1c1"), CLEARED);
+    assert_eq!(sent_result(&second, "t1c2"), CLEARED);
+    assert!(sent_result(&second, "new").contains("fresh"));
+}
+
+#[test]
+fn a_32k_window_summarizes_when_clearing_falls_short() {
+    let setup = setup(Some("go"));
+    finished_turn(&setup, 1, &[30_000, 2_000]);
+    let fake = FakeProvider::start([
+        shell_step("new", "echo fresh", 21_000),
+        answer("SUMMARY", 300),
+        answer("ok", 100),
+    ]);
+    let provider = windowed(&fake.base_url(), 32_768, 8192, false);
+    let init = init_compaction(&setup, provider, &Compaction::default());
+    let (finished, frames) = run_turn(&setup, &init);
+    assert_eq!(finished["data"]["status"], "completed");
+    assert_eq!(
+        finished["data"]["usage"],
+        json!({"input_tokens": 21_400, "output_tokens": 30, "cache_read_tokens": 0,
+               "cache_write_tokens": 0})
+    );
+
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 3);
+    let summary = requests[1].json();
+    assert!(is_summary(&summary));
+    assert!(summary["tools"].as_array().is_some_and(|t| !t.is_empty()));
+    assert!(summary.get("tool_choice").is_none());
+    assert_eq!(
+        message_text(&messages(&summary)[0]),
+        "<environment>\n</environment>"
+    );
+    assert!(results_follow_their_calls(&summary));
+    let step = requests[2].json();
+    assert!(!is_summary(&step));
+    assert!(results_follow_their_calls(&step));
+    let sent = messages(&step);
+    assert_eq!(
+        message_text(&sent[1]),
+        "[Summary of earlier work in this session; items 2-4 were compacted.]\n\nSUMMARY"
+    );
+
+    let at = frames
+        .iter()
+        .position(|f| f["type"] == "agent.compacted")
+        .expect("agent.compacted");
+    let usage = frames[..at]
+        .iter()
+        .rev()
+        .find(|f| f["type"] == "usage")
+        .expect("the summary's usage");
+    assert_eq!(usage["data"]["input_tokens"], 300);
+    assert!(
+        data_of(&frames, "agent.text")
+            .iter()
+            .all(|t| t["text"] != "SUMMARY")
+    );
+    assert_eq!(frames[at - 1]["type"], "internal.state");
+    let compacted = &frames[at]["data"];
+    assert_eq!(compacted["trigger"], "auto");
+    assert_eq!(
+        compacted["elision"],
+        json!({"cleared_tool_results": 0, "summarized": {"from": 2, "to": 4}})
+    );
+    assert_eq!(frames[at + 1]["type"], "item.added");
+    assert_eq!(frames[at + 1]["data"]["item"]["kind"], "compaction");
+    assert_eq!(frames[at + 1]["data"]["item"].get("turn_step"), None);
+    assert_eq!(frames[at + 2]["type"], "context.usage");
+    assert_eq!(frames[at + 2]["data"]["estimated"], true);
+    assert_eq!(frames[at + 2]["data"]["tokens"], compacted["tokens_after"]);
+
+    assert!(setup.dir().join("transcript.1.jsonl").exists());
+    let records = setup.records();
+    assert_eq!(records[0]["segment"], 2);
+    let kinds: Vec<&str> = records
+        .iter()
+        .map(|r| r["k"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        kinds[..8],
+        [
+            "header",
+            "user",
+            "compaction",
+            "assistant",
+            "tool_result",
+            "assistant",
+            "user",
+            "assistant"
+        ]
+    );
+    let compaction = &records[2];
+    assert_eq!(compaction["replaces"], json!({"from": 2, "to": 4}));
+    assert_eq!(compaction["turn_step"], 1);
+    assert_eq!(
+        compaction["turn_usage"],
+        json!({"input_tokens": 21_300, "output_tokens": 20, "cache_read_tokens": 0,
+               "cache_write_tokens": 0})
+    );
+    let id = compaction["id"].as_u64().expect("id");
+    let (ids, info) = read_history(&setup.state, &setup.sid, 0, Vec::new(), |ids, item| {
+        ids.push(item.id());
+        true
+    })
+    .expect("history");
+    assert_eq!(ids, (1..=id + 1).collect::<Vec<u64>>());
+    assert_eq!(info.first_item, 1);
+}
+
+#[test]
+fn a_1m_window_compacts_at_85_percent() {
+    let setup = setup(Some("go"));
+    finished_turn(&setup, 1, &[100_000]);
+    let fake = FakeProvider::start([
+        shell_step("one", "echo one", 849_000),
+        shell_step("two", "echo two", 851_000),
+        answer("SUMMARY", 300),
+        answer("ok", 100),
+    ]);
+    let provider = windowed(&fake.base_url(), 1_000_000, 32_000, false);
+    let init = init_compaction(&setup, provider, &Compaction::default());
+    let (finished, frames) = run_turn(&setup, &init);
+    assert_eq!(finished["data"]["status"], "completed");
+    let contexts = data_of(&frames, "context.usage");
+    assert_eq!(contexts[0]["window"], 1_000_000);
+    assert_eq!(contexts[0]["ceiling"], 850_000);
+    assert_eq!(contexts[0]["tokens"], 849_010);
+    let compacted = data_of(&frames, "agent.compacted");
+    assert_eq!(compacted.len(), 1);
+    assert!(compacted[0]["tokens_before"].as_u64() > Some(850_000));
+    assert!(compacted[0]["elision"]["summarized"].is_object());
+    let summaries: Vec<bool> = fake
+        .requests()
+        .iter()
+        .map(|r| is_summary(&r.json()))
+        .collect();
+    assert_eq!(summaries, [false, false, true, false]);
+}
+
+#[test]
+fn a_step_that_overflows_after_its_summarize_fails_the_turn() {
+    let setup = setup(Some("go"));
+    finished_turn(&setup, 1, &[30_000]);
+    let big = "head -c 30000 /dev/zero | tr '\\0' a";
+    let fake = FakeProvider::start([
+        shell_steps(&[("b1", big), ("b2", big), ("b3", big)], 21_000),
+        answer("SUMMARY", 300),
+        too_long(),
+        too_long(),
+    ]);
+    let provider = windowed(&fake.base_url(), 32_768, 8192, false);
+    let init = init_compaction(&setup, provider, &Compaction::default());
+    let (finished, frames) = run_turn(&setup, &init);
+    assert_eq!(finished["data"]["status"], "failed");
+    assert_eq!(finished["data"]["error"]["kind"], "context_overflow");
+    let compacted = data_of(&frames, "agent.compacted");
+    assert_eq!(compacted.len(), 1);
+    assert!(compacted[0]["tokens_after"].as_u64() > Some(CEILING_32K));
+    let summaries: Vec<bool> = fake
+        .requests()
+        .iter()
+        .map(|r| is_summary(&r.json()))
+        .collect();
+    assert_eq!(summaries, [false, true, false, false]);
+    let retries = retry_events(&frames);
+    assert_eq!(
+        retries,
+        [
+            json!({"type": "provider.retrying", "attempt": 2, "delay_ms": 0,
+                "reason": "context_overflow", "discard_partial": false})
+        ]
+    );
+    let logs = data_of(&frames, "log");
+    assert!(
+        logs.iter()
+            .any(|l| l["level"] == "info" && l["message"] == "nothing to compact"),
+        "{logs:#?}"
+    );
+}
+
+/// Waits until `path` exists.
+fn wait_for_file(path: &Path) {
+    let deadline = Instant::now() + WAIT;
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A turn whose step after a tool call summarizes on a binding model, so
+/// the call's exchange is summarized too; the worker is killed while it
+/// rotates the transcript, when `file` appears, and `active` says whether
+/// the active segment is then in place. The next worker resumes the turn.
+fn crash_during_rewrite(file: &str, active: bool) -> (Setup, FakeProvider, Value) {
+    let setup = setup(Some("go"));
+    let fake = FakeProvider::start([shell_step("c1", "echo hi", 25_000), answer("SUMMARY", 300)]);
+    let provider = windowed(&fake.base_url(), 32_768, 8192, true);
+    let mut first = spawn_with(&setup, |command| {
+        command.env("CTX_AGENT_TEST_ROTATE_PAUSE_MS", "2000");
+    });
+    first.init(&init_compaction(
+        &setup,
+        provider.clone(),
+        &Compaction::default(),
+    ));
+    wait_for_file(&setup.dir().join(file));
+    first.kill();
+    assert!(setup.dir().join("transcript.jsonl.tmp").exists());
+    assert_eq!(setup.dir().join("transcript.jsonl").exists(), active);
+    fake.push(answer("after", 100));
+    let mut worker = spawn(&setup);
+    worker.init(&resume_frame(&setup, provider));
+    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+    (setup, fake, finished)
+}
+
+#[test]
+fn a_crash_before_the_first_rename_resumes_from_the_old_segment() {
+    let (setup, fake, finished) = crash_during_rewrite("transcript.jsonl.tmp", true);
+    assert_eq!(finished["data"]["status"], "completed");
+    assert!(!setup.dir().join("transcript.jsonl.tmp").exists());
+    assert!(!setup.dir().join("transcript.1.jsonl").exists());
+    assert_eq!(setup.records()[0]["segment"], 1);
+    let steps: Vec<Value> = setup
+        .records_of("assistant")
+        .iter()
+        .map(|a| a["step"].clone())
+        .collect();
+    assert_eq!(steps, [json!(1), json!(2)]);
+    assert_eq!(
+        finished["data"]["usage"],
+        json!({"input_tokens": 25_100, "output_tokens": 20, "cache_read_tokens": 0,
+               "cache_write_tokens": 0})
+    );
+    assert_eq!(fake.requests().len(), 3);
+}
+
+#[test]
+fn a_crash_after_the_first_rename_resumes_from_the_compacted_segment() {
+    let (setup, fake, finished) = crash_during_rewrite("transcript.1.jsonl", false);
+    assert_eq!(finished["data"]["status"], "completed");
+    let records = setup.records();
+    assert_eq!(records[0]["segment"], 2);
+    let compaction = &setup.records_of("compaction")[0];
+    assert_eq!(compaction["replaces"], json!({"from": 2, "to": 4}));
+    assert_eq!(compaction["turn_step"], 1);
+    let assistants = setup.records_of("assistant");
+    assert_eq!(assistants.len(), 1);
+    assert_eq!(assistants[0]["step"], 2);
+    assert_eq!(
+        finished["data"]["usage"],
+        json!({"input_tokens": 25_400, "output_tokens": 30, "cache_read_tokens": 0,
+               "cache_write_tokens": 0})
+    );
+    let last = setup.last_state();
+    assert_eq!(last["state"], "completed");
+    assert_eq!(last["totals"]["usage"]["input_tokens"], 25_400);
+    let step = fake.requests()[2].json();
+    let sent = messages(&step);
+    assert_eq!(sent.len(), 2);
+    assert!(message_text(&sent[1]).starts_with("[Summary of earlier work"));
+}
+
+/// Finished turns, each an input and its answer, for a manual compaction.
+fn answered_turns(setup: &Setup, turns: u64) {
+    for turn in 1..=turns {
+        finished_turn(setup, turn, &[]);
+    }
+}
+
+/// Runs `session.compact` as a granted request on an idle worker and
+/// returns the frames through the compact turn's end.
+fn compact_turn(setup: &Setup, init: &Value, instructions: Option<&str>) -> Vec<Value> {
+    let mut worker = spawn(setup);
+    worker.init(init);
+    worker.idle(1);
+    let mut data = json!({"session": setup.sid, "grant": true});
+    if let Some(instructions) = instructions {
+        data["instructions"] = instructions.into();
+    }
+    worker.request("w1", "session.compact", &data);
+    let (res, before) = worker.until("the compact answer", is_res("w1"));
+    assert_eq!(res["ok"], true, "{res}");
+    assert!(
+        before
+            .iter()
+            .any(|f| f["type"] == "internal.state" && f["data"]["state"] == "running")
+    );
+    let (finished, mut frames) = worker.until("turn end", is_event("turn.finished"));
+    frames.push(finished);
+    frames
+}
+
+/// Compaction that keeps only the newest group.
+fn keep_nothing() -> Compaction {
+    Compaction {
+        keep_recent_tokens: 0,
+        ..Compaction::default()
+    }
+}
+
+#[test]
+fn a_compact_on_an_idle_session_runs_as_its_own_turn() {
+    let setup = setup(None);
+    answered_turns(&setup, 2);
+    let fake = FakeProvider::start([answer("SUMMARY", 300)]);
+    let init = init_compaction(&setup, profile(&fake.base_url()), &keep_nothing());
+    let frames = compact_turn(&setup, &init, Some("Keep the paths."));
+    let started = data_of(&frames, "turn.started");
+    assert_eq!(
+        started[0],
+        &json!({"agent_id": setup.sid, "turn": 3, "cause": "compact", "inputs": []})
+    );
+    let finished = frames.last().expect("turn.finished");
+    assert_eq!(finished["data"]["status"], "completed");
+    assert!(finished["data"].get("stop").is_none());
+    assert_eq!(finished["data"]["usage"]["input_tokens"], 300);
+    let compacted = data_of(&frames, "agent.compacted");
+    assert_eq!(compacted[0]["trigger"], "manual");
+    let summary = fake.requests()[0].json();
+    assert!(
+        message_text(messages(&summary).last().expect("prompt"))
+            .ends_with("Additional instructions for this summary: Keep the paths.")
+    );
+    let states = setup.records_of("state");
+    let start = states
+        .iter()
+        .find(|s| s["turn"] == 3)
+        .expect("the compact turn's start");
+    assert_eq!(start["compact"], true);
+    assert_eq!(setup.records_of("compaction")[0]["trigger"], "manual");
+}
+
+#[test]
+fn an_overflowed_summary_request_is_sent_again_with_half_its_span() {
+    let setup = setup(None);
+    answered_turns(&setup, 8);
+    let fake = FakeProvider::start([too_long(), answer("SUMMARY", 300)]);
+    let init = init_compaction(&setup, profile(&fake.base_url()), &keep_nothing());
+    let frames = compact_turn(&setup, &init, None);
+    assert_eq!(frames.last().expect("end")["data"]["status"], "completed");
+    assert_eq!(
+        retry_events(&frames),
+        [
+            json!({"type": "provider.retrying", "attempt": 2, "delay_ms": 0,
+                "reason": "context_overflow", "discard_partial": false})
+        ]
+    );
+    let requests = fake.requests();
+    let first = messages(&requests[0].json());
+    let second = messages(&requests[1].json());
+    assert_eq!(first.len(), 17, "{first:#?}");
+    assert_eq!(second.len(), 9, "{second:#?}");
+    assert!(
+        message_text(second.last().expect("prompt"))
+            .contains("The oldest part of the session was too long to include here")
+    );
+    assert!(!message_text(first.last().expect("prompt")).contains("too long to include here"));
+    let compaction = &setup.records_of("compaction")[0];
+    assert_eq!(compaction["replaces"], json!({"from": 2, "to": 16}));
+    assert_eq!(compaction["summary"], "SUMMARY");
+}
+
+#[test]
+fn a_summary_request_that_keeps_overflowing_fails_the_compaction() {
+    let setup = setup(None);
+    answered_turns(&setup, 8);
+    let fake = FakeProvider::start([too_long(), too_long(), too_long(), too_long()]);
+    let init = init_compaction(&setup, profile(&fake.base_url()), &keep_nothing());
+    let frames = compact_turn(&setup, &init, None);
+    let finished = frames.last().expect("end");
+    assert_eq!(finished["data"]["status"], "failed");
+    assert_eq!(finished["data"]["error"]["kind"], "compaction_failed");
+    assert_eq!(fake.requests().len(), 4);
+    assert_eq!(retry_events(&frames).len(), 3);
+    assert!(setup.records_of("compaction").is_empty());
+    assert!(!setup.dir().join("transcript.1.jsonl").exists());
+}
+
+#[test]
+fn a_span_with_no_group_left_to_send_gets_the_fixed_summary() {
+    let setup = setup(None);
+    answered_turns(&setup, 1);
+    let fake = FakeProvider::start([too_long()]);
+    let init = init_compaction(&setup, profile(&fake.base_url()), &keep_nothing());
+    let frames = compact_turn(&setup, &init, None);
+    assert_eq!(frames.last().expect("end")["data"]["status"], "completed");
+    assert_eq!(fake.requests().len(), 1);
+    assert!(retry_events(&frames).is_empty());
+    let compaction = &setup.records_of("compaction")[0];
+    assert_eq!(compaction["summary"], TOO_LARGE);
+    assert_eq!(compaction["replaces"], json!({"from": 2, "to": 2}));
+}
+
+#[test]
+fn a_summary_with_no_text_is_asked_again_without_tools() {
+    let tool_only = |dialect| match dialect {
+        Dialect::Chat => Reply::sse(chat_stream(
+            &[Block::call("x1", "shell", &["{}"])],
+            "tool_calls",
+            TOKENS,
+        )),
+        _ => tool_step(&[("x1", "shell", "{}")]),
+    };
+    let summary = |dialect| match dialect {
+        Dialect::Chat => Reply::sse(chat_stream(&[Block::text(&["S"])], "stop", TOKENS)),
+        _ => text("S"),
+    };
+    for dialect in [Dialect::Anthropic, Dialect::Chat] {
+        let setup = setup(None);
+        answered_turns(&setup, 2);
+        let fake = FakeProvider::start([tool_only(dialect), summary(dialect)]);
+        let init = init_compaction(
+            &setup,
+            profile_on(&fake.base_url(), dialect),
+            &keep_nothing(),
+        );
+        let frames = compact_turn(&setup, &init, None);
+        assert_eq!(
+            frames.last().expect("end")["data"]["status"],
+            "completed",
+            "{dialect:?}"
+        );
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 2);
+        let (first, second) = (requests[0].json(), requests[1].json());
+        if dialect == Dialect::Chat {
+            assert_eq!(first["tool_choice"], "auto");
+            assert_eq!(second["tool_choice"], "none");
+        } else {
+            assert!(first.get("tool_choice").is_none());
+            assert_eq!(second["tool_choice"], json!({"type": "none"}));
+        }
+        assert_eq!(setup.records_of("compaction")[0]["summary"], "S");
+        assert_eq!(data_of(&frames, "usage").len(), 2);
+    }
+
+    let setup = setup(None);
+    answered_turns(&setup, 2);
+    let empty = || Reply::sse(anthropic_stream(&[], "end_turn", TOKENS));
+    let fake = FakeProvider::start([empty(), empty()]);
+    let init = init_compaction(&setup, profile(&fake.base_url()), &keep_nothing());
+    let frames = compact_turn(&setup, &init, None);
+    let finished = frames.last().expect("end");
+    assert_eq!(finished["data"]["status"], "failed");
+    assert_eq!(
+        finished["data"]["error"],
+        json!({"kind": "compaction_failed", "message": "the summary response has no text"})
+    );
+    assert!(setup.records_of("compaction").is_empty());
+}
+
+#[test]
+fn a_length_stop_with_no_output_is_an_overflow_on_every_dialect() {
+    let responses = Reply::sse(
+        [
+            json!({"type": "response.created", "sequence_number": 0,
+                   "response": {"id": "resp_fake", "status": "in_progress", "output": []}}),
+            json!({"type": "response.incomplete", "sequence_number": 1,
+                   "response": {"id": "resp_fake", "status": "incomplete", "output": [],
+                                "incomplete_details": {"reason": "max_output_tokens"},
+                                "usage": null}}),
+        ]
+        .iter()
+        .map(|event| Frame::event(event["type"].as_str().unwrap_or_default(), event)),
+    );
+    let cases = [
+        (
+            Dialect::Anthropic,
+            Reply::sse(anthropic_stream(&[], "max_tokens", usage_of(30, 0))),
+        ),
+        (
+            Dialect::Chat,
+            Reply::sse(chat_stream(&[], "length", usage_of(30, 0))),
+        ),
+        (Dialect::Responses, responses),
+    ];
+    for (dialect, reply) in cases {
+        let setup = setup(Some("go"));
+        compaction_off(&setup);
+        let fake = FakeProvider::start([reply]);
+        let init = init_frame(
+            &setup,
+            Some(profile_on(&fake.base_url(), dialect)),
+            None,
+            limits(),
+        );
+        let (finished, before) = run_turn(&setup, &init);
+        assert_eq!(finished["data"]["status"], "failed", "{dialect:?}");
+        assert_eq!(
+            finished["data"]["error"],
+            json!({"kind": "context_overflow",
+                   "message": "the response ended at the length limit with no output"}),
+            "{dialect:?}"
+        );
+        assert!(!has_type(&before, "usage"), "{dialect:?}");
+        assert!(setup.records_of("assistant").is_empty());
+    }
+}
+
+#[test]
+fn a_length_stop_with_no_output_summarizes_and_resends_with_compaction_on() {
+    let setup = setup(Some("go"));
+    answered_turns(&setup, 2);
+    let fake = FakeProvider::start([
+        Reply::sse(anthropic_stream(&[], "max_tokens", usage_of(30, 0))),
+        answer("SUMMARY", 300),
+        answer("ok", 100),
+    ]);
+    let init = init_compaction(&setup, profile(&fake.base_url()), &keep_nothing());
+    let (finished, frames) = run_turn(&setup, &init);
+    assert_eq!(finished["data"]["status"], "completed");
+    let retrying = retry_events(&frames);
+    assert_eq!(retrying[0]["reason"], "context_overflow");
+    let at_retry = frames
+        .iter()
+        .position(|f| f["type"] == "provider.retrying")
+        .expect("retrying");
+    let at_compacted = frames
+        .iter()
+        .position(|f| f["type"] == "agent.compacted")
+        .expect("compacted");
+    assert!(at_retry < at_compacted);
+    assert_eq!(frames[at_compacted]["data"]["trigger"], "overflow");
+    let compaction = &setup.records_of("compaction")[0];
+    assert_eq!(compaction["trigger"], "overflow");
+    assert_eq!(compaction["turn_step"], 1);
+    let steps: Vec<Value> = setup
+        .records_of("assistant")
+        .iter()
+        .map(|a| a["step"].clone())
+        .collect();
+    assert_eq!(steps.last(), Some(&json!(1)));
+}
+
+#[test]
+fn compact_is_busy_during_a_turn_and_with_inputs_waiting() {
+    let setup = setup(Some("go"));
+    let fake = FakeProvider::start([held(LONG)]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
+    worker.streaming();
+    worker.request(
+        "w1",
+        "session.compact",
+        &json!({"session": setup.sid, "grant": true}),
+    );
+    let (res, _) = worker.until("the busy answer", is_res("w1"));
+    assert_eq!(res["error"]["code"], "conflict");
+    assert_eq!(res["error"]["reason"], "busy");
+    worker.until("the lapsed grant", |f| {
+        is_event("internal.state")(f) && f["data"]["grants"] == 2
+    });
+    worker.request("w2", "session.interrupt", &json!({"session": setup.sid}));
+    worker.ok("w2");
+
+    worker.request(
+        "w3",
+        "session.send",
+        &json!({"session": setup.sid, "text": "b"}),
+    );
+    worker.ok("w3");
+    worker.request("w4", "session.compact", &json!({"session": setup.sid}));
+    let (res, _) = worker.until("the busy answer", is_res("w4"));
+    assert_eq!(res["error"]["reason"], "busy");
+}
+
+#[test]
+fn a_response_without_usage_is_estimated_from_the_request_not_its_base64() {
+    let setup = setup(None);
+    let mut stream = chat_stream(&[Block::text(&["seen"])], "stop", TOKENS);
+    stream.remove(stream.len() - 2);
+    let fake = FakeProvider::start([Reply::sse(stream)]);
+    let mut viewing = profile_on(&fake.base_url(), Dialect::Chat);
+    viewing.provider.capabilities = Some(Capabilities {
+        image_input: Some(true),
+        ..Capabilities::default()
+    });
+    let mut worker = spawn(&setup);
+    worker.init(&init_frame(&setup, Some(viewing), None, limits()));
+    worker.idle(1);
+    let png = format!("iVBORw0KGgoA{}", "AAAA".repeat(1_000_000));
+    let frames = run_send(
+        &mut worker,
+        "w1",
+        json!({"session": setup.sid, "content": [
+            {"type": "text", "text": "look"},
+            {"type": "image", "media_type": "image/png", "data": png}
+        ]}),
+    );
+    let usage = data_of(&frames, "usage")[0];
+    assert_eq!(usage["estimated"], true);
+    let input = usage["input_tokens"].as_u64().expect("input tokens");
+    assert!(input > 1600 && input < 20_000, "{input}");
+    assert!(fake.requests()[0].body.len() > 4_000_000);
+}
+
+#[test]
+fn a_compact_without_a_grant_waits_for_a_slot() {
+    let setup = setup(None);
+    let fake = FakeProvider::start([]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
+    worker.idle(1);
+    worker.request("w1", "session.compact", &json!({"session": setup.sid}));
+    worker.grant_slot();
+    let (res, before) = worker.until("the compact answer", is_res("w1"));
+    assert_eq!(res["ok"], true);
+    assert!(!has_type(&before, "turn.started"));
+    let (finished, frames) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed");
+    assert_eq!(finished["data"]["usage"], zero_usage());
+    let logs = data_of(&frames, "log");
+    assert_eq!(
+        logs,
+        [&json!({"level": "info", "message": "nothing to compact"})]
+    );
+    assert!(fake.requests().is_empty());
+    assert!(setup.records_of("compaction").is_empty());
 }

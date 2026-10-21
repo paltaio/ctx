@@ -781,6 +781,7 @@ fn a_keyless_binding_sends_only_the_fields_its_capabilities_enable() {
         system: "",
         messages: &[user("hi")],
         tools: &[],
+        tool_choice: crate::provider::ToolChoice::Auto,
         caps: &caps,
         fields: &fields.fields,
         cache_ttl: CacheTtl::FiveMinutes,

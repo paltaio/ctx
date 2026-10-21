@@ -5,7 +5,7 @@
 use serde_json::Value;
 
 use super::http::HttpRequest;
-use super::message::StepStop;
+use super::message::{StepStop, ToolChoice};
 use super::retry::cut;
 use crate::protocol::InlineProvider;
 
@@ -51,6 +51,14 @@ fn object(fields: &[(&str, Value)]) -> String {
         .map(|(name, value)| format!("{}:{value}", Value::from(*name)))
         .collect();
     format!("{{{}}}", fields.join(","))
+}
+
+/// The `tool_choice` of a request that offers tools.
+pub(super) fn tool_choice(choice: ToolChoice) -> Value {
+    match choice {
+        ToolChoice::Auto => "auto".into(),
+        ToolChoice::None => "none".into(),
+    }
 }
 
 /// The stop of an output the model refused with `text`.

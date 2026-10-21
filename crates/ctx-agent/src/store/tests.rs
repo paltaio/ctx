@@ -230,6 +230,8 @@ fn compaction(turn: u64, from: u64, to: u64) -> NewCompaction {
         tokens_after: 100,
         provider: "anthropic".into(),
         model: "claude-sonnet-5-5".into(),
+        turn_step: 0,
+        turn_usage: Usage::default(),
     }
 }
 
@@ -770,7 +772,8 @@ fn item_ids_and_q_survive_reload_and_rewrite() {
     assert_eq!(worker.summary().max_q(), 2);
     let id = worker
         .rewrite(compaction(1, 2, 2), Vec::new())
-        .expect("rewrite");
+        .expect("rewrite")
+        .id;
     assert_eq!(id, 3);
     assert_eq!(worker.summary().header().q, 2);
     assert_eq!(worker.queue_input(second.clone()).expect("q3").q, 3);
@@ -798,7 +801,7 @@ fn rewrite_writes_a_self_describing_segment() {
     let result = worker
         .append_item(tool_result(1, "call_a"))
         .expect("result 4");
-    assert_eq!(worker.append_clear(4, vec![4]).expect("clear"), 5);
+    assert_eq!(worker.append_clear(4, vec![4]).expect("clear").rewrite, 5);
     worker
         .append_meta(Meta {
             at: String::new(),
@@ -818,7 +821,10 @@ fn rewrite_writes_a_self_describing_segment() {
             items: vec![4],
         }),
     ];
-    let id = worker.rewrite(compaction(1, 2, 3), tail).expect("rewrite");
+    let id = worker
+        .rewrite(compaction(1, 2, 3), tail)
+        .expect("rewrite")
+        .id;
     assert_eq!(id, 5);
     drop(worker);
 
@@ -989,7 +995,8 @@ fn history_reads_every_segment_once_by_ascending_id() {
         .expect("item 5");
     let rewrite = worker
         .rewrite(compaction(1, 2, 4), vec![TailRecord::Item(tail)])
-        .expect("rewrite");
+        .expect("rewrite")
+        .id;
     assert_eq!(rewrite, 6);
     worker
         .append_item(user(2, "e", Vec::new()))
@@ -1351,6 +1358,87 @@ fn eviction_removes_archives_first_and_stops_at_the_cap() {
     assert!(eviction.trees.is_empty());
     assert!(!d.join("transcript.1.jsonl").exists());
     assert!(d.join("transcript.2.jsonl").exists());
+}
+
+/// A user item holding one image of `bytes` bytes, and its stored path.
+fn image_input(worker: &mut WorkerSession, bytes: usize) -> (Item, String) {
+    let item = worker
+        .append_input(
+            1,
+            Origin::Client,
+            vec![InputPart::Image {
+                media_type: "image/png".into(),
+                file: Attachment {
+                    n: 1,
+                    name: "image.png".into(),
+                    data: vec![0; bytes],
+                },
+            }],
+            None,
+        )
+        .expect("input");
+    let Item::User(user) = &item else {
+        unreachable!("an input is a user item");
+    };
+    let Some(StoredPart::Image { file, .. }) = user.content.first() else {
+        unreachable!("the input holds an image");
+    };
+    let file = file.clone();
+    (item, file)
+}
+
+/// A shell result whose output was spilled to `spill`, written with
+/// `bytes` bytes.
+fn spilled_result(worker: &mut WorkerSession, dir: &Path, spill: &str, bytes: usize) -> Item {
+    fs::create_dir_all(dir.join("spill")).expect("spill dir");
+    fs::write(dir.join(spill), vec![b'o'; bytes]).expect("spill file");
+    worker
+        .append_item(Item::ToolResult(ToolResultRecord {
+            spill: Some(spill.into()),
+            ..match tool_result(1, "c1") {
+                Item::ToolResult(r) => r,
+                _ => unreachable!("a tool result"),
+            }
+        }))
+        .expect("result")
+}
+
+#[test]
+fn evicting_an_archive_removes_the_files_only_it_referenced() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let d = dir(&sup, &sid);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    let (_, old_image) = image_input(&mut worker, 1000);
+    spilled_result(&mut worker, &d, "spill/t1-s1-c1.txt", 2000);
+    let (kept_input, kept_image) = image_input(&mut worker, 500);
+    let kept_result = spilled_result(&mut worker, &d, "spill/t1-s2-c1.txt", 300);
+    worker
+        .rewrite(
+            compaction(1, 2, 3),
+            vec![TailRecord::Item(kept_input), TailRecord::Item(kept_result)],
+        )
+        .expect("rotation");
+    drop(worker);
+    let archive = fs::metadata(d.join("transcript.1.jsonl"))
+        .expect("archive")
+        .len();
+    let entries = sup.scan().expect("scan").entries;
+    let cap = entries[0].size - 1;
+    let eviction = sup
+        .evict(&entries, cap, |_| Activity::default(), |_| {})
+        .expect("eviction");
+    assert_eq!(eviction.archives.len(), 1);
+    assert_eq!(eviction.archives[0].bytes, archive + 1000 + 2000);
+    assert_eq!(eviction.store_bytes, entries[0].size - archive - 3000);
+    assert!(!d.join(&old_image).exists());
+    assert!(!d.join("spill/t1-s1-c1.txt").exists());
+    assert!(d.join(&kept_image).exists());
+    assert!(d.join("spill/t1-s2-c1.txt").exists());
+    assert_eq!(
+        sup.state().session_size(&sid).expect("size"),
+        eviction.store_bytes
+    );
 }
 
 #[test]

@@ -17,9 +17,14 @@ pub(super) struct OpenTurn {
     /// in queue order: inputs its start took whose user items are not on
     /// disk.
     pub(super) taken: Vec<u64>,
-    /// The sum of its assistant items' usage.
+    /// Its usage before the crash: the sum of its assistant items' usage,
+    /// or, when a compaction of the turn rewrote the segment, the turn's
+    /// usage the compaction item recorded plus the usage of its assistant
+    /// items after it.
     pub(super) usage: Usage,
-    /// The highest `step` of its assistant items, 0 when it has none.
+    /// The number of its last step: the highest `step` of its assistant
+    /// items and the step a compaction of the turn recorded, 0 when it has
+    /// neither.
     pub(super) last_step: u64,
     /// The stop of its last assistant item.
     pub(super) stop: Option<Stop>,
@@ -56,10 +61,14 @@ pub(super) fn open_turn(records: &[Record], pending: &BTreeSet<u64>) -> Option<O
             _ => None,
         })
         .collect();
+    let rewrite = records.iter().rev().find_map(|r| match r {
+        Record::Compaction(c) if c.turn == turn => Some(c),
+        _ => None,
+    });
     let mut has_item = false;
     let mut inputs = Vec::new();
-    let mut usage = Usage::default();
-    let mut last_step = 0;
+    let mut usage = rewrite.map_or_else(Usage::default, |c| c.turn_usage);
+    let mut last_step = rewrite.map_or(0, |c| c.turn_step);
     let mut stop = None;
     let mut answered = false;
     for record in records {
@@ -79,7 +88,9 @@ pub(super) fn open_turn(records: &[Record], pending: &BTreeSet<u64>) -> Option<O
                         .parts
                         .iter()
                         .any(|p| matches!(p, NeutralPart::ToolCall { .. }));
-                    usage.add(&r.usage);
+                    if rewrite.is_none_or(|c| r.id > c.id) {
+                        usage.add(&r.usage);
+                    }
                     last_step = last_step.max(r.step);
                     stop = Some(r.stop);
                 }
@@ -209,6 +220,8 @@ mod tests {
             tokens_after: 5,
             provider: "fake".into(),
             model: "m".into(),
+            turn_step: 0,
+            turn_usage: Usage::default(),
         })
     }
 
@@ -339,6 +352,43 @@ mod tests {
         let open = open_turn(&records, &pending(&[1])).expect("continues");
         assert_eq!(open.taken, [1]);
         assert!(!open.answered);
+    }
+
+    #[test]
+    fn a_compaction_of_the_turn_seeds_the_step_and_the_usage() {
+        let Record::Compaction(mut rewrite) = compaction(6, 1) else {
+            unreachable!("a compaction record");
+        };
+        rewrite.turn_step = 3;
+        rewrite.turn_usage = Usage {
+            input_tokens: 100,
+            output_tokens: 50,
+            ..Usage::default()
+        };
+        let records = [
+            user(1, 0, vec![]),
+            running(1),
+            Record::Compaction(rewrite),
+            assistant(5, 1, 3, 7),
+            assistant(7, 1, 4, 9),
+        ];
+        let open = open_turn(&records, &pending(&[])).expect("continues");
+        assert_eq!(open.last_step, 4);
+        assert_eq!(open.usage.input_tokens, 110);
+        assert_eq!(open.usage.output_tokens, 59);
+
+        let Record::Compaction(mut tail_only) = compaction(6, 1) else {
+            unreachable!("a compaction record");
+        };
+        tail_only.turn_step = 3;
+        let records = [
+            user(1, 0, vec![]),
+            Record::Compaction(tail_only),
+            running(1),
+        ];
+        let open = open_turn(&records, &pending(&[])).expect("continues");
+        assert_eq!(open.last_step, 3);
+        assert_eq!(open.usage, Usage::default());
     }
 
     #[test]

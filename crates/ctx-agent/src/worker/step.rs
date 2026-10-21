@@ -9,20 +9,22 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::calls::{Calls, PendingCall};
+use super::compact::After;
 use super::link::Msg;
 use super::turn::End;
 use super::{Flow, Worker};
 use crate::history::{self, Attachments};
 use crate::prompt;
 use crate::protocol::{
-    AgentReasoning, AgentText, ContextUsageReport, Dialect, Effort, Event, Inflight,
-    InlineProvider, ItemAdded, Log, LogLevel, Origin, ProviderRetrying, RateLimitAction,
-    RateLimited, Reason, RetryReason, Thinking, Usage, UsageReport,
+    AgentReasoning, AgentText, CompactionTrigger, ContextUsage, ContextUsageReport, Dialect,
+    Effort, Event, Inflight, InlineProvider, ItemAdded, Log, LogLevel, Origin, ProviderRetrying,
+    RateLimitAction, RateLimited, Reason, RetryReason, Thinking, Usage, UsageReport,
 };
-use crate::provider::http::{self, Attempt, AttemptEvent};
+use crate::provider::http::{self, Attempt, AttemptEvent, HttpRequest};
 use crate::provider::{
-    CapabilitySet, Emit, Estimate, Failure, FailureKind, RequestInput, Response, StepId,
-    StepOutput, StepStop, anthropic, chat, random_draw, request_fields, responses, retry_delay,
+    CapabilitySet, Emit, Estimate, Failure, FailureKind, Projection, RequestFields, RequestInput,
+    Response, StepId, StepOutput, StepStop, ToolChoice, anthropic, chat, random_draw,
+    request_fields, request_overhead, responses, retry_delay,
 };
 use crate::store::{
     AssistantRecord, CredId, Item, NeutralPart, StoreError, StoredPart, UserRecord,
@@ -48,23 +50,64 @@ pub(super) struct Resolved {
     pub(super) effort: Option<Effort>,
 }
 
+/// What a binding's requests are rendered and counted for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BindingKey {
+    name: String,
+    cred: Option<CredId>,
+    dialect: Dialect,
+    base_url: String,
+    model: String,
+    effort: Option<Effort>,
+}
+
+impl Resolved {
+    pub(super) fn key(&self) -> BindingKey {
+        BindingKey {
+            name: self.name.clone(),
+            cred: self.cred,
+            dialect: self.provider.dialect,
+            base_url: self.provider.base_url.clone(),
+            model: self.model.clone(),
+            effort: self.effort,
+        }
+    }
+}
+
+/// The request of `input` in its dialect.
+pub(super) fn encode(input: &RequestInput<'_>) -> HttpRequest {
+    match input.provider.dialect {
+        Dialect::Anthropic => anthropic::request(input),
+        Dialect::Responses => responses::request(input),
+        Dialect::Chat => chat::request(input),
+    }
+}
+
 /// One assistant response of a turn and every attempt to get it.
 #[derive(Debug)]
 pub(super) struct Step {
     number: u64,
+    pub(super) attempts: Attempts,
+    /// An overflow of this step was answered with a summarize.
+    overflowed: bool,
+    /// The tool calls of the stored item, once it is stored.
+    pub(super) calls: Option<Box<Calls>>,
+}
+
+/// The attempts of one request: a step's, or a summary request's.
+#[derive(Debug)]
+pub(super) struct Attempts {
     /// When the first attempt started.
     started: Instant,
     /// The number of the last attempt sent.
-    attempt: u32,
+    pub(super) attempt: u32,
     /// Attempts sent that count toward `retry.max_attempts`.
     counted: u32,
     /// Retries made after retryable failures.
     retries: u32,
-    /// Thinking modes the step was sent again with.
+    /// Thinking modes the request was sent again with.
     thinking_tried: Vec<Thinking>,
     phase: Phase,
-    /// The tool calls of the stored item, once it is stored.
-    pub(super) calls: Option<Box<Calls>>,
 }
 
 #[derive(Debug)]
@@ -86,20 +129,19 @@ struct Live {
     last_byte: Instant,
     /// A text or reasoning frame went out for this attempt.
     emitted: bool,
-    request_bytes: u64,
+    /// The estimate of the request's input tokens.
+    input_tokens: u64,
 }
 
-impl Step {
-    fn new(number: u64) -> Self {
+impl Attempts {
+    pub(super) fn new() -> Self {
         Self {
-            number,
             started: Instant::now(),
             attempt: 0,
             counted: 0,
             retries: 0,
             thinking_tried: Vec::new(),
             phase: Phase::Settling,
-            calls: None,
         }
     }
 
@@ -119,6 +161,17 @@ impl Step {
     }
 }
 
+impl Step {
+    fn new(number: u64) -> Self {
+        Self {
+            number,
+            attempts: Attempts::new(),
+            overflowed: false,
+            calls: None,
+        }
+    }
+}
+
 /// The last `INFLIGHT_BYTES` of `text`, cut forward to a character
 /// boundary, and the number of bytes left out.
 fn tail(text: String) -> (String, u64) {
@@ -132,18 +185,21 @@ fn tail(text: String) -> (String, u64) {
     (text[start..].to_owned(), start as u64)
 }
 
-/// Usage estimated from the request and output sizes, for a stream that
-/// reported none.
-fn estimated_usage(request_bytes: u64, output: &StepOutput) -> Usage {
-    let mut input = Estimate::default();
-    input.bytes(request_bytes);
+/// The usage of a response, estimated when its stream reported none: the
+/// request's estimate as input, the output's native JSON as output.
+/// Returns whether it was estimated.
+pub(super) fn response_usage(input_tokens: u64, output: &StepOutput) -> (Usage, bool) {
+    if let Some(usage) = output.usage {
+        return (usage, false);
+    }
     let mut out = Estimate::default();
     out.json(&output.native.json);
-    Usage {
-        input_tokens: input.tokens(),
+    let usage = Usage {
+        input_tokens,
         output_tokens: out.tokens(),
         ..Usage::default()
-    }
+    };
+    (usage, true)
 }
 
 enum Due {
@@ -166,12 +222,16 @@ impl Worker {
                 return self.store_failed(&e, None);
             }
         }
-        let done = match self.turn.as_ref().map(|turn| turn.step.as_ref()) {
-            Some(None) => self.start_step(),
-            Some(Some(step)) if step.calls.as_ref().is_some_and(|c| c.ready()) => {
-                self.run_next_call()
-            }
-            _ => Ok(()),
+        let done = match self.turn.as_ref() {
+            Some(turn) if turn.compaction.is_some() => Ok(()),
+            Some(turn) => match &turn.step {
+                None => self.start_step(),
+                Some(step) if step.calls.as_ref().is_some_and(|c| c.ready()) => {
+                    self.run_next_call()
+                }
+                Some(_) => Ok(()),
+            },
+            None => Ok(()),
         };
         match done {
             Ok(()) => Flow::Continue,
@@ -184,6 +244,10 @@ impl Worker {
     /// needs, or now when a step or a tool call can start.
     pub(super) fn next_deadline(&self) -> Option<Instant> {
         let turn = self.turn.as_ref()?;
+        if let Some(compaction) = &turn.compaction {
+            let at = compaction.attempts.deadline();
+            return Some(at.map_or(turn.deadline, |at| at.min(turn.deadline)));
+        }
         let Some(step) = turn.step.as_ref() else {
             return Some(self.now_unless_cancelled(turn.deadline));
         };
@@ -193,7 +257,7 @@ impl Worker {
                 None => self.now_unless_cancelled(turn.deadline),
             });
         }
-        let at = step.deadline();
+        let at = step.attempts.deadline();
         Some(at.map_or(turn.deadline, |at| at.min(turn.deadline)))
     }
 
@@ -216,10 +280,14 @@ impl Worker {
         let Some(turn) = &self.turn else {
             return Flow::Continue;
         };
+        let attempts = match &turn.compaction {
+            Some(compaction) => Some(&compaction.attempts),
+            None => turn.step.as_ref().map(|step| &step.attempts),
+        };
         let due = if now >= turn.deadline {
             Some(Due::Timeout)
         } else {
-            match turn.step.as_ref().map(|step| &step.phase) {
+            match attempts.map(|attempts| &attempts.phase) {
                 Some(Phase::Live(live)) if now >= live.last_byte + IDLE => Some(Due::Idle {
                     emitted: live.emitted,
                 }),
@@ -261,7 +329,7 @@ impl Worker {
     /// The step in progress, as an attach snapshot shows it.
     pub(super) fn inflight(&self) -> Option<Inflight> {
         let step = self.turn.as_ref()?.step.as_ref()?;
-        let (text, reasoning) = match &step.phase {
+        let (text, reasoning) = match &step.attempts.phase {
             Phase::Live(live) => (live.response.text(), live.response.reasoning()),
             Phase::Waiting { .. } | Phase::Settling => (String::new(), String::new()),
         };
@@ -282,22 +350,23 @@ impl Worker {
     }
 
     fn live_mut(&mut self, id: u64) -> Option<&mut Live> {
-        match &mut self.turn.as_mut()?.step.as_mut()?.phase {
+        match &mut self.attempts_mut()?.phase {
             Phase::Live(live) if live.id == id => Some(live),
             _ => None,
         }
     }
 
-    /// Takes the running attempt off the step and shuts its socket down.
+    /// Takes the running attempt off its request and shuts its socket
+    /// down.
     fn take_live(&mut self) -> Option<Box<Live>> {
-        let step = self.turn.as_mut()?.step.as_mut()?;
-        match std::mem::replace(&mut step.phase, Phase::Settling) {
+        let attempts = self.attempts_mut()?;
+        match std::mem::replace(&mut attempts.phase, Phase::Settling) {
             Phase::Live(live) => {
                 live.attempt.abandon();
                 Some(live)
             }
             other => {
-                step.phase = other;
+                attempts.phase = other;
                 None
             }
         }
@@ -307,7 +376,22 @@ impl Worker {
         self.turn.as_mut()?.step.as_mut()
     }
 
-    fn binding(&self) -> Option<&Resolved> {
+    /// The attempts of the request in progress: the summary request while
+    /// the turn compacts, else the step's.
+    fn attempts_mut(&mut self) -> Option<&mut Attempts> {
+        let turn = self.turn.as_mut()?;
+        match &mut turn.compaction {
+            Some(compaction) => Some(&mut compaction.attempts),
+            None => turn.step.as_mut().map(|step| &mut step.attempts),
+        }
+    }
+
+    /// Whether the request in progress is a summary request.
+    pub(super) fn compacting(&self) -> bool {
+        self.turn.as_ref().is_some_and(|t| t.compaction.is_some())
+    }
+
+    pub(super) fn binding(&self) -> Option<&Resolved> {
         self.turn.as_ref()?.binding.as_ref()
     }
 
@@ -322,7 +406,7 @@ impl Worker {
 
     /// The capability set of the turn's model, with the thinking mode a
     /// provider asked for applied.
-    fn caps(&self, binding: &Resolved) -> CapabilitySet {
+    pub(super) fn caps(&self, binding: &Resolved) -> CapabilitySet {
         let mut caps = CapabilitySet::resolve((&binding.provider).into(), &binding.model);
         if let Some(mode) = self.thinking.get(&binding.model) {
             caps.thinking = *mode;
@@ -337,40 +421,69 @@ impl Worker {
         Ok(())
     }
 
-    /// Starts the turn's next step, unless its number is above the cap.
+    /// Starts the turn's next step, unless its number is above the cap,
+    /// after the compaction pass, which may summarize first.
     fn start_step(&mut self) -> Result<(), StoreError> {
         let cap = self.limits.max_steps_per_turn;
+        let Some(turn) = &self.turn else {
+            return Ok(());
+        };
+        if turn.next_step > u64::from(cap) {
+            let message = format!("the turn reached max_steps_per_turn ({cap} steps)");
+            return self.end_with(&End::failed(Reason::StepLimit, message));
+        }
+        if self.before_step()? {
+            self.begin_step()?;
+        }
+        Ok(())
+    }
+
+    /// Starts the step numbered `next_step`.
+    pub(super) fn begin_step(&mut self) -> Result<(), StoreError> {
         let Some(turn) = &mut self.turn else {
             return Ok(());
         };
         let number = turn.next_step;
-        if number > u64::from(cap) {
-            let message = format!("the turn reached max_steps_per_turn ({cap} steps)");
-            return self.end_with(&End::failed(Reason::StepLimit, message));
-        }
         turn.next_step += 1;
         turn.step = Some(Step::new(number));
         self.send_attempt(true)
     }
 
-    /// Sends the step's request on a new attempt thread. `counted`: the
+    /// The fields the binding's requests carry; `None` after ending the turn
+    /// when they cannot be built.
+    pub(super) fn fields(
+        &mut self,
+        binding: &Resolved,
+        caps: &CapabilitySet,
+    ) -> Result<Option<RequestFields>, StoreError> {
+        match request_fields(
+            binding.provider.dialect,
+            &binding.model,
+            caps,
+            binding.effort,
+            self.config.show_reasoning,
+        ) {
+            Ok(fields) => Ok(Some(fields)),
+            Err(e) => {
+                self.end_with(&End::failed(Reason::ProviderUnavailable, e.to_string()))?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Sends the request in progress on a new attempt thread: the summary
+    /// request while the turn compacts, else the step's. `counted`: the
     /// attempt counts toward `retry.max_attempts`.
-    fn send_attempt(&mut self, counted: bool) -> Result<(), StoreError> {
+    pub(super) fn send_attempt(&mut self, counted: bool) -> Result<(), StoreError> {
+        if self.compacting() {
+            return self.send_summary(counted);
+        }
         let (Some(binding), Some(step_id)) = (self.binding().cloned(), self.step_id()) else {
             return Ok(());
         };
         let caps = self.caps(&binding);
-        let fields = match request_fields(
-            binding.provider.dialect,
-            &binding.model,
-            &caps,
-            binding.effort,
-            self.config.show_reasoning,
-        ) {
-            Ok(fields) => fields,
-            Err(e) => {
-                return self.end_with(&End::failed(Reason::ProviderUnavailable, e.to_string()));
-            }
+        let Some(fields) = self.fields(&binding, &caps)? else {
+            return Ok(());
         };
         if fields.effort_ignored && !self.effort_warned.contains(&binding.model) {
             self.effort_warned.insert(binding.model.clone());
@@ -383,7 +496,7 @@ impl Worker {
                 message,
             }));
         }
-        let system = prompt::system(&self.session.summary().header().system);
+        let system = self.system();
         let input = RequestInput {
             provider: &binding.provider,
             name: &binding.name,
@@ -393,18 +506,45 @@ impl Worker {
             system: &system,
             messages: self.conversation.messages(),
             tools: &self.tools,
+            tool_choice: ToolChoice::Auto,
             caps: &caps,
             fields: &fields.fields,
             cache_ttl: self.config.cache_ttl,
             dir: self.session.dir(),
         };
-        let dialect = binding.provider.dialect;
-        let request = match dialect {
-            Dialect::Anthropic => anthropic::request(&input),
-            Dialect::Responses => responses::request(&input),
-            Dialect::Chat => chat::request(&input),
-        };
-        let request_bytes = request.body.len() as u64;
+        let request = encode(&input);
+        let input_tokens = self.request_estimate(binding.provider.dialect).tokens();
+        self.launch(
+            request,
+            binding.provider.dialect,
+            step_id,
+            input_tokens,
+            counted,
+        )
+    }
+
+    pub(super) fn system(&self) -> String {
+        prompt::system(&self.session.summary().header().system)
+    }
+
+    /// The estimate of the next step's whole request on `dialect`.
+    pub(super) fn request_estimate(&self, dialect: Dialect) -> Estimate {
+        let mut estimate = request_overhead(dialect, &self.system(), &self.tools);
+        estimate.add(self.conversation.total());
+        estimate
+    }
+
+    /// Starts an attempt thread for `request` and makes it the running
+    /// attempt of the request in progress. `input_tokens`: the request's
+    /// estimate, the input of a response that reports no usage.
+    pub(super) fn launch(
+        &mut self,
+        request: HttpRequest,
+        dialect: Dialect,
+        step_id: StepId,
+        input_tokens: u64,
+        counted: bool,
+    ) -> Result<(), StoreError> {
         self.attempts += 1;
         let id = self.attempts;
         let tx = self.tx.clone();
@@ -418,18 +558,18 @@ impl Worker {
                 return self.end_with(&End::failed(Reason::Internal, message));
             }
         };
-        if let Some(step) = self.step_mut() {
-            step.attempt += 1;
+        if let Some(attempts) = self.attempts_mut() {
+            attempts.attempt += 1;
             if counted {
-                step.counted += 1;
+                attempts.counted += 1;
             }
-            step.phase = Phase::Live(Box::new(Live {
+            attempts.phase = Phase::Live(Box::new(Live {
                 id,
                 attempt,
                 response: Response::new(dialect, step_id),
                 last_byte: Instant::now(),
                 emitted: false,
-                request_bytes,
+                input_tokens,
             }));
         } else {
             attempt.abandon();
@@ -437,7 +577,10 @@ impl Worker {
         Ok(())
     }
 
+    /// An event of attempt `id`. A summary request's text and reasoning
+    /// reach no client.
     fn provider_event(&mut self, id: u64, event: AttemptEvent) -> Result<(), StoreError> {
+        let compacting = self.compacting();
         let Some(live) = self.live_mut(id) else {
             return Ok(());
         };
@@ -446,6 +589,19 @@ impl Worker {
         }
         let mut out = Vec::new();
         let outcome = live.response.on_event(event, &mut out);
+        if compacting {
+            return match outcome {
+                None => Ok(()),
+                Some(Ok(output)) => {
+                    let input_tokens = self.take_live().map_or(0, |live| live.input_tokens);
+                    self.summary_done(output, input_tokens)
+                }
+                Some(Err(failure)) => {
+                    self.take_live();
+                    self.summary_failed(&failure)
+                }
+            };
+        }
         live.emitted |= !out.is_empty();
         let emitted = live.emitted;
         for emit in out {
@@ -488,7 +644,13 @@ impl Worker {
         self.emit(&event);
     }
 
-    fn emit_retrying(&mut self, attempt: u32, delay: Duration, reason: RetryReason, discard: bool) {
+    pub(super) fn emit_retrying(
+        &mut self,
+        attempt: u32,
+        delay: Duration,
+        reason: RetryReason,
+        discard: bool,
+    ) {
         self.emit(&Event::ProviderRetrying(ProviderRetrying {
             agent_id: self.sid.clone(),
             attempt,
@@ -498,7 +660,7 @@ impl Worker {
         }));
     }
 
-    fn emit_rate_limited(&mut self, action: RateLimitAction, failure: &Failure) {
+    pub(super) fn emit_rate_limited(&mut self, action: RateLimitAction, failure: &Failure) {
         let profile = self.binding().map(|b| b.name.clone()).unwrap_or_default();
         self.emit(&Event::RateLimited(RateLimited {
             agent_id: self.sid.clone(),
@@ -512,6 +674,9 @@ impl Worker {
     /// An attempt failed. `discard`: it had sent text or reasoning, which
     /// clients drop.
     fn step_failed(&mut self, failure: &Failure, discard: bool) -> Result<(), StoreError> {
+        if self.compacting() {
+            return self.summary_failed(failure);
+        }
         let failed = |kind| End::Failed {
             kind,
             message: failure.message.clone(),
@@ -520,22 +685,13 @@ impl Worker {
         match failure.kind.clone() {
             FailureKind::Retryable(reason) => self.retry(failure, reason, discard),
             FailureKind::Thinking(mode) => {
-                let Some(model) = self.binding().map(|b| b.model.clone()) else {
-                    return Ok(());
-                };
-                let Some(step) = self.step_mut() else {
-                    return Ok(());
-                };
-                if step.thinking_tried.contains(&mode) {
-                    return self.end_with(&failed(Reason::Provider));
+                if self.thinking_retry(mode, discard)? {
+                    Ok(())
+                } else {
+                    self.end_with(&failed(Reason::Provider))
                 }
-                step.thinking_tried.push(mode);
-                let attempt = step.attempt + 1;
-                self.thinking.insert(model, mode);
-                self.emit_retrying(attempt, Duration::ZERO, RetryReason::ThinkingMode, discard);
-                self.send_attempt(false)
             }
-            FailureKind::Overflow => self.end_with(&failed(Reason::ContextOverflow)),
+            FailureKind::Overflow => self.step_overflow(failure, discard),
             FailureKind::Billing => {
                 self.emit_rate_limited(RateLimitAction::Failing, failure);
                 self.end_with(&failed(Reason::RateLimited))
@@ -546,9 +702,70 @@ impl Worker {
         }
     }
 
-    /// Waits and sends the step again, or ends the turn when the attempts,
-    /// the time for the step or the provider's `retry-after` run out.
-    fn retry(
+    /// Sends the request in progress again once with the thinking `mode` a
+    /// provider asked for. Returns false, sending nothing, when it was sent
+    /// with that mode already.
+    pub(super) fn thinking_retry(
+        &mut self,
+        mode: Thinking,
+        discard: bool,
+    ) -> Result<bool, StoreError> {
+        let Some(model) = self.binding().map(|b| b.model.clone()) else {
+            return Ok(true);
+        };
+        let Some(attempts) = self.attempts_mut() else {
+            return Ok(true);
+        };
+        if attempts.thinking_tried.contains(&mode) {
+            return Ok(false);
+        }
+        attempts.thinking_tried.push(mode);
+        let attempt = attempts.attempt + 1;
+        self.thinking.insert(model, mode);
+        self.emit_retrying(attempt, Duration::ZERO, RetryReason::ThinkingMode, discard);
+        self.send_attempt(false)?;
+        Ok(true)
+    }
+
+    /// The step's request does not fit the context. With compaction on, the
+    /// first overflow of a step summarizes and sends the step again; with
+    /// compaction off, or at the second, the turn ends.
+    fn step_overflow(&mut self, failure: &Failure, discard: bool) -> Result<(), StoreError> {
+        let compaction = self.session.summary().compaction();
+        let Some(step) = self.step_mut() else {
+            return Ok(());
+        };
+        if !compaction || step.overflowed {
+            return self.end_with(&End::Failed {
+                kind: Reason::ContextOverflow,
+                message: failure.message.clone(),
+                http_status: failure.status,
+            });
+        }
+        step.overflowed = true;
+        let attempt = step.attempts.attempt + 1;
+        self.emit_retrying(
+            attempt,
+            Duration::ZERO,
+            RetryReason::ContextOverflow,
+            discard,
+        );
+        let Some(dialect) = self.binding().map(|b| b.provider.dialect) else {
+            return Ok(());
+        };
+        let tokens_before = self.request_estimate(dialect).tokens();
+        self.summarize(
+            CompactionTrigger::Overflow,
+            None,
+            tokens_before,
+            After::Resend,
+        )
+    }
+
+    /// Waits and sends the request in progress again, or gives up when the
+    /// attempts, the time for the request or the provider's `retry-after`
+    /// run out.
+    pub(super) fn retry(
         &mut self,
         failure: &Failure,
         reason: RetryReason,
@@ -556,20 +773,21 @@ impl Worker {
     ) -> Result<(), StoreError> {
         let retry = self.config.retry.clone();
         let now = Instant::now();
-        let Some(step) = self.step_mut() else {
+        let Some(attempts) = self.attempts_mut() else {
             return Ok(());
         };
         let after = failure.retry_after.map(|r| r.delay);
-        let delay = retry_delay(step.retries, after, random_draw);
+        let delay = retry_delay(attempts.retries, after, random_draw);
         let too_long = after.is_some_and(|a| a > Duration::from_secs(retry.max_wait_s.into()));
-        let past_total = now + delay > step.started + Duration::from_secs(retry.max_total_s.into());
-        if step.counted >= retry.max_attempts || too_long || past_total {
-            let attempts = step.attempt;
-            return self.give_up(failure, attempts);
+        let past_total =
+            now + delay > attempts.started + Duration::from_secs(retry.max_total_s.into());
+        if attempts.counted >= retry.max_attempts || too_long || past_total {
+            let sent = attempts.attempt;
+            return self.give_up(failure, sent);
         }
-        step.retries += 1;
-        step.phase = Phase::Waiting { until: now + delay };
-        let attempt = step.attempt + 1;
+        attempts.retries += 1;
+        attempts.phase = Phase::Waiting { until: now + delay };
+        let attempt = attempts.attempt + 1;
         self.emit_retrying(attempt, delay, reason, discard);
         if failure.is_rate_limit() {
             self.emit_rate_limited(RateLimitAction::Waiting, failure);
@@ -577,11 +795,18 @@ impl Worker {
         Ok(())
     }
 
+    /// No retry is made after `failure`, the last of `attempts`: the turn
+    /// fails, `compaction_failed` for a summary request.
     fn give_up(&mut self, failure: &Failure, attempts: u32) -> Result<(), StoreError> {
         let noun = if attempts == 1 { "attempt" } else { "attempts" };
         let message = format!("after {attempts} {noun}: {}", failure.message);
-        let kind = if failure.is_rate_limit() {
+        let rate_limited = failure.is_rate_limit();
+        if rate_limited {
             self.emit_rate_limited(RateLimitAction::Failing, failure);
+        }
+        let kind = if self.compacting() {
+            Reason::CompactionFailed
+        } else if rate_limited {
             Reason::RateLimited
         } else {
             Reason::Provider
@@ -594,8 +819,13 @@ impl Worker {
     }
 
     /// The step's stream completed: its output is stored, and the turn ends
-    /// or goes on to the next step.
+    /// or goes on to the next step. Output that ends at the length limit
+    /// with nothing in it is an overflow.
     fn step_done(&mut self, output: StepOutput) -> Result<(), StoreError> {
+        if output.is_length_overflow() {
+            let discard = self.take_live().is_some_and(|live| live.emitted);
+            return self.step_failed(&Failure::length_overflow(), discard);
+        }
         let Some(live) = self.take_live() else {
             return Ok(());
         };
@@ -607,10 +837,7 @@ impl Worker {
         ) else {
             return Ok(());
         };
-        let (usage, estimated) = match output.usage {
-            Some(usage) => (usage, false),
-            None => (estimated_usage(live.request_bytes, &output), true),
-        };
+        let (usage, estimated) = response_usage(live.input_tokens, &output);
         let failed = match &output.stop {
             StepStop::Refusal { message } => Some((Reason::Refusal, message)),
             StepStop::Error { message } => Some((Reason::Provider, message)),
@@ -694,13 +921,20 @@ impl Worker {
         Ok(())
     }
 
-    /// Appends an item, adds it to the conversation and reports the new
-    /// state.
+    /// Appends an item, adds it to the conversation and the projection,
+    /// and reports the new state.
     pub(super) fn append(&mut self, item: Item) -> Result<Item, StoreError> {
         let item = self.session.append_item(item)?;
-        self.conversation.add(item.clone());
+        self.remember(item.clone());
         self.send_state();
         Ok(item)
+    }
+
+    /// Adds an appended item to the conversation and its estimate to the
+    /// projection.
+    pub(super) fn remember(&mut self, item: Item) {
+        let estimate = self.conversation.add(item);
+        self.accounting.append(estimate);
     }
 
     pub(super) fn emit_item(&mut self, item: Item) {
@@ -728,18 +962,30 @@ impl Worker {
             estimated,
         }));
         self.accounting.step(&usage, estimated);
+        self.counted = Some(binding.key());
+        let context = self.context_usage(binding, self.projected(binding));
+        self.report_context(context);
+    }
+
+    /// The projected size of the next request on `binding`.
+    pub(super) fn projected(&self, binding: &Resolved) -> Projection {
+        self.accounting
+            .projected(|| self.request_estimate(binding.provider.dialect))
+    }
+
+    /// The context usage of `projection` on `binding`.
+    pub(super) fn context_usage(&self, binding: &Resolved, projection: Projection) -> ContextUsage {
         let caps = self.caps(binding);
         let percent = self
             .session
             .summary()
             .compaction()
             .then_some(self.config.compaction.percent);
-        let context = self.accounting.projected(Estimate::default).context_usage(
-            binding.provider.dialect,
-            &caps,
-            binding.effort,
-            percent,
-        );
+        projection.context_usage(binding.provider.dialect, &caps, binding.effort, percent)
+    }
+
+    /// Keeps `context` for the reports and sends it to clients.
+    pub(super) fn report_context(&mut self, context: ContextUsage) {
         self.context = Some(context);
         self.emit(&Event::ContextUsage(ContextUsageReport {
             agent_id: self.sid.clone(),

@@ -110,6 +110,7 @@ fn the_newest_twenty_images_stay_native_and_older_ones_become_notes() {
         system: "",
         messages: &messages,
         tools: &[],
+        tool_choice: crate::provider::ToolChoice::Auto,
         caps: &caps,
         fields: &fields.fields,
         cache_ttl: crate::config::CacheTtl::FiveMinutes,

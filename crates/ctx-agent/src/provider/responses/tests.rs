@@ -951,6 +951,7 @@ fn a_keyless_binding_without_tools_or_effort_sends_only_what_its_rules_send() {
         system: "",
         messages: &[user("hi")],
         tools: &[],
+        tool_choice: crate::provider::ToolChoice::Auto,
         caps: &caps,
         fields: &fields.fields,
         cache_ttl: CacheTtl::FiveMinutes,

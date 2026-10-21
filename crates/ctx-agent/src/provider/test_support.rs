@@ -194,6 +194,7 @@ pub(crate) fn build(
         system,
         messages,
         tools: &tools(),
+        tool_choice: crate::provider::ToolChoice::Auto,
         caps: &caps,
         fields: &fields.fields,
         cache_ttl: CacheTtl::FiveMinutes,

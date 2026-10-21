@@ -16,7 +16,7 @@ use serde_json::Value;
 use super::conn::{publish, publish_event};
 use super::hub::{Hub, Timer, Waiting};
 use super::recovery::crash_detail;
-use super::rows::Owed;
+use super::rows::{HeldCompact, Owed};
 use super::{ConnId, Msg, WorkerId, cap, gone, internal_error, not_available, store_error};
 use crate::config::KeySource;
 use crate::internal::{
@@ -678,6 +678,28 @@ impl Hub {
                 if let Some((conn, res)) = answer {
                     self.conns.respond(conn, res);
                 }
+                let held = self
+                    .sessions
+                    .rows
+                    .get_mut(sid)
+                    .and_then(|row| row.held_compact.take());
+                if let Some(HeldCompact { conn, id, compact }) = held {
+                    if res.ok {
+                        self.forward_input(
+                            (conn, id),
+                            wid,
+                            "session.compact",
+                            compact,
+                            None,
+                            Request::SessionCompact,
+                        );
+                    } else {
+                        let error = res
+                            .error
+                            .unwrap_or_else(|| internal_error("the worker refused its start"));
+                        self.fail(conn, id, error);
+                    }
+                }
             }
             ForwardKind::Shutdown | ForwardKind::ShutdownInterrupt => {}
             ForwardKind::End => {
@@ -1049,6 +1071,14 @@ impl Hub {
         let exited = || internal_error("the session's worker exited before answering");
         if let Some((conn, id, _)) = worker.init_reply.take() {
             self.fail(conn, id, exited());
+        }
+        let held = self
+            .sessions
+            .rows
+            .get_mut(&worker.sid)
+            .and_then(|row| row.held_compact.take());
+        if let Some(held) = held {
+            self.fail(held.conn, held.id, exited());
         }
         for forward in std::mem::take(&mut worker.forwards).into_values() {
             let Some((conn, id)) = forward.client else {

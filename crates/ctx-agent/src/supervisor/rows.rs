@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use super::conn::Conns;
 use super::{ConnId, WorkerId, count};
 use crate::internal::State;
-use crate::protocol::{ContextUsage, Origin, Reason, Request, SessionRow, SessionState, Snapshot};
+use crate::protocol::{
+    ContextUsage, Origin, Reason, Request, SessionCompact, SessionRow, SessionState, Snapshot,
+};
 use crate::store::{IndexEntry, Summary, SupervisorState};
 
 /// A request that waits for the session's worker to exit.
@@ -20,6 +22,15 @@ pub(super) struct Parked {
     /// For an attach: whether it subscribes the connection. A detach
     /// that arrives while it waits clears it.
     pub(super) subscribe: bool,
+}
+
+/// A `session.compact` for a session without a worker, waiting for the
+/// worker it started to take its session.
+#[derive(Debug)]
+pub(super) struct HeldCompact {
+    pub(super) conn: ConnId,
+    pub(super) id: String,
+    pub(super) compact: SessionCompact,
 }
 
 /// A restart after the worker's crash. `engine.resumed` follows once the
@@ -94,6 +105,7 @@ pub(super) struct Row {
     /// Waits in the run queue.
     pub(super) scheduled: bool,
     pub(super) parked: VecDeque<Parked>,
+    pub(super) held_compact: Option<HeldCompact>,
     /// The `session.end` that is ending this session.
     pub(super) ending: Option<u64>,
     /// The worker refused an end: the supervisor records `killed` when it
@@ -119,6 +131,7 @@ impl Row {
             worker: None,
             scheduled: false,
             parked: VecDeque::new(),
+            held_compact: None,
             ending: None,
             end_on_exit: false,
             resume: false,

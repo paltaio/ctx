@@ -8,6 +8,7 @@
 //! reports the count in every `internal.state`.
 
 mod calls;
+mod compact;
 mod conversation;
 mod link;
 mod report;
@@ -36,9 +37,9 @@ use crate::internal::{
 use crate::log;
 use crate::protocol::{
     self, AgentModel, ContextUsage, Effort, ErrorCode, ErrorReason, Event, EventFrame, Frame,
-    Origin, ProviderSpec, Reason, ReqFrame, ResFrame, SessionSend, SessionSendOk, SessionState,
-    SessionStateChanged, SessionTarget, SessionUpdate, Stop, Thinking, TurnCause, TurnFinished,
-    TurnInterrupted, TurnStarted, Usage, WireError,
+    Origin, ProviderSpec, Reason, ReqFrame, ResFrame, SessionCompact, SessionSend, SessionSendOk,
+    SessionState, SessionStateChanged, SessionTarget, SessionUpdate, Stop, Thinking, TurnCause,
+    TurnFinished, TurnInterrupted, TurnStarted, Usage, WireError,
 };
 use crate::provider::ToolDef;
 use crate::provider::http::AttemptEvent;
@@ -49,10 +50,11 @@ use crate::store::{
 };
 use crate::tools::group::Groups;
 use crate::tools::{self, Backlog, Ledger, Spill, Window};
+use compact::Summarize;
 use conversation::Conversation;
 use link::{Msg, Output};
 use resume::OpenTurn;
-use step::{Resolved, Step};
+use step::{BindingKey, Resolved, Step};
 use turn::{Binding, End};
 
 /// Stack size of the stdin thread, which starts before `internal.init`
@@ -111,7 +113,7 @@ pub fn run(state_dir: PathBuf, sid: String) -> ExitCode {
         None
     };
     let resume_error = init.resume_provider_error.take();
-    let conversation = Conversation::from_records(&loaded.records);
+    let conversation = Conversation::from_records(session.dir(), &loaded.records);
     let mut worker = Worker::new(
         sid,
         session,
@@ -190,6 +192,8 @@ struct Turn {
     /// The provider the turn runs with, once resolved.
     binding: Option<Resolved>,
     step: Option<Step>,
+    /// A summarize in progress; no step starts meanwhile.
+    compaction: Option<Box<Summarize>>,
     /// The keys of the turn's last tool calls.
     loops: Window,
 }
@@ -205,9 +209,28 @@ impl Turn {
             stop: None,
             binding: None,
             step: None,
+            compaction: None,
             loops: Window::default(),
         }
     }
+
+    /// Shuts the running attempt of the step or the summary request down.
+    fn abandon(&mut self) {
+        if let Some(step) = &mut self.step {
+            step.attempts.abandon();
+        }
+        if let Some(compaction) = &mut self.compaction {
+            compaction.attempts.abandon();
+        }
+    }
+}
+
+/// A `session.compact` without a grant, waiting for the run slot it asked
+/// for.
+#[derive(Debug)]
+struct HeldCompact {
+    id: String,
+    instructions: Option<String>,
 }
 
 /// The worker's queue and output.
@@ -256,8 +279,11 @@ struct Worker {
     /// Thinking modes providers asked for, by model.
     thinking: BTreeMap<String, Thinking>,
     accounting: Accounting,
-    /// The context usage after the last step.
+    /// The binding of the last step counted in `accounting`.
+    counted: Option<BindingKey>,
+    /// The context usage after the last step or compaction.
     context: Option<ContextUsage>,
+    held_compact: Option<HeldCompact>,
     /// Models the session's effort was reported as having no effect on.
     effort_warned: BTreeSet<String>,
     /// Why the profile binding of `internal.init` did not resolve.
@@ -316,7 +342,9 @@ impl Worker {
             deferred: VecDeque::new(),
             thinking: BTreeMap::new(),
             accounting: Accounting::default(),
+            counted: None,
             context: None,
+            held_compact: None,
             effort_warned: BTreeSet::new(),
             provider_error: init.provider_error,
             profiles,
@@ -434,7 +462,8 @@ impl Worker {
             "session.end" => self.on_end(id, data),
             "session.update" => self.on_update(id, data),
             "session.attach" => Ok(self.on_attach(id, data)),
-            "session.compact" | "internal.wake" => {
+            "session.compact" => self.on_compact(id, data),
+            "internal.wake" => {
                 self.not_available(&id, &data, &r#type);
                 Ok(Flow::Continue)
             }
@@ -490,6 +519,10 @@ impl Worker {
             self.leave_waiting_input()
         } else if self.turn.is_none() && self.has_pending() {
             self.start_turn(None)
+        } else if self.turn.is_none()
+            && let Some(held) = self.held_compact.take()
+        {
+            self.start_compact(held.id, held.instructions)
         } else {
             self.lapse();
             Ok(())
@@ -651,6 +684,38 @@ impl Worker {
         Ok(Flow::Continue)
     }
 
+    /// `session.compact`: with a grant, starts a compact turn; without one,
+    /// holds the request and asks for a slot. `busy` while a turn is open,
+    /// inputs wait, or a compact is held.
+    fn on_compact(&mut self, id: String, data: Value) -> Result<Flow, StoreError> {
+        let grant = self.take_grant(&data);
+        let Some(compact) = self.decode::<SessionCompact>(&id, data) else {
+            return Ok(self.lapsed(grant));
+        };
+        if self.wrong_session(&id, &compact.session) {
+            return Ok(self.lapsed(grant));
+        }
+        if self.turn.is_some() || self.has_pending() || self.held_compact.is_some() {
+            self.reply_busy(&id);
+            return Ok(self.lapsed(grant));
+        }
+        if grant {
+            self.start_compact(id, compact.instructions)?;
+        } else {
+            self.held_compact = Some(HeldCompact {
+                id,
+                instructions: compact.instructions,
+            });
+            self.request_slot(SlotCause::Input);
+        }
+        Ok(Flow::Continue)
+    }
+
+    fn reply_busy(&mut self, id: &str) {
+        let message = format!("session {} has a turn open or inputs waiting", self.sid);
+        self.reply_error(id, ErrorCode::Conflict, Some(ErrorReason::Busy), message);
+    }
+
     fn on_interrupt(&mut self, id: String, data: Value) -> Result<Flow, StoreError> {
         let Some(target) = self.decode::<SessionTarget>(&id, data) else {
             return Ok(Flow::Continue);
@@ -673,6 +738,15 @@ impl Worker {
         };
         if self.wrong_session(&id, &target.session) {
             return Ok(Flow::Continue);
+        }
+        if let Some(held) = self.held_compact.take() {
+            let message = format!("session {} has ended", self.sid);
+            self.reply_error(
+                &held.id,
+                ErrorCode::Conflict,
+                Some(ErrorReason::Ended),
+                message,
+            );
         }
         if self.turn.is_some() {
             self.end_turn(&End::Killed)?;
@@ -820,6 +894,9 @@ impl Worker {
     /// Starts a turn on a grant: the binding switch, the `running` record,
     /// then one user item per pending input and one for `direct`.
     fn start_turn(&mut self, direct: Option<Direct>) -> Result<(), StoreError> {
+        if let Some(held) = self.held_compact.take() {
+            self.reply_busy(&held.id);
+        }
         let summary = self.session.summary();
         let number = summary.turn() + 1;
         let current = Binding {
@@ -957,12 +1034,26 @@ impl Worker {
         };
         match binding {
             Ok(binding) => {
-                if let Some(turn) = &mut self.turn {
-                    turn.binding = Some(binding);
-                }
+                self.bind(binding);
                 Ok(())
             }
             Err(message) => self.end_turn(&End::failed(Reason::ProviderUnavailable, message)),
+        }
+    }
+
+    /// Gives the turn its binding. A binding other than that of the last
+    /// counted step makes the next projection an estimate of the whole
+    /// request.
+    fn bind(&mut self, binding: Resolved) {
+        if self
+            .counted
+            .as_ref()
+            .is_some_and(|key| *key != binding.key())
+        {
+            self.accounting.reset();
+        }
+        if let Some(turn) = &mut self.turn {
+            turn.binding = Some(binding);
         }
     }
 
@@ -991,7 +1082,7 @@ impl Worker {
             let item = self
                 .session
                 .append_input(number, Origin::Client, parts, None)?;
-            self.conversation.add(item.clone());
+            self.remember(item.clone());
             items.push(item);
             self.send_state();
         }
@@ -1056,9 +1147,8 @@ impl Worker {
         let Some(turn) = &mut self.turn else {
             return Ok(());
         };
-        if let Some(step) = &mut turn.step {
-            step.abandon();
-        }
+        turn.abandon();
+        turn.compaction = None;
         self.close_calls(end)?;
         let Some(turn) = &mut self.turn else {
             return Ok(());
@@ -1097,9 +1187,7 @@ impl Worker {
         self.stop_groups(true);
         let mut state = report::state(self.session.summary(), self.grants, self.context);
         if let Some(mut turn) = self.turn.take() {
-            if let Some(step) = &mut turn.step {
-                step.abandon();
-            }
+            turn.abandon();
             let end = End::failed(Reason::Storage, err.to_string());
             let _ = self.finish_turn(turn.number, turn.usage, turn.stop, &end, &EndRecord::Skip);
             state.state = SessionState::Failed;

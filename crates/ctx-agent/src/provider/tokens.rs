@@ -8,12 +8,17 @@
 //! compaction, the whole request is estimated.
 
 use std::io;
+use std::path::Path;
 
 use serde_json::Value;
 
+use super::attachment::{PDF, inline_text_bytes, pdf_bytes};
 use super::capability::CapabilitySet;
 use super::effort::sent_max_tokens;
+use super::message::{CLEARED_RESULT, ToolDef, compaction_text};
+use super::{anthropic, chat, responses};
 use crate::protocol::{ContextUsage, Dialect, Effort, Usage};
+use crate::store::{Item, Record, StoredPart};
 
 const BYTES_PER_TOKEN: u64 = 4;
 const IMAGE_TOKENS: u64 = 1600;
@@ -64,6 +69,81 @@ impl Estimate {
             .div_ceil(BYTES_PER_TOKEN)
             .saturating_add(self.fixed)
     }
+
+    /// Adds a record's JSON without its `native` output.
+    fn record(&mut self, record: &Record) {
+        if let Ok(mut value) = serde_json::to_value(record) {
+            if let Some(map) = value.as_object_mut() {
+                map.remove("native");
+            }
+            self.json(&value);
+        }
+    }
+}
+
+/// The estimate of an item as requests render it: the JSON of its stored
+/// record without the provider's native output, attachments named by
+/// their stored path, plus a fixed count per image, the PDF rate per PDF
+/// file whose bytes start like one, and the size of any other file sent
+/// as inline text. A result in `cleared`
+/// counts the clear placeholder in place of its content, and a compaction
+/// item its rendered text. `dir` is the session directory the stored
+/// paths are relative to.
+pub fn item_estimate(dir: &Path, item: &Item, cleared: bool) -> Estimate {
+    let mut estimate = Estimate::default();
+    let content = match item {
+        Item::Compaction(r) => {
+            estimate.bytes(compaction_text(r.replaces, &r.summary).len() as u64);
+            return estimate;
+        }
+        Item::ToolResult(r) if cleared => {
+            let mut r = r.clone();
+            r.content = vec![StoredPart::Text {
+                text: CLEARED_RESULT.to_owned(),
+            }];
+            estimate.record(&Record::ToolResult(r));
+            return estimate;
+        }
+        Item::User(r) => r.content.as_slice(),
+        Item::ToolResult(r) => r.content.as_slice(),
+        Item::Assistant(_) => &[],
+    };
+    estimate.record(&Record::from(item.clone()));
+    for part in content {
+        match part {
+            StoredPart::Text { .. } => {}
+            StoredPart::Image { .. } => estimate.image(),
+            StoredPart::File {
+                media_type, file, ..
+            } => {
+                let path = dir.join(file);
+                if media_type == PDF
+                    && let Some(bytes) = pdf_bytes(&path)
+                {
+                    estimate.pdf(bytes);
+                } else if let Some(bytes) = inline_text_bytes(&path) {
+                    estimate.bytes(bytes);
+                }
+            }
+        }
+    }
+    estimate
+}
+
+/// The estimate of what every request of a binding on `dialect` sends
+/// besides its items: the system text and the tools array.
+pub fn request_overhead(dialect: Dialect, system: &str, tools: &[ToolDef]) -> Estimate {
+    let mut estimate = Estimate::default();
+    estimate.json(&Value::from(system));
+    if !tools.is_empty() {
+        let tools = match dialect {
+            Dialect::Anthropic => anthropic::tools(tools),
+            Dialect::Responses => responses::tools(tools),
+            Dialect::Chat => chat::tools(tools),
+        };
+        estimate.json(&Value::Array(tools));
+    }
+    estimate
 }
 
 /// Counts bytes written.
@@ -117,6 +197,13 @@ impl Accounting {
     /// request.
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// Makes `tokens` the projection until the next step is counted.
+    pub fn set(&mut self, tokens: u64) {
+        let estimated = self.base.is_none_or(|base| base.estimated);
+        self.base = Some(Projection { tokens, estimated });
+        self.appended = Estimate::default();
     }
 
     /// The projected size of the next request. `whole_request` estimates
@@ -220,6 +307,8 @@ pub fn normalize_usage(dialect: Dialect, usage: &Value) -> Usage {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use serde_json::json;
 
     use super::*;
@@ -246,6 +335,118 @@ mod tests {
         assert_eq!(attachments.tokens(), 2 * 1600 + 3000 + 3000 + 2 * 3000);
         estimate.add(attachments);
         assert_eq!(estimate.tokens(), 10 + 2 * 1600 + 4 * 3000);
+    }
+
+    fn user_item(content: Vec<StoredPart>) -> Item {
+        Item::User(crate::store::UserRecord {
+            at: String::new(),
+            id: 2,
+            turn: 1,
+            origin: crate::protocol::Origin::Client,
+            content,
+            q: Vec::new(),
+            child: None,
+            child_turn: None,
+        })
+    }
+
+    fn file(name: &str, media_type: &str) -> StoredPart {
+        StoredPart::File {
+            name: name.into(),
+            media_type: media_type.into(),
+            file: format!("files/{name}"),
+        }
+    }
+
+    /// The estimate of `item`'s record alone.
+    fn base(item: &Item) -> u64 {
+        let mut json = Estimate::default();
+        json.json(&serde_json::to_value(Record::from(item.clone())).expect("record"));
+        json.tokens()
+    }
+
+    #[test]
+    fn an_attachment_counts_its_path_and_a_fixed_rate_never_its_bytes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        fs::create_dir(dir.path().join("files")).expect("files dir");
+        fs::write(dir.path().join("files/2-1-image.png"), vec![0; 4 << 20]).expect("image");
+        let mut pdf = b"%PDF-".to_vec();
+        pdf.resize(250 << 10, b'%');
+        fs::write(dir.path().join("files/2-2-big.pdf"), pdf).expect("pdf");
+        fs::write(dir.path().join("files/2-3-notes.txt"), "a".repeat(4000)).expect("text");
+        fs::write(dir.path().join("files/2-4-blob.bin"), vec![0xff; 4000]).expect("binary");
+        let image = StoredPart::Image {
+            media_type: "image/png".into(),
+            file: "files/2-1-image.png".into(),
+        };
+        let item = user_item(vec![image.clone()]);
+        assert_eq!(
+            item_estimate(dir.path(), &item, false).tokens(),
+            base(&item) + 1600
+        );
+        let pdf = user_item(vec![file("2-2-big.pdf", PDF)]);
+        let text = user_item(vec![file("2-3-notes.txt", "text/plain")]);
+        let binary = user_item(vec![file("2-4-blob.bin", "application/octet-stream")]);
+        assert_eq!(
+            item_estimate(dir.path(), &pdf, false).tokens(),
+            base(&pdf) + 3 * 3000
+        );
+        assert_eq!(
+            item_estimate(dir.path(), &text, false).tokens(),
+            base(&text) + 1000
+        );
+        assert_eq!(
+            item_estimate(dir.path(), &binary, false).tokens(),
+            base(&binary)
+        );
+    }
+
+    #[test]
+    fn a_pdf_part_that_does_not_start_like_one_counts_as_any_other_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        fs::create_dir(dir.path().join("files")).expect("files dir");
+        fs::write(dir.path().join("files/2-1-notes.pdf"), "a".repeat(4000)).expect("text");
+        fs::write(dir.path().join("files/2-2-blob.pdf"), vec![0xff; 4000]).expect("binary");
+        let text = user_item(vec![file("2-1-notes.pdf", PDF)]);
+        let binary = user_item(vec![file("2-2-blob.pdf", PDF)]);
+        let missing = user_item(vec![file("2-3-gone.pdf", PDF)]);
+        assert_eq!(
+            item_estimate(dir.path(), &text, false).tokens(),
+            base(&text) + 1000
+        );
+        assert_eq!(
+            item_estimate(dir.path(), &binary, false).tokens(),
+            base(&binary)
+        );
+        assert_eq!(
+            item_estimate(dir.path(), &missing, false).tokens(),
+            base(&missing)
+        );
+    }
+
+    #[test]
+    fn records_count_without_their_native_output() {
+        let assistant = Item::Assistant(crate::store::AssistantRecord {
+            at: String::new(),
+            id: 3,
+            turn: 1,
+            step: 1,
+            provider: "p".into(),
+            dialect: Dialect::Anthropic,
+            base_url: "https://api.anthropic.com".into(),
+            model: "m".into(),
+            parts: vec![crate::store::NeutralPart::Text {
+                text: "short".into(),
+            }],
+            native: crate::store::Native {
+                dialect: Dialect::Anthropic,
+                json: json!([{"type": "text", "text": "x".repeat(40_000)}]),
+            },
+            stop: crate::protocol::Stop::End,
+            usage: Usage::default(),
+            cred: None,
+        });
+        assert!(item_estimate(Path::new("/nonexistent"), &assistant, false).tokens() < 200);
     }
 
     fn not_called() -> Estimate {
@@ -289,6 +490,15 @@ mod tests {
             accounting.projected(not_called),
             Projection {
                 tokens: 5300,
+                estimated: true
+            }
+        );
+        accounting.set(4000);
+        accounting.append(result);
+        assert_eq!(
+            accounting.projected(not_called),
+            Projection {
+                tokens: 4100,
                 estimated: true
             }
         );

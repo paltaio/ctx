@@ -27,10 +27,13 @@ mod test_support;
 pub use capability::{BindingError, CapabilitySet, CapabilitySource, WINDOW_MARGIN, check_binding};
 pub use effort::{RequestFields, request_fields, sent_max_tokens};
 pub use message::{
-    AssistantMessage, Emit, Endpoint, Message, Replay, RequestInput, ResultIds, StepId, StepOutput,
-    StepStop, ToolDef, ToolResultMessage, parse_arguments, wire_tool_id,
+    AssistantMessage, CLEARED_RESULT, Emit, Endpoint, Message, Replay, RequestInput, ResultIds,
+    StepId, StepOutput, StepStop, ToolChoice, ToolDef, ToolResultMessage, compaction_text,
+    parse_arguments, wire_tool_id,
 };
 pub use response::{Outcome, Response};
 pub(crate) use retry::cut;
 pub use retry::{Failure, FailureKind, RetryAfter, random_draw, retry_delay};
-pub use tokens::{Accounting, Estimate, Projection, ceiling, normalize_usage};
+pub use tokens::{
+    Accounting, Estimate, Projection, ceiling, item_estimate, normalize_usage, request_overhead,
+};

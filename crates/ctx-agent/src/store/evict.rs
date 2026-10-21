@@ -15,7 +15,8 @@ use super::lock::{SessionLock, SupervisorLock};
 use super::record::Header;
 use super::segment::{self, archives};
 use super::{
-    DELETING, StateDir, StoreError, is_session_id, remove_dir_if_present, remove_if_present,
+    DELETING, FILES, SPILL, StateDir, StoreError, is_session_id, remove_dir_if_present,
+    remove_if_present,
 };
 
 const MIB: u64 = 1 << 20;
@@ -111,6 +112,8 @@ pub struct Activity {
 pub struct RemovedArchive {
     pub session: String,
     pub segment: u64,
+    /// The archive's bytes and those of the attachment and spill files
+    /// removed with it.
     pub bytes: u64,
 }
 
@@ -161,6 +164,39 @@ fn headers(state: &StateDir) -> Result<Vec<(String, Header)>, StoreError> {
         }
     }
     Ok(found)
+}
+
+/// Removes every file under `files/` and `spill/` of the session in `dir`
+/// that no record of a segment still on disk references, and returns the
+/// bytes freed.
+fn remove_unreferenced(dir: &Path) -> Result<u64, StoreError> {
+    let referenced = segment::referenced_files(dir)?;
+    let mut freed = 0;
+    for sub in [FILES, SPILL] {
+        let path = dir.join(sub);
+        let entries = match fs::read_dir(&path) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(StoreError::io(&path, e)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|source| StoreError::io(&path, source))?;
+            let Some(name) = entry.file_name().to_str().map(|n| format!("{sub}/{n}")) else {
+                continue;
+            };
+            let file = entry.path();
+            let meta = match fs::symlink_metadata(&file) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(StoreError::io(&file, e)),
+            };
+            if meta.is_file() && !referenced.contains(&name) {
+                remove_if_present(&file)?;
+                freed += meta.len();
+            }
+        }
+    }
+    Ok(freed)
 }
 
 /// Session ids, the deepest first.
@@ -280,10 +316,11 @@ impl SupervisorLock {
 
     /// Brings the store to `cap` or under. First archived segments of
     /// sessions without a worker: per session the lowest number first,
-    /// across sessions the oldest mtime first. Then whole root trees, the
-    /// roots of `entries` whose latest `updated` is oldest first. A tree's
-    /// members are the sessions whose header on disk names its root. A
-    /// tree is skipped when a member has a worker or waits in the run
+    /// across sessions the oldest mtime first, each with the attachment and
+    /// spill files no remaining segment references. Then whole root trees,
+    /// the roots of `entries` whose latest `updated` is oldest first. A
+    /// tree's members are the sessions whose header on disk names its root.
+    /// A tree is skipped when a member has a worker or waits in the run
     /// queue, when a member's lock is held, or when, under the locks, a
     /// member's active segment has a pending input or is `running` or
     /// `waiting_input`. A held session lock skips that session's archives.
@@ -375,6 +412,8 @@ impl SupervisorLock {
                 ..
             } = queue.archives.pop_front().expect("queue is non-empty");
             remove_if_present(&path)?;
+            let dir = self.state().session(queue.session)?;
+            let bytes = bytes.saturating_add(remove_unreferenced(&dir)?);
             eviction.store_bytes = eviction.store_bytes.saturating_sub(bytes);
             if let Some(size) = sizes.get_mut(queue.session) {
                 *size = size.saturating_sub(bytes);

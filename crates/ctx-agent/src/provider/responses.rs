@@ -4,11 +4,11 @@
 use serde_json::{Value, json};
 
 use super::attachment::{Attachments, Rendered};
-use super::codec::{bearer_request, content_filter_stop, refusal_stop};
+use super::codec::{bearer_request, content_filter_stop, refusal_stop, tool_choice};
 use super::http::HttpRequest;
 use super::message::{
     Emit, Endpoint, Message, Replay, RequestInput, ResultIds, StepId, StepOutput, StepStop,
-    ToolResultMessage, parse_arguments, wire_tool_id,
+    ToolDef, ToolResultMessage, parse_arguments, wire_tool_id,
 };
 use super::response::Outcome;
 use super::retry::Failure;
@@ -37,21 +37,8 @@ pub fn request(input: &RequestInput<'_>) -> HttpRequest {
     let items = render(input.messages, &endpoint, &attachments);
     body.push(("input", Value::Array(items)));
     if !input.tools.is_empty() {
-        let tools = input
-            .tools
-            .iter()
-            .map(|tool| {
-                json!({
-                    "type": "function",
-                    "name": tool.name,
-                    "description": tool.description,
-                    "parameters": tool.schema,
-                    "strict": false,
-                })
-            })
-            .collect();
-        body.push(("tools", Value::Array(tools)));
-        body.push(("tool_choice", "auto".into()));
+        body.push(("tools", Value::Array(tools(input.tools))));
+        body.push(("tool_choice", tool_choice(input.tool_choice)));
     }
     body.push(("store", false.into()));
     body.push(("stream", true.into()));
@@ -70,6 +57,22 @@ pub fn request(input: &RequestInput<'_>) -> HttpRequest {
     bearer_request(provider, "/responses", &body)
 }
 
+/// The `tools` array of a request offering `tools`.
+pub(super) fn tools(tools: &[ToolDef]) -> Vec<Value> {
+    tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "type": "function",
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.schema,
+                "strict": false,
+            })
+        })
+        .collect()
+}
+
 /// The conversation as input items. An assistant message from the same
 /// endpoint sends its stored output items back; a reasoning item without
 /// encrypted content is left out, since a server that stores nothing
@@ -84,7 +87,7 @@ fn render(messages: &[Message], to: &Endpoint, attachments: &Attachments<'_>) ->
                 "role": "user",
                 "content": user_content(parts, attachments),
             })),
-            Message::Assistant(assistant) => match assistant.replay(to) {
+            Message::Assistant(assistant) => match assistant.replay(to, false) {
                 Replay::Native(native) => items.extend(
                     native
                         .as_array()

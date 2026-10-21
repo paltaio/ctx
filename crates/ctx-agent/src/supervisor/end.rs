@@ -6,7 +6,7 @@ use serde_json::json;
 
 use super::hub::{Hub, Waiting, announce_deleted};
 use super::workers::{ForwardKind, KillRecord, Worker};
-use super::{ConnId, conflict, gone, not_found, store_error};
+use super::{ConnId, conflict, ended, gone, not_found, store_error};
 use crate::internal::ShutdownReason;
 use crate::log;
 use crate::protocol::{ErrorReason, Request, ResFrame, SessionTarget, WireError};
@@ -90,8 +90,12 @@ impl Hub {
         }
         self.queue
             .retain(|w| !matches!(w, Waiting::Run(s) if s == sid));
-        if let Some(row) = self.sessions.rows.get_mut(sid) {
+        let held = self.sessions.rows.get_mut(sid).and_then(|row| {
             row.scheduled = false;
+            row.held_compact.take()
+        });
+        if let Some(held) = held {
+            self.fail(held.conn, held.id, ended(sid));
         }
         match self.end_without_worker(sid) {
             Ok(()) => {}
@@ -227,6 +231,9 @@ impl Hub {
                     };
                     for parked in row.parked {
                         self.fail(parked.conn, parked.id, not_found(removed));
+                    }
+                    if let Some(held) = row.held_compact {
+                        self.fail(held.conn, held.id, not_found(removed));
                     }
                 }
                 self.queue

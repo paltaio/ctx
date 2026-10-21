@@ -6,8 +6,8 @@ use serde_json::{Map, Value, json};
 use super::attachment::{Attachments, Rendered};
 use super::http::HttpRequest;
 use super::message::{
-    Emit, Endpoint, Message, Replay, RequestInput, ResultIds, StepOutput, StepStop,
-    ToolResultMessage, parse_arguments, wire_tool_id,
+    Emit, Endpoint, Message, Replay, RequestInput, ResultIds, StepOutput, StepStop, ToolChoice,
+    ToolDef, ToolResultMessage, parse_arguments, wire_tool_id,
 };
 use super::retry::Failure;
 use super::tokens::normalize_usage;
@@ -33,17 +33,7 @@ pub fn request(input: &RequestInput<'_>) -> HttpRequest {
         CacheTtl::OneHour => json!({"type": "ephemeral", "ttl": "1h"}),
         CacheTtl::FiveMinutes => json!({"type": "ephemeral"}),
     };
-    let mut tools: Vec<Value> = input
-        .tools
-        .iter()
-        .map(|tool| {
-            json!({
-                "name": tool.name,
-                "description": tool.description,
-                "input_schema": tool.schema,
-            })
-        })
-        .collect();
+    let mut tools = tools(input.tools);
     if input.system.is_empty() {
         if cache && let Some(last) = tools.last_mut() {
             last["cache_control"] = prefix_breakpoint;
@@ -57,12 +47,15 @@ pub fn request(input: &RequestInput<'_>) -> HttpRequest {
     }
     if !tools.is_empty() {
         body.insert("tools".into(), tools.into());
+        if input.tool_choice == ToolChoice::None {
+            body.insert("tool_choice".into(), json!({"type": "none"}));
+        }
     }
     if cache {
         body.insert("cache_control".into(), json!({"type": "ephemeral"}));
     }
     let attachments = Attachments::new(input.messages, input.dir, input.caps, Dialect::Anthropic);
-    let messages = messages(input.messages, &endpoint, &attachments);
+    let messages = messages(input.messages, &endpoint, input.caps.binding, &attachments);
     body.insert("messages".into(), messages.into());
 
     let mut headers = vec![
@@ -93,7 +86,26 @@ pub fn request(input: &RequestInput<'_>) -> HttpRequest {
     }
 }
 
-fn messages(messages: &[Message], to: &Endpoint, attachments: &Attachments<'_>) -> Vec<Value> {
+/// The `tools` array of a request offering `tools`.
+pub(super) fn tools(tools: &[ToolDef]) -> Vec<Value> {
+    tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "name": tool.name,
+                "description": tool.description,
+                "input_schema": tool.schema,
+            })
+        })
+        .collect()
+}
+
+fn messages(
+    messages: &[Message],
+    to: &Endpoint,
+    binding: bool,
+    attachments: &Attachments<'_>,
+) -> Vec<Value> {
     let ids = ResultIds::new(messages, to);
     let mut out = Vec::new();
     let mut results = Vec::new();
@@ -110,7 +122,7 @@ fn messages(messages: &[Message], to: &Endpoint, attachments: &Attachments<'_>) 
                 out.push(json!({"role": "user", "content": user_content(parts, attachments)}));
             }
             Message::Assistant(assistant) => {
-                let content = match assistant.replay(to) {
+                let content = match assistant.replay(to, binding) {
                     Replay::Native(native) => native.into_owned(),
                     Replay::Neutral(parts) => Value::Array(neutral(&parts)),
                 };

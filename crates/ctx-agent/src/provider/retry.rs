@@ -67,6 +67,17 @@ impl Failure {
         }
     }
 
+    /// A response that ended at the length limit with no output, which
+    /// stands for a request over the context window.
+    pub fn length_overflow() -> Self {
+        Self {
+            kind: FailureKind::Overflow,
+            message: "the response ended at the length limit with no output".to_owned(),
+            status: None,
+            retry_after: None,
+        }
+    }
+
     /// An error response: `status`, its body and its `retry-after`.
     pub fn http(status: u16, body: &[u8], retry_after: Option<&str>, now: SystemTime) -> Self {
         let json: Value = serde_json::from_slice(body).unwrap_or(Value::Null);

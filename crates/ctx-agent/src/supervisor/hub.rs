@@ -15,7 +15,10 @@ use super::end::EndOp;
 use super::recovery::restart_backoff;
 use super::rows::{Parked, Sessions};
 use super::workers::{KILL_AFTER, Worker};
-use super::{ConnId, ConnIds, Mode, Msg, Options, STDIO_CONN, WorkerId, connect, listen, signals};
+use super::{
+    ConnId, ConnIds, Mode, Msg, Options, STDIO_CONN, WorkerId, connect, internal_error, listen,
+    signals,
+};
 use crate::config::{ConfigFile, Limits, Live, Start};
 use crate::internal::ShutdownReason;
 use crate::log::{self, Level};
@@ -421,8 +424,17 @@ impl Hub {
         }
         self.queue.clear();
         self.callbacks.clear();
+        let mut held = Vec::new();
         for row in self.sessions.rows.values_mut() {
             row.scheduled = false;
+            held.extend(row.held_compact.take());
+        }
+        for held in held {
+            self.fail(
+                held.conn,
+                held.id,
+                internal_error("the supervisor is stopping"),
+            );
         }
         let ids: Vec<(WorkerId, bool)> = self
             .workers

@@ -57,6 +57,7 @@ const CREDENTIALS: &str = "credentials.json";
 const CREDENTIALS_TMP: &str = "credentials.json.tmp";
 const LOCK: &str = "lock";
 const FILES: &str = "files";
+const SPILL: &str = "spill";
 /// Suffix of a session directory renamed for removal.
 const DELETING: &str = ".del";
 

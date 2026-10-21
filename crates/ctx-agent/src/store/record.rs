@@ -329,6 +329,13 @@ pub struct CompactionRecord {
     pub tokens_after: u64,
     pub provider: String,
     pub model: String,
+    /// The number of the last step its turn started before the rewrite; 0
+    /// when none.
+    #[serde(default)]
+    pub turn_step: u64,
+    /// The turn's usage when the rewrite was written.
+    #[serde(default)]
+    pub turn_usage: Usage,
 }
 
 /// A content part as transcripts store it: images and files are named by
