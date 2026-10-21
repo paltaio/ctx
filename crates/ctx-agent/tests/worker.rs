@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use ctx_agent::config::{CacheTtl, Compaction, Limits, Retry};
 use ctx_agent::internal::{self, Init, InitConfig, ResolvedProvider};
 use ctx_agent::protocol::{
-    Capabilities, Dialect, Frame as WireFrame, InlineProvider, Origin, Secret, SessionState, Stop,
-    Usage,
+    Capabilities, Dialect, Effort, Frame as WireFrame, InlineProvider, Origin, Secret,
+    SessionState, Stop, Usage,
 };
 use ctx_agent::store::{
     AssistantRecord, InputPart, Item, Native, NeutralPart, NewProvider, NewSession, QueuedInput,
@@ -41,6 +41,7 @@ mod fake;
 
 use fake::{
     Block, FakeProvider, Frame, Reply, Tokens, anthropic_error, anthropic_stream, chat_stream,
+    responses_stream,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -69,6 +70,11 @@ fn setup(input: Option<&str>) -> Setup {
 
 /// A session on `model` whose pending input is `input`.
 fn setup_with(model: &str, input: Option<&str>) -> Setup {
+    setup_at(model, None, input)
+}
+
+/// A session on `model` at `effort` whose pending input is `input`.
+fn setup_at(model: &str, effort: Option<Effort>, input: Option<&str>) -> Setup {
     let tmp = tempfile::tempdir().expect("temp dir");
     let state = StateDir::new(tmp.path().join("state"));
     let lock = SupervisorLock::acquire(state.clone(), SupervisorMode::Stdio).expect("state lock");
@@ -80,7 +86,7 @@ fn setup_with(model: &str, input: Option<&str>) -> Setup {
             cwd: tmp.path().to_owned(),
             provider: NewProvider::Profile("fake".into()),
             model: model.into(),
-            effort: None,
+            effort,
             system: StoredSystem {
                 mode: StoredSystemMode::Default,
                 text: None,
@@ -289,14 +295,24 @@ impl Worker {
 
     /// Reads frames until one matches; returns it and the frames before it.
     fn until(&mut self, what: &str, matches: impl Fn(&Value) -> bool) -> (Value, Vec<Value>) {
-        let deadline = Instant::now() + WAIT;
+        self.until_within(WAIT, what, matches)
+    }
+
+    /// [`Worker::until`] with `wait` in place of [`WAIT`].
+    fn until_within(
+        &mut self,
+        wait: Duration,
+        what: &str,
+        matches: impl Fn(&Value) -> bool,
+    ) -> (Value, Vec<Value>) {
+        let deadline = Instant::now() + wait;
         let mut before = Vec::new();
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let frame = self
                 .frames
                 .recv_timeout(left)
-                .unwrap_or_else(|_| unreachable!("no {what} within {WAIT:?}; read {before:#?}"));
+                .unwrap_or_else(|_| unreachable!("no {what} within {wait:?}; read {before:#?}"));
             if matches(&frame) {
                 return (frame, before);
             }
@@ -782,23 +798,6 @@ fn a_binding_that_fails_the_capability_checks_fails_the_turn() {
         json!({
             "kind": "provider_unavailable",
             "message": "model fake-model: window 8192 must be greater than max_tokens 8192 + 8192"
-        })
-    );
-}
-
-#[test]
-fn a_dialect_without_a_codec_fails_the_turn() {
-    let setup = setup(Some("go"));
-    let mut worker = spawn(&setup);
-    let mut responses = unreached();
-    responses.provider.dialect = Dialect::Responses;
-    worker.init(&init_frame(&setup, Some(responses), None, limits()));
-    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
-    assert_eq!(
-        finished["data"]["error"],
-        json!({
-            "kind": "provider_unavailable",
-            "message": "the responses dialect is not available in this build"
         })
     );
 }
@@ -1989,8 +1988,8 @@ fn a_provider_over_https_is_trusted_through_ssl_cert_file() {
     assert_eq!(fake.requests().len(), 1);
 }
 
-/// The origin and key of a proxy to the Anthropic API:
-/// `CTX_LIVE_PROXY_ORIGIN` is its origin, without `/v1`, and
+/// The origin and key of a proxy that serves the Messages and Responses
+/// APIs: `CTX_LIVE_PROXY_ORIGIN` is its origin, without `/v1`, and
 /// `CTX_LIVE_PROXY_KEY` its key.
 fn live_proxy() -> (String, String) {
     let origin = std::env::var("CTX_LIVE_PROXY_ORIGIN")
@@ -2054,11 +2053,35 @@ fn anthropic_tool_turn() {
     assert!(ran("read") && ran("edit"), "{results:#?}");
 }
 
-/// The `fake` profile on the Chat dialect at `base_url`.
-fn chat_profile(base_url: &str) -> ResolvedProvider {
-    let mut chat = profile(base_url);
-    chat.provider.dialect = Dialect::Chat;
-    chat
+/// The `fake` profile on `dialect` at `base_url`.
+fn profile_on(base_url: &str, dialect: Dialect) -> ResolvedProvider {
+    let mut resolved = profile(base_url);
+    resolved.provider.dialect = dialect;
+    resolved
+}
+
+/// The types of the events from the turn's start on, without the internal
+/// frames and the session states.
+fn turn_events(frames: &[Value]) -> Vec<String> {
+    let start = frames
+        .iter()
+        .position(|f| f["type"] == "turn.started")
+        .expect("turn start");
+    frames[start..]
+        .iter()
+        .filter_map(|f| f["type"].as_str())
+        .filter(|t| !t.starts_with("internal.") && *t != "session.state")
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The data of the text and reasoning events, in order.
+fn shown(frames: &[Value]) -> Vec<Value> {
+    frames
+        .iter()
+        .filter(|f| f["type"] == "agent.text" || f["type"] == "agent.reasoning")
+        .map(|f| f["data"].clone())
+        .collect()
 }
 
 #[test]
@@ -2079,25 +2102,15 @@ fn a_chat_binding_runs_a_tool_turn_with_events_in_order() {
     let mut worker = spawn(&setup);
     worker.init(&init_frame(
         &setup,
-        Some(chat_profile(&fake.base_url())),
+        Some(profile_on(&fake.base_url(), Dialect::Chat)),
         None,
         limits(),
     ));
     let (finished, frames) = worker.until("turn end", is_event("turn.finished"));
     assert_eq!(finished["data"]["status"], "completed", "{finished}");
     assert_eq!(finished["data"]["stop"], "end");
-    let start = frames
-        .iter()
-        .position(|f| f["type"] == "turn.started")
-        .expect("turn start");
-    let events: Vec<String> = frames[start..]
-        .iter()
-        .filter_map(|f| f["type"].as_str())
-        .filter(|t| !t.starts_with("internal.") && *t != "session.state")
-        .map(str::to_owned)
-        .collect();
     assert_eq!(
-        events,
+        turn_events(&frames),
         [
             "turn.started",
             "item.added",
@@ -2117,13 +2130,8 @@ fn a_chat_binding_runs_a_tool_turn_with_events_in_order() {
             "context.usage",
         ]
     );
-    let texts: Vec<Value> = frames
-        .iter()
-        .filter(|f| f["type"] == "agent.text" || f["type"] == "agent.reasoning")
-        .map(|f| f["data"].clone())
-        .collect();
     assert_eq!(
-        texts,
+        shown(&frames),
         [
             json!({"agent_id": setup.sid, "summary": "look"}),
             json!({"agent_id": setup.sid, "summary": "look", "final": true}),
@@ -2200,7 +2208,7 @@ fn chat_tool_turn() {
         Some("Use the read tool to read notes.txt, then reply with the word it contains."),
     );
     fs::write(setup.tmp.path().join("notes.txt"), "pineapple\n").expect("notes");
-    let mut live = chat_profile("https://openrouter.ai/api/v1");
+    let mut live = profile_on("https://openrouter.ai/api/v1", Dialect::Chat);
     live.provider.api_key = Some(Secret::new(key));
     live.provider.default_model = Some(model.into());
     let mut worker = spawn(&setup);
@@ -2216,6 +2224,206 @@ fn chat_tool_turn() {
     );
     let assistants = setup.records_of("assistant");
     assert!(assistants.iter().all(|a| a["dialect"] == "chat"));
+    let answer = assistants.last().expect("an answer");
+    assert!(!item_text(answer).trim().is_empty(), "{answer:#?}");
+}
+
+/// One Responses step that reasons `summary` and calls `read` on `path`.
+fn reasoned_read(summary: &str, encrypted: &str, call_id: &str, path: &str) -> Reply {
+    let args = format!(r#"{{"path": "{path}"}}"#);
+    Reply::sse(responses_stream(
+        &[
+            Block::thinking(&[summary], encrypted),
+            Block::call(call_id, "read", &[&args]),
+        ],
+        TOKENS,
+    ))
+}
+
+#[test]
+fn a_responses_binding_runs_two_tool_rounds_with_events_in_order() {
+    let setup = setup(Some("what do the notes say"));
+    fs::write(setup.tmp.path().join("notes.txt"), "see more.txt\n").expect("notes");
+    fs::write(setup.tmp.path().join("more.txt"), "alpha\n").expect("more");
+    let fake = FakeProvider::start([
+        reasoned_read("look", "enc-1", "call_1", "notes.txt"),
+        reasoned_read("again", "enc-2", "call_2", "more.txt"),
+        Reply::sse(responses_stream(&[Block::text(&["al", "pha"])], TOKENS)),
+    ]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_frame(
+        &setup,
+        Some(profile_on(&fake.base_url(), Dialect::Responses)),
+        None,
+        limits(),
+    ));
+    let (finished, frames) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed", "{finished}");
+    assert_eq!(finished["data"]["stop"], "end");
+    let round = [
+        "agent.reasoning",
+        "agent.reasoning",
+        "item.added",
+        "usage",
+        "context.usage",
+        "tool.started",
+        "tool.finished",
+        "item.added",
+    ];
+    let answer = [
+        "agent.text",
+        "agent.text",
+        "agent.text",
+        "item.added",
+        "usage",
+        "context.usage",
+    ];
+    let expected: Vec<&str> = ["turn.started", "item.added"]
+        .into_iter()
+        .chain(round)
+        .chain(round)
+        .chain(answer)
+        .collect();
+    assert_eq!(turn_events(&frames), expected);
+    let sid = &setup.sid;
+    assert_eq!(
+        shown(&frames),
+        [
+            json!({"agent_id": sid, "summary": "look"}),
+            json!({"agent_id": sid, "summary": "look", "final": true}),
+            json!({"agent_id": sid, "summary": "again"}),
+            json!({"agent_id": sid, "summary": "again", "final": true}),
+            json!({"agent_id": sid, "text": "al"}),
+            json!({"agent_id": sid, "text": "pha"}),
+            json!({"agent_id": sid, "text": "alpha", "final": true}),
+        ]
+    );
+    assert_eq!(
+        finished_call(&frames, "call_2"),
+        json!({"call_id": "call_2", "ok": true, "result": "     1\talpha"})
+    );
+    let assistants = setup.records_of("assistant");
+    assert_eq!(assistants.len(), 3);
+    assert!(assistants.iter().all(|a| a["dialect"] == "responses"));
+    check_responses_requests(&fake, &assistants);
+}
+
+/// The Responses requests of the turn: the tools as functions, nothing
+/// stored on the server, and each step's stored items replayed as they
+/// were received, each round's call followed by its output.
+fn check_responses_requests(fake: &FakeProvider, assistants: &[Value]) {
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 3);
+    for request in &requests {
+        assert_eq!(request.path, "/responses");
+        let body = request.json();
+        let names: Vec<&str> = body["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .filter(|t| t["type"] == "function" && t["strict"] == false)
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(names, ["read", "write", "edit", "shell"]);
+        assert_eq!(body["tool_choice"], "auto");
+        assert_eq!(body["store"], false);
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        assert!(
+            body["instructions"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("You are ctx-agent"))
+        );
+    }
+    let native = |n: usize| {
+        assistants[n]["native"]["json"]
+            .as_array()
+            .expect("items")
+            .clone()
+    };
+    let output = |call_id: &str, text: &str| json!({"type": "function_call_output", "call_id": call_id, "output": text});
+    let mut expected = vec![
+        json!({"type": "message", "role": "user", "content": "<environment>\n</environment>"}),
+        json!({"type": "message", "role": "user", "content": "what do the notes say"}),
+    ];
+    expected.extend(native(0));
+    expected.push(output("call_1", "     1\tsee more.txt"));
+    assert_eq!(requests[1].json()["input"], json!(expected));
+    expected.extend(native(1));
+    expected.push(output("call_2", "     1\talpha"));
+    assert_eq!(requests[2].json()["input"], json!(expected));
+    assert_eq!(
+        native(0)[0],
+        json!({"id": "rs_0", "type": "reasoning", "encrypted_content": "enc-1",
+               "summary": [{"type": "summary_text", "text": "look"}]})
+    );
+    assert_eq!(
+        native(1)[1],
+        json!({"id": "fc_1", "type": "function_call", "status": "completed",
+               "call_id": "call_2", "name": "read", "arguments": "{\"path\": \"more.txt\"}"})
+    );
+}
+
+/// A turn on the live Responses endpoint of the proxy in which the model
+/// reads a file, then the file it names, then answers.
+#[test]
+#[ignore = "calls a live provider"]
+fn responses_tool_turn() {
+    let (origin, key) = live_proxy();
+    let model = "gpt-6-luna";
+    let setup = setup_at(
+        model,
+        Some(Effort::Low),
+        Some(
+            "Use the read tool to read notes.txt. It names a second file: read that file with \
+             the read tool too, then reply with the word the second file contains.",
+        ),
+    );
+    fs::write(
+        setup.tmp.path().join("notes.txt"),
+        "The word is in more.txt.\n",
+    )
+    .expect("notes");
+    fs::write(setup.tmp.path().join("more.txt"), "pineapple\n").expect("more");
+    let mut live = profile_on(&format!("{origin}/v1"), Dialect::Responses);
+    live.provider.api_key = Some(Secret::new(key));
+    live.provider.default_model = Some(model.into());
+    let mut worker = spawn(&setup);
+    worker.init(&init_frame(&setup, Some(live), None, limits()));
+    let (finished, _) = worker.until_within(
+        Duration::from_mins(3),
+        "turn end",
+        is_event("turn.finished"),
+    );
+    assert_eq!(finished["data"]["status"], "completed", "{finished}");
+    let assistants = setup.records_of("assistant");
+    assert!(assistants.iter().all(|a| a["dialect"] == "responses"));
+    let rounds = assistants
+        .iter()
+        .filter(|a| a["stop"] == "tool_use")
+        .count();
+    assert!(rounds >= 2, "{assistants:#?}");
+    let read: Vec<String> = setup
+        .records_of("tool_result")
+        .iter()
+        .filter(|r| r["name"] == "read" && r["ok"] == true)
+        .map(item_text)
+        .collect();
+    assert!(
+        read.iter().any(|text| text.contains("pineapple")),
+        "{read:#?}"
+    );
+    let reasoning: Vec<&Value> = assistants
+        .iter()
+        .filter_map(|a| a["native"]["json"].as_array())
+        .flatten()
+        .filter(|item| item["type"] == "reasoning")
+        .collect();
+    assert!(
+        reasoning.iter().all(|item| item["encrypted_content"]
+            .as_str()
+            .is_some_and(|c| !c.is_empty())),
+        "{reasoning:#?}"
+    );
     let answer = assistants.last().expect("an answer");
     assert!(!item_text(answer).trim().is_empty(), "{answer:#?}");
 }

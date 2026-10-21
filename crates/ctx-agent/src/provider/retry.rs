@@ -89,22 +89,10 @@ impl Failure {
     }
 
     /// An error object, sent as a stream event, as the `error` of a Chat
-    /// chunk or as a 200 body, classified as a response of the status its
-    /// `error.code` gives when that is an integer from 400 to 599, else of
-    /// the status its `error.type` stands for.
+    /// chunk or as a 200 body, classified as a response of the status it
+    /// stands for (see [`object_status`]).
     pub fn from_error_body(body: &Value) -> Self {
-        let status = body
-            .pointer("/error/code")
-            .and_then(Value::as_u64)
-            .and_then(|code| u16::try_from(code).ok())
-            .filter(|code| (400..=599).contains(code))
-            .unwrap_or_else(|| {
-                error_status(
-                    body.pointer("/error/type")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default(),
-                )
-            });
+        let status = object_status(body);
         let body = serde_json::to_vec(body).unwrap_or_default();
         let mut failure = Self::http(status, &body, None, SystemTime::now());
         failure.status = None;
@@ -116,6 +104,109 @@ impl Failure {
         self.status == Some(429)
             || matches!(self.kind, FailureKind::Retryable(RetryReason::RateLimited))
     }
+}
+
+/// The status an error object stands for, the first that applies: an
+/// `error.code` from 400 to 599; the `openrouter.ai` error type, in
+/// `error.metadata` or at the top level; a string `error.code` of the
+/// Responses error codes; the `error.type`; else 500.
+fn object_status(body: &Value) -> u16 {
+    if let Some(code) = body
+        .pointer("/error/code")
+        .and_then(Value::as_u64)
+        .and_then(|code| u16::try_from(code).ok())
+        .filter(|code| (400..=599).contains(code))
+    {
+        return code;
+    }
+    [
+        text(body, "/error/metadata/error_type"),
+        text(body, "/error_type"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(router_status)
+    .or_else(|| text(body, "/error/code").and_then(code_status))
+    .unwrap_or_else(|| error_status(text(body, "/error/type").unwrap_or_default()))
+}
+
+/// The status of an `openrouter.ai` error type.
+fn router_status(kind: &str) -> Option<u16> {
+    Some(match kind {
+        "context_length_exceeded"
+        | "max_tokens_exceeded"
+        | "token_limit_exceeded"
+        | "string_too_long"
+        | "invalid_request"
+        | "invalid_prompt"
+        | "invalid_image"
+        | "image_too_large"
+        | "image_too_small"
+        | "unsupported_image_format"
+        | "image_download_failed" => 400,
+        "authentication" => 401,
+        "payment_required" => 402,
+        "permission_denied" | "content_policy_violation" | "refusal" => 403,
+        "not_found" | "image_not_found" => 404,
+        "precondition_failed" => 412,
+        "payload_too_large" => 413,
+        "unprocessable" => 422,
+        "rate_limit_exceeded" => 429,
+        "server" | "unmapped" => 500,
+        "provider_unavailable" => 502,
+        "provider_overloaded" => 503,
+        "timeout" => 504,
+        _ => return None,
+    })
+}
+
+/// The status of a Responses error code.
+fn code_status(code: &str) -> Option<u16> {
+    Some(match code {
+        "invalid_prompt"
+        | "context_length_exceeded"
+        | "data_residency_mismatch"
+        | "invalid_image"
+        | "invalid_image_format"
+        | "invalid_base64_image"
+        | "invalid_image_url"
+        | "image_too_large"
+        | "image_too_small"
+        | "image_parse_error"
+        | "invalid_image_mode"
+        | "image_file_too_large"
+        | "unsupported_image_media_type"
+        | "empty_image_file"
+        | "failed_to_download_image"
+        | "image_file_not_found" => 400,
+        "invalid_api_key" => 401,
+        "rate_limit_exceeded" | "slow_down" => 429,
+        code if is_billing_code(code) => 429,
+        "server_error" => 500,
+        "server_is_overloaded" => 503,
+        "vector_store_timeout" => 504,
+        _ => return None,
+    })
+}
+
+/// A Responses error code for spend or quota limits.
+fn is_billing_code(code: &str) -> bool {
+    matches!(
+        code,
+        "insufficient_quota"
+            | "credit_balance_exhausted"
+            | "organization_spend_limit_exceeded"
+            | "project_spend_limit_exceeded"
+            | "organization_usage_limit_exceeded"
+    )
+}
+
+/// A Responses error code for a request the content policy refused.
+fn is_policy_code(code: &str) -> bool {
+    matches!(
+        code,
+        "bio_policy" | "misalignment_policy_violation" | "image_content_policy_violation"
+    )
 }
 
 /// The status an Anthropic error type is answered with.
@@ -151,7 +242,9 @@ fn classify(status: u16, json: &Value, message: &str, has_retry_after: bool) -> 
     let code = text(json, "/error/code");
     let router_type =
         text(json, "/error/metadata/error_type").or_else(|| text(json, "/error_type"));
-    if matches!(router_type, Some("content_policy_violation" | "refusal")) {
+    if matches!(router_type, Some("content_policy_violation" | "refusal"))
+        || code.is_some_and(is_policy_code)
+    {
         return FailureKind::Refusal;
     }
     if is_overflow(status, message, error_type, code, router_type) {
@@ -172,15 +265,8 @@ fn classify(status: u16, json: &Value, message: &str, has_retry_after: bool) -> 
     if status == 402 && in_flight && has_retry_after {
         return FailureKind::Retryable(RetryReason::RateLimited);
     }
-    let billing_code = matches!(
-        code,
-        Some(
-            "credit_balance_exhausted"
-                | "organization_spend_limit_exceeded"
-                | "project_spend_limit_exceeded"
-                | "organization_usage_limit_exceeded"
-        )
-    ) || error_type == Some("insufficient_quota")
+    let billing_code = code.is_some_and(is_billing_code)
+        || error_type == Some("insufficient_quota")
         || text(json, "/error/details/error_code") == Some("enforced_spend_limit_reached");
     let usage_limit = status == 400
         && message.contains("You have reached your specified")
@@ -439,6 +525,81 @@ mod tests {
             assert_eq!(failure.kind, kind, "{error}");
             assert_eq!(failure.status, None, "{error}");
         }
+    }
+
+    #[test]
+    fn error_objects_read_router_types_then_string_codes_then_types() {
+        let object = |body: Value| Failure::from_error_body(&body).kind;
+        let router = |kind: &str| json!({"error": {"code": "server_error", "message": "x"}, "error_type": kind});
+        assert_eq!(object(router("authentication")), FailureKind::Auth);
+        assert_eq!(
+            object(router("context_length_exceeded")),
+            FailureKind::Overflow
+        );
+        assert_eq!(object(router("payment_required")), FailureKind::Billing);
+        assert_eq!(object(router("refusal")), FailureKind::Refusal);
+        assert_eq!(
+            object(router("timeout")),
+            FailureKind::Retryable(RetryReason::Server)
+        );
+        assert_eq!(
+            object(json!({"error": {"code": 401, "message": "x"}, "error_type": "timeout"})),
+            FailureKind::Auth
+        );
+        assert_eq!(
+            object(json!({"error": {"code": "server_error", "message": "x",
+                                    "metadata": {"error_type": "not_found"}}})),
+            FailureKind::Other
+        );
+        let code = |code: &str| json!({"error": {"code": code, "message": "x"}});
+        for (name, kind) in [
+            ("invalid_prompt", FailureKind::Other),
+            ("invalid_base64_image", FailureKind::Other),
+            ("context_length_exceeded", FailureKind::Overflow),
+            ("invalid_api_key", FailureKind::Auth),
+            ("bio_policy", FailureKind::Refusal),
+            ("misalignment_policy_violation", FailureKind::Refusal),
+            ("image_content_policy_violation", FailureKind::Refusal),
+            (
+                "rate_limit_exceeded",
+                FailureKind::Retryable(RetryReason::RateLimited),
+            ),
+            (
+                "slow_down",
+                FailureKind::Retryable(RetryReason::RateLimited),
+            ),
+            ("insufficient_quota", FailureKind::Billing),
+            ("organization_spend_limit_exceeded", FailureKind::Billing),
+            ("server_error", FailureKind::Retryable(RetryReason::Server)),
+            (
+                "server_is_overloaded",
+                FailureKind::Retryable(RetryReason::Server),
+            ),
+            (
+                "vector_store_timeout",
+                FailureKind::Retryable(RetryReason::Server),
+            ),
+        ] {
+            assert_eq!(object(code(name)), kind, "{name}");
+        }
+        assert_eq!(
+            object(json!({"error": {"code": "unknown_code", "type": "authentication_error"}})),
+            FailureKind::Auth
+        );
+        assert_eq!(
+            object(json!({"error": {"code": "unknown_code"}})),
+            FailureKind::Retryable(RetryReason::Server)
+        );
+    }
+
+    #[test]
+    fn policy_and_quota_codes_on_http_errors() {
+        let body = |code: &str| json!({"error": {"code": code, "message": "x"}});
+        assert_eq!(http(400, &body("bio_policy")).kind, FailureKind::Refusal);
+        assert_eq!(
+            http(429, &body("insufficient_quota")).kind,
+            FailureKind::Billing
+        );
     }
 
     #[test]

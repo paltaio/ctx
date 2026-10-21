@@ -2,25 +2,19 @@
 //! out on an attempt thread and its events are read the way the worker's
 //! main thread reads them.
 
-use std::collections::BTreeMap;
-use std::sync::mpsc;
-use std::time::Duration;
-
 use serde_json::{Value, json};
 
 use super::*;
 use crate::config::CacheTtl;
-use crate::protocol::{Capabilities, Effort, InlineProvider, RetryReason, Secret, Stop, Usage};
+use crate::protocol::{Capabilities, Effort, InlineProvider, RetryReason, Usage};
 use crate::provider::fake::{
     Block as FakeBlock, FakeProvider, Frame, Reply, Tokens, chat_stream, openai_error,
 };
-use crate::provider::http::{self, AttemptEvent};
-use crate::provider::{
-    CapabilitySource, Codec, FailureKind, Response, ToolDef, ToolResultMessage, request_fields,
+use crate::provider::test_support::{
+    anthropic_item, assistant, call_part, caps, failed, output, result, sent_json, text, user,
 };
-use crate::store::AssistantRecord;
+use crate::provider::{FailureKind, request_fields, test_support};
 
-const WAIT: Duration = Duration::from_secs(10);
 const TOKENS: Tokens = Tokens {
     input: 120,
     output: 7,
@@ -30,44 +24,9 @@ const TOKENS: Tokens = Tokens {
 };
 
 fn provider(base_url: &str) -> InlineProvider {
-    InlineProvider {
-        dialect: Dialect::Chat,
-        base_url: base_url.to_owned(),
-        allow_http: false,
-        api_key: Some(Secret::new("sk-test")),
-        auth: None,
-        headers: BTreeMap::new(),
-        default_model: None,
-        capabilities: None,
-        models: BTreeMap::new(),
-    }
+    test_support::provider(Dialect::Chat, base_url)
 }
 
-fn caps(provider: &InlineProvider, model: &str) -> CapabilitySet {
-    CapabilitySet::resolve(CapabilitySource::from(provider), model)
-}
-
-fn tools() -> Vec<ToolDef> {
-    vec![
-        ToolDef {
-            name: "read".into(),
-            description: "Read a file.".into(),
-            schema: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
-        },
-        ToolDef {
-            name: "shell".into(),
-            description: "Run a command.".into(),
-            schema: json!({"type": "object"}),
-        },
-    ]
-}
-
-fn user(text: &str) -> Message {
-    Message::User(vec![StoredPart::Text { text: text.into() }])
-}
-
-/// The request of one step that sends `messages` with `system` and the
-/// two tools on `provider` at `effort`.
 fn build(
     provider: &InlineProvider,
     model: &str,
@@ -75,50 +34,15 @@ fn build(
     messages: &[Message],
     effort: Option<Effort>,
 ) -> HttpRequest {
-    let caps = caps(provider, model);
-    let fields =
-        request_fields(Dialect::Chat, model, &caps, effort, true).expect("the binding runs");
-    request(&RequestInput {
-        provider,
-        model,
-        session: "s1",
-        system,
-        messages,
-        tools: &tools(),
-        caps: &caps,
-        fields: &fields.fields,
-        cache_ttl: CacheTtl::FiveMinutes,
-        dir: Path::new("/nonexistent"),
-    })
+    test_support::build(request, provider, model, system, messages, effort)
 }
 
-fn sent_json(sent: &HttpRequest) -> Value {
-    serde_json::from_slice(&sent.body).expect("a JSON body")
-}
-
-/// Sends one step to a fake with `reply` scripted and reads its response
-/// to the end.
 fn run(reply: Reply) -> (Vec<Emit>, Outcome, FakeProvider) {
-    let fake = FakeProvider::start([reply]);
-    let provider = provider(&fake.base_url());
-    let request = build(&provider, "fake-model", "be brief", &[user("hi")], None);
-    let (tx, rx) = mpsc::channel();
-    let _attempt = http::start(request, 256 << 10, move |event| tx.send(event).is_ok())
-        .expect("the attempt starts");
-    let mut response = Response::new(Codec::Chat);
-    let mut emits = Vec::new();
-    loop {
-        let event: AttemptEvent = rx.recv_timeout(WAIT).expect("the attempt goes on");
-        if let Some(outcome) = response.on_event(event, &mut emits) {
-            return (emits, outcome, fake);
-        }
-    }
+    test_support::step(Dialect::Chat, request, reply)
 }
 
-/// Runs a stream of `frames`.
 fn stream(frames: Vec<Frame>) -> (Vec<Emit>, Outcome) {
-    let (emits, outcome, _fake) = run(Reply::sse(frames));
-    (emits, outcome)
+    test_support::stream(Dialect::Chat, request, frames)
 }
 
 /// A chunk whose choice 0 carries `delta`.
@@ -140,26 +64,6 @@ fn finish(reason: &str) -> Frame {
 fn chat_usage(prompt: u64, completion: u64) -> Value {
     json!({"prompt_tokens": prompt, "completion_tokens": completion,
            "total_tokens": prompt + completion})
-}
-
-fn output(outcome: Outcome) -> StepOutput {
-    outcome.expect("the step completes")
-}
-
-fn failed(outcome: Outcome) -> Failure {
-    match outcome {
-        Err(failure) => failure,
-        Ok(output) => unreachable!("the step should fail, got {output:?}"),
-    }
-}
-
-fn call_part(id: &str, name: &str, args: &str) -> NeutralPart {
-    NeutralPart::ToolCall {
-        call_id: id.into(),
-        name: name.into(),
-        args: args.into(),
-        extras: None,
-    }
 }
 
 fn tool_calls(output: &StepOutput) -> Vec<(String, String, String)> {
@@ -737,59 +641,6 @@ fn only_choice_zero_is_read() {
     assert_eq!(output(outcome).stop, StepStop::End);
 }
 
-fn chat_item(base_url: &str, model: &str, native: Value, parts: Vec<NeutralPart>) -> Message {
-    Message::from(AssistantRecord {
-        at: String::new(),
-        id: 3,
-        turn: 1,
-        step: 1,
-        provider: "p".into(),
-        dialect: Dialect::Chat,
-        base_url: base_url.into(),
-        model: model.into(),
-        parts,
-        native: Native {
-            dialect: Dialect::Chat,
-            json: native,
-        },
-        stop: Stop::ToolUse,
-        usage: Usage::default(),
-    })
-}
-
-fn anthropic_item(parts: Vec<NeutralPart>) -> Message {
-    Message::from(AssistantRecord {
-        at: String::new(),
-        id: 5,
-        turn: 1,
-        step: 2,
-        provider: "a".into(),
-        dialect: Dialect::Anthropic,
-        base_url: "https://api.anthropic.com".into(),
-        model: "claude-opus-5-5".into(),
-        parts,
-        native: Native {
-            dialect: Dialect::Anthropic,
-            json: json!([]),
-        },
-        stop: Stop::ToolUse,
-        usage: Usage::default(),
-    })
-}
-
-fn result(call_id: &str, ok: bool, content: Vec<StoredPart>) -> Message {
-    Message::ToolResult(ToolResultMessage {
-        call_id: call_id.into(),
-        name: "read".into(),
-        ok,
-        content,
-    })
-}
-
-fn text(text: &str) -> StoredPart {
-    StoredPart::Text { text: text.into() }
-}
-
 #[test]
 fn the_request_sends_its_keys_in_order_with_the_conversation() {
     let mut provider = provider("https://api.openai.com/v1/");
@@ -976,7 +827,8 @@ fn reasoned(base_url: &str, model: &str) -> Message {
         "reasoning_details": [{"type": "reasoning.text", "text": "r"}],
         "tool_calls": [{"id": "call_1", "type": "function", "extra_content": {"sig": 1},
                         "function": {"name": "read", "arguments": "{}"}}]});
-    chat_item(
+    assistant(
+        Dialect::Chat,
         base_url,
         model,
         native,
@@ -1022,7 +874,13 @@ fn a_required_echo_field_is_written_empty_when_the_message_has_none() {
                         "function": {"name": "read", "arguments": "{}"}}]});
     let messages = [
         user("hi"),
-        chat_item(base, model, plain, vec![call_part("c1", "read", "{}")]),
+        assistant(
+            Dialect::Chat,
+            base,
+            model,
+            plain,
+            vec![call_part("c1", "read", "{}")],
+        ),
         result("c1", true, vec![text("A")]),
         anthropic_item(vec![NeutralPart::Text { text: "ok".into() }]),
         user("more"),

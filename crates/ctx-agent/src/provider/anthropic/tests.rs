@@ -2,9 +2,7 @@
 //! an attempt thread and its events are read the way the worker's main
 //! thread reads them.
 
-use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::mpsc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -14,55 +12,17 @@ use crate::protocol::{InlineProvider, RetryReason, Stop, Thinking, Usage};
 use crate::provider::fake::{
     Block as FakeBlock, FakeProvider, Frame, Reply, Tokens, anthropic_error, anthropic_stream,
 };
-use crate::provider::http::{self, AttemptEvent};
-use crate::provider::{
-    CapabilitySource, Codec, FailureKind, Outcome, Response, ToolDef, ToolResultMessage,
-    request_fields,
-};
-use crate::store::AssistantRecord;
-
-const WAIT: Duration = Duration::from_secs(10);
+use crate::provider::test_support::{caps, failed, output, result, sent_json, text, tools, user};
+use crate::provider::{FailureKind, Outcome, ToolDef, request_fields, test_support};
 
 fn provider(base_url: &str) -> InlineProvider {
-    InlineProvider {
-        dialect: Dialect::Anthropic,
-        base_url: base_url.to_owned(),
-        allow_http: false,
-        api_key: Some(crate::protocol::Secret::new("sk-test")),
-        auth: None,
-        headers: BTreeMap::new(),
-        default_model: None,
-        capabilities: None,
-        models: BTreeMap::new(),
-    }
+    test_support::provider(Dialect::Anthropic, base_url)
 }
 
-fn caps(provider: &InlineProvider, model: &str) -> CapabilitySet {
-    CapabilitySet::resolve(CapabilitySource::from(provider), model)
-}
-
-fn tools() -> Vec<ToolDef> {
-    vec![
-        ToolDef {
-            name: "read".into(),
-            description: "Read a file.".into(),
-            schema: json!({"type": "object"}),
-        },
-        ToolDef {
-            name: "shell".into(),
-            description: "Run a command.".into(),
-            schema: json!({"type": "object"}),
-        },
-    ]
-}
-
-fn user(text: &str) -> Message {
-    Message::User(vec![StoredPart::Text { text: text.into() }])
-}
-
-/// The request of one step that sends `messages` to `fake`.
-fn step_request(fake: &FakeProvider, messages: &[Message]) -> HttpRequest {
-    let provider = provider(&fake.base_url());
+/// The request of one step that sends `messages` to the provider at
+/// `base_url`.
+fn step_request(base_url: &str, messages: &[Message]) -> HttpRequest {
+    let provider = provider(base_url);
     let caps = caps(&provider, "claude-sonnet-5-5");
     let fields = request_fields(Dialect::Anthropic, "claude-sonnet-5-5", &caps, None, true)
         .expect("the binding runs");
@@ -83,19 +43,9 @@ fn step_request(fake: &FakeProvider, messages: &[Message]) -> HttpRequest {
 /// Sends one step to a fake with `reply` scripted and reads its response
 /// to the end.
 fn run(reply: Reply) -> (Vec<Emit>, Outcome, FakeProvider) {
-    let fake = FakeProvider::start([reply]);
-    let request = step_request(&fake, &[user("hi")]);
-    let (tx, rx) = mpsc::channel();
-    let _attempt = http::start(request, 256 << 10, move |event| tx.send(event).is_ok())
-        .expect("the attempt starts");
-    let mut response = Response::new(Codec::Anthropic);
-    let mut emits = Vec::new();
-    loop {
-        let event: AttemptEvent = rx.recv_timeout(WAIT).expect("the attempt goes on");
-        if let Some(outcome) = response.on_event(event, &mut emits) {
-            return (emits, outcome, fake);
-        }
-    }
+    test_support::run(Dialect::Anthropic, reply, |base_url| {
+        step_request(base_url, &[user("hi")])
+    })
 }
 
 fn event(data: &Value) -> Frame {
@@ -132,17 +82,6 @@ fn message_stop() -> Value {
 
 fn ping() -> Frame {
     event(&json!({"type": "ping"}))
-}
-
-fn output(outcome: Outcome) -> StepOutput {
-    outcome.expect("the step completes")
-}
-
-fn failed(outcome: Outcome) -> Failure {
-    match outcome {
-        Err(failure) => failure,
-        Ok(output) => unreachable!("the step should fail, got {output:?}"),
-    }
 }
 
 #[test]
@@ -591,23 +530,13 @@ fn an_omitted_thinking_block_is_stored_with_its_signature_and_shows_nothing() {
 }
 
 fn assistant(model: &str, native: Value, parts: Vec<NeutralPart>) -> Message {
-    Message::from(AssistantRecord {
-        at: String::new(),
-        id: 3,
-        turn: 1,
-        step: 1,
-        provider: "p".into(),
-        dialect: Dialect::Anthropic,
-        base_url: "https://api.anthropic.com".into(),
-        model: model.into(),
+    test_support::assistant(
+        Dialect::Anthropic,
+        "https://api.anthropic.com",
+        model,
+        native,
         parts,
-        native: Native {
-            dialect: Dialect::Anthropic,
-            json: native,
-        },
-        stop: Stop::End,
-        usage: Usage::default(),
-    })
+    )
 }
 
 /// A conversation with a native replay, a neutral replay to another
@@ -623,12 +552,7 @@ fn conversation(model: &str, native: &Value) -> Vec<Message> {
         user("<environment>\n</environment>"),
         user("hi"),
         assistant(model, native.clone(), Vec::new()),
-        Message::ToolResult(ToolResultMessage {
-            call_id: "toolu_1".into(),
-            name: "read".into(),
-            ok: true,
-            content: vec![StoredPart::Text { text: "A".into() }],
-        }),
+        result("toolu_1", true, vec![text("A")]),
         assistant(
             "claude-opus-5-5",
             json!([]),
@@ -644,14 +568,7 @@ fn conversation(model: &str, native: &Value) -> Vec<Message> {
                 call,
             ],
         ),
-        Message::ToolResult(ToolResultMessage {
-            call_id: "call:1".into(),
-            name: "read".into(),
-            ok: false,
-            content: vec![StoredPart::Text {
-                text: "missing".into(),
-            }],
-        }),
+        result("call:1", false, vec![text("missing")]),
         user("more"),
     ]
 }
@@ -699,7 +616,7 @@ fn the_request_carries_auth_cache_breakpoints_and_the_conversation() {
             ("X-Title", "ctx"),
         ]
     );
-    let body: Value = serde_json::from_slice(&sent.body).expect("JSON body");
+    let body = sent_json(&sent);
     assert_eq!(body["model"], model);
     assert_eq!(body["stream"], true);
     assert_eq!(body["max_tokens"], 32_000);
@@ -712,7 +629,8 @@ fn the_request_carries_auth_cache_breakpoints_and_the_conversation() {
     assert_eq!(
         body["tools"],
         json!([
-            {"name": "read", "description": "Read a file.", "input_schema": {"type": "object"}},
+            {"name": "read", "description": "Read a file.",
+             "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}},
             {"name": "shell", "description": "Run a command.", "input_schema": {"type": "object"}}
         ])
     );
@@ -779,7 +697,7 @@ fn auth_follows_the_profile_and_no_cache_mode_sends_no_breakpoints() {
             .iter()
             .any(|n| n == "x-api-key" || n == "authorization")
     );
-    let body: Value = serde_json::from_slice(&sent.body).expect("JSON body");
+    let body = sent_json(&sent);
     assert!(body.get("system").is_none());
     assert!(body.get("cache_control").is_none());
     assert!(body["tools"][1].get("cache_control").is_none());
@@ -803,7 +721,7 @@ fn without_system_text_the_prefix_breakpoint_goes_on_the_last_tool() {
             cache_ttl: CacheTtl::FiveMinutes,
             dir: Path::new("/nonexistent"),
         });
-        serde_json::from_slice::<Value>(&sent.body).expect("JSON body")
+        sent_json(&sent)
     };
     let body = build("", &tools());
     assert!(body.get("system").is_none());
@@ -889,23 +807,16 @@ fn a_replay_to_the_same_model_keeps_thinking_blocks_verbatim() {
         Tokens::default(),
     )));
     let output = output(outcome);
-    let record = AssistantRecord {
-        at: String::new(),
-        id: 3,
-        turn: 1,
-        step: 1,
-        provider: "p".into(),
-        dialect: Dialect::Anthropic,
-        base_url: fake.base_url(),
-        model: "claude-sonnet-5-5".into(),
-        parts: output.parts,
-        native: output.native.clone(),
-        stop: Stop::End,
-        usage: Usage::default(),
-    };
-    let messages = [user("hi"), Message::from(record), user("again")];
-    let sent = step_request(&fake, &messages);
-    let body: Value = serde_json::from_slice(&sent.body).expect("JSON body");
+    let replayed = test_support::assistant(
+        Dialect::Anthropic,
+        &fake.base_url(),
+        "claude-sonnet-5-5",
+        output.native.json.clone(),
+        output.parts,
+    );
+    let messages = [user("hi"), replayed, user("again")];
+    let sent = step_request(&fake.base_url(), &messages);
+    let body = sent_json(&sent);
     assert_eq!(body["messages"][1]["content"], output.native.json);
     assert_eq!(
         body["messages"][1]["content"][0],

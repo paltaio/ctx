@@ -10,32 +10,29 @@ use super::http::{AttemptEvent, Head};
 use super::message::{Emit, StepOutput};
 use super::retry::Failure;
 use super::sse::{MAX_EVENT_BYTES, SseReader};
-use super::{anthropic, chat};
-
-/// The dialect codec a response is read with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Codec {
-    Anthropic,
-    Chat,
-}
+use super::{anthropic, chat, responses};
+use crate::protocol::Dialect;
 
 #[derive(Debug)]
 enum Decoder {
     Anthropic(anthropic::Stream),
+    Responses(responses::Stream),
     Chat(chat::Stream),
 }
 
 impl Decoder {
-    fn new(codec: Codec) -> Self {
-        match codec {
-            Codec::Anthropic => Self::Anthropic(anthropic::Stream::default()),
-            Codec::Chat => Self::Chat(chat::Stream::default()),
+    fn new(dialect: Dialect) -> Self {
+        match dialect {
+            Dialect::Anthropic => Self::Anthropic(anthropic::Stream::default()),
+            Dialect::Responses => Self::Responses(responses::Stream::default()),
+            Dialect::Chat => Self::Chat(chat::Stream::default()),
         }
     }
 
     fn event(&mut self, data: &str, out: &mut Vec<Emit>) -> Result<(), Failure> {
         match self {
             Self::Anthropic(stream) => stream.event(data, out),
+            Self::Responses(stream) => stream.event(data, out),
             Self::Chat(stream) => stream.event(data, out),
         }
     }
@@ -43,6 +40,7 @@ impl Decoder {
     fn is_done(&self) -> bool {
         match self {
             Self::Anthropic(stream) => stream.is_done(),
+            Self::Responses(stream) => stream.is_done(),
             Self::Chat(stream) => stream.is_done(),
         }
     }
@@ -51,6 +49,7 @@ impl Decoder {
     fn finish(&self, out: &mut Vec<Emit>) -> Outcome {
         match self {
             Self::Anthropic(stream) => Ok(stream.finish()),
+            Self::Responses(stream) => stream.finish(),
             Self::Chat(stream) => stream.finish(out),
         }
     }
@@ -59,6 +58,7 @@ impl Decoder {
     fn end_of_body(&self, out: &mut Vec<Emit>) -> Outcome {
         match self {
             Self::Anthropic(_) => Err(incomplete()),
+            Self::Responses(stream) => stream.end_of_body(),
             Self::Chat(stream) => stream.end_of_body(out),
         }
     }
@@ -66,6 +66,7 @@ impl Decoder {
     fn text(&self) -> String {
         match self {
             Self::Anthropic(stream) => stream.text(),
+            Self::Responses(stream) => stream.text().to_owned(),
             Self::Chat(stream) => stream.text().to_owned(),
         }
     }
@@ -73,6 +74,7 @@ impl Decoder {
     fn reasoning(&self) -> String {
         match self {
             Self::Anthropic(stream) => stream.reasoning(),
+            Self::Responses(stream) => stream.reasoning().to_owned(),
             Self::Chat(stream) => stream.reasoning().to_owned(),
         }
     }
@@ -102,7 +104,7 @@ pub type Outcome = Result<StepOutput, Failure>;
 /// One attempt's response as read so far.
 #[derive(Debug)]
 pub struct Response {
-    codec: Codec,
+    dialect: Dialect,
     body: Body,
     /// The stream's decoder, kept once the stream is done so its text
     /// stays readable.
@@ -110,9 +112,9 @@ pub struct Response {
 }
 
 impl Response {
-    pub fn new(codec: Codec) -> Self {
+    pub fn new(dialect: Dialect) -> Self {
         Self {
-            codec,
+            dialect,
             body: Body::Waiting,
             decoder: None,
         }
@@ -127,7 +129,7 @@ impl Response {
                 self.body = match head.status {
                     200 if is_event_stream(head.content_type.as_deref()) => Body::Stream {
                         sse: SseReader::default(),
-                        decoder: Decoder::new(self.codec),
+                        decoder: Decoder::new(self.dialect),
                     },
                     200 => Body::Json(Vec::new()),
                     _ => Body::Error {

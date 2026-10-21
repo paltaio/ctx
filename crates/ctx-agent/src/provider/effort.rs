@@ -60,7 +60,8 @@ pub fn request_fields(
             if caps.reasoning_summary && show_reasoning && effort != Some(Effort::None) {
                 reasoning.insert("summary".into(), "auto".into());
             }
-            if !reasoning.is_empty() {
+            // A model that takes no effort refuses a `reasoning` object.
+            if !reasoning.is_empty() && !caps.efforts.is_empty() {
                 fields.insert("reasoning".into(), reasoning.into());
             }
         }
@@ -390,6 +391,11 @@ mod tests {
             xai(Some(Effort::Minimal))["reasoning"],
             json!({"effort": "minimal"})
         );
+        let mut no_efforts = caps(Dialect::Responses, openai, "gpt-4.1");
+        no_efforts.efforts.clear();
+        let sent = request_fields(Dialect::Responses, "gpt-4.1", &no_efforts, None, true)
+            .expect("no effort is accepted");
+        assert_eq!(sent.fields.get("reasoning"), None);
     }
 
     #[test]

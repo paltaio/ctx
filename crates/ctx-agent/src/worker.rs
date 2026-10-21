@@ -1048,9 +1048,6 @@ impl Worker {
         };
         check_binding(provider.into(), summary.model(), summary.effort())
             .map_err(|e| e.to_string())?;
-        if let Some(message) = step::unsupported(provider.dialect) {
-            return Err(message);
-        }
         Ok(Resolved {
             name: summary.provider().name().to_owned(),
             provider: provider.clone(),

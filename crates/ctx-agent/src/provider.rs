@@ -7,10 +7,12 @@ pub mod anthropic;
 mod attachment;
 mod capability;
 pub mod chat;
+mod codec;
 mod effort;
 pub mod http;
 mod message;
 mod response;
+pub mod responses;
 mod retry;
 mod sse;
 mod tokens;
@@ -19,6 +21,8 @@ mod tokens;
 pub(crate) mod fake;
 #[cfg(test)]
 mod fake_tests;
+#[cfg(test)]
+mod test_support;
 
 pub use capability::{BindingError, CapabilitySet, CapabilitySource, WINDOW_MARGIN, check_binding};
 pub use effort::{RequestFields, request_fields, sent_max_tokens};
@@ -26,7 +30,7 @@ pub use message::{
     AssistantMessage, Emit, Endpoint, Message, Replay, RequestInput, StepOutput, StepStop, ToolDef,
     ToolResultMessage, anthropic_tool_id, parse_arguments,
 };
-pub use response::{Codec, Outcome, Response};
+pub use response::{Outcome, Response};
 pub(crate) use retry::cut;
 pub use retry::{Failure, FailureKind, RetryAfter, random_draw, retry_delay};
 pub use tokens::{Accounting, Estimate, Projection, ceiling, normalize_usage};

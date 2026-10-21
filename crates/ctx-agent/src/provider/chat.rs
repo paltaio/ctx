@@ -7,13 +7,14 @@ use serde_json::{Map, Value, json};
 
 use super::attachment::{self, PDF};
 use super::capability::CapabilitySet;
+use super::codec::{bearer_request, content_filter_stop, refusal_stop};
 use super::http::HttpRequest;
 use super::message::{
     AssistantMessage, Emit, Endpoint, Message, Replay, RequestInput, StepOutput, StepStop,
     ToolResultMessage, parse_arguments,
 };
 use super::response::Outcome;
-use super::retry::{Failure, FailureKind, cut};
+use super::retry::{Failure, FailureKind};
 use super::tokens::normalize_usage;
 use crate::base64;
 use crate::protocol::{CacheMode, Dialect, ReasoningEcho, RetryReason, SystemRole};
@@ -24,8 +25,6 @@ const REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasonin
 /// Keys of a tool call fragment that are read; every other key is kept
 /// with the call.
 const CALL_KEYS: [&str; 4] = ["index", "id", "type", "function"];
-/// Refusal messages are kept up to this many bytes.
-const REFUSAL_BYTES: usize = 2048;
 
 /// The `POST /chat/completions` request of a step. Body keys go out in a
 /// fixed order.
@@ -88,34 +87,7 @@ pub fn request(input: &RequestInput<'_>) -> HttpRequest {
         body.push(("prompt_cache_key", input.session.into()));
     }
 
-    let mut headers = vec![("content-type".to_owned(), "application/json".to_owned())];
-    if let Some(key) = &provider.api_key {
-        headers.push((
-            "authorization".to_owned(),
-            format!("Bearer {}", key.expose()),
-        ));
-    }
-    for (name, value) in &provider.headers {
-        headers.retain(|(set, _)| !set.eq_ignore_ascii_case(name));
-        headers.push((name.clone(), value.clone()));
-    }
-    HttpRequest {
-        url: format!(
-            "{}/chat/completions",
-            provider.base_url.trim_end_matches('/')
-        ),
-        headers,
-        body: object(&body).into_bytes(),
-    }
-}
-
-/// A JSON object with its keys in the given order.
-fn object(fields: &[(&str, Value)]) -> String {
-    let fields: Vec<String> = fields
-        .iter()
-        .map(|(name, value)| format!("{}:{value}", Value::from(*name)))
-        .collect();
-    format!("{{{}}}", fields.join(","))
+    bearer_request(provider, "/chat/completions", &body)
 }
 
 fn ephemeral() -> Value {
@@ -542,9 +514,7 @@ impl Stream {
                     }
                     StepStop::Length { cut_call }
                 }
-                "content_filter" => StepStop::Refusal {
-                    message: "the provider's content filter stopped the output".to_owned(),
-                },
+                "content_filter" => content_filter_stop(),
                 "error" => StepStop::Error {
                     message: "the provider ended the output with an error".to_owned(),
                 },
@@ -553,10 +523,7 @@ impl Stream {
                 },
             }
         } else {
-            let message = format!("the model refused the request: {}", self.refusal);
-            StepStop::Refusal {
-                message: cut(&message, REFUSAL_BYTES).to_owned(),
-            }
+            refusal_stop(&self.refusal)
         };
         Ok(self.output(&calls, stop))
     }

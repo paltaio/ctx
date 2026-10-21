@@ -21,8 +21,8 @@ use crate::protocol::{
 };
 use crate::provider::http::{self, Attempt, AttemptEvent};
 use crate::provider::{
-    CapabilitySet, Codec, Emit, Estimate, Failure, FailureKind, RequestInput, Response, StepOutput,
-    StepStop, anthropic, chat, random_draw, request_fields, retry_delay,
+    CapabilitySet, Emit, Estimate, Failure, FailureKind, RequestInput, Response, StepOutput,
+    StepStop, anthropic, chat, random_draw, request_fields, responses, retry_delay,
 };
 use crate::store::{AssistantRecord, Item, NeutralPart, StoreError, StoredPart, UserRecord};
 
@@ -30,8 +30,6 @@ use crate::store::{AssistantRecord, Item, NeutralPart, StoreError, StoredPart, U
 const IDLE: Duration = Duration::from_mins(1);
 /// `inflight.text` and `inflight.reasoning` keep this many bytes at most.
 const INFLIGHT_BYTES: usize = 64 << 10;
-/// Why a responses binding cannot run a turn in this build.
-const NO_CODEC: &str = "the responses dialect is not available in this build";
 /// Sent to the model after a Length stop cut one of its tool calls.
 const CUT_CALL_NOTE: &str =
     "[your last tool call was cut off by the output limit; make smaller calls]";
@@ -385,12 +383,11 @@ impl Worker {
             cache_ttl: self.config.cache_ttl,
             dir: self.session.dir(),
         };
-        let Some(codec) = codec(binding.provider.dialect) else {
-            return self.end_with(&End::failed(Reason::ProviderUnavailable, NO_CODEC));
-        };
-        let request = match codec {
-            Codec::Anthropic => anthropic::request(&input),
-            Codec::Chat => chat::request(&input),
+        let dialect = binding.provider.dialect;
+        let request = match dialect {
+            Dialect::Anthropic => anthropic::request(&input),
+            Dialect::Responses => responses::request(&input),
+            Dialect::Chat => chat::request(&input),
         };
         let request_bytes = request.body.len() as u64;
         self.attempts += 1;
@@ -414,7 +411,7 @@ impl Worker {
             step.phase = Phase::Live(Box::new(Live {
                 id,
                 attempt,
-                response: Response::new(codec),
+                response: Response::new(dialect),
                 last_byte: Instant::now(),
                 emitted: false,
                 request_bytes,
@@ -733,20 +730,6 @@ impl Worker {
             context,
         }));
     }
-}
-
-/// The codec that runs `dialect`, when this build has one.
-fn codec(dialect: Dialect) -> Option<Codec> {
-    match dialect {
-        Dialect::Anthropic => Some(Codec::Anthropic),
-        Dialect::Chat => Some(Codec::Chat),
-        Dialect::Responses => None,
-    }
-}
-
-/// Why `dialect` cannot run a turn in this build, when it cannot.
-pub(super) fn unsupported(dialect: Dialect) -> Option<String> {
-    codec(dialect).is_none().then(|| NO_CODEC.to_owned())
 }
 
 #[cfg(test)]
