@@ -9,9 +9,10 @@
 
 mod link;
 mod report;
+mod resume;
 mod turn;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -42,6 +43,7 @@ use crate::store::{
 };
 use crate::tools::group::Groups;
 use link::{Msg, Output};
+use resume::OpenTurn;
 use turn::{Binding, End};
 
 /// Stack size of the stdin thread, which starts before `internal.init`
@@ -63,7 +65,7 @@ pub fn run(state_dir: PathBuf, sid: String) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let mut out = Output::new();
-    let (id, init) = match wait_for_init(&rx) {
+    let (id, mut init) = match wait_for_init(&rx) {
         Ok(Some(found)) => found,
         Ok(None) => return ExitCode::SUCCESS,
         Err(message) => {
@@ -90,8 +92,15 @@ pub fn run(state_dir: PathBuf, sid: String) -> ExitCode {
     for skipped in &loaded.skipped {
         log::warn(skipped);
     }
+    let open = if init.resume {
+        let pending: BTreeSet<u64> = session.pending_inputs().map(|q| q.q).collect();
+        resume::open_turn(&loaded.records, &pending)
+    } else {
+        None
+    };
+    let resume_error = init.resume_provider_error.take();
     let mut worker = Worker::new(sid, session, out, rx, cancel, init);
-    match worker.start(id) {
+    match worker.start(id, open, resume_error) {
         Flow::Exit(code) => code,
         Flow::Continue => worker.serve(),
     }
@@ -146,6 +155,18 @@ struct Turn {
     number: u64,
     /// The tool group the turn waits on.
     group: Option<u32>,
+    /// The usage of the turn's stored steps.
+    usage: Usage,
+}
+
+impl Turn {
+    fn new(number: u64) -> Self {
+        Self {
+            number,
+            group: None,
+            usage: Usage::default(),
+        }
+    }
 }
 
 /// How [`Worker::finish_turn`] records a turn's end.
@@ -205,6 +226,7 @@ impl Worker {
         let profiles = init
             .provider
             .into_iter()
+            .chain(init.resume_provider)
             .map(|resolved| (resolved.name.clone(), resolved))
             .collect();
         Self {
@@ -226,22 +248,28 @@ impl Worker {
         }
     }
 
-    /// Answers `internal.init`, closes a turn the transcript left open, and
-    /// starts a turn on the init grant when inputs are pending; with
-    /// nothing pending the grant lapses.
-    fn start(&mut self, id: String) -> Flow {
+    /// Answers `internal.init`. A turn the transcript left open is
+    /// continued when `open` holds it, and closed otherwise; then the init
+    /// grant starts a turn when inputs are pending, or lapses.
+    /// `resume_error` says why the continued turn's binding did not
+    /// resolve.
+    fn start(&mut self, id: String, open: Option<OpenTurn>, resume_error: Option<String>) -> Flow {
         self.reply(ResFrame::ok(id, None));
-        if !self.has_pending() {
-            self.settle();
-        }
-        self.send_state();
-        let begun = self.close_open_turn().and_then(|()| {
-            if self.has_pending() {
-                self.start_turn(None)
-            } else {
-                Ok(())
+        let begun = if let Some(open) = open {
+            self.resume_turn(open, resume_error)
+        } else {
+            if !self.has_pending() {
+                self.settle();
             }
-        });
+            self.send_state();
+            self.close_open_turn().and_then(|()| {
+                if self.has_pending() {
+                    self.start_turn(None)
+                } else {
+                    Ok(())
+                }
+            })
+        };
         match begun {
             Ok(()) => Flow::Continue,
             Err(e) => self.store_failed(&e, None),
@@ -419,6 +447,7 @@ impl Worker {
             status: None,
             usage: None,
             totals: summary.totals(),
+            compact: false,
         };
         self.session.append_state(record)?;
         self.settle();
@@ -567,6 +596,7 @@ impl Worker {
                 status: None,
                 usage: None,
                 totals: summary.totals(),
+                compact: false,
             };
             self.session.append_state(record)?;
             self.send_state();
@@ -637,18 +667,34 @@ impl Worker {
             return Ok(());
         }
         let turn = summary.turn();
-        self.finish_turn(turn, &End::Stale, &EndRecord::WithoutUsage)
+        self.finish_turn(
+            turn,
+            Usage::default(),
+            &End::Stale,
+            &EndRecord::WithoutUsage,
+        )
     }
 
-    /// Announces the end of turn `turn`: `turn.interrupted` for an interrupt
-    /// or an end, then `turn.finished` and `session.state`. Unless `record`
-    /// says to skip it, the end is first written as a state record and
-    /// reported.
-    fn finish_turn(&mut self, turn: u64, end: &End, record: &EndRecord) -> Result<(), StoreError> {
+    /// Announces the end of turn `turn`, whose steps used `usage`:
+    /// `turn.interrupted` for an interrupt or an end, then `turn.finished`
+    /// and `session.state`. Unless `record` says to skip it, the end is
+    /// first written as a state record and reported; a record with usage
+    /// adds it to the session's totals.
+    fn finish_turn(
+        &mut self,
+        turn: u64,
+        usage: Usage,
+        end: &End,
+        record: &EndRecord,
+    ) -> Result<(), StoreError> {
         let (state, reason, status) = end.record();
         if !matches!(record, EndRecord::Skip) {
-            let usage = matches!(record, EndRecord::WithUsage).then(Usage::default);
-            let totals = self.session.summary().totals();
+            let mut totals = self.session.summary().totals();
+            let with_usage = matches!(record, EndRecord::WithUsage);
+            if with_usage {
+                totals.usage.add(&usage);
+            }
+            let usage = with_usage.then_some(usage);
             self.session.append_state(StateRecord {
                 at: String::new(),
                 state,
@@ -657,6 +703,7 @@ impl Worker {
                 status: Some(status),
                 usage,
                 totals,
+                compact: false,
             })?;
             self.send_state();
         }
@@ -671,7 +718,7 @@ impl Worker {
             status,
             stop: None,
             error: end.error(),
-            usage: Usage::default(),
+            usage,
         }));
         self.emit(&Event::SessionState(SessionStateChanged { state, reason }));
         Ok(())
@@ -729,28 +776,78 @@ impl Worker {
                 turns: totals.turns.saturating_add(1),
                 usage: totals.usage,
             },
+            compact: false,
         })?;
-        self.turn = Some(Turn {
-            number,
-            group: None,
-        });
+        self.turn = Some(Turn::new(number));
         self.settle();
         self.send_state();
         self.emit(&Event::SessionState(SessionStateChanged {
             state: SessionState::Running,
             reason: None,
         }));
-        let users = self.append_inputs(number, direct_parts)?;
+        let pending: Vec<Queued> = self.session.pending_inputs().cloned().collect();
+        let users = self.append_inputs(number, pending, direct_parts)?;
         let cause = if !users.is_empty() && users.iter().all(|u| u.origin == Origin::Wake) {
             TurnCause::Wake
         } else {
             TurnCause::Input
         };
+        let inputs = users.iter().map(|u| u.id).collect();
+        let unavailable = self.binding_unavailable();
+        self.run_turn(number, cause, inputs, users, unavailable)
+    }
+
+    /// Continues a turn the transcript shows in progress on the binding on
+    /// disk: a turn waiting for callback results goes on with a `running`
+    /// record, and the init grant is used. Inputs its start took whose
+    /// user items are not on disk become its user items. Its usage goes
+    /// on from the steps stored before. With `binding_error`, its binding
+    /// did not resolve and it fails.
+    fn resume_turn(
+        &mut self,
+        open: OpenTurn,
+        binding_error: Option<String>,
+    ) -> Result<(), StoreError> {
+        self.turn = Some(Turn {
+            usage: open.usage,
+            ..Turn::new(open.turn)
+        });
+        if open.waiting {
+            self.send_state();
+            self.leave_waiting_input()?;
+        } else {
+            self.settle();
+            self.send_state();
+        }
+        let pending: Vec<Queued> = self
+            .session
+            .pending_inputs()
+            .filter(|q| open.taken.contains(&q.q))
+            .cloned()
+            .collect();
+        let users = self.append_inputs(open.turn, pending, None)?;
+        let mut inputs = open.inputs;
+        inputs.extend(users.iter().map(|u| u.id));
+        let unavailable = binding_error.or_else(|| self.binding_unavailable());
+        self.run_turn(open.turn, TurnCause::Resume, inputs, users, unavailable)
+    }
+
+    /// Announces turn `number` with its new user items, then runs its
+    /// steps; with `unavailable`, the turn's binding cannot run and the
+    /// turn fails instead.
+    fn run_turn(
+        &mut self,
+        number: u64,
+        cause: TurnCause,
+        inputs: Vec<u64>,
+        users: Vec<UserRecord>,
+        unavailable: Option<String>,
+    ) -> Result<(), StoreError> {
         self.emit(&Event::TurnStarted(TurnStarted {
             agent_id: self.sid.clone(),
             turn: number,
             cause,
-            inputs: users.iter().map(|u| u.id).collect(),
+            inputs,
         }));
         for user in users {
             let (item, _) = history::fit(
@@ -762,7 +859,7 @@ impl Worker {
             .load();
             self.emit(&Event::ItemAdded(ItemAdded { item }));
         }
-        if let Some(message) = self.binding_unavailable() {
+        if let Some(message) = unavailable {
             return self.end_turn(&End::Failed {
                 kind: Reason::ProviderUnavailable,
                 message,
@@ -771,14 +868,14 @@ impl Worker {
         self.hold()
     }
 
-    /// Appends the pending inputs in `q` order, then `direct`, each as a
-    /// user item of turn `number`.
+    /// Appends `pending` in `q` order, then `direct`, each as a user item
+    /// of turn `number`.
     fn append_inputs(
         &mut self,
         number: u64,
+        pending: Vec<Queued>,
         direct: Option<Vec<InputPart>>,
     ) -> Result<Vec<UserRecord>, StoreError> {
-        let pending: Vec<Queued> = self.session.pending_inputs().cloned().collect();
         let mut items = Vec::new();
         for queued in pending {
             items.push(self.session.append_item(Item::User(UserRecord {
@@ -893,7 +990,7 @@ impl Worker {
             return Ok(());
         };
         self.stop_groups(true);
-        self.finish_turn(turn.number, end, &EndRecord::WithUsage)?;
+        self.finish_turn(turn.number, turn.usage, end, &EndRecord::WithUsage)?;
         self.turn = None;
         Ok(())
     }
@@ -928,7 +1025,7 @@ impl Worker {
                 kind: Reason::Storage,
                 message: err.to_string(),
             };
-            let _ = self.finish_turn(turn.number, &end, &EndRecord::Skip);
+            let _ = self.finish_turn(turn.number, turn.usage, &end, &EndRecord::Skip);
             state.state = SessionState::Failed;
             state.reason = Some(Reason::Storage);
         }

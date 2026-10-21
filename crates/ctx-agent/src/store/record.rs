@@ -196,6 +196,10 @@ pub struct StateRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
     pub totals: Totals,
+    /// On the first `running` record of a turn: the turn compacts the
+    /// session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact: bool,
 }
 
 /// The session's cumulative turn count and usage.

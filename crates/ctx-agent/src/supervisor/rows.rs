@@ -3,12 +3,13 @@
 //! writes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
 use super::conn::Conns;
 use super::{ConnId, WorkerId, count};
 use crate::internal::State;
 use crate::protocol::{ContextUsage, Origin, Reason, Request, SessionRow, SessionState, Snapshot};
-use crate::store::{IndexEntry, Summary};
+use crate::store::{IndexEntry, Summary, SupervisorState};
 
 /// A request that waits for the session's worker to exit.
 #[derive(Debug)]
@@ -19,6 +20,64 @@ pub(super) struct Parked {
     /// For an attach: whether it subscribes the connection. A detach
     /// that arrives while it waits clears it.
     pub(super) subscribe: bool,
+}
+
+/// A restart after the worker's crash. `engine.resumed` follows once the
+/// new worker took its session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Restart {
+    pub(super) attempt: u32,
+    /// The restart waits for its backoff to end.
+    pub(super) backoff: bool,
+    /// When the backoff ends.
+    pub(super) due: Instant,
+}
+
+/// The crashes counted since the first one of the current window.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Crashes {
+    first: Option<Instant>,
+    count: u32,
+}
+
+impl Crashes {
+    /// Counts a crash at `now` and returns its attempt number. A crash
+    /// more than `window` after the first one starts a new count.
+    pub(super) fn note(&mut self, now: Instant, window: Duration) -> u32 {
+        match self.first {
+            Some(first) if now.saturating_duration_since(first) <= window => {
+                self.count = self.count.saturating_add(1);
+            }
+            _ => {
+                self.first = Some(now);
+                self.count = 1;
+            }
+        }
+        self.count
+    }
+}
+
+/// A `failed` record the supervisor could not append.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Owed {
+    Storage,
+    CrashLoop,
+}
+
+impl Owed {
+    pub(super) fn state(self) -> SupervisorState {
+        match self {
+            Self::Storage => SupervisorState::Storage,
+            Self::CrashLoop => SupervisorState::CrashLoop,
+        }
+    }
+
+    fn reason(self) -> Reason {
+        match self {
+            Self::Storage => Reason::Storage,
+            Self::CrashLoop => Reason::CrashLoop,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -40,6 +99,13 @@ pub(super) struct Row {
     /// The worker refused an end: the supervisor records `killed` when it
     /// exits.
     pub(super) end_on_exit: bool,
+    /// The resume mark: the next worker starts with `resume: true`.
+    pub(super) resume: bool,
+    pub(super) restart: Option<Restart>,
+    pub(super) crashes: Crashes,
+    /// The row shows it, and it is appended before any other write or
+    /// worker start.
+    pub(super) owed: Option<Owed>,
 }
 
 impl Row {
@@ -55,6 +121,10 @@ impl Row {
             parked: VecDeque::new(),
             ending: None,
             end_on_exit: false,
+            resume: false,
+            restart: None,
+            crashes: Crashes::default(),
+            owed: None,
         }
     }
 
@@ -64,6 +134,11 @@ impl Row {
         if conns.is_live(conn) {
             self.subscribers.insert(conn);
         }
+    }
+
+    /// A restart after a crash waits for its backoff.
+    pub(super) fn in_backoff(&self) -> bool {
+        self.restart.is_some_and(|r| r.backoff)
     }
 
     pub(super) fn summary(&self) -> &Summary {
@@ -76,15 +151,25 @@ impl Row {
         self.entry.summary = summary;
         self.entry.summary.touch();
         self.live = None;
+        if self.summary().state() == SessionState::Killed {
+            self.resume = false;
+            self.restart = None;
+        }
     }
 
     pub(super) fn state(&self) -> SessionState {
+        if self.owed.is_some() {
+            return SessionState::Failed;
+        }
         self.live
             .as_ref()
             .map_or_else(|| self.summary().state(), |live| live.state)
     }
 
     pub(super) fn reason(&self) -> Option<Reason> {
+        if let Some(owed) = self.owed {
+            return Some(owed.reason());
+        }
         match &self.live {
             Some(live) => live.reason,
             None => self.summary().reason(),
@@ -167,7 +252,7 @@ impl Row {
         Snapshot {
             session: summary.session().to_owned(),
             seq: self.seq,
-            state: summary.state(),
+            state: self.state(),
             turn: summary.turn(),
             parent: summary.header().parent.clone(),
             provider: summary.provider().name().to_owned(),

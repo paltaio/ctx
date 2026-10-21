@@ -29,6 +29,10 @@ const WAIT: Duration = Duration::from_secs(20);
 /// an end before it kills the worker.
 const KILL_AFTER: Duration = Duration::from_secs(5);
 const HOLD_VAR: &str = "CTX_AGENT_TEST_PLACEHOLDER_HOLD_S";
+const BACKOFF_VAR: &str = "CTX_AGENT_TEST_CRASH_BACKOFF_MS";
+/// A turn held long enough to kill its worker during it, short enough
+/// for its resumed run to finish.
+const CRASH_HOLD: &str = "3";
 const NO_HOLD: &str = "0";
 const LONG_HOLD: &str = "60";
 /// The largest `limit_bytes` the default `max_frame_bytes` allows.
@@ -37,11 +41,19 @@ const MOST_LIMIT_BYTES: u32 = (8 << 20) - (64 << 10);
 /// A config directory, a state directory and a working directory.
 struct Env {
     tmp: TempDir,
+    /// The restart backoff, in milliseconds, of the supervisors it starts.
+    backoff_ms: &'static str,
 }
 
 impl Env {
     /// `limits` holds lines for the `[limits]` table.
     fn new(limits: &str) -> Self {
+        Self::with_config("", limits)
+    }
+
+    /// `top` holds top-level config lines, `limits` lines for the
+    /// `[limits]` table.
+    fn with_config(top: &str, limits: &str) -> Self {
         let tmp = tempfile::tempdir().expect("temp dir");
         fs::create_dir(tmp.path().join("etc")).expect("etc");
         fs::create_dir(tmp.path().join("work")).expect("work");
@@ -49,7 +61,7 @@ impl Env {
         fs::write(
             &config,
             format!(
-                "default_provider = \"fake\"\n\n[providers.fake]\ndialect = \"chat\"\n\
+                "{top}\ndefault_provider = \"fake\"\n\n[providers.fake]\ndialect = \"chat\"\n\
                  base_url = \"http://127.0.0.1:9/v1\"\ndefault_model = \"fake-model\"\n\n\
                  [providers.keyed]\ndialect = \"chat\"\nbase_url = \"http://127.0.0.1:9/v1\"\n\
                  default_model = \"keyed-model\"\napi_key = \"sk-test\"\n\n\
@@ -58,7 +70,10 @@ impl Env {
         )
         .expect("config");
         fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).expect("chmod");
-        Self { tmp }
+        Self {
+            tmp,
+            backoff_ms: "50",
+        }
     }
 
     fn work(&self) -> String {
@@ -79,6 +94,7 @@ impl Env {
             .arg(self.state())
             .args(["--log-level", "debug"])
             .env(HOLD_VAR, hold)
+            .env(BACKOFF_VAR, self.backoff_ms)
             .env("HOME", self.work());
         command
     }
@@ -96,12 +112,15 @@ impl Env {
             .collect()
     }
 
-    fn last_state(&self, sid: &str) -> Value {
+    fn last_state_or_none(&self, sid: &str) -> Option<Value> {
         self.records(sid)
             .into_iter()
             .rev()
             .find(|r| r["k"] == "state")
-            .expect("a state record")
+    }
+
+    fn last_state(&self, sid: &str) -> Value {
+        self.last_state_or_none(sid).expect("a state record")
     }
 }
 
@@ -508,16 +527,37 @@ fn finished_with(frames: &[Value], sid: &str, status: &str) -> bool {
         .any(|f| finished(f) && f["data"]["status"] == status)
 }
 
-/// The pid of the worker of `sid` under `supervisor`.
-fn worker_pid(supervisor: u32, sid: &str) -> u32 {
-    poll(&format!("the worker of {sid}"), || {
+/// The pid of the worker of `sid` under `supervisor`, other than `old`.
+fn worker_pid(supervisor: u32, sid: &str, old: Option<u32>) -> u32 {
+    poll(&format!("a worker of {sid}"), || {
         children(supervisor)
             .into_iter()
-            .find(|(_, args)| {
-                args.get(1).is_some_and(|a| a == "worker") && args.iter().any(|a| a == sid)
+            .find(|(pid, args)| {
+                Some(*pid) != old
+                    && !exited(*pid)
+                    && args.get(1).is_some_and(|a| a == "worker")
+                    && args.iter().any(|a| a == sid)
             })
             .map(|(pid, _)| pid)
     })
+}
+
+/// Kills the worker of `sid` mid-turn three times, checking each restart,
+/// and returns the pid of the fourth worker.
+fn crash_three_times(client: &mut Client, supervisor: u32, sid: &str) -> u32 {
+    let mut worker = worker_pid(supervisor, sid, None);
+    for attempt in 1..=3 {
+        hold_pid(worker);
+        signal(worker, Signal::SIGKILL);
+        let (died, _) = client.until("engine.died", is_event(sid, "engine.died"));
+        assert_eq!(died["data"]["attempt"], attempt);
+        let (resumed, _) = client.until("engine.resumed", is_event(sid, "engine.resumed"));
+        assert_eq!(resumed["data"]["attempt"], attempt);
+        client.until("the resumed turn", is_event(sid, "turn.started"));
+        worker = worker_pid(supervisor, sid, Some(worker));
+    }
+    hold_pid(worker);
+    worker
 }
 
 /// The pid of the process a held turn runs under `worker`.
@@ -630,7 +670,7 @@ fn the_live_worker_cap_stops_an_idle_worker() {
     let (mut child, mut client) = stdio(&env, NO_HOLD);
     let first = client.create(&env, Some("one"));
     client.until("first turn end", is_event(&first, "turn.finished"));
-    let first_worker = worker_pid(child.id(), &first);
+    let first_worker = worker_pid(child.id(), &first, None);
     let second = client.create(&env, Some("two"));
     client.until("second turn end", is_event(&second, "turn.finished"));
     wait_gone(first_worker);
@@ -645,7 +685,7 @@ fn an_unanswered_interrupt_kills_the_worker_and_records_the_turn() {
     let (mut child, mut client) = stdio(&env, LONG_HOLD);
     let sid = client.create(&env, Some("go"));
     client.until("turn start", is_event(&sid, "turn.started"));
-    let worker = worker_pid(child.id(), &sid);
+    let worker = worker_pid(child.id(), &sid, None);
     let hold = hold_pid(worker);
     client.ok("session.attach", &json!({"session": sid}));
     signal(worker, Signal::SIGSTOP);
@@ -678,8 +718,8 @@ fn workers_exit_when_their_supervisor_dies() {
     let second = client.create(&env, Some("two"));
     client.all_started(&[&first, &second]);
     let workers = [
-        worker_pid(child.id(), &first),
-        worker_pid(child.id(), &second),
+        worker_pid(child.id(), &first, None),
+        worker_pid(child.id(), &second, None),
     ];
     let holds = workers.map(hold_pid);
     child.kill().expect("kill the supervisor");
@@ -813,7 +853,7 @@ fn sigterm_stops_serve_and_leaves_running_turns_to_resume() {
     client.hello(Some(&token));
     let sid = client.create(&env, Some("go"));
     client.until("turn start", is_event(&sid, "turn.started"));
-    let worker = worker_pid(child.id(), &sid);
+    let worker = worker_pid(child.id(), &sid, None);
     signal(child.id(), Signal::SIGTERM);
     assert!(wait_exit(&mut child).success());
     wait_gone(worker);
@@ -872,7 +912,7 @@ fn an_interrupt_left_unanswered_by_a_dead_worker_is_recorded() {
     let (mut child, mut client) = stdio(&env, LONG_HOLD);
     let sid = client.create(&env, Some("go"));
     client.until("turn start", is_event(&sid, "turn.started"));
-    let worker = worker_pid(child.id(), &sid);
+    let worker = worker_pid(child.id(), &sid, None);
     let hold = hold_pid(worker);
     client.ok("session.attach", &json!({"session": sid}));
     signal(worker, Signal::SIGSTOP);
@@ -969,7 +1009,7 @@ fn an_interrupt_whose_kill_record_fails_is_answered_with_the_error() {
     let (mut child, mut client) = stdio(&env, LONG_HOLD);
     let sid = client.create(&env, Some("go"));
     client.until("turn start", is_event(&sid, "turn.started"));
-    let worker = worker_pid(child.id(), &sid);
+    let worker = worker_pid(child.id(), &sid, None);
     hold_pid(worker);
     client.ok("session.attach", &json!({"session": sid}));
     signal(worker, Signal::SIGSTOP);
@@ -997,7 +1037,7 @@ fn an_end_whose_kill_record_fails_is_answered_with_the_error() {
     let (mut child, mut client) = stdio(&env, LONG_HOLD);
     let sid = client.create(&env, Some("go"));
     client.until("turn start", is_event(&sid, "turn.started"));
-    let worker = worker_pid(child.id(), &sid);
+    let worker = worker_pid(child.id(), &sid, None);
     hold_pid(worker);
     client.ok("session.attach", &json!({"session": sid}));
     signal(worker, Signal::SIGSTOP);
@@ -1040,7 +1080,7 @@ fn stdin_end_with_a_stopped_worker_records_the_interrupt_and_exits_0() {
     let (mut child, mut client) = stdio(&env, LONG_HOLD);
     let sid = client.create(&env, Some("go"));
     client.until("turn start", is_event(&sid, "turn.started"));
-    let worker = worker_pid(child.id(), &sid);
+    let worker = worker_pid(child.id(), &sid, None);
     let hold = hold_pid(worker);
     client.ok("session.attach", &json!({"session": sid}));
     signal(worker, Signal::SIGSTOP);
@@ -1105,7 +1145,7 @@ fn input_for_an_idle_worker_without_a_free_slot_stops_it_and_queues() {
     let (mut child, mut client) = stdio(&env, LONG_HOLD);
     let first = client.create(&env, Some("one"));
     client.until("first turn", is_event(&first, "turn.started"));
-    let first_worker = worker_pid(child.id(), &first);
+    let first_worker = worker_pid(child.id(), &first, None);
     client.ok("session.interrupt", &json!({"session": first}));
     let second = client.create(&env, Some("two"));
     client.until("second turn", is_event(&second, "turn.started"));
@@ -1473,7 +1513,7 @@ fn a_detach_cancels_an_attach_the_worker_has_not_answered() {
     let env = Env::new("");
     let (mut child, mut client) = stdio(&env, LONG_HOLD);
     let sid = create_unattached(&mut client, &env, "go");
-    let worker = worker_pid(child.id(), &sid);
+    let worker = worker_pid(child.id(), &sid, None);
     hold_pid(worker);
     signal(worker, Signal::SIGSTOP);
     let attach = client.request("session.attach", &json!({"session": sid}));
@@ -1504,7 +1544,7 @@ fn a_detach_cancels_an_attach_parked_behind_a_stopping_worker() {
     let env = Env::new("worker_idle_s = 2");
     let (mut child, mut client) = stdio(&env, NO_HOLD);
     let sid = create_unattached(&mut client, &env, "go");
-    let worker = worker_pid(child.id(), &sid);
+    let worker = worker_pid(child.id(), &sid, None);
     poll("the turn end", || {
         (client.row(&sid)["state"] == "completed").then_some(())
     });
@@ -1528,4 +1568,377 @@ fn a_detach_cancels_an_attach_parked_behind_a_stopping_worker() {
     assert!(session_events(&client.seen, &sid).is_empty());
     client.close_stdin();
     assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn a_worker_killed_mid_turn_is_restarted_and_resumes_the_turn() {
+    let env = Env::new("");
+    let (mut child, mut client) = stdio(&env, CRASH_HOLD);
+    let sid = client.create(&env, Some("go"));
+    client.until("turn start", is_event(&sid, "turn.started"));
+    let worker = worker_pid(child.id(), &sid, None);
+    let hold = hold_pid(worker);
+    signal(worker, Signal::SIGKILL);
+    let (died, _) = client.until("engine.died", is_event(&sid, "engine.died"));
+    assert_eq!(
+        died["data"],
+        json!({"agent_id": sid, "attempt": 1, "detail": "worker killed by signal 9"})
+    );
+    wait_gone(hold);
+    let (resumed, _) = client.until("engine.resumed", is_event(&sid, "engine.resumed"));
+    assert_eq!(
+        resumed["data"],
+        json!({"agent_id": sid, "attempt": 1, "detail": "restarted the worker"})
+    );
+    let (started, _) = client.until("the resumed turn", is_event(&sid, "turn.started"));
+    assert_eq!(started["data"]["cause"], "resume");
+    assert_eq!(started["data"]["turn"], 1);
+    assert_eq!(started["data"]["inputs"], json!([2]));
+    let (finished, _) = client.until("turn end", is_event(&sid, "turn.finished"));
+    assert_eq!(finished["data"]["turn"], 1);
+    assert_eq!(finished["data"]["status"], "completed");
+    let last = env.last_state(&sid);
+    assert_eq!(last["state"], "completed");
+    assert_eq!(last["totals"]["turns"], 1);
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn a_fourth_crash_within_ten_minutes_fails_the_session() {
+    let env = Env::new("");
+    let (mut child, mut client) = stdio(&env, LONG_HOLD);
+    let sid = client.create(&env, Some("go"));
+    client.until("turn start", is_event(&sid, "turn.started"));
+    let worker = crash_three_times(&mut client, child.id(), &sid);
+    signal(worker, Signal::SIGKILL);
+    let (died, _) = client.until("the fourth engine.died", is_event(&sid, "engine.died"));
+    assert_eq!(died["data"]["attempt"], 4);
+    let (finished, _) = client.until("the failed turn", is_event(&sid, "turn.finished"));
+    assert_eq!(finished["data"]["status"], "failed");
+    assert_eq!(finished["data"]["turn"], 1);
+    assert_eq!(finished["data"]["error"]["kind"], "crash_loop");
+    let (state, before) = client.until("the failed state", is_event(&sid, "session.state"));
+    assert_eq!(
+        state["data"],
+        json!({"state": "failed", "reason": "crash_loop"})
+    );
+    assert!(!before.iter().any(is_event(&sid, "engine.resumed")));
+    let last = env.last_state(&sid);
+    assert_eq!(last["state"], "failed");
+    assert_eq!(last["reason"], "crash_loop");
+    assert_eq!(last["status"], "failed");
+    assert_eq!(last["turn"], 1);
+    let row = client.row(&sid);
+    assert_eq!(row["state"], "failed");
+    assert!(!has_worker(child.id(), &sid));
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn serve_resumes_running_turns_and_pending_input_after_a_kill() {
+    let env = Env::new("max_workers = 1");
+    let (mut first, addr, token) = serve(&env, LONG_HOLD);
+    let mut client = Client::ws(&addr);
+    client.hello(Some(&token));
+    let running = client.create(&env, Some("one"));
+    client.until("turn start", is_event(&running, "turn.started"));
+    let worker = worker_pid(first.id(), &running, None);
+    let waiting = client.create(&env, Some("two"));
+    let ended = client.create(&env, Some("three"));
+    assert_eq!(client.row(&waiting)["scheduled"], true);
+    client.ok("session.end", &json!({"session": ended}));
+    first.kill().expect("kill the supervisor");
+    let _ = first.wait();
+    wait_gone(worker);
+    assert_eq!(env.last_state(&running)["state"], "running");
+    let ended_records = env.records(&ended).len();
+
+    let (mut second, _, _) = serve(&env, NO_HOLD);
+    for sid in [&running, &waiting] {
+        poll("the turn end", || {
+            env.last_state_or_none(sid)
+                .is_some_and(|s| s["state"] == "completed")
+                .then_some(())
+        });
+    }
+    let states: Vec<Value> = env
+        .records(&running)
+        .into_iter()
+        .filter(|r| r["k"] == "state")
+        .collect();
+    assert_eq!(states.len(), 2, "{states:#?}");
+    assert_eq!(states[1]["state"], "completed");
+    assert_eq!(states[1]["totals"]["turns"], 1);
+    assert_eq!(env.records(&ended).len(), ended_records);
+    assert_eq!(env.last_state(&ended)["state"], "killed");
+    assert!(!has_worker(second.id(), &ended));
+    signal(second.id(), Signal::SIGTERM);
+    assert!(wait_exit(&mut second).success());
+}
+
+/// Kills a `stdio` supervisor while a turn of a new session holds, and
+/// returns the session, its turn left open on disk with no worker.
+fn leave_open_turn(env: &Env) -> String {
+    let (mut first, mut client) = stdio(env, LONG_HOLD);
+    let sid = client.create(env, Some("go"));
+    client.until("turn start", is_event(&sid, "turn.started"));
+    let worker = worker_pid(first.id(), &sid, None);
+    first.kill().expect("kill the supervisor");
+    let _ = first.wait();
+    wait_gone(worker);
+    sid
+}
+
+#[test]
+fn an_attach_under_stdio_closes_a_turn_left_open() {
+    let env = Env::new("");
+    let sid = leave_open_turn(&env);
+    let (mut child, mut client) = stdio(&env, NO_HOLD);
+    assert_eq!(client.row(&sid)["state"], "running");
+    assert!(!has_worker(child.id(), &sid));
+    let snapshot = client.ok("session.attach", &json!({"session": sid}));
+    assert_eq!(snapshot["state"], "running");
+    let (finished, _) = client.until("the closed turn", is_event(&sid, "turn.finished"));
+    assert_eq!(finished["data"]["turn"], 1);
+    assert_eq!(finished["data"]["status"], "interrupted");
+    let last = env.last_state(&sid);
+    assert_eq!(last["state"], "completed");
+    assert_eq!(last["reason"], "interrupted");
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn interrupt_and_end_of_a_turn_left_open_end_it_with_turn_events() {
+    let env = Env::new("max_workers = 1");
+    let interrupted = leave_open_turn(&env);
+    let ended = leave_open_turn(&env);
+    let (mut child, mut client) = stdio(&env, LONG_HOLD);
+    let busy = client.create(&env, Some("hold the slot"));
+    client.until("the slot holder's turn", is_event(&busy, "turn.started"));
+    client.ok("session.attach", &json!({"session": interrupted}));
+    assert_eq!(client.row(&interrupted)["scheduled"], true);
+    let (res, before) = client.call("session.interrupt", &json!({"session": interrupted}));
+    assert_eq!(res["ok"], true, "{res}");
+    let events: Vec<_> = session_events(&before, &interrupted)
+        .into_iter()
+        .map(|f| f["type"].as_str())
+        .collect();
+    assert_eq!(
+        events,
+        [
+            Some("turn.interrupted"),
+            Some("turn.finished"),
+            Some("session.state")
+        ]
+    );
+    assert!(finished_with(&before, &interrupted, "interrupted"));
+    let last = env.last_state(&interrupted);
+    assert_eq!(last["state"], "completed");
+    assert_eq!(last["reason"], "interrupted");
+    assert_eq!(last["status"], "interrupted");
+    assert_eq!(client.row(&interrupted)["scheduled"], false);
+
+    client.ok("session.attach", &json!({"session": ended}));
+    assert_eq!(client.row(&ended)["scheduled"], true);
+    let (res, before) = client.call("session.end", &json!({"session": ended}));
+    assert_eq!(res["ok"], true, "{res}");
+    let events: Vec<_> = session_events(&before, &ended)
+        .into_iter()
+        .map(|f| (f["type"].as_str(), f["data"]["state"].as_str()))
+        .collect();
+    assert_eq!(
+        events,
+        [
+            (Some("turn.interrupted"), None),
+            (Some("turn.finished"), None),
+            (Some("session.state"), Some("killed"))
+        ]
+    );
+    let last = env.last_state(&ended);
+    assert_eq!(last["state"], "killed");
+    assert_eq!(last["status"], "interrupted");
+    assert!(!has_worker(child.id(), &interrupted));
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn an_idle_worker_that_crashes_is_not_restarted() {
+    let env = Env::new("worker_idle_s = 600");
+    let (mut child, mut client) = stdio(&env, NO_HOLD);
+    let sid = client.create(&env, Some("hi"));
+    client.until("turn end", is_event(&sid, "turn.finished"));
+    let worker = worker_pid(child.id(), &sid, None);
+    signal(worker, Signal::SIGKILL);
+    let (died, _) = client.until("engine.died", is_event(&sid, "engine.died"));
+    assert_eq!(died["data"]["attempt"], 1);
+    let row = client.row(&sid);
+    assert_eq!(row["state"], "completed");
+    assert_eq!(row["scheduled"], false);
+    assert!(!has_worker(child.id(), &sid));
+    assert!(!client.seen.iter().any(is_event(&sid, "engine.resumed")));
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn without_resume_on_start_pending_input_still_runs_and_an_attach_closes_the_turn() {
+    let env = Env::with_config("resume_on_start = false", "max_workers = 1");
+    let (mut first, addr, token) = serve(&env, LONG_HOLD);
+    let mut client = Client::ws(&addr);
+    client.hello(Some(&token));
+    let running = client.create(&env, Some("one"));
+    client.until("turn start", is_event(&running, "turn.started"));
+    let worker = worker_pid(first.id(), &running, None);
+    let waiting = client.create(&env, Some("two"));
+    first.kill().expect("kill the supervisor");
+    let _ = first.wait();
+    wait_gone(worker);
+
+    let (mut second, addr, token) = serve(&env, NO_HOLD);
+    let mut client = Client::ws(&addr);
+    client.hello(Some(&token));
+    poll("the queued input's run", || {
+        (env.last_state_or_none(&waiting)
+            .is_some_and(|s| s["state"] == "completed"))
+        .then_some(())
+    });
+    assert_eq!(client.row(&running)["state"], "running");
+    assert!(!has_worker(second.id(), &running));
+    client.ok("session.attach", &json!({"session": running}));
+    let (finished, _) = client.until("the closed turn", is_event(&running, "turn.finished"));
+    assert_eq!(finished["data"]["status"], "interrupted");
+    signal(second.id(), Signal::SIGTERM);
+    assert!(wait_exit(&mut second).success());
+}
+
+#[test]
+fn a_crash_loop_record_that_cannot_be_written_is_owed_until_the_next_write() {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let env = Env::new("");
+    let (mut child, mut client) = stdio(&env, LONG_HOLD);
+    let sid = client.create(&env, Some("go"));
+    client.until("turn start", is_event(&sid, "turn.started"));
+    let worker = crash_three_times(&mut client, child.id(), &sid);
+    let transcript = env
+        .state()
+        .join("sessions")
+        .join(&sid)
+        .join("transcript.jsonl");
+    fs::set_permissions(&transcript, fs::Permissions::from_mode(0o400)).expect("chmod");
+    signal(worker, Signal::SIGKILL);
+    let (finished, _) = client.until("the failed turn", is_event(&sid, "turn.finished"));
+    assert_eq!(finished["data"]["error"]["kind"], "crash_loop");
+    let (state, _) = client.until("the failed state", is_event(&sid, "session.state"));
+    assert_eq!(
+        state["data"],
+        json!({"state": "failed", "reason": "crash_loop"})
+    );
+    fs::set_permissions(&transcript, fs::Permissions::from_mode(0o600)).expect("chmod");
+    assert_eq!(env.last_state(&sid)["state"], "running");
+    client.ok("session.attach", &json!({"session": sid}));
+    assert_eq!(client.row(&sid)["state"], "failed");
+    assert!(!has_worker(child.id(), &sid));
+
+    client.ok("session.send", &json!({"session": sid, "text": "again"}));
+    let (started, _) = client.until("turn 2", is_event(&sid, "turn.started"));
+    assert_eq!(started["data"]["turn"], 2);
+    let records = env.records(&sid);
+    let owed = records
+        .iter()
+        .position(|r| r["k"] == "state" && r["reason"] == "crash_loop")
+        .expect("the owed record");
+    let queued = records
+        .iter()
+        .rposition(|r| r["k"] == "queued")
+        .expect("the send");
+    assert!(owed < queued);
+    assert_eq!(records[owed]["turn"], 1);
+    assert_eq!(records[owed]["status"], "failed");
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn an_interrupt_during_a_backoff_ends_the_turn_and_runs_the_input_behind_it() {
+    let mut env = Env::new("");
+    env.backoff_ms = "5000";
+    let (mut child, mut client) = stdio(&env, LONG_HOLD);
+    let sid = client.create(&env, Some("go"));
+    client.until("turn start", is_event(&sid, "turn.started"));
+    let sent = client.ok("session.send", &json!({"session": sid, "text": "next"}));
+    assert_eq!(sent, json!({"queued": true, "position": 1}));
+    let worker = worker_pid(child.id(), &sid, None);
+    hold_pid(worker);
+    signal(worker, Signal::SIGKILL);
+    client.until("engine.died", is_event(&sid, "engine.died"));
+    let interrupted = Instant::now();
+    let (res, before) = client.call("session.interrupt", &json!({"session": sid}));
+    assert_eq!(res["ok"], true, "{res}");
+    assert!(finished_with(&before, &sid, "interrupted"), "{before:#?}");
+    let (started, before) = client.until("the queued input's turn", is_event(&sid, "turn.started"));
+    assert_eq!(started["data"]["turn"], 2);
+    assert_eq!(started["data"]["cause"], "input");
+    assert!(interrupted.elapsed() < Duration::from_secs(5));
+    assert!(!before.iter().any(is_event(&sid, "engine.resumed")));
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn the_timer_of_a_cancelled_backoff_does_not_end_a_later_one() {
+    let mut env = Env::new("");
+    env.backoff_ms = "3000";
+    let (mut child, mut client) = stdio(&env, LONG_HOLD);
+    let sid = client.create(&env, Some("go"));
+    client.until("turn start", is_event(&sid, "turn.started"));
+    let first = worker_pid(child.id(), &sid, None);
+    hold_pid(first);
+    signal(first, Signal::SIGKILL);
+    client.until("engine.died", is_event(&sid, "engine.died"));
+    client.ok("session.interrupt", &json!({"session": sid}));
+    let sent = client.ok("session.send", &json!({"session": sid, "text": "again"}));
+    assert_eq!(sent, json!({"queued": false}));
+    client.until("turn 2", is_event(&sid, "turn.started"));
+    let second = worker_pid(child.id(), &sid, Some(first));
+    hold_pid(second);
+    thread::sleep(Duration::from_secs(1));
+    signal(second, Signal::SIGKILL);
+    let (died, _) = client.until("the second engine.died", is_event(&sid, "engine.died"));
+    assert_eq!(died["data"]["attempt"], 2);
+    let died_at = Instant::now();
+    let (resumed, _) = client.until("engine.resumed", is_event(&sid, "engine.resumed"));
+    assert_eq!(resumed["data"]["attempt"], 2);
+    assert!(died_at.elapsed() >= Duration::from_millis(2700));
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn stdin_end_during_a_backoff_interrupts_the_turn_and_exits_0() {
+    let mut env = Env::new("");
+    env.backoff_ms = "5000";
+    let (mut child, mut client) = stdio(&env, LONG_HOLD);
+    let sid = client.create(&env, Some("go"));
+    client.until("turn start", is_event(&sid, "turn.started"));
+    let worker = worker_pid(child.id(), &sid, None);
+    hold_pid(worker);
+    signal(worker, Signal::SIGKILL);
+    client.until("engine.died", is_event(&sid, "engine.died"));
+    let closed = Instant::now();
+    client.close_stdin();
+    let frames = client.drain();
+    assert!(wait_exit(&mut child).success());
+    assert!(closed.elapsed() < Duration::from_secs(5));
+    assert!(finished_with(&frames, &sid, "interrupted"), "{frames:#?}");
+    assert!(!frames.iter().any(is_event(&sid, "engine.resumed")));
+    let last = env.last_state(&sid);
+    assert_eq!(last["state"], "completed");
+    assert_eq!(last["reason"], "interrupted");
+    assert_eq!(last["status"], "interrupted");
 }

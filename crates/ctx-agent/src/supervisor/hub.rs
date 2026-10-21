@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use super::conn::{Conn, Conns, handler, publish_event};
 use super::end::EndOp;
+use super::recovery::restart_backoff;
 use super::rows::{Parked, Sessions};
 use super::workers::{KILL_AFTER, Worker};
 use super::{ConnId, Mode, Msg, Options, STDIO_CONN, WorkerId, listen, signals};
@@ -58,6 +59,12 @@ pub(super) enum Timer {
     Shutdown,
     /// A worker failed to start: the run queue is tried again.
     StartRetry,
+    /// A crashed worker's backoff is over: its session is queued for the
+    /// restart.
+    Restart {
+        session: String,
+        due: Instant,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -113,6 +120,8 @@ pub(super) struct Hub {
     shutdown_deadline: Option<Instant>,
     /// A [`Timer::StartRetry`] is set.
     pub(super) start_retry: bool,
+    /// The restart backoffs after a first, second and third crash.
+    pub(super) backoff: [Duration; 3],
     /// The stdio connection's input ended.
     stdin_closed: bool,
     /// Disconnects once the stdio writer is done with stdout.
@@ -198,11 +207,15 @@ impl Hub {
             shutdown: None,
             shutdown_deadline: None,
             start_retry: false,
+            backoff: restart_backoff(),
             stdin_closed: false,
             stdout_done: None,
             accepting: Arc::new(AtomicBool::new(true)),
         };
         hub.evict();
+        if !stdio {
+            hub.resume_at_start(boot.resume_on_start);
+        }
         hub.connect(mode, &boot, settings)?;
         Ok(hub)
     }
@@ -313,6 +326,7 @@ impl Hub {
                     self.start_retry = false;
                     self.pump();
                 }
+                Timer::Restart { session, due } => self.restart_due(&session, due),
             }
         }
     }
@@ -371,8 +385,9 @@ impl Hub {
 
     /// Stops the supervisor. Workers in a turn are told to stop (`serve`,
     /// the turn resumes at the next start) or to interrupt it (`stdio`);
-    /// the rest are told they are idle. Workers still running at the
-    /// deadline are killed.
+    /// the rest are told they are idle. Under `stdio`, a turn left open by
+    /// a crashed worker and waiting for its resume ends interrupted too.
+    /// Workers still running at the deadline are killed.
     pub(super) fn begin_shutdown(&mut self, code: ExitCode) {
         if let Some(current) = &mut self.shutdown {
             if code == ExitCode::FAILURE {
@@ -382,6 +397,9 @@ impl Hub {
         }
         self.shutdown = Some(code);
         self.accepting.store(false, Ordering::SeqCst);
+        if self.stdio {
+            self.interrupt_resumes();
+        }
         self.queue.clear();
         self.callbacks.clear();
         for row in self.sessions.rows.values_mut() {
@@ -408,6 +426,28 @@ impl Hub {
         let at = Instant::now() + deadline;
         self.shutdown_deadline = Some(at);
         self.timers.add(at, Timer::Shutdown);
+    }
+
+    /// Ends `interrupted` every turn open on disk whose session has no
+    /// worker and waits to resume it, with the resume mark or a crash
+    /// restart. A failed append is logged and leaves the turn open.
+    fn interrupt_resumes(&mut self) {
+        let due: Vec<String> = self
+            .sessions
+            .rows
+            .iter()
+            .filter(|(_, row)| {
+                row.worker.is_none()
+                    && row.summary().state().in_turn()
+                    && (row.resume || row.restart.is_some())
+            })
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        for sid in due {
+            if let Err(e) = self.interrupt_without_worker(&sid) {
+                log::error(format_args!("session {sid}: {e}"));
+            }
+        }
     }
 
     /// Reads the config file again; a failure keeps the last good settings
@@ -474,7 +514,7 @@ impl Hub {
                     sid.clone(),
                     Activity {
                         worker: row.worker.is_some(),
-                        scheduled: row.scheduled,
+                        scheduled: row.scheduled || row.in_backoff(),
                     },
                 )
             })

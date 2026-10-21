@@ -991,6 +991,7 @@ impl SupervisorSession<'_> {
             status,
             usage: None,
             totals: summary.totals(),
+            compact: false,
         });
         self.w.write(&record)?;
         Ok(true)

@@ -11,7 +11,7 @@ use super::accept::{self, NewSend};
 use super::conn::publish_event;
 use super::hub::Hub;
 use super::rows::{Parked, Row};
-use super::workers::ForwardKind;
+use super::workers::{ForwardKind, Start};
 use super::{
     ConnId, WorkerId, at_capacity, cap, conflict, ended, internal_error, invalid, not_available,
     not_found, store_error, wire,
@@ -241,7 +241,9 @@ impl Hub {
     }
 
     /// Answers with the session's snapshot. With `subscribe`, the
-    /// connection gets the session's events from that snapshot on.
+    /// connection gets the session's events from that snapshot on. A
+    /// session without a worker whose turn is in progress is queued for a
+    /// start.
     fn attach(&mut self, conn: ConnId, id: String, target: SessionTarget, subscribe: bool) {
         let sid = target.session;
         match self.worker_of(&sid) {
@@ -275,6 +277,7 @@ impl Hub {
                     }
                     let snapshot = row.snapshot();
                     self.reply(conn, id, &snapshot);
+                    self.start_on_attach(&sid);
                 }
                 None => self.fail(conn, id, not_found(&sid)),
             },
@@ -376,7 +379,8 @@ impl Hub {
     /// Records the input as `queued`, then starts the worker at once or
     /// puts the session in the run queue. A send that starts the worker is
     /// answered once the worker took its session; when the worker cannot
-    /// start, the session waits in the queue for the next try.
+    /// start, the session waits in the queue for the next try. A session
+    /// whose crashed worker waits for its restart keeps waiting.
     fn send_without_worker(&mut self, conn: ConnId, id: String, sid: &str, accepted: NewSend) {
         let Some(row) = self.sessions.rows.get(sid) else {
             return self.fail(conn, id, not_found(sid));
@@ -408,6 +412,9 @@ impl Hub {
                     },
                 }
             });
+        if let Err(e) = self.settle_owed(sid) {
+            return self.fail(conn, id, store_error(&e));
+        }
         let queued = self.lock.open_session(sid).and_then(|mut session| {
             let at = session.queue_input(ClientInput {
                 parts,
@@ -424,10 +431,15 @@ impl Hub {
         if let Some(row) = self.sessions.rows.get_mut(sid) {
             row.replace_summary(summary);
         }
-        let tried = self.can_start_now();
+        let tried = self.can_start_now()
+            && self
+                .sessions
+                .rows
+                .get(sid)
+                .is_some_and(|row| !row.in_backoff());
         let started = tried && {
             let reply = json!({ "queued": false });
-            self.start_worker(sid, Some((conn, id.clone(), reply)))
+            self.start_worker(sid, Some((conn, id.clone(), reply))) == Start::Started
         };
         if !started {
             self.schedule(sid);
@@ -459,7 +471,11 @@ impl Hub {
         let sid = target.session;
         match self.worker_of(&sid) {
             WorkerOf::Unknown => self.fail(conn, id, not_found(&sid)),
-            WorkerOf::None | WorkerOf::Stopping => self.conns.respond(conn, ResFrame::ok(id, None)),
+            WorkerOf::Stopping => self.conns.respond(conn, ResFrame::ok(id, None)),
+            WorkerOf::None => match self.interrupt_without_worker(&sid) {
+                Ok(()) => self.conns.respond(conn, ResFrame::ok(id, None)),
+                Err(e) => self.fail(conn, id, store_error(&e)),
+            },
             WorkerOf::Running(wid) => {
                 let target = SessionTarget { session: sid };
                 self.forward(
@@ -530,6 +546,9 @@ impl Hub {
                 );
             }
             _ => {
+                if let Err(e) = self.settle_owed(&sid) {
+                    return self.fail(conn, id, store_error(&e));
+                }
                 let updated = self.lock.open_session(&sid).and_then(|mut session| {
                     session.update(update.title, update.compaction)?;
                     Ok(session.summary().clone())

@@ -10,6 +10,7 @@ mod conn;
 mod end;
 mod hub;
 mod listen;
+mod recovery;
 mod route;
 mod rows;
 mod signals;

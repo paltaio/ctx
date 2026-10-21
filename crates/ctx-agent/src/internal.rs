@@ -72,6 +72,13 @@ pub struct Init {
     pub config: InitConfig,
     /// The worker continues a turn its transcript shows in progress.
     pub resume: bool,
+    /// The resolved profile of the turn being resumed, when it differs
+    /// from `provider`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_provider: Option<ResolvedProvider>,
+    /// Why that profile did not resolve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_provider_error: Option<String>,
 }
 
 impl Payload for Init {
@@ -218,6 +225,8 @@ mod tests {
                 cache_ttl: CacheTtl::OneHour,
             },
             resume: false,
+            resume_provider: None,
+            resume_provider_error: None,
         }
     }
 

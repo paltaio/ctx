@@ -5,12 +5,12 @@ use std::collections::BTreeSet;
 use serde_json::json;
 
 use super::hub::{Hub, Waiting, announce_deleted};
-use super::workers::{ForwardKind, Worker};
+use super::workers::{ForwardKind, KillRecord, Worker};
 use super::{ConnId, conflict, gone, not_found, store_error};
 use crate::internal::ShutdownReason;
 use crate::log;
 use crate::protocol::{ErrorReason, Request, ResFrame, SessionTarget, WireError};
-use crate::store::{StoreError, SupervisorState};
+use crate::store::StoreError;
 
 /// One `session.end` in progress.
 #[derive(Debug)]
@@ -117,18 +117,11 @@ impl Hub {
         }
     }
 
-    /// Writes `killed` for a session without a worker; nothing when it is
-    /// killed already.
+    /// Writes `killed` for a session without a worker, with the turn
+    /// events of a turn it ends; nothing when it is killed already.
     pub(super) fn end_without_worker(&mut self, sid: &str) -> Result<(), StoreError> {
-        let (wrote, summary) = {
-            let mut session = self.lock.open_session(sid)?;
-            let wrote = session.record_state(SupervisorState::Killed)?;
-            (wrote, session.summary().clone())
-        };
-        if wrote {
-            self.killed(sid, summary);
-        }
-        Ok(())
+        self.settle_owed(sid)?;
+        self.kill_records(sid, KillRecord::End).map(|_| ())
     }
 
     /// A member's end failed; the ends waiting for it answer `internal`.

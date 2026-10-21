@@ -208,6 +208,7 @@ fn state(state: SessionState, turn: u64) -> StateRecord {
             turns: u32::try_from(turn).expect("small turn"),
             usage: Usage::default(),
         },
+        compact: false,
     }
 }
 

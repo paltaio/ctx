@@ -15,6 +15,8 @@ use serde_json::Value;
 
 use super::conn::{publish, publish_event};
 use super::hub::{Hub, Timer, Waiting};
+use super::recovery::crash_detail;
+use super::rows::Owed;
 use super::{ConnId, Msg, WorkerId, cap, gone, internal_error, not_available, store_error};
 use crate::config::KeySource;
 use crate::internal::{
@@ -23,8 +25,8 @@ use crate::internal::{
 };
 use crate::log::{self, Level};
 use crate::protocol::{
-    Event, Frame, PROTO_VERSION, ReqFrame, Request, ResFrame, SessionState, SessionStateChanged,
-    TurnFinished, TurnInterrupted, TurnStatus, Usage, decode_data,
+    Event, Frame, PROTO_VERSION, Reason, ReqFrame, Request, ResFrame, SessionState,
+    SessionStateChanged, TurnFinished, TurnInterrupted, TurnStatus, Usage, decode_data,
 };
 use crate::store::{ProviderRef, StoreError, Summary, SupervisorState};
 use crate::tools::group::kill_group;
@@ -39,14 +41,24 @@ pub(super) const KILL_AFTER: Duration = Duration::from_secs(5);
 const REAP_POLL: Duration = Duration::from_millis(20);
 /// How soon the run queue is tried again after a worker failed to start.
 const START_RETRY: Duration = Duration::from_secs(1);
-
-/// The record the supervisor writes after killing a worker.
+/// The record the supervisor writes after killing a worker, or for a
+/// session without one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KillRecord {
+pub(super) enum KillRecord {
     /// The turn in progress ends `interrupted`.
     Interrupt,
     /// The session is `killed`.
     End,
+}
+
+/// What came of a worker start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Start {
+    Started,
+    /// The session's owed record could not be appended.
+    Owed,
+    /// The worker could not be spawned or given its `internal.init`.
+    Failed,
 }
 
 /// Why the supervisor killed a worker.
@@ -58,6 +70,9 @@ pub(super) enum KillCause {
     End,
     /// A shutdown went unanswered: nothing is recorded.
     Stop,
+    /// The worker closed its stdout during a turn and did not exit: a
+    /// crash.
+    Hung,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,37 +308,30 @@ impl Hub {
         &mut self,
         sid: &str,
         reply: Option<(ConnId, String, Value)>,
-    ) -> bool {
+    ) -> Start {
+        if let Err(e) = self.settle_owed(sid) {
+            log::error(format_args!("session {sid}: {e}"));
+            return Start::Owed;
+        }
         self.reload_config();
-        let Some(binding) = self.sessions.rows.get(sid).map(|row| {
+        let Some((binding, resume, open)) = self.sessions.rows.get(sid).map(|row| {
             let summary = row.summary();
-            summary
+            let binding = summary
                 .pending()
                 .iter()
                 .rev()
                 .find_map(|p| p.provider.clone())
-                .unwrap_or_else(|| summary.provider().clone())
+                .unwrap_or_else(|| summary.provider().clone());
+            let open =
+                (row.resume && summary.state().in_turn()).then(|| summary.provider().clone());
+            (binding, row.resume, open)
         }) else {
-            return false;
+            return Start::Failed;
         };
-        let (provider, provider_error) = match &binding {
-            ProviderRef::Profile(name) => match self.live.providers.get(name) {
-                None => (
-                    None,
-                    Some(format!("profile {name}: not in the config file")),
-                ),
-                Some(profile) => match profile.resolve(name) {
-                    Ok(provider) => (
-                        Some(ResolvedProvider {
-                            name: name.clone(),
-                            provider,
-                        }),
-                        None,
-                    ),
-                    Err(e) => (None, Some(e.to_string())),
-                },
-            },
-            ProviderRef::Inline(_) => (None, None),
+        let (provider, provider_error) = self.resolve_binding(&binding);
+        let (resume_provider, resume_provider_error) = match &open {
+            Some(open) if *open != binding => self.resolve_binding(open),
+            _ => (None, None),
         };
         let hide: Vec<String> = self
             .live
@@ -343,7 +351,7 @@ impl Hub {
             Ok(worker) => worker,
             Err(e) => {
                 log::error(format_args!("session {sid}: cannot start a worker: {e}"));
-                return false;
+                return Start::Failed;
             }
         };
         let init = Init {
@@ -358,7 +366,9 @@ impl Hub {
                 show_reasoning: self.live.show_reasoning,
                 cache_ttl: self.live.cache_ttl,
             },
-            resume: false,
+            resume,
+            resume_provider,
+            resume_provider_error,
         };
         worker.issued = 1;
         worker.slot = true;
@@ -369,14 +379,39 @@ impl Hub {
                 worker.kill_now(KillCause::Stop);
                 let _ = worker.child.wait();
             }
-            return false;
+            return Start::Failed;
         }
         if let Some(row) = self.sessions.rows.get_mut(sid) {
             row.worker = Some(wid);
             row.scheduled = false;
         }
         log::debug(format_args!("session {sid}: started worker {wid}"));
-        true
+        Start::Started
+    }
+
+    /// A profile binding with its key resolved, or why it does not
+    /// resolve; nothing for an inline binding, which the worker reads from
+    /// the session's credentials.
+    fn resolve_binding(&self, binding: &ProviderRef) -> (Option<ResolvedProvider>, Option<String>) {
+        let ProviderRef::Profile(name) = binding else {
+            return (None, None);
+        };
+        let Some(profile) = self.live.providers.get(name) else {
+            return (
+                None,
+                Some(format!("profile {name}: not in the config file")),
+            );
+        };
+        match profile.resolve(name) {
+            Ok(provider) => (
+                Some(ResolvedProvider {
+                    name: name.clone(),
+                    provider,
+                }),
+                None,
+            ),
+            Err(e) => (None, Some(e.to_string())),
+        }
     }
 
     /// Sends a request to a worker and returns whether it went out. A
@@ -625,6 +660,7 @@ impl Hub {
                     w.init_failed = !res.ok;
                     w.init_reply.take()
                 });
+                self.init_answered(sid, res.ok);
                 let answer = match (&res.error, res.ok) {
                     (_, true) => reply.map(|(conn, id, data)| (conn, ResFrame::ok(id, Some(data)))),
                     (Some(error), false) => {
@@ -739,8 +775,9 @@ impl Hub {
     /// then the oldest input request or run-queue entry that can start. A
     /// run-queue entry needs a live-worker place; when none can start for
     /// lack of one, the longest idle worker is stopped. An entry whose
-    /// worker cannot start keeps its place, and the queue waits for the
-    /// next pump or [`START_RETRY`].
+    /// worker cannot be spawned keeps its place, and the queue waits for
+    /// the next pump or [`START_RETRY`]; one whose owed record cannot be
+    /// appended leaves the queue until the next request for it.
     pub(super) fn pump(&mut self) {
         if self.shutdown.is_some() {
             return;
@@ -768,13 +805,19 @@ impl Hub {
                         row.scheduled = false;
                         row.worker.is_none() && row.summary().state() != SessionState::Killed
                     });
-                    if runnable && !self.start_worker(&sid, None) {
-                        if let Some(row) = self.sessions.rows.get_mut(&sid) {
-                            row.scheduled = true;
+                    if !runnable {
+                        continue;
+                    }
+                    match self.start_worker(&sid, None) {
+                        Start::Started | Start::Owed => {}
+                        Start::Failed => {
+                            if let Some(row) = self.sessions.rows.get_mut(&sid) {
+                                row.scheduled = true;
+                            }
+                            self.queue.insert(index, Waiting::Run(sid));
+                            self.retry_start();
+                            return;
                         }
-                        self.queue.insert(index, Waiting::Run(sid));
-                        self.retry_start();
-                        return;
                     }
                 }
                 None => return,
@@ -815,7 +858,7 @@ impl Hub {
         let Some(row) = self.sessions.rows.get_mut(sid) else {
             return;
         };
-        if row.scheduled || row.worker.is_some() {
+        if row.scheduled || row.worker.is_some() || row.in_backoff() {
             return;
         }
         row.scheduled = true;
@@ -839,7 +882,12 @@ impl Hub {
             self.worker_exited(wid, status);
         } else {
             if worker.eof_at.is_some_and(|at| at.elapsed() >= KILL_AFTER) {
-                worker.kill_now(KillCause::Stop);
+                let cause = if worker.in_turn() && !worker.stopping {
+                    KillCause::Hung
+                } else {
+                    KillCause::Stop
+                };
+                worker.kill_now(cause);
             }
             self.timers
                 .add(Instant::now() + REAP_POLL, Timer::Reap { worker: wid });
@@ -891,15 +939,20 @@ impl Hub {
         let pending = |kind| worker.forwards.values().any(|f| f.kind == kind);
         let end_pending = pending(ForwardKind::End);
         let interrupt_pending = pending(ForwardKind::Interrupt);
+        let unrequested = matches!(worker.kill, None | Some(KillCause::Hung)) && !worker.stopping;
         let cause = match worker.kill {
             Some(KillCause::Interrupt) => Some(KillRecord::Interrupt),
             Some(KillCause::End) => Some(KillRecord::End),
-            None if !worker.stopping && end_pending => Some(KillRecord::End),
-            None if !worker.stopping && interrupt_pending => Some(KillRecord::Interrupt),
+            _ if unrequested && end_pending => Some(KillRecord::End),
+            _ if unrequested && interrupt_pending => Some(KillRecord::Interrupt),
             _ => None,
         };
-        let crashed = !status.success() && worker.kill.is_none() && !worker.init_failed;
-        if crashed {
+        let hung = worker.kill == Some(KillCause::Hung);
+        let crash = (!worker.init_failed
+            && !end_pending
+            && (hung || (!status.success() && worker.kill.is_none())))
+        .then(|| crash_detail(status, hung));
+        if crash.is_some() {
             log::error(format_args!(
                 "session {sid}: worker {wid} exited with {status}"
             ));
@@ -909,6 +962,9 @@ impl Hub {
         }
         if let Some(row) = self.sessions.rows.get_mut(&sid) {
             row.worker = None;
+            if end_pending || interrupt_pending {
+                row.resume = false;
+            }
         }
         let record_error = cause.and_then(|cause| self.kill_records(&sid, cause).err());
         if let Some(e) = &record_error {
@@ -918,19 +974,7 @@ impl Hub {
             }
         }
         let unasked = status.success() && worker.kill.is_none() && !worker.stopping && !end_pending;
-        if unasked {
-            self.evict();
-        }
-        self.reread(&sid);
-        let open_turn = self
-            .sessions
-            .rows
-            .get(&sid)
-            .is_some_and(|row| row.summary().state().in_turn());
-        if unasked && open_turn {
-            self.record(&sid, SupervisorState::Storage);
-            self.reread(&sid);
-        }
+        self.refresh_after_exit(&sid, unasked);
         self.answer_unanswered(&mut worker, record_error.as_ref());
         let (ending, retry) = self
             .sessions
@@ -950,13 +994,15 @@ impl Hub {
                 self.member_done(&sid);
             }
         }
-        let requeue = !crashed
+        let requeue = crash.is_none()
             && !worker.init_failed
             && self.shutdown.is_none()
             && self.sessions.rows.get(&sid).is_some_and(|row| {
                 !row.summary().pending().is_empty() && row.summary().state() != SessionState::Killed
             });
-        if requeue {
+        if let Some(detail) = crash {
+            self.crashed(&sid, detail, interrupt_pending);
+        } else if requeue {
             self.schedule(&sid);
         }
         let parked = self
@@ -969,6 +1015,31 @@ impl Hub {
             self.redispatch(parked);
         }
         self.pump();
+    }
+
+    /// The reread after a worker exit. After an exit 0 nobody asked for,
+    /// the writer stopped on a failed write: eviction runs first, and a
+    /// turn still open on disk gets the `failed` record for storage, owed
+    /// when it cannot be appended either. `session.state` follows only when
+    /// the row differs from the row before the exit.
+    fn refresh_after_exit(&mut self, sid: &str, unasked: bool) {
+        if unasked {
+            self.evict();
+        }
+        let before = self.row_state(sid);
+        self.refresh(sid);
+        let open_turn = self
+            .sessions
+            .rows
+            .get(sid)
+            .is_some_and(|row| row.summary().state().in_turn());
+        if unasked
+            && open_turn
+            && let Err(e) = self.record_end(sid, Owed::Storage)
+        {
+            log::error(format_args!("session {sid}: {e}"));
+        }
+        self.announce_state(sid, before);
     }
 
     /// Answers the requests an exited worker left unanswered. An interrupt
@@ -991,11 +1062,17 @@ impl Hub {
         }
     }
 
-    /// The records of a kill after an unanswered interrupt or end, written
-    /// under the session lock: an interrupt ends a turn in progress
-    /// `interrupted`, an end records `killed`. Turn events are sent only for
-    /// a turn these records ended.
-    fn kill_records(&mut self, sid: &str, kill: KillRecord) -> Result<(), StoreError> {
+    /// The records of a kill after an unanswered interrupt or end, or of an
+    /// interrupt or end for a session without a worker, written under the
+    /// session lock: an interrupt ends a turn in progress `interrupted`, an
+    /// end records `killed`. Turn events are sent only for a turn these
+    /// records ended. Returns the summary with the record, when one was
+    /// written.
+    pub(super) fn kill_records(
+        &mut self,
+        sid: &str,
+        kill: KillRecord,
+    ) -> Result<Option<Summary>, StoreError> {
         let written = self.lock.open_session(sid).and_then(|mut session| {
             let in_turn = session.summary().state().in_turn();
             let turn = session.summary().turn();
@@ -1031,10 +1108,13 @@ impl Hub {
                 }),
             );
         }
-        if kill == KillRecord::End && wrote {
-            self.killed(sid, summary);
+        if !wrote {
+            return Ok(None);
         }
-        Ok(())
+        if kill == KillRecord::End {
+            self.killed(sid, summary.clone());
+        }
+        Ok(Some(summary))
     }
 
     /// A `killed` record the supervisor wrote: the row takes the summary
@@ -1054,28 +1134,41 @@ impl Hub {
         );
     }
 
-    /// Writes a supervisor state record, logging a failure.
-    fn record(&mut self, sid: &str, state: SupervisorState) {
-        let written = self
-            .lock
-            .open_session(sid)
-            .and_then(|mut session| session.record_state(state));
-        if let Err(e) = written {
-            log::error(format_args!("session {sid}: {e}"));
-        }
-    }
-
-    /// Rereads a session's row from its transcript and announces a change
-    /// of state or reason.
-    pub(super) fn reread(&mut self, sid: &str) {
-        let Some(before) = self
-            .sessions
+    pub(super) fn row_state(&self, sid: &str) -> Option<(SessionState, Option<Reason>)> {
+        self.sessions
             .rows
             .get(sid)
             .map(|row| (row.state(), row.reason()))
-        else {
+    }
+
+    /// Sends `session.state` when the row's state or reason is not
+    /// `before`.
+    pub(super) fn announce_state(
+        &mut self,
+        sid: &str,
+        before: Option<(SessionState, Option<Reason>)>,
+    ) {
+        let Some(after) = self.row_state(sid) else {
             return;
         };
+        if Some(after) != before {
+            publish_event(
+                &mut self.sessions,
+                &mut self.conns,
+                sid,
+                &Event::SessionState(SessionStateChanged {
+                    state: after.0,
+                    reason: after.1,
+                }),
+            );
+        }
+    }
+
+    /// Reads a session's row from its transcript again.
+    pub(super) fn refresh(&mut self, sid: &str) {
+        if !self.sessions.rows.contains_key(sid) {
+            return;
+        }
         let summary = match self.lock.read_summary(sid) {
             Ok(Some((summary, skipped))) => {
                 for line in &skipped {
@@ -1089,21 +1182,9 @@ impl Hub {
                 return;
             }
         };
-        let after = (summary.state(), summary.reason());
         if let Some(row) = self.sessions.rows.get_mut(sid) {
             row.replace_summary(summary);
         }
         self.measure(sid);
-        if after != before {
-            publish_event(
-                &mut self.sessions,
-                &mut self.conns,
-                sid,
-                &Event::SessionState(SessionStateChanged {
-                    state: after.0,
-                    reason: after.1,
-                }),
-            );
-        }
     }
 }

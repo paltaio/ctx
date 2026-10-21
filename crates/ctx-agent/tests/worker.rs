@@ -11,13 +11,14 @@ use std::time::{Duration, Instant};
 
 use ctx_agent::config::{CacheTtl, Compaction, Limits, Retry};
 use ctx_agent::internal::{self, Init, InitConfig, ResolvedProvider};
-use ctx_agent::protocol::{Dialect, Frame, InlineProvider, SessionState, Usage};
+use ctx_agent::protocol::{Dialect, Frame, InlineProvider, Origin, SessionState, Stop, Usage};
 use ctx_agent::store::{
-    InputPart, NewProvider, NewSession, StateDir, StateRecord, StoredSystem, StoredSystemMode,
-    SupervisorLock, SupervisorMode, Totals, WorkerSession,
+    AssistantRecord, InputPart, Item, Native, NewProvider, NewSession, QueuedInput, StateDir,
+    StateRecord, StoredPart, StoredSystem, StoredSystemMode, SupervisorLock, SupervisorMode,
+    Totals, UserRecord, WorkerSession,
 };
 use nix::errno::Errno;
-use nix::sys::signal::kill;
+use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -136,6 +137,8 @@ fn init_frame(
             cache_ttl: CacheTtl::FiveMinutes,
         },
         resume: false,
+        resume_provider: None,
+        resume_provider_error: None,
     };
     let frame = internal::request("w0", &init).expect("init encodes");
     serde_json::to_value(Frame::Req(frame)).expect("frame encodes")
@@ -518,22 +521,7 @@ fn stdin_end_leaves_the_turn_open() {
 #[test]
 fn a_start_closes_an_open_turn() {
     let setup = setup(None);
-    let (mut session, _) = WorkerSession::open(&setup.state, &setup.sid).expect("session opens");
-    session
-        .append_state(StateRecord {
-            at: String::new(),
-            state: SessionState::Running,
-            turn: 1,
-            reason: None,
-            status: None,
-            usage: None,
-            totals: Totals {
-                turns: 1,
-                usage: Usage::default(),
-            },
-        })
-        .expect("running");
-    drop(session);
+    append_state(&setup, state_record(SessionState::Running, 1));
     let mut worker = spawn(&setup, NO_HOLD);
     worker.init(&init_frame(&setup, Some(fake()), None, limits()));
     let (finished, _) = worker.until("the closed turn", is_event("turn.finished"));
@@ -689,22 +677,7 @@ fn running_without_release(worker: &mut Worker, grants: u64) {
 #[test]
 fn the_init_grant_settles_at_running_after_closing_an_open_turn() {
     let setup = setup(Some("go"));
-    let (mut session, _) = WorkerSession::open(&setup.state, &setup.sid).expect("session opens");
-    session
-        .append_state(StateRecord {
-            at: String::new(),
-            state: SessionState::Running,
-            turn: 1,
-            reason: None,
-            status: None,
-            usage: None,
-            totals: Totals {
-                turns: 1,
-                usage: Usage::default(),
-            },
-        })
-        .expect("running");
-    drop(session);
+    append_state(&setup, state_record(SessionState::Running, 1));
     let mut worker = spawn(&setup, NO_HOLD);
     worker.init(&init_frame(&setup, Some(fake()), None, limits()));
     running_without_release(&mut worker, 1);
@@ -757,4 +730,286 @@ fn a_slot_answer_that_switches_model_settles_at_running() {
     worker.send(&json!({"v": 1, "kind": "res", "id": slot_id, "ok": true}));
     running_without_release(&mut worker, 2);
     worker.idle(2);
+}
+
+/// `internal.init` with `resume: true`.
+fn resume_frame(setup: &Setup) -> Value {
+    let mut frame = init_frame(setup, Some(fake()), None, limits());
+    frame["data"]["resume"] = json!(true);
+    frame
+}
+
+/// A state record of turn `turn`, the `turn`th of the session.
+fn state_record(state: SessionState, turn: u64) -> StateRecord {
+    StateRecord {
+        at: String::new(),
+        state,
+        turn,
+        reason: None,
+        status: None,
+        usage: None,
+        totals: Totals {
+            turns: u32::try_from(turn).expect("turn range"),
+            usage: Usage::default(),
+        },
+        compact: false,
+    }
+}
+
+fn append_state(setup: &Setup, record: StateRecord) {
+    let (mut session, _) = WorkerSession::open(&setup.state, &setup.sid).expect("session opens");
+    session.append_state(record).expect("state record");
+}
+
+fn append_item(setup: &Setup, item: Item) {
+    let (mut session, _) = WorkerSession::open(&setup.state, &setup.sid).expect("session opens");
+    session.append_item(item).expect("item");
+}
+
+fn queue_text(setup: &Setup, text: &str) {
+    let (mut session, _) = WorkerSession::open(&setup.state, &setup.sid).expect("session opens");
+    session
+        .queue_input(QueuedInput {
+            origin: Origin::Client,
+            parts: vec![InputPart::Text(text.into())],
+            provider: None,
+            model: None,
+            effort: None,
+            wake: None,
+        })
+        .expect("queued");
+}
+
+fn user_item(turn: u64, q: Vec<u64>) -> Item {
+    Item::User(UserRecord {
+        at: String::new(),
+        id: 0,
+        turn,
+        origin: Origin::Client,
+        content: vec![StoredPart::Text { text: "x".into() }],
+        q,
+        child: None,
+        child_turn: None,
+    })
+}
+
+#[test]
+fn a_resumed_start_continues_the_turn_a_killed_worker_left_open() {
+    let setup = setup(Some("go"));
+    let mut first = spawn(&setup, LONG_HOLD);
+    first.init(&init_frame(&setup, Some(fake()), None, limits()));
+    let group = first.group();
+    kill(
+        Pid::from_raw(first.child.id().try_into().expect("pid")),
+        Signal::SIGKILL,
+    )
+    .expect("kill the worker");
+    let _ = first.wait_exit();
+    kill(Pid::from_raw(-group), Signal::SIGKILL).expect("kill the hold");
+    wait_gone(group);
+
+    let mut worker = spawn(&setup, SHORT_HOLD);
+    worker.init(&resume_frame(&setup));
+    let (state, _) = worker.until("the first report", is_event("internal.state"));
+    assert_eq!(state["data"]["state"], "running");
+    assert_eq!(state["data"]["grants"], 1);
+    let (started, _) = worker.until("the resumed turn", is_event("turn.started"));
+    assert_eq!(
+        started["data"],
+        json!({"agent_id": setup.sid, "turn": 1, "cause": "resume", "inputs": [2]})
+    );
+    worker.group();
+    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["turn"], 1);
+    assert_eq!(finished["data"]["status"], "completed");
+
+    let states: Vec<Value> = setup
+        .records()
+        .into_iter()
+        .filter(|r| r["k"] == "state")
+        .collect();
+    assert_eq!(states.len(), 2, "{states:#?}");
+    assert_eq!(states[0]["state"], "running");
+    assert_eq!(states[1]["state"], "completed");
+    assert_eq!(states[1]["turn"], 1);
+    assert_eq!(states[1]["totals"]["turns"], 1);
+}
+
+#[test]
+fn a_resumed_start_cut_off_before_its_user_items_takes_its_inputs() {
+    let setup = setup(Some("first"));
+    append_state(&setup, state_record(SessionState::Running, 1));
+    queue_text(&setup, "later");
+
+    let mut worker = spawn(&setup, NO_HOLD);
+    worker.init(&resume_frame(&setup));
+    let (started, _) = worker.until("the resumed turn", is_event("turn.started"));
+    assert_eq!(
+        started["data"],
+        json!({"agent_id": setup.sid, "turn": 1, "cause": "resume", "inputs": [2]})
+    );
+    let (added, _) = worker.until("the user item", is_event("item.added"));
+    assert_eq!(
+        added["data"]["item"]["content"],
+        json!([{"type": "text", "text": "first"}])
+    );
+    let (finished, _) = worker.until("turn 1 end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["turn"], 1);
+    let (slot, _) = worker.until("a slot request for the later input", |f| {
+        f["kind"] == "req" && f["type"] == "internal.slot"
+    });
+    assert_eq!(slot["data"], json!({"cause": "input"}));
+
+    let users: Vec<Value> = setup
+        .records()
+        .into_iter()
+        .filter(|r| r["k"] == "user" && r["origin"] == "client")
+        .collect();
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0]["turn"], 1);
+    assert_eq!(users[0]["q"], json!([1]));
+}
+
+#[test]
+fn a_resumed_start_of_a_waiting_turn_records_running_and_settles_there() {
+    let setup = setup(Some("go"));
+    let mut first = spawn(&setup, NO_HOLD);
+    first.init(&init_frame(&setup, Some(fake()), None, limits()));
+    first.idle(1);
+    drop(first);
+    append_state(&setup, state_record(SessionState::Running, 2));
+    append_item(&setup, user_item(2, Vec::new()));
+    append_state(&setup, state_record(SessionState::WaitingInput, 2));
+
+    let mut worker = spawn(&setup, NO_HOLD);
+    worker.init(&resume_frame(&setup));
+    let (state, _) = worker.until("the first report", is_event("internal.state"));
+    assert_eq!(state["data"]["state"], "waiting_input");
+    assert_eq!(state["data"]["grants"], 0);
+    running_without_release(&mut worker, 1);
+    let (started, before) = worker.until("the resumed turn", is_event("turn.started"));
+    assert!(
+        before
+            .iter()
+            .any(|f| f["type"] == "session.state" && f["data"] == json!({"state": "running"}))
+    );
+    assert_eq!(started["data"]["cause"], "resume");
+    assert_eq!(started["data"]["turn"], 2);
+    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["turn"], 2);
+
+    let states: Vec<Value> = setup
+        .records()
+        .into_iter()
+        .filter(|r| r["k"] == "state")
+        .collect();
+    let resumed = &states[states.len() - 2];
+    assert_eq!(resumed["state"], "running");
+    assert_eq!(resumed["turn"], 2);
+    assert_eq!(resumed["totals"]["turns"], 2);
+}
+
+#[test]
+fn a_resumed_start_closes_an_open_turn_with_nothing_on_disk_and_runs_later_input() {
+    let setup = setup(None);
+    append_state(&setup, state_record(SessionState::Running, 1));
+    queue_text(&setup, "after");
+    let mut worker = spawn(&setup, NO_HOLD);
+    worker.init(&resume_frame(&setup));
+    let (finished, _) = worker.until("the closed turn", is_event("turn.finished"));
+    assert_eq!(finished["data"]["turn"], 1);
+    assert_eq!(finished["data"]["status"], "interrupted");
+    let (started, _) = worker.until("the next turn", is_event("turn.started"));
+    assert_eq!(started["data"]["turn"], 2);
+    assert_eq!(started["data"]["cause"], "input");
+    let (finished, _) = worker.until("turn 2 end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed");
+}
+
+#[test]
+fn an_open_compact_turn_is_closed_and_takes_no_inputs() {
+    let setup = setup(Some("before"));
+    append_state(
+        &setup,
+        StateRecord {
+            compact: true,
+            ..state_record(SessionState::Running, 1)
+        },
+    );
+    let mut worker = spawn(&setup, NO_HOLD);
+    worker.init(&resume_frame(&setup));
+    let (finished, _) = worker.until("the closed turn", is_event("turn.finished"));
+    assert_eq!(finished["data"]["turn"], 1);
+    assert_eq!(finished["data"]["status"], "interrupted");
+    let (started, _) = worker.until("the next turn", is_event("turn.started"));
+    assert_eq!(started["data"]["turn"], 2);
+    assert_eq!(started["data"]["cause"], "input");
+    let users: Vec<Value> = setup
+        .records()
+        .into_iter()
+        .filter(|r| r["k"] == "user" && r["origin"] == "client")
+        .collect();
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0]["turn"], 2);
+}
+
+#[test]
+fn a_resumed_turn_whose_profile_does_not_resolve_fails() {
+    let setup = setup(Some("go"));
+    append_state(&setup, state_record(SessionState::Running, 1));
+    let message = "profile old: not in the config file";
+    let mut frame = resume_frame(&setup);
+    frame["data"]["resume_provider_error"] = json!(message);
+    let mut worker = spawn(&setup, NO_HOLD);
+    worker.init(&frame);
+    let (started, _) = worker.until("the resumed turn", is_event("turn.started"));
+    assert_eq!(started["data"]["cause"], "resume");
+    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "failed");
+    assert_eq!(finished["data"]["error"]["kind"], "provider_unavailable");
+    assert_eq!(finished["data"]["error"]["message"], message);
+}
+
+#[test]
+fn a_resumed_turn_counts_the_usage_of_steps_stored_before() {
+    let setup = setup(Some("go"));
+    append_state(&setup, state_record(SessionState::Running, 1));
+    append_item(&setup, user_item(1, vec![1]));
+    let usage = Usage {
+        input_tokens: 10,
+        output_tokens: 5,
+        cache_read_tokens: 2,
+        cache_write_tokens: 1,
+        reasoning_tokens: None,
+    };
+    append_item(
+        &setup,
+        Item::Assistant(AssistantRecord {
+            at: String::new(),
+            id: 0,
+            turn: 1,
+            step: 1,
+            provider: "fake".into(),
+            dialect: Dialect::Chat,
+            base_url: "http://127.0.0.1:9/v1".into(),
+            model: "fake-model".into(),
+            parts: Vec::new(),
+            native: Native {
+                dialect: Dialect::Chat,
+                json: json!({}),
+            },
+            stop: Stop::ToolUse,
+            usage,
+        }),
+    );
+    let mut worker = spawn(&setup, NO_HOLD);
+    worker.init(&resume_frame(&setup));
+    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed");
+    let expected = serde_json::to_value(usage).expect("usage encodes");
+    assert_eq!(finished["data"]["usage"], expected);
+    let last = setup.last_state();
+    assert_eq!(last["usage"], expected);
+    assert_eq!(last["totals"]["usage"], expected);
+    assert_eq!(last["totals"]["turns"], 1);
 }
