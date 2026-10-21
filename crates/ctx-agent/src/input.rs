@@ -35,6 +35,22 @@ pub fn decode(content: Content) -> Result<Vec<InputPart>, InputError> {
     if parts.is_empty() {
         return Err(InputError::Empty);
     }
+    decode_parts(parts, true)
+}
+
+/// Checks the `result` of a `tool.result` and decodes its images, as
+/// [`decode`] does an input. A tool result takes text and image parts
+/// only, and may have none.
+pub fn decode_tool_result(content: Content) -> Result<Vec<InputPart>, InputError> {
+    match content {
+        Content::Text(text) => decode_parts(vec![Part::Text { text }], false),
+        Content::Parts(parts) => decode_parts(parts, false),
+    }
+}
+
+/// The per-part checks of every content part a client sends. Without
+/// `files`, a file part is refused.
+fn decode_parts(parts: Vec<Part>, files: bool) -> Result<Vec<InputPart>, InputError> {
     let mut checked = Vec::with_capacity(parts.len());
     let mut total = 0usize;
     for (index, part) in parts.into_iter().enumerate() {
@@ -51,6 +67,7 @@ pub fn decode(content: Content) -> Result<Vec<InputPart>, InputError> {
                 let bytes = attachment_len(&data).map_err(at)?;
                 (bytes, Checked::Image { data })
             }
+            Part::File { .. } if !files => return Err(at(PartError::FileInToolResult)),
             Part::File {
                 name,
                 media_type,
@@ -213,6 +230,8 @@ pub enum PartError {
     NameTooLong {
         bytes: usize,
     },
+    /// A file part in the result of a tool call.
+    FileInToolResult,
 }
 
 impl fmt::Display for InputError {
@@ -248,6 +267,7 @@ impl fmt::Display for PartError {
             Self::NameTooLong { bytes } => {
                 write!(f, "file name of {bytes} bytes is over {MAX_NAME_BYTES}")
             }
+            Self::FileInToolResult => f.write_str("a tool result takes text and image parts"),
         }
     }
 }
@@ -482,6 +502,33 @@ mod tests {
             .expect_err("refused")
             .to_string(),
             "content part 2: the data is not a PNG, JPEG, GIF or WebP image"
+        );
+    }
+
+    #[test]
+    fn a_tool_result_takes_text_and_images_and_may_be_empty() {
+        assert_eq!(
+            decode_tool_result(Content::Text(String::new())),
+            Ok(vec![InputPart::Text(String::new())])
+        );
+        assert_eq!(
+            decode_tool_result(Content::Parts(Vec::new())),
+            Ok(Vec::new())
+        );
+        let parts = decode_tool_result(Content::Parts(vec![
+            Part::Text { text: "a".into() },
+            image("image/png", &base64::encode(PNG)),
+        ]))
+        .expect("text and an image");
+        assert_matches!(&parts[1], InputPart::Image { file, .. } if file.n == 2);
+        let refused = decode_tool_result(Content::Parts(vec![
+            Part::Text { text: "a".into() },
+            file("notes.txt", "aGk="),
+        ]))
+        .expect_err("a file part");
+        assert_eq!(
+            refused.to_string(),
+            "content part 2: a tool result takes text and image parts"
         );
     }
 

@@ -2,7 +2,8 @@
 //! earlier call returned. Read, write and edit run on the main thread, one
 //! call per main-loop pass. A shell call runs in a process group of its
 //! own while the main loop serves its queue; a thread reads its output
-//! into that queue.
+//! into that queue. A callback call stays running until a client answers
+//! or its timeout passes.
 
 use std::collections::VecDeque;
 use std::io;
@@ -11,6 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use super::callback::{Callback, INTERRUPTED};
 use super::link::Msg;
 use super::turn::End;
 use super::{Flow, GROUP_GRACE, Worker};
@@ -19,7 +21,7 @@ use crate::internal::ToolPgid;
 use crate::log;
 use crate::protocol::{Event, InflightTool, Reason, ToolFinished, ToolOutput, ToolStarted};
 use crate::provider::cut;
-use crate::store::{Item, StoreError, StoredPart, ToolResultRecord};
+use crate::store::{InputPart, Item, StoreError, StoredPart, ToolResultRecord};
 use crate::tools::group::LeaderExit;
 use crate::tools::{
     self, Call, Capture, Detection, LOOP_NOTE, LiveTail, Outcome, ShellArgs, Status, call_key,
@@ -34,7 +36,7 @@ const DRAIN: Duration = Duration::from_secs(2);
 const FINISHED_BYTES: usize = 64 << 10;
 
 /// A tool call of the step's assistant item.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct PendingCall {
     pub(super) call_id: String,
     pub(super) name: String,
@@ -54,6 +56,7 @@ pub(super) struct Calls {
     /// Length cut a call: the note follows the last result.
     cut_call: bool,
     shell: Option<Box<Shell>>,
+    pub(super) callback: Option<Box<Callback>>,
 }
 
 impl Calls {
@@ -65,30 +68,38 @@ impl Calls {
             started: 0,
             cut_call,
             shell: None,
+            callback: None,
         }
     }
 
     /// The next call can start: none runs.
     pub(super) fn ready(&self) -> bool {
-        self.shell.is_none()
+        self.shell.is_none() && self.callback.is_none()
     }
 
-    /// The nearest time the running shell needs the main loop.
+    /// The nearest time the running call needs the main loop.
     pub(super) fn deadline(&self) -> Option<Instant> {
-        self.shell.as_ref().map(|shell| shell.deadline())
+        self.shell
+            .as_ref()
+            .map(|shell| shell.deadline())
+            .or_else(|| self.callback.as_ref().map(|callback| callback.timeout_at))
     }
 
     /// The running call, as the attach snapshot lists it.
     pub(super) fn inflight(&self) -> Vec<InflightTool> {
-        self.shell
-            .iter()
-            .map(|shell| InflightTool {
-                call_id: shell.call.call_id.clone(),
-                tool: shell.call.name.clone(),
-                args: call_args(&shell.call.args),
-                output_tail: shell.live.sent_tail().to_owned(),
-            })
-            .collect()
+        let shell = self.shell.iter().map(|shell| InflightTool {
+            call_id: shell.call.call_id.clone(),
+            tool: shell.call.name.clone(),
+            args: call_args(&shell.call.args),
+            output_tail: shell.live.sent_tail().to_owned(),
+        });
+        let callback = self.callback.iter().map(|callback| InflightTool {
+            call_id: callback.call.call_id.clone(),
+            tool: callback.call.name.clone(),
+            args: callback.args.clone(),
+            output_tail: String::new(),
+        });
+        shell.chain(callback).collect()
     }
 }
 
@@ -159,8 +170,25 @@ fn not_run(end: &End) -> &'static str {
     }
 }
 
+/// `note` added to the last text part of `parts`, or as a text part of its
+/// own when there is none.
+fn add_note(parts: &mut Vec<InputPart>, note: &str) {
+    let last = parts.iter_mut().rev().find_map(|part| match part {
+        InputPart::Text(text) => Some(text),
+        _ => None,
+    });
+    match last {
+        Some(text) => text.push_str(note),
+        None => parts.push(InputPart::Text(note.to_owned())),
+    }
+}
+
 impl Worker {
-    fn calls_mut(&mut self) -> Option<&mut Calls> {
+    pub(super) fn calls(&self) -> Option<&Calls> {
+        self.turn.as_ref()?.step.as_ref()?.calls.as_deref()
+    }
+
+    pub(super) fn calls_mut(&mut self) -> Option<&mut Calls> {
         self.turn.as_mut()?.step.as_mut()?.calls.as_deref_mut()
     }
 
@@ -169,7 +197,7 @@ impl Worker {
     }
 
     /// Starts the step's next call. A file call runs to its result in this
-    /// pass; a shell call is started and left running.
+    /// pass; a shell call or a callback call is started and left running.
     pub(super) fn run_next_call(&mut self) -> Result<(), StoreError> {
         let Some(calls) = self.calls_mut() else {
             return Ok(());
@@ -185,7 +213,8 @@ impl Worker {
             tool: call.name.clone(),
             args: call_args(&call.args),
         }));
-        match tools::prepare(&call.name, &call.args, &self.tools) {
+        let callbacks = &self.session.summary().header().tools;
+        match tools::prepare(&call.name, &call.args, &self.tools, callbacks) {
             Err(text) => self.finish_call(&call, Outcome::error(text), None, true),
             Ok(Call::File(file)) => {
                 let cwd = self.session.summary().header().cwd.clone();
@@ -195,6 +224,7 @@ impl Worker {
             Ok(Call::Shell(args)) => {
                 self.start_shell(call, &args, Capture::new(turn, step, number))
             }
+            Ok(Call::Callback { args, timeout_s }) => self.start_callback(call, args, timeout_s),
         }
     }
 
@@ -418,6 +448,21 @@ impl Worker {
         spill: Option<String>,
         counted: bool,
     ) -> Result<(), StoreError> {
+        let parts = vec![InputPart::Text(outcome.text)];
+        self.finish_parts(call, outcome.ok, parts, spill, counted)
+    }
+
+    /// [`Worker::finish_call`] for a result of any number of parts.
+    /// `tool.finished` carries its text parts joined. A running callback
+    /// call leaves `pending` when its result is appended.
+    pub(super) fn finish_parts(
+        &mut self,
+        call: &PendingCall,
+        ok: bool,
+        mut parts: Vec<InputPart>,
+        spill: Option<String>,
+        counted: bool,
+    ) -> Result<(), StoreError> {
         let Some(turn) = self.turn.as_mut() else {
             return Ok(());
         };
@@ -427,29 +472,41 @@ impl Worker {
             Detection::None
         };
         let number = turn.number;
-        let mut text = outcome.text;
         if detection == Detection::First {
-            text.push_str(LOOP_NOTE);
+            add_note(&mut parts, LOOP_NOTE);
         }
+        let text: String = parts
+            .iter()
+            .filter_map(|part| match part {
+                InputPart::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
         let shown = cut(&text, FINISHED_BYTES).to_owned();
-        let (result, error) = if outcome.ok {
+        let (result, error) = if ok {
             (Some(shown), None)
         } else {
             (None, Some(shown))
         };
-        let item = self.append(Item::ToolResult(ToolResultRecord {
+        let record = ToolResultRecord {
             at: String::new(),
             id: 0,
             turn: number,
             call_id: call.call_id.clone(),
             name: call.name.clone(),
-            ok: outcome.ok,
-            content: vec![StoredPart::Text { text }],
+            ok,
+            content: Vec::new(),
             spill,
-        }))?;
+        };
+        let item = self.session.append_tool_result(record, parts)?;
+        if let Some(calls) = self.calls_mut() {
+            calls.callback = None;
+        }
+        self.remember(item.clone());
+        self.send_state();
         self.emit(&Event::ToolFinished(ToolFinished {
             call_id: call.call_id.clone(),
-            ok: outcome.ok,
+            ok,
             result,
             error,
         }));
@@ -463,7 +520,7 @@ impl Worker {
         if counted
             && self
                 .calls_mut()
-                .is_some_and(|c| c.list.is_empty() && c.shell.is_none())
+                .is_some_and(|c| c.list.is_empty() && c.ready())
         {
             return self.calls_done();
         }
@@ -489,10 +546,12 @@ impl Worker {
     }
 
     /// The turn is ending while calls of its step remain: the running
-    /// shell is killed and gets its result, and every call not started gets
-    /// one saying it did not run.
+    /// shell is killed and gets its result, a running callback call gets
+    /// one saying it was interrupted, and every call not started gets one
+    /// saying it did not run.
     pub(super) fn close_calls(&mut self, end: &End) -> Result<(), StoreError> {
         self.finish_shell(Some(end))?;
+        self.resolve_callback(false, vec![InputPart::Text(INTERRUPTED.to_owned())], false)?;
         let Some(calls) = self.calls_mut() else {
             return Ok(());
         };

@@ -1,5 +1,6 @@
 //! The tools a session's agent runs: the built-in file tools and shell,
-//! the checks their arguments pass, and loop detection.
+//! the client's callback tools, the checks their arguments pass, and loop
+//! detection.
 
 mod args;
 mod edit;
@@ -15,7 +16,7 @@ pub(crate) use args::{Call, FileCall, ShellArgs, prepare};
 pub(crate) use file::Ledger;
 pub(crate) use loops::{Detection, LOOP_NOTE, Window, call_key};
 pub(crate) use shell::{Backlog, Capture, LiveTail, Spill, Status, result_text, spawn_reader};
-pub(crate) use spec::built_in;
+pub(crate) use spec::offered;
 
 use std::path::Path;
 

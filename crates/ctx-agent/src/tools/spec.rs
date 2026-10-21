@@ -3,6 +3,7 @@
 
 use serde_json::Value;
 
+use crate::protocol::CallbackTool;
 use crate::provider::ToolDef;
 
 const READ_SCHEMA: &str = r#"{"type":"object","properties":{
@@ -53,6 +54,18 @@ pub(crate) fn built_in() -> Vec<ToolDef> {
     .collect()
 }
 
+/// The tools a session's requests offer: the built-ins, then its callback
+/// tools in the order they were declared.
+pub(crate) fn offered(callbacks: &[CallbackTool]) -> Vec<ToolDef> {
+    let mut tools = built_in();
+    tools.extend(callbacks.iter().map(|tool| ToolDef {
+        name: tool.name.clone(),
+        description: tool.description.clone(),
+        schema: Value::Object(tool.input_schema.clone()),
+    }));
+    tools
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -79,5 +92,23 @@ mod tests {
                 .description
                 .ends_with("saved to a file named in the result.")
         );
+    }
+
+    #[test]
+    fn callback_tools_follow_the_built_ins_in_declaration_order() {
+        let tool = |name: &str| CallbackTool {
+            name: name.into(),
+            description: format!("{name} tool"),
+            input_schema: json!({"type": "object", "properties": {"q": {"type": "string"}}})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            timeout_s: 300,
+        };
+        let tools = offered(&[tool("zeta"), tool("alpha")]);
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["read", "write", "edit", "shell", "zeta", "alpha"]);
+        assert_eq!(tools[4].description, "zeta tool");
+        assert_eq!(tools[4].schema["properties"]["q"]["type"], "string");
     }
 }

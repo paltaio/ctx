@@ -2,7 +2,7 @@
 //! `internal.state` report and the attach snapshot.
 
 use crate::internal::State;
-use crate::protocol::{ContextUsage, Inflight, Snapshot};
+use crate::protocol::{ContextUsage, Inflight, PendingCallback, Snapshot};
 use crate::store::Summary;
 
 fn count(n: usize) -> u32 {
@@ -10,14 +10,20 @@ fn count(n: usize) -> u32 {
 }
 
 /// The full report of the session as its transcript stands, with the
-/// context usage after the last step.
-pub(super) fn state(summary: &Summary, grants: u64, context: Option<ContextUsage>) -> State {
+/// context usage after the last step and the number of callback calls
+/// awaiting a result.
+pub(super) fn state(
+    summary: &Summary,
+    grants: u64,
+    context: Option<ContextUsage>,
+    pending: usize,
+) -> State {
     State {
         state: summary.state(),
         reason: summary.reason(),
         turn: summary.turn(),
         queued: count(summary.pending().len()),
-        pending_callbacks: 0,
+        pending_callbacks: count(pending),
         title: summary.title().map(str::to_owned),
         preview: summary.preview().map(str::to_owned),
         model: summary.model().to_owned(),
@@ -29,9 +35,14 @@ pub(super) fn state(summary: &Summary, grants: u64, context: Option<ContextUsage
     }
 }
 
-/// The attach snapshot with the step in progress; the supervisor sets
-/// `seq` and `context` when it subscribes the connection.
-pub(super) fn snapshot(summary: &Summary, inflight: Option<Inflight>) -> Snapshot {
+/// The attach snapshot with the step in progress and the callback calls
+/// awaiting a result; the supervisor sets `seq` and `context` when it
+/// subscribes the connection.
+pub(super) fn snapshot(
+    summary: &Summary,
+    inflight: Option<Inflight>,
+    pending: Vec<PendingCallback>,
+) -> Snapshot {
     Snapshot {
         session: summary.session().to_owned(),
         seq: 0,
@@ -46,7 +57,7 @@ pub(super) fn snapshot(summary: &Summary, inflight: Option<Inflight>) -> Snapsho
         queued: count(summary.pending().len()),
         usage: summary.totals().usage,
         context: None,
-        pending: Vec::new(),
+        pending,
         inflight,
     }
 }

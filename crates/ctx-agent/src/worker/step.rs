@@ -212,7 +212,8 @@ impl Worker {
     /// Work the main loop does between frames: provider events held back
     /// while a cancel waited in the queue, then the next step of the turn
     /// or the next tool call of its step. Nothing moves while a cancel is
-    /// on its way.
+    /// on its way, or while the turn waits for a slot after a callback
+    /// call.
     pub(super) fn advance(&mut self) -> Flow {
         if self.cancel.load(Ordering::SeqCst) > 0 {
             return Flow::Continue;
@@ -223,7 +224,7 @@ impl Worker {
             }
         }
         let done = match self.turn.as_ref() {
-            Some(turn) if turn.compaction.is_some() => Ok(()),
+            Some(turn) if turn.compaction.is_some() || turn.slot_wait => Ok(()),
             Some(turn) => match &turn.step {
                 None => self.start_step(),
                 Some(step) if step.calls.as_ref().is_some_and(|c| c.ready()) => {
@@ -240,10 +241,13 @@ impl Worker {
     }
 
     /// The nearest time something is due: the turn's end, the running
-    /// attempt's idle limit, the next attempt, what a running shell call
+    /// attempt's idle limit, the next attempt, what a running tool call
     /// needs, or now when a step or a tool call can start.
     pub(super) fn next_deadline(&self) -> Option<Instant> {
         let turn = self.turn.as_ref()?;
+        if turn.slot_wait {
+            return Some(turn.deadline);
+        }
         if let Some(compaction) = &turn.compaction {
             let at = compaction.attempts.deadline();
             return Some(at.map_or(turn.deadline, |at| at.min(turn.deadline)));
@@ -296,7 +300,7 @@ impl Worker {
             }
         };
         let done = match due {
-            None => self.shell_progress(),
+            None => self.shell_progress().and_then(|()| self.callback_due()),
             Some(Due::Timeout) => {
                 let limit_s = self.limits.turn_max_s;
                 self.end_with(&End::Timeout { limit_s })

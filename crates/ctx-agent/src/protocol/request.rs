@@ -138,7 +138,7 @@ pub struct SessionCreate {
     /// Whether the agent gets the `agent_*` tools.
     #[serde(default = "default_true", deserialize_with = "field::or_true")]
     pub subagents: bool,
-    #[serde(default, deserialize_with = "field::or_default")]
+    #[serde(default, deserialize_with = "callback_tools")]
     pub tools: Vec<CallbackTool>,
     /// Creates a child of this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -185,8 +185,31 @@ fn default_callback_timeout() -> u32 {
     300
 }
 
+/// Any integer is read, so a value out of range fails the range check that
+/// names the field; 0 stands for a negative one.
 fn callback_timeout<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
-    Option::deserialize(deserializer).map(|v| v.unwrap_or_else(default_callback_timeout))
+    match Option::<Value>::deserialize(deserializer)? {
+        None => Ok(default_callback_timeout()),
+        Some(Value::Number(n)) if n.is_u64() || n.is_i64() => Ok(n
+            .as_u64()
+            .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))),
+        Some(_) => Err(de::Error::custom("timeout_s must be an integer")),
+    }
+}
+
+/// Callback tools, each error naming the tool's place in the list.
+fn callback_tools<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<CallbackTool>, D::Error> {
+    Option::<Vec<Value>>::deserialize(deserializer)?
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .map(|(i, tool)| {
+            CallbackTool::deserialize(tool)
+                .map_err(|e| de::Error::custom(format_args!("tools[{i}]: {e}")))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -617,6 +640,34 @@ mod tests {
         }))
         .expect("null timeout");
         assert_eq!(tool.timeout_s, 300);
+    }
+
+    #[test]
+    fn callback_tool_errors_name_the_tool_and_the_field() {
+        let timeout = |value: Value| {
+            serde_json::from_value::<CallbackTool>(json!({
+                "name": "t", "description": "d", "input_schema": {"type": "object"},
+                "timeout_s": value
+            }))
+            .map(|tool| tool.timeout_s)
+        };
+        for bad in [json!(1.5), json!("300")] {
+            let error = timeout(bad).expect_err("not an integer").to_string();
+            assert!(error.contains("timeout_s must be an integer"), "{error}");
+        }
+        let error = Request::decode(
+            "session.create",
+            json!({"tools": [
+                {"name": "a", "description": "d", "input_schema": {"type": "object"}},
+                {"name": "b", "input_schema": {"type": "object"}}
+            ]}),
+        )
+        .expect_err("a tool without a description")
+        .to_string();
+        assert!(
+            error.contains("tools[1]: missing field `description`"),
+            "{error}"
+        );
     }
 
     #[test]

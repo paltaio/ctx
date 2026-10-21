@@ -539,6 +539,22 @@ impl WorkerSession {
         }))
     }
 
+    /// Appends the result of a tool call whose content is `parts`, its
+    /// attachments written first under `files/<item>-<n>-<name>`.
+    pub fn append_tool_result(
+        &mut self,
+        result: ToolResultRecord,
+        parts: Vec<InputPart>,
+    ) -> Result<Item, StoreError> {
+        let id = self.w.summary.next_item_id();
+        let content = self.w.store_parts(&id.to_string(), parts)?;
+        self.append_item(Item::ToolResult(ToolResultRecord {
+            id,
+            content,
+            ..result
+        }))
+    }
+
     /// Records an input as `queued`: credentials and attachments first.
     pub fn queue_input(&mut self, input: QueuedInput) -> Result<QueuedAt, StoreError> {
         let (at, queued) = self.w.queue(input)?;

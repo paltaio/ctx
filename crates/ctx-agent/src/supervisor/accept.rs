@@ -199,7 +199,10 @@ pub(super) fn check_title(title: Option<&str>) -> Result<(), WireError> {
 
 fn check_tools(tools: &[CallbackTool]) -> Result<(), String> {
     if tools.len() > MAX_TOOLS {
-        return Err(format!("at most {MAX_TOOLS} callback tools"));
+        return Err(format!(
+            "tools has {} entries; at most {MAX_TOOLS} callback tools are allowed",
+            tools.len()
+        ));
     }
     let mut names = HashSet::new();
     for (i, tool) in tools.iter().enumerate() {
@@ -414,6 +417,57 @@ mod tests {
         let err =
             create(decode_create(json!({})), &no_default, Some(home())).expect_err("no provider");
         assert_eq!(err.code, ErrorCode::Invalid);
+    }
+
+    #[test]
+    fn callback_tools_are_checked() {
+        let refused = |data: Value| {
+            create(decode_create(data), &live(), Some(home()))
+                .expect_err("refused")
+                .message
+        };
+        let tool = |name: &str| json!({"name": name, "description": "d", "input_schema": {"type": "object"}});
+        assert_eq!(
+            refused(json!({"tools": [tool("x"), tool("agent_spawn")]})),
+            "tools[1].name agent_spawn is a built-in tool"
+        );
+        assert!(refused(json!({"tools": [tool("")]})).contains("tools[0].name"));
+        assert!(refused(json!({"tools": [tool(&"n".repeat(65))]})).contains("tools[0].name"));
+        assert!(
+            create(
+                decode_create(json!({"tools": [tool(&"n".repeat(64))]})),
+                &live(),
+                Some(home())
+            )
+            .is_ok()
+        );
+        let described = |description: String| {
+            json!({"tools": [{"name": "x", "description": description,
+                              "input_schema": {"type": "object"}}]})
+        };
+        assert!(refused(described(String::new())).contains("tools[0].description"));
+        assert!(refused(described("d".repeat(4097))).contains("tools[0].description"));
+        let big = json!({"type": "object", "description": "s".repeat(16 << 10)});
+        assert!(
+            refused(json!({"tools": [{"name": "x", "description": "d", "input_schema": big}]}))
+                .contains("tools[0].input_schema is over")
+        );
+        let timed = |timeout_s: Value| {
+            json!({"tools": [tool("a"), {"name": "x", "description": "d",
+                                          "input_schema": {"type": "object"},
+                                          "timeout_s": timeout_s}]})
+        };
+        for bad in [json!(0), json!(86_401), json!(-1), json!(1_u64 << 40)] {
+            assert_eq!(refused(timed(bad)), "tools[1].timeout_s must be 1 to 86400");
+        }
+        assert!(create(decode_create(timed(json!(86_400))), &live(), Some(home())).is_ok());
+        let many: Vec<Value> = (0..33).map(|i| tool(&format!("t{i}"))).collect();
+        assert_eq!(
+            refused(json!({"tools": many})),
+            "tools has 33 entries; at most 32 callback tools are allowed"
+        );
+        let most: Vec<Value> = (0..32).map(|i| tool(&format!("t{i}"))).collect();
+        assert!(create(decode_create(json!({"tools": most})), &live(), Some(home())).is_ok());
     }
 
     #[test]

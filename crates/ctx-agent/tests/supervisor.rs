@@ -2632,3 +2632,146 @@ fn a_compact_while_one_waits_for_its_worker_to_start_is_busy() {
     client.close_stdin();
     assert!(wait_exit(&mut child).success());
 }
+
+/// Creates a session with the callback tool `pick`, answered within
+/// `timeout_s`; its first turn's first step calls `pick` as `call_id`.
+fn create_with_callback(client: &mut Client, env: &Env, timeout_s: u32, call_id: &str) -> String {
+    let tokens = Tokens {
+        input: 10,
+        output: 4,
+        ..Tokens::default()
+    };
+    let call = Block::call(call_id, "pick", &[r#"{"glob": "*.md"}"#]);
+    env.fake
+        .push(Reply::sse(anthropic_stream(&[call], "tool_use", tokens)));
+    let tool = json!({"name": "pick", "description": "Ask the user to pick a file.",
+                      "input_schema": {"type": "object"}, "timeout_s": timeout_s});
+    let created = client.ok(
+        "session.create",
+        &json!({"cwd": env.work(), "input": "go", "tools": [tool]}),
+    );
+    created["session"].as_str().expect("session id").to_owned()
+}
+
+fn is_state<'a>(sid: &'a str, state: &'a str) -> impl Fn(&Value) -> bool + 'a {
+    move |f| is_event(sid, "session.state")(f) && f["data"]["state"] == state
+}
+
+#[test]
+fn another_client_answers_a_callback_while_the_waiting_session_holds_no_slot() {
+    let env = Env::new("max_workers = 1");
+    let (mut child, addr, token) = serve(&env, Hold::None);
+    let mut owner = Client::ws(&addr);
+    owner.hello(Some(&token));
+    let sid = create_with_callback(&mut owner, &env, 300, "c1");
+    let (callback, _) = owner.until("the callback", is_event(&sid, "tool.callback"));
+    assert_eq!(
+        callback["data"],
+        json!({"call_id": "c1", "tool": "pick", "args": {"glob": "*.md"},
+               "agent_id": sid, "timeout_s": 300})
+    );
+    owner.until("waiting_input", is_state(&sid, "waiting_input"));
+    let row = owner.row(&sid);
+    assert_eq!(row["state"], "waiting_input");
+    assert_eq!(row["pending_callbacks"], 1);
+
+    let other = owner.create(&env, Some("hi"));
+    let (finished, _) = owner.until("the other turn", is_event(&other, "turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed");
+    assert_eq!(owner.row(&sid)["state"], "waiting_input");
+
+    let mut helper = Client::ws(&addr);
+    helper.hello(Some(&token));
+    let snapshot = helper.ok("session.attach", &json!({"session": sid}));
+    assert_eq!(snapshot["state"], "waiting_input");
+    assert_eq!(snapshot["pending"][0]["call_id"], "c1");
+    assert_eq!(snapshot["pending"][0]["args"], json!({"glob": "*.md"}));
+    let answer = json!({"session": sid, "call_id": "c1", "result": "README.md"});
+    assert_eq!(helper.ok("tool.result", &answer), Value::Null);
+    assert_eq!(helper.error("tool.result", &answer)["code"], "stale");
+
+    let (result, _) = owner.until("the result", is_event(&sid, "tool.finished"));
+    assert_eq!(
+        result["data"],
+        json!({"call_id": "c1", "ok": true, "result": "README.md"})
+    );
+    owner.until("running again", is_state(&sid, "running"));
+    let (finished, _) = owner.until("the turn end", is_event(&sid, "turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed");
+    let row = owner.row(&sid);
+    assert_eq!(row["state"], "completed");
+    assert_eq!(row["pending_callbacks"], 0);
+    let states: Vec<Value> = env
+        .records(&sid)
+        .into_iter()
+        .filter(|r| r["k"] == "state")
+        .map(|r| r["state"].clone())
+        .collect();
+    assert_eq!(
+        states,
+        [
+            json!("running"),
+            json!("waiting_input"),
+            json!("running"),
+            json!("completed")
+        ]
+    );
+
+    signal(child.id(), Signal::SIGTERM);
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn a_callback_without_an_answer_times_out_and_the_turn_completes() {
+    let env = Env::new("");
+    let (mut child, mut client) = stdio(&env, Hold::None);
+    let sid = create_with_callback(&mut client, &env, 1, "c1");
+    client.until("waiting_input", is_state(&sid, "waiting_input"));
+    let (result, _) = client.until("the timeout", is_event(&sid, "tool.finished"));
+    assert_eq!(
+        result["data"],
+        json!({"call_id": "c1", "ok": false, "error": "callback tool pick got no result within 1 s"})
+    );
+    let (finished, _) = client.until("the turn end", is_event(&sid, "turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed");
+    let late = json!({"session": sid, "call_id": "c1", "result": "late"});
+    assert_eq!(client.error("tool.result", &late)["code"], "stale");
+    let results: Vec<Value> = env
+        .records(&sid)
+        .into_iter()
+        .filter(|r| r["k"] == "tool_result")
+        .collect();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["ok"], false);
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn an_interrupt_during_a_callback_wait_ends_the_call_and_the_turn() {
+    let env = Env::new("");
+    let (mut child, mut client) = stdio(&env, Hold::None);
+    let sid = create_with_callback(&mut client, &env, 300, "c1");
+    client.until("waiting_input", is_state(&sid, "waiting_input"));
+    let (res, before) = client.call("session.interrupt", &json!({"session": sid}));
+    assert_eq!(res["ok"], true, "{res}");
+    let result = before
+        .iter()
+        .find(|f| f["type"] == "tool.finished")
+        .expect("the call's result");
+    assert_eq!(
+        result["data"],
+        json!({"call_id": "c1", "ok": false, "error": "[interrupted]"})
+    );
+    assert!(finished_with(&before, &sid, "interrupted"));
+    let row = client.row(&sid);
+    assert_eq!(row["state"], "completed");
+    assert_eq!(row["reason"], "interrupted");
+    assert_eq!(row["pending_callbacks"], 0);
+    let late = json!({"session": sid, "call_id": "c1", "result": "late"});
+    assert_eq!(client.error("tool.result", &late)["code"], "stale");
+    let unknown = json!({"session": sid, "call_id": "c2", "result": "x"});
+    assert_eq!(client.error("tool.result", &unknown)["code"], "not_found");
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}

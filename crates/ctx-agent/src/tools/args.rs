@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::{Map, Value};
 
+use crate::protocol::CallbackTool;
 use crate::provider::{ToolDef, parse_arguments};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +51,13 @@ pub(crate) enum FileCall {
 pub(crate) enum Call {
     File(FileCall),
     Shell(ShellArgs),
+    /// A call to a tool the client runs, with its arguments as parsed and
+    /// the seconds the client has to answer. The client checks the
+    /// arguments against its own schema.
+    Callback {
+        args: Map<String, Value>,
+        timeout_s: u32,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -111,15 +119,23 @@ const SHELL: [Field; 2] = [
 const DEFAULT_LIMIT: u64 = 2000;
 const DEFAULT_TIMEOUT_S: u32 = 120;
 
+/// The result of a call to a tool the request did not offer.
+fn unknown_tool(name: &str, tools: &[ToolDef]) -> String {
+    let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+    format!("unknown tool {name}; the tools are {}", names.join(", "))
+}
+
 /// Checks a call to tool `name` with argument text `args` against the
-/// tools the request offered.
-pub(crate) fn prepare(name: &str, args: &str, tools: &[ToolDef]) -> Result<Call, String> {
-    let unknown = || {
-        let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
-        format!("unknown tool {name}; the tools are {}", names.join(", "))
-    };
+/// tools the request offered: the built-ins and the session's callback
+/// tools `callbacks`.
+pub(crate) fn prepare(
+    name: &str,
+    args: &str,
+    tools: &[ToolDef],
+    callbacks: &[CallbackTool],
+) -> Result<Call, String> {
     if !tools.iter().any(|t| t.name == name) {
-        return Err(unknown());
+        return Err(unknown_tool(name, tools));
     }
     let map = parse_arguments(args).map_err(|invalid| invalid.to_string())?;
     let call = match name {
@@ -154,7 +170,13 @@ pub(crate) fn prepare(name: &str, args: &str, tools: &[ToolDef]) -> Result<Call,
                 timeout_s: v.integer("timeout_s").unwrap_or(DEFAULT_TIMEOUT_S),
             })
         }
-        _ => return Err(unknown()),
+        _ => match callbacks.iter().find(|tool| tool.name == name) {
+            Some(tool) => Call::Callback {
+                args: map,
+                timeout_s: tool.timeout_s,
+            },
+            None => return Err(unknown_tool(name, tools)),
+        },
     };
     Ok(call)
 }
@@ -333,10 +355,10 @@ fn decimal(text: &str) -> Option<i128> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::built_in;
+    use crate::tools::spec::built_in;
 
     fn call(name: &str, args: &str) -> Result<Call, String> {
-        prepare(name, args, &built_in())
+        prepare(name, args, &built_in(), &[])
     }
 
     fn error(name: &str, args: &str) -> String {
@@ -410,6 +432,49 @@ mod tests {
         assert_eq!(
             error("grep", "{}"),
             "unknown tool grep; the tools are read, write, edit, shell"
+        );
+    }
+
+    fn pick_file() -> CallbackTool {
+        CallbackTool {
+            name: "pick_file".into(),
+            description: "Ask the user to pick a file.".into(),
+            input_schema: Map::new(),
+            timeout_s: 600,
+        }
+    }
+
+    #[test]
+    fn callback_tools_take_any_object_and_are_named_among_the_tools() {
+        let callbacks = [pick_file()];
+        let tools = crate::tools::offered(&callbacks);
+        let args = r#"{"glob": 3, "extra": true}"#;
+        let Ok(Call::Callback { args, timeout_s }) = prepare("pick_file", args, &tools, &callbacks)
+        else {
+            unreachable!("any object is taken");
+        };
+        assert_eq!(args["glob"], 3);
+        assert_eq!(timeout_s, 600);
+        assert_eq!(
+            prepare("grep", "{}", &tools, &callbacks).map(|_| ()),
+            Err("unknown tool grep; the tools are read, write, edit, shell, pick_file".to_owned())
+        );
+    }
+
+    #[test]
+    fn an_offered_tool_that_is_neither_built_in_nor_declared_is_unknown() {
+        let mut tools = built_in();
+        tools.push(ToolDef {
+            name: "agent_status".into(),
+            description: "List subagents.".into(),
+            schema: serde_json::json!({"type": "object"}),
+        });
+        assert_eq!(
+            prepare("agent_status", "{}", &tools, &[pick_file()]).map(|_| ()),
+            Err(
+                "unknown tool agent_status; the tools are read, write, edit, shell, agent_status"
+                    .to_owned()
+            )
         );
     }
 

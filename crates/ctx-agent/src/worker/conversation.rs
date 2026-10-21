@@ -64,6 +64,13 @@ impl Conversation {
         &self.items
     }
 
+    /// Whether a tool result for call `call_id` is among the items.
+    pub(super) fn has_result(&self, call_id: &str) -> bool {
+        self.items
+            .iter()
+            .any(|item| matches!(item, Item::ToolResult(r) if r.call_id == call_id))
+    }
+
     /// The `clear` records of the active segment that list an item from
     /// index `start` on, each keeping only those items.
     pub(super) fn clears_from(&self, start: usize) -> Vec<Clear> {

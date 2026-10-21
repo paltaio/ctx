@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use ctx_agent::config::{CacheTtl, Compaction, Limits, Retry};
 use ctx_agent::internal::{self, Init, InitConfig, ResolvedProvider};
 use ctx_agent::protocol::{
-    Capabilities, Dialect, Effort, Frame as WireFrame, InlineProvider, Origin, Secret,
-    SessionState, Stop, Usage,
+    CallbackTool, Capabilities, Dialect, Effort, Frame as WireFrame, InlineProvider, Origin,
+    Secret, SessionState, Stop, Usage,
 };
 use ctx_agent::store::{
     AssistantRecord, InputPart, Item, Meta, Native, NeutralPart, NewProvider, NewSession,
@@ -38,6 +38,9 @@ use tempfile::TempDir;
     reason = "these tests use the Anthropic and Chat parts of the fake provider"
 )]
 mod fake;
+
+#[path = "worker/callback.rs"]
+mod callback;
 
 use fake::{
     Block, FakeProvider, Frame, Reply, Tokens, anthropic_error, anthropic_stream, chat_stream,
@@ -86,6 +89,17 @@ fn setup_on(
     effort: Option<Effort>,
     input: Option<&str>,
 ) -> Setup {
+    setup_with_tools(provider, model, effort, input, Vec::new())
+}
+
+/// [`setup_on`] with the callback tools `tools`.
+fn setup_with_tools(
+    provider: NewProvider,
+    model: &str,
+    effort: Option<Effort>,
+    input: Option<&str>,
+    tools: Vec<CallbackTool>,
+) -> Setup {
     let tmp = tempfile::tempdir().expect("temp dir");
     let state = StateDir::new(tmp.path().join("state"));
     let lock = SupervisorLock::acquire(state.clone(), SupervisorMode::Stdio).expect("state lock");
@@ -104,7 +118,7 @@ fn setup_on(
             },
             compaction: true,
             subagents: true,
-            tools: Vec::new(),
+            tools,
             title: None,
             context: "<environment>\n</environment>".into(),
             input: input.map(|text| vec![InputPart::Text(text.into())]),
@@ -306,6 +320,10 @@ fn is_event(wire_type: &str) -> impl Fn(&Value) -> bool + '_ {
     move |frame| frame["kind"] == "event" && frame["type"] == wire_type
 }
 
+fn is_slot_request(frame: &Value) -> bool {
+    frame["kind"] == "req" && frame["type"] == "internal.slot"
+}
+
 fn has_type(frames: &[Value], wire_type: &str) -> bool {
     frames.iter().any(|f| f["type"] == wire_type)
 }
@@ -384,11 +402,14 @@ impl Worker {
 
     /// Answers the next `internal.slot` with ok.
     fn grant_slot(&mut self) {
-        let (slot, _) = self.until("a slot request", |f| {
-            f["kind"] == "req" && f["type"] == "internal.slot"
-        });
-        let slot_id = slot["id"].as_str().expect("slot id").to_owned();
-        self.send(&json!({"v": 1, "kind": "res", "id": slot_id, "ok": true}));
+        let (slot, _) = self.until("a slot request", is_slot_request);
+        self.grant(&slot);
+    }
+
+    /// Answers the `internal.slot` request `slot` with ok.
+    fn grant(&mut self, slot: &Value) {
+        let id = slot["id"].as_str().expect("slot id");
+        self.send(&json!({"v": 1, "kind": "res", "id": id, "ok": true}));
     }
 
     /// The worker's threads named `provider`: its running attempts.
@@ -602,13 +623,10 @@ fn a_granted_send_runs_now_and_one_without_a_grant_asks_for_a_slot() {
 
     worker.request("w2", "session.send", &json!({"session": sid, "text": "b"}));
     assert_eq!(worker.ok("w2"), json!({"queued": true, "position": 1}));
-    let (slot, before) = worker.until("a slot request", |f| {
-        f["kind"] == "req" && f["type"] == "internal.slot"
-    });
+    let (slot, before) = worker.until("a slot request", is_slot_request);
     assert_eq!(slot["data"], json!({"cause": "input"}));
     assert!(!has_type(&before, "turn.started"));
-    let slot_id = slot["id"].as_str().expect("slot id").to_owned();
-    worker.send(&json!({"v": 1, "kind": "res", "id": slot_id, "ok": true}));
+    worker.grant(&slot);
     let (started, _) = worker.until("turn start", is_event("turn.started"));
     assert_eq!(started["data"]["turn"], 2);
     worker.until("the report of three grants", |f| {
@@ -711,8 +729,7 @@ fn interrupt_ends_the_turn_and_a_grant_during_it_lapses() {
     assert_eq!(last["status"], "interrupted");
     assert!(setup.records_of("assistant").is_empty());
 
-    let slot_id = slot["id"].as_str().expect("slot id").to_owned();
-    worker.send(&json!({"v": 1, "kind": "res", "id": slot_id, "ok": true}));
+    worker.grant(slot);
     worker.streaming();
     worker.request("w4", "internal.shutdown", &json!({"reason": "stop"}));
     worker.ok("w4");
@@ -903,12 +920,9 @@ fn interrupts_around_a_send_leave_the_next_turn_to_complete() {
         .expect("turn 1 end");
     assert_eq!(finished["data"]["status"], "interrupted");
     assert_eq!(worker.ok("w2"), json!({"queued": true, "position": 1}));
-    let (slot, _) = worker.until("a slot request", |f| {
-        f["kind"] == "req" && f["type"] == "internal.slot"
-    });
+    let (slot, _) = worker.until("a slot request", is_slot_request);
     worker.ok("w3");
-    let slot_id = slot["id"].as_str().expect("slot id").to_owned();
-    worker.send(&json!({"v": 1, "kind": "res", "id": slot_id, "ok": true}));
+    worker.grant(&slot);
     let (started, _) = worker.until("turn 2 start", is_event("turn.started"));
     assert_eq!(started["data"]["turn"], 2);
     let (finished, _) = worker.until("turn 2 end", is_event("turn.finished"));
@@ -1182,9 +1196,7 @@ fn a_resumed_start_cut_off_before_its_user_items_takes_its_inputs() {
     );
     let (finished, _) = worker.until("turn 1 end", is_event("turn.finished"));
     assert_eq!(finished["data"]["turn"], 1);
-    let (slot, _) = worker.until("a slot request for the later input", |f| {
-        f["kind"] == "req" && f["type"] == "internal.slot"
-    });
+    let (slot, _) = worker.until("a slot request for the later input", is_slot_request);
     assert_eq!(slot["data"], json!({"cause": "input"}));
 
     let users: Vec<Value> = setup

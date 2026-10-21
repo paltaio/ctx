@@ -7,6 +7,7 @@
 //! answer to its `internal.slot`), counts every grant it receives and
 //! reports the count in every `internal.state`.
 
+mod callback;
 mod calls;
 mod compact;
 mod conversation;
@@ -16,7 +17,7 @@ mod resume;
 mod step;
 mod turn;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -196,6 +197,9 @@ struct Turn {
     compaction: Option<Box<Summarize>>,
     /// The keys of the turn's last tool calls.
     loops: Window,
+    /// A callback call has its result and the turn waits in
+    /// `waiting_input` for the run slot it asked for.
+    slot_wait: bool,
 }
 
 impl Turn {
@@ -211,6 +215,7 @@ impl Turn {
             step: None,
             compaction: None,
             loops: Window::default(),
+            slot_wait: false,
         }
     }
 
@@ -310,6 +315,8 @@ struct Worker {
     shell_seq: u64,
     /// Shell output in the queue, shared with the readers.
     backlog: Backlog,
+    /// Callback calls this worker gave a result.
+    resolved: HashSet<String>,
 }
 
 impl Worker {
@@ -328,6 +335,7 @@ impl Worker {
             .collect();
         let caps = SpillCaps::new(init.limits.max_store_bytes.unwrap_or(u64::MAX));
         let spill = Spill::new(session.dir(), caps);
+        let tools = tools::offered(&session.summary().header().tools);
         Self {
             sid,
             session,
@@ -354,11 +362,12 @@ impl Worker {
             requests: 0,
             turn: None,
             groups: Groups::default(),
-            tools: tools::built_in(),
+            tools,
             ledger: Ledger::default(),
             spill,
             shell_seq: 0,
             backlog: Backlog::default(),
+            resolved: HashSet::new(),
         }
     }
 
@@ -467,15 +476,7 @@ impl Worker {
                 self.not_available(&id, &data, &r#type);
                 Ok(Flow::Continue)
             }
-            "tool.result" => {
-                self.reply_error(
-                    &id,
-                    ErrorCode::NotFound,
-                    None,
-                    "no callback call is pending",
-                );
-                Ok(Flow::Continue)
-            }
+            "tool.result" => self.on_tool_result(id, data),
             t if t == Shutdown::TYPE => self.on_shutdown(id, data),
             t if t == Init::TYPE => {
                 self.reply_error(
@@ -513,8 +514,7 @@ impl Worker {
             return Flow::Continue;
         }
         self.unsettled = true;
-        let waiting =
-            self.turn.is_some() && self.session.summary().state() == SessionState::WaitingInput;
+        let waiting = self.turn.as_ref().is_some_and(|turn| turn.slot_wait);
         let used = if waiting {
             self.leave_waiting_input()
         } else if self.turn.is_none() && self.has_pending() {
@@ -561,9 +561,12 @@ impl Worker {
         }
     }
 
-    /// A slot granted to a turn waiting for callback results: the turn
+    /// A slot granted to a turn waiting after a callback call: the turn
     /// goes on with a `running` record that keeps its turn and totals.
     fn leave_waiting_input(&mut self) -> Result<(), StoreError> {
+        if let Some(turn) = &mut self.turn {
+            turn.slot_wait = false;
+        }
         let summary = self.session.summary();
         let record = StateRecord {
             at: String::new(),
@@ -751,23 +754,7 @@ impl Worker {
         if self.turn.is_some() {
             self.end_turn(&End::Killed)?;
         } else if self.session.summary().state() != SessionState::Killed {
-            let summary = self.session.summary();
-            let record = StateRecord {
-                at: String::new(),
-                state: SessionState::Killed,
-                turn: summary.turn(),
-                reason: None,
-                status: None,
-                usage: None,
-                totals: summary.totals(),
-                compact: false,
-            };
-            self.session.append_state(record)?;
-            self.send_state();
-            self.emit(&Event::SessionState(SessionStateChanged {
-                state: SessionState::Killed,
-                reason: None,
-            }));
+            self.change_state(SessionState::Killed)?;
         }
         self.reply(ResFrame::ok(id, None));
         Ok(Flow::Exit(ExitCode::SUCCESS))
@@ -795,7 +782,11 @@ impl Worker {
             return Flow::Continue;
         };
         if !self.wrong_session(&id, &target.session) {
-            let snapshot = report::snapshot(self.session.summary(), self.inflight());
+            let snapshot = report::snapshot(
+                self.session.summary(),
+                self.inflight(),
+                self.pending_callbacks(),
+            );
             self.reply_data(id, &snapshot);
         }
         Flow::Continue
@@ -822,6 +813,29 @@ impl Worker {
         }
         let message = format!("{wire_type} is not available in this build");
         self.reply_error(id, ErrorCode::Internal, None, message);
+    }
+
+    /// Records `state` with the turn and totals of the last state record,
+    /// reports it and announces it.
+    fn change_state(&mut self, state: SessionState) -> Result<(), StoreError> {
+        let summary = self.session.summary();
+        let record = StateRecord {
+            at: String::new(),
+            state,
+            turn: summary.turn(),
+            reason: None,
+            status: None,
+            usage: None,
+            totals: summary.totals(),
+            compact: false,
+        };
+        self.session.append_state(record)?;
+        self.send_state();
+        self.emit(&Event::SessionState(SessionStateChanged {
+            state,
+            reason: None,
+        }));
+        Ok(())
     }
 
     /// Closes a turn the transcript shows in progress as interrupted.
@@ -1185,7 +1199,8 @@ impl Worker {
         self.settle();
         log::error(format_args!("session {}: {err}", self.sid));
         self.stop_groups(true);
-        let mut state = report::state(self.session.summary(), self.grants, self.context);
+        let pending = self.pending_callbacks().len();
+        let mut state = report::state(self.session.summary(), self.grants, self.context, pending);
         if let Some(mut turn) = self.turn.take() {
             turn.abandon();
             let end = End::failed(Reason::Storage, err.to_string());
@@ -1248,7 +1263,8 @@ impl Worker {
     }
 
     fn send_state(&mut self) {
-        let state = report::state(self.session.summary(), self.grants, self.context);
+        let pending = self.pending_callbacks().len();
+        let state = report::state(self.session.summary(), self.grants, self.context, pending);
         self.emit_internal(&state);
     }
 
