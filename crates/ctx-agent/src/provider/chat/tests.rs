@@ -2,6 +2,8 @@
 //! out on an attempt thread and its events are read the way the worker's
 //! main thread reads them.
 
+use std::path::Path;
+
 use serde_json::{Value, json};
 
 use super::*;
@@ -11,7 +13,8 @@ use crate::provider::fake::{
     Block as FakeBlock, FakeProvider, Frame, Reply, Tokens, chat_stream, openai_error,
 };
 use crate::provider::test_support::{
-    anthropic_item, assistant, call_part, caps, failed, output, result, sent_json, text, user,
+    DOTTED_WIRE, LONG_WIRE, NAME, NATIVE_ID, anthropic_item, assistant, call_part, caps, failed,
+    foreign_ids, output, result, sent_json, text, user,
 };
 use crate::provider::{FailureKind, request_fields, test_support};
 
@@ -244,10 +247,10 @@ fn calls_without_an_id_get_one_from_their_position() {
     assert_eq!(
         tool_calls(&output),
         [
-            ("call_1".into(), "read".into(), "{}".into()),
+            ("call_3_2_1".into(), "read".into(), "{}".into()),
             ("real".into(), "shell".into(), "{}".into()),
-            ("call_3".into(), "read".into(), "{}".into()),
-            ("call_4".into(), String::new(), "{}".into()),
+            ("call_3_2_3".into(), "read".into(), "{}".into()),
+            ("call_3_2_4".into(), String::new(), "{}".into()),
         ]
     );
     let ids: Vec<&Value> = output.native.json["tool_calls"]
@@ -256,7 +259,7 @@ fn calls_without_an_id_get_one_from_their_position() {
         .iter()
         .map(|call| &call["id"])
         .collect();
-    assert_eq!(ids, ["call_1", "real", "call_3", "call_4"]);
+    assert_eq!(ids, ["call_3_2_1", "real", "call_3_2_3", "call_3_2_4"]);
 }
 
 #[test]
@@ -727,9 +730,34 @@ fn the_request_sends_its_keys_in_order_with_the_conversation() {
             {"role": "tool", "tool_call_id": "toolu_9", "content": "A\nB"},
             {"role": "tool", "tool_call_id": "toolu_10", "content": "Error: missing"},
             {"role": "user", "content": [{"type": "text", "text":
-                "[image attached: /nonexistent/files/shot.png (image/png, 0 bytes); the current model cannot view images]"}]},
+                "[image attached: /nonexistent/files/shot.png (image/png); the file cannot be read]"}]},
             {"role": "user", "content": [{"type": "text", "text": "one"},
                                          {"type": "text", "text": "two"}]}
+        ])
+    );
+}
+
+#[test]
+fn neutral_call_ids_go_out_in_their_wire_form_and_native_ones_as_stored() {
+    let base_url = "https://api.openai.com/v1";
+    let model = "gpt-6-luna";
+    let native = json!({"role": "assistant", "content": null, "tool_calls": [
+        {"id": NATIVE_ID, "type": "function", "function": {"name": "read", "arguments": "{}"}}
+    ]});
+    let messages = foreign_ids(Dialect::Chat, base_url, model, native.clone());
+    let body = sent_json(&build(&provider(base_url), model, "", &messages, None));
+    let call = |id: &str| json!({"id": id, "type": "function", "function": {"name": "read", "arguments": "{}"}});
+    let tool = |id: &str, text: &str| json!({"role": "tool", "tool_call_id": id, "content": text});
+    assert_eq!(
+        body["messages"],
+        json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": null,
+             "tool_calls": [call(LONG_WIRE), call(DOTTED_WIRE)]},
+            tool(LONG_WIRE, "A"),
+            tool(DOTTED_WIRE, "B"),
+            native,
+            tool(NATIVE_ID, "C"),
         ])
     );
 }
@@ -746,6 +774,8 @@ fn a_keyless_binding_sends_only_the_fields_its_capabilities_enable() {
     let fields = request_fields(Dialect::Chat, "qwen", &caps, None, true).expect("fields");
     let sent = request(&RequestInput {
         provider: &provider,
+        name: NAME,
+        cred: None,
         model: "qwen",
         session: "s1",
         system: "",

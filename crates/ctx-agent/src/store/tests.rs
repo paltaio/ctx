@@ -105,6 +105,13 @@ fn lines(path: &Path) -> Vec<Value> {
         .collect()
 }
 
+fn queued_records(sup: &SupervisorLock, sid: &str) -> Vec<Value> {
+    lines(&transcript(sup, sid))
+        .into_iter()
+        .filter(|r| r["k"] == "queued")
+        .collect()
+}
+
 fn append_raw(path: &Path, text: &str) {
     OpenOptions::new()
         .append(true)
@@ -180,6 +187,7 @@ fn assistant(turn: u64, calls: &[&str]) -> Item {
         },
         stop: Stop::ToolUse,
         usage: Usage::default(),
+        cred: None,
     })
 }
 
@@ -401,12 +409,86 @@ fn credentials_are_private_and_replaced_atomically() {
     }))
     .expect("provider");
     assert_eq!(
-        worker.add_credential(&fresh).expect("written"),
-        CredId::new(3)
+        worker
+            .provider_ref(NewProvider::Inline(Box::new(fresh)))
+            .expect("written"),
+        Some(ProviderRef::Inline(InlineRef {
+            dialect: Dialect::Anthropic,
+            base_url: "https://api.anthropic.com".into(),
+            cred: CredId::new(3),
+        }))
     );
     let creds = worker.credentials().expect("read").expect("file exists");
     assert_eq!(creds.keys().copied().collect::<Vec<_>>(), [CredId::new(3)]);
     assert_eq!(mode(&path), 0o600);
+}
+
+#[test]
+fn an_inline_provider_equal_to_the_next_binding_reuses_its_entry() {
+    let (_tmp, sup) = serve();
+    let mut new = new_session(None);
+    new.provider = inline("https://api.deepseek.com", "sk-one");
+    let sid = create_with(&sup, new);
+    let path = dir(&sup, &sid).join(CREDENTIALS);
+    let keys = || -> Vec<String> {
+        let entries: Value = serde_json::from_slice(&fs::read(&path).expect("read")).expect("json");
+        entries
+            .as_object()
+            .expect("an object")
+            .keys()
+            .cloned()
+            .collect()
+    };
+    let mut session = sup.open_session(&sid).expect("supervisor opens");
+    let mut same = client("same provider");
+    same.provider = Some(inline("https://api.deepseek.com", "sk-one"));
+    session.queue_input(same).expect("queued");
+    let mut other = client("other key");
+    other.provider = Some(inline("https://api.deepseek.com", "sk-two"));
+    session.queue_input(other).expect("queued");
+    drop(session);
+    let queued = queued_records(&sup, &sid);
+    assert_eq!(queued[0].get("provider"), None);
+    assert_eq!(queued[1]["provider"]["inline"]["cred"], "2");
+    assert_eq!(keys(), ["1", "2"]);
+
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    assert_eq!(
+        worker
+            .provider_ref(inline("https://api.deepseek.com", "sk-two"))
+            .expect("read"),
+        None,
+        "the pending input's provider is the one the next turn starts with"
+    );
+    assert_matches!(
+        worker.provider_ref(inline("https://api.deepseek.com", "sk-one")),
+        Ok(Some(ProviderRef::Inline(InlineRef { cred, .. }))) if cred == CredId::new(3)
+    );
+}
+
+#[test]
+fn the_next_cred_id_counts_the_ones_assistant_items_reference() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    let Item::Assistant(record) = assistant(1, &[]) else {
+        unreachable!("an assistant item");
+    };
+    worker
+        .append_item(Item::Assistant(AssistantRecord {
+            provider: "inline".into(),
+            cred: Some(CredId::new(7)),
+            ..record
+        }))
+        .expect("assistant");
+    drop(worker);
+    let mut session = sup.open_session(&sid).expect("supervisor opens");
+    let mut input = client("switch");
+    input.provider = Some(inline("https://api.deepseek.com", "sk-one"));
+    session.queue_input(input).expect("queued");
+    drop(session);
+    let queued = queued_records(&sup, &sid);
+    assert_eq!(queued[0]["provider"]["inline"]["cred"], "8");
 }
 
 #[test]

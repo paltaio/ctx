@@ -27,8 +27,8 @@ mod test_support;
 pub use capability::{BindingError, CapabilitySet, CapabilitySource, WINDOW_MARGIN, check_binding};
 pub use effort::{RequestFields, request_fields, sent_max_tokens};
 pub use message::{
-    AssistantMessage, Emit, Endpoint, Message, Replay, RequestInput, StepOutput, StepStop, ToolDef,
-    ToolResultMessage, anthropic_tool_id, parse_arguments,
+    AssistantMessage, Emit, Endpoint, Message, Replay, RequestInput, ResultIds, StepId, StepOutput,
+    StepStop, ToolDef, ToolResultMessage, parse_arguments, wire_tool_id,
 };
 pub use response::{Outcome, Response};
 pub(crate) use retry::cut;

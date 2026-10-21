@@ -636,6 +636,7 @@ mod tests {
             },
             stop: Stop::ToolUse,
             usage: Usage::default(),
+            cred: None,
         };
         let (seen, _) = fit(
             Path::new("/nonexistent"),

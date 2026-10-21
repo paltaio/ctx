@@ -44,8 +44,8 @@ use crate::provider::ToolDef;
 use crate::provider::http::AttemptEvent;
 use crate::provider::{Accounting, check_binding};
 use crate::store::{
-    ConfigRecord, InlineRef, InputPart, Item, Meta, NewProvider, ProviderRef, Queued, QueuedInput,
-    SpillCaps, StateDir, StateRecord, StoreError, Totals, UserRecord, WorkerSession,
+    ConfigRecord, InputPart, Item, Meta, NewProvider, ProviderRef, Queued, QueuedInput, SpillCaps,
+    StateDir, StateRecord, StoreError, Totals, UserRecord, WorkerSession,
 };
 use crate::tools::group::Groups;
 use crate::tools::{self, Backlog, Ledger, Spill, Window};
@@ -833,18 +833,11 @@ impl Worker {
         }
         let mut direct_parts = None;
         if let Some(direct) = direct {
-            let provider = match direct.provider {
-                None => None,
-                Some(NewProvider::Profile(name)) => Some(ProviderRef::Profile(name)),
-                Some(NewProvider::Inline(inline)) => {
-                    let cred = self.session.add_credential(&inline)?;
-                    Some(ProviderRef::Inline(InlineRef {
-                        dialect: inline.dialect,
-                        base_url: inline.base_url.clone(),
-                        cred,
-                    }))
-                }
-            };
+            let provider = direct
+                .provider
+                .map(|provider| self.session.provider_ref(provider))
+                .transpose()?
+                .flatten();
             binding.apply(provider.as_ref(), direct.model.as_deref(), direct.effort);
             direct_parts = Some(direct.parts);
         }
@@ -1050,6 +1043,7 @@ impl Worker {
             .map_err(|e| e.to_string())?;
         Ok(Resolved {
             name: summary.provider().name().to_owned(),
+            cred: summary.provider().cred(),
             provider: provider.clone(),
             model: summary.model().to_owned(),
             effort: summary.effort(),

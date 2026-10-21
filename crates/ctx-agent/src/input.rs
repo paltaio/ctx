@@ -18,19 +18,15 @@ pub const MAX_INPUT_BYTES: usize = 6 * MIB;
 /// Bytes of a file part's name.
 pub const MAX_NAME_BYTES: usize = 255;
 
-/// Image media types accepted, each with the extension of its file name.
-const IMAGE_TYPES: [(&str, &str); 4] = [
-    ("image/png", "png"),
-    ("image/jpeg", "jpeg"),
-    ("image/gif", "gif"),
-    ("image/webp", "webp"),
-];
+/// Image media types accepted.
+const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 /// Checks an input and decodes its attachments. A plain string is one text
 /// part. Each attachment is numbered by its 1-based place in the content
 /// and named after the file part's name without `/`, `\` and NUL, or
-/// `image.<type>` for an image. The writer cuts a long name to fit its
-/// file name.
+/// `image.<type>` for an image. An image's declared media type must be an
+/// accepted one; the type it is stored under is read from its leading
+/// bytes. The writer cuts a long name to fit its file name.
 pub fn decode(content: Content) -> Result<Vec<InputPart>, InputError> {
     let parts = match content {
         Content::Text(text) => vec![Part::Text { text }],
@@ -49,16 +45,11 @@ pub fn decode(content: Content) -> Result<Vec<InputPart>, InputError> {
             }
             Part::Text { text } => (text.len(), Checked::Text(text)),
             Part::Image { media_type, data } => {
-                let Some((media_type, extension)) = image_type(&media_type) else {
+                if !accepted_image(&media_type) {
                     return Err(at(PartError::ImageType { media_type }));
-                };
+                }
                 let bytes = attachment_len(&data).map_err(at)?;
-                let image = Checked::Image {
-                    media_type,
-                    extension,
-                    data,
-                };
-                (bytes, image)
+                (bytes, Checked::Image { data })
             }
             Part::File {
                 name,
@@ -93,18 +84,19 @@ pub fn decode(content: Content) -> Result<Vec<InputPart>, InputError> {
             };
             Ok(match part {
                 Checked::Text(text) => InputPart::Text(text),
-                Checked::Image {
-                    media_type,
-                    extension,
-                    data,
-                } => InputPart::Image {
-                    media_type: media_type.to_owned(),
-                    file: Attachment {
-                        n,
-                        name: format!("image.{extension}"),
-                        data: bytes(&data)?,
-                    },
-                },
+                Checked::Image { data } => {
+                    let data = bytes(&data)?;
+                    let (media_type, extension) = sniff_image(&data)
+                        .ok_or_else(|| part_error(index, PartError::NotAnImage))?;
+                    InputPart::Image {
+                        media_type: media_type.to_owned(),
+                        file: Attachment {
+                            n,
+                            name: format!("image.{extension}"),
+                            data,
+                        },
+                    }
+                }
                 Checked::File {
                     name,
                     media_type,
@@ -127,8 +119,6 @@ pub fn decode(content: Content) -> Result<Vec<InputPart>, InputError> {
 enum Checked {
     Text(String),
     Image {
-        media_type: &'static str,
-        extension: &'static str,
         data: String,
     },
     File {
@@ -145,12 +135,26 @@ fn part_error(index: usize, kind: PartError) -> InputError {
     }
 }
 
-/// The canonical media type and file extension of an accepted image type,
-/// compared ignoring ASCII case.
-fn image_type(media_type: &str) -> Option<(&'static str, &'static str)> {
+/// Whether a declared image media type is an accepted one, compared
+/// ignoring ASCII case.
+fn accepted_image(media_type: &str) -> bool {
     IMAGE_TYPES
-        .into_iter()
-        .find(|(accepted, _)| accepted.eq_ignore_ascii_case(media_type))
+        .iter()
+        .any(|accepted| accepted.eq_ignore_ascii_case(media_type))
+}
+
+/// The media type and file extension of an image, read from its leading
+/// bytes.
+fn sniff_image(data: &[u8]) -> Option<(&'static str, &'static str)> {
+    match data {
+        [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, ..] => Some(("image/png", "png")),
+        [0xFF, 0xD8, 0xFF, ..] => Some(("image/jpeg", "jpeg")),
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some(("image/gif", "gif")),
+        _ if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP".as_slice()) => {
+            Some(("image/webp", "webp"))
+        }
+        _ => None,
+    }
 }
 
 /// The decoded size of an attachment, read from the length of its base64
@@ -201,6 +205,8 @@ pub enum PartError {
     },
     /// `data` is not padded base64.
     Base64,
+    /// An image part's bytes start like none of the accepted image types.
+    NotAnImage,
     AttachmentTooLarge {
         bytes: usize,
     },
@@ -234,6 +240,7 @@ impl fmt::Display for PartError {
                  image/webp"
             ),
             Self::Base64 => f.write_str("data is not padded base64"),
+            Self::NotAnImage => f.write_str("the data is not a PNG, JPEG, GIF or WebP image"),
             Self::AttachmentTooLarge { bytes } => write!(
                 f,
                 "attachment of {bytes} bytes is over {MAX_ATTACHMENT_BYTES}"
@@ -295,7 +302,7 @@ mod tests {
             Part::Text {
                 text: "look".into(),
             },
-            image("IMAGE/PNG", "iVBORw=="),
+            image("IMAGE/PNG", "iVBORw0KGgo="),
             file("../notes\\today.txt", "aGk="),
         ]))
         .expect("valid input");
@@ -308,7 +315,7 @@ mod tests {
                     file: Attachment {
                         n: 2,
                         name: "image.png".into(),
-                        data: vec![0x89, 0x50, 0x4E, 0x47],
+                        data: PNG.to_vec(),
                     },
                 },
                 InputPart::File {
@@ -409,6 +416,72 @@ mod tests {
                 },
             ])),
             Err(InputError::TooLarge)
+        );
+    }
+
+    const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+    #[test]
+    fn an_image_takes_the_type_its_bytes_show() {
+        let decoded = |media_type: &str, bytes: &[u8]| match decode(Content::Parts(vec![image(
+            media_type,
+            &base64::encode(bytes),
+        )])) {
+            Ok(parts) => match parts.as_slice() {
+                [InputPart::Image { media_type, file }] => (media_type.clone(), file.name.clone()),
+                other => unreachable!("one image part: {other:?}"),
+            },
+            Err(e) => unreachable!("{media_type} is accepted: {e}"),
+        };
+        let mut png = PNG.to_vec();
+        png.extend_from_slice(b"rest");
+        assert_eq!(
+            decoded("image/jpeg", &png),
+            ("image/png".into(), "image.png".into())
+        );
+        assert_eq!(
+            decoded("image/png", &[0xFF, 0xD8, 0xFF, 0xE0]),
+            ("image/jpeg".into(), "image.jpeg".into())
+        );
+        for gif in [b"GIF87a", b"GIF89a"] {
+            assert_eq!(
+                decoded("image/png", gif),
+                ("image/gif".into(), "image.gif".into())
+            );
+        }
+        assert_eq!(
+            decoded("image/png", b"RIFF\x24\0\0\0WEBPVP8 "),
+            ("image/webp".into(), "image.webp".into())
+        );
+    }
+
+    #[test]
+    fn image_bytes_of_no_accepted_type_are_refused() {
+        for bytes in [
+            &b"hi"[..],
+            &PNG[..7],
+            b"GIF88a",
+            b"RIFF\0\0\0\0WAVE",
+            b"%PDF-1.7",
+        ] {
+            let content = vec![
+                Part::Text { text: "a".into() },
+                image("image/png", &base64::encode(bytes)),
+            ];
+            assert_eq!(
+                refused_part(content),
+                (2, PartError::NotAnImage),
+                "{bytes:?}"
+            );
+        }
+        assert_eq!(
+            decode(Content::Parts(vec![
+                Part::Text { text: "a".into() },
+                image("image/png", "aGk="),
+            ]))
+            .expect_err("refused")
+            .to_string(),
+            "content part 2: the data is not a PNG, JPEG, GIF or WebP image"
         );
     }
 

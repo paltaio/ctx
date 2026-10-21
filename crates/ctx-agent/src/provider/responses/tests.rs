@@ -2,6 +2,8 @@
 //! on an attempt thread and its events are read the way the worker's main
 //! thread reads them.
 
+use std::path::Path;
+
 use serde_json::{Value, json};
 
 use super::*;
@@ -9,7 +11,8 @@ use crate::config::CacheTtl;
 use crate::protocol::{Capabilities, Effort, InlineProvider, RetryReason, Usage};
 use crate::provider::fake::{FakeProvider, Frame, Reply};
 use crate::provider::test_support::{
-    anthropic_item, assistant, call_part, caps, failed, output, result, sent_json, text, user,
+    DOTTED_WIRE, LONG_WIRE, NAME, NATIVE_ID, anthropic_item, assistant, call_part, caps, failed,
+    foreign_ids, output, result, sent_json, text, user,
 };
 use crate::provider::{FailureKind, request_fields, test_support};
 
@@ -429,13 +432,13 @@ fn a_call_without_a_call_id_gets_one_from_its_position() {
         .iter()
         .map(|item| &item["call_id"])
         .collect();
-    assert_eq!(ids, ["call_1", "real", "call_3"]);
+    assert_eq!(ids, ["call_3_2_1", "real", "call_3_2_3"]);
     assert_eq!(
         output.parts[1..],
         [
-            call_part("call_1", "read", "{}"),
+            call_part("call_3_2_1", "read", "{}"),
             call_part("real", "read", "{}"),
-            call_part("call_3", "read", "{}"),
+            call_part("call_3_2_3", "read", "{}"),
         ]
     );
 }
@@ -841,6 +844,29 @@ fn the_next_request_replays_the_stored_items_verbatim() {
 }
 
 #[test]
+fn neutral_call_ids_go_out_in_their_wire_form_and_native_ones_as_stored() {
+    let base_url = "https://api.openai.com/v1";
+    let model = "gpt-6-luna";
+    let native = call("fc_1", NATIVE_ID, "read", "{}");
+    let messages = foreign_ids(Dialect::Responses, base_url, model, json!([native]));
+    let body = sent_json(&build(&provider(base_url), model, "", &messages, None));
+    let neutral = |id: &str| json!({"type": "function_call", "call_id": id, "name": "read", "arguments": "{}"});
+    let call_output = |id: &str, text: &str| json!({"type": "function_call_output", "call_id": id, "output": text});
+    assert_eq!(
+        body["input"],
+        json!([
+            {"type": "message", "role": "user", "content": "hi"},
+            neutral(LONG_WIRE),
+            neutral(DOTTED_WIRE),
+            call_output(LONG_WIRE, "A"),
+            call_output(DOTTED_WIRE, "B"),
+            native,
+            call_output(NATIVE_ID, "C"),
+        ])
+    );
+}
+
+#[test]
 fn the_request_sends_its_keys_in_order_with_the_conversation() {
     let mut provider = provider("https://api.openai.com/v1/");
     provider.headers.insert("X-Title".into(), "ctx".into());
@@ -898,7 +924,7 @@ fn the_request_sends_its_keys_in_order_with_the_conversation() {
         r#"{"content":"reading","role":"assistant"},"#,
         r#"{"arguments":"{\"path\": \"b\"}","call_id":"toolu_9","name":"read","type":"function_call"},"#,
         r#"{"call_id":"toolu_9","output":"A\nB","type":"function_call_output"},"#,
-        r#"{"call_id":"toolu_10","output":[{"text":"[image attached: /nonexistent/files/shot.png (image/png, 0 bytes); the current model cannot view images]","type":"input_text"},{"text":"Error: missing","type":"input_text"}],"type":"function_call_output"},"#,
+        r#"{"call_id":"toolu_10","output":[{"text":"[image attached: /nonexistent/files/shot.png (image/png); the file cannot be read]","type":"input_text"},{"text":"Error: missing","type":"input_text"}],"type":"function_call_output"},"#,
         r#"{"content":[{"text":"one","type":"input_text"},{"text":"two","type":"input_text"}],"role":"user","type":"message"}"#,
         r#"],"tools":["#,
         r#"{"description":"Read a file.","name":"read","parameters":{"properties":{"path":{"type":"string"}},"type":"object"},"strict":false,"type":"function"},"#,
@@ -918,6 +944,8 @@ fn a_keyless_binding_without_tools_or_effort_sends_only_what_its_rules_send() {
     let fields = request_fields(Dialect::Responses, "qwen", &caps, None, true).expect("fields");
     let sent = request(&RequestInput {
         provider: &provider,
+        name: NAME,
+        cred: None,
         model: "qwen",
         session: "s1",
         system: "",
@@ -1008,7 +1036,7 @@ fn attachments_go_out_as_input_parts_by_capability() {
     let dir = tempfile::tempdir().expect("temp dir");
     std::fs::create_dir(dir.path().join("files")).expect("files");
     std::fs::write(dir.path().join("files/2-1-image.png"), b"\x89PNG").expect("image");
-    std::fs::write(dir.path().join("files/2-2-doc.pdf"), b"%PDF\xff").expect("pdf");
+    std::fs::write(dir.path().join("files/2-2-doc.pdf"), b"%PDF-\xff").expect("pdf");
     let provider = provider("https://api.openai.com/v1");
     let parts = vec![
         StoredPart::Image {
@@ -1021,37 +1049,49 @@ fn attachments_go_out_as_input_parts_by_capability() {
             file: "files/2-2-doc.pdf".into(),
         },
     ];
+    let result = ToolResultMessage {
+        call_id: "c1".into(),
+        name: "read".into(),
+        ok: true,
+        content: vec![text("see"), parts[0].clone()],
+    };
+    let messages = [
+        Message::User(parts.clone()),
+        Message::ToolResult(result.clone()),
+    ];
     let with = caps(&provider, "gpt-6-luna");
+    let attachments = Attachments::new(&messages, dir.path(), &with, Dialect::Responses);
     assert_eq!(
-        user_content(&parts, dir.path(), &with),
+        user_content(&parts, &attachments),
         json!([
             {"type": "input_image", "image_url": "data:image/png;base64,iVBORw=="},
             {"type": "input_file", "filename": "doc.pdf",
-             "file_data": "data:application/pdf;base64,JVBERv8="}
+             "file_data": "data:application/pdf;base64,JVBERi3/"}
         ])
     );
     let path = |name: &str| dir.path().join("files").join(name).display().to_string();
     let without = caps(&provider, "some-local-model");
     assert_eq!(
-        user_content(&parts, dir.path(), &without),
+        user_content(
+            &parts,
+            &Attachments::new(&messages, dir.path(), &without, Dialect::Responses)
+        ),
         json!([
             {"type": "input_text", "text": format!(
                 "[image attached: {} (image/png, 4 bytes); the current model cannot view images]",
                 path("2-1-image.png"))},
             {"type": "input_text", "text": format!(
-                "[file attached: {} (application/pdf, 5 bytes)]", path("2-2-doc.pdf"))}
+                "[file attached: {} (application/pdf, 6 bytes)]", path("2-2-doc.pdf"))}
         ])
     );
-    let output = tool_output(
-        &ToolResultMessage {
-            call_id: "c1".into(),
-            name: "read".into(),
-            ok: true,
-            content: vec![text("see"), parts[0].clone()],
-        },
-        dir.path(),
-        &with,
-    );
+    let to = Endpoint {
+        dialect: Dialect::Responses,
+        base_url: provider.base_url.clone(),
+        model: "gpt-6-luna".into(),
+        provider: NAME.into(),
+        cred: None,
+    };
+    let output = tool_output(&result, &ResultIds::new(&messages, &to), &attachments);
     assert_eq!(
         output["output"],
         json!([

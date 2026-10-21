@@ -259,6 +259,10 @@ pub struct AssistantRecord {
     pub native: Native,
     pub stop: Stop,
     pub usage: Usage,
+    /// The credentials entry of the inline binding the step ran with;
+    /// absent for a profile binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cred: Option<CredId>,
 }
 
 /// The provider's assistant output, verbatim.
@@ -506,8 +510,16 @@ impl ScanUser {
     }
 }
 
-/// A line as the index scan reads it. Items other than user items keep
-/// only their id; the records the index folds are read in full.
+#[derive(Deserialize)]
+pub(super) struct ScanAssistant {
+    pub(super) id: u64,
+    #[serde(default)]
+    pub(super) cred: Option<CredId>,
+}
+
+/// A line as the index scan reads it. User items keep what the index lists,
+/// assistant items their id and `cred`, other items only their id; the
+/// records the index folds are read in full.
 pub(super) enum ScanLine {
     Header(Box<Header>),
     Config(ConfigRecord),
@@ -515,6 +527,7 @@ pub(super) enum ScanLine {
     State(StateRecord),
     Queued(ScanQueued),
     User(ScanUser),
+    Assistant(ScanAssistant),
     Item(u64),
     Clear,
 }
@@ -531,7 +544,8 @@ impl ScanLine {
             Kind::State => Self::State(serde_json::from_slice(line).ok()?),
             Kind::Queued => Self::Queued(serde_json::from_slice(line).ok()?),
             Kind::User => Self::User(serde_json::from_slice(line).ok()?),
-            Kind::Assistant | Kind::ToolResult | Kind::Compaction => Self::Item(probe.id?),
+            Kind::Assistant => Self::Assistant(serde_json::from_slice(line).ok()?),
+            Kind::ToolResult | Kind::Compaction => Self::Item(probe.id?),
             Kind::Clear => Self::Clear,
         };
         Some((scanned, probe.at.into_owned()))

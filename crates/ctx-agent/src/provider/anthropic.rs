@@ -1,16 +1,13 @@
 //! The Anthropic Messages dialect: the request a step sends and the
 //! decoder of its event stream.
 
-use std::path::Path;
-
 use serde_json::{Map, Value, json};
 
-use super::attachment::{self, PDF};
-use super::capability::CapabilitySet;
+use super::attachment::{Attachments, Rendered};
 use super::http::HttpRequest;
 use super::message::{
-    Emit, Endpoint, Message, Replay, RequestInput, StepOutput, StepStop, ToolResultMessage,
-    anthropic_tool_id, parse_arguments,
+    Emit, Endpoint, Message, Replay, RequestInput, ResultIds, StepOutput, StepStop,
+    ToolResultMessage, parse_arguments, wire_tool_id,
 };
 use super::retry::Failure;
 use super::tokens::normalize_usage;
@@ -27,11 +24,7 @@ const BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 /// The `POST /v1/messages` request of a step.
 pub fn request(input: &RequestInput<'_>) -> HttpRequest {
     let provider = input.provider;
-    let endpoint = Endpoint {
-        dialect: Dialect::Anthropic,
-        base_url: provider.base_url.clone(),
-        model: input.model.to_owned(),
-    };
+    let endpoint = input.endpoint();
     let mut body = input.fields.clone();
     body.insert("model".into(), input.model.into());
     body.insert("stream".into(), true.into());
@@ -68,7 +61,8 @@ pub fn request(input: &RequestInput<'_>) -> HttpRequest {
     if cache {
         body.insert("cache_control".into(), json!({"type": "ephemeral"}));
     }
-    let messages = messages(input.messages, &endpoint, input.dir, input.caps);
+    let attachments = Attachments::new(input.messages, input.dir, input.caps, Dialect::Anthropic);
+    let messages = messages(input.messages, &endpoint, &attachments);
     body.insert("messages".into(), messages.into());
 
     let mut headers = vec![
@@ -99,12 +93,13 @@ pub fn request(input: &RequestInput<'_>) -> HttpRequest {
     }
 }
 
-fn messages(messages: &[Message], to: &Endpoint, dir: &Path, caps: &CapabilitySet) -> Vec<Value> {
+fn messages(messages: &[Message], to: &Endpoint, attachments: &Attachments<'_>) -> Vec<Value> {
+    let ids = ResultIds::new(messages, to);
     let mut out = Vec::new();
     let mut results = Vec::new();
     for message in messages {
         if let Message::ToolResult(result) = message {
-            results.push(tool_result(result, dir, caps));
+            results.push(tool_result(result, &ids, attachments));
             continue;
         }
         if !results.is_empty() {
@@ -112,7 +107,7 @@ fn messages(messages: &[Message], to: &Endpoint, dir: &Path, caps: &CapabilitySe
         }
         match message {
             Message::User(parts) => {
-                out.push(json!({"role": "user", "content": user_content(parts, dir, caps)}));
+                out.push(json!({"role": "user", "content": user_content(parts, attachments)}));
             }
             Message::Assistant(assistant) => {
                 let content = match assistant.replay(to) {
@@ -144,7 +139,7 @@ fn neutral(parts: &[&NeutralPart]) -> Vec<Value> {
                 ..
             } => Some(json!({
                 "type": "tool_use",
-                "id": anthropic_tool_id(call_id),
+                "id": wire_tool_id(call_id),
                 "name": name,
                 "input": tool_input(args),
             })),
@@ -162,11 +157,15 @@ fn tool_input(args: &str) -> Value {
     }
 }
 
-fn tool_result(result: &ToolResultMessage, dir: &Path, caps: &CapabilitySet) -> Value {
+fn tool_result(
+    result: &ToolResultMessage,
+    ids: &ResultIds<'_>,
+    attachments: &Attachments<'_>,
+) -> Value {
     let mut block = json!({
         "type": "tool_result",
-        "tool_use_id": anthropic_tool_id(&result.call_id),
-        "content": user_content(&result.content, dir, caps),
+        "tool_use_id": ids.of(&result.call_id),
+        "content": user_content(&result.content, attachments),
     });
     if !result.ok {
         block["is_error"] = true.into();
@@ -174,17 +173,23 @@ fn tool_result(result: &ToolResultMessage, dir: &Path, caps: &CapabilitySet) -> 
     block
 }
 
-fn user_content(parts: &[StoredPart], dir: &Path, caps: &CapabilitySet) -> Vec<Value> {
+fn user_content(parts: &[StoredPart], attachments: &Attachments<'_>) -> Vec<Value> {
     parts
         .iter()
         .map(|part| match part {
             StoredPart::Text { text } => text_block(text),
-            StoredPart::Image { media_type, file } => image(media_type, &dir.join(file), caps),
+            StoredPart::Image { media_type, file } => match attachments.image(media_type, file) {
+                Rendered::Native(bytes) => base64_block("image", media_type, &bytes),
+                Rendered::Text(text) => text_block(&text),
+            },
             StoredPart::File {
                 name,
                 media_type,
                 file,
-            } => attached_file(name, media_type, &dir.join(file), caps),
+            } => match attachments.file(name, media_type, file) {
+                Rendered::Native(bytes) => base64_block("document", media_type, &bytes),
+                Rendered::Text(text) => text_block(&text),
+            },
         })
         .collect()
 }
@@ -193,35 +198,11 @@ fn text_block(text: &str) -> Value {
     json!({"type": "text", "text": text})
 }
 
-fn image(media_type: &str, path: &Path, caps: &CapabilitySet) -> Value {
-    match attachment::read(path) {
-        Some(bytes) if caps.image_input => json!({"type": "image", "source": {
-            "type": "base64", "media_type": media_type, "data": base64::encode(&bytes)
-        }}),
-        bytes => text_block(&attachment::image_note(
-            media_type,
-            path,
-            bytes.map_or(0, |b| b.len()),
-        )),
-    }
-}
-
-fn attached_file(name: &str, media_type: &str, path: &Path, caps: &CapabilitySet) -> Value {
-    let bytes = attachment::read(path);
-    if let Some(bytes) = &bytes
-        && media_type == PDF
-        && caps.pdf_input
-    {
-        return json!({"type": "document", "source": {
-            "type": "base64", "media_type": media_type, "data": base64::encode(bytes)
-        }});
-    }
-    text_block(&attachment::file_text(
-        name,
-        media_type,
-        path,
-        bytes.as_deref(),
-    ))
+/// An image or document block with its bytes inline.
+fn base64_block(kind: &str, media_type: &str, bytes: &[u8]) -> Value {
+    json!({"type": kind, "source": {
+        "type": "base64", "media_type": media_type, "data": base64::encode(bytes)
+    }})
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

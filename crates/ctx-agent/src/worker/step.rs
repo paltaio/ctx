@@ -21,10 +21,12 @@ use crate::protocol::{
 };
 use crate::provider::http::{self, Attempt, AttemptEvent};
 use crate::provider::{
-    CapabilitySet, Emit, Estimate, Failure, FailureKind, RequestInput, Response, StepOutput,
-    StepStop, anthropic, chat, random_draw, request_fields, responses, retry_delay,
+    CapabilitySet, Emit, Estimate, Failure, FailureKind, RequestInput, Response, StepId,
+    StepOutput, StepStop, anthropic, chat, random_draw, request_fields, responses, retry_delay,
 };
-use crate::store::{AssistantRecord, Item, NeutralPart, StoreError, StoredPart, UserRecord};
+use crate::store::{
+    AssistantRecord, CredId, Item, NeutralPart, StoreError, StoredPart, UserRecord,
+};
 
 /// An attempt that receives nothing for this long fails.
 const IDLE: Duration = Duration::from_mins(1);
@@ -39,6 +41,8 @@ const CUT_CALL_NOTE: &str =
 pub(super) struct Resolved {
     /// The profile name, or `inline`.
     pub(super) name: String,
+    /// The credentials entry of an inline binding.
+    pub(super) cred: Option<CredId>,
     pub(super) provider: InlineProvider,
     pub(super) model: String,
     pub(super) effort: Option<Effort>,
@@ -307,6 +311,15 @@ impl Worker {
         self.turn.as_ref()?.binding.as_ref()
     }
 
+    /// The turn and step numbers of the step in progress.
+    fn step_id(&self) -> Option<StepId> {
+        let turn = self.turn.as_ref()?;
+        Some(StepId {
+            turn: turn.number,
+            step: turn.step.as_ref()?.number,
+        })
+    }
+
     /// The capability set of the turn's model, with the thinking mode a
     /// provider asked for applied.
     fn caps(&self, binding: &Resolved) -> CapabilitySet {
@@ -343,7 +356,7 @@ impl Worker {
     /// Sends the step's request on a new attempt thread. `counted`: the
     /// attempt counts toward `retry.max_attempts`.
     fn send_attempt(&mut self, counted: bool) -> Result<(), StoreError> {
-        let Some(binding) = self.binding().cloned() else {
+        let (Some(binding), Some(step_id)) = (self.binding().cloned(), self.step_id()) else {
             return Ok(());
         };
         let caps = self.caps(&binding);
@@ -373,6 +386,8 @@ impl Worker {
         let system = prompt::system(&self.session.summary().header().system);
         let input = RequestInput {
             provider: &binding.provider,
+            name: &binding.name,
+            cred: binding.cred,
             model: &binding.model,
             session: &self.sid,
             system: &system,
@@ -411,7 +426,7 @@ impl Worker {
             step.phase = Phase::Live(Box::new(Live {
                 id,
                 attempt,
-                response: Response::new(dialect),
+                response: Response::new(dialect, step_id),
                 last_byte: Instant::now(),
                 emitted: false,
                 request_bytes,
@@ -638,6 +653,7 @@ impl Worker {
                 native: output.native,
                 stop,
                 usage,
+                cred: binding.cred,
             }))?;
             if let Some(turn) = &mut self.turn {
                 turn.stop = Some(stop);

@@ -256,33 +256,42 @@ impl Writer {
         Ok(())
     }
 
-    /// Writes `credentials.json` with a new entry and returns its id. The
-    /// file keeps only the entries the current binding and the pending
-    /// inputs reference.
-    fn add_credential(&mut self, provider: &InlineProvider) -> Result<CredId, StoreError> {
+    /// The credentials entry an inline binding switch references. An
+    /// inline provider that equals the entry of the binding the next turn
+    /// starts with is that binding: nothing is written and `None` says the
+    /// provider does not change. Otherwise `credentials.json` is written
+    /// with a new entry, keeping only the entries the current binding and
+    /// the pending inputs reference.
+    fn credential_for(&mut self, provider: &InlineProvider) -> Result<Option<CredId>, StoreError> {
         self.guarded(|w| {
             let mut entries = credentials::read(&w.dir)?.unwrap_or_default();
+            if let ProviderRef::Inline(next) = w.summary.next_binding().provider
+                && entries.get(&next.cred) == Some(provider)
+            {
+                return Ok(None);
+            }
             let highest = entries.keys().next_back().map_or(0, |id| id.get());
             let id = CredId::new(highest.max(w.summary.max_cred()) + 1);
             let keep: HashSet<CredId> = w.summary.referenced_creds().collect();
             entries.retain(|cred, _| keep.contains(cred));
             entries.insert(id, provider.clone());
             credentials::write(&w.dir, &entries)?;
-            Ok(id)
+            Ok(Some(id))
         })
     }
 
-    fn provider_ref(&mut self, provider: NewProvider) -> Result<ProviderRef, StoreError> {
+    /// The reference a binding switch records; `None` for an inline
+    /// provider that leaves the binding as it is.
+    fn provider_ref(&mut self, provider: NewProvider) -> Result<Option<ProviderRef>, StoreError> {
         Ok(match provider {
-            NewProvider::Profile(name) => ProviderRef::Profile(name),
-            NewProvider::Inline(inline) => {
-                let cred = self.add_credential(&inline)?;
+            NewProvider::Profile(name) => Some(ProviderRef::Profile(name)),
+            NewProvider::Inline(inline) => self.credential_for(&inline)?.map(|cred| {
                 ProviderRef::Inline(InlineRef {
                     dialect: inline.dialect,
                     base_url: inline.base_url,
                     cred,
                 })
-            }
+            }),
         })
     }
 
@@ -339,7 +348,11 @@ impl Writer {
 
     fn queue(&mut self, input: QueuedInput) -> Result<(QueuedAt, Queued), StoreError> {
         let q = self.summary.max_q() + 1;
-        let provider = input.provider.map(|p| self.provider_ref(p)).transpose()?;
+        let provider = input
+            .provider
+            .map(|p| self.provider_ref(p))
+            .transpose()?
+            .flatten();
         let content = self.store_parts(&format!("q{q}"), input.parts)?;
         let (child, child_turn) = input.wake.unzip();
         let record = Record::Queued(Queued {
@@ -530,10 +543,15 @@ impl WorkerSession {
         Ok(at)
     }
 
-    /// Writes a new `credentials.json` entry for a binding switch taken
-    /// directly into a turn.
-    pub fn add_credential(&mut self, provider: &InlineProvider) -> Result<CredId, StoreError> {
-        self.w.add_credential(provider)
+    /// The provider reference a binding switch taken directly into a turn
+    /// records. An inline provider first gets a new `credentials.json`
+    /// entry; it is `None` when it equals the entry of the binding the next
+    /// turn starts with.
+    pub fn provider_ref(
+        &mut self,
+        provider: NewProvider,
+    ) -> Result<Option<ProviderRef>, StoreError> {
+        self.w.provider_ref(provider)
     }
 
     /// Appends a `state` record; `at` is set to the current time.

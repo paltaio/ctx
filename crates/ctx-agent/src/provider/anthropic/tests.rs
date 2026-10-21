@@ -12,7 +12,10 @@ use crate::protocol::{InlineProvider, RetryReason, Stop, Thinking, Usage};
 use crate::provider::fake::{
     Block as FakeBlock, FakeProvider, Frame, Reply, Tokens, anthropic_error, anthropic_stream,
 };
-use crate::provider::test_support::{caps, failed, output, result, sent_json, text, tools, user};
+use crate::provider::test_support::{
+    DOTTED_WIRE, LONG_WIRE, NAME, NATIVE_ID, call_part, caps, failed, foreign_ids, output, result,
+    sent_json, text, tools, user,
+};
 use crate::provider::{FailureKind, Outcome, ToolDef, request_fields, test_support};
 
 fn provider(base_url: &str) -> InlineProvider {
@@ -28,6 +31,8 @@ fn step_request(base_url: &str, messages: &[Message]) -> HttpRequest {
         .expect("the binding runs");
     request(&RequestInput {
         provider: &provider,
+        name: NAME,
+        cred: None,
         model: "claude-sonnet-5-5",
         session: "s1",
         system: "be brief",
@@ -590,6 +595,8 @@ fn the_request_carries_auth_cache_breakpoints_and_the_conversation() {
     let messages = conversation(model, &native);
     let sent = request(&RequestInput {
         provider: &provider,
+        name: NAME,
+        cred: None,
         model,
         session: "s1",
         system: "be brief",
@@ -636,6 +643,8 @@ fn the_request_carries_auth_cache_breakpoints_and_the_conversation() {
     );
     assert!(body.get("tool_choice").is_none());
     assert!(body.get("temperature").is_none());
+    // The first 32 hex digits of the SHA-256 of `call:1`.
+    let wire = "call_0af6315558b41599b4a0fbfa5d31d443";
     assert_eq!(
         body["messages"],
         json!([
@@ -646,14 +655,85 @@ fn the_request_carries_auth_cache_breakpoints_and_the_conversation() {
                                           "content": [{"type": "text", "text": "A"}]}]},
             {"role": "assistant", "content": [
                 {"type": "text", "text": "next"},
-                {"type": "tool_use", "id": "call_1", "name": "read", "input": {"path": "b"}}
+                {"type": "tool_use", "id": wire, "name": "read", "input": {"path": "b"}}
             ]},
-            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1",
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": wire,
                                           "content": [{"type": "text", "text": "missing"}],
                                           "is_error": true}]},
             {"role": "user", "content": [{"type": "text", "text": "more"}]},
         ])
     );
+}
+
+#[test]
+fn neutral_call_ids_go_out_in_their_wire_form_and_native_ones_as_stored() {
+    let base_url = "https://api.anthropic.com";
+    let model = "claude-sonnet-5-5";
+    let native = json!([{"type": "tool_use", "id": NATIVE_ID, "name": "read", "input": {}}]);
+    let messages = foreign_ids(Dialect::Anthropic, base_url, model, native.clone());
+    let body = sent_json(&test_support::build(
+        request,
+        &provider(base_url),
+        model,
+        "",
+        &messages,
+        None,
+    ));
+    let block = |id: &str, text: &str| json!({"type": "tool_result", "tool_use_id": id, "content": [{"type": "text", "text": text}]});
+    assert_eq!(
+        body["messages"],
+        json!([
+            {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": LONG_WIRE, "name": "read", "input": {}},
+                {"type": "tool_use", "id": DOTTED_WIRE, "name": "read", "input": {}}
+            ]},
+            {"role": "user", "content": [block(LONG_WIRE, "A"), block(DOTTED_WIRE, "B")]},
+            {"role": "assistant", "content": native},
+            {"role": "user", "content": [block(NATIVE_ID, "C")]},
+        ])
+    );
+}
+
+#[test]
+fn neutral_ids_that_differ_in_one_character_stay_distinct() {
+    let messages = [
+        user("hi"),
+        test_support::anthropic_item(vec![
+            call_part("call:1", "read", "{}"),
+            call_part("call/1", "read", "{}"),
+        ]),
+        result("call:1", true, vec![text("A")]),
+        result("call/1", true, vec![text("B")]),
+    ];
+    let body = sent_json(&test_support::build(
+        request,
+        &provider("https://api.anthropic.com"),
+        "claude-sonnet-5-5",
+        "",
+        &messages,
+        None,
+    ));
+    let calls: Vec<&str> = body["messages"][1]["content"]
+        .as_array()
+        .expect("the call blocks")
+        .iter()
+        .filter_map(|block| block["id"].as_str())
+        .collect();
+    let results: Vec<&str> = body["messages"][2]["content"]
+        .as_array()
+        .expect("the result blocks")
+        .iter()
+        .filter_map(|block| block["tool_use_id"].as_str())
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            "call_0af6315558b41599b4a0fbfa5d31d443",
+            "call_c5fb05e4d7a4906f0d48e54e8d6dafae"
+        ]
+    );
+    assert_eq!(results, calls);
 }
 
 #[test]
@@ -665,6 +745,8 @@ fn auth_follows_the_profile_and_no_cache_mode_sends_no_breakpoints() {
     let build = |provider: &InlineProvider| {
         request(&RequestInput {
             provider,
+            name: NAME,
+            cred: None,
             model,
             session: "s1",
             system: "",
@@ -711,6 +793,8 @@ fn without_system_text_the_prefix_breakpoint_goes_on_the_last_tool() {
     let build = |system: &str, tools: &[ToolDef]| {
         let sent = request(&RequestInput {
             provider: &provider,
+            name: NAME,
+            cred: None,
             model,
             session: "s1",
             system,
@@ -764,7 +848,11 @@ fn attachments_render_by_capability() {
     ];
     let path = |name: &str| dir.path().join("files").join(name).display().to_string();
     let with = caps(&provider, "claude-sonnet-5-5");
-    let content = user_content(&parts, dir.path(), &with);
+    let messages = [Message::User(parts.clone())];
+    let content = user_content(
+        &parts,
+        &Attachments::new(&messages, dir.path(), &with, Dialect::Anthropic),
+    );
     assert_eq!(
         content[0],
         json!({"type": "image", "source": {"type": "base64", "media_type": "image/png",
@@ -785,7 +873,10 @@ fn attachments_render_by_capability() {
         )
     );
     let without = caps(&provider, "some-local-model");
-    let content = user_content(&parts[..1], dir.path(), &without);
+    let content = user_content(
+        &parts[..1],
+        &Attachments::new(&messages, dir.path(), &without, Dialect::Anthropic),
+    );
     assert_eq!(
         content[0]["text"],
         format!(

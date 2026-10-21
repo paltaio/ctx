@@ -107,7 +107,10 @@ impl Summary {
                     first_text(&r.content),
                 );
             }
-            Record::Assistant(r) => self.item(r.id, &r.at),
+            Record::Assistant(r) => {
+                self.item(r.id, &r.at);
+                self.note_cred(r.cred);
+            }
             Record::ToolResult(r) => self.item(r.id, &r.at),
             Record::Compaction(r) => self.item(r.id, &r.at),
             Record::Clear(r) => self.at(&r.at),
@@ -141,6 +144,10 @@ impl Summary {
                 r.child.as_deref().zip(r.child_turn),
                 r.text(),
             ),
+            ScanLine::Assistant(r) => {
+                self.item(r.id, at);
+                self.note_cred(r.cred);
+            }
             ScanLine::Item(id) => self.item(*id, at),
         }
     }

@@ -75,6 +75,17 @@ fn setup_with(model: &str, input: Option<&str>) -> Setup {
 
 /// A session on `model` at `effort` whose pending input is `input`.
 fn setup_at(model: &str, effort: Option<Effort>, input: Option<&str>) -> Setup {
+    setup_on(NewProvider::Profile("fake".into()), model, effort, input)
+}
+
+/// A session bound to `provider` and `model` at `effort` whose pending
+/// input is `input`.
+fn setup_on(
+    provider: NewProvider,
+    model: &str,
+    effort: Option<Effort>,
+    input: Option<&str>,
+) -> Setup {
     let tmp = tempfile::tempdir().expect("temp dir");
     let state = StateDir::new(tmp.path().join("state"));
     let lock = SupervisorLock::acquire(state.clone(), SupervisorMode::Stdio).expect("state lock");
@@ -84,7 +95,7 @@ fn setup_at(model: &str, effort: Option<Effort>, input: Option<&str>) -> Setup {
             root: None,
             depth: 0,
             cwd: tmp.path().to_owned(),
-            provider: NewProvider::Profile("fake".into()),
+            provider,
             model: model.into(),
             effort,
             system: StoredSystem {
@@ -135,6 +146,22 @@ impl Setup {
 
     fn last_state(&self) -> Value {
         self.last_state_or_none().expect("a state record")
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.state.session(&self.sid).expect("session id")
+    }
+
+    /// The ids of the entries of `credentials.json`.
+    fn credential_ids(&self) -> Vec<String> {
+        let text = fs::read(self.dir().join("credentials.json")).expect("credentials");
+        let entries: Value = serde_json::from_slice(&text).expect("JSON");
+        entries
+            .as_object()
+            .expect("an object")
+            .keys()
+            .cloned()
+            .collect()
     }
 }
 
@@ -1292,6 +1319,7 @@ fn a_resumed_turn_counts_the_usage_of_steps_stored_before() {
             },
             stop: Stop::ToolUse,
             usage,
+            cred: None,
         }),
     );
     let fake = FakeProvider::start([text("ok")]);
@@ -2428,6 +2456,429 @@ fn responses_tool_turn() {
     assert!(!item_text(answer).trim().is_empty(), "{answer:#?}");
 }
 
+/// Sends `data` as a granted `session.send`, which must run at once, and
+/// returns the frames up to its turn's end, that end included.
+fn run_send(worker: &mut Worker, id: &str, mut data: Value) -> Vec<Value> {
+    data["grant"] = true.into();
+    worker.request(id, "session.send", &data);
+    let (finished, mut frames) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed", "{finished}");
+    frames.push(finished);
+    frames
+}
+
+/// The `agent.model` event among `frames`.
+fn model_event(frames: &[Value]) -> Value {
+    frames
+        .iter()
+        .find(|f| is_event("agent.model")(f))
+        .map(|f| f["data"].clone())
+        .expect("an agent.model event")
+}
+
+/// An inline provider on `dialect` at `base_url` with `key`.
+fn inline_json(dialect: &str, base_url: &str, key: &str) -> Value {
+    json!({"dialect": dialect, "base_url": base_url, "api_key": key})
+}
+
+#[test]
+fn a_switch_from_anthropic_to_chat_sends_the_earlier_turn_neutral() {
+    let setup = setup(Some("read the notes"));
+    let sid = setup.sid.clone();
+    fs::write(setup.tmp.path().join("notes.txt"), "alpha\n").expect("notes");
+    let fake = FakeProvider::start([
+        Reply::sse(anthropic_stream(
+            &[
+                Block::thinking(&["plan"], "sig-1"),
+                Block::call("toolu_01", "read", &[r#"{"path": "notes.txt"}"#]),
+            ],
+            "tool_use",
+            TOKENS,
+        )),
+        text("noted"),
+        Reply::sse(chat_stream(&[Block::text(&["switched"])], "stop", TOKENS)),
+    ]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
+    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed", "{finished}");
+
+    let chat = inline_json("chat", &fake.base_url(), "sk-chat");
+    let frames = run_send(
+        &mut worker,
+        "w1",
+        json!({"session": sid, "text": "again", "provider": chat, "model": "chat-model"}),
+    );
+    assert_eq!(
+        model_event(&frames),
+        json!({"agent_id": sid, "model": "chat-model", "provider": "inline"})
+    );
+    let requests = fake.requests();
+    assert_eq!(requests[2].path, "/chat/completions");
+    assert_eq!(requests[2].header("authorization"), Some("Bearer sk-chat"));
+    let body = requests[2].json();
+    assert_eq!(
+        body["messages"].as_array().expect("messages")[1..],
+        [
+            json!({"role": "user", "content": "<environment>\n</environment>"}),
+            json!({"role": "user", "content": "read the notes"}),
+            json!({"role": "assistant", "content": null, "tool_calls": [
+                {"id": "toolu_01", "type": "function",
+                 "function": {"name": "read", "arguments": "{\"path\": \"notes.txt\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "toolu_01", "content": "     1\talpha"}),
+            json!({"role": "assistant", "content": "noted"}),
+            json!({"role": "user", "content": "again"}),
+        ]
+    );
+    let configs = setup.records_of("config");
+    assert_eq!(configs.len(), 1);
+    assert_eq!(
+        configs[0]["provider"],
+        json!({"inline": {"dialect": "chat", "base_url": fake.base_url(), "cred": "1"}})
+    );
+    assert_eq!(configs[0]["model"], "chat-model");
+    let assistants = setup.records_of("assistant");
+    let last = assistants.last().expect("the chat answer");
+    assert_eq!(
+        (&last["dialect"], &last["provider"], &last["cred"]),
+        (&json!("chat"), &json!("inline"), &json!("1"))
+    );
+    assert!(assistants[0].get("cred").is_none());
+    assert_eq!(setup.credential_ids(), ["1"]);
+}
+
+#[test]
+fn a_switch_from_anthropic_to_responses_sends_the_earlier_turn_neutral() {
+    let setup = setup(Some("read the notes"));
+    let sid = setup.sid.clone();
+    fs::write(setup.tmp.path().join("notes.txt"), "alpha\n").expect("notes");
+    let fake = FakeProvider::start([
+        Reply::sse(anthropic_stream(
+            &[
+                Block::thinking(&["plan"], "sig-1"),
+                Block::call("toolu_01", "read", &[r#"{"path": "notes.txt"}"#]),
+            ],
+            "tool_use",
+            TOKENS,
+        )),
+        text("noted"),
+        Reply::sse(responses_stream(&[Block::text(&["switched"])], TOKENS)),
+    ]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
+    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed", "{finished}");
+
+    let responses = inline_json("responses", &fake.base_url(), "sk-resp");
+    run_send(
+        &mut worker,
+        "w1",
+        json!({"session": sid, "text": "again", "provider": responses, "model": "resp-model"}),
+    );
+    let requests = fake.requests();
+    assert_eq!(requests[2].path, "/responses");
+    let body = requests[2].json();
+    let input = body["input"].as_array().expect("input");
+    let of_type =
+        |kind: &str| -> Vec<&Value> { input.iter().filter(|item| item["type"] == kind).collect() };
+    assert!(of_type("reasoning").is_empty(), "{body:#}");
+    let call = json!({"type": "function_call", "call_id": "toolu_01", "name": "read",
+                      "arguments": "{\"path\": \"notes.txt\"}"});
+    assert_eq!(of_type("function_call"), [&call]);
+    let output = json!({"type": "function_call_output", "call_id": "toolu_01",
+                        "output": "     1\talpha"});
+    assert_eq!(of_type("function_call_output"), [&output]);
+    let last = setup.records_of("assistant").pop().expect("the answer");
+    assert_eq!(last["dialect"], "responses");
+}
+
+#[test]
+fn calls_without_ids_get_ids_unique_across_steps_and_a_switch() {
+    let setup = setup(Some("read a.txt twice"));
+    let sid = setup.sid.clone();
+    fs::write(setup.tmp.path().join("a.txt"), "alpha\n").expect("a.txt");
+    let read = || {
+        Reply::sse(chat_stream(
+            &[Block::call("", "read", &[r#"{"path": "a.txt"}"#])],
+            "tool_calls",
+            TOKENS,
+        ))
+    };
+    let fake = FakeProvider::start([
+        read(),
+        read(),
+        Reply::sse(chat_stream(&[Block::text(&["done"])], "stop", TOKENS)),
+        text("ok"),
+    ]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_frame(
+        &setup,
+        Some(profile_on(&fake.base_url(), Dialect::Chat)),
+        None,
+        limits(),
+    ));
+    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed", "{finished}");
+    let anthropic = inline_json("anthropic", &fake.base_url(), "sk-ant");
+    run_send(
+        &mut worker,
+        "w1",
+        json!({"session": sid, "text": "again", "provider": anthropic, "model": "fake-model"}),
+    );
+    let stored: Vec<Value> = setup
+        .records_of("assistant")
+        .iter()
+        .filter_map(|a| a["native"]["json"]["tool_calls"][0].get("id").cloned())
+        .collect();
+    assert_eq!(stored, [json!("call_1_1_1"), json!("call_1_2_1")]);
+    let body = fake.requests()[3].json();
+    let blocks: Vec<&Value> = body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .flat_map(|m| m["content"].as_array().into_iter().flatten())
+        .collect();
+    let uses: Vec<&Value> = blocks
+        .iter()
+        .filter(|b| b["type"] == "tool_use")
+        .map(|b| &b["id"])
+        .collect();
+    let results: Vec<&Value> = blocks
+        .iter()
+        .filter(|b| b["type"] == "tool_result")
+        .map(|b| &b["tool_use_id"])
+        .collect();
+    assert_eq!(uses, ["call_1_1_1", "call_1_2_1"]);
+    assert_eq!(results, uses);
+}
+
+/// One Responses step that reasons `summary` and answers `answer`.
+fn reasoned_answer(summary: &str, encrypted: &str, answer: &str) -> Reply {
+    Reply::sse(responses_stream(
+        &[
+            Block::thinking(&[summary], encrypted),
+            Block::text(&[answer]),
+        ],
+        TOKENS,
+    ))
+}
+
+/// Whether a Responses request sends a reasoning item.
+fn sends_reasoning(request: &Value) -> bool {
+    request["input"]
+        .as_array()
+        .expect("input")
+        .iter()
+        .any(|item| item["type"] == "reasoning")
+}
+
+#[test]
+fn a_second_profile_on_the_same_endpoint_and_model_gets_the_items_neutral() {
+    let setup = setup(Some("hi"));
+    let sid = setup.sid.clone();
+    let fake = FakeProvider::start([
+        reasoned_answer("look", "enc-1", "one"),
+        Reply::sse(responses_stream(&[Block::text(&["two"])], TOKENS)),
+    ]);
+    let first = profile_on(&fake.base_url(), Dialect::Responses);
+    let mut worker = spawn(&setup);
+    worker.init(&init_frame(&setup, Some(first.clone()), None, limits()));
+    worker.until("turn end", is_event("turn.finished"));
+    let second = ResolvedProvider {
+        name: "second".into(),
+        ..first
+    };
+    let frames = run_send(
+        &mut worker,
+        "w1",
+        json!({"session": sid, "text": "again", "provider": "second", "model": "fake-model",
+               "resolved": second}),
+    );
+    assert_eq!(model_event(&frames)["provider"], "second");
+    let request = fake.requests()[1].json();
+    assert!(!sends_reasoning(&request), "{request:#}");
+    assert_eq!(
+        request["input"][2],
+        json!({"role": "assistant", "content": "one"})
+    );
+}
+
+#[test]
+fn an_inline_provider_sent_again_keeps_native_replay_and_another_key_does_not() {
+    let fake = FakeProvider::start([
+        reasoned_answer("look", "enc-1", "one"),
+        reasoned_answer("again", "enc-2", "two"),
+        Reply::sse(responses_stream(&[Block::text(&["three"])], TOKENS)),
+    ]);
+    let one = inline_json("responses", &fake.base_url(), "sk-one");
+    let inline: InlineProvider = serde_json::from_value(one.clone()).expect("inline provider");
+    let setup = setup_on(
+        NewProvider::Inline(Box::new(inline)),
+        "fake-model",
+        None,
+        Some("hi"),
+    );
+    let sid = setup.sid.clone();
+    let mut worker = spawn(&setup);
+    worker.init(&init_frame(&setup, None, None, limits()));
+    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed", "{finished}");
+
+    let frames = run_send(
+        &mut worker,
+        "w1",
+        json!({"session": sid, "text": "again", "provider": one, "model": "fake-model"}),
+    );
+    assert_eq!(model_event(&frames)["provider"], "inline");
+    assert!(setup.records_of("config").is_empty());
+    assert_eq!(setup.credential_ids(), ["1"]);
+    let second = fake.requests()[1].json();
+    assert_eq!(second["input"][2]["encrypted_content"], "enc-1");
+
+    let two = inline_json("responses", &fake.base_url(), "sk-two");
+    run_send(
+        &mut worker,
+        "w2",
+        json!({"session": sid, "text": "third", "provider": two, "model": "fake-model"}),
+    );
+    let configs = setup.records_of("config");
+    assert_eq!(configs.len(), 1);
+    assert_eq!(configs[0]["provider"]["inline"]["cred"], "2");
+    let third = fake.wait_requests(3, WAIT)[2].json();
+    assert_eq!(
+        third["input"][2],
+        json!({"role": "assistant", "content": "one"})
+    );
+    assert!(!sends_reasoning(&third), "{third:#}");
+    let creds: Vec<Value> = setup
+        .records_of("assistant")
+        .iter()
+        .map(|a| a["cred"].clone())
+        .collect();
+    assert_eq!(creds, ["1", "1", "2"]);
+}
+
+/// The base64 of the eight bytes every PNG starts with.
+const PNG_BASE64: &str = "iVBORw0KGgo=";
+
+#[test]
+fn an_image_goes_out_in_each_dialect_native_form_typed_by_its_bytes() {
+    let cases = [
+        (Dialect::Anthropic, text("seen")),
+        (
+            Dialect::Responses,
+            Reply::sse(responses_stream(&[Block::text(&["seen"])], TOKENS)),
+        ),
+        (
+            Dialect::Chat,
+            Reply::sse(chat_stream(&[Block::text(&["seen"])], "stop", TOKENS)),
+        ),
+    ];
+    let image = json!({"type": "image", "media_type": "image/jpeg", "data": PNG_BASE64});
+    for (dialect, reply) in cases {
+        let setup = setup(None);
+        let fake = FakeProvider::start([reply]);
+        let mut viewing = profile_on(&fake.base_url(), dialect);
+        viewing.provider.capabilities = Some(Capabilities {
+            image_input: Some(true),
+            ..Capabilities::default()
+        });
+        let mut worker = spawn(&setup);
+        worker.init(&init_frame(&setup, Some(viewing), None, limits()));
+        worker.idle(1);
+        run_send(
+            &mut worker,
+            "w1",
+            json!({"session": setup.sid, "content": [{"type": "text", "text": "look"}, image]}),
+        );
+        let user = setup.records_of("user").pop().expect("the user item");
+        assert_eq!(
+            user["content"][1],
+            json!({"type": "image", "media_type": "image/png", "file": "files/2-2-image.png"}),
+            "{dialect:?}"
+        );
+        let body = fake.requests()[0].json();
+        let url = format!("data:image/png;base64,{PNG_BASE64}");
+        let (sent, native) = match dialect {
+            Dialect::Anthropic => (
+                &body["messages"][1]["content"][1],
+                json!({"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                                   "data": PNG_BASE64}}),
+            ),
+            Dialect::Responses => (
+                &body["input"][1]["content"][1],
+                json!({"type": "input_image", "image_url": url}),
+            ),
+            Dialect::Chat => (
+                &body["messages"][2]["content"][1],
+                json!({"type": "image_url", "image_url": {"url": url}}),
+            ),
+        };
+        assert_eq!(sent, &native, "{dialect:?}");
+    }
+}
+
+#[test]
+fn a_send_with_image_bytes_of_no_accepted_type_is_refused_as_invalid() {
+    let setup = setup(None);
+    let fake = FakeProvider::start([]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
+    worker.idle(1);
+    worker.request(
+        "w1",
+        "session.send",
+        &json!({"session": setup.sid, "content": [{"type": "image", "media_type": "image/png",
+                                                   "data": "aGk="}]}),
+    );
+    let (refused, _) = worker.until("the refusal", is_res("w1"));
+    assert_eq!(refused["error"]["code"], "invalid", "{refused}");
+}
+
+/// A tool turn on the live Messages endpoint of the proxy, then a send
+/// that switches to `gpt-6-luna` on its Responses endpoint for one turn.
+#[test]
+#[ignore = "calls a live provider"]
+fn switch_anthropic_to_responses() {
+    let (origin, key) = live_proxy();
+    let setup = setup_with(
+        "claude-sonnet-5-5",
+        Some("Use the read tool to read notes.txt, then reply with the word it contains."),
+    );
+    let sid = setup.sid.clone();
+    fs::write(setup.tmp.path().join("notes.txt"), "pineapple\n").expect("notes");
+    let mut live = profile(&origin);
+    live.provider.api_key = Some(Secret::new(key.clone()));
+    live.provider.default_model = Some("claude-sonnet-5-5".into());
+    let mut worker = spawn(&setup);
+    worker.init(&init_frame(&setup, Some(live), None, limits()));
+    let (finished, _) = worker.until_within(
+        Duration::from_mins(3),
+        "the first turn's end",
+        is_event("turn.finished"),
+    );
+    assert_eq!(finished["data"]["status"], "completed", "{finished}");
+    let results = setup.records_of("tool_result");
+    let read = |r: &Value| r["name"] == "read" && r["ok"] == true;
+    assert!(results.iter().any(read), "{results:#?}");
+
+    let responses = inline_json("responses", &format!("{origin}/v1"), &key);
+    worker.request(
+        "w1",
+        "session.send",
+        &json!({"session": sid, "text": "Reply with the single word ready. Do not use any tools.",
+                "provider": responses, "model": "gpt-6-luna", "effort": "low", "grant": true}),
+    );
+    let (finished, _) = worker.until_within(
+        Duration::from_mins(3),
+        "the second turn's end",
+        is_event("turn.finished"),
+    );
+    assert_eq!(finished["data"]["status"], "completed", "{finished}");
+    let answer = setup.records_of("assistant").pop().expect("an answer");
+    assert_eq!(answer["dialect"], "responses");
+}
+
 /// A session on `claude-sonnet-5-5` whose input asks for a short answer
 /// without tools.
 fn live_setup() -> Setup {
@@ -2994,6 +3445,7 @@ fn assistant_item(turn: u64, step: u64, parts: Vec<NeutralPart>, stop: Stop) -> 
             cache_write_tokens: 0,
             reasoning_tokens: None,
         },
+        cred: None,
     })
 }
 

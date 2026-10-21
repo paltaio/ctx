@@ -1,17 +1,15 @@
 //! The Chat Completions dialect: the request a step sends and the
 //! decoder of its chunk stream.
 
-use std::path::Path;
-
 use serde_json::{Map, Value, json};
 
-use super::attachment::{self, PDF};
+use super::attachment::{Attachments, Rendered};
 use super::capability::CapabilitySet;
 use super::codec::{bearer_request, content_filter_stop, refusal_stop};
 use super::http::HttpRequest;
 use super::message::{
-    AssistantMessage, Emit, Endpoint, Message, Replay, RequestInput, StepOutput, StepStop,
-    ToolResultMessage, parse_arguments,
+    AssistantMessage, Emit, Endpoint, Message, Replay, RequestInput, ResultIds, StepId, StepOutput,
+    StepStop, ToolResultMessage, parse_arguments, wire_tool_id,
 };
 use super::response::Outcome;
 use super::retry::{Failure, FailureKind};
@@ -31,11 +29,7 @@ const CALL_KEYS: [&str; 4] = ["index", "id", "type", "function"];
 pub fn request(input: &RequestInput<'_>) -> HttpRequest {
     let provider = input.provider;
     let caps = input.caps;
-    let endpoint = Endpoint {
-        dialect: Dialect::Chat,
-        base_url: provider.base_url.clone(),
-        model: input.model.to_owned(),
-    };
+    let endpoint = input.endpoint();
     let cache_control = caps.cache == CacheMode::ChatCacheControl;
     let mut messages = Vec::new();
     if !input.system.is_empty() {
@@ -50,7 +44,8 @@ pub fn request(input: &RequestInput<'_>) -> HttpRequest {
         };
         messages.push(json!({"role": role, "content": content}));
     }
-    render(input.messages, &endpoint, input.dir, caps, &mut messages);
+    let attachments = Attachments::new(input.messages, input.dir, caps, Dialect::Chat);
+    render(input.messages, &endpoint, &attachments, caps, &mut messages);
     if cache_control && let Some(last) = messages.last_mut() {
         mark_last_part(last);
     }
@@ -115,19 +110,22 @@ fn mark_last_part(message: &mut Value) {
 fn render(
     messages: &[Message],
     to: &Endpoint,
-    dir: &Path,
+    attachments: &Attachments<'_>,
     caps: &CapabilitySet,
     out: &mut Vec<Value>,
 ) {
+    let ids = ResultIds::new(messages, to);
     let mut moved = Vec::new();
     for message in messages {
         if !matches!(message, Message::ToolResult(_)) && !moved.is_empty() {
             out.push(json!({"role": "user", "content": std::mem::take(&mut moved)}));
         }
         match message {
-            Message::ToolResult(result) => out.push(tool_message(result, dir, caps, &mut moved)),
+            Message::ToolResult(result) => {
+                out.push(tool_message(result, &ids, attachments, &mut moved));
+            }
             Message::User(parts) => {
-                out.push(json!({"role": "user", "content": user_content(parts, dir, caps)}));
+                out.push(json!({"role": "user", "content": user_content(parts, attachments)}));
             }
             Message::Assistant(assistant) => out.push(assistant_message(assistant, to, caps)),
         }
@@ -139,8 +137,8 @@ fn render(
 
 fn tool_message(
     result: &ToolResultMessage,
-    dir: &Path,
-    caps: &CapabilitySet,
+    ids: &ResultIds<'_>,
+    attachments: &Attachments<'_>,
     moved: &mut Vec<Value>,
 ) -> Value {
     let content = result.flagless_content();
@@ -148,21 +146,21 @@ fn tool_message(
     for part in content.iter() {
         match part {
             StoredPart::Text { text } => texts.push(text.as_str()),
-            other => moved.push(content_part(other, dir, caps)),
+            other => moved.push(content_part(other, attachments)),
         }
     }
-    json!({"role": "tool", "tool_call_id": result.call_id, "content": texts.join("\n")})
+    json!({"role": "tool", "tool_call_id": ids.of(&result.call_id), "content": texts.join("\n")})
 }
 
 /// A user item's content: a string for a single text part, else a part
 /// array.
-fn user_content(parts: &[StoredPart], dir: &Path, caps: &CapabilitySet) -> Value {
+fn user_content(parts: &[StoredPart], attachments: &Attachments<'_>) -> Value {
     if let [StoredPart::Text { text }] = parts {
         return text.as_str().into();
     }
     parts
         .iter()
-        .map(|part| content_part(part, dir, caps))
+        .map(|part| content_part(part, attachments))
         .collect()
 }
 
@@ -170,36 +168,21 @@ fn text_part(text: &str) -> Value {
     json!({"type": "text", "text": text})
 }
 
-fn content_part(part: &StoredPart, dir: &Path, caps: &CapabilitySet) -> Value {
+/// A content part. Chat has no PDF block: a file is always text.
+fn content_part(part: &StoredPart, attachments: &Attachments<'_>) -> Value {
     match part {
         StoredPart::Text { text } => text_part(text),
-        StoredPart::Image { media_type, file } => {
-            let path = dir.join(file);
-            match attachment::read(&path) {
-                Some(bytes) if caps.image_input => json!({"type": "image_url", "image_url": {
-                    "url": format!("data:{media_type};base64,{}", base64::encode(&bytes))
-                }}),
-                bytes => text_part(&attachment::image_note(
-                    media_type,
-                    &path,
-                    bytes.map_or(0, |b| b.len()),
-                )),
-            }
-        }
+        StoredPart::Image { media_type, file } => match attachments.image(media_type, file) {
+            Rendered::Native(bytes) => json!({"type": "image_url", "image_url": {
+                "url": format!("data:{media_type};base64,{}", base64::encode(&bytes))
+            }}),
+            Rendered::Text(text) => text_part(&text),
+        },
         StoredPart::File {
             name,
             media_type,
             file,
-        } => {
-            let path = dir.join(file);
-            let bytes = attachment::read(&path);
-            let text = if media_type == PDF && caps.pdf_input {
-                attachment::file_note(media_type, &path, bytes.map_or(0, |b| b.len()))
-            } else {
-                attachment::file_text(name, media_type, &path, bytes.as_deref())
-            };
-            text_part(&text)
-        }
+        } => text_part(&attachments.file_text(name, media_type, file)),
     }
 }
 
@@ -259,7 +242,7 @@ fn neutral(parts: &[&NeutralPart]) -> Value {
                 args,
                 ..
             } => calls.push(json!({
-                "id": call_id,
+                "id": wire_tool_id(call_id),
                 "type": "function",
                 "function": {"name": name, "arguments": args},
             })),
@@ -296,6 +279,8 @@ struct Call {
 /// `[DONE]` or at the end of the body, once a finish reason came.
 #[derive(Debug, Clone, Default)]
 pub struct Stream {
+    /// Names the calls the server sent without an id.
+    step: StepId,
     text: String,
     refusal: String,
     /// Each reasoning field seen: strings concatenated, the arrays of
@@ -311,6 +296,14 @@ pub struct Stream {
 }
 
 impl Stream {
+    /// The decoder of an attempt of step `step`.
+    pub fn new(step: StepId) -> Self {
+        Self {
+            step,
+            ..Self::default()
+        }
+    }
+
     /// Reads one event's data; what it shows clients goes to `out`.
     pub fn event(&mut self, data: &str, out: &mut Vec<Emit>) -> Result<(), Failure> {
         if data.trim() == "[DONE]" {
@@ -498,7 +491,7 @@ impl Stream {
         let mut calls = self.calls.clone();
         for (k, call) in calls.iter_mut().enumerate() {
             if call.id.is_empty() {
-                call.id = format!("call_{}", k + 1);
+                call.id = self.step.call_id(k + 1);
             }
         }
         let stop = if self.refusal.is_empty() {

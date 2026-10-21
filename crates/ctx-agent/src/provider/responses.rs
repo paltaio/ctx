@@ -1,17 +1,14 @@
 //! The Responses dialect: the request a step sends and the decoder of its
 //! event stream.
 
-use std::path::Path;
-
 use serde_json::{Value, json};
 
-use super::attachment::{self, PDF};
-use super::capability::CapabilitySet;
+use super::attachment::{Attachments, Rendered};
 use super::codec::{bearer_request, content_filter_stop, refusal_stop};
 use super::http::HttpRequest;
 use super::message::{
-    Emit, Endpoint, Message, Replay, RequestInput, StepOutput, StepStop, ToolResultMessage,
-    parse_arguments,
+    Emit, Endpoint, Message, Replay, RequestInput, ResultIds, StepId, StepOutput, StepStop,
+    ToolResultMessage, parse_arguments, wire_tool_id,
 };
 use super::response::Outcome;
 use super::retry::Failure;
@@ -31,16 +28,13 @@ const ENTRY_SEPARATOR: &str = "\n\n";
 /// order.
 pub fn request(input: &RequestInput<'_>) -> HttpRequest {
     let provider = input.provider;
-    let endpoint = Endpoint {
-        dialect: Dialect::Responses,
-        base_url: provider.base_url.clone(),
-        model: input.model.to_owned(),
-    };
+    let endpoint = input.endpoint();
     let mut body = vec![("model", Value::from(input.model))];
     if !input.system.is_empty() {
         body.push(("instructions", input.system.into()));
     }
-    let items = render(input.messages, &endpoint, input.dir, input.caps);
+    let attachments = Attachments::new(input.messages, input.dir, input.caps, Dialect::Responses);
+    let items = render(input.messages, &endpoint, &attachments);
     body.push(("input", Value::Array(items)));
     if !input.tools.is_empty() {
         let tools = input
@@ -80,14 +74,15 @@ pub fn request(input: &RequestInput<'_>) -> HttpRequest {
 /// endpoint sends its stored output items back; a reasoning item without
 /// encrypted content is left out, since a server that stores nothing
 /// cannot use it.
-fn render(messages: &[Message], to: &Endpoint, dir: &Path, caps: &CapabilitySet) -> Vec<Value> {
+fn render(messages: &[Message], to: &Endpoint, attachments: &Attachments<'_>) -> Vec<Value> {
+    let ids = ResultIds::new(messages, to);
     let mut items = Vec::new();
     for message in messages {
         match message {
             Message::User(parts) => items.push(json!({
                 "type": "message",
                 "role": "user",
-                "content": user_content(parts, dir, caps),
+                "content": user_content(parts, attachments),
             })),
             Message::Assistant(assistant) => match assistant.replay(to) {
                 Replay::Native(native) => items.extend(
@@ -100,7 +95,7 @@ fn render(messages: &[Message], to: &Endpoint, dir: &Path, caps: &CapabilitySet)
                 ),
                 Replay::Neutral(parts) => items.extend(parts.into_iter().filter_map(neutral)),
             },
-            Message::ToolResult(result) => items.push(tool_output(result, dir, caps)),
+            Message::ToolResult(result) => items.push(tool_output(result, &ids, attachments)),
         }
     }
     items
@@ -128,7 +123,7 @@ fn neutral(part: &NeutralPart) -> Option<Value> {
             ..
         } => Some(json!({
             "type": "function_call",
-            "call_id": call_id,
+            "call_id": wire_tool_id(call_id),
             "name": name,
             "arguments": args,
         })),
@@ -138,7 +133,11 @@ fn neutral(part: &NeutralPart) -> Option<Value> {
 
 /// A tool result: its text joined with newlines when it is all text,
 /// else its parts as a user item renders them.
-fn tool_output(result: &ToolResultMessage, dir: &Path, caps: &CapabilitySet) -> Value {
+fn tool_output(
+    result: &ToolResultMessage,
+    ids: &ResultIds<'_>,
+    attachments: &Attachments<'_>,
+) -> Value {
     let content = result.flagless_content();
     let texts: Option<Vec<&str>> = content
         .iter()
@@ -151,21 +150,21 @@ fn tool_output(result: &ToolResultMessage, dir: &Path, caps: &CapabilitySet) -> 
         Some(texts) => texts.join("\n").into(),
         None => content
             .iter()
-            .map(|part| content_part(part, dir, caps))
+            .map(|part| content_part(part, attachments))
             .collect(),
     };
-    json!({"type": "function_call_output", "call_id": result.call_id, "output": output})
+    json!({"type": "function_call_output", "call_id": ids.of(&result.call_id), "output": output})
 }
 
 /// A user item's content: a string for a single text part, else a part
 /// array.
-fn user_content(parts: &[StoredPart], dir: &Path, caps: &CapabilitySet) -> Value {
+fn user_content(parts: &[StoredPart], attachments: &Attachments<'_>) -> Value {
     if let [StoredPart::Text { text }] = parts {
         return text.as_str().into();
     }
     parts
         .iter()
-        .map(|part| content_part(part, dir, caps))
+        .map(|part| content_part(part, attachments))
         .collect()
 }
 
@@ -173,47 +172,28 @@ fn input_text(text: &str) -> Value {
     json!({"type": "input_text", "text": text})
 }
 
-fn content_part(part: &StoredPart, dir: &Path, caps: &CapabilitySet) -> Value {
+fn content_part(part: &StoredPart, attachments: &Attachments<'_>) -> Value {
     match part {
         StoredPart::Text { text } => input_text(text),
-        StoredPart::Image { media_type, file } => {
-            let path = dir.join(file);
-            match attachment::read(&path) {
-                Some(bytes) if caps.image_input => json!({
-                    "type": "input_image",
-                    "image_url": format!("data:{media_type};base64,{}", base64::encode(&bytes)),
-                }),
-                bytes => input_text(&attachment::image_note(
-                    media_type,
-                    &path,
-                    bytes.map_or(0, |b| b.len()),
-                )),
-            }
-        }
+        StoredPart::Image { media_type, file } => match attachments.image(media_type, file) {
+            Rendered::Native(bytes) => json!({
+                "type": "input_image",
+                "image_url": format!("data:{media_type};base64,{}", base64::encode(&bytes)),
+            }),
+            Rendered::Text(text) => input_text(&text),
+        },
         StoredPart::File {
             name,
             media_type,
             file,
-        } => {
-            let path = dir.join(file);
-            let bytes = attachment::read(&path);
-            if let Some(bytes) = &bytes
-                && media_type == PDF
-                && caps.pdf_input
-            {
-                return json!({
-                    "type": "input_file",
-                    "filename": name,
-                    "file_data": format!("data:{PDF};base64,{}", base64::encode(bytes)),
-                });
-            }
-            input_text(&attachment::file_text(
-                name,
-                media_type,
-                &path,
-                bytes.as_deref(),
-            ))
-        }
+        } => match attachments.file(name, media_type, file) {
+            Rendered::Native(bytes) => json!({
+                "type": "input_file",
+                "filename": name,
+                "file_data": format!("data:{media_type};base64,{}", base64::encode(&bytes)),
+            }),
+            Rendered::Text(text) => input_text(&text),
+        },
     }
 }
 
@@ -293,6 +273,8 @@ struct End {
 /// `response.completed` or `response.incomplete`.
 #[derive(Debug, Clone, Default)]
 pub struct Stream {
+    /// Names the calls the server sent without an id.
+    step: StepId,
     /// In the order they were opened.
     items: Vec<Item>,
     text: String,
@@ -301,6 +283,14 @@ pub struct Stream {
 }
 
 impl Stream {
+    /// The decoder of an attempt of step `step`.
+    pub fn new(step: StepId) -> Self {
+        Self {
+            step,
+            ..Self::default()
+        }
+    }
+
     /// Reads one event's data; what it shows clients goes to `out`.
     pub fn event(&mut self, data: &str, out: &mut Vec<Emit>) -> Result<(), Failure> {
         if data.trim() == "[DONE]" {
@@ -511,7 +501,7 @@ impl Stream {
                     if item.kind == Kind::Call {
                         calls += 1;
                         if text_of_field(&value, "call_id").is_empty() {
-                            value["call_id"] = format!("call_{calls}").into();
+                            value["call_id"] = self.step.call_id(calls).into();
                         }
                         if !value.get("arguments").is_some_and(Value::is_string) {
                             value["arguments"] = item.arguments.clone().into();

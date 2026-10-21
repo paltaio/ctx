@@ -193,6 +193,7 @@ mod tests {
                 cache_write_tokens: 0,
                 reasoning_tokens: None,
             },
+            cred: None,
         })
     }
 

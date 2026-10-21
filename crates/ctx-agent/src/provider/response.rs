@@ -7,7 +7,7 @@ use std::time::SystemTime;
 use serde_json::Value;
 
 use super::http::{AttemptEvent, Head};
-use super::message::{Emit, StepOutput};
+use super::message::{Emit, StepId, StepOutput};
 use super::retry::Failure;
 use super::sse::{MAX_EVENT_BYTES, SseReader};
 use super::{anthropic, chat, responses};
@@ -21,11 +21,11 @@ enum Decoder {
 }
 
 impl Decoder {
-    fn new(dialect: Dialect) -> Self {
+    fn new(dialect: Dialect, step: StepId) -> Self {
         match dialect {
             Dialect::Anthropic => Self::Anthropic(anthropic::Stream::default()),
-            Dialect::Responses => Self::Responses(responses::Stream::default()),
-            Dialect::Chat => Self::Chat(chat::Stream::default()),
+            Dialect::Responses => Self::Responses(responses::Stream::new(step)),
+            Dialect::Chat => Self::Chat(chat::Stream::new(step)),
         }
     }
 
@@ -105,6 +105,9 @@ pub type Outcome = Result<StepOutput, Failure>;
 #[derive(Debug)]
 pub struct Response {
     dialect: Dialect,
+    /// The step this response belongs to; generated call ids carry its
+    /// numbers.
+    step: StepId,
     body: Body,
     /// The stream's decoder, kept once the stream is done so its text
     /// stays readable.
@@ -112,9 +115,11 @@ pub struct Response {
 }
 
 impl Response {
-    pub fn new(dialect: Dialect) -> Self {
+    /// The response of an attempt of step `step` on `dialect`.
+    pub fn new(dialect: Dialect, step: StepId) -> Self {
         Self {
             dialect,
+            step,
             body: Body::Waiting,
             decoder: None,
         }
@@ -129,7 +134,7 @@ impl Response {
                 self.body = match head.status {
                     200 if is_event_stream(head.content_type.as_deref()) => Body::Stream {
                         sse: SseReader::default(),
-                        decoder: Decoder::new(self.dialect),
+                        decoder: Decoder::new(self.dialect, self.step),
                     },
                     200 => Body::Json(Vec::new()),
                     _ => Body::Error {

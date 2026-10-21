@@ -2,11 +2,13 @@
 //! one step of a provider stream produces.
 //!
 //! An assistant message keeps both its neutral parts and the provider's
-//! output verbatim. It is replayed verbatim to the dialect, base URL and
-//! model that produced it, and from its text and tool calls everywhere
-//! else, so reasoning never crosses a model or provider switch.
+//! output verbatim. It is replayed verbatim to the dialect, base URL,
+//! model, provider name and inline credentials that produced it, and from
+//! its text and tool calls everywhere else, so reasoning never crosses a
+//! model, provider or key switch.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
@@ -15,7 +17,7 @@ use super::capability::CapabilitySet;
 use crate::config::CacheTtl;
 use crate::protocol::{Dialect, InlineProvider, Stop, Usage};
 use crate::store::{
-    AssistantRecord, Native, NeutralPart, StoredPart, ToolResultRecord, UserRecord,
+    AssistantRecord, CredId, Native, NeutralPart, StoredPart, ToolResultRecord, UserRecord,
 };
 
 /// Where a request goes, or where an assistant message came from.
@@ -24,6 +26,26 @@ pub struct Endpoint {
     pub dialect: Dialect,
     pub base_url: String,
     pub model: String,
+    /// The profile name, or `inline`.
+    pub provider: String,
+    /// The credentials entry of an inline binding; `None` for a profile.
+    pub cred: Option<CredId>,
+}
+
+/// The turn and step a step's output belongs to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StepId {
+    pub turn: u64,
+    pub step: u64,
+}
+
+impl StepId {
+    /// The id of the step's `k`th tool call, 1-based, when the provider
+    /// sent none. Turn numbers are never reused in a session and a step
+    /// stores one item, so the id is unique in the session.
+    pub fn call_id(self, k: usize) -> String {
+        format!("call_{}_{}_{k}", self.turn, self.step)
+    }
 }
 
 /// One message of a request, in order. Tool results are user-side.
@@ -91,6 +113,10 @@ pub struct ToolDef {
 #[derive(Debug, Clone, Copy)]
 pub struct RequestInput<'a> {
     pub provider: &'a InlineProvider,
+    /// The profile name, or `inline`.
+    pub name: &'a str,
+    /// The credentials entry of an inline binding.
+    pub cred: Option<CredId>,
     pub model: &'a str,
     /// The session id, sent as the prompt cache key where the provider
     /// takes one.
@@ -108,6 +134,19 @@ pub struct RequestInput<'a> {
     pub dir: &'a Path,
 }
 
+impl RequestInput<'_> {
+    /// Where the request goes.
+    pub fn endpoint(&self) -> Endpoint {
+        Endpoint {
+            dialect: self.provider.dialect,
+            base_url: self.provider.base_url.clone(),
+            model: self.model.to_owned(),
+            provider: self.name.to_owned(),
+            cred: self.cred,
+        }
+    }
+}
+
 /// How an assistant message is sent back to a provider.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Replay<'a> {
@@ -119,8 +158,13 @@ pub enum Replay<'a> {
 }
 
 impl AssistantMessage {
+    /// Whether the message goes to `to` as its native output.
+    pub fn replays_native(&self, to: &Endpoint) -> bool {
+        self.from == *to && self.native.dialect == to.dialect
+    }
+
     pub fn replay(&self, to: &Endpoint) -> Replay<'_> {
-        if self.from != *to || self.native.dialect != to.dialect {
+        if !self.replays_native(to) {
             let parts = self
                 .parts
                 .iter()
@@ -162,6 +206,8 @@ impl From<AssistantRecord> for Message {
                 dialect: record.dialect,
                 base_url: record.base_url,
                 model: record.model,
+                provider: record.provider,
+                cred: record.cred,
             },
             parts: record.parts,
             native: record.native,
@@ -246,18 +292,65 @@ impl StepStop {
     }
 }
 
-/// A tool call id as Anthropic accepts it: every character outside
-/// `[A-Za-z0-9_-]` becomes `_`.
-pub fn anthropic_tool_id(id: &str) -> Cow<'_, str> {
-    let allowed = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
-    if id.chars().all(allowed) {
-        Cow::Borrowed(id)
-    } else {
-        Cow::Owned(
-            id.chars()
-                .map(|c| if allowed(c) { c } else { '_' })
-                .collect(),
-        )
+/// The longest tool call id a neutral render sends as stored.
+const MAX_WIRE_ID: usize = 40;
+/// Bytes of the SHA-256 of an id that name it on the wire.
+const WIRE_DIGEST_BYTES: usize = 16;
+
+/// A tool call id as a neutral render sends it: as stored when it is 1 to
+/// 40 characters of `[A-Za-z0-9_-]`, else `call_` and the first 32
+/// lowercase hex digits of the SHA-256 of its bytes. The same id always
+/// renders the same, so a call and its result pair up.
+pub fn wire_tool_id(id: &str) -> Cow<'_, str> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    if (1..=MAX_WIRE_ID).contains(&id.len()) && id.bytes().all(allowed) {
+        return Cow::Borrowed(id);
+    }
+    let digest = ring::digest::digest(&ring::digest::SHA256, id.as_bytes());
+    let mut wire = String::with_capacity(5 + 2 * WIRE_DIGEST_BYTES);
+    wire.push_str("call_");
+    for &b in &digest.as_ref()[..WIRE_DIGEST_BYTES] {
+        wire.push(char::from(HEX[usize::from(b >> 4)]));
+        wire.push(char::from(HEX[usize::from(b & 0xf)]));
+    }
+    Cow::Owned(wire)
+}
+
+/// The ids a request's tool results carry. The calls of an assistant
+/// message replayed native go out with their stored ids, and so do their
+/// results; every other result carries [`wire_tool_id`] of its call id.
+#[derive(Debug, Clone)]
+pub struct ResultIds<'a> {
+    native: HashSet<&'a str>,
+}
+
+impl<'a> ResultIds<'a> {
+    pub fn new(messages: &'a [Message], to: &Endpoint) -> Self {
+        let native = messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Assistant(assistant) if assistant.replays_native(to) => {
+                    Some(&assistant.parts)
+                }
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|part| match part {
+                NeutralPart::ToolCall { call_id, .. } => Some(call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        Self { native }
+    }
+
+    /// The id a result for `call_id` carries.
+    pub fn of<'b>(&self, call_id: &'b str) -> Cow<'b, str> {
+        if self.native.contains(call_id) {
+            Cow::Borrowed(call_id)
+        } else {
+            wire_tool_id(call_id)
+        }
     }
 }
 
@@ -282,6 +375,8 @@ pub fn parse_arguments(args: &str) -> Result<Map<String, Value>, Value> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     fn endpoint(dialect: Dialect, model: &str) -> Endpoint {
@@ -289,6 +384,8 @@ mod tests {
             dialect,
             base_url: "https://api.anthropic.com".into(),
             model: model.into(),
+            provider: "anthropic".into(),
+            cred: None,
         }
     }
 
@@ -327,6 +424,7 @@ mod tests {
             },
             stop: Stop::ToolUse,
             usage: Usage::default(),
+            cred: None,
         }
     }
 
@@ -359,12 +457,48 @@ mod tests {
                 base_url: "https://openrouter.ai/api".into(),
                 ..endpoint(Dialect::Anthropic, "claude-opus-5-5")
             },
+            Endpoint {
+                provider: "second".into(),
+                ..endpoint(Dialect::Anthropic, "claude-opus-5-5")
+            },
+            Endpoint {
+                provider: "inline".into(),
+                cred: Some(CredId::new(1)),
+                ..endpoint(Dialect::Anthropic, "claude-opus-5-5")
+            },
         ] {
             let Replay::Neutral(parts) = message.replay(&to) else {
                 unreachable!("{to:?} replays neutral parts");
             };
             assert_eq!(parts, [&message.parts[1], &message.parts[2]], "{to:?}");
         }
+    }
+
+    #[test]
+    fn an_inline_item_replays_natively_only_under_its_own_credentials() {
+        let message = message(AssistantRecord {
+            provider: "inline".into(),
+            cred: Some(CredId::new(2)),
+            ..assistant()
+        });
+        let inline = |cred| Endpoint {
+            provider: "inline".into(),
+            cred: Some(CredId::new(cred)),
+            ..endpoint(Dialect::Anthropic, "claude-opus-5-5")
+        };
+        assert_matches!(message.replay(&inline(2)), Replay::Native(_));
+        assert_matches!(message.replay(&inline(3)), Replay::Neutral(_));
+        let profile = Endpoint {
+            provider: "inline".into(),
+            ..endpoint(Dialect::Anthropic, "claude-opus-5-5")
+        };
+        assert_matches!(message.replay(&profile), Replay::Neutral(_));
+    }
+
+    #[test]
+    fn generated_call_ids_carry_the_turn_and_step() {
+        let step = StepId { turn: 4, step: 2 };
+        assert_eq!(step.call_id(1), "call_4_2_1");
     }
 
     #[test]
@@ -442,14 +576,55 @@ mod tests {
         assert!(!output(vec![call]).is_empty());
     }
 
+    /// `call_` and 32 lowercase hex digits.
+    fn is_digest_id(id: &str) -> bool {
+        id.strip_prefix("call_").is_some_and(|hex| {
+            hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+    }
+
     #[test]
-    fn anthropic_tool_ids_keep_only_safe_characters() {
-        assert_eq!(
-            anthropic_tool_id("toolu_01-AB"),
-            Cow::Borrowed("toolu_01-AB")
-        );
-        assert_eq!(anthropic_tool_id("call:1/x.y"), "call_1_x_y");
-        assert_eq!(anthropic_tool_id("fc_\u{e9}"), "fc__");
+    fn short_safe_tool_ids_go_out_as_stored() {
+        let forty = "a".repeat(40);
+        for id in ["toolu_01-AB", "call_4_2_1", "x", forty.as_str()] {
+            assert_eq!(wire_tool_id(id), Cow::Borrowed(id));
+        }
+    }
+
+    #[test]
+    fn other_tool_ids_go_out_as_a_digest() {
+        let forty_one = "a".repeat(41);
+        for id in ["call:1/x.y", "fc_\u{e9}", forty_one.as_str()] {
+            let wire = wire_tool_id(id);
+            assert!(is_digest_id(&wire), "{id:?} -> {wire}");
+            assert_eq!(wire, wire_tool_id(id));
+        }
+        assert_ne!(wire_tool_id("call:1"), wire_tool_id("call/1"));
+    }
+
+    #[test]
+    fn the_digest_is_the_head_of_the_sha_256() {
+        assert_eq!(wire_tool_id(""), "call_e3b0c44298fc1c149afbf4c8996fb924");
+    }
+
+    #[test]
+    fn results_of_native_calls_keep_the_stored_id() {
+        let long = "x".repeat(41);
+        let record = AssistantRecord {
+            parts: vec![NeutralPart::ToolCall {
+                call_id: long.clone(),
+                name: "read".into(),
+                args: "{}".into(),
+                extras: None,
+            }],
+            ..assistant()
+        };
+        let messages = [Message::from(record)];
+        let same = endpoint(Dialect::Anthropic, "claude-opus-5-5");
+        assert_eq!(ResultIds::new(&messages, &same).of(&long), long.as_str());
+        let other = endpoint(Dialect::Anthropic, "claude-sonnet-5-5");
+        assert!(is_digest_id(&ResultIds::new(&messages, &other).of(&long)));
+        assert!(is_digest_id(&ResultIds::new(&messages, &same).of("a.b")));
     }
 
     #[test]

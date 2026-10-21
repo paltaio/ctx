@@ -13,13 +13,17 @@ use super::fake::{FakeProvider, Frame, Reply};
 use super::http::{self, AttemptEvent, HttpRequest};
 use super::{
     CapabilitySet, CapabilitySource, Emit, Failure, Message, Outcome, RequestInput, Response,
-    StepOutput, ToolDef, ToolResultMessage, request_fields,
+    StepId, StepOutput, ToolDef, ToolResultMessage, request_fields,
 };
 use crate::config::CacheTtl;
 use crate::protocol::{Dialect, Effort, InlineProvider, Secret, Stop, Usage};
 use crate::store::{AssistantRecord, Native, NeutralPart, StoredPart};
 
 const WAIT: Duration = Duration::from_secs(10);
+/// The step every scripted response belongs to.
+pub(crate) const STEP: StepId = StepId { turn: 3, step: 2 };
+/// The provider name of every binding and stored assistant message.
+pub(crate) const NAME: &str = "p";
 
 /// A dialect's request function.
 pub(crate) type Request = fn(&RequestInput<'_>) -> HttpRequest;
@@ -98,7 +102,7 @@ pub(crate) fn assistant(
         id: 3,
         turn: 1,
         step: 1,
-        provider: "p".into(),
+        provider: NAME.into(),
         dialect,
         base_url: base_url.into(),
         model: model.into(),
@@ -109,6 +113,7 @@ pub(crate) fn assistant(
         },
         stop: Stop::ToolUse,
         usage: Usage::default(),
+        cred: None,
     })
 }
 
@@ -122,6 +127,45 @@ pub(crate) fn anthropic_item(parts: Vec<NeutralPart>) -> Message {
         json!([]),
         parts,
     )
+}
+
+/// A stored call id of 41 bytes.
+pub(crate) const LONG_ID: &str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+/// [`LONG_ID`] on the wire: `call_` and the first 32 hex digits of its
+/// SHA-256.
+pub(crate) const LONG_WIRE: &str = "call_3164596df4fdd018b2c567ec8c03e79b";
+/// `a.b` on the wire.
+pub(crate) const DOTTED_WIRE: &str = "call_2e7336dc8eba87ef472df568c35482ab";
+/// The id of the call in the native item of [`foreign_ids`].
+pub(crate) const NATIVE_ID: &str = "n.1";
+
+/// Calls `LONG_ID` and `a.b` from Anthropic's `claude-opus-5-5` with their
+/// results `A` and `B`, then an item stored from `model` on `dialect` at
+/// `base_url` with `native` as its output and one call, [`NATIVE_ID`],
+/// with its result `C`.
+pub(crate) fn foreign_ids(
+    dialect: Dialect,
+    base_url: &str,
+    model: &str,
+    native: Value,
+) -> Vec<Message> {
+    vec![
+        user("hi"),
+        anthropic_item(vec![
+            call_part(LONG_ID, "read", "{}"),
+            call_part("a.b", "read", "{}"),
+        ]),
+        result(LONG_ID, true, vec![text("A")]),
+        result("a.b", true, vec![text("B")]),
+        assistant(
+            dialect,
+            base_url,
+            model,
+            native,
+            vec![call_part(NATIVE_ID, "read", "{}")],
+        ),
+        result(NATIVE_ID, true, vec![text("C")]),
+    ]
 }
 
 pub(crate) fn sent_json(sent: &HttpRequest) -> Value {
@@ -143,6 +187,8 @@ pub(crate) fn build(
         request_fields(provider.dialect, model, &caps, effort, true).expect("the binding runs");
     request(&RequestInput {
         provider,
+        name: NAME,
+        cred: None,
         model,
         session: "s1",
         system,
@@ -197,7 +243,7 @@ pub(crate) fn run(
     let (tx, rx) = mpsc::channel();
     let _attempt = http::start(request, 256 << 10, move |event| tx.send(event).is_ok())
         .expect("the attempt starts");
-    let mut response = Response::new(dialect);
+    let mut response = Response::new(dialect, STEP);
     let mut emits = Vec::new();
     loop {
         let event: AttemptEvent = rx.recv_timeout(WAIT).expect("the attempt goes on");
