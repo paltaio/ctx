@@ -1,0 +1,1313 @@
+use std::assert_matches;
+use std::ffi::OsStr;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use super::lock::SessionLock;
+use super::*;
+use crate::protocol::{
+    CompactionTrigger, Dialect, InlineProvider, ItemRange, Origin, Reason, SessionState, Stop,
+    Usage,
+};
+
+const CONTEXT: &str = "<environment>\n</environment>";
+
+fn supervisor(mode: SupervisorMode) -> (TempDir, SupervisorLock) {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let lock = SupervisorLock::acquire(StateDir::new(tmp.path().join("state")), mode)
+        .expect("fresh state directory locks");
+    (tmp, lock)
+}
+
+fn serve() -> (TempDir, SupervisorLock) {
+    supervisor(SupervisorMode::Serve)
+}
+
+fn new_session(input: Option<&str>) -> NewSession {
+    NewSession {
+        parent: None,
+        root: None,
+        depth: 0,
+        cwd: PathBuf::from("/root/src/app"),
+        provider: NewProvider::Profile("anthropic".into()),
+        model: "claude-sonnet-5-5".into(),
+        effort: None,
+        system: StoredSystem {
+            mode: StoredSystemMode::Default,
+            text: None,
+        },
+        compaction: true,
+        subagents: true,
+        tools: Vec::new(),
+        title: None,
+        context: CONTEXT.into(),
+        input: input.map(|text| vec![InputPart::Text(text.into())]),
+    }
+}
+
+fn create_with(sup: &SupervisorLock, new: NewSession) -> String {
+    sup.create_session(new)
+        .expect("session is created")
+        .summary
+        .session()
+        .to_owned()
+}
+
+fn create(sup: &SupervisorLock, input: Option<&str>) -> String {
+    create_with(sup, new_session(input))
+}
+
+fn child_of(sup: &SupervisorLock, parent: &str, input: Option<&str>) -> String {
+    let mut new = new_session(input);
+    new.parent = Some(parent.into());
+    new.root = Some(parent.into());
+    new.depth = 1;
+    create_with(sup, new)
+}
+
+fn dir(sup: &SupervisorLock, sid: &str) -> PathBuf {
+    sup.state().session(sid).expect("valid id")
+}
+
+fn transcript(sup: &SupervisorLock, sid: &str) -> PathBuf {
+    dir(sup, sid).join(TRANSCRIPT)
+}
+
+fn lines(path: &Path) -> Vec<Value> {
+    fs::read_to_string(path)
+        .expect("transcript reads")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("every line is JSON"))
+        .collect()
+}
+
+fn append_raw(path: &Path, text: &str) {
+    OpenOptions::new()
+        .append(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .expect("raw append");
+}
+
+fn client(text: &str) -> ClientInput {
+    ClientInput {
+        parts: vec![InputPart::Text(text.into())],
+        provider: None,
+        model: None,
+        effort: None,
+    }
+}
+
+fn queued_text(origin: Origin, text: &str) -> QueuedInput {
+    QueuedInput {
+        origin,
+        parts: vec![InputPart::Text(text.into())],
+        provider: None,
+        model: None,
+        effort: None,
+        wake: None,
+    }
+}
+
+fn inline(base_url: &str, key: &str) -> NewProvider {
+    NewProvider::Inline(Box::new(
+        serde_json::from_value::<InlineProvider>(json!({
+            "dialect": "chat", "base_url": base_url, "api_key": key,
+        }))
+        .expect("inline provider"),
+    ))
+}
+
+fn user(turn: u64, text: &str, q: Vec<u64>) -> Item {
+    Item::User(UserRecord {
+        at: String::new(),
+        id: 0,
+        turn,
+        origin: Origin::Client,
+        content: vec![StoredPart::Text { text: text.into() }],
+        q,
+        child: None,
+        child_turn: None,
+    })
+}
+
+fn assistant(turn: u64, calls: &[&str]) -> Item {
+    Item::Assistant(AssistantRecord {
+        at: String::new(),
+        id: 0,
+        turn,
+        step: 1,
+        provider: "anthropic".into(),
+        dialect: Dialect::Anthropic,
+        base_url: "https://api.anthropic.com".into(),
+        model: "claude-sonnet-5-5".into(),
+        parts: calls
+            .iter()
+            .map(|&call_id| NeutralPart::ToolCall {
+                call_id: call_id.into(),
+                name: "shell".into(),
+                args: "{\"command\":\"make\"}".into(),
+                extras: None,
+            })
+            .collect(),
+        native: Native {
+            dialect: Dialect::Anthropic,
+            json: json!([]),
+        },
+        stop: Stop::ToolUse,
+        usage: Usage::default(),
+    })
+}
+
+fn tool_result(turn: u64, call_id: &str) -> Item {
+    Item::ToolResult(ToolResultRecord {
+        at: String::new(),
+        id: 0,
+        turn,
+        call_id: call_id.into(),
+        name: "shell".into(),
+        ok: true,
+        content: vec![StoredPart::Text { text: "ok".into() }],
+        spill: None,
+    })
+}
+
+fn state(state: SessionState, turn: u64) -> StateRecord {
+    StateRecord {
+        at: String::new(),
+        state,
+        turn,
+        reason: None,
+        status: None,
+        usage: None,
+        totals: Totals {
+            turns: u32::try_from(turn).expect("small turn"),
+            usage: Usage::default(),
+        },
+    }
+}
+
+fn compaction(turn: u64, from: u64, to: u64) -> NewCompaction {
+    NewCompaction {
+        turn,
+        replaces: ItemRange { from, to },
+        summary: "1. Task: fix the build.".into(),
+        trigger: CompactionTrigger::Manual,
+        tokens_before: 900,
+        tokens_after: 100,
+        provider: "anthropic".into(),
+        model: "claude-sonnet-5-5".into(),
+    }
+}
+
+fn pending_qs(worker: &WorkerSession) -> Vec<u64> {
+    worker.pending_inputs().map(|q| q.q).collect()
+}
+
+fn history_ids(sup: &SupervisorLock, sid: &str, after: u64) -> (Vec<u64>, HistoryInfo) {
+    read_history(sup.state(), sid, after, Vec::new(), |ids, item| {
+        ids.push(item.id());
+        true
+    })
+    .expect("history reads")
+}
+
+#[test]
+fn create_writes_header_context_and_queued_input() {
+    let (_tmp, sup) = serve();
+    let created = sup
+        .create_session(new_session(Some("Fix the failing build")))
+        .expect("session is created");
+    let sid = created.summary.session().to_owned();
+    assert!(is_session_id(&sid), "{sid}");
+    assert_eq!(created.queued, Some(QueuedAt { q: 1, position: 1 }));
+    let lines = lines(&transcript(&sup, &sid));
+    assert_eq!(lines.len(), 3);
+    let header = &lines[0];
+    assert_eq!(header["k"], "header");
+    assert_eq!(header["root"], sid.as_str());
+    assert_eq!(header["provider"], json!({"profile": "anthropic"}));
+    for field in ["parent", "effort", "title"] {
+        assert_eq!(header[field], Value::Null, "{field}");
+        assert!(
+            header.as_object().expect("object").contains_key(field),
+            "{field}"
+        );
+    }
+    assert_eq!(header["preview"], "Fix the failing build");
+    assert_eq!(header["segment"], 1);
+    assert_eq!(header["q"], 0);
+    assert_eq!(header["delivered"], json!({}));
+    assert_eq!(header["system"], json!({"mode": "default"}));
+    assert_eq!(header["created"], header["at"]);
+    assert_eq!(lines[1]["k"], "user");
+    assert_eq!(lines[1]["id"], 1);
+    assert_eq!(lines[1]["origin"], "context");
+    assert_eq!(
+        lines[1]["content"],
+        json!([{"type": "text", "text": CONTEXT}])
+    );
+    assert_eq!(lines[2]["k"], "queued");
+    assert_eq!(lines[2]["q"], 1);
+    assert_eq!(lines[2]["origin"], "client");
+    let mode = fs::metadata(dir(&sup, &sid))
+        .expect("session dir")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
+#[test]
+fn failed_create_removes_the_session_directory() {
+    let (_tmp, sup) = serve();
+    let mut new = new_session(None);
+    new.cwd = PathBuf::from(OsStr::from_bytes(b"/root/\xff"));
+    assert_matches!(sup.create_session(new), Err(StoreError::Encode(_)));
+    let left: Vec<_> = fs::read_dir(sup.state().sessions())
+        .expect("sessions dir")
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn truncated_last_line_is_cut_before_the_next_write() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let path = transcript(&sup, &sid);
+    append_raw(
+        &path,
+        r#"{"k":"state","at":"2026-10-20T14:00:00.000Z","sta"#,
+    );
+    let (worker, loaded) = WorkerSession::open(sup.state(), &sid).expect("worker opens");
+    drop(worker);
+    assert!(loaded.skipped.is_empty());
+    let text = fs::read_to_string(&path).expect("transcript");
+    assert!(text.ends_with("}\n"), "{text}");
+    assert_eq!(lines(&path).len(), 2);
+
+    append_raw(&path, "{\"k\":\"sta\n");
+    let mut session = sup.open_session(&sid).expect("supervisor opens");
+    session
+        .update(Some("Build fix".into()), None)
+        .expect("meta");
+    drop(session);
+    let lines = lines(&path);
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[2]["k"], "meta");
+    assert_eq!(lines[2]["title"], "Build fix");
+}
+
+#[test]
+fn missing_active_segment_is_promoted_from_the_temp_file() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, Some("hello"));
+    let d = dir(&sup, &sid);
+    fs::rename(d.join(TRANSCRIPT), d.join(TRANSCRIPT_TMP)).expect("rename");
+    let (worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker opens");
+    assert!(d.join(TRANSCRIPT).exists());
+    assert!(!d.join(TRANSCRIPT_TMP).exists());
+    assert_eq!(pending_qs(&worker), [1]);
+    drop(worker);
+
+    fs::write(d.join(TRANSCRIPT_TMP), "{\"k\":\"header\"").expect("stale temp file");
+    drop(sup.open_session(&sid).expect("supervisor opens"));
+    assert!(!d.join(TRANSCRIPT_TMP).exists());
+    assert_eq!(lines(&d.join(TRANSCRIPT)).len(), 3);
+}
+
+#[test]
+fn leftover_credentials_temp_file_is_removed() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let d = dir(&sup, &sid);
+    fs::write(d.join(CREDENTIALS_TMP), "{").expect("leftover temp file");
+    let mut session = sup.open_session(&sid).expect("supervisor opens");
+    assert!(!d.join(CREDENTIALS_TMP).exists());
+    let mut input = client("use this provider");
+    input.provider = Some(inline("https://api.deepseek.com", "sk-one"));
+    session.queue_input(input).expect("queued with credentials");
+    assert!(d.join(CREDENTIALS).exists());
+    assert!(!d.join(CREDENTIALS_TMP).exists());
+}
+
+#[test]
+fn credentials_are_private_and_replaced_atomically() {
+    let (_tmp, sup) = serve();
+    let mut new = new_session(Some("hi"));
+    new.provider = inline("https://api.deepseek.com", "sk-create");
+    let sid = create_with(&sup, new);
+    let d = dir(&sup, &sid);
+    let path = d.join(CREDENTIALS);
+    let mode = |p: &Path| fs::metadata(p).expect("file").permissions().mode() & 0o777;
+    let read =
+        |p: &Path| -> Value { serde_json::from_slice(&fs::read(p).expect("read")).expect("json") };
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(read(&path)["1"]["api_key"], "sk-create");
+    let text = fs::read_to_string(transcript(&sup, &sid)).expect("transcript");
+    assert!(!text.contains("sk-create"));
+    assert_eq!(
+        lines(&transcript(&sup, &sid))[0]["provider"],
+        json!({"inline": {"dialect": "chat", "base_url": "https://api.deepseek.com", "cred": "1"}})
+    );
+
+    let mut session = sup.open_session(&sid).expect("supervisor opens");
+    let mut input = client("switch");
+    input.provider = Some(inline("https://openrouter.ai/api/v1", "sk-queued"));
+    session.queue_input(input).expect("queued");
+    drop(session);
+    assert_eq!(read(&path)["1"]["api_key"], "sk-create");
+    assert_eq!(read(&path)["2"]["api_key"], "sk-queued");
+    assert_eq!(mode(&path), 0o600);
+
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    worker
+        .append_item(user(1, "hi switch", vec![1, 2]))
+        .expect("user");
+    worker
+        .append_config(ConfigRecord {
+            at: String::new(),
+            provider: ProviderRef::Profile("anthropic".into()),
+            model: "claude-sonnet-5-5".into(),
+            effort: None,
+        })
+        .expect("config");
+    let fresh = serde_json::from_value::<InlineProvider>(json!({
+        "dialect": "anthropic", "base_url": "https://api.anthropic.com", "api_key": "sk-new"
+    }))
+    .expect("provider");
+    assert_eq!(
+        worker.add_credential(&fresh).expect("written"),
+        CredId::new(3)
+    );
+    let creds = worker.credentials().expect("read").expect("file exists");
+    assert_eq!(creds.keys().copied().collect::<Vec<_>>(), [CredId::new(3)]);
+    assert_eq!(mode(&path), 0o600);
+}
+
+#[test]
+fn pending_queued_inputs_drain_into_the_next_turn() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, Some("first"));
+    let at = sup
+        .open_session(&sid)
+        .expect("supervisor opens")
+        .queue_input(client("second"))
+        .expect("queued");
+    assert_eq!(at, QueuedAt { q: 2, position: 2 });
+
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    let texts: Vec<_> = worker.pending_inputs().map(|q| q.content.clone()).collect();
+    let text = |t: &str| vec![StoredPart::Text { text: t.to_owned() }];
+    assert_eq!(texts, [text("first"), text("second")]);
+    worker
+        .append_state(state(SessionState::Running, 1))
+        .expect("running");
+    let item = worker
+        .append_item(user(1, "first\nsecond", vec![1, 2]))
+        .expect("user");
+    assert_eq!(item.id(), 2);
+    assert!(worker.summary().pending().is_empty());
+    assert_eq!(worker.pending_inputs().count(), 0);
+    drop(worker);
+
+    let (worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker reopens");
+    assert_eq!(worker.pending_inputs().count(), 0);
+    assert_eq!(worker.summary().state(), SessionState::Running);
+}
+
+#[test]
+fn killed_record_cancels_earlier_queued_inputs() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, Some("first"));
+    let mut session = sup.open_session(&sid).expect("supervisor opens");
+    session.queue_input(client("second")).expect("queued");
+    assert!(
+        session
+            .record_state(SupervisorState::Killed)
+            .expect("killed")
+    );
+    assert!(session.summary().pending().is_empty());
+    assert!(
+        !session
+            .record_state(SupervisorState::Killed)
+            .expect("no-op")
+    );
+    assert_matches!(
+        session.queue_input(client("third")),
+        Err(StoreError::Ended { .. })
+    );
+    assert_matches!(
+        session.update(None, Some(false)),
+        Err(StoreError::Ended { .. })
+    );
+    drop(session);
+
+    let (worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    assert_eq!(worker.pending_inputs().count(), 0);
+    assert_eq!(worker.summary().state(), SessionState::Killed);
+    drop(worker);
+    let scan = sup.scan().expect("scan");
+    assert!(scan.entries[0].summary.pending().is_empty());
+    assert_eq!(lines(&transcript(&sup, &sid)).len(), 5);
+}
+
+#[test]
+fn supervisor_turn_ends_keep_turn_and_totals() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, Some("go"));
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    worker
+        .append_state(state(SessionState::Running, 4))
+        .expect("running");
+    drop(worker);
+    let mut session = sup.open_session(&sid).expect("supervisor opens");
+    assert!(
+        session
+            .record_state(SupervisorState::CrashLoop)
+            .expect("crash loop")
+    );
+    let summary = session.summary();
+    assert_eq!(summary.state(), SessionState::Failed);
+    assert_eq!(summary.reason(), Some(Reason::CrashLoop));
+    assert_eq!(summary.turn(), 4);
+    assert_eq!(summary.totals().turns, 4);
+    drop(session);
+    let last = lines(&transcript(&sup, &sid)).pop().expect("a line");
+    assert_eq!(last["status"], "failed");
+    assert_eq!(last["reason"], "crash_loop");
+}
+
+#[test]
+fn failed_append_stops_the_worker_handle() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let path = transcript(&sup, &sid);
+    let before = fs::read(&path).expect("transcript");
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    worker.redirect_appends(Path::new("/dev/full"));
+    let err = worker
+        .append_state(state(SessionState::Running, 1))
+        .expect_err("a full device refuses the append");
+    let StoreError::Io { source, .. } = &err else {
+        unreachable!("a write failure is an I/O error: {err}");
+    };
+    assert_eq!(source.raw_os_error(), Some(28), "{source}");
+    assert_matches!(
+        worker.append_meta(Meta::default()),
+        Err(StoreError::Stopped)
+    );
+    assert_matches!(
+        worker.queue_input(queued_text(Origin::Client, "x")),
+        Err(StoreError::Stopped)
+    );
+    assert_matches!(
+        worker.rewrite(compaction(1, 2, 2), Vec::new()),
+        Err(StoreError::Stopped)
+    );
+    assert_eq!(worker.summary().state(), SessionState::Created);
+    drop(worker);
+    assert_eq!(fs::read(&path).expect("transcript"), before);
+}
+
+#[test]
+fn interrupted_tool_calls_get_failed_results() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    worker
+        .append_item(user(1, "build it", Vec::new()))
+        .expect("user");
+    worker
+        .append_item(assistant(1, &["call_a", "call_b"]))
+        .expect("assistant");
+    worker
+        .append_item(tool_result(1, "call_a"))
+        .expect("result");
+    drop(worker);
+
+    let (worker, loaded) = WorkerSession::open(sup.state(), &sid).expect("worker reopens");
+    let Some(Record::ToolResult(result)) = loaded.records.last() else {
+        unreachable!("the repair appends a tool result");
+    };
+    assert_eq!(result.id, 5);
+    assert_eq!(result.call_id, "call_b");
+    assert_eq!(result.turn, 1);
+    assert!(!result.ok);
+    assert_eq!(
+        result.content,
+        [StoredPart::Text {
+            text: INTERRUPTED_CALL.into()
+        }]
+    );
+    drop(worker);
+    let (_, loaded) = WorkerSession::open(sup.state(), &sid).expect("third open");
+    assert_eq!(loaded.records.len(), 5);
+}
+
+#[test]
+fn item_ids_and_q_survive_reload_and_rewrite() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, Some("first"));
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    let second = queued_text(Origin::Client, "second");
+    assert_eq!(worker.queue_input(second.clone()).expect("q2").q, 2);
+    let consumed = worker
+        .append_item(user(1, "first second", vec![1, 2]))
+        .expect("user");
+    assert_eq!(consumed.id(), 2);
+    drop(worker);
+
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("reload");
+    assert_eq!(worker.summary().next_item_id(), 3);
+    assert_eq!(worker.summary().max_q(), 2);
+    let id = worker
+        .rewrite(compaction(1, 2, 2), Vec::new())
+        .expect("rewrite");
+    assert_eq!(id, 3);
+    assert_eq!(worker.summary().header().q, 2);
+    assert_eq!(worker.queue_input(second.clone()).expect("q3").q, 3);
+    let third = worker.append_item(user(2, "third", vec![3])).expect("user");
+    assert_eq!(third.id(), 4);
+    drop(worker);
+
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("reload after rewrite");
+    assert_eq!(worker.summary().next_item_id(), 5);
+    assert_eq!(worker.queue_input(second).expect("q4").q, 4);
+}
+
+#[test]
+fn rewrite_writes_a_self_describing_segment() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, Some("go"));
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    worker
+        .append_state(state(SessionState::Running, 1))
+        .expect("running");
+    worker.append_item(user(1, "go", vec![1])).expect("user 2");
+    worker
+        .append_item(assistant(1, &["call_a"]))
+        .expect("assistant 3");
+    let result = worker
+        .append_item(tool_result(1, "call_a"))
+        .expect("result 4");
+    assert_eq!(worker.append_clear(4, vec![4]).expect("clear"), 5);
+    worker
+        .append_meta(Meta {
+            at: String::new(),
+            title: Some("Build fix".into()),
+            compaction: Some(false),
+        })
+        .expect("meta");
+    worker
+        .queue_input(queued_text(Origin::Client, "later"))
+        .expect("pending input");
+    let tail = vec![
+        TailRecord::Item(result),
+        TailRecord::Clear(Clear {
+            at: "2026-10-20T14:00:00.000Z".into(),
+            rewrite: 5,
+            first: 4,
+            items: vec![4],
+        }),
+    ];
+    let id = worker.rewrite(compaction(1, 2, 3), tail).expect("rewrite");
+    assert_eq!(id, 5);
+    drop(worker);
+
+    let d = dir(&sup, &sid);
+    assert!(d.join("transcript.1.jsonl").exists());
+    let active = lines(&d.join(TRANSCRIPT));
+    let kinds: Vec<_> = active.iter().map(|l| l["k"].as_str().expect("k")).collect();
+    assert_eq!(
+        kinds,
+        [
+            "header",
+            "user",
+            "compaction",
+            "tool_result",
+            "clear",
+            "state",
+            "queued"
+        ]
+    );
+    assert_eq!(active[0]["segment"], 2);
+    assert_eq!(active[0]["title"], "Build fix");
+    assert_eq!(active[0]["compaction"], false);
+    assert_eq!(active[2]["id"], 5);
+    let scan = sup.scan().expect("scan");
+    let summary = &scan.entries[0].summary;
+    assert_eq!(summary.state(), SessionState::Running);
+    assert_eq!(summary.turn(), 1);
+    assert_eq!(summary.last_item(), 5);
+    assert_eq!(summary.title(), Some("Build fix"));
+    assert_eq!(
+        summary.pending().iter().map(|p| p.q).collect::<Vec<_>>(),
+        [2]
+    );
+}
+
+#[test]
+fn rewrite_carries_delivered_and_preview() {
+    let (_tmp, sup) = serve();
+    let long = "x".repeat(200);
+    let mut new = new_session(None);
+    new.input = Some(vec![
+        InputPart::Image {
+            media_type: "image/png".into(),
+            file: Attachment {
+                n: 1,
+                name: "image.png".into(),
+                data: vec![0x89, b'P', b'N', b'G'],
+            },
+        },
+        InputPart::Text(long),
+    ]);
+    let sid = create_with(&sup, new);
+    let d = dir(&sup, &sid);
+    assert_eq!(
+        fs::read(d.join("files/q1-1-image.png")).expect("attachment"),
+        [0x89, b'P', b'N', b'G']
+    );
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    let preview = worker.summary().preview().expect("preview").to_owned();
+    assert_eq!(preview.chars().count(), 120);
+    let first = worker
+        .pending_inputs()
+        .next()
+        .expect("queued input")
+        .content
+        .clone();
+    assert_eq!(
+        first[0],
+        StoredPart::Image {
+            media_type: "image/png".into(),
+            file: "files/q1-1-image.png".into()
+        }
+    );
+    let mut input = queued_text(Origin::Wake, "[subagent s1 finished: completed]");
+    input.wake = Some(("s019a0000000000000001".into(), 3));
+    worker.queue_input(input).expect("wake-up");
+    worker
+        .append_input(
+            1,
+            Origin::Wake,
+            vec![InputPart::Text("[subagent s2 finished: completed]".into())],
+            Some(("s019a0000000000000002".into(), 1)),
+        )
+        .expect("wake-up item");
+    worker
+        .append_item(Item::User(UserRecord {
+            at: String::new(),
+            id: 0,
+            turn: 1,
+            origin: Origin::Client,
+            content: first,
+            q: vec![1, 2],
+            child: None,
+            child_turn: None,
+        }))
+        .expect("consumes both");
+    worker
+        .rewrite(compaction(1, 2, 3), Vec::new())
+        .expect("rewrite");
+    drop(worker);
+
+    let header = &lines(&d.join(TRANSCRIPT))[0];
+    assert_eq!(header["preview"], preview.as_str());
+    assert_eq!(
+        header["delivered"],
+        json!({"s019a0000000000000001": 3, "s019a0000000000000002": 1})
+    );
+    let (worker, _) = WorkerSession::open(sup.state(), &sid).expect("reload");
+    let summary = worker.summary();
+    assert_eq!(summary.preview(), Some(preview.as_str()));
+    assert!(summary.is_delivered("s019a0000000000000001", 3));
+    assert!(summary.is_delivered("s019a0000000000000001", 2));
+    assert!(!summary.is_delivered("s019a0000000000000001", 4));
+    assert!(summary.is_delivered("s019a0000000000000002", 1));
+}
+
+#[test]
+fn rewrite_is_refused_on_a_killed_session() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    worker
+        .append_state(state(SessionState::Killed, 0))
+        .expect("killed");
+    assert_matches!(
+        worker.rewrite(compaction(0, 1, 1), Vec::new()),
+        Err(StoreError::Ended { .. })
+    );
+}
+
+#[test]
+fn archives_are_named_by_segment_after_an_archive_was_evicted() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let d = dir(&sup, &sid);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    worker.append_item(user(1, "a", Vec::new())).expect("item");
+    worker
+        .rewrite(compaction(1, 2, 2), Vec::new())
+        .expect("rotation 1");
+    worker
+        .rewrite(compaction(1, 3, 3), Vec::new())
+        .expect("rotation 2");
+    let second = fs::read(d.join("transcript.2.jsonl")).expect("archive 2");
+    fs::remove_file(d.join("transcript.1.jsonl")).expect("evicted");
+    worker
+        .rewrite(compaction(1, 4, 4), Vec::new())
+        .expect("rotation 3");
+    assert_eq!(
+        fs::read(d.join("transcript.2.jsonl")).expect("archive 2"),
+        second
+    );
+    assert_eq!(lines(&d.join("transcript.3.jsonl"))[0]["segment"], 3);
+    assert_eq!(lines(&d.join(TRANSCRIPT))[0]["segment"], 4);
+    assert!(!d.join("transcript.1.jsonl").exists());
+}
+
+#[test]
+fn history_reads_every_segment_once_by_ascending_id() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    for text in ["a", "b", "c"] {
+        worker.append_item(user(1, text, Vec::new())).expect("item");
+    }
+    let tail = worker
+        .append_item(user(1, "d", Vec::new()))
+        .expect("item 5");
+    let rewrite = worker
+        .rewrite(compaction(1, 2, 4), vec![TailRecord::Item(tail)])
+        .expect("rewrite");
+    assert_eq!(rewrite, 6);
+    worker
+        .append_item(user(2, "e", Vec::new()))
+        .expect("item 7");
+    drop(worker);
+
+    let (ids, info) = history_ids(&sup, &sid, 0);
+    assert_eq!(ids, [1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!((info.first_item, info.last_item, info.more), (1, 7, false));
+    assert_eq!(history_ids(&sup, &sid, 4).0, [5, 6, 7]);
+
+    let (taken, info) = read_history(sup.state(), &sid, 0, Vec::new(), |ids, item| {
+        if ids.len() == 3 {
+            return false;
+        }
+        ids.push(item.id());
+        true
+    })
+    .expect("history");
+    assert_eq!(taken, [1, 2, 3]);
+    assert!(info.more);
+
+    fs::remove_file(dir(&sup, &sid).join("transcript.1.jsonl")).expect("evicted");
+    let (ids, info) = history_ids(&sup, &sid, 0);
+    assert_eq!(ids, [1, 5, 6, 7]);
+    assert_eq!(info.first_item, 5);
+}
+
+#[test]
+fn unknown_kinds_and_bad_middle_lines_are_skipped() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let path = transcript(&sup, &sid);
+    append_raw(
+        &path,
+        "{\"k\":\"note\",\"at\":\"2026-10-20T14:00:00.000Z\"}\nnot json\n\
+         {\"k\":\"meta\",\"title\":\"no at\"}\n\
+         {\"k\":\"meta\",\"at\":\"2099-01-01T00:00:00.000Z\",\"title\":\"kept\"}\n",
+    );
+    let scan = sup.scan().expect("scan");
+    let skipped: Vec<_> = scan.skipped.iter().map(|s| s.line).collect();
+    assert_eq!(skipped, [3, 4, 5]);
+    assert_eq!(scan.skipped[0].session, sid);
+    assert_eq!(scan.skipped[0].file, path);
+    let summary = &scan.entries[0].summary;
+    assert_eq!(summary.title(), Some("kept"));
+    assert_eq!(summary.updated(), "2099-01-01T00:00:00.000Z");
+
+    let (_, loaded) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    let lines: Vec<_> = loaded.skipped.iter().map(|s| s.line).collect();
+    assert_eq!(lines, [3, 4, 5]);
+    assert_eq!(history_ids(&sup, &sid, 0).1.skipped.len(), 3);
+}
+
+fn header_line(sup: &SupervisorLock, sid: &str) -> String {
+    fs::read_to_string(transcript(sup, sid))
+        .expect("transcript")
+        .lines()
+        .next()
+        .expect("header")
+        .to_owned()
+}
+
+#[test]
+fn scan_removes_an_incomplete_session_directory() {
+    let (_tmp, sup) = serve();
+    let kept = create(&sup, None);
+    let header_only = "s019a00000000aaaaaaaa";
+    let empty = "s019a00000000bbbbbbbb";
+    let locked = "s019a00000000cccccccc";
+    let first_line = header_line(&sup, &kept);
+    for sid in [header_only, empty, locked] {
+        fs::create_dir(sup.state().sessions().join(sid)).expect("dir");
+    }
+    fs::write(
+        dir(&sup, header_only).join(TRANSCRIPT),
+        format!("{first_line}\n"),
+    )
+    .expect("header");
+    fs::create_dir(dir(&sup, empty).join("files")).expect("files dir");
+    let _held = SessionLock::try_acquire(sup.state(), locked).expect("lock");
+
+    let scan = sup.scan().expect("scan");
+    let mut removed = scan.removed.clone();
+    removed.sort();
+    assert_eq!(removed, [header_only, empty]);
+    assert_eq!(scan.locked, [locked]);
+    assert!(!dir(&sup, header_only).exists());
+    assert!(!dir(&sup, empty).exists());
+    assert!(dir(&sup, locked).exists());
+    let indexed: Vec<_> = scan.entries.iter().map(IndexEntry::session).collect();
+    assert_eq!(indexed, [kept.as_str()]);
+    assert_eq!(
+        scan.entries[0].size,
+        sup.state().session_size(&kept).expect("size")
+    );
+}
+
+#[test]
+fn stdio_scan_leaves_an_incomplete_session_directory_untouched() {
+    let (_tmp, sup) = supervisor(SupervisorMode::Stdio);
+    let kept = create(&sup, None);
+    let header_only = "s019a00000000aaaaaaaa";
+    fs::create_dir(sup.state().sessions().join(header_only)).expect("dir");
+    let path = dir(&sup, header_only).join(TRANSCRIPT);
+    fs::write(&path, format!("{}\n", header_line(&sup, &kept))).expect("header");
+    let before = fs::read(&path).expect("transcript");
+
+    let scan = sup.scan().expect("scan");
+    let indexed: Vec<_> = scan.entries.iter().map(IndexEntry::session).collect();
+    assert_eq!(indexed, [kept.as_str()]);
+    assert!(scan.removed.is_empty() && scan.locked.is_empty());
+    assert_eq!(fs::read(&path).expect("transcript"), before);
+    assert!(!dir(&sup, header_only).join(LOCK).exists());
+}
+
+#[test]
+fn scan_indexes_a_session_whose_only_transcript_is_the_temp_file() {
+    let (_tmp, sup) = supervisor(SupervisorMode::Stdio);
+    let sid = create(&sup, Some("hi"));
+    let d = dir(&sup, &sid);
+    fs::rename(d.join(TRANSCRIPT), d.join(TRANSCRIPT_TMP)).expect("rotation crash");
+    let scan = sup.scan().expect("scan");
+    assert_eq!(scan.entries.len(), 1);
+    let summary = &scan.entries[0].summary;
+    assert_eq!(summary.session(), sid);
+    assert_eq!(summary.pending()[0].q, 1);
+    assert!(!d.join(TRANSCRIPT).exists());
+}
+
+#[test]
+fn skipped_item_line_keeps_its_id_from_being_reused() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let path = transcript(&sup, &sid);
+    append_raw(
+        &path,
+        "{\"k\":\"assistant\",\"at\":\"2026-10-20T14:00:00.000Z\",\"id\":2}\n\
+         {\"k\":\"user\",\"at\":\"2026-10-20T14:00:01.000Z\",\"id\":3}\n",
+    );
+    assert_eq!(sup.scan().expect("scan").entries[0].summary.last_item(), 3);
+    let (mut worker, loaded) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    assert_eq!(loaded.skipped.len(), 2);
+    let item = worker
+        .append_item(user(1, "next", Vec::new()))
+        .expect("user");
+    assert_eq!(item.id(), 4);
+}
+
+fn evict_all(sup: &SupervisorLock, workers: &[&str]) -> (Eviction, Vec<Vec<String>>) {
+    let entries = sup.scan().expect("scan").entries;
+    let mut announced = Vec::new();
+    let eviction = sup
+        .evict(
+            &entries,
+            0,
+            |sid| Activity {
+                worker: workers.contains(&sid),
+                scheduled: false,
+            },
+            |sids| announced.push(sids.to_vec()),
+        )
+        .expect("eviction");
+    (eviction, announced)
+}
+
+#[test]
+fn eviction_removes_a_whole_root_tree() {
+    let (_tmp, sup) = serve();
+    let root = create(&sup, None);
+    let child = child_of(&sup, &root, None);
+    let mut new = new_session(None);
+    new.parent = Some(child.clone());
+    new.root = Some(root.clone());
+    new.depth = 2;
+    let grandchild = create_with(&sup, new);
+    let (eviction, announced) = evict_all(&sup, &[]);
+    assert_eq!(eviction.trees, [vec![grandchild, child, root]]);
+    assert_eq!(announced, eviction.trees);
+    assert_eq!(eviction.store_bytes, 0);
+    assert!(!eviction.over_cap());
+    assert!(
+        fs::read_dir(sup.state().sessions())
+            .expect("dir")
+            .next()
+            .is_none()
+    );
+}
+
+#[test]
+fn eviction_skips_a_session_whose_lock_is_held() {
+    let (_tmp, sup) = serve();
+    let held = create(&sup, None);
+    let free = create(&sup, None);
+    let (worker, _) = WorkerSession::open(sup.state(), &held).expect("another holder");
+    let (eviction, _) = evict_all(&sup, &[]);
+    assert_eq!(eviction.trees, [vec![free.clone()]]);
+    assert!(eviction.over_cap());
+    assert!(dir(&sup, &held).exists());
+    assert!(!dir(&sup, &free).exists());
+    assert_matches!(
+        sup.delete_session(&held, |_| {}),
+        Err(StoreError::OwnedElsewhere { session }) if session == held
+    );
+    assert_matches!(
+        sup.open_session(&held),
+        Err(StoreError::OwnedElsewhere { .. })
+    );
+    assert!(sup.state().is_locked(&held).expect("probe"));
+    drop(worker);
+    assert!(!sup.state().is_locked(&held).expect("probe"));
+    assert_eq!(
+        sup.delete_session(&held, |_| {}).expect("deleted"),
+        std::slice::from_ref(&held)
+    );
+    assert!(!dir(&sup, &held).exists());
+}
+
+#[test]
+fn delete_removes_descendants_created_after_the_index() {
+    let (_tmp, sup) = serve();
+    let parent = create(&sup, None);
+    let other = create(&sup, None);
+    let _index = sup.scan().expect("scan").entries;
+    let child = child_of(&sup, &parent, None);
+    let mut new = new_session(None);
+    new.parent = Some(child.clone());
+    new.root = Some(parent.clone());
+    new.depth = 2;
+    let grandchild = create_with(&sup, new);
+    let mut announced = Vec::new();
+    let removed = sup
+        .delete_session(&parent, |sids| announced = sids.to_vec())
+        .expect("deleted");
+    assert_eq!(removed, [grandchild, child, parent]);
+    assert_eq!(announced, removed);
+    let left: Vec<_> = fs::read_dir(sup.state().sessions())
+        .expect("sessions dir")
+        .map(|e| e.expect("entry").file_name().into_string().expect("utf-8"))
+        .collect();
+    assert_eq!(left, [other]);
+    assert_matches!(
+        sup.delete_session(&removed[2], |_| {}),
+        Err(StoreError::NotFound { .. })
+    );
+}
+
+#[test]
+fn scan_removes_a_leftover_deleting_directory() {
+    let (_tmp, sup) = serve();
+    let kept = create(&sup, None);
+    let leftover = sup.state().sessions().join("s019a00000000aaaaaaaa.del");
+    fs::create_dir_all(leftover.join(FILES)).expect("leftover dir");
+    fs::write(
+        leftover.join(TRANSCRIPT),
+        format!("{}\n", header_line(&sup, &kept)),
+    )
+    .expect("transcript");
+    let scan = sup.scan().expect("scan");
+    assert!(!leftover.exists());
+    let indexed: Vec<_> = scan.entries.iter().map(IndexEntry::session).collect();
+    assert_eq!(indexed, [kept.as_str()]);
+    assert!(scan.removed.is_empty());
+}
+
+#[test]
+fn eviction_skips_a_tree_queued_into_after_the_index() {
+    let (_tmp, sup) = serve();
+    let root = create(&sup, None);
+    let child = child_of(&sup, &root, None);
+    let entries = sup.scan().expect("scan").entries;
+    assert!(entries.iter().all(|e| e.summary.pending().is_empty()));
+    sup.open_session(&child)
+        .expect("supervisor opens")
+        .queue_input(client("more"))
+        .expect("queued");
+    let eviction = sup
+        .evict(&entries, 0, |_| Activity::default(), |_| {})
+        .expect("eviction");
+    assert!(eviction.trees.is_empty());
+    assert!(dir(&sup, &root).exists() && dir(&sup, &child).exists());
+}
+
+#[test]
+fn eviction_removes_a_child_missing_from_the_index() {
+    let (_tmp, sup) = serve();
+    let root = create(&sup, None);
+    std::thread::sleep(Duration::from_millis(2));
+    let other = create(&sup, None);
+    let entries = sup.scan().expect("scan").entries;
+    let child = child_of(&sup, &root, Some("not in the index"));
+    sup.open_session(&child)
+        .expect("supervisor opens")
+        .record_state(SupervisorState::Killed)
+        .expect("killed");
+    assert!(sup.state().session_size(&child).expect("size") > 0);
+    let remaining = sup.state().session_size(&other).expect("size");
+    let eviction = sup
+        .evict(&entries, remaining, |_| Activity::default(), |_| {})
+        .expect("eviction");
+    assert_eq!(eviction.trees, [vec![child.clone(), root.clone()]]);
+    assert!(!dir(&sup, &child).exists());
+    assert!(dir(&sup, &other).exists());
+    assert_eq!(eviction.store_bytes, remaining);
+    assert!(!eviction.over_cap());
+}
+
+#[test]
+fn eviction_skips_a_tree_with_pending_input_or_a_worker() {
+    let (_tmp, sup) = serve();
+    let waiting = create(&sup, None);
+    child_of(&sup, &waiting, Some("pending"));
+    let running = create(&sup, None);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &running).expect("worker");
+    worker
+        .append_state(state(SessionState::Running, 1))
+        .expect("running");
+    drop(worker);
+    let with_worker = create(&sup, None);
+    let idle = create(&sup, None);
+    let (eviction, _) = evict_all(&sup, &[&with_worker]);
+    assert_eq!(eviction.trees, [vec![idle]]);
+    assert!(eviction.over_cap());
+    for sid in [&waiting, &running, &with_worker] {
+        assert!(dir(&sup, sid).exists(), "{sid}");
+    }
+}
+
+#[test]
+fn eviction_removes_archives_first_and_stops_at_the_cap() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    worker
+        .append_item(user(1, &"y".repeat(4000), Vec::new()))
+        .expect("item");
+    worker
+        .rewrite(compaction(1, 2, 2), Vec::new())
+        .expect("rotation 1");
+    worker
+        .append_item(user(1, &"z".repeat(4000), Vec::new()))
+        .expect("item");
+    worker
+        .rewrite(compaction(1, 4, 4), Vec::new())
+        .expect("rotation 2");
+    drop(worker);
+    let d = dir(&sup, &sid);
+    let first = fs::metadata(d.join("transcript.1.jsonl"))
+        .expect("archive")
+        .len();
+    let entries = sup.scan().expect("scan").entries;
+    let cap = entries[0].size - first;
+    let eviction = sup
+        .evict(&entries, cap, |_| Activity::default(), |_| {})
+        .expect("eviction");
+    assert_eq!(eviction.archives.len(), 1);
+    assert_eq!(eviction.archives[0].segment, 1);
+    assert_eq!(eviction.store_bytes, cap);
+    assert!(eviction.trees.is_empty());
+    assert!(!d.join("transcript.1.jsonl").exists());
+    assert!(d.join("transcript.2.jsonl").exists());
+}
+
+#[test]
+fn second_session_lock_attempt_fails() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let (_worker, _) = WorkerSession::open(sup.state(), &sid).expect("first holder");
+    assert_matches!(
+        WorkerSession::open(sup.state(), &sid),
+        Err(StoreError::OwnedElsewhere { session }) if session == sid
+    );
+    assert_matches!(
+        WorkerSession::open(sup.state(), "../escape"),
+        Err(StoreError::NotFound { .. })
+    );
+}
+
+#[test]
+fn stdio_cannot_share_the_state_directory_with_serve() {
+    let (tmp, serve) = serve();
+    let state = StateDir::new(tmp.path().join("state"));
+    let err = SupervisorLock::acquire(state.clone(), SupervisorMode::Stdio)
+        .expect_err("serve holds the lock");
+    assert_matches!(
+        &err,
+        StoreError::StateDirLocked {
+            wanted: SupervisorMode::Stdio,
+            ..
+        }
+    );
+    let message = err.to_string();
+    assert!(
+        message.contains("supervisor.lock") && message.contains("serve"),
+        "{message}"
+    );
+    drop(serve);
+
+    let one = SupervisorLock::acquire(state.clone(), SupervisorMode::Stdio).expect("shared");
+    let two = SupervisorLock::acquire(state.clone(), SupervisorMode::Stdio).expect("shared");
+    assert_matches!(
+        SupervisorLock::acquire(state.clone(), SupervisorMode::Serve),
+        Err(StoreError::StateDirLocked {
+            wanted: SupervisorMode::Serve,
+            ..
+        })
+    );
+    drop((one, two));
+    SupervisorLock::acquire(state, SupervisorMode::Serve).expect("free again");
+}
+
+#[test]
+fn attachment_names_cannot_leave_the_files_directory() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    for name in ["", ".", "..", "a/b", "nul\0"] {
+        let mut session = sup.open_session(&sid).expect("supervisor opens");
+        let input = ClientInput {
+            parts: vec![InputPart::File {
+                name: name.into(),
+                media_type: "text/plain".into(),
+                file: Attachment {
+                    n: 1,
+                    name: name.into(),
+                    data: b"hi".to_vec(),
+                },
+            }],
+            provider: None,
+            model: None,
+            effort: None,
+        };
+        assert_matches!(
+            session.queue_input(input),
+            Err(StoreError::BadFileName { .. })
+        );
+    }
+    assert!(!dir(&sup, &sid).join(FILES).exists());
+}
+
+#[test]
+fn attachment_file_names_fit_one_path_component() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let mut session = sup.open_session(&sid).expect("supervisor opens");
+    let input = |name: String| ClientInput {
+        parts: vec![InputPart::Image {
+            media_type: "image/png".into(),
+            file: Attachment {
+                n: 1,
+                name,
+                data: b"png".to_vec(),
+            },
+        }],
+        provider: None,
+        model: None,
+        effort: None,
+    };
+    assert_matches!(
+        session.queue_input(input("a".repeat(251))),
+        Err(StoreError::BadFileName { .. })
+    );
+    let at = session
+        .queue_input(input("a".repeat(250)))
+        .expect("a 255-byte file name is written");
+    assert_eq!(at.q, 1);
+    let written = format!("q1-1-{}", "a".repeat(250));
+    assert_eq!(written.len(), 255);
+    assert!(dir(&sup, &sid).join(FILES).join(written).exists());
+}
+
+#[test]
+fn spill_caps_follow_the_store_cap() {
+    let caps = |cap| {
+        let c = SpillCaps::new(cap);
+        (c.per_session, c.per_file)
+    };
+    assert_eq!(caps(8 << 20), (2 << 20, 2 << 20));
+    assert_eq!(caps(32 << 20), (8 << 20, 8 << 20));
+    assert_eq!(caps(128 << 20), (16 << 20, 8 << 20));
+    assert_eq!(caps(3), (0, 0));
+}
+
+#[test]
+fn store_cap_is_configured_or_derived_from_free_space() {
+    let (_tmp, sup) = serve();
+    let configured = store_cap(sup.state(), Some(5)).expect("statfs");
+    assert_eq!(configured.max_store_bytes, 5);
+    let derived = store_cap(sup.state(), None).expect("statvfs");
+    assert!(derived.max_store_bytes <= 32 << 20);
+    if derived.tmpfs {
+        assert!(derived.max_store_bytes <= 8 << 20);
+    }
+    assert_eq!(derived.tmpfs, configured.tmpfs);
+}
+
+#[test]
+fn times_are_rfc3339_utc_with_milliseconds() {
+    let at = |ms: u64| rfc3339(UNIX_EPOCH + Duration::from_millis(ms));
+    assert_eq!(at(0), "1970-01-01T00:00:00.000Z");
+    assert_eq!(at(1_700_000_000_123), "2023-11-14T22:13:20.123Z");
+    assert_eq!(at(1_709_164_800_000), "2024-02-29T00:00:00.000Z");
+    assert_eq!(at(1_798_761_599_999), "2026-12-31T23:59:59.999Z");
+    assert_eq!(now().len(), 24);
+}
+
+#[test]
+fn session_ids_sort_by_creation() {
+    let a = new_session_id().expect("id");
+    std::thread::sleep(Duration::from_millis(2));
+    let b = new_session_id().expect("id");
+    assert!(is_session_id(&a) && is_session_id(&b), "{a} {b}");
+    assert!(a < b);
+    for bad in [
+        "",
+        "s0192f3a1b2c3d4e5f6a",
+        "x0192f3a1b2c3d4e5f6a7",
+        "s0192F3A1B2C3D4E5F6A7",
+        "s/../../etc/passwd00",
+    ] {
+        assert!(!is_session_id(bad), "{bad}");
+    }
+}

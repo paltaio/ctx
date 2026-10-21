@@ -3,4 +3,5 @@
 
 pub mod config;
 pub mod protocol;
+pub mod store;
 pub mod token;

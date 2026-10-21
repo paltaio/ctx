@@ -1,0 +1,119 @@
+//! The index scan at supervisor start: one entry per session, read from
+//! its active segment, removal of directories a delete left behind, and,
+//! under `serve`, removal of session directories a crashed create left
+//! without a header or context item.
+
+use std::fs;
+use std::path::Path;
+
+use super::evict::tree_size;
+use super::lock::{SessionLock, SupervisorLock, SupervisorMode};
+use super::segment;
+use super::summary::Summary;
+use super::{DELETING, SkippedLine, StoreError, is_session_id, remove_dir_if_present};
+
+/// A session as the index keeps it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexEntry {
+    pub summary: Summary,
+    /// Bytes of every regular file in the session directory.
+    pub size: u64,
+}
+
+impl IndexEntry {
+    pub fn session(&self) -> &str {
+        self.summary.session()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Scan {
+    pub entries: Vec<IndexEntry>,
+    /// Lines to log as warnings.
+    pub skipped: Vec<SkippedLine>,
+    /// Incomplete session directories the scan removed; only under
+    /// `serve`.
+    pub removed: Vec<String>,
+    /// Incomplete session directories whose lock another process holds;
+    /// left out of the index. Only under `serve`.
+    pub locked: Vec<String>,
+}
+
+impl Scan {
+    /// The sum of every entry's size.
+    pub fn store_bytes(&self) -> u64 {
+        self.entries.iter().map(|e| e.size).sum()
+    }
+}
+
+impl SupervisorLock {
+    /// Reads every session's active segment and removes every
+    /// `<session id>.del` directory without taking a lock. A directory
+    /// whose active segment is missing or incomplete is left out of the
+    /// index. Under `serve` it is also repaired under its lock when the
+    /// lock is free, and removed when it is still incomplete; under
+    /// `stdio` it is left untouched.
+    pub fn scan(&self) -> Result<Scan, StoreError> {
+        let sessions = self.state().sessions();
+        let io = |source| StoreError::io(&sessions, source);
+        let mut scan = Scan::default();
+        for entry in fs::read_dir(&sessions).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let deleting = name.strip_suffix(DELETING).is_some_and(is_session_id);
+            if !(deleting || is_session_id(name)) || !entry.file_type().map_err(io)?.is_dir() {
+                continue;
+            }
+            let dir = entry.path();
+            if deleting {
+                remove_dir_if_present(&dir)?;
+                continue;
+            }
+            let sid = name;
+            let summary = match segment::scan_active(&dir, sid)? {
+                Some((summary, skipped)) => {
+                    scan.skipped.extend(skipped);
+                    summary
+                }
+                None if self.mode() == SupervisorMode::Serve => {
+                    match self.complete_or_remove(sid, &dir, &mut scan)? {
+                        Some(summary) => summary,
+                        None => continue,
+                    }
+                }
+                None => continue,
+            };
+            let size = tree_size(&dir).map_err(|source| StoreError::io(&dir, source))?;
+            scan.entries.push(IndexEntry { summary, size });
+        }
+        Ok(scan)
+    }
+
+    fn complete_or_remove(
+        &self,
+        sid: &str,
+        dir: &Path,
+        scan: &mut Scan,
+    ) -> Result<Option<Summary>, StoreError> {
+        let _lock = match SessionLock::try_acquire(self.state(), sid) {
+            Ok(lock) => lock,
+            Err(StoreError::OwnedElsewhere { .. }) => {
+                scan.locked.push(sid.to_owned());
+                return Ok(None);
+            }
+            Err(StoreError::NotFound { .. }) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        segment::repair(dir)?;
+        if let Some((summary, skipped)) = segment::scan_active(dir, sid)? {
+            scan.skipped.extend(skipped);
+            return Ok(Some(summary));
+        }
+        remove_dir_if_present(dir)?;
+        scan.removed.push(sid.to_owned());
+        Ok(None)
+    }
+}

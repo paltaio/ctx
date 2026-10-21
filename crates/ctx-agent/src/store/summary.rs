@@ -1,0 +1,352 @@
+//! What a session's active segment says about it, folded record by record:
+//! binding, state, item and `q` counters, preview, delivered wake-ups and
+//! pending inputs. The index rows, the writers and the compaction rewrite
+//! all read it.
+
+use std::collections::BTreeMap;
+
+use super::credentials::CredId;
+use super::record::{
+    ConfigRecord, Header, Meta, ProviderRef, Record, ScanLine, StateRecord, Totals, first_text,
+};
+use crate::protocol::{Effort, Origin, Reason, SessionState};
+
+/// Scalar values of the first client text kept as a session's preview.
+const PREVIEW_CHARS: usize = 120;
+
+/// A `queued` record that no later `user` item consumed and no later
+/// `killed` state record cancelled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingInput {
+    pub q: u64,
+    pub origin: Origin,
+    pub child: Option<String>,
+    pub child_turn: Option<u64>,
+    pub(super) cred: Option<CredId>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Summary {
+    header: Header,
+    provider: ProviderRef,
+    model: String,
+    effort: Option<Effort>,
+    title: Option<String>,
+    compaction: bool,
+    last_state: Option<StateRecord>,
+    last_item: u64,
+    context_item: bool,
+    updated: String,
+    preview: Option<String>,
+    max_q: u64,
+    max_cred: u64,
+    delivered: BTreeMap<String, u64>,
+    pending: Vec<PendingInput>,
+}
+
+impl Summary {
+    pub(super) fn new(header: Header) -> Self {
+        Self {
+            provider: header.provider.clone(),
+            model: header.model.clone(),
+            effort: header.effort,
+            title: header.title.clone(),
+            compaction: header.compaction,
+            last_state: None,
+            last_item: 0,
+            context_item: false,
+            updated: header.at.clone(),
+            preview: header.preview.clone(),
+            max_q: header.q,
+            max_cred: header.provider.cred().map_or(0, CredId::get),
+            delivered: header.delivered.clone(),
+            pending: Vec::new(),
+            header,
+        }
+    }
+
+    pub(super) fn apply(&mut self, record: &Record) {
+        match record {
+            Record::Header(r) => self.at(&r.at),
+            Record::Config(r) => self.fold_config(r),
+            Record::Meta(r) => self.fold_meta(r),
+            Record::State(r) => self.fold_state(r),
+            Record::Queued(r) => {
+                self.at(&r.at);
+                let pending = PendingInput {
+                    q: r.q,
+                    origin: r.origin,
+                    child: r.child.clone(),
+                    child_turn: r.child_turn,
+                    cred: r.provider.as_ref().and_then(ProviderRef::cred),
+                };
+                self.queued(pending, first_text(&r.content));
+            }
+            Record::User(r) => {
+                self.at(&r.at);
+                self.user(
+                    r.id,
+                    r.origin,
+                    &r.q,
+                    r.child.as_deref().zip(r.child_turn),
+                    first_text(&r.content),
+                );
+            }
+            Record::Assistant(r) => self.item(r.id, &r.at),
+            Record::ToolResult(r) => self.item(r.id, &r.at),
+            Record::Compaction(r) => self.item(r.id, &r.at),
+            Record::Clear(r) => self.at(&r.at),
+        }
+    }
+
+    pub(super) fn apply_scan(&mut self, line: &ScanLine, at: &str) {
+        self.at(at);
+        match line {
+            ScanLine::Header(_) | ScanLine::Clear => {}
+            ScanLine::Config(r) => self.fold_config(r),
+            ScanLine::Meta(r) => self.fold_meta(r),
+            ScanLine::State(r) => self.fold_state(r),
+            ScanLine::Queued(r) => {
+                let pending = PendingInput {
+                    q: r.q,
+                    origin: r.origin,
+                    child: r.child.clone(),
+                    child_turn: r.child_turn,
+                    cred: r.provider.as_ref().and_then(ProviderRef::cred),
+                };
+                self.queued(pending, r.text());
+            }
+            ScanLine::User(r) => self.user(
+                r.id,
+                r.origin,
+                &r.q,
+                r.child.as_deref().zip(r.child_turn),
+                r.text(),
+            ),
+            ScanLine::Item(id) => self.item(*id, at),
+        }
+    }
+
+    fn at(&mut self, at: &str) {
+        if at > self.updated.as_str() {
+            at.clone_into(&mut self.updated);
+        }
+    }
+
+    fn fold_config(&mut self, r: &ConfigRecord) {
+        self.at(&r.at);
+        self.provider = r.provider.clone();
+        self.model.clone_from(&r.model);
+        self.effort = r.effort;
+        self.note_cred(r.provider.cred());
+    }
+
+    fn fold_meta(&mut self, r: &Meta) {
+        self.at(&r.at);
+        if let Some(title) = &r.title {
+            self.title = Some(title.clone());
+        }
+        if let Some(compaction) = r.compaction {
+            self.compaction = compaction;
+        }
+    }
+
+    fn fold_state(&mut self, r: &StateRecord) {
+        self.at(&r.at);
+        if r.state == SessionState::Killed {
+            self.pending.clear();
+        }
+        self.last_state = Some(r.clone());
+    }
+
+    fn queued(&mut self, pending: PendingInput, text: Option<&str>) {
+        self.max_q = self.max_q.max(pending.q);
+        self.note_cred(pending.cred);
+        if let Some((child, turn)) = pending.child.as_deref().zip(pending.child_turn) {
+            self.deliver(child, turn);
+        }
+        self.preview_from(pending.origin, text);
+        self.pending.push(pending);
+    }
+
+    fn user(
+        &mut self,
+        id: u64,
+        origin: Origin,
+        consumed: &[u64],
+        child: Option<(&str, u64)>,
+        text: Option<&str>,
+    ) {
+        self.last_item = self.last_item.max(id);
+        if id == 1 {
+            self.context_item = true;
+        }
+        if let Some(&max) = consumed.iter().max() {
+            self.max_q = self.max_q.max(max);
+            self.pending.retain(|p| !consumed.contains(&p.q));
+        }
+        if let Some((child, turn)) = child {
+            self.deliver(child, turn);
+        }
+        self.preview_from(origin, text);
+    }
+
+    fn item(&mut self, id: u64, at: &str) {
+        self.at(at);
+        self.last_item = self.last_item.max(id);
+    }
+
+    /// Counts the id of an item line that was skipped, so the id is not
+    /// assigned again.
+    pub(super) fn note_item(&mut self, id: Option<u64>) {
+        if let Some(id) = id {
+            self.last_item = self.last_item.max(id);
+        }
+    }
+
+    fn deliver(&mut self, child: &str, turn: u64) {
+        let delivered = self.delivered.entry(child.to_owned()).or_default();
+        *delivered = (*delivered).max(turn);
+    }
+
+    fn preview_from(&mut self, origin: Origin, text: Option<&str>) {
+        if self.preview.is_none()
+            && origin == Origin::Client
+            && let Some(text) = text
+        {
+            self.preview = Some(preview(text));
+        }
+    }
+
+    fn note_cred(&mut self, cred: Option<CredId>) {
+        if let Some(cred) = cred {
+            self.max_cred = self.max_cred.max(cred.get());
+        }
+    }
+
+    /// Sets `updated` to the current time.
+    pub fn touch(&mut self) {
+        self.updated = super::now();
+    }
+
+    /// The active segment's header.
+    pub fn header(&self) -> &Header {
+        &self.header
+    }
+
+    pub fn session(&self) -> &str {
+        &self.header.session
+    }
+
+    /// The current binding: the header's, or the latest `config` record's.
+    pub fn provider(&self) -> &ProviderRef {
+        &self.provider
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    pub fn effort(&self) -> Option<Effort> {
+        self.effort
+    }
+
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    pub fn compaction(&self) -> bool {
+        self.compaction
+    }
+
+    /// `created` until the first `state` record.
+    pub fn state(&self) -> SessionState {
+        self.last_state
+            .as_ref()
+            .map_or(SessionState::Created, |s| s.state)
+    }
+
+    pub fn reason(&self) -> Option<Reason> {
+        self.last_state.as_ref().and_then(|s| s.reason)
+    }
+
+    /// The turn of the last `state` record; 0 before the first turn.
+    pub fn turn(&self) -> u64 {
+        self.last_state.as_ref().map_or(0, |s| s.turn)
+    }
+
+    pub fn totals(&self) -> Totals {
+        self.last_state
+            .as_ref()
+            .map_or_else(Totals::default, |s| s.totals)
+    }
+
+    pub fn last_state(&self) -> Option<&StateRecord> {
+        self.last_state.as_ref()
+    }
+
+    /// The highest item id in the active segment.
+    pub fn last_item(&self) -> u64 {
+        self.last_item
+    }
+
+    pub fn next_item_id(&self) -> u64 {
+        self.last_item + 1
+    }
+
+    pub(super) fn has_context_item(&self) -> bool {
+        self.context_item
+    }
+
+    /// The greatest `at` of any record, or the time set by
+    /// [`Self::touch`].
+    pub fn updated(&self) -> &str {
+        &self.updated
+    }
+
+    pub fn preview(&self) -> Option<&str> {
+        self.preview.as_deref()
+    }
+
+    /// The highest `q` assigned in the session.
+    pub fn max_q(&self) -> u64 {
+        self.max_q
+    }
+
+    /// The highest `child_turn` recorded as delivered, per child.
+    pub fn delivered(&self) -> &BTreeMap<String, u64> {
+        &self.delivered
+    }
+
+    /// Whether the transcript already records the wake-up of `child` for
+    /// `child_turn`.
+    pub fn is_delivered(&self, child: &str, child_turn: u64) -> bool {
+        self.delivered.get(child).is_some_and(|&t| child_turn <= t)
+    }
+
+    pub fn pending(&self) -> &[PendingInput] {
+        &self.pending
+    }
+
+    pub(super) fn is_pending(&self, q: u64) -> bool {
+        self.pending.iter().any(|p| p.q == q)
+    }
+
+    /// The highest `cred` the active segment references.
+    pub(super) fn max_cred(&self) -> u64 {
+        self.max_cred
+    }
+
+    /// Entries a credentials write keeps: the current binding's and the
+    /// pending inputs'.
+    pub(super) fn referenced_creds(&self) -> impl Iterator<Item = CredId> + '_ {
+        self.provider
+            .cred()
+            .into_iter()
+            .chain(self.pending.iter().filter_map(|p| p.cred))
+    }
+}
+
+pub(super) fn preview(text: &str) -> String {
+    text.chars().take(PREVIEW_CHARS).collect()
+}

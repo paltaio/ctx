@@ -1,0 +1,980 @@
+//! The two writers of a session's files. [`WorkerSession`] belongs to the
+//! worker and writes everything a turn produces; [`SupervisorSession`]
+//! exists only under a held [`SupervisorLock`] and offers only the
+//! supervisor's writes. Both hold the session lock, repair the active
+//! segment before their first write, write each record with one `write(2)`
+//! on an `O_APPEND` descriptor, and refuse every write after one failed.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use super::credentials::{self, CredId, Credentials};
+use super::lock::{SessionLock, SupervisorLock};
+use super::record::{
+    Clear, CompactionRecord, ConfigRecord, Header, InlineRef, Item, Meta, NeutralPart, ProviderRef,
+    Queued, Record, StateRecord, StoredPart, StoredSystem, ToolResultRecord, UserRecord,
+};
+use super::segment::{self, archive_name};
+use super::summary::{self, Summary};
+use super::{
+    FILES, INTERRUPTED_CALL, SkippedLine, StateDir, StoreError, TRANSCRIPT, TRANSCRIPT_TMP,
+    new_session_id, now, sync_dir,
+};
+use crate::protocol::{
+    CallbackTool, CompactionTrigger, Effort, InlineProvider, ItemRange, Origin, Reason,
+    SessionState, TurnStatus,
+};
+
+/// A binding as a request gives it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NewProvider {
+    Profile(String),
+    Inline(Box<InlineProvider>),
+}
+
+/// An image or file part's bytes and the `<n>` and `<name>` of its path,
+/// `files/<item>-<n>-<name>` or `files/q<q>-<n>-<name>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    pub n: u32,
+    pub name: String,
+    pub data: Vec<u8>,
+}
+
+/// A content part of an accepted input, attachments decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputPart {
+    Text(String),
+    Image {
+        media_type: String,
+        file: Attachment,
+    },
+    File {
+        name: String,
+        media_type: String,
+        file: Attachment,
+    },
+}
+
+/// An input to record as `queued`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueuedInput {
+    pub origin: Origin,
+    pub parts: Vec<InputPart>,
+    pub provider: Option<NewProvider>,
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
+    /// The child session and child turn a wake-up reports.
+    pub wake: Option<(String, u64)>,
+}
+
+/// A client's input for a session without a worker.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClientInput {
+    pub parts: Vec<InputPart>,
+    pub provider: Option<NewProvider>,
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
+}
+
+/// Where a `queued` record landed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueuedAt {
+    pub q: u64,
+    /// 1-based place among the session's pending inputs.
+    pub position: u32,
+}
+
+/// The shared write path of both handles.
+#[derive(Debug)]
+struct Writer {
+    sid: String,
+    dir: PathBuf,
+    _lock: SessionLock,
+    file: File,
+    summary: Summary,
+    stopped: bool,
+}
+
+fn append_fd(path: &Path) -> Result<File, StoreError> {
+    OpenOptions::new()
+        .append(true)
+        .open(path)
+        .map_err(|source| StoreError::io(path, source))
+}
+
+/// Writes the whole buffer with one `write(2)`; a short write is a failure.
+fn write_once(file: &mut File, buf: &[u8]) -> io::Result<()> {
+    loop {
+        match file.write(buf) {
+            Ok(n) if n == buf.len() => return Ok(()),
+            Ok(n) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    format!("short write: {n} of {} bytes", buf.len()),
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// `queued` records and every state that is not a turn in progress are
+/// synced to disk before the append returns.
+fn syncs(record: &Record) -> bool {
+    match record {
+        Record::State(s) => !s.state.in_turn(),
+        Record::Queued(_) => true,
+        _ => false,
+    }
+}
+
+fn attachment(part: &InputPart) -> Option<&Attachment> {
+    match part {
+        InputPart::Text(_) => None,
+        InputPart::Image { file, .. } | InputPart::File { file, .. } => Some(file),
+    }
+}
+
+fn file_name(prefix: &str, attachment: &Attachment) -> String {
+    format!("{prefix}-{}-{}", attachment.n, attachment.name)
+}
+
+/// The name stays one path component of at most 255 bytes.
+fn file_name_ok(prefix: &str, attachment: &Attachment) -> bool {
+    let name = attachment.name.as_str();
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\0'])
+        && file_name(prefix, attachment).len() <= 255
+}
+
+/// Writes one attachment under `files/` and syncs it. The first call
+/// creates `files/` when absent and records in `created` whether it did.
+fn write_attachment(
+    files: &Path,
+    created: &mut Option<bool>,
+    prefix: &str,
+    attachment: &Attachment,
+) -> Result<String, StoreError> {
+    if created.is_none() {
+        *created = Some(match DirBuilder::new().mode(0o700).create(files) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(e) => return Err(StoreError::io(files, e)),
+        });
+    }
+    let name = file_name(prefix, attachment);
+    let path = files.join(&name);
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)
+        .and_then(|mut file| {
+            file.write_all(&attachment.data)?;
+            file.sync_data()
+        })
+        .map_err(|source| StoreError::io(&path, source))?;
+    Ok(format!("{FILES}/{name}"))
+}
+
+impl Writer {
+    fn new(sid: &str, dir: PathBuf, lock: SessionLock, file: File, summary: Summary) -> Self {
+        Self {
+            sid: sid.to_owned(),
+            dir,
+            _lock: lock,
+            file,
+            summary,
+            stopped: false,
+        }
+    }
+
+    /// Runs `op` unless the handle has stopped, and stops it when `op`
+    /// fails.
+    fn guarded<T>(
+        &mut self,
+        op: impl FnOnce(&mut Self) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        if self.stopped {
+            return Err(StoreError::Stopped);
+        }
+        let result = op(self);
+        if result.is_err() {
+            self.stopped = true;
+        }
+        result
+    }
+
+    fn write(&mut self, record: &Record) -> Result<(), StoreError> {
+        self.guarded(|w| {
+            let mut line = serde_json::to_vec(record).map_err(StoreError::Encode)?;
+            line.push(b'\n');
+            write_once(&mut w.file, &line)
+                .and_then(|()| {
+                    if syncs(record) {
+                        w.file.sync_data()
+                    } else {
+                        Ok(())
+                    }
+                })
+                .map_err(|source| StoreError::io(&w.dir.join(TRANSCRIPT), source))?;
+            w.summary.apply(record);
+            Ok(())
+        })
+    }
+
+    fn append_item(&mut self, item: Item) -> Result<Item, StoreError> {
+        let id = self.summary.next_item_id();
+        let record = Record::from(item.stamped(id, now()));
+        self.write(&record)?;
+        Ok(record
+            .into_item()
+            .expect("a record built from an item is an item"))
+    }
+
+    fn refuse_ended(&self) -> Result<(), StoreError> {
+        if self.summary.state() == SessionState::Killed {
+            return Err(StoreError::Ended {
+                session: self.sid.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Writes `credentials.json` with a new entry and returns its id. The
+    /// file keeps only the entries the current binding and the pending
+    /// inputs reference.
+    fn add_credential(&mut self, provider: &InlineProvider) -> Result<CredId, StoreError> {
+        self.guarded(|w| {
+            let mut entries = credentials::read(&w.dir)?.unwrap_or_default();
+            let highest = entries.keys().next_back().map_or(0, |id| id.get());
+            let id = CredId::new(highest.max(w.summary.max_cred()) + 1);
+            let keep: HashSet<CredId> = w.summary.referenced_creds().collect();
+            entries.retain(|cred, _| keep.contains(cred));
+            entries.insert(id, provider.clone());
+            credentials::write(&w.dir, &entries)?;
+            Ok(id)
+        })
+    }
+
+    fn provider_ref(&mut self, provider: NewProvider) -> Result<ProviderRef, StoreError> {
+        Ok(match provider {
+            NewProvider::Profile(name) => ProviderRef::Profile(name),
+            NewProvider::Inline(inline) => {
+                let cred = self.add_credential(&inline)?;
+                ProviderRef::Inline(InlineRef {
+                    dialect: inline.dialect,
+                    base_url: inline.base_url,
+                    cred,
+                })
+            }
+        })
+    }
+
+    /// Writes the attachments of `parts` under `files/<prefix>-<n>-<name>`,
+    /// then syncs `files/`, and the session directory when `files/` was
+    /// created here. A bad name refuses the input before any write.
+    fn store_parts(
+        &mut self,
+        prefix: &str,
+        parts: Vec<InputPart>,
+    ) -> Result<Vec<StoredPart>, StoreError> {
+        if let Some(bad) = parts
+            .iter()
+            .filter_map(attachment)
+            .find(|a| !file_name_ok(prefix, a))
+        {
+            return Err(StoreError::BadFileName {
+                name: bad.name.clone(),
+            });
+        }
+        self.guarded(|w| {
+            let files = w.dir.join(FILES);
+            let mut created = None;
+            let stored = parts
+                .into_iter()
+                .map(|part| {
+                    Ok(match part {
+                        InputPart::Text(text) => StoredPart::Text { text },
+                        InputPart::Image { media_type, file } => StoredPart::Image {
+                            media_type,
+                            file: write_attachment(&files, &mut created, prefix, &file)?,
+                        },
+                        InputPart::File {
+                            name,
+                            media_type,
+                            file,
+                        } => StoredPart::File {
+                            name,
+                            media_type,
+                            file: write_attachment(&files, &mut created, prefix, &file)?,
+                        },
+                    })
+                })
+                .collect::<Result<Vec<_>, StoreError>>()?;
+            if let Some(created) = created {
+                sync_dir(&files)?;
+                if created {
+                    sync_dir(&w.dir)?;
+                }
+            }
+            Ok(stored)
+        })
+    }
+
+    fn queue(&mut self, input: QueuedInput) -> Result<(QueuedAt, Queued), StoreError> {
+        let q = self.summary.max_q() + 1;
+        let provider = input.provider.map(|p| self.provider_ref(p)).transpose()?;
+        let content = self.store_parts(&format!("q{q}"), input.parts)?;
+        let (child, child_turn) = input.wake.unzip();
+        let record = Record::Queued(Queued {
+            at: now(),
+            q,
+            origin: input.origin,
+            content,
+            provider,
+            model: input.model,
+            effort: input.effort,
+            child,
+            child_turn,
+        });
+        self.write(&record)?;
+        let Record::Queued(queued) = record else {
+            unreachable!("the record was built as queued");
+        };
+        let position = u32::try_from(self.summary.pending().len()).unwrap_or(u32::MAX);
+        Ok((QueuedAt { q, position }, queued))
+    }
+}
+
+/// What a worker reads when it opens its session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Loaded {
+    /// The active segment after the header, the results recorded for
+    /// interrupted tool calls included.
+    pub records: Vec<Record>,
+    pub skipped: Vec<SkippedLine>,
+}
+
+/// A worker's handle on its session, held for the worker's life.
+#[derive(Debug)]
+pub struct WorkerSession {
+    w: Writer,
+    context: UserRecord,
+    queued: BTreeMap<u64, Queued>,
+}
+
+/// Records copied after the compaction item by a rewrite.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TailRecord {
+    Item(Item),
+    Clear(Clear),
+}
+
+/// The compaction item of a rewrite; the store assigns its id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewCompaction {
+    pub turn: u64,
+    pub replaces: ItemRange,
+    pub summary: String,
+    pub trigger: CompactionTrigger,
+    pub tokens_before: u64,
+    pub tokens_after: u64,
+    pub provider: String,
+    pub model: String,
+}
+
+impl WorkerSession {
+    /// Takes the session lock, retrying a held one briefly, repairs and
+    /// reads the active segment, and records failed results for interrupted tool calls: each
+    /// tool call of the last assistant item without a result gets one
+    /// saying the call was interrupted.
+    pub fn open(state: &StateDir, sid: &str) -> Result<(Self, Loaded), StoreError> {
+        let lock = SessionLock::acquire(state, sid)?;
+        let dir = state.session(sid)?;
+        segment::repair(&dir)?;
+        let incomplete = || StoreError::Incomplete {
+            session: sid.to_owned(),
+        };
+        let loaded = segment::load_active(&dir, sid)?.ok_or_else(incomplete)?;
+        let context = loaded
+            .records
+            .iter()
+            .find_map(|r| match r {
+                Record::User(user) if user.id == 1 => Some(user.clone()),
+                _ => None,
+            })
+            .ok_or_else(incomplete)?;
+        let queued = loaded
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Queued(q) if loaded.summary.is_pending(q.q) => Some((q.q, q.clone())),
+                _ => None,
+            })
+            .collect();
+        let file = append_fd(&dir.join(TRANSCRIPT))?;
+        let mut session = Self {
+            w: Writer::new(sid, dir, lock, file, loaded.summary),
+            context,
+            queued,
+        };
+        let mut records = loaded.records;
+        for result in interrupted_calls(&records) {
+            let item = session.append_item(Item::ToolResult(result))?;
+            records.push(item.into());
+        }
+        Ok((
+            session,
+            Loaded {
+                records,
+                skipped: loaded.skipped,
+            },
+        ))
+    }
+
+    pub fn summary(&self) -> &Summary {
+        &self.w.summary
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.w.dir
+    }
+
+    /// The context item, item 1.
+    pub fn context_item(&self) -> &UserRecord {
+        &self.context
+    }
+
+    /// Pending inputs in queue order.
+    pub fn pending_inputs(&self) -> impl Iterator<Item = &Queued> {
+        self.queued.values()
+    }
+
+    pub fn credentials(&self) -> Result<Option<Credentials>, StoreError> {
+        credentials::read(&self.w.dir)
+    }
+
+    /// Drops the pending inputs the summary no longer lists.
+    fn prune_queued(&mut self) {
+        let summary = &self.w.summary;
+        self.queued.retain(|&q, _| summary.is_pending(q));
+    }
+
+    fn append(&mut self, record: &Record) -> Result<(), StoreError> {
+        self.w.write(record)?;
+        self.prune_queued();
+        Ok(())
+    }
+
+    /// Appends an item with the next id and the current time, and returns
+    /// it as written.
+    pub fn append_item(&mut self, item: Item) -> Result<Item, StoreError> {
+        let item = self.w.append_item(item)?;
+        if let Item::User(user) = &item
+            && !user.q.is_empty()
+        {
+            self.prune_queued();
+        }
+        Ok(item)
+    }
+
+    /// Appends a user item for an input taken directly, its attachments
+    /// written first under `files/<item>-<n>-<name>`.
+    pub fn append_input(
+        &mut self,
+        turn: u64,
+        origin: Origin,
+        parts: Vec<InputPart>,
+        wake: Option<(String, u64)>,
+    ) -> Result<Item, StoreError> {
+        let id = self.w.summary.next_item_id();
+        let content = self.w.store_parts(&id.to_string(), parts)?;
+        let (child, child_turn) = wake.unzip();
+        self.append_item(Item::User(UserRecord {
+            at: String::new(),
+            id,
+            turn,
+            origin,
+            content,
+            q: Vec::new(),
+            child,
+            child_turn,
+        }))
+    }
+
+    /// Records an input as `queued`: credentials and attachments first.
+    pub fn queue_input(&mut self, input: QueuedInput) -> Result<QueuedAt, StoreError> {
+        let (at, queued) = self.w.queue(input)?;
+        self.queued.insert(queued.q, queued);
+        Ok(at)
+    }
+
+    /// Writes a new `credentials.json` entry for a binding switch taken
+    /// directly into a turn.
+    pub fn add_credential(&mut self, provider: &InlineProvider) -> Result<CredId, StoreError> {
+        self.w.add_credential(provider)
+    }
+
+    /// Appends a `state` record; `at` is set to the current time.
+    pub fn append_state(&mut self, mut state: StateRecord) -> Result<(), StoreError> {
+        state.at = now();
+        self.append(&Record::State(state))
+    }
+
+    /// Appends a `config` record; `at` is set to the current time.
+    pub fn append_config(&mut self, mut config: ConfigRecord) -> Result<(), StoreError> {
+        config.at = now();
+        self.append(&Record::Config(config))
+    }
+
+    /// Appends a `meta` record; `at` is set to the current time.
+    pub fn append_meta(&mut self, mut meta: Meta) -> Result<(), StoreError> {
+        meta.at = now();
+        self.append(&Record::Meta(meta))
+    }
+
+    /// Appends a `clear` record and returns its rewrite id: the next item
+    /// id not yet assigned.
+    pub fn append_clear(&mut self, first: u64, items: Vec<u64>) -> Result<u64, StoreError> {
+        let rewrite = self.w.summary.next_item_id();
+        self.append(&Record::Clear(Clear {
+            at: now(),
+            rewrite,
+            first,
+            items,
+        }))?;
+        Ok(rewrite)
+    }
+
+    /// Rotates the active segment. The new segment holds, in order: the
+    /// header with the current binding, title, compaction flag, preview,
+    /// highest `q` and delivered wake-ups; the context item; the
+    /// compaction item with the next id; `tail`; the latest `state`
+    /// record; the pending `queued` records. It is written and synced as
+    /// `transcript.jsonl.tmp`, the active segment is renamed to
+    /// `transcript.<s>.jsonl` (its header `segment`), and the temp file
+    /// becomes the active segment. Returns the compaction item's id.
+    pub fn rewrite(
+        &mut self,
+        compaction: NewCompaction,
+        tail: Vec<TailRecord>,
+    ) -> Result<u64, StoreError> {
+        self.w.refuse_ended()?;
+        let summary = &self.w.summary;
+        let id = summary.next_item_id();
+        let at = now();
+        let old = summary.header();
+        let header = Header {
+            at: at.clone(),
+            provider: summary.provider().clone(),
+            model: summary.model().to_owned(),
+            effort: summary.effort(),
+            title: summary.title().map(str::to_owned),
+            compaction: summary.compaction(),
+            segment: old.segment + 1,
+            preview: summary.preview().map(str::to_owned),
+            q: summary.max_q(),
+            delivered: summary.delivered().clone(),
+            ..old.clone()
+        };
+        let mut records = vec![
+            Record::User(self.context.clone()),
+            Record::Compaction(CompactionRecord {
+                at,
+                id,
+                turn: compaction.turn,
+                replaces: compaction.replaces,
+                summary: compaction.summary,
+                trigger: compaction.trigger,
+                tokens_before: compaction.tokens_before,
+                tokens_after: compaction.tokens_after,
+                provider: compaction.provider,
+                model: compaction.model,
+            }),
+        ];
+        records.extend(tail.into_iter().map(|t| match t {
+            TailRecord::Item(item) => item.into(),
+            TailRecord::Clear(clear) => Record::Clear(clear),
+        }));
+        records.extend(summary.last_state().cloned().map(Record::State));
+        records.extend(self.queued.values().cloned().map(Record::Queued));
+        let archive = archive_name(old.segment);
+        self.w.guarded(|w| {
+            rotate(w, &header, &records, &archive)?;
+            let mut fresh = Summary::new(header.clone());
+            for record in &records {
+                fresh.apply(record);
+            }
+            w.summary = fresh;
+            Ok(())
+        })?;
+        Ok(id)
+    }
+
+    /// Points appends at another file, so a test can make them fail.
+    #[cfg(test)]
+    pub(super) fn redirect_appends(&mut self, path: &Path) {
+        self.w.file = append_fd(path).expect("test append target opens");
+    }
+}
+
+fn rotate(
+    w: &mut Writer,
+    header: &Header,
+    records: &[Record],
+    archive: &str,
+) -> Result<(), StoreError> {
+    let active = w.dir.join(TRANSCRIPT);
+    let tmp = w.dir.join(TRANSCRIPT_TMP);
+    let archive = w.dir.join(archive);
+    w.file
+        .sync_data()
+        .map_err(|source| StoreError::io(&active, source))?;
+    let mut text = Vec::new();
+    let header = Record::Header(header.clone());
+    for record in std::iter::once(&header).chain(records) {
+        serde_json::to_writer(&mut text, record).map_err(StoreError::Encode)?;
+        text.push(b'\n');
+    }
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut file| {
+            file.write_all(&text)?;
+            file.sync_all()
+        })
+        .map_err(|source| StoreError::io(&tmp, source))?;
+    if segment::exists(&archive)? {
+        return Err(StoreError::io(
+            &archive,
+            io::Error::from(io::ErrorKind::AlreadyExists),
+        ));
+    }
+    fs::rename(&active, &archive).map_err(|source| StoreError::io(&archive, source))?;
+    fs::rename(&tmp, &active).map_err(|source| StoreError::io(&active, source))?;
+    sync_dir(&w.dir)?;
+    w.file = append_fd(&active)?;
+    Ok(())
+}
+
+/// Failed results for the tool calls of the last assistant item that no
+/// later tool result answers.
+fn interrupted_calls(records: &[Record]) -> Vec<ToolResultRecord> {
+    let Some((at, assistant)) = records.iter().enumerate().rev().find_map(|(i, r)| match r {
+        Record::Assistant(a) => Some((i, a)),
+        _ => None,
+    }) else {
+        return Vec::new();
+    };
+    let answered: HashSet<&str> = records[at + 1..]
+        .iter()
+        .filter_map(|r| match r {
+            Record::ToolResult(t) => Some(t.call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assistant
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            NeutralPart::ToolCall { call_id, name, .. } if !answered.contains(call_id.as_str()) => {
+                Some(ToolResultRecord {
+                    at: String::new(),
+                    id: 0,
+                    turn: assistant.turn,
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                    ok: false,
+                    content: vec![StoredPart::Text {
+                        text: INTERRUPTED_CALL.to_owned(),
+                    }],
+                    spill: None,
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A new session: everything its header holds, the context item's text
+/// and the first input.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewSession {
+    pub parent: Option<String>,
+    /// The parent's root; `None` for a root session.
+    pub root: Option<String>,
+    pub depth: u32,
+    pub cwd: PathBuf,
+    pub provider: NewProvider,
+    pub model: String,
+    pub effort: Option<Effort>,
+    pub system: StoredSystem,
+    pub compaction: bool,
+    pub subagents: bool,
+    pub tools: Vec<CallbackTool>,
+    pub title: Option<String>,
+    pub context: String,
+    pub input: Option<Vec<InputPart>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Created {
+    pub summary: Summary,
+    /// The input's `queued` record.
+    pub queued: Option<QueuedAt>,
+}
+
+/// A state record the supervisor writes for a session without a worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupervisorState {
+    /// `killed`: `session.end`, an ended ancestor, or the kill after an
+    /// end request went unanswered.
+    Killed,
+    /// `completed` with reason `interrupted`: the kill after an interrupt
+    /// went unanswered.
+    Interrupted,
+    /// `failed` with reason `crash_loop`.
+    CrashLoop,
+    /// `failed` with reason `storage`, after the worker's append failed.
+    Storage,
+}
+
+/// The supervisor's handle on a session without a worker, for one write.
+/// It holds the session lock until dropped.
+#[derive(Debug)]
+pub struct SupervisorSession<'a> {
+    w: Writer,
+    _supervisor: &'a SupervisorLock,
+}
+
+impl SupervisorLock {
+    /// Takes the session lock, retrying a held one briefly, and repairs
+    /// the active segment.
+    pub fn open_session(&self, sid: &str) -> Result<SupervisorSession<'_>, StoreError> {
+        let lock = SessionLock::acquire(self.state(), sid)?;
+        let dir = self.state().session(sid)?;
+        segment::repair(&dir)?;
+        let (summary, _) =
+            segment::scan_active(&dir, sid)?.ok_or_else(|| StoreError::Incomplete {
+                session: sid.to_owned(),
+            })?;
+        let file = append_fd(&dir.join(TRANSCRIPT))?;
+        Ok(SupervisorSession {
+            w: Writer::new(sid, dir, lock, file, summary),
+            _supervisor: self,
+        })
+    }
+
+    /// Creates a session directory and writes, under its lock: the
+    /// credentials entry of an inline provider as cred 1, the header, the
+    /// context item, and the input as a `queued` record. Without an input
+    /// the transcript is synced after the context item. When any write
+    /// fails the directory is removed.
+    pub fn create_session(&self, new: NewSession) -> Result<Created, StoreError> {
+        let sid = new_session_id()?;
+        let dir = self.state().session(&sid)?;
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|source| StoreError::io(&dir, source))?;
+        let created = self.write_new(&sid, &dir, new);
+        if created.is_err() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        created
+    }
+
+    fn write_new(&self, sid: &str, dir: &Path, new: NewSession) -> Result<Created, StoreError> {
+        let lock = SessionLock::acquire(self.state(), sid)?;
+        let provider = match new.provider {
+            NewProvider::Profile(name) => ProviderRef::Profile(name),
+            NewProvider::Inline(inline) => {
+                let cred = CredId::new(1);
+                let reference = ProviderRef::Inline(InlineRef {
+                    dialect: inline.dialect,
+                    base_url: inline.base_url.clone(),
+                    cred,
+                });
+                credentials::write(dir, &BTreeMap::from([(cred, *inline)]))?;
+                reference
+            }
+        };
+        let preview = new
+            .input
+            .as_deref()
+            .and_then(|parts| {
+                parts.iter().find_map(|part| match part {
+                    InputPart::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+            })
+            .map(summary::preview);
+        let at = now();
+        let header = Header {
+            at: at.clone(),
+            v: 1,
+            session: sid.to_owned(),
+            parent: new.parent,
+            root: new.root.unwrap_or_else(|| sid.to_owned()),
+            depth: new.depth,
+            created: at,
+            cwd: new.cwd,
+            provider,
+            model: new.model,
+            effort: new.effort,
+            system: new.system,
+            compaction: new.compaction,
+            subagents: new.subagents,
+            tools: new.tools,
+            title: new.title,
+            segment: 1,
+            preview,
+            q: 0,
+            delivered: BTreeMap::new(),
+        };
+        let path = dir.join(TRANSCRIPT);
+        let file = OpenOptions::new()
+            .append(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|source| StoreError::io(&path, source))?;
+        let mut w = Writer::new(
+            sid,
+            dir.to_owned(),
+            lock,
+            file,
+            Summary::new(header.clone()),
+        );
+        w.write(&Record::Header(header))?;
+        w.append_item(Item::User(UserRecord {
+            at: String::new(),
+            id: 1,
+            turn: 0,
+            origin: Origin::Context,
+            content: vec![StoredPart::Text { text: new.context }],
+            q: Vec::new(),
+            child: None,
+            child_turn: None,
+        }))?;
+        let queued = new
+            .input
+            .map(|parts| {
+                w.queue(QueuedInput {
+                    origin: Origin::Client,
+                    parts,
+                    provider: None,
+                    model: None,
+                    effort: None,
+                    wake: None,
+                })
+                .map(|(at, _)| at)
+            })
+            .transpose()?;
+        if queued.is_none() {
+            w.file
+                .sync_data()
+                .map_err(|source| StoreError::io(&path, source))?;
+        }
+        sync_dir(dir)?;
+        sync_dir(&self.state().sessions())?;
+        Ok(Created {
+            summary: w.summary,
+            queued,
+        })
+    }
+}
+
+impl SupervisorSession<'_> {
+    pub fn summary(&self) -> &Summary {
+        &self.w.summary
+    }
+
+    /// Records a client input as `queued`: credentials and attachments
+    /// first. Refused on a `killed` session.
+    pub fn queue_input(&mut self, input: ClientInput) -> Result<QueuedAt, StoreError> {
+        self.w.refuse_ended()?;
+        let (at, _) = self.w.queue(QueuedInput {
+            origin: Origin::Client,
+            parts: input.parts,
+            provider: input.provider,
+            model: input.model,
+            effort: input.effort,
+            wake: None,
+        })?;
+        Ok(at)
+    }
+
+    /// Appends a `meta` record for `session.update`. Refused on a `killed`
+    /// session.
+    pub fn update(
+        &mut self,
+        title: Option<String>,
+        compaction: Option<bool>,
+    ) -> Result<(), StoreError> {
+        self.w.refuse_ended()?;
+        self.w.write(&Record::Meta(Meta {
+            at: now(),
+            title,
+            compaction,
+        }))
+    }
+
+    /// Appends a state record with the last record's turn and totals.
+    /// `Killed` on a killed session writes nothing and returns false; the
+    /// other states are refused on one. A `killed` record that ends a turn
+    /// in progress carries status `interrupted`.
+    pub fn record_state(&mut self, state: SupervisorState) -> Result<bool, StoreError> {
+        let summary = &self.w.summary;
+        if state == SupervisorState::Killed && summary.state() == SessionState::Killed {
+            return Ok(false);
+        }
+        self.w.refuse_ended()?;
+        let in_turn = summary.state().in_turn();
+        let (state, reason, status) = match state {
+            SupervisorState::Killed => (
+                SessionState::Killed,
+                None,
+                in_turn.then_some(TurnStatus::Interrupted),
+            ),
+            SupervisorState::Interrupted => (
+                SessionState::Completed,
+                Some(Reason::Interrupted),
+                Some(TurnStatus::Interrupted),
+            ),
+            SupervisorState::CrashLoop => (
+                SessionState::Failed,
+                Some(Reason::CrashLoop),
+                Some(TurnStatus::Failed),
+            ),
+            SupervisorState::Storage => (
+                SessionState::Failed,
+                Some(Reason::Storage),
+                Some(TurnStatus::Failed),
+            ),
+        };
+        let record = Record::State(StateRecord {
+            at: now(),
+            state,
+            turn: summary.turn(),
+            reason,
+            status,
+            usage: None,
+            totals: summary.totals(),
+        });
+        self.w.write(&record)?;
+        Ok(true)
+    }
+}

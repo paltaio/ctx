@@ -21,6 +21,13 @@ pub enum SessionState {
     Unknown,
 }
 
+impl SessionState {
+    /// `running` or `waiting_input`: a turn is in progress.
+    pub fn in_turn(self) -> bool {
+        matches!(self, Self::Running | Self::WaitingInput)
+    }
+}
+
 /// Why a session is in its state: `interrupted` on a completed session,
 /// the turn's `error.kind` on a failed one; absent in every other case.
 /// Every value but `interrupted` is also a `turn.finished` `error.kind`.

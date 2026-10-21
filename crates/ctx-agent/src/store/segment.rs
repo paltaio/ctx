@@ -1,0 +1,396 @@
+//! Segment files: reading complete lines, crash repair of the active
+//! segment, archive listing and history across segments.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+
+use serde::de::IgnoredAny;
+
+use super::record::{Header, Item, Kind, Probe, Record, ScanLine, item_id};
+use super::summary::Summary;
+use super::{
+    CREDENTIALS_TMP, SkippedLine, StateDir, StoreError, TRANSCRIPT, TRANSCRIPT_TMP,
+    remove_if_present, sync_dir,
+};
+
+/// Calls `visit` with the 1-based number, byte offset and bytes (without
+/// the `\n`) of every complete line. An unterminated last line is not
+/// visited.
+fn for_each_line(mut file: &File, mut visit: impl FnMut(u64, u64, &[u8])) -> io::Result<()> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let (mut number, mut offset) = (0u64, 0u64);
+    loop {
+        line.clear();
+        let read = reader.read_until(b'\n', &mut line)?;
+        let Some((b'\n', bytes)) = line.split_last() else {
+            return Ok(());
+        };
+        number += 1;
+        visit(number, offset, bytes);
+        offset += read as u64;
+    }
+}
+
+pub(super) fn exists(path: &Path) -> Result<bool, StoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(StoreError::io(path, e)),
+    }
+}
+
+/// Finishes or drops an interrupted rotation, deletes a leftover
+/// `credentials.json.tmp`, then cuts a torn last line: an unterminated one,
+/// or a complete one that is not JSON.
+pub(super) fn repair(dir: &Path) -> Result<(), StoreError> {
+    let active = dir.join(TRANSCRIPT);
+    let tmp = dir.join(TRANSCRIPT_TMP);
+    if exists(&tmp)? {
+        if exists(&active)? {
+            remove_if_present(&tmp)?;
+        } else {
+            fs::rename(&tmp, &active).map_err(|source| StoreError::io(&active, source))?;
+            sync_dir(dir)?;
+        }
+    }
+    remove_if_present(&dir.join(CREDENTIALS_TMP))?;
+    truncate_tail(&active).map_err(|source| StoreError::io(&active, source))
+}
+
+fn truncate_tail(path: &Path) -> io::Result<()> {
+    let file = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let len = file.metadata()?.len();
+    let end = match rfind_newline(&file, len)? {
+        None => 0,
+        Some(newline) => {
+            let start = rfind_newline(&file, newline)?.map_or(0, |p| p + 1);
+            let mut line = vec![0; usize::try_from(newline - start).map_err(io::Error::other)?];
+            file.read_exact_at(&mut line, start)?;
+            if serde_json::from_slice::<IgnoredAny>(&line).is_ok() {
+                newline + 1
+            } else {
+                start
+            }
+        }
+    };
+    if end < len {
+        file.set_len(end)?;
+        file.sync_data()?;
+    }
+    Ok(())
+}
+
+/// The offset of the last `\n` before `before`.
+fn rfind_newline(file: &File, before: u64) -> io::Result<Option<u64>> {
+    const CHUNK: usize = 64 << 10;
+    let mut buf = vec![0; CHUNK];
+    let mut end = before;
+    while end > 0 {
+        let start = end.saturating_sub(CHUNK as u64);
+        let chunk = &mut buf[..usize::try_from(end - start).map_err(io::Error::other)?];
+        file.read_exact_at(chunk, start)?;
+        if let Some(i) = chunk.iter().rposition(|&b| b == b'\n') {
+            return Ok(Some(start + i as u64));
+        }
+        end = start;
+    }
+    Ok(None)
+}
+
+fn open_existing(path: &Path) -> Result<Option<File>, StoreError> {
+    match File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(StoreError::io(path, e)),
+    }
+}
+
+fn skipped(sid: &str, file: &Path, line: u64) -> SkippedLine {
+    SkippedLine {
+        session: sid.to_owned(),
+        file: file.to_owned(),
+        line,
+    }
+}
+
+/// The active segment, or the rewrite's temp file when a rotation left
+/// only that, read with the light scan. `None` when neither file exists,
+/// or the file has no complete header line or no context item.
+pub(super) fn scan_active(
+    dir: &Path,
+    sid: &str,
+) -> Result<Option<(Summary, Vec<SkippedLine>)>, StoreError> {
+    let Some((path, file)) = open_active(dir)? else {
+        return Ok(None);
+    };
+    let mut summary: Option<Summary> = None;
+    let mut bad_header = false;
+    let mut skips = Vec::new();
+    for_each_line(&file, |number, _, line| {
+        match (&mut summary, ScanLine::parse(line)) {
+            (None, Some((ScanLine::Header(header), _))) if !bad_header => {
+                summary = Some(Summary::new(*header));
+            }
+            (None, _) => bad_header = true,
+            (Some(summary), Some((scanned, at))) => summary.apply_scan(&scanned, &at),
+            (Some(summary), None) => {
+                summary.note_item(item_id(line));
+                skips.push(skipped(sid, &path, number));
+            }
+        }
+    })
+    .map_err(|source| StoreError::io(&path, source))?;
+    Ok(summary
+        .filter(Summary::has_context_item)
+        .map(|summary| (summary, skips)))
+}
+
+/// The active segment read in full, for a worker. `None` as for
+/// [`scan_active`].
+pub(super) fn load_active(dir: &Path, sid: &str) -> Result<Option<LoadedSegment>, StoreError> {
+    let path = dir.join(TRANSCRIPT);
+    let Some(file) = open_existing(&path)? else {
+        return Ok(None);
+    };
+    let mut summary: Option<Summary> = None;
+    let mut bad_header = false;
+    let mut records = Vec::new();
+    let mut skips = Vec::new();
+    for_each_line(&file, |number, _, line| {
+        match (&mut summary, Record::parse(line)) {
+            (None, Some(Record::Header(header))) if !bad_header => {
+                summary = Some(Summary::new(header));
+            }
+            (None, _) => bad_header = true,
+            (Some(summary), Some(record)) => {
+                summary.apply(&record);
+                records.push(record);
+            }
+            (Some(summary), None) => {
+                summary.note_item(item_id(line));
+                skips.push(skipped(sid, &path, number));
+            }
+        }
+    })
+    .map_err(|source| StoreError::io(&path, source))?;
+    Ok(summary
+        .filter(Summary::has_context_item)
+        .map(|summary| LoadedSegment {
+            summary,
+            records,
+            skipped: skips,
+        }))
+}
+
+pub(super) struct LoadedSegment {
+    pub(super) summary: Summary,
+    /// Every record after the header.
+    pub(super) records: Vec<Record>,
+    pub(super) skipped: Vec<SkippedLine>,
+}
+
+pub(super) fn archive_name(segment: u64) -> String {
+    format!("transcript.{segment}.jsonl")
+}
+
+/// Archived segments, by ascending number.
+pub(super) fn archives(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let number = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("transcript."))
+            .and_then(|n| n.strip_suffix(".jsonl"))
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse().ok());
+        if let Some(number) = number {
+            found.push((number, entry.path()));
+        }
+    }
+    found.sort_unstable_by_key(|&(number, _)| number);
+    Ok(found)
+}
+
+/// The header of an open segment file.
+fn read_header(mut file: &File) -> io::Result<Option<Header>> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut line = Vec::new();
+    BufReader::new(file).read_until(b'\n', &mut line)?;
+    Ok(
+        match Record::parse(line.strip_suffix(b"\n").unwrap_or(&[])) {
+            Some(Record::Header(header)) => Some(header),
+            _ => None,
+        },
+    )
+}
+
+/// The active segment, or the rewrite's temp file while a rotation has
+/// renamed the active segment away. A temp file gone by the time it is
+/// opened means the rotation finished, so the active segment is tried
+/// once more.
+fn open_active(dir: &Path) -> Result<Option<(PathBuf, File)>, StoreError> {
+    for name in [TRANSCRIPT, TRANSCRIPT_TMP, TRANSCRIPT] {
+        let path = dir.join(name);
+        if let Some(file) = open_existing(&path)? {
+            return Ok(Some((path, file)));
+        }
+    }
+    Ok(None)
+}
+
+/// The header of the session's active segment.
+pub(super) fn active_header(dir: &Path) -> Result<Option<Header>, StoreError> {
+    match open_active(dir)? {
+        Some((path, file)) => read_header(&file).map_err(|source| StoreError::io(&path, source)),
+        None => Ok(None),
+    }
+}
+
+/// What `session.history` reads besides the items.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HistoryInfo {
+    /// 1 while segment 1 is on disk; once it is gone, the lowest item id
+    /// above 1 still on disk. 0 when there is none.
+    pub first_item: u64,
+    /// The highest item id on disk; 0 when there is none.
+    pub last_item: u64,
+    /// `take` refused an item.
+    pub more: bool,
+    pub skipped: Vec<SkippedLine>,
+}
+
+struct Entry {
+    id: u64,
+    kind: Kind,
+    segment: usize,
+    line: u64,
+    offset: u64,
+    len: usize,
+}
+
+/// Every item of every segment that is still on disk, by ascending id,
+/// each id once. The files stay open, so an archive evicted after the
+/// listing is still read.
+struct SegmentIndex {
+    files: Vec<(PathBuf, File)>,
+    entries: Vec<Entry>,
+    active: Option<u64>,
+    /// Segment 1 is among `files`.
+    from_first: bool,
+    skipped: Vec<SkippedLine>,
+}
+
+impl SegmentIndex {
+    fn build(dir: &Path, sid: &str) -> Result<Self, StoreError> {
+        let Some(active) = open_active(dir)? else {
+            return Err(StoreError::NotFound {
+                session: sid.to_owned(),
+            });
+        };
+        let active_number = read_header(&active.1)
+            .map_err(|source| StoreError::io(&active.0, source))?
+            .map(|h| h.segment);
+        let mut from_first = active_number == Some(1);
+        let mut files = Vec::new();
+        for (number, path) in archives(dir).map_err(|source| StoreError::io(dir, source))? {
+            if let Some(file) = open_existing(&path)? {
+                from_first |= number == 1;
+                files.push((path, file));
+            }
+        }
+        files.push(active);
+        let mut entries = Vec::new();
+        let mut skips = Vec::new();
+        for (segment, (path, file)) in files.iter().enumerate() {
+            for_each_line(file, |line, offset, bytes| match Probe::read(bytes) {
+                Some(Probe {
+                    kind, id: Some(id), ..
+                }) if kind.is_item() => entries.push(Entry {
+                    id,
+                    kind,
+                    segment,
+                    line,
+                    offset,
+                    len: bytes.len(),
+                }),
+                Some(_) => {}
+                None => skips.push(skipped(sid, path, line)),
+            })
+            .map_err(|source| StoreError::io(path, source))?;
+        }
+        entries.sort_by_key(|e| e.id);
+        entries.dedup_by_key(|e| e.id);
+        Ok(Self {
+            files,
+            entries,
+            active: active_number,
+            from_first,
+            skipped: skips,
+        })
+    }
+
+    fn read<S>(
+        self,
+        sid: &str,
+        after: u64,
+        mut state: S,
+        mut take: impl FnMut(&mut S, Item) -> bool,
+    ) -> Result<(S, HistoryInfo), StoreError> {
+        let ids = || self.entries.iter().map(|e| e.id);
+        let mut info = HistoryInfo {
+            first_item: ids()
+                .find(|&id| self.from_first || id > 1)
+                .or_else(|| ids().next())
+                .unwrap_or(0),
+            last_item: self.entries.last().map_or(0, |e| e.id),
+            more: false,
+            skipped: self.skipped,
+        };
+        for entry in self.entries.iter().filter(|e| e.id > after) {
+            let (path, file) = &self.files[entry.segment];
+            let mut line = vec![0; entry.len];
+            file.read_exact_at(&mut line, entry.offset)
+                .map_err(|source| StoreError::io(path, source))?;
+            let Some(item) = Record::parse_kind(entry.kind, &line).and_then(Record::into_item)
+            else {
+                info.skipped.push(skipped(sid, path, entry.line));
+                continue;
+            };
+            if !take(&mut state, item) {
+                info.more = true;
+                break;
+            }
+        }
+        Ok((state, info))
+    }
+}
+
+/// Reads a session's items with an id above `after`, from every segment
+/// still on disk, by ascending id, each id once, complete lines only.
+/// `take` folds each item in turn into `init` and returns false to refuse
+/// it, which ends the read with `more` set. When a rotation ran during the
+/// listing, the listing is rebuilt once.
+pub fn read_history<S>(
+    state: &StateDir,
+    sid: &str,
+    after: u64,
+    init: S,
+    take: impl FnMut(&mut S, Item) -> bool,
+) -> Result<(S, HistoryInfo), StoreError> {
+    let dir = state.session(sid)?;
+    let mut index = SegmentIndex::build(&dir, sid)?;
+    if index.active != active_header(&dir)?.map(|h| h.segment) {
+        index = SegmentIndex::build(&dir, sid)?;
+    }
+    index.read(sid, after, init, take)
+}
