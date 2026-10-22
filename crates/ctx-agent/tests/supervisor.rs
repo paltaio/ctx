@@ -9,9 +9,9 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -193,6 +193,9 @@ struct Client {
     /// While set, a WebSocket client reads nothing more off its socket
     /// after the message it is reading.
     held: Arc<AtomicBool>,
+    /// The id of a response after which a WebSocket client sets `held`
+    /// itself, before handing the response on.
+    hold_after: Arc<Mutex<Option<String>>>,
 }
 
 fn is_res(id: &str) -> impl Fn(&Value) -> bool + '_ {
@@ -224,6 +227,7 @@ impl Client {
             next: 0,
             seen: Vec::new(),
             held: Arc::default(),
+            hold_after: Arc::default(),
         }
     }
 
@@ -233,6 +237,8 @@ impl Client {
         let (tx, frames) = mpsc::channel();
         let held = Arc::new(AtomicBool::new(false));
         let reading = Arc::clone(&held);
+        let hold_after: Arc<Mutex<Option<String>>> = Arc::default();
+        let hold_id = Arc::clone(&hold_after);
         thread::spawn(move || {
             let mut reader = FrameReader::new(input, Endpoint::Client, 64 << 20);
             loop {
@@ -245,6 +251,12 @@ impl Client {
                 match message {
                     Message::Text(text) => {
                         let frame: Value = serde_json::from_str(&text).expect("JSON frames");
+                        let mut pending = hold_id.lock().expect("hold id");
+                        if frame["kind"] == "res" && pending.as_deref() == frame["id"].as_str() {
+                            reading.store(true, Ordering::SeqCst);
+                            *pending = None;
+                        }
+                        drop(pending);
                         if tx.send(frame).is_err() {
                             return;
                         }
@@ -260,6 +272,7 @@ impl Client {
             next: 0,
             seen: Vec::new(),
             held,
+            hold_after,
         }
     }
 
@@ -305,6 +318,15 @@ impl Client {
             }
             before.push(frame);
         }
+    }
+
+    /// The first frame matching `matches` from the `from`th frame read on,
+    /// reading more until one arrives.
+    fn since(&mut self, from: usize, what: &str, matches: impl Fn(&Value) -> bool) -> Value {
+        if let Some(frame) = self.seen[from..].iter().find(|f| matches(f)) {
+            return frame.clone();
+        }
+        self.until(what, matches).0
     }
 
     /// Every frame left until the connection ends.
@@ -361,9 +383,11 @@ impl Client {
     }
 
     /// Reads frames until every session of `sids` started a turn, in any
-    /// order.
+    /// order, counting turn starts read already; each session's first turn
+    /// is the one awaited.
     fn all_started(&mut self, sids: &[&str]) {
         let mut left = sids.to_vec();
+        left.retain(|sid| !self.seen.iter().any(is_event(sid, "turn.started")));
         while !left.is_empty() {
             let (frame, _) = self.until("turns to start", |f| {
                 f["kind"] == "event"
@@ -372,6 +396,13 @@ impl Client {
             });
             left.retain(|sid| frame["sid"] != *sid);
         }
+    }
+
+    /// Lists the sessions; a WebSocket client then reads nothing more off
+    /// its socket until `held` is cleared.
+    fn list_then_hold(&mut self) {
+        *self.hold_after.lock().expect("hold id") = Some(format!("c{}", self.next + 1));
+        self.list();
     }
 
     fn list(&mut self) -> Vec<Value> {
@@ -731,8 +762,9 @@ fn a_full_run_slot_queues_the_next_session_until_it_frees() {
     assert_eq!(row["state"], "created");
     assert_eq!(row["queued"], 1);
 
+    let mark = client.seen.len();
     client.ok("session.interrupt", &json!({"session": first}));
-    client.until("second turn", is_event(&second, "turn.started"));
+    client.since(mark, "second turn", is_event(&second, "turn.started"));
     let row = client.row(&second);
     assert_eq!(row["scheduled"], false);
     assert_eq!(row["state"], "running");
@@ -1024,8 +1056,9 @@ fn a_queued_provider_switch_is_the_binding_the_worker_starts_with() {
         &json!({"session": second, "text": "switch", "provider": "keyed"}),
     );
     assert_eq!(sent, json!({"queued": true, "position": 1}));
+    let mark = client.seen.len();
     client.ok("session.interrupt", &json!({"session": first}));
-    client.until("second turn", is_event(&second, "turn.started"));
+    client.since(mark, "second turn", is_event(&second, "turn.started"));
     let row = client.row(&second);
     assert_eq!(row["state"], "running");
     assert_eq!(row["provider"], "keyed");
@@ -1243,15 +1276,17 @@ fn a_run_queue_entry_starts_ahead_of_input_queued_after_it() {
     assert_eq!(client.row(&second)["scheduled"], true);
     let sent = client.ok("session.send", &json!({"session": first, "text": "again"}));
     assert_eq!(sent, json!({"queued": true, "position": 1}));
-    let (_, mut before) = client.call("session.interrupt", &json!({"session": first}));
-    let (_, until_second) = client.until("second turn", is_event(&second, "turn.started"));
-    before.extend(until_second);
+    let mark = client.seen.len();
+    client.ok("session.interrupt", &json!({"session": first}));
+    client.since(mark, "second turn", is_event(&second, "turn.started"));
+    let frames = &client.seen[mark..];
     assert!(
-        !before.iter().any(is_event(&first, "turn.started")),
-        "{before:#?}"
+        !frames.iter().any(is_event(&first, "turn.started")),
+        "{frames:#?}"
     );
+    let mark = client.seen.len();
     client.ok("session.interrupt", &json!({"session": second}));
-    let (started, _) = client.until("first turn 2", is_event(&first, "turn.started"));
+    let started = client.since(mark, "first turn 2", is_event(&first, "turn.started"));
     assert_eq!(started["data"]["turn"], 2);
     client.close_stdin();
     assert!(wait_exit(&mut child).success());
@@ -1265,8 +1300,9 @@ fn input_for_an_idle_worker_without_a_free_slot_stops_it_and_queues() {
     client.until("first turn", is_event(&first, "turn.started"));
     let first_worker = worker_pid(child.id(), &first, None);
     client.ok("session.interrupt", &json!({"session": first}));
+    let mark = client.seen.len();
     let second = client.create(&env, Some("two"));
-    client.until("second turn", is_event(&second, "turn.started"));
+    client.since(mark, "second turn", is_event(&second, "turn.started"));
     let sent = client.ok("session.send", &json!({"session": first, "text": "again"}));
     assert_eq!(sent, json!({"queued": true, "position": 1}));
     wait_gone(first_worker);
@@ -1693,8 +1729,7 @@ fn a_reply_over_the_cap_queued_behind_a_blocked_write_keeps_the_connection() {
     let mut reader = Client::ws(&addr);
     reader.hello(Some(&token));
     reader.ok("session.attach", &json!({"session": sid}));
-    reader.held.store(true, Ordering::SeqCst);
-    reader.list();
+    reader.list_then_hold();
     let page = json!({"session": sid, "after": 1, "limit_bytes": (64 << 20) - (64 << 10)});
     let pages = [
         reader.request("session.history", &page),
