@@ -6,7 +6,7 @@ use serde_json::json;
 
 use super::hub::{Hub, Waiting, announce_deleted};
 use super::workers::{ForwardKind, KillRecord, Worker};
-use super::{ConnId, conflict, ended, gone, not_found, store_error};
+use super::{ConnId, conflict, ended, gone, not_found};
 use crate::internal::{EndForward, ShutdownReason};
 use crate::log;
 use crate::protocol::{ErrorReason, Request, ResFrame, SessionTarget, WireError};
@@ -54,7 +54,7 @@ impl Hub {
         let descendants = match self.lock.descendants(&sid) {
             Ok(descendants) => descendants,
             Err(e) => {
-                self.fail(conn, id, store_error(&e));
+                self.fail(conn, id, WireError::from(&e));
                 return;
             }
         };
@@ -144,7 +144,7 @@ impl Hub {
             Err(e) => {
                 let held_elsewhere = matches!(e, StoreError::OwnedElsewhere { .. });
                 if let Some(end) = self.ends.get_mut(&op) {
-                    end.error.get_or_insert_with(|| store_error(&e));
+                    end.error.get_or_insert_with(|| WireError::from(&e));
                 }
                 !held_elsewhere
             }
@@ -172,7 +172,7 @@ impl Hub {
 
     /// A member's end failed; the ends waiting for it answer `internal`.
     pub(super) fn member_failed(&mut self, sid: &str, e: &StoreError) {
-        self.member_error(sid, &store_error(e));
+        self.member_error(sid, &WireError::from(e));
     }
 
     /// A member's end failed with `error`; the ends waiting for it answer
@@ -282,7 +282,7 @@ impl Hub {
                     .retain(|w| !matches!(w, Waiting::Run(s) if sids.contains(s)));
                 self.conns.respond(conn, ResFrame::ok(id, None));
             }
-            Err(e) => self.fail(conn, id, store_error(&e)),
+            Err(e) => self.fail(conn, id, WireError::from(&e)),
         }
     }
 }

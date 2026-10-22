@@ -178,10 +178,7 @@ fn tail(text: String) -> (String, u64) {
     if text.len() <= INFLIGHT_BYTES {
         return (text, 0);
     }
-    let mut start = text.len() - INFLIGHT_BYTES;
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
+    let start = text.ceil_char_boundary(text.len() - INFLIGHT_BYTES);
     (text[start..].to_owned(), start as u64)
 }
 

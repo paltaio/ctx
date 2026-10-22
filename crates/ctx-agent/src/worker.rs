@@ -104,7 +104,7 @@ pub fn run(state_dir: PathBuf, sid: String) -> ExitCode {
         let message = format!("this worker serves session {sid}");
         out.send(&Frame::Res(ResFrame::err(
             id,
-            error(ErrorCode::Invalid, None, message),
+            WireError::new(ErrorCode::Invalid, None, message),
         )));
         return ExitCode::FAILURE;
     }
@@ -113,7 +113,7 @@ pub fn run(state_dir: PathBuf, sid: String) -> ExitCode {
         Ok(opened) => opened,
         Err(e) => {
             log::error(format_args!("session {sid}: cannot open the session: {e}"));
-            out.send(&Frame::Res(ResFrame::err(id, store_error(&e))));
+            out.send(&Frame::Res(ResFrame::err(id, WireError::from(&e))));
             return ExitCode::FAILURE;
         }
     };
@@ -160,31 +160,6 @@ fn wait_for_init(rx: &Receiver<Msg>) -> Result<Option<(String, Init)>, String> {
             Err("the first frame is not internal.init".to_owned())
         }
         Ok(Msg::Eof) | Err(_) => Ok(None),
-    }
-}
-
-fn error(code: ErrorCode, reason: Option<ErrorReason>, message: impl Into<String>) -> WireError {
-    WireError {
-        code,
-        message: message.into(),
-        reason,
-    }
-}
-
-fn store_error(e: &StoreError) -> WireError {
-    match e {
-        StoreError::OwnedElsewhere { .. } => error(
-            ErrorCode::Conflict,
-            Some(ErrorReason::OwnedElsewhere),
-            e.to_string(),
-        ),
-        StoreError::NotFound { .. } | StoreError::Incomplete { .. } => {
-            error(ErrorCode::NotFound, None, e.to_string())
-        }
-        StoreError::Ended { .. } => {
-            error(ErrorCode::Conflict, Some(ErrorReason::Ended), e.to_string())
-        }
-        _ => error(ErrorCode::Internal, None, e.to_string()),
     }
 }
 
@@ -1214,7 +1189,7 @@ impl Worker {
     /// on.
     fn store_failed(&mut self, err: &StoreError, request: Option<String>) -> Flow {
         if let Some(id) = request {
-            self.reply(ResFrame::err(id, store_error(err)));
+            self.reply(ResFrame::err(id, WireError::from(err)));
         }
         if !self.session.is_stopped() {
             log::warn(format_args!("session {}: {err}", self.sid));
@@ -1314,7 +1289,7 @@ impl Worker {
     fn reply_data(&mut self, id: String, data: &impl Serialize) {
         let res = match serde_json::to_value(data) {
             Ok(data) => ResFrame::ok(id, Some(data)),
-            Err(e) => ResFrame::err(id, error(ErrorCode::Internal, None, e.to_string())),
+            Err(e) => ResFrame::err(id, WireError::new(ErrorCode::Internal, None, e.to_string())),
         };
         self.reply(res);
     }
@@ -1326,7 +1301,7 @@ impl Worker {
         reason: Option<ErrorReason>,
         message: impl Into<String>,
     ) {
-        self.reply(ResFrame::err(id, error(code, reason, message)));
+        self.reply(ResFrame::err(id, WireError::new(code, reason, message)));
     }
 
     fn decode<T: DeserializeOwned>(&mut self, id: &str, data: Value) -> Option<T> {

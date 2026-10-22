@@ -15,7 +15,7 @@ use super::rows::{HeldCompact, Parked, Row};
 use super::workers::{ForwardKind, Start};
 use super::{
     ConnId, WorkerId, at_capacity, cap, conflict, denied, ended, internal_error, invalid,
-    is_worker_conn, not_found, owned_elsewhere, store_error, wire, worker_conn,
+    is_worker_conn, not_found, owned_elsewhere, worker_conn,
 };
 use crate::config::Limits;
 use crate::history;
@@ -89,7 +89,11 @@ impl Hub {
             Ok(request) => self.dispatch(conn, id, request),
             Err(DecodeError::UnknownType(other)) => {
                 let message = format!("unknown request type {other:?}");
-                self.fail(conn, id, wire(ErrorCode::Unsupported, None, message));
+                self.fail(
+                    conn,
+                    id,
+                    WireError::new(ErrorCode::Unsupported, None, message),
+                );
             }
             Err(e) => self.fail(conn, id, invalid(e.to_string())),
         }
@@ -171,7 +175,11 @@ impl Hub {
             ) => self.dispatch(conn, id, request),
             _ => {
                 let message = format!("unknown request type {wire_type:?}");
-                self.fail(conn, id, wire(ErrorCode::Unsupported, None, message));
+                self.fail(
+                    conn,
+                    id,
+                    WireError::new(ErrorCode::Unsupported, None, message),
+                );
             }
         }
     }
@@ -260,7 +268,7 @@ impl Hub {
         };
         let created = match self.lock.create_session(new) {
             Ok(created) => created,
-            Err(e) => return self.fail(conn, id, store_error(&e)),
+            Err(e) => return self.fail(conn, id, WireError::from(&e)),
         };
         let sid = created.summary.session().to_owned();
         let state = created.summary.state();
@@ -452,7 +460,7 @@ impl Hub {
                 }
                 self.reply(conn, id, &page);
             }
-            Err(e) => self.fail(conn, id, store_error(&e)),
+            Err(e) => self.fail(conn, id, WireError::from(&e)),
         }
     }
 
@@ -558,7 +566,7 @@ impl Hub {
             }
         });
         if let Err(e) = self.settle_owed(sid) {
-            return self.fail(conn, id, store_error(&e));
+            return self.fail(conn, id, WireError::from(&e));
         }
         self.append_wakes(sid);
         let queued = self.lock.open_session(sid).and_then(|mut session| {
@@ -572,7 +580,7 @@ impl Hub {
         });
         let (at, summary) = match queued {
             Ok(queued) => queued,
-            Err(e) => return self.fail(conn, id, store_error(&e)),
+            Err(e) => return self.fail(conn, id, WireError::from(&e)),
         };
         if let Some(row) = self.sessions.rows.get_mut(sid) {
             row.replace_summary(summary);
@@ -620,7 +628,7 @@ impl Hub {
             WorkerOf::Stopping => self.conns.respond(conn, ResFrame::ok(id, None)),
             WorkerOf::None => match self.interrupt_without_worker(&sid) {
                 Ok(()) => self.conns.respond(conn, ResFrame::ok(id, None)),
-                Err(e) => self.fail(conn, id, store_error(&e)),
+                Err(e) => self.fail(conn, id, WireError::from(&e)),
             },
             WorkerOf::Running(wid) => {
                 let target = SessionTarget { session: sid };
@@ -693,7 +701,7 @@ impl Hub {
             return self.fail(conn, id, error);
         }
         if let Err(e) = self.settle_owed(&sid) {
-            return self.fail(conn, id, store_error(&e));
+            return self.fail(conn, id, WireError::from(&e));
         }
         if let Some(row) = self.sessions.rows.get_mut(&sid) {
             row.held_compact = Some(HeldCompact { conn, id, compact });
@@ -736,7 +744,7 @@ impl Hub {
             }
             _ => {
                 if let Err(e) = self.settle_owed(&sid) {
-                    return self.fail(conn, id, store_error(&e));
+                    return self.fail(conn, id, WireError::from(&e));
                 }
                 let updated = self.lock.open_session(&sid).and_then(|mut session| {
                     session.update(update.title, update.compaction)?;
@@ -749,7 +757,7 @@ impl Hub {
                         }
                         self.conns.respond(conn, ResFrame::ok(id, None));
                     }
-                    Err(e) => self.fail(conn, id, store_error(&e)),
+                    Err(e) => self.fail(conn, id, WireError::from(&e)),
                 }
             }
         }
@@ -771,7 +779,7 @@ impl Hub {
             WorkerOf::None | WorkerOf::Stopping => {
                 let message = format!("no callback call {} is pending", result.call_id);
                 log::debug(format_args!("session {sid}: {message}"));
-                self.fail(conn, id, wire(ErrorCode::NotFound, None, message));
+                self.fail(conn, id, WireError::new(ErrorCode::NotFound, None, message));
             }
         }
     }

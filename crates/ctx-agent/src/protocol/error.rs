@@ -10,6 +10,16 @@ pub struct WireError {
     pub reason: Option<ErrorReason>,
 }
 
+impl WireError {
+    pub fn new(code: ErrorCode, reason: Option<ErrorReason>, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            reason,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {

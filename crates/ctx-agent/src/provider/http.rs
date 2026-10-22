@@ -592,10 +592,7 @@ mod tests {
             Some(start + Duration::from_millis(300)),
             Timeout::Connect,
         );
-        assert!(
-            matches!(failed, Err(ureq::Error::Timeout(Timeout::Connect))),
-            "{failed:?}"
-        );
+        assert_matches!(failed, Err(ureq::Error::Timeout(Timeout::Connect)));
         assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

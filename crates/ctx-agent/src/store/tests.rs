@@ -14,8 +14,8 @@ use tempfile::TempDir;
 use super::lock::SessionLock;
 use super::*;
 use crate::protocol::{
-    CompactionTrigger, Dialect, Effort, InlineProvider, ItemRange, Origin, Reason, SessionState,
-    Stop, Usage,
+    CompactionTrigger, Dialect, Effort, ErrorCode, ErrorReason, InlineProvider, ItemRange, Origin,
+    Reason, SessionState, Stop, Usage, WireError,
 };
 
 const CONTEXT: &str = "<environment>\n</environment>";
@@ -1516,6 +1516,44 @@ fn attachment_names_cannot_leave_the_files_directory() {
         );
     }
     assert!(!dir(&sup, &sid).join(FILES).exists());
+}
+
+#[test]
+fn store_errors_map_to_wire_codes() {
+    let session = || "s0123456789ab".to_owned();
+    for (error, code, reason) in [
+        (
+            StoreError::OwnedElsewhere { session: session() },
+            ErrorCode::Conflict,
+            Some(ErrorReason::OwnedElsewhere),
+        ),
+        (
+            StoreError::NotFound { session: session() },
+            ErrorCode::NotFound,
+            None,
+        ),
+        (
+            StoreError::Incomplete { session: session() },
+            ErrorCode::NotFound,
+            None,
+        ),
+        (
+            StoreError::Ended { session: session() },
+            ErrorCode::Conflict,
+            Some(ErrorReason::Ended),
+        ),
+        (
+            StoreError::BadFileName { name: "a/b".into() },
+            ErrorCode::Invalid,
+            None,
+        ),
+        (StoreError::Stopped, ErrorCode::Internal, None),
+    ] {
+        assert_eq!(
+            WireError::from(&error),
+            WireError::new(code, reason, error.to_string())
+        );
+    }
 }
 
 #[test]

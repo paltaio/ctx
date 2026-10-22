@@ -430,10 +430,7 @@ impl LiveTail {
         self.last_sent = Some(now);
         self.sent_tail.push_str(&chunk);
         let over = self.sent_tail.len().saturating_sub(LIVE_BYTES);
-        let mut cut = over;
-        while !self.sent_tail.is_char_boundary(cut) {
-            cut += 1;
-        }
+        let cut = self.sent_tail.ceil_char_boundary(over);
         self.sent_tail.drain(..cut);
         Some(chunk)
     }

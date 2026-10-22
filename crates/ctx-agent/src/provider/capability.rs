@@ -600,6 +600,8 @@ fn glob_match(glob: &str, name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     fn source<'a>(
@@ -920,7 +922,7 @@ mod tests {
         let err = opus
             .check(Dialect::Anthropic, "claude-opus-5-5", Some(Effort::None))
             .expect_err("efforts lack none");
-        assert!(matches!(err, BindingError::Effort { .. }), "{err:?}");
+        assert_matches!(err, BindingError::Effort { .. });
     }
 
     #[test]

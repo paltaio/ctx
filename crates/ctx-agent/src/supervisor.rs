@@ -162,36 +162,28 @@ enum Msg {
     Signal,
 }
 
-fn wire(code: ErrorCode, reason: Option<ErrorReason>, message: impl Into<String>) -> WireError {
-    WireError {
-        code,
-        message: message.into(),
-        reason,
-    }
-}
-
 fn invalid(message: impl Into<String>) -> WireError {
-    wire(ErrorCode::Invalid, None, message)
+    WireError::new(ErrorCode::Invalid, None, message)
 }
 
 fn internal_error(message: impl Into<String>) -> WireError {
-    wire(ErrorCode::Internal, None, message)
+    WireError::new(ErrorCode::Internal, None, message)
 }
 
 fn not_found(sid: &str) -> WireError {
-    wire(ErrorCode::NotFound, None, format!("no session {sid}"))
+    WireError::new(ErrorCode::NotFound, None, format!("no session {sid}"))
 }
 
 fn conflict(reason: ErrorReason, message: impl Into<String>) -> WireError {
-    wire(ErrorCode::Conflict, Some(reason), message)
+    WireError::new(ErrorCode::Conflict, Some(reason), message)
 }
 
 fn denied(message: impl Into<String>) -> WireError {
-    wire(ErrorCode::Denied, None, message)
+    WireError::new(ErrorCode::Denied, None, message)
 }
 
 fn at_capacity(message: impl Into<String>) -> WireError {
-    wire(ErrorCode::Denied, Some(ErrorReason::AtCapacity), message)
+    WireError::new(ErrorCode::Denied, Some(ErrorReason::AtCapacity), message)
 }
 
 /// The session's worker went away before a request reached it.
@@ -205,19 +197,7 @@ fn ended(sid: &str) -> WireError {
 
 /// Another process holds the session's lock.
 fn owned_elsewhere(sid: &str) -> WireError {
-    store_error(&StoreError::OwnedElsewhere {
+    WireError::from(&StoreError::OwnedElsewhere {
         session: sid.to_owned(),
     })
-}
-
-fn store_error(e: &StoreError) -> WireError {
-    match e {
-        StoreError::OwnedElsewhere { .. } => conflict(ErrorReason::OwnedElsewhere, e.to_string()),
-        StoreError::NotFound { .. } | StoreError::Incomplete { .. } => {
-            wire(ErrorCode::NotFound, None, e.to_string())
-        }
-        StoreError::Ended { session } => ended(session),
-        StoreError::BadFileName { .. } => invalid(e.to_string()),
-        _ => internal_error(e.to_string()),
-    }
 }

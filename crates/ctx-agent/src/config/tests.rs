@@ -372,9 +372,8 @@ fn a_connect_url_with_user_info_is_refused_without_echoing_it() {
         .expect("empty file")
         .start
         .apply_serve_flags(ServeFlags {
+            listen: ListenFlags::Off,
             connect: Some("ws://agent:s3cret@127.0.0.1:9/c"),
-            no_listen: true,
-            ..ServeFlags::default()
         })
         .expect_err("user info in --connect");
     assert_matches!(
@@ -652,7 +651,10 @@ fn serve_flags_override_the_file() {
 
     let mut s = start("[listen]\nenabled = false\naddr = \"127.0.0.1:1\"\n");
     s.apply_serve_flags(ServeFlags {
-        listen: Some("[::1]:7421"),
+        listen: ListenFlags::On {
+            addr: "[::1]:7421".parse().expect("socket address"),
+            external: false,
+        },
         ..ServeFlags::default()
     })
     .expect("--listen enables the listener");
@@ -661,9 +663,8 @@ fn serve_flags_override_the_file() {
 
     let mut s = start("");
     s.apply_serve_flags(ServeFlags {
+        listen: ListenFlags::Off,
         connect: Some("wss://fleet.example/c"),
-        no_listen: true,
-        ..ServeFlags::default()
     })
     .expect("connect only");
     assert!(!s.listen.enabled);
@@ -685,12 +686,22 @@ fn serve_flags_override_the_file() {
 
     let mut s = start("");
     s.apply_serve_flags(ServeFlags {
-        listen: Some("0.0.0.0:7420"),
-        listen_external: true,
+        listen: ListenFlags::On {
+            addr: "0.0.0.0:7420".parse().expect("socket address"),
+            external: true,
+        },
         ..ServeFlags::default()
     })
     .expect("external listener");
     assert!(s.listen.external);
+
+    let mut s = start("[listen]\naddr = \"192.168.1.5:7420\"\n");
+    s.apply_serve_flags(ServeFlags {
+        listen: ListenFlags::External,
+        ..ServeFlags::default()
+    })
+    .expect("--listen-external alone");
+    assert!(s.listen.enabled && s.listen.external);
 }
 
 #[test]
@@ -702,47 +713,6 @@ fn serve_flag_errors() {
             .apply_serve_flags(flags)
     }
     let flags = ServeFlags::default;
-    assert_matches!(
-        apply(
-            "",
-            ServeFlags {
-                no_listen: true,
-                listen: Some("127.0.0.1:1"),
-                ..flags()
-            }
-        ),
-        Err(ConfigError::Flag {
-            flag: "--no-listen",
-            ..
-        })
-    );
-    assert_matches!(
-        apply(
-            "",
-            ServeFlags {
-                no_listen: true,
-                listen_external: true,
-                ..flags()
-            }
-        ),
-        Err(ConfigError::Flag {
-            flag: "--no-listen",
-            ..
-        })
-    );
-    assert_matches!(
-        apply(
-            "",
-            ServeFlags {
-                listen: Some("localhost:7420"),
-                ..flags()
-            }
-        ),
-        Err(ConfigError::Flag {
-            flag: "--listen",
-            ..
-        })
-    );
     assert_matches!(
         apply(
             "",
@@ -781,7 +751,7 @@ fn serve_flag_errors() {
         apply(
             "",
             ServeFlags {
-                no_listen: true,
+                listen: ListenFlags::Off,
                 ..flags()
             }
         ),

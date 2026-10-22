@@ -28,6 +28,8 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::protocol::{ErrorCode, ErrorReason, WireError};
+
 pub use credentials::{CredId, Credentials};
 pub use evict::{Activity, Eviction, RemovedArchive, SpillCaps, StoreCap, store_cap};
 pub use index::{IndexEntry, Scan};
@@ -314,3 +316,20 @@ impl fmt::Display for StoreError {
 }
 
 impl std::error::Error for StoreError {}
+
+impl From<&StoreError> for WireError {
+    fn from(e: &StoreError) -> Self {
+        let (code, reason) = match e {
+            StoreError::OwnedElsewhere { .. } => {
+                (ErrorCode::Conflict, Some(ErrorReason::OwnedElsewhere))
+            }
+            StoreError::NotFound { .. } | StoreError::Incomplete { .. } => {
+                (ErrorCode::NotFound, None)
+            }
+            StoreError::Ended { .. } => (ErrorCode::Conflict, Some(ErrorReason::Ended)),
+            StoreError::BadFileName { .. } => (ErrorCode::Invalid, None),
+            _ => (ErrorCode::Internal, None),
+        };
+        Self::new(code, reason, e.to_string())
+    }
+}

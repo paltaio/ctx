@@ -25,7 +25,8 @@ pub use check::{
 
 use crate::protocol::{Auth, Capabilities, Dialect, InlineProvider, Secret, header_names};
 
-const SOCKET_ADDR_EXPECTED: &str =
+/// Why a `listen.addr` or `--listen` value is refused.
+pub const SOCKET_ADDR_EXPECTED: &str =
     "expected an IP socket address such as 127.0.0.1:7420 or [::1]:7420";
 
 /// Which command reads the file. The supervisor also checks its
@@ -462,12 +463,25 @@ impl fmt::Display for KeyError {
 
 impl std::error::Error for KeyError {}
 
+/// The `serve` listener flags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ListenFlags {
+    /// None given: the file decides.
+    #[default]
+    Keep,
+    /// `--listen-external` alone: sets `listen.external`.
+    External,
+    /// `--no-listen`: turns the listener off.
+    Off,
+    /// `--listen`: sets the address and turns the listener on, whatever
+    /// `listen.enabled` says.
+    On { addr: SocketAddr, external: bool },
+}
+
 /// The `serve` flags that override the file.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ServeFlags<'a> {
-    pub listen: Option<&'a str>,
-    pub listen_external: bool,
-    pub no_listen: bool,
+    pub listen: ListenFlags,
     pub connect: Option<&'a str>,
 }
 
@@ -475,22 +489,15 @@ impl Start {
     /// Applies the `serve` flags over the file, then checks that the
     /// listener address is allowed and that something is served.
     pub fn apply_serve_flags(&mut self, flags: ServeFlags<'_>) -> Result<(), ConfigError> {
-        if flags.no_listen && (flags.listen.is_some() || flags.listen_external) {
-            return Err(ConfigError::Flag {
-                flag: "--no-listen",
-                reason: "cannot be combined with --listen or --listen-external".into(),
-            });
-        }
-        if let Some(addr) = flags.listen {
-            self.listen.addr = addr.parse().map_err(|_| ConfigError::Flag {
-                flag: "--listen",
-                reason: SOCKET_ADDR_EXPECTED.into(),
-            })?;
-            self.listen.enabled = true;
-        }
-        self.listen.external |= flags.listen_external;
-        if flags.no_listen {
-            self.listen.enabled = false;
+        match flags.listen {
+            ListenFlags::Keep => {}
+            ListenFlags::External => self.listen.external = true,
+            ListenFlags::Off => self.listen.enabled = false,
+            ListenFlags::On { addr, external } => {
+                self.listen.addr = addr;
+                self.listen.enabled = true;
+                self.listen.external |= external;
+            }
         }
         if let Some(url) = flags.connect {
             let url =

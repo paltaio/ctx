@@ -341,14 +341,7 @@ fn is_overflow(
 
 /// `value` cut to at most `max` bytes at a character boundary.
 pub(crate) fn cut(value: &str, max: usize) -> &str {
-    if value.len() <= max {
-        return value;
-    }
-    let mut end = max;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    &value[..end]
+    &value[..value.floor_char_boundary(max)]
 }
 
 /// A delay in seconds, or an HTTP date.

@@ -17,7 +17,7 @@ use super::conn::{publish, publish_event};
 use super::hub::{Hub, Timer, Waiting};
 use super::recovery::crash_detail;
 use super::rows::{HeldCompact, Owed};
-use super::{ConnId, Msg, WorkerId, cap, gone, internal_error, store_error, worker_conn};
+use super::{ConnId, Msg, WorkerId, cap, gone, internal_error, worker_conn};
 use crate::config::KeySource;
 use crate::internal::{
     self, Forwarded, Init, InitConfig, Payload, ResolvedProvider, Shutdown, ShutdownReason, Slot,
@@ -1156,7 +1156,7 @@ impl Hub {
             };
             match (forward.kind, record_error) {
                 (ForwardKind::Interrupt, None) => self.conns.respond(conn, ResFrame::ok(id, None)),
-                (ForwardKind::Interrupt, Some(e)) => self.fail(conn, id, store_error(e)),
+                (ForwardKind::Interrupt, Some(e)) => self.fail(conn, id, WireError::from(e)),
                 _ => self.fail(conn, id, exited()),
             }
         }

@@ -1,6 +1,7 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use ctx_agent::config::{ListenFlags, SOCKET_ADDR_EXPECTED};
 use ctx_agent::log::Level;
 use ctx_agent::update::Mode;
 
@@ -17,9 +18,7 @@ pub(crate) enum Command {
 pub(crate) struct Serve {
     pub(crate) config: Option<PathBuf>,
     pub(crate) state_dir: Option<PathBuf>,
-    pub(crate) listen: Option<String>,
-    pub(crate) listen_external: bool,
-    pub(crate) no_listen: bool,
+    pub(crate) listen: ListenFlags,
     pub(crate) connect: Option<String>,
     pub(crate) log_level: Option<Level>,
 }
@@ -74,6 +73,11 @@ pub(crate) enum UsageError {
         command: &'static str,
         flags: [&'static str; 2],
     },
+    InvalidFlag {
+        command: &'static str,
+        flag: &'static str,
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for UsageError {
@@ -105,6 +109,11 @@ impl fmt::Display for UsageError {
                 command,
                 flags: [a, b],
             } => write!(f, "ctx-agent {command}: {a} and {b} cannot be combined"),
+            Self::InvalidFlag {
+                command,
+                flag,
+                reason,
+            } => write!(f, "ctx-agent {command}: {flag}: {reason}"),
         }
     }
 }
@@ -130,18 +139,40 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, U
 
 fn parse_serve(mut args: Args<impl Iterator<Item = String>>) -> Result<Serve, UsageError> {
     let mut serve = Serve::default();
+    let mut listen: Option<String> = None;
+    let (mut external, mut off) = (false, false);
     while let Some(arg) = args.rest.next() {
         match arg.as_str() {
             "--config" => args.set(&mut serve.config, "--config")?,
             "--state-dir" => args.set(&mut serve.state_dir, "--state-dir")?,
-            "--listen" => args.set(&mut serve.listen, "--listen")?,
-            "--listen-external" => serve.listen_external = true,
-            "--no-listen" => serve.no_listen = true,
+            "--listen" => args.set(&mut listen, "--listen")?,
+            "--listen-external" => external = true,
+            "--no-listen" => off = true,
             "--connect" => args.set(&mut serve.connect, "--connect")?,
             "--log-level" => args.set_log_level(&mut serve.log_level)?,
             _ => return Err(args.unknown(arg)),
         }
     }
+    serve.listen = match (listen, external, off) {
+        (None, false, false) => ListenFlags::Keep,
+        (None, true, false) => ListenFlags::External,
+        (None, false, true) => ListenFlags::Off,
+        (Some(addr), external, false) => ListenFlags::On {
+            addr: addr.parse().map_err(|_| UsageError::InvalidFlag {
+                command: "serve",
+                flag: "--listen",
+                reason: SOCKET_ADDR_EXPECTED,
+            })?,
+            external,
+        },
+        (_, _, true) => {
+            return Err(UsageError::InvalidFlag {
+                command: "serve",
+                flag: "--no-listen",
+                reason: "cannot be combined with --listen or --listen-external",
+            });
+        }
+    };
     Ok(serve)
 }
 
@@ -308,7 +339,6 @@ mod tests {
             "--listen",
             "0.0.0.0:7420",
             "--listen-external",
-            "--no-listen",
             "--connect",
             "wss://example.com/ws",
             "--log-level",
@@ -319,14 +349,53 @@ mod tests {
             Ok(Command::Serve(Serve {
                 config: Some("/etc/a.toml".into()),
                 state_dir: Some("/var/a".into()),
-                listen: Some("0.0.0.0:7420".into()),
-                listen_external: true,
-                no_listen: true,
+                listen: ListenFlags::On {
+                    addr: "0.0.0.0:7420".parse().expect("socket address"),
+                    external: true,
+                },
                 connect: Some("wss://example.com/ws".into()),
                 log_level: Some(Level::Debug),
             }))
         );
         assert_eq!(run(&["serve"]), Ok(Command::Serve(Serve::default())));
+    }
+
+    #[test]
+    fn serve_listener_flags() {
+        let listen = |args: &[&str]| match run(args) {
+            Ok(Command::Serve(serve)) => Ok(serve.listen),
+            Ok(other) => Err(format!("{other:?}")),
+            Err(err) => Err(err.to_string()),
+        };
+        assert_eq!(listen(&["serve"]), Ok(ListenFlags::Keep));
+        assert_eq!(
+            listen(&["serve", "--listen-external"]),
+            Ok(ListenFlags::External)
+        );
+        assert_eq!(listen(&["serve", "--no-listen"]), Ok(ListenFlags::Off));
+        assert_eq!(
+            listen(&["serve", "--listen", "[::1]:7421"]),
+            Ok(ListenFlags::On {
+                addr: "[::1]:7421".parse().expect("socket address"),
+                external: false,
+            })
+        );
+        let combined = Err(
+            "ctx-agent serve: --no-listen: cannot be combined with --listen or --listen-external"
+                .to_owned(),
+        );
+        assert_eq!(
+            listen(&["serve", "--no-listen", "--listen", "localhost:1"]),
+            combined
+        );
+        assert_eq!(
+            listen(&["serve", "--listen-external", "--no-listen"]),
+            combined
+        );
+        assert_eq!(
+            listen(&["serve", "--listen", "localhost:7420"]),
+            Err(format!("ctx-agent serve: --listen: {SOCKET_ADDR_EXPECTED}"))
+        );
     }
 
     #[test]

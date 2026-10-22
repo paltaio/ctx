@@ -60,9 +60,7 @@ pub(crate) fn serve(args: &Serve) -> Result<Options, StartError> {
     let config = file.load()?;
     let mut start = config.start;
     start.apply_serve_flags(ServeFlags {
-        listen: args.listen.as_deref(),
-        listen_external: args.listen_external,
-        no_listen: args.no_listen,
+        listen: args.listen,
         connect: args.connect.as_deref(),
     })?;
     let state_dir = start.state_dir(args.state_dir.as_deref())?;
@@ -123,6 +121,8 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
+    use ctx_agent::config::ListenFlags;
+
     use super::*;
 
     fn serve_args(dir: &Path, extra: impl FnOnce(&mut Serve)) -> Serve {
@@ -152,7 +152,7 @@ mod tests {
     fn serve_without_the_listener_needs_no_token() {
         let tmp = tempfile::tempdir().expect("temp dir");
         let args = serve_args(tmp.path(), |a| {
-            a.no_listen = true;
+            a.listen = ListenFlags::Off;
             a.connect = Some("ws://127.0.0.1:9/agents".into());
         });
         let options = serve(&args).expect("connect-only start");
@@ -197,7 +197,12 @@ mod tests {
     #[test]
     fn serve_start_failures() {
         let tmp = tempfile::tempdir().expect("temp dir");
-        let external = serve_args(tmp.path(), |a| a.listen = Some("0.0.0.0:7420".into()));
+        let external = serve_args(tmp.path(), |a| {
+            a.listen = ListenFlags::On {
+                addr: "0.0.0.0:7420".parse().expect("socket address"),
+                external: false,
+            };
+        });
         let err = serve(&external).expect_err("non-loopback needs --listen-external");
         assert_matches!(err, StartError::Config(ConfigError::NotLoopback(_)));
         assert!(
@@ -205,7 +210,7 @@ mod tests {
                 && err.to_string().contains("--listen-external")
         );
 
-        let nothing = serve_args(tmp.path(), |a| a.no_listen = true);
+        let nothing = serve_args(tmp.path(), |a| a.listen = ListenFlags::Off);
         assert_matches!(
             serve(&nothing),
             Err(StartError::Config(ConfigError::NothingToServe))
