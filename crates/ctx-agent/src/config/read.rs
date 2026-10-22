@@ -143,10 +143,13 @@ fn limits(key: &str, value: Value) -> Result<Limits> {
             "turn_max_s" => l.turn_max_s = u32_from(p, &value, 1)?,
             "max_steps_per_turn" => l.max_steps_per_turn = u32_from(p, &value, 1)?,
             "max_store_bytes" => l.max_store_bytes = Some(u64_from(p, &value, 1)?),
+            "history_readers" => l.history_readers = Some(u32_from(p, &value, 1)?),
             "max_depth" => l.max_depth = u32_from(p, &value, 0)?,
             "max_live_children" => l.max_live_children = u32_from(p, &value, 0)?,
             "max_tree_spawns" => l.max_tree_spawns = u32_from(p, &value, 0)?,
-            "thread_stack_bytes" => l.thread_stack_bytes = u64_from(p, &value, 1 << 16)?,
+            "thread_stack_bytes" => {
+                l.thread_stack_bytes = u64_from(p, &value, super::MIN_THREAD_STACK_BYTES)?;
+            }
             _ => return Err(unknown(p)),
         }
     }

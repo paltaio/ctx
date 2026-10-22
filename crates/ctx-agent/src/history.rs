@@ -11,13 +11,17 @@ use serde_json::Value;
 use crate::base64;
 use crate::log;
 use crate::protocol::{
-    AssistantItem, AssistantPart, CompactionItem, HistoryItem, ItemPart, SessionHistoryOk,
+    AssistantItem, AssistantPart, CompactionItem, HistoryItem, ItemPart, PROTO_VERSION,
     ToolResultItem, UserItem,
 };
-use crate::store::{self, Item, NeutralPart, SkippedLine, StateDir, StoreError, StoredPart};
+use crate::store::{self, HistoryInfo, Item, NeutralPart, StateDir, StoreError, StoredPart};
+use crate::transport::Encoded;
 
 /// Bytes kept free in a frame around an item or a page of items.
 const FRAME_SLACK: u64 = 65_536;
+/// The most of `limit_bytes` a page's buffer is allocated for up front;
+/// larger pages grow it as items are added.
+const PAGE_CAPACITY: u64 = 256 << 10;
 /// What `"data":"",` adds to an image or file part, besides the base64.
 const DATA_FIELD: u64 = 10;
 
@@ -347,64 +351,120 @@ fn counted(value: &impl Serialize) -> u64 {
     }
 }
 
-/// The items of one history page and their JSON length, one byte per
-/// separator included.
-#[derive(Debug)]
-struct Page {
-    items: Vec<HistoryItem>,
+/// A `session.history` response frame as its items are fitted: the
+/// envelope, then each item, separated by commas.
+struct Frame {
+    buf: Vec<u8>,
+    items: usize,
+    /// The JSON length of the items, one byte per separator included.
     bytes: u64,
     limit: u64,
+    failed: Option<serde_json::Error>,
 }
 
-impl Page {
-    /// Whether an item of `len` bytes joins the page: always into an empty
-    /// page, otherwise when the page stays within its limit.
-    fn fits(&self, len: u64) -> bool {
-        self.items.is_empty() || self.bytes + 1 + len <= self.limit
+impl Frame {
+    fn new(id: &str, limit_bytes: u32) -> Self {
+        let limit = u64::from(limit_bytes);
+        let mut frame = Self {
+            buf: Vec::with_capacity(
+                usize::try_from(limit.min(PAGE_CAPACITY) + FRAME_SLACK).unwrap_or(0),
+            ),
+            items: 0,
+            bytes: 0,
+            limit,
+            failed: None,
+        };
+        frame.buf.extend_from_slice(
+            format!("{{\"kind\":\"res\",\"v\":{PROTO_VERSION},\"id\":").as_bytes(),
+        );
+        frame.write(&id);
+        frame
+            .buf
+            .extend_from_slice(b",\"ok\":true,\"data\":{\"items\":[");
+        frame
     }
 
-    fn push(&mut self, item: HistoryItem, len: u64) {
-        if !self.items.is_empty() {
-            self.bytes += 1;
+    fn write(&mut self, value: &impl Serialize) {
+        if let Err(e) = serde_json::to_writer(&mut self.buf, value) {
+            self.failed.get_or_insert(e);
         }
-        self.bytes += len;
-        self.items.push(item);
     }
-}
 
-/// One `session.history` page: the items with an id above `after`, from
-/// every segment still on disk, until the next item would take the page
-/// over `limit_bytes`. Also returns the lines the read skipped. Attachment
-/// data is read only for the items the page takes.
-pub(crate) fn page(
-    state: &StateDir,
-    sid: &str,
-    after: u64,
-    limit_bytes: u32,
-    max_frame_bytes: u64,
-) -> Result<(SessionHistoryOk, Vec<SkippedLine>), StoreError> {
-    let dir = state.session(sid)?;
-    let empty = Page {
-        items: Vec::new(),
-        bytes: 0,
-        limit: u64::from(limit_bytes),
-    };
-    let (page, info) = store::read_history(state, sid, after, empty, |page, record| {
-        let fitted = fit(&dir, record, Attachments::Data, max_frame_bytes);
-        if !page.fits(fitted.json_len()) {
+    /// Adds the item when it joins the page: always into an empty page,
+    /// otherwise when the page stays within its limit.
+    fn take(&mut self, fitted: Fitted) -> bool {
+        if self.items > 0 && self.bytes + 1 + fitted.json_len() > self.limit {
             return false;
         }
         let (item, len) = fitted.load();
-        page.push(item, len);
-        true
-    })?;
-    let ok = SessionHistoryOk {
-        items: page.items,
-        more: info.more,
-        first_item: info.first_item,
-        last_item: info.last_item,
-    };
-    Ok((ok, info.skipped))
+        if self.items > 0 {
+            self.buf.push(b',');
+            self.bytes += 1;
+        }
+        self.write(&item);
+        self.bytes += len;
+        self.items += 1;
+        self.failed.is_none()
+    }
+
+    fn finish(mut self, info: &HistoryInfo) -> Result<Encoded, PageError> {
+        if let Some(e) = self.failed {
+            return Err(PageError::Encode(e));
+        }
+        self.buf.extend_from_slice(
+            format!(
+                "],\"more\":{},\"first_item\":{},\"last_item\":{}}}}}",
+                info.more, info.first_item, info.last_item
+            )
+            .as_bytes(),
+        );
+        let text = String::from_utf8(self.buf)
+            .map_err(|e| PageError::Encode(serde::ser::Error::custom(e)))?;
+        Ok(Encoded::from_string(text))
+    }
+}
+
+/// Why a page has no frame.
+#[derive(Debug)]
+pub(crate) enum PageError {
+    Store(StoreError),
+    Encode(serde_json::Error),
+}
+
+impl From<StoreError> for PageError {
+    fn from(e: StoreError) -> Self {
+        Self::Store(e)
+    }
+}
+
+/// The `session.history` request a page answers.
+#[derive(Debug)]
+pub(crate) struct PageRequest<'a> {
+    pub(crate) sid: &'a str,
+    pub(crate) request_id: &'a str,
+    pub(crate) after: u64,
+    pub(crate) limit_bytes: u32,
+}
+
+/// One `session.history` page, as the response frame to the request: the
+/// items with an id above `after`, from every segment still on disk, until
+/// the next item would take the page over `limit_bytes`. Each item is
+/// written into the frame as it is read, and attachment data is read only
+/// for the items the page takes. Also returns the read's [`HistoryInfo`].
+pub(crate) fn page(
+    state: &StateDir,
+    request: &PageRequest<'_>,
+    max_frame_bytes: u64,
+) -> Result<(Encoded, HistoryInfo), PageError> {
+    let dir = state.session(request.sid)?;
+    let (frame, info) = store::read_history(
+        state,
+        request.sid,
+        request.after,
+        || Frame::new(request.request_id, request.limit_bytes),
+        |frame, record| frame.take(fit(&dir, record, Attachments::Data, max_frame_bytes)),
+    )?;
+    Ok((frame.finish(&info)?, info))
 }
 
 #[cfg(test)]
@@ -415,7 +475,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::protocol::{Dialect, Origin, Stop, Usage};
+    use crate::protocol::{Dialect, OkFrame, Origin, SessionHistoryOk, Stop, Usage};
     use crate::store::{
         AssistantRecord, Attachment, InputPart, Native, NewProvider, NewSession, StoredSystem,
         StoredSystemMode, SupervisorLock, SupervisorMode, UserRecord, WorkerSession,
@@ -477,10 +537,16 @@ mod tests {
         }
 
         fn page(&self, after: u64, limit_bytes: u32) -> SessionHistoryOk {
-            let (page, skipped) =
-                page(self.sup.state(), &self.sid, after, limit_bytes, MAX_FRAME).expect("history");
-            assert!(skipped.is_empty());
-            page
+            let request = PageRequest {
+                sid: &self.sid,
+                request_id: "h1",
+                after,
+                limit_bytes,
+            };
+            let (frame, info) = page(self.sup.state(), &request, MAX_FRAME).expect("history");
+            assert!(info.skipped.is_empty());
+            let mut frame: Value = serde_json::from_str(frame.as_str()).expect("the frame is JSON");
+            serde_json::from_value(frame["data"].take()).expect("a history page")
         }
     }
 
@@ -667,6 +733,33 @@ mod tests {
     }
 
     #[test]
+    fn the_frame_is_the_ok_frame_encoding_of_its_page() {
+        let mut fx = Fixture::new();
+        fx.append(text("a"));
+        fx.append(vec![InputPart::Text("see".into()), image(b"12345")]);
+        fx.append(text("c \"quoted\" \u{e9}"));
+        let id = "h\"1\\\u{e9}";
+        for (after, limit) in [(0, 262_144), (1, 1), (0, 120), (1, 400), (4, 262_144)] {
+            let request = PageRequest {
+                sid: &fx.sid,
+                request_id: id,
+                after,
+                limit_bytes: limit,
+            };
+            let (frame, _) = page(fx.sup.state(), &request, MAX_FRAME).expect("page");
+            let mut value: Value = serde_json::from_str(frame.as_str()).expect("the frame is JSON");
+            let parsed: SessionHistoryOk =
+                serde_json::from_value(value["data"].take()).expect("a history page");
+            let expected = Encoded::new(&OkFrame::new(id, &parsed)).expect("encodes");
+            assert_eq!(
+                frame.as_str(),
+                expected.as_str(),
+                "after {after}, limit {limit}"
+            );
+        }
+    }
+
+    #[test]
     fn pages_hold_whole_items_up_to_limit_bytes() {
         let mut fx = Fixture::new();
         for word in ["a", "b", "c", "d"] {
@@ -706,6 +799,28 @@ mod tests {
         let one = fx.page(1, limit);
         assert_eq!(ids(&one), [2]);
         assert!(one.more);
+    }
+
+    #[test]
+    fn an_attachment_removed_before_the_read_is_sent_without_data() {
+        let mut fx = Fixture::new();
+        fx.append(vec![InputPart::Text("see".into()), image(b"12345")]);
+        let files = fx.worker.dir().join("files");
+        for entry in fs::read_dir(&files).expect("files") {
+            fs::remove_file(entry.expect("entry").path()).expect("removed");
+        }
+        let page = fx.page(1, 262_144);
+        let [HistoryItem::User(user)] = page.items.as_slice() else {
+            unreachable!("one user item: {page:?}");
+        };
+        assert_eq!(
+            user.content[1],
+            ItemPart::Image {
+                media_type: "image/png".into(),
+                data: None,
+                bytes: 0,
+            }
+        );
     }
 
     #[test]

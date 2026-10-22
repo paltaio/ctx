@@ -11,6 +11,7 @@ mod connect;
 mod end;
 mod hub;
 mod listen;
+mod readers;
 mod recovery;
 mod route;
 mod rows;
@@ -160,6 +161,12 @@ enum Msg {
     },
     /// SIGTERM or SIGINT.
     Signal,
+    /// History reader `reader` finished its task `seq`.
+    History {
+        reader: usize,
+        seq: u64,
+        done: readers::Done,
+    },
 }
 
 fn invalid(message: impl Into<String>) -> WireError {

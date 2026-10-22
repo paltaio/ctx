@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::lock::SessionLock;
+use super::record::{self, Prefix};
+use super::segment;
 use super::*;
 use crate::protocol::{
     CompactionTrigger, Dialect, Effort, ErrorCode, ErrorReason, InlineProvider, ItemRange, Origin,
@@ -241,7 +243,7 @@ fn pending_qs(worker: &WorkerSession) -> Vec<u64> {
 }
 
 fn history_ids(sup: &SupervisorLock, sid: &str, after: u64) -> (Vec<u64>, HistoryInfo) {
-    read_history(sup.state(), sid, after, Vec::new(), |ids, item| {
+    read_history(sup.state(), sid, after, Vec::new, |ids, item| {
         ids.push(item.id());
         true
     })
@@ -1009,7 +1011,7 @@ fn history_reads_every_segment_once_by_ascending_id() {
     assert_eq!((info.first_item, info.last_item, info.more), (1, 7, false));
     assert_eq!(history_ids(&sup, &sid, 4).0, [5, 6, 7]);
 
-    let (taken, info) = read_history(sup.state(), &sid, 0, Vec::new(), |ids, item| {
+    let (taken, info) = read_history(sup.state(), &sid, 0, Vec::new, |ids, item| {
         if ids.len() == 3 {
             return false;
         }
@@ -1038,8 +1040,8 @@ fn unknown_kinds_and_bad_middle_lines_are_skipped() {
          {\"k\":\"meta\",\"at\":\"2099-01-01T00:00:00.000Z\",\"title\":\"kept\"}\n",
     );
     let scan = sup.scan().expect("scan");
-    let skipped: Vec<_> = scan.skipped.iter().map(|s| s.line).collect();
-    assert_eq!(skipped, [3, 4, 5]);
+    let skipped: Vec<_> = scan.skipped.iter().map(|s| s.at).collect();
+    assert_eq!(skipped, [3, 4, 5].map(LineAt::Number));
     assert_eq!(scan.skipped[0].session, sid);
     assert_eq!(scan.skipped[0].file, path);
     let summary = &scan.entries[0].summary;
@@ -1047,9 +1049,20 @@ fn unknown_kinds_and_bad_middle_lines_are_skipped() {
     assert_eq!(summary.updated(), "2099-01-01T00:00:00.000Z");
 
     let (_, loaded) = WorkerSession::open(sup.state(), &sid).expect("worker");
-    let lines: Vec<_> = loaded.skipped.iter().map(|s| s.line).collect();
-    assert_eq!(lines, [3, 4, 5]);
-    assert_eq!(history_ids(&sup, &sid, 0).1.skipped.len(), 3);
+    let lines: Vec<_> = loaded.skipped.iter().map(|s| s.at).collect();
+    assert_eq!(lines, [3, 4, 5].map(LineAt::Number));
+    let text = fs::read_to_string(&path).expect("transcript");
+    let offset = |needle: &str| text.find(needle).expect("the line is there") as u64;
+    let read: Vec<_> = history_ids(&sup, &sid, 0)
+        .1
+        .skipped
+        .iter()
+        .map(|s| s.at)
+        .collect();
+    assert_eq!(
+        read,
+        [offset("{\"k\":\"note\""), offset("not json")].map(LineAt::Offset)
+    );
 }
 
 fn header_line(sup: &SupervisorLock, sid: &str) -> String {
@@ -1690,4 +1703,385 @@ fn descendants_and_single_session_reads_come_from_disk() {
         summary.pending()[0].provider,
         Some(ProviderRef::Profile("other".into()))
     );
+}
+
+/// The largest `limit_bytes` the default `max_frame_bytes` allows.
+fn most_limit_bytes() -> u64 {
+    crate::history::item_limit(crate::config::Limits::default().max_frame_bytes)
+}
+
+/// A tool result of a few KiB, its text full of characters JSON escapes.
+fn bulky_result(turn: u64, call_id: &str) -> Item {
+    let mut item = tool_result(turn, call_id);
+    if let Item::ToolResult(result) = &mut item {
+        result.content = vec![StoredPart::Text {
+            text: format!("line \"{turn}\" \u{e9}\\\n").repeat(150),
+        }];
+    }
+    item
+}
+
+/// Appends turns `turns`: a user item, an assistant item with a call, its
+/// tool result and a turn end each. Returns the items as stored.
+fn write_turns(worker: &mut WorkerSession, turns: std::ops::Range<u64>) -> Vec<Item> {
+    let mut items = Vec::new();
+    for turn in turns {
+        let call = format!("call-{turn}");
+        let text = format!("turn {turn}: \"go\"");
+        for item in [
+            user(turn, &text, Vec::new()),
+            assistant(turn, &[&call]),
+            bulky_result(turn, &call),
+        ] {
+            items.push(worker.append_item(item).expect("item"));
+        }
+        worker
+            .append_state(state(SessionState::Completed, turn))
+            .expect("turn end");
+    }
+    items
+}
+
+/// A session of `turns` turns per segment and one rewrite per entry of
+/// `tails`, each keeping that many of the segment's last items.
+fn segmented(sup: &SupervisorLock, turns: u64, tails: &[usize]) -> String {
+    let sid = create(sup, None);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    let mut next = 1;
+    let mut items = write_turns(&mut worker, next..next + turns);
+    next += turns;
+    for &tail in tails {
+        let kept = items[items.len() - tail..]
+            .iter()
+            .cloned()
+            .map(TailRecord::Item)
+            .collect();
+        let to = items[items.len() - tail - 1].id();
+        worker
+            .rewrite(compaction(next - 1, 2, to), kept)
+            .expect("rewrite");
+        items = write_turns(&mut worker, next..next + turns);
+        next += turns;
+    }
+    sid
+}
+
+/// Takes items while their stored JSON fits in `limit` bytes, the first
+/// one always.
+fn paging(limit: u64) -> impl FnMut(&mut (Vec<u64>, u64), Item) -> bool + Copy {
+    move |(ids, bytes): &mut (Vec<u64>, u64), item: Item| {
+        let id = item.id();
+        let len = serde_json::to_vec(&Record::from(item))
+            .expect("encodes")
+            .len() as u64;
+        if !ids.is_empty() && *bytes + 1 + len > limit {
+            return false;
+        }
+        *bytes += len + 1;
+        ids.push(id);
+        true
+    }
+}
+
+/// Reads every page of the session, for every `after` from 0 to one past
+/// its last item and four page sizes, by bisection and by the full scan,
+/// and checks they agree. A read of an `after` in `unseen` that did not
+/// fall back to the scan is not checked: the bisection can step over two
+/// lines out of order there without reading them. Returns how many reads
+/// fell back to the scan.
+fn compare_reads(sup: &SupervisorLock, sid: &str, unseen: std::ops::Range<u64>) -> usize {
+    let mut first_len = 0;
+    let ((), full) = segment::scan_history(sup.state(), sid, 1, (), |(), item| {
+        first_len = serde_json::to_vec(&Record::from(item))
+            .expect("encodes")
+            .len() as u64;
+        false
+    })
+    .expect("full scan");
+    let mut fell_back = 0;
+    for after in 0..=full.last_item + 1 {
+        for limit in [1, first_len, 262_144, most_limit_bytes()] {
+            let case = format!("{sid}: after {after}, limit {limit}");
+            let ((read, _), info) =
+                read_history(sup.state(), sid, after, || (Vec::new(), 0), paging(limit))
+                    .expect("page read");
+            let ((scanned, _), expected) =
+                segment::scan_history(sup.state(), sid, after, (Vec::new(), 0), paging(limit))
+                    .expect("full scan");
+            fell_back += usize::from(info.unordered.is_some());
+            if info.unordered.is_none() && unseen.contains(&after) {
+                assert!(read.iter().all(|&id| id > after), "{case}");
+                continue;
+            }
+            assert_eq!(read, scanned, "{case}");
+            assert_eq!(
+                (info.more, info.first_item, info.last_item),
+                (expected.more, expected.first_item, expected.last_item),
+                "{case}"
+            );
+        }
+    }
+    fell_back
+}
+
+/// Rewrites a segment file line by line.
+fn edit_lines(path: &Path, edit: impl FnOnce(&mut Vec<String>)) {
+    let text = fs::read_to_string(path).expect("segment");
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    edit(&mut lines);
+    let mut text = lines.join("\n");
+    text.push('\n');
+    fs::write(path, text).expect("segment written");
+}
+
+/// The indexes of the item lines after a segment's first `skip` lines.
+fn item_lines(lines: &[String], skip: usize) -> Vec<usize> {
+    lines
+        .iter()
+        .enumerate()
+        .skip(skip)
+        .filter(|(_, line)| {
+            ["user", "assistant", "tool_result", "compaction"]
+                .iter()
+                .any(|kind| line.starts_with(&format!("{{\"k\":\"{kind}\"")))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The middle item line after a segment's first `skip` lines.
+fn middle_item(lines: &[String], skip: usize) -> usize {
+    let items = item_lines(lines, skip);
+    items[items.len() / 2]
+}
+
+/// An item line keeping the `k`, `at` and `id` of `line`, whose record no
+/// longer parses.
+fn broken_record(line: &str) -> String {
+    let value: Value = serde_json::from_str(line).expect("JSON line");
+    format!(
+        "{{\"k\":{},\"at\":{},\"id\":{},\"turn\":\"late\"}}",
+        value["k"], value["at"], value["id"]
+    )
+}
+
+/// What the page read of `after` 0 with the largest limit reports.
+fn whole_read(sup: &SupervisorLock, sid: &str) -> HistoryInfo {
+    read_history(
+        sup.state(),
+        sid,
+        0,
+        || (Vec::new(), 0),
+        paging(most_limit_bytes()),
+    )
+    .expect("page read")
+    .1
+}
+
+#[test]
+fn the_prefix_places_lines_this_build_writes() {
+    let line = |record: &Record| serde_json::to_vec(record).expect("encodes");
+    let Item::User(user) = user(3, "hi", Vec::new()).stamped(42, now()) else {
+        unreachable!("a user item");
+    };
+    assert_eq!(
+        Prefix::read(&line(&Record::User(user))),
+        Prefix::Item(record::Kind::User, 42)
+    );
+    let Item::ToolResult(result) = tool_result(3, "c").stamped(43, now()) else {
+        unreachable!("a tool result");
+    };
+    assert_eq!(
+        Prefix::read(&line(&Record::ToolResult(result))),
+        Prefix::Item(record::Kind::ToolResult, 43)
+    );
+    assert_eq!(
+        Prefix::read(&line(&Record::State(state(SessionState::Completed, 1)))),
+        Prefix::Other
+    );
+    for unknown in [
+        &br#"{"k":"user","at":"x","id":007,"turn":1}"#[..],
+        br#"{"k":"user","at":"x","id":18446744073709551616}"#,
+        br#"{"k":"user","at":"x\"y","id":1}"#,
+        br#"{"k":"user","at":"x","id":1 }"#,
+        br#"{"at":"x","k":"user","id":1}"#,
+        br#"{"k":"note","at":"x"}"#,
+        b"not json",
+    ] {
+        assert_eq!(
+            Prefix::read(unknown),
+            Prefix::Unknown,
+            "{}",
+            String::from_utf8_lossy(unknown)
+        );
+    }
+    assert_eq!(
+        Prefix::read(br#"{"k":"compaction","at":"x","id":0}"#),
+        Prefix::Item(record::Kind::Compaction, 0)
+    );
+}
+
+#[test]
+fn page_reads_match_the_full_scan_across_segments_and_rewrites() {
+    let (_tmp, sup) = serve();
+    for (turns, tails) in [(20, &[][..]), (6, &[1, 3][..]), (6, &[0, 1, 3][..])] {
+        let sid = segmented(&sup, turns, tails);
+        let archives = segment::archives(&dir(&sup, &sid)).expect("archives");
+        assert_eq!(archives.len(), tails.len());
+        assert_eq!(compare_reads(&sup, &sid, 0..0), 0, "tails {tails:?}");
+        assert!(whole_read(&sup, &sid).skipped.is_empty());
+    }
+}
+
+#[test]
+fn page_reads_match_the_full_scan_after_eviction_and_damage() {
+    let (_tmp, sup) = serve();
+    let variant = |edit: &dyn Fn(&Path)| {
+        let sid = segmented(&sup, 6, &[0, 1, 3]);
+        edit(&dir(&sup, &sid));
+        sid
+    };
+    let lowest = variant(&|d| fs::remove_file(d.join("transcript.1.jsonl")).expect("evicted"));
+    let two_lowest = variant(&|d| {
+        for n in [1, 2] {
+            fs::remove_file(d.join(format!("transcript.{n}.jsonl"))).expect("evicted");
+        }
+    });
+    let torn_tail = variant(&|d| {
+        append_raw(
+            &d.join(TRANSCRIPT),
+            r#"{"k":"user","at":"2026-10-22T00:00:00.000Z","id":9999,"turn":30"#,
+        );
+    });
+    for sid in [&lowest, &two_lowest, &torn_tail] {
+        assert_eq!(compare_reads(&sup, sid, 0..0), 0, "{sid}");
+        assert!(whole_read(&sup, sid).skipped.is_empty());
+    }
+    assert_eq!(whole_read(&sup, &lowest).first_item, 20);
+
+    let cut_short = variant(&|d| {
+        edit_lines(&d.join("transcript.2.jsonl"), |lines| {
+            let at = middle_item(lines, 3);
+            let line = &mut lines[at];
+            let half = line.floor_char_boundary(line.len() / 2);
+            line.truncate(half);
+        });
+    });
+    let garbage = variant(&|d| {
+        edit_lines(&d.join(TRANSCRIPT), |lines| {
+            let at = middle_item(lines, 3);
+            lines.insert(at, "garbage".to_owned());
+        });
+    });
+    let unparsed = variant(&|d| {
+        edit_lines(&d.join("transcript.2.jsonl"), |lines| {
+            let last = *item_lines(lines, 3).last().expect("items");
+            lines[last] = broken_record(&lines[last]);
+        });
+        edit_lines(&d.join("transcript.3.jsonl"), |lines| {
+            let at = middle_item(lines, 3);
+            lines[at] = broken_record(&lines[at]);
+        });
+    });
+    for sid in [&cut_short, &garbage, &unparsed] {
+        assert_eq!(compare_reads(&sup, sid, 0..0), 0, "{sid}");
+        let skipped = whole_read(&sup, sid).skipped;
+        assert!(!skipped.is_empty(), "{sid}");
+        assert!(
+            skipped
+                .iter()
+                .all(|line| matches!(line.at, LineAt::Offset(_))),
+            "{skipped:?}"
+        );
+    }
+}
+
+#[test]
+fn swapped_item_lines_fall_back_to_the_full_scan() {
+    let (_tmp, sup) = serve();
+    let sid = segmented(&sup, 6, &[0, 1, 3]);
+    let active = transcript(&sup, &sid);
+    let mut swapped = 0..0;
+    edit_lines(&active, |lines| {
+        let items = item_lines(lines, 3);
+        let (a, b) = (items[items.len() / 2], items[items.len() / 2 + 1]);
+        let id = |line: &str| {
+            serde_json::from_str::<Value>(line).expect("JSON line")["id"]
+                .as_u64()
+                .expect("item id")
+        };
+        swapped = id(&lines[a])..id(&lines[b]);
+        lines.swap(a, b);
+    });
+    let unordered = whole_read(&sup, &sid)
+        .unordered
+        .expect("the read falls back");
+    assert_eq!(unordered.session, sid);
+    assert_eq!(unordered.file, active);
+    let message = unordered.to_string();
+    assert!(message.contains(&sid) && message.contains(&format!("byte {}", unordered.at)));
+    assert!(compare_reads(&sup, &sid, swapped) > 0);
+}
+
+// An unoptimized build needs a larger stack, so this test exists only in release builds.
+#[cfg(not(debug_assertions))]
+#[test]
+fn a_reader_on_the_smallest_stack_serves_items_nested_as_deep_as_serde_json_reads() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let nested = |depth: usize| format!("{}{{}}{}", "{\"a\":".repeat(depth), "}".repeat(depth));
+    let args = (1..1024)
+        .map(nested)
+        .take_while(|args| serde_json::from_str::<Value>(args).is_ok())
+        .last()
+        .expect("nested objects read");
+    let deep = |depth: usize| {
+        let Item::Assistant(mut record) = assistant(1, &[]) else {
+            unreachable!("an assistant item");
+        };
+        record.parts = vec![NeutralPart::ToolCall {
+            call_id: "deep".into(),
+            name: "shell".into(),
+            args: args.clone(),
+            extras: None,
+        }];
+        let mut native = json!([]);
+        for _ in 1..depth {
+            native = Value::Array(vec![native]);
+        }
+        record.native.json = native;
+        Item::Assistant(record).stamped(2, now())
+    };
+    let readable = |item: &Item| {
+        Record::parse(&serde_json::to_vec(&Record::from(item.clone())).expect("encodes")).is_some()
+    };
+    let item = (1..1024)
+        .map(deep)
+        .take_while(readable)
+        .last()
+        .expect("nested native reads");
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    worker.append_item(item).expect("deep item");
+    drop(worker);
+    let state = sup.state().clone();
+    let stack = usize::try_from(crate::config::MIN_THREAD_STACK_BYTES).expect("small");
+    let reader = std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(move || {
+            let request = crate::history::PageRequest {
+                sid: &sid,
+                request_id: "h1",
+                after: 1,
+                limit_bytes: 262_144,
+            };
+            crate::history::page(&state, &request, 8 << 20)
+                .map(|(frame, _)| frame.as_str().to_owned())
+        })
+        .expect("reader starts");
+    let frame = reader
+        .join()
+        .expect("the reader returns")
+        .expect("the page reads");
+    assert!(frame.contains("\"id\":2,"), "{frame}");
+    assert!(frame.contains(&format!("\"args\":{args}")));
 }

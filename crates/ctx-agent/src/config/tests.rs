@@ -46,6 +46,7 @@ fn missing_file_gives_the_defaults() {
     assert!(config.start.listen.enabled && !config.start.listen.external);
     assert_eq!(config.start.limits.max_frame_bytes, 8_388_608);
     assert_eq!(config.start.limits.thread_stack_bytes, 262_144);
+    assert_eq!(config.start.limits.history_readers, None);
     assert_eq!(config.live.cache_ttl, CacheTtl::FiveMinutes);
     assert_eq!(config.live.compaction.percent, 85);
     assert_eq!(config.live.retry.max_attempts, 6);
@@ -77,6 +78,7 @@ allow_http = false
 max_connections = 4
 max_frame_bytes = 1048576
 max_store_bytes = 8388608
+history_readers = 3
 max_depth = 0
 thread_stack_bytes = 65536
 
@@ -125,6 +127,7 @@ efforts = ["none", "low"]
     assert_eq!(config.start.listen.addr.to_string(), "[::1]:7420");
     assert_eq!(config.start.connect.headers["Authorization"], "Bearer x");
     assert_eq!(config.start.limits.max_store_bytes, Some(8_388_608));
+    assert_eq!(config.start.limits.history_readers, Some(3));
     assert_eq!(config.start.limits.max_depth, 0);
     assert_eq!(config.live.default_provider.as_deref(), Some("anthropic"));
     assert!(!config.live.show_reasoning);
@@ -253,6 +256,11 @@ fn values_out_of_range_or_of_the_wrong_type_are_refused() {
             "[limits]\nmax_store_bytes = 9007199254740992\n",
             "limits.max_store_bytes",
             "9007199254740992 is out of range (1 to 9007199254740991)",
+        ),
+        (
+            "[limits]\nhistory_readers = 0\n",
+            "limits.history_readers",
+            "0 is out of range (1 to 4294967295)",
         ),
         (
             "[limits]\nthread_stack_bytes = 4096\n",

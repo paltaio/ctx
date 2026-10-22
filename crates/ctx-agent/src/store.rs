@@ -39,7 +39,7 @@ pub use record::{
     NeutralPart, ProviderRef, Queued, Record, StateRecord, StoredPart, StoredSystem,
     StoredSystemMode, ToolResultRecord, Totals, UserRecord,
 };
-pub use segment::{HistoryInfo, TurnEnd, Turns, read_history, read_turns};
+pub use segment::{HistoryInfo, TurnEnd, Turns, Unordered, read_history, read_turns};
 pub use session::{
     Attachment, ClientInput, Created, InputPart, Loaded, NewCompaction, NewProvider, NewSession,
     QueuedAt, QueuedInput, SupervisorSession, SupervisorState, TailRecord, WorkerSession,
@@ -215,19 +215,32 @@ fn remove_dir_if_present(path: &Path) -> Result<(), StoreError> {
 pub struct SkippedLine {
     pub session: String,
     pub file: PathBuf,
-    /// 1-based.
-    pub line: u64,
+    pub at: LineAt,
+}
+
+/// Where a skipped line is in its file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineAt {
+    /// 1-based, from a read that numbers every line.
+    Number(u64),
+    /// The byte offset where the line starts, from a read that seeks.
+    Offset(u64),
 }
 
 impl fmt::Display for SkippedLine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "session {}: skipped line {} of {}: not a transcript record",
-            self.session,
-            self.line,
-            self.file.display()
-        )
+        let (session, file) = (&self.session, self.file.display());
+        match self.at {
+            LineAt::Number(n) => write!(
+                f,
+                "session {session}: skipped line {n} of {file}: not a transcript record"
+            ),
+            LineAt::Offset(at) => write!(
+                f,
+                "session {session}: skipped the line at byte {at} of {file}: not a transcript \
+                 record"
+            ),
+        }
     }
 }
 

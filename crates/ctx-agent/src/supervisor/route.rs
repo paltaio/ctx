@@ -11,6 +11,7 @@ use serde_json::json;
 use super::accept::{self, NewSend};
 use super::conn::publish_event;
 use super::hub::Hub;
+use super::readers::{Done, Job, Reply};
 use super::rows::{HeldCompact, Parked, Row};
 use super::workers::{ForwardKind, Start};
 use super::{
@@ -433,11 +434,11 @@ impl Hub {
         self.conns.respond(conn, ResFrame::ok(id, None));
     }
 
-    /// Serves a page of history from the session's files, whether or not
-    /// it has a worker.
+    /// Queues a page of history for the readers, whether or not the
+    /// session has a worker. A request the checks refuse is answered at
+    /// once.
     fn history(&mut self, conn: ConnId, id: String, request: &SessionHistory) {
-        let max_frame_bytes = self.limits.max_frame_bytes;
-        let most = history::item_limit(max_frame_bytes);
+        let most = history::item_limit(self.limits.max_frame_bytes);
         if u64::from(request.limit_bytes) > most {
             let message = format!("limit_bytes is over {most}");
             return self.fail(conn, id, invalid(message));
@@ -446,22 +447,33 @@ impl Hub {
         if !self.sessions.rows.contains_key(sid) {
             return self.fail(conn, id, not_found(sid));
         }
-        let read = history::page(
-            self.lock.state(),
-            sid,
-            request.after,
-            request.limit_bytes,
-            max_frame_bytes,
-        );
-        match read {
-            Ok((page, skipped)) => {
-                for line in &skipped {
-                    log::warn(line);
-                }
-                self.reply(conn, id, &page);
-            }
-            Err(e) => self.fail(conn, id, WireError::from(&e)),
+        self.readers.push(Job {
+            conn,
+            id,
+            sid: sid.clone(),
+            after: request.after,
+            limit_bytes: request.limit_bytes,
+        });
+        self.pump_history();
+    }
+
+    /// Starts the history reads free readers can take.
+    fn pump_history(&mut self) {
+        for (conn, id) in self.readers.dispatch() {
+            self.fail(conn, id, internal_error("the history reader stopped"));
         }
+    }
+
+    /// Queues a reader's reply on its connection, unless the request was
+    /// dropped or answered meanwhile, then gives the reader its next read.
+    pub(super) fn history_done(&mut self, reader: usize, seq: u64, done: Done) {
+        if self.readers.finished(reader, seq, done.conn) {
+            match done.reply {
+                Reply::Frame(frame) => self.conns.answer(done.conn, done.id, frame),
+                Reply::Failed(error) => self.fail(done.conn, done.id, error),
+            }
+        }
+        self.pump_history();
     }
 
     fn send(&mut self, conn: ConnId, id: String, send: SessionSend) {

@@ -25,6 +25,9 @@ pub use check::{
 
 use crate::protocol::{Auth, Capabilities, Dialect, InlineProvider, Secret, header_names};
 
+/// The smallest `limits.thread_stack_bytes`.
+pub const MIN_THREAD_STACK_BYTES: u64 = 1 << 16;
+
 /// Why a `listen.addr` or `--listen` value is refused.
 pub const SOCKET_ADDR_EXPECTED: &str =
     "expected an IP socket address such as 127.0.0.1:7420 or [::1]:7420";
@@ -193,6 +196,8 @@ pub struct Limits {
     pub max_steps_per_turn: u32,
     /// Derived from the state directory's filesystem at start when absent.
     pub max_store_bytes: Option<u64>,
+    /// Derived from the host and the mode at start when absent.
+    pub history_readers: Option<u32>,
     pub max_depth: u32,
     pub max_live_children: u32,
     pub max_tree_spawns: u32,
@@ -213,6 +218,7 @@ impl Default for Limits {
             turn_max_s: 3600,
             max_steps_per_turn: 200,
             max_store_bytes: None,
+            history_readers: None,
             max_depth: 3,
             max_live_children: 5,
             max_tree_spawns: 20,

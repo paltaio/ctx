@@ -438,6 +438,56 @@ pub(super) fn item_id(line: &[u8]) -> Option<u64> {
         .and_then(|probe| probe.id)
 }
 
+/// What the first bytes of a line say about it, read without parsing the
+/// line. Records serialize `k`, then `at`, then `id`, so the lines this
+/// build writes read as [`Prefix::Item`] or [`Prefix::Other`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Prefix {
+    /// `{"k":"<item kind>","at":"<text>","id":<digits>` then `,` or `}`.
+    Item(Kind, u64),
+    /// `{"k":"<kind>"` for a kind this build reads that is not an item.
+    Other,
+    /// Anything else: only the probe can tell.
+    Unknown,
+}
+
+impl Prefix {
+    pub(super) fn read(head: &[u8]) -> Self {
+        Self::item(head).unwrap_or(Self::Unknown)
+    }
+
+    fn item(head: &[u8]) -> Option<Self> {
+        let rest = head.strip_prefix(b"{\"k\":\"")?;
+        let end = rest.iter().position(|&b| b == b'"' || b == b'\\')?;
+        let (name, rest) = rest.split_at(end);
+        let kind = match name {
+            b"user" => Kind::User,
+            b"assistant" => Kind::Assistant,
+            b"tool_result" => Kind::ToolResult,
+            b"compaction" => Kind::Compaction,
+            b"header" | b"config" | b"meta" | b"state" | b"queued" | b"clear" => {
+                return (rest.first() == Some(&b'"')).then_some(Self::Other);
+            }
+            _ => return None,
+        };
+        let rest = rest.strip_prefix(b"\",\"at\":\"")?;
+        let end = rest.iter().position(|&b| b == b'"' || b == b'\\')?;
+        let rest = rest[end..].strip_prefix(b"\",\"id\":")?;
+        let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        let text = rest.get(..digits).filter(|d| !d.is_empty())?;
+        if text.len() > 1 && text[0] == b'0' {
+            return None;
+        }
+        if !matches!(rest.get(digits), Some(b',' | b'}')) {
+            return None;
+        }
+        let id = text.iter().try_fold(0u64, |id, &b| {
+            id.checked_mul(10)?.checked_add(u64::from(b - b'0'))
+        })?;
+        Some(Self::Item(kind, id))
+    }
+}
+
 impl Record {
     /// Reads one line; `None` when it is not a record this build reads.
     pub(super) fn parse(line: &[u8]) -> Option<Self> {

@@ -4029,7 +4029,7 @@ fn a_32k_window_summarizes_when_clearing_falls_short() {
                "cache_write_tokens": 0})
     );
     let id = compaction["id"].as_u64().expect("id");
-    let (ids, info) = read_history(&setup.state, &setup.sid, 0, Vec::new(), |ids, item| {
+    let (ids, info) = read_history(&setup.state, &setup.sid, 0, Vec::new, |ids, item| {
         ids.push(item.id());
         true
     })

@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
-use rustls::{ClientConnection, StreamOwned};
+use rustls::{ClientConnection, HandshakeKind, StreamOwned};
 use ureq::config::ConfigBuilder;
 use ureq::typestate::AgentScope;
 use ureq::unversioned::resolver::DefaultResolver;
@@ -24,6 +24,7 @@ use ureq::unversioned::transport::{
 use ureq::{Agent, Timeout};
 
 use crate::ClockBehind;
+use crate::log;
 
 /// Connecting, TLS included, must finish within this.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -259,10 +260,18 @@ impl Connector for ProviderConnector {
         let name = ServerName::try_from(host.to_owned())
             .map_err(|_| ureq::Error::Tls("the host is not a valid TLS server name"))?;
         let mut conn = ClientConnection::new(tls, name)?;
+        let started = Instant::now();
         let handshake = conn.complete_io(&mut Bounded {
             stream: &stream,
             deadline,
         });
+        if handshake.is_ok() {
+            log::debug(format_args!(
+                "TLS handshake with {host}: {}, {} ms",
+                handshake_name(conn.handshake_kind()),
+                started.elapsed().as_millis()
+            ));
+        }
         // The transport starts with no socket timeouts and sets them only
         // when a read or write asks for different ones.
         stream.set_read_timeout(None)?;
@@ -275,6 +284,15 @@ impl Connector for ProviderConnector {
                 sock: TransportAdapter::new(transport(stream).boxed()),
             },
         })))
+    }
+}
+
+fn handshake_name(kind: Option<HandshakeKind>) -> &'static str {
+    match kind {
+        Some(HandshakeKind::Full) => "full",
+        Some(HandshakeKind::FullWithHelloRetryRequest) => "full after a retry request",
+        Some(HandshakeKind::Resumed) => "resumed",
+        None => "unknown",
     }
 }
 

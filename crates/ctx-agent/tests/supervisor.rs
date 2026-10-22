@@ -43,6 +43,7 @@ const WAIT: Duration = Duration::from_secs(20);
 const KILL_AFTER: Duration = Duration::from_secs(5);
 const BACKOFF_VAR: &str = "CTX_AGENT_TEST_CRASH_BACKOFF_MS";
 const REDIAL_VAR: &str = "CTX_AGENT_TEST_REDIAL_MS";
+const HISTORY_PAUSE_VAR: &str = "CTX_AGENT_TEST_HISTORY_PAUSE_MS";
 
 /// How long the steps of the turns a supervisor runs stay quiet mid-stream.
 #[derive(Debug, Clone, Copy)]
@@ -451,11 +452,17 @@ fn hello_data() -> Value {
 /// A `stdio` process and its client, before `hello`; its stderr, its
 /// workers' included, goes to `stderr`.
 fn stdio_unready(env: &Env, hold: Hold, stderr: Stdio) -> (Child, Client) {
-    let mut child = env
-        .command("stdio", hold)
+    let mut command = env.command("stdio", hold);
+    command.stderr(stderr);
+    stdio_from(command)
+}
+
+/// A `stdio` process and its client, before `hello`, from a `stdio`
+/// command built by [`Env::command`].
+fn stdio_from(mut command: Command) -> (Child, Client) {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(stderr)
         .spawn()
         .expect("stdio starts");
     let client = Client::stdio(&mut child);
@@ -470,8 +477,12 @@ fn stdio(env: &Env, hold: Hold) -> (Child, Client) {
 
 /// A `serve` process listening on a free port, its address and its token.
 fn serve(env: &Env, hold: Hold) -> (Child, String, String) {
-    let mut child = env
-        .command("serve", hold)
+    serve_from(env, env.command("serve", hold))
+}
+
+/// Like [`serve`], from a `serve` command built by [`Env::command`].
+fn serve_from(env: &Env, mut command: Command) -> (Child, String, String) {
+    let mut child = command
         .args(["--listen", "127.0.0.1:0"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1851,15 +1862,18 @@ fn a_reply_over_the_cap_queued_behind_a_blocked_write_keeps_the_connection() {
     thread::sleep(Duration::from_millis(200));
     reader.held.store(false, Ordering::SeqCst);
 
+    // A page read after the last turn's items were appended holds them too.
+    let from = reader.seen.len();
     for id in pages {
-        let (res, _) = reader.until("a history page", is_res(&id));
+        let res = reader.since(from, "a history page", is_res(&id));
         assert_eq!(res["ok"], true);
-        assert_eq!(
-            res["data"]["items"].as_array().map(Vec::len),
-            Some(2 * FILES)
+        let items = res["data"]["items"].as_array().map_or(0, Vec::len);
+        assert!(
+            items == 2 * FILES || items == 2 * FILES + 2,
+            "{items} items"
         );
     }
-    reader.until("the last turn end", |f| *f == finished);
+    reader.since(from, "the last turn end", |f| *f == finished);
     reader.list();
     signal(child.id(), Signal::SIGTERM);
     assert!(wait_exit(&mut child).success());
@@ -2944,4 +2958,122 @@ fn an_interrupt_during_a_callback_wait_ends_the_call_and_the_turn() {
     assert_eq!(client.error("tool.result", &unknown)["code"], "not_found");
     client.close_stdin();
     assert!(wait_exit(&mut child).success());
+}
+
+/// A `stdio` process after `hello` whose history readers wait `pause_ms`
+/// before each read.
+fn stdio_paused(env: &Env, pause_ms: u64) -> (Child, Client) {
+    let mut command = env.command("stdio", Hold::None);
+    command
+        .env(HISTORY_PAUSE_VAR, pause_ms.to_string())
+        .stderr(Stdio::inherit());
+    let (child, mut client) = stdio_from(command);
+    client.hello(None);
+    (child, client)
+}
+
+fn history_request(sid: &str) -> Value {
+    json!({"session": sid, "after": 0, "limit_bytes": 262_144})
+}
+
+#[test]
+fn a_list_sent_after_a_history_request_is_answered_first() {
+    let env = Env::new("");
+    let (mut child, mut client) = stdio_paused(&env, 1500);
+    let sid = client.create(&env, None);
+    let history = client.request("session.history", &history_request(&sid));
+    let list = client.request("session.list", &json!({}));
+    let (page, before) = client.until("the history page", is_res(&history));
+    assert_eq!(page["ok"], true, "{page}");
+    assert_eq!(page["data"]["items"][0]["id"], 1);
+    assert!(before.iter().any(is_res(&list)), "{before:#?}");
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn history_replies_keep_request_order_per_connection_and_take_turns() {
+    const PAUSE: Duration = Duration::from_millis(1500);
+    let env = Env::new("history_readers = 1");
+    let mut command = env.command("serve", Hold::None);
+    command.env(HISTORY_PAUSE_VAR, PAUSE.as_millis().to_string());
+    let (mut child, addr, token) = serve_from(&env, command);
+    let mut a = Client::ws(&addr);
+    a.hello(Some(&token));
+    let mut b = Client::ws(&addr);
+    b.hello(Some(&token));
+    let sid = a.create(&env, None);
+    let a1 = a.request("session.history", &history_request(&sid));
+    let a2 = a.request("session.history", &history_request(&sid));
+    thread::sleep(Duration::from_millis(300));
+    let b1 = b.request("session.history", &history_request(&sid));
+
+    let (first, _) = a.until("a's first page", is_res(&a1));
+    assert_eq!(first["ok"], true, "{first}");
+    let (page, _) = b.until("b's page", is_res(&b1));
+    assert_eq!(page["ok"], true, "{page}");
+    a.seen.extend(a.frames.try_iter());
+    assert!(!a.seen.iter().any(is_res(&a2)), "{:#?}", a.seen);
+    let (second, _) = a.until("a's second page", is_res(&a2));
+    assert_eq!(second["ok"], true, "{second}");
+    signal(child.id(), Signal::SIGTERM);
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn a_delete_during_a_history_read_is_announced_and_the_read_answers_not_found() {
+    let env = Env::new("");
+    let (mut child, mut client) = stdio_paused(&env, 1500);
+    let sid = client.create(&env, None);
+    let history = client.request("session.history", &history_request(&sid));
+    let (deleted, before) = client.call("session.delete", &json!({"session": sid}));
+    assert_eq!(deleted["ok"], true, "{deleted}");
+    assert!(
+        before.iter().any(is_event(&sid, "session.deleted")),
+        "{before:#?}"
+    );
+    assert!(!before.iter().any(is_res(&history)), "{before:#?}");
+    let (page, _) = client.until("the history answer", is_res(&history));
+    assert_eq!(page["ok"], false, "{page}");
+    assert_eq!(page["error"]["code"], "not_found", "{page}");
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn stdin_end_still_answers_a_history_request_read_before_it() {
+    let env = Env::new("");
+    let (mut child, mut client) = stdio_paused(&env, 1000);
+    let sid = client.create(&env, None);
+    let history = client.request("session.history", &history_request(&sid));
+    client.close_stdin();
+    let frames = client.drain();
+    assert!(wait_exit(&mut child).success());
+    let page = frames
+        .iter()
+        .find(|f| is_res(&history)(f))
+        .expect("the history page");
+    assert_eq!(page["ok"], true, "{page}");
+    assert_eq!(page["data"]["last_item"], 1, "{page}");
+}
+
+#[test]
+fn a_history_read_left_five_seconds_into_a_shutdown_is_answered_internal() {
+    let env = Env::new("");
+    let (mut child, mut client) = stdio_paused(&env, 6000);
+    let sid = client.create(&env, None);
+    let history = client.request("session.history", &history_request(&sid));
+    let stopping = Instant::now();
+    client.close_stdin();
+    let frames = client.drain();
+    assert!(wait_exit(&mut child).success());
+    assert!(stopping.elapsed() < Duration::from_secs(10));
+    let answer = frames
+        .iter()
+        .find(|f| is_res(&history)(f))
+        .expect("the history answer");
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(answer["error"]["code"], "internal", "{answer}");
+    assert_eq!(answer["error"]["message"], "the supervisor is stopping");
+    assert_eq!(frames.iter().filter(|f| is_res(&history)(f)).count(), 1);
 }

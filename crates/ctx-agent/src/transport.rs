@@ -244,7 +244,12 @@ pub struct Encoded(Arc<String>);
 
 impl Encoded {
     pub fn new(frame: &impl Serialize) -> Result<Self, serde_json::Error> {
-        serde_json::to_string(frame).map(|text| Self(Arc::new(text)))
+        serde_json::to_string(frame).map(Self::from_string)
+    }
+
+    /// A frame already serialized as one JSON object.
+    pub fn from_string(text: String) -> Self {
+        Self(Arc::new(text))
     }
 
     /// The serialized frame.

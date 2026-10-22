@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use super::conn::{Conn, Conns, handler, publish_event};
 use super::end::EndOp;
+use super::readers::{self, Readers};
 use super::recovery::restart_backoff;
 use super::rows::{Parked, Sessions};
 use super::workers::{KILL_AFTER, Worker};
@@ -61,6 +62,9 @@ pub(super) enum Timer {
     },
     /// The shutdown deadline: every worker left is killed.
     Shutdown,
+    /// History requests still unanswered this long into a shutdown are
+    /// answered with an error.
+    HistoryDeadline,
     /// A worker failed to start: the run queue is tried again.
     StartRetry,
     /// A crashed worker's backoff is over: its session is queued for the
@@ -109,6 +113,7 @@ pub(super) struct Hub {
     rx: Receiver<Msg>,
     pub(super) sessions: Sessions,
     pub(super) conns: Conns,
+    pub(super) readers: Readers,
     pub(super) workers: BTreeMap<WorkerId, Worker>,
     /// The number of the last worker started.
     pub(super) next_worker: u64,
@@ -183,10 +188,20 @@ impl Hub {
                 "removed the incomplete session directory {sid}"
             ));
         }
+        let readers = reader_count(&boot.limits, stdio);
         let limits = Limits {
             max_store_bytes: Some(cap.max_store_bytes),
+            history_readers: Some(readers),
             ..boot.limits.clone()
         };
+        let readers =
+            match Readers::start(readers, lock.state(), limits.max_frame_bytes, stack, &tx) {
+                Ok(readers) => readers,
+                Err(e) => {
+                    log::error(format_args!("cannot start the history readers: {e}"));
+                    return Err(ExitCode::FAILURE);
+                }
+            };
         let settings = Settings::new(&limits);
         let mut hub = Self {
             stdio,
@@ -200,6 +215,7 @@ impl Hub {
             rx,
             sessions: Sessions::new(scan.entries),
             conns: Conns::default(),
+            readers,
             workers: BTreeMap::new(),
             next_worker: 0,
             next_forward: 0,
@@ -289,11 +305,13 @@ impl Hub {
         Ok(())
     }
 
-    /// Runs until the supervisor has stopped and every worker has exited.
+    /// Runs until the supervisor has stopped, every worker has exited and
+    /// every history request is answered.
     pub(super) fn serve(mut self) -> ExitCode {
         loop {
             if let Some(code) = self.shutdown
                 && self.workers.is_empty()
+                && !self.readers.unanswered()
             {
                 self.finish_stdout();
                 return code;
@@ -328,6 +346,7 @@ impl Hub {
             Msg::Worker { worker, frame } => self.worker_frame(worker, frame),
             Msg::WorkerEof { worker } => self.worker_eof(worker),
             Msg::Signal => self.begin_shutdown(ExitCode::SUCCESS),
+            Msg::History { reader, seq, done } => self.history_done(reader, seq, done),
         }
     }
 
@@ -349,6 +368,7 @@ impl Hub {
                     self.pump();
                 }
                 Timer::Restart { session, due } => self.restart_due(&session, due),
+                Timer::HistoryDeadline => self.stop_history(),
             }
         }
     }
@@ -368,6 +388,7 @@ impl Hub {
             return;
         }
         self.conns.remove(conn);
+        self.readers.drop_conn(conn);
         self.unsubscribe_all(conn);
     }
 
@@ -399,6 +420,7 @@ impl Hub {
         for conn in self.conns.take_slow() {
             log::warn(format_args!("connection {conn}: slow consumer"));
             self.unsubscribe_all(conn);
+            self.readers.drop_conn(conn);
             if self.stdio {
                 self.begin_shutdown(ExitCode::FAILURE);
             }
@@ -409,7 +431,8 @@ impl Hub {
     /// the turn resumes at the next start) or to interrupt it (`stdio`);
     /// the rest are told they are idle. Under `stdio`, a turn left open by
     /// a crashed worker and waiting for its resume ends interrupted too.
-    /// Workers still running at the deadline are killed.
+    /// Workers still running at the deadline are killed. History requests
+    /// already received are still read until [`KILL_AFTER`] from now.
     pub(super) fn begin_shutdown(&mut self, code: ExitCode) {
         if let Some(current) = &mut self.shutdown {
             if code == ExitCode::FAILURE {
@@ -454,9 +477,19 @@ impl Hub {
         } else {
             KILL_AFTER
         };
-        let at = Instant::now() + deadline;
+        let now = Instant::now();
+        let at = now + deadline;
         self.shutdown_deadline = Some(at);
         self.timers.add(at, Timer::Shutdown);
+        self.timers.add(now + KILL_AFTER, Timer::HistoryDeadline);
+    }
+
+    /// Answers every history request still waiting or being read with an
+    /// error, and drops the replies readers hand in later.
+    fn stop_history(&mut self) {
+        for (conn, id) in self.readers.abandon() {
+            self.fail(conn, id, internal_error("the supervisor is stopping"));
+        }
     }
 
     /// Ends `interrupted` every turn open on disk whose session has no
@@ -589,6 +622,14 @@ impl Hub {
             Err(e) => log::warn(format_args!("eviction: {e}")),
         }
     }
+}
+
+/// `limits.history_readers`, or the default for the connections the mode
+/// can have: one under `stdio`, `max_connections` under `serve`.
+fn reader_count(limits: &Limits, stdio: bool) -> u32 {
+    limits
+        .history_readers
+        .unwrap_or_else(|| readers::default_count(if stdio { 1 } else { limits.max_connections }))
 }
 
 /// The stdio connection's stdout. The hub cannot join the thread that

@@ -1,7 +1,10 @@
 //! Segment files: reading complete lines, crash repair of the active
 //! segment, archive listing and history across segments.
 
+mod pages;
+
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
@@ -15,7 +18,7 @@ use super::record::{
 };
 use super::summary::Summary;
 use super::{
-    CREDENTIALS_TMP, SkippedLine, StateDir, StoreError, TRANSCRIPT, TRANSCRIPT_TMP,
+    CREDENTIALS_TMP, LineAt, SkippedLine, StateDir, StoreError, TRANSCRIPT, TRANSCRIPT_TMP,
     remove_if_present, sync_dir,
 };
 use crate::protocol::{Reason, SessionState, TurnStatus};
@@ -73,10 +76,10 @@ fn truncate_tail(path: &Path) -> io::Result<()> {
         Err(e) => return Err(e),
     };
     let len = file.metadata()?.len();
-    let end = match rfind_newline(&file, len)? {
+    let end = match rfind_newline(&file, 0, len)? {
         None => 0,
         Some(newline) => {
-            let start = rfind_newline(&file, newline)?.map_or(0, |p| p + 1);
+            let start = rfind_newline(&file, 0, newline)?.map_or(0, |p| p + 1);
             let mut line = vec![0; usize::try_from(newline - start).map_err(io::Error::other)?];
             file.read_exact_at(&mut line, start)?;
             if serde_json::from_slice::<IgnoredAny>(&line).is_ok() {
@@ -93,13 +96,13 @@ fn truncate_tail(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The offset of the last `\n` before `before`.
-fn rfind_newline(file: &File, before: u64) -> io::Result<Option<u64>> {
+/// The offset of the last `\n` at or after `floor` and before `before`.
+fn rfind_newline(file: &File, floor: u64, before: u64) -> io::Result<Option<u64>> {
     const CHUNK: usize = 64 << 10;
     let mut buf = vec![0; CHUNK];
     let mut end = before;
-    while end > 0 {
-        let start = end.saturating_sub(CHUNK as u64);
+    while end > floor {
+        let start = end.saturating_sub(CHUNK as u64).max(floor);
         let chunk = &mut buf[..usize::try_from(end - start).map_err(io::Error::other)?];
         file.read_exact_at(chunk, start)?;
         if let Some(i) = chunk.iter().rposition(|&b| b == b'\n') {
@@ -122,7 +125,7 @@ fn skipped(sid: &str, file: &Path, line: u64) -> SkippedLine {
     SkippedLine {
         session: sid.to_owned(),
         file: file.to_owned(),
-        line,
+        at: LineAt::Number(line),
     }
 }
 
@@ -447,6 +450,32 @@ pub struct HistoryInfo {
     /// `take` refused an item.
     pub more: bool,
     pub skipped: Vec<SkippedLine>,
+    /// Set when the page read found item lines out of order and every
+    /// segment was read in full instead.
+    pub unordered: Option<Unordered>,
+}
+
+/// Where a page read found a segment's item lines out of the order writers
+/// keep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unordered {
+    pub session: String,
+    pub file: PathBuf,
+    /// The byte offset of the line that broke the order.
+    pub at: u64,
+}
+
+impl fmt::Display for Unordered {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "session {}: the item lines of {} are out of order at byte {}; reading every \
+             segment in full",
+            self.session,
+            self.file.display(),
+            self.at
+        )
+    }
 }
 
 struct Entry {
@@ -535,6 +564,7 @@ impl SegmentIndex {
             last_item: self.entries.last().map_or(0, |e| e.id),
             more: false,
             skipped: self.skipped,
+            unordered: None,
         };
         for entry in self.entries.iter().filter(|e| e.id > after) {
             let (path, file) = &self.files[entry.segment];
@@ -557,20 +587,60 @@ impl SegmentIndex {
 
 /// Reads a session's items with an id above `after`, from every segment
 /// still on disk, by ascending id, each id once, complete lines only.
-/// `take` folds each item in turn into `init` and returns false to refuse
-/// it, which ends the read with `more` set. When a rotation ran during the
-/// listing, the listing is rebuilt once.
+/// `take` folds each item in turn into a state from `init` and returns
+/// false to refuse it, which ends the read with `more` set.
+///
+/// The page is found by bisection over each segment's byte offsets. When
+/// that read finds item lines out of order, the page is read again, into a
+/// fresh state, by a full scan of every line of every segment, and
+/// [`HistoryInfo::unordered`] says where.
 pub fn read_history<S>(
+    state: &StateDir,
+    sid: &str,
+    after: u64,
+    init: impl Fn() -> S,
+    mut take: impl FnMut(&mut S, Item) -> bool,
+) -> Result<(S, HistoryInfo), StoreError> {
+    let dir = state.session(sid)?;
+    match pages::read(&dir, sid, after, init(), &mut take)? {
+        pages::Paged::Read(state, info) => Ok((state, info)),
+        pages::Paged::Unordered(unordered) => {
+            let (state, mut info) = scan(&dir, sid, after, init(), take)?;
+            info.unordered = Some(unordered);
+            Ok((state, info))
+        }
+    }
+}
+
+/// [`read_history`] by a full scan.
+#[cfg(test)]
+pub(super) fn scan_history<S>(
     state: &StateDir,
     sid: &str,
     after: u64,
     init: S,
     take: impl FnMut(&mut S, Item) -> bool,
 ) -> Result<(S, HistoryInfo), StoreError> {
-    let dir = state.session(sid)?;
-    let mut index = SegmentIndex::build(&dir, sid)?;
-    if index.active != active_header(&dir)?.map(|h| h.segment) {
-        index = SegmentIndex::build(&dir, sid)?;
+    scan(&state.session(sid)?, sid, after, init, take)
+}
+
+/// [`read_history`] by a full scan: every line of every segment still on
+/// disk is read, and the items are placed by id whatever their order in
+/// the files. When a rotation ran during the listing, the listing is
+/// rebuilt once; a session removed after the listing is read from the
+/// files it opened.
+fn scan<S>(
+    dir: &Path,
+    sid: &str,
+    after: u64,
+    init: S,
+    take: impl FnMut(&mut S, Item) -> bool,
+) -> Result<(S, HistoryInfo), StoreError> {
+    let mut index = SegmentIndex::build(dir, sid)?;
+    if let Some(header) = active_header(dir)?
+        && index.active != Some(header.segment)
+    {
+        index = SegmentIndex::build(dir, sid)?;
     }
     index.read(sid, after, init, take)
 }
