@@ -62,6 +62,8 @@ pub(super) struct Summarize {
     tail: usize,
     /// Groups of `span` the request leaves out, oldest first.
     dropped: usize,
+    /// The estimates the request is planned from.
+    cost: SpanCost,
     halvings: u32,
     tool_choice: ToolChoice,
     pub(super) attempts: Attempts,
@@ -75,10 +77,113 @@ impl Summarize {
     }
 }
 
-/// The summary request's messages and their estimate.
-struct SummaryRequest {
-    messages: Vec<Message>,
-    tokens: u64,
+/// The estimates of a summary span's groups, oldest first, made once per
+/// summarize.
+#[derive(Debug)]
+struct SpanCost {
+    /// Entry `d` sums the estimates of the groups from `d` on; the last
+    /// entry is the empty sum.
+    from: Vec<Estimate>,
+}
+
+impl SpanCost {
+    /// Calls `estimate` once per group of `span`.
+    fn new(span: &[Range<usize>], mut estimate: impl FnMut(&Range<usize>) -> Estimate) -> Self {
+        let mut from = vec![Estimate::default(); span.len() + 1];
+        for (at, group) in span.iter().enumerate().rev() {
+            let mut sum = estimate(group);
+            sum.add(from[at + 1]);
+            from[at] = sum;
+        }
+        Self { from }
+    }
+
+    /// The fewest groups, at least `dropped`, the request leaves out, oldest
+    /// first, for its estimate to be `limit` tokens or less, and that
+    /// estimate. `rest` is the estimate of the rest of the request when it
+    /// leaves no group out, then when it leaves some out. `None` when it
+    /// fits only without any group.
+    fn fit(&self, dropped: usize, limit: u64, rest: [Estimate; 2]) -> Option<(usize, u64)> {
+        let groups = self.from.len().saturating_sub(1);
+        (dropped..groups).find_map(|left_out| {
+            let mut estimate = rest[usize::from(left_out > 0)];
+            estimate.add(self.from[left_out]);
+            let tokens = estimate.tokens();
+            (tokens <= limit).then_some((left_out, tokens))
+        })
+    }
+}
+
+/// The span's tool results a summary request clears: every one the model
+/// has read but the newest `keep`.
+fn span_cleared(conversation: &Conversation, span: &[Range<usize>], keep: usize) -> HashSet<usize> {
+    let range = span.first().map_or(0, |g| g.start)..span.last().map_or(0, |g| g.end);
+    let candidates = conversation.clear_candidates(range);
+    candidates[..candidates.len().saturating_sub(keep)]
+        .iter()
+        .copied()
+        .collect()
+}
+
+/// A span group's estimate as a summary request renders it, with the
+/// results in `cleared` cleared.
+fn group_estimate(
+    conversation: &Conversation,
+    group: &Range<usize>,
+    cleared: &HashSet<usize>,
+) -> Estimate {
+    let mut estimate = Estimate::default();
+    for index in group.clone() {
+        estimate.add(if cleared.contains(&index) {
+            conversation.cleared_estimate(index)
+        } else {
+            conversation.estimate(index)
+        });
+    }
+    estimate
+}
+
+/// The estimate of a summary request without its span groups: the
+/// overhead, the context item and the summary prompt, for a request that
+/// leaves no group out, then for one that leaves some out.
+fn rest_estimates(
+    conversation: &Conversation,
+    overhead: Estimate,
+    instructions: Option<&str>,
+) -> [Estimate; 2] {
+    [false, true].map(|dropped| {
+        let mut estimate = overhead;
+        estimate.add(conversation.estimate(0));
+        estimate.bytes(summary_prompt(dropped, instructions).len() as u64);
+        estimate
+    })
+}
+
+/// The summary request's messages: the context item, the span groups from
+/// `dropped` on with the results in `cleared` cleared, then the summary
+/// prompt.
+fn summary_messages(
+    conversation: &Conversation,
+    span: &[Range<usize>],
+    dropped: usize,
+    cleared: &HashSet<usize>,
+    instructions: Option<&str>,
+) -> Vec<Message> {
+    let mut messages: Vec<Message> = conversation.messages().iter().take(1).cloned().collect();
+    for index in span.iter().skip(dropped).flat_map(Range::clone) {
+        let mut message = conversation.messages()[index].clone();
+        if cleared.contains(&index)
+            && let Message::ToolResult(result) = &mut message
+        {
+            result.content = vec![StoredPart::Text {
+                text: CLEARED_RESULT.to_owned(),
+            }];
+        }
+        messages.push(message);
+    }
+    let prompt = summary_prompt(dropped > 0, instructions);
+    messages.push(Message::User(vec![StoredPart::Text { text: prompt }]));
+    messages
 }
 
 /// The groups the summary replaces and where the tail starts; `None` when
@@ -158,6 +263,10 @@ impl Worker {
         Ok(false)
     }
 
+    fn keep_tool_results(&self) -> usize {
+        usize::try_from(self.config.compaction.keep_tool_results).unwrap_or(usize::MAX)
+    }
+
     fn ceiling(&self, binding: &Resolved) -> u64 {
         let caps = self.caps(binding);
         ceiling(
@@ -177,7 +286,7 @@ impl Worker {
         projected: u64,
         ceiling: u64,
     ) -> Result<bool, StoreError> {
-        let keep = usize::try_from(self.config.compaction.keep_tool_results).unwrap_or(usize::MAX);
+        let keep = self.keep_tool_results();
         let all = self.conversation.items().len();
         let candidates = self.conversation.clear_candidates(0..all);
         let cleared = &candidates[..candidates.len().saturating_sub(keep)];
@@ -248,6 +357,10 @@ impl Worker {
             }));
             return self.after_compaction(after);
         };
+        let cleared = span_cleared(&self.conversation, &span, self.keep_tool_results());
+        let cost = SpanCost::new(&span, |group| {
+            group_estimate(&self.conversation, group, &cleared)
+        });
         if let Some(turn) = &mut self.turn {
             turn.compaction = Some(Box::new(Summarize {
                 trigger,
@@ -256,6 +369,7 @@ impl Worker {
                 span,
                 tail,
                 dropped: 0,
+                cost,
                 halvings: 0,
                 tool_choice: ToolChoice::Auto,
                 attempts: Attempts::new(),
@@ -282,26 +396,30 @@ impl Worker {
         let limit = caps.window.saturating_sub(SUMMARY_RESERVE);
         let system = self.system();
         let overhead = request_overhead(binding.provider.dialect, &system, &self.tools);
-        let request = loop {
-            let Some(summarize) = self.turn.as_ref().and_then(|t| t.compaction.as_deref()) else {
-                return Ok(());
-            };
-            if summarize.sent().is_empty() {
-                return self.complete_summary(TOO_LARGE.to_owned());
-            }
-            let request = self.summary_request(summarize, overhead);
-            if request.tokens <= limit {
-                break request;
-            }
-            if let Some(summarize) = self.turn.as_mut().and_then(|t| t.compaction.as_mut()) {
-                summarize.dropped += 1;
-            }
+        let Some(summarize) = self.turn.as_ref().and_then(|t| t.compaction.as_deref()) else {
+            return Ok(());
         };
-        let tool_choice = self
-            .turn
-            .as_ref()
-            .and_then(|t| t.compaction.as_ref())
-            .map_or(ToolChoice::Auto, |s| s.tool_choice);
+        let instructions = summarize.instructions.as_deref();
+        let rest = rest_estimates(&self.conversation, overhead, instructions);
+        let Some((dropped, tokens)) = summarize.cost.fit(summarize.dropped, limit, rest) else {
+            return self.complete_summary(TOO_LARGE.to_owned());
+        };
+        let cleared = span_cleared(
+            &self.conversation,
+            &summarize.span,
+            self.keep_tool_results(),
+        );
+        let messages = summary_messages(
+            &self.conversation,
+            &summarize.span,
+            dropped,
+            &cleared,
+            instructions,
+        );
+        let tool_choice = summarize.tool_choice;
+        if let Some(summarize) = self.turn.as_mut().and_then(|t| t.compaction.as_mut()) {
+            summarize.dropped = dropped;
+        }
         let input = RequestInput {
             provider: &binding.provider,
             name: &binding.name,
@@ -309,7 +427,7 @@ impl Worker {
             model: &binding.model,
             session: &self.sid,
             system: &system,
-            messages: &request.messages,
+            messages: &messages,
             tools: &self.tools,
             tool_choice,
             caps: &caps,
@@ -319,52 +437,7 @@ impl Worker {
         };
         let http = encode(&input);
         let step = StepId { turn, step: 0 };
-        self.launch(
-            http,
-            binding.provider.dialect,
-            step,
-            request.tokens,
-            counted,
-        )
-    }
-
-    /// The context item, the span groups the request carries with every
-    /// tool result the model has read cleared but the newest
-    /// `keep_tool_results`, then the summary prompt.
-    fn summary_request(&self, summarize: &Summarize, overhead: Estimate) -> SummaryRequest {
-        let conversation = &self.conversation;
-        let sent = summarize.sent();
-        let range = sent.first().map_or(0, |g| g.start)..sent.last().map_or(0, |g| g.end);
-        let keep = usize::try_from(self.config.compaction.keep_tool_results).unwrap_or(usize::MAX);
-        let candidates = conversation.clear_candidates(range);
-        let cleared: HashSet<usize> = candidates[..candidates.len().saturating_sub(keep)]
-            .iter()
-            .copied()
-            .collect();
-        let mut estimate = overhead;
-        estimate.add(conversation.estimate(0));
-        let mut messages: Vec<Message> = conversation.messages().iter().take(1).cloned().collect();
-        for index in sent.iter().flat_map(Range::clone) {
-            let mut message = conversation.messages()[index].clone();
-            if cleared.contains(&index) {
-                if let Message::ToolResult(result) = &mut message {
-                    result.content = vec![StoredPart::Text {
-                        text: CLEARED_RESULT.to_owned(),
-                    }];
-                }
-                estimate.add(conversation.cleared_estimate(index));
-            } else {
-                estimate.add(conversation.estimate(index));
-            }
-            messages.push(message);
-        }
-        let prompt = summary_prompt(summarize.dropped > 0, summarize.instructions.as_deref());
-        estimate.bytes(prompt.len() as u64);
-        messages.push(Message::User(vec![StoredPart::Text { text: prompt }]));
-        SummaryRequest {
-            messages,
-            tokens: estimate.tokens(),
-        }
+        self.launch(http, binding.provider.dialect, step, tokens, counted)
     }
 
     /// A summary response completed. Its text is the summary; with no text,
@@ -623,7 +696,7 @@ impl Worker {
 mod tests {
     use super::*;
     use crate::protocol::{Origin, Usage};
-    use crate::store::{CompactionRecord, UserRecord};
+    use crate::store::{Clear, CompactionRecord, UserRecord};
     use crate::worker::conversation::tests::{assistant, conversation, result};
 
     fn user(id: u64, text: &str) -> Record {
@@ -697,6 +770,181 @@ mod tests {
         let (span, tail) = plan(&conversation, 1_000_000, true).expect("a span");
         assert_eq!(ids(&conversation, &span), [2, 3, 4]);
         assert_eq!(tail, 4);
+    }
+
+    /// The summary request a loop builds that drops one group at a time
+    /// and estimates and builds the whole request again after each drop:
+    /// the groups left out, the messages and the estimate.
+    fn rebuilt(
+        conversation: &Conversation,
+        span: &[Range<usize>],
+        mut dropped: usize,
+        keep: usize,
+        overhead: Estimate,
+        instructions: Option<&str>,
+        limit: u64,
+    ) -> Option<(usize, Vec<Message>, u64)> {
+        loop {
+            let sent = span.get(dropped..).unwrap_or_default();
+            let (Some(first), Some(last)) = (sent.first(), sent.last()) else {
+                return None;
+            };
+            let candidates = conversation.clear_candidates(first.start..last.end);
+            let cleared: HashSet<usize> = candidates[..candidates.len().saturating_sub(keep)]
+                .iter()
+                .copied()
+                .collect();
+            let mut estimate = overhead;
+            estimate.add(conversation.estimate(0));
+            let mut messages: Vec<Message> =
+                conversation.messages().iter().take(1).cloned().collect();
+            for index in sent.iter().flat_map(Range::clone) {
+                let mut message = conversation.messages()[index].clone();
+                if cleared.contains(&index) {
+                    if let Message::ToolResult(result) = &mut message {
+                        result.content = vec![StoredPart::Text {
+                            text: CLEARED_RESULT.to_owned(),
+                        }];
+                    }
+                    estimate.add(conversation.cleared_estimate(index));
+                } else {
+                    estimate.add(conversation.estimate(index));
+                }
+                messages.push(message);
+            }
+            let prompt = summary_prompt(dropped > 0, instructions);
+            estimate.bytes(prompt.len() as u64);
+            messages.push(Message::User(vec![StoredPart::Text { text: prompt }]));
+            if estimate.tokens() <= limit {
+                return Some((dropped, messages, estimate.tokens()));
+            }
+            dropped += 1;
+        }
+    }
+
+    /// The summary request as `send_summary` plans and builds it.
+    fn planned(
+        conversation: &Conversation,
+        span: &[Range<usize>],
+        dropped: usize,
+        keep: usize,
+        overhead: Estimate,
+        instructions: Option<&str>,
+        limit: u64,
+    ) -> Option<(usize, Vec<Message>, u64)> {
+        let cleared = span_cleared(conversation, span, keep);
+        let cost = SpanCost::new(span, |group| group_estimate(conversation, group, &cleared));
+        let rest = rest_estimates(conversation, overhead, instructions);
+        let (dropped, tokens) = cost.fit(dropped, limit, rest)?;
+        let messages = summary_messages(conversation, span, dropped, &cleared, instructions);
+        Some((dropped, messages, tokens))
+    }
+
+    /// The context item, `groups` groups of user inputs and assistant items
+    /// with one or two results of varied sizes, the first result cleared,
+    /// then an assistant item.
+    fn varied(groups: usize) -> Vec<Record> {
+        let mut records = vec![user(1, "context")];
+        let mut id = 2;
+        for g in 0..groups {
+            match g % 3 {
+                0 => {
+                    records.push(user(id, &"u".repeat(20 + g * 7 % 90)));
+                    id += 1;
+                }
+                1 => {
+                    records.push(assistant(id, &[id + 1, id + 2]));
+                    records.push(result(id + 1, 50 + g * 37 % 400));
+                    records.push(result(id + 2, 30 + g * 53 % 300));
+                    id += 3;
+                }
+                _ => {
+                    records.push(assistant(id, &[id + 1]));
+                    records.push(result(id + 1, 100 + g * 61 % 500));
+                    id += 2;
+                }
+            }
+        }
+        records.push(assistant(id, &[]));
+        if groups > 1 {
+            records.push(Record::Clear(Clear {
+                at: String::new(),
+                rewrite: 1,
+                first: 4,
+                items: vec![4],
+            }));
+        }
+        records
+    }
+
+    #[test]
+    fn planned_summary_requests_equal_the_ones_rebuilt_after_each_drop() {
+        let mut overhead = Estimate::default();
+        overhead.bytes(3_000);
+        for groups in 1..=50 {
+            let conversation = conversation(&varied(groups));
+            let all = conversation.groups();
+            assert_eq!(all.len(), groups + 1);
+            let span = &all[..groups];
+            let keep = groups % 3;
+            let instructions = (groups % 2 == 0).then_some("Keep the file names.");
+            let request = |dropped, limit| {
+                let rebuilt = rebuilt(
+                    &conversation,
+                    span,
+                    dropped,
+                    keep,
+                    overhead,
+                    instructions,
+                    limit,
+                );
+                let planned = planned(
+                    &conversation,
+                    span,
+                    dropped,
+                    keep,
+                    overhead,
+                    instructions,
+                    limit,
+                );
+                (rebuilt, planned)
+            };
+            let limits = (0..groups)
+                .filter_map(|dropped| request(dropped, u64::MAX).0)
+                .map(|(_, _, tokens)| tokens)
+                .chain([0]);
+            for limit in limits {
+                for start in [0, groups / 2, groups] {
+                    let (rebuilt, planned) = request(start, limit);
+                    assert_eq!(
+                        planned, rebuilt,
+                        "{groups} groups from {start}, limit {limit}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn planning_estimates_each_span_group_once() {
+        let span: Vec<Range<usize>> = (1..=10_000).map(|i| i..i + 1).collect();
+        let mut calls = 0;
+        let cost = SpanCost::new(&span, |_| {
+            calls += 1;
+            let mut estimate = Estimate::default();
+            estimate.bytes(400);
+            estimate
+        });
+        assert_eq!(calls, 10_000);
+        let mut rest = Estimate::default();
+        rest.bytes(4_000);
+        // The rest is 1,000 tokens and each group 100: 1,000 groups fit.
+        assert_eq!(cost.fit(0, 101_000, [rest, rest]), Some((9_000, 101_000)));
+        assert_eq!(
+            cost.fit(9_500, 101_000, [rest, rest]),
+            Some((9_500, 51_000))
+        );
+        assert_eq!(cost.fit(0, 999, [rest, rest]), None);
     }
 
     #[test]
