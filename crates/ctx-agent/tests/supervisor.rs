@@ -178,15 +178,27 @@ impl Env {
     }
 
     /// Takes the session's lock as another process would; dropping the
-    /// file releases it.
-    fn hold_lock(&self, sid: &str) -> fs::File {
+    /// result releases it.
+    fn hold_lock(&self, sid: &str) -> HeldLock {
         let lock = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(self.state().join("sessions").join(sid).join("lock"))
             .expect("lock file");
         lock.try_lock().expect("the test takes the session lock");
-        lock
+        HeldLock(lock)
+    }
+}
+
+/// A session lock taken by [`Env::hold_lock`].
+struct HeldLock(fs::File);
+
+impl Drop for HeldLock {
+    /// Unlocks before the file closes. A child forked by another test
+    /// shares the open file until it execs, and closing alone leaves the
+    /// lock held until that child closes its copy too.
+    fn drop(&mut self) {
+        self.0.unlock().expect("the test releases the session lock");
     }
 }
 
