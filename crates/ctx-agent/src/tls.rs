@@ -2,15 +2,51 @@
 //! link and provider requests. It is built at its first use, which logs
 //! the trust roots in use.
 
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::{CertificateError, ClientConfig, RootCertStore};
 
 use crate::log;
+
+/// A handshake that failed because the certificate is not valid yet by the
+/// system clock, which read `now`. A device whose clock reads earlier than
+/// this binary's build date sees this until its clock is set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClockBehind {
+    pub now: String,
+}
+
+impl ClockBehind {
+    /// `Some` when `e` is a `NotValidYet` certificate error.
+    pub(crate) fn of(e: &rustls::Error) -> Option<Self> {
+        match e {
+            rustls::Error::InvalidCertificate(
+                CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. },
+            ) => Some(Self {
+                now: crate::store::now(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ClockBehind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "TLS certificate not yet valid: the system clock reads {}; set the clock or wait \
+             for NTP",
+            self.now
+        )
+    }
+}
+
+impl std::error::Error for ClockBehind {}
 
 /// Read when `SSL_CERT_FILE` is unset or unreadable.
 const SYSTEM_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
@@ -103,6 +139,25 @@ mod tests {
         assert_eq!(roots(Some(&missing), &ca()).len(), 1);
         assert_eq!(roots(None, &ca()).len(), 1);
         assert_eq!(roots(Some(&empty), &missing).len(), embedded_roots().len());
+    }
+
+    #[test]
+    fn only_a_not_yet_valid_certificate_names_the_clock() {
+        let early = ClockBehind::of(&rustls::Error::InvalidCertificate(
+            CertificateError::NotValidYet,
+        ))
+        .expect("not valid yet");
+        let text = early.to_string();
+        assert!(
+            text.starts_with(&format!(
+                "TLS certificate not yet valid: the system clock reads {}",
+                early.now
+            )),
+            "{text}"
+        );
+        assert!(text.ends_with("; set the clock or wait for NTP"), "{text}");
+        let expired = rustls::Error::InvalidCertificate(CertificateError::Expired);
+        assert_eq!(ClockBehind::of(&expired), None);
     }
 
     #[cfg(feature = "embedded-roots")]

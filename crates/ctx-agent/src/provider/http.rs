@@ -14,12 +14,16 @@ use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
+use ureq::config::ConfigBuilder;
+use ureq::typestate::AgentScope;
 use ureq::unversioned::resolver::DefaultResolver;
 use ureq::unversioned::transport::{
     Buffers, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout, Transport,
     TransportAdapter,
 };
 use ureq::{Agent, Timeout};
+
+use crate::ClockBehind;
 
 /// Connecting, TLS included, must finish within this.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -116,18 +120,37 @@ pub fn start(
     Ok(Attempt { socket })
 }
 
+/// The agent settings every request shares: no proxy, no redirect
+/// followed, and every status handed back as a response.
+fn config() -> ConfigBuilder<AgentScope> {
+    Agent::config_builder()
+        .http_status_as_error(false)
+        .proxy(None)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+}
+
+/// An agent on the provider connector, with the timeouts `timeouts` sets
+/// on the shared settings.
+pub(crate) fn agent(
+    timeouts: impl FnOnce(ConfigBuilder<AgentScope>) -> ConfigBuilder<AgentScope>,
+) -> Agent {
+    let connector = ProviderConnector {
+        socket: Arc::new(Mutex::new(Socket::Connecting)),
+    };
+    Agent::with_parts(
+        timeouts(config()).build(),
+        connector,
+        DefaultResolver::default(),
+    )
+}
+
 fn run(
     request: &HttpRequest,
     connector: ProviderConnector,
     mut deliver: impl FnMut(AttemptEvent) -> bool,
 ) {
-    let config = Agent::config_builder()
-        .http_status_as_error(false)
-        .proxy(None)
-        .max_redirects(0)
-        .max_redirects_will_error(false)
-        .timeout_connect(Some(CONNECT_TIMEOUT))
-        .build();
+    let config = config().timeout_connect(Some(CONNECT_TIMEOUT)).build();
     let agent = Agent::with_parts(config, connector, DefaultResolver::default());
     let mut builder = agent.post(&request.url);
     for (name, value) in &request.headers {
@@ -136,7 +159,7 @@ fn run(
     let response = match builder.send(&request.body[..]) {
         Ok(response) => response,
         Err(e) => {
-            deliver(AttemptEvent::Failed(e.to_string()));
+            deliver(AttemptEvent::Failed(error_text(&e)));
             return;
         }
     };
@@ -244,7 +267,7 @@ impl Connector for ProviderConnector {
         // when a read or write asks for different ones.
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(None)?;
-        handshake.map_err(|e| timed(e, reason))?;
+        handshake.map_err(|e| handshake_error(e, reason))?;
         Ok(Some(Either::B(TlsTransport {
             buffers: buffers(),
             stream: StreamOwned {
@@ -367,6 +390,30 @@ fn update(
     Ok(())
 }
 
+/// A failed handshake: rustls reports its own errors inside an
+/// `InvalidData` I/O error.
+fn handshake_error(e: io::Error, reason: Timeout) -> ureq::Error {
+    let clock = e
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        .and_then(ClockBehind::of);
+    match clock {
+        Some(clock) => ureq::Error::Other(Box::new(clock)),
+        None => timed(e, reason),
+    }
+}
+
+/// The text of a failed request. A certificate that is not valid yet by
+/// the system clock reads as [`ClockBehind`] alone.
+pub(crate) fn error_text(e: &ureq::Error) -> String {
+    if let ureq::Error::Other(inner) = e
+        && let Some(clock) = inner.downcast_ref::<ClockBehind>()
+    {
+        return clock.to_string();
+    }
+    e.to_string()
+}
+
 /// A socket timeout surfaces as `WouldBlock` or `TimedOut`.
 fn timed(e: io::Error, reason: Timeout) -> ureq::Error {
     match e.kind() {
@@ -459,9 +506,35 @@ impl Transport for TlsTransport {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn a_not_yet_valid_certificate_names_the_clock() {
+        let rustls = |e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                rustls::Error::InvalidCertificate(e),
+            )
+        };
+        let e = handshake_error(
+            rustls(rustls::CertificateError::NotValidYet),
+            Timeout::Connect,
+        );
+        let ureq::Error::Other(inner) = &e else {
+            unreachable!("expected the clock error, got {e:?}");
+        };
+        let clock = inner
+            .downcast_ref::<ClockBehind>()
+            .expect("the clock error");
+        assert_eq!(error_text(&e), clock.to_string());
+        let e = handshake_error(rustls(rustls::CertificateError::Expired), Timeout::Connect);
+        assert_matches!(e, ureq::Error::Io(_));
+        let e = handshake_error(io::ErrorKind::TimedOut.into(), Timeout::Connect);
+        assert_matches!(e, ureq::Error::Timeout(Timeout::Connect));
+    }
 
     #[test]
     fn each_address_but_the_last_gets_half_of_what_is_left() {

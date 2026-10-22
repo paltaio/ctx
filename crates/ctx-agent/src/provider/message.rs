@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 
 use super::capability::CapabilitySet;
 use crate::config::CacheTtl;
+use crate::hex::push_hex;
 use crate::protocol::{Dialect, InlineProvider, ItemRange, Stop, Usage};
 use crate::store::{
     AssistantRecord, CredId, Native, NeutralPart, StoredPart, ToolResultRecord, UserRecord,
@@ -352,7 +353,6 @@ const WIRE_DIGEST_BYTES: usize = 16;
 /// lowercase hex digits of the SHA-256 of its bytes. The same id always
 /// renders the same, so a call and its result pair up.
 pub fn wire_tool_id(id: &str) -> Cow<'_, str> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let allowed = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
     if (1..=MAX_WIRE_ID).contains(&id.len()) && id.bytes().all(allowed) {
         return Cow::Borrowed(id);
@@ -360,10 +360,7 @@ pub fn wire_tool_id(id: &str) -> Cow<'_, str> {
     let digest = ring::digest::digest(&ring::digest::SHA256, id.as_bytes());
     let mut wire = String::with_capacity(5 + 2 * WIRE_DIGEST_BYTES);
     wire.push_str("call_");
-    for &b in &digest.as_ref()[..WIRE_DIGEST_BYTES] {
-        wire.push(char::from(HEX[usize::from(b >> 4)]));
-        wire.push(char::from(HEX[usize::from(b & 0xf)]));
-    }
+    push_hex(&mut wire, &digest.as_ref()[..WIRE_DIGEST_BYTES]);
     Cow::Owned(wire)
 }
 

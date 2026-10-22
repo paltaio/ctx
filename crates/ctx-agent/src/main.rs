@@ -9,9 +9,7 @@ use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 
 use cli::{Command, UsageError};
-
-const VERSION: &str = env!("CARGO_PKG_VERSION");
-const TARGET: &str = env!("CTX_AGENT_TARGET");
+use ctx_agent::update::{Report, Request};
 
 fn main() -> ExitCode {
     let args = std::env::args_os()
@@ -20,21 +18,15 @@ fn main() -> ExitCode {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| UsageError::NotUtf8)
         .and_then(cli::parse);
-    let command = match args {
+    let (name, started) = match args {
+        Ok(Command::Serve(args)) => ("serve", start::serve(&args)),
+        Ok(Command::Stdio(args)) => ("stdio", start::stdio(&args)),
+        Ok(Command::Update(args)) => return update(&args),
         Ok(Command::Version) => return version(),
         Ok(Command::Worker(args)) => return worker(args),
-        Ok(command) => command,
         Err(err) => {
             report(&err.to_string());
             return ExitCode::from(2);
-        }
-    };
-    let started = match &command {
-        Command::Serve(args) => start::serve(args),
-        Command::Stdio(args) => start::stdio(args),
-        _ => {
-            report(&format!("ctx-agent {}: not implemented", command.name()));
-            return ExitCode::FAILURE;
         }
     };
     match started {
@@ -43,7 +35,7 @@ fn main() -> ExitCode {
             ctx_agent::supervisor::run(options)
         }
         Err(err) => {
-            report(&format!("ctx-agent {}: {err}", command.name()));
+            report(&format!("ctx-agent {name}: {err}"));
             ExitCode::from(2)
         }
     }
@@ -58,8 +50,36 @@ fn worker(args: cli::Worker) -> ExitCode {
     ctx_agent::worker::run(args.state_dir, args.session)
 }
 
+fn update(args: &cli::Update) -> ExitCode {
+    let request = Request {
+        config: args.config.as_deref(),
+        url: args.url.as_deref(),
+        mode: args.mode,
+    };
+    match ctx_agent::update::run(&request, &mut report) {
+        Ok(done) => {
+            let written = writeln!(std::io::stdout(), "{done}");
+            if let Some(warning) = done.warning() {
+                report(&warning);
+            }
+            // Once the binary is replaced the update succeeded, whether or
+            // not its line could be written.
+            if written.is_ok() || matches!(done, Report::Updated { .. }) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => {
+            report(&format!("ctx-agent update: {err}"));
+            ExitCode::from(if err.is_usage() { 2 } else { 1 })
+        }
+    }
+}
+
 fn version() -> ExitCode {
-    match writeln!(std::io::stdout(), "ctx-agent {VERSION} {TARGET}") {
+    let line = ctx_agent::version_line(ctx_agent::VERSION);
+    match std::io::stdout().write_all(line.as_bytes()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }

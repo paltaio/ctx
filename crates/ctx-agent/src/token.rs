@@ -9,6 +9,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::config::{Exposed, check_private};
+use crate::hex::push_hex;
 
 const PREFIX: &str = "cta_";
 const RANDOM_BYTES: usize = 32;
@@ -138,13 +139,9 @@ fn generate() -> Result<String, getrandom::Error> {
 
 /// Appends `N` random bytes as `2 * N` lowercase hex digits.
 fn push_random_hex<const N: usize>(out: &mut String) -> Result<(), getrandom::Error> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut bytes = [0u8; N];
     getrandom::fill(&mut bytes)?;
-    for b in bytes {
-        out.push(char::from(HEX[usize::from(b >> 4)]));
-        out.push(char::from(HEX[usize::from(b & 0xf)]));
-    }
+    push_hex(out, &bytes);
     Ok(())
 }
 

@@ -2,6 +2,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use ctx_agent::log::Level;
+use ctx_agent::update::Mode;
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Command {
@@ -10,18 +11,6 @@ pub(crate) enum Command {
     Update(Update),
     Version,
     Worker(Worker),
-}
-
-impl Command {
-    pub(crate) fn name(&self) -> &'static str {
-        match self {
-            Self::Serve(_) => "serve",
-            Self::Stdio(_) => "stdio",
-            Self::Update(_) => "update",
-            Self::Version => "version",
-            Self::Worker(_) => "worker",
-        }
-    }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -42,12 +31,11 @@ pub(crate) struct Stdio {
     pub(crate) log_level: Option<Level>,
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct Update {
     pub(crate) config: Option<PathBuf>,
     pub(crate) url: Option<String>,
-    pub(crate) check: bool,
-    pub(crate) force: bool,
+    pub(crate) mode: Mode,
 }
 
 #[derive(Debug, PartialEq)]
@@ -82,6 +70,10 @@ pub(crate) enum UsageError {
         command: &'static str,
         value: String,
     },
+    Combined {
+        command: &'static str,
+        flags: [&'static str; 2],
+    },
 }
 
 impl fmt::Display for UsageError {
@@ -109,6 +101,10 @@ impl fmt::Display for UsageError {
                 f,
                 "ctx-agent {command}: unknown log level '{value}' (error, warn, info, debug)"
             ),
+            Self::Combined {
+                command,
+                flags: [a, b],
+            } => write!(f, "ctx-agent {command}: {a} and {b} cannot be combined"),
         }
     }
 }
@@ -163,17 +159,29 @@ fn parse_stdio(mut args: Args<impl Iterator<Item = String>>) -> Result<Stdio, Us
 }
 
 fn parse_update(mut args: Args<impl Iterator<Item = String>>) -> Result<Update, UsageError> {
-    let mut update = Update::default();
+    let (mut config, mut url) = (None, None);
+    let (mut check, mut force) = (false, false);
     while let Some(arg) = args.rest.next() {
         match arg.as_str() {
-            "--config" => args.set(&mut update.config, "--config")?,
-            "--url" => args.set(&mut update.url, "--url")?,
-            "--check" => update.check = true,
-            "--force" => update.force = true,
+            "--config" => args.set(&mut config, "--config")?,
+            "--url" => args.set(&mut url, "--url")?,
+            "--check" => check = true,
+            "--force" => force = true,
             _ => return Err(args.unknown(arg)),
         }
     }
-    Ok(update)
+    let mode = match (check, force) {
+        (true, true) => {
+            return Err(UsageError::Combined {
+                command: "update",
+                flags: ["--check", "--force"],
+            });
+        }
+        (true, false) => Mode::Check,
+        (false, true) => Mode::Force,
+        (false, false) => Mode::Install,
+    };
+    Ok(Update { config, url, mode })
 }
 
 fn parse_worker(mut args: Args<impl Iterator<Item = String>>) -> Result<Worker, UsageError> {
@@ -344,21 +352,28 @@ mod tests {
     #[test]
     fn update_reads_every_flag() {
         assert_eq!(
-            run(&[
-                "update",
-                "--check",
-                "--force",
-                "--url",
-                "https://u",
-                "--config",
-                "c"
-            ]),
+            run(&["update", "--check", "--url", "https://u", "--config", "c"]),
             Ok(Command::Update(Update {
                 config: Some("c".into()),
                 url: Some("https://u".into()),
-                check: true,
-                force: true,
+                mode: Mode::Check,
             }))
+        );
+        let mode = |args: &[&str]| match run(args) {
+            Ok(Command::Update(update)) => Some(update.mode),
+            _ => None,
+        };
+        assert_eq!(mode(&["update", "--force"]), Some(Mode::Force));
+        assert_eq!(mode(&["update"]), Some(Mode::Install));
+    }
+
+    #[test]
+    fn update_check_and_force_cannot_be_combined() {
+        let err =
+            run(&["update", "--force", "--url", "https://u", "--check"]).expect_err("both flags");
+        assert_eq!(
+            err.to_string(),
+            "ctx-agent update: --check and --force cannot be combined"
         );
     }
 

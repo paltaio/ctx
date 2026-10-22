@@ -6,7 +6,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
-use rustls::{CertificateError, ClientConnection};
+use rustls::ClientConnection;
 
 use super::conn::{Input, Output, Sockets, Upgraded, run, sockets};
 use super::hello::Gate;
@@ -14,6 +14,7 @@ use super::tls;
 use super::upgrade::{self, HeadError, ResponseError};
 use super::ws::Endpoint;
 use super::{Inbound, Settings};
+use crate::ClockBehind;
 use crate::config::WsUrl;
 use crate::log;
 use crate::protocol::{Frame, Mode};
@@ -50,11 +51,7 @@ pub enum DialError {
     /// The TLS configuration could not be built.
     Setup(rustls::Error),
     Tls(rustls::Error),
-    /// The certificate is not valid yet by the system clock, which reads
-    /// `now`.
-    ClockBehind {
-        now: String,
-    },
+    ClockBehind(ClockBehind),
     Io(io::Error),
     Head(HeadError),
     Upgrade(ResponseError),
@@ -67,11 +64,7 @@ impl fmt::Display for DialError {
             Self::Connect(e) => write!(f, "cannot connect: {e}"),
             Self::Setup(e) => write!(f, "cannot set up TLS: {e}"),
             Self::Tls(e) => write!(f, "TLS handshake failed: {e}"),
-            Self::ClockBehind { now } => write!(
-                f,
-                "TLS certificate not yet valid: the system clock reads {now}; set the clock or \
-                 wait for NTP"
-            ),
+            Self::ClockBehind(e) => write!(f, "{e}"),
             Self::Io(e) => write!(f, "connection failed: {e}"),
             Self::Head(e) => write!(f, "{e}"),
             Self::Upgrade(e) => write!(f, "upgrade refused: {e}"),
@@ -181,30 +174,27 @@ fn handshake(
 }
 
 fn tls_error(e: rustls::Error) -> DialError {
-    match e {
-        rustls::Error::InvalidCertificate(
-            CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. },
-        ) => DialError::ClockBehind {
-            now: crate::store::now(),
-        },
-        e => DialError::Tls(e),
+    match ClockBehind::of(&e) {
+        Some(clock) => DialError::ClockBehind(clock),
+        None => DialError::Tls(e),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
+    use rustls::CertificateError;
+
     use super::*;
 
     #[test]
     fn a_not_yet_valid_certificate_names_the_clock() {
-        let e = tls_error(rustls::Error::InvalidCertificate(
-            CertificateError::NotValidYet,
-        ));
-        assert!(
-            e.to_string()
-                .starts_with("TLS certificate not yet valid: the system clock reads "),
-            "{e}"
+        let certificate = |e| tls_error(rustls::Error::InvalidCertificate(e));
+        assert_matches!(
+            certificate(CertificateError::NotValidYet),
+            DialError::ClockBehind(_)
         );
-        assert!(e.to_string().ends_with("; set the clock or wait for NTP"));
+        assert_matches!(certificate(CertificateError::Expired), DialError::Tls(_));
     }
 }

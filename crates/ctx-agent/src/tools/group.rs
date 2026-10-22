@@ -8,7 +8,7 @@
 
 use std::io;
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, ChildStdout, Command, ExitStatus};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -65,6 +65,11 @@ impl ProcessGroup {
         let child = command.process_group(0).spawn()?;
         let pgid = group_pid(child.id())?;
         Ok(Self { child, pgid })
+    }
+
+    /// The leader's stdout when it was piped; `None` after the first call.
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
     }
 
     /// The group id, which is the leader's process id.
