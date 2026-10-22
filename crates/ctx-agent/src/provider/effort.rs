@@ -4,9 +4,9 @@
 //! With no session effort, no effort field is sent and the provider's
 //! default applies; adaptive Anthropic models still get adaptive thinking
 //! with summarized display when reasoning is shown. On a model whose
-//! thinking blocks are bound to the unchanged prefix, every `thinking`
-//! object asks the provider to drop a mismatched block, and such a model
-//! always gets one.
+//! thinking blocks are bound to the unchanged prefix, an `adaptive` or
+//! `enabled` thinking object asks the provider to drop a mismatched block,
+//! and an adaptive model of that kind always gets a thinking object.
 
 use serde_json::{Map, Value, json};
 
@@ -151,7 +151,10 @@ fn anthropic(
         thinking => thinking,
     };
     if let Some(mut thinking) = thinking {
-        if caps.binding {
+        // The provider refuses `block_binding` inside `disabled` and
+        // `between_tools`.
+        let bindable = matches!(thinking["type"].as_str(), Some("adaptive" | "enabled"));
+        if caps.binding && bindable {
             thinking["block_binding"] = json!({"prefix_mismatch_behavior": "drop_block"});
         }
         fields.insert("thinking".into(), thinking);
@@ -245,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn prefix_bound_models_always_send_thinking_that_drops_mismatched_blocks() {
+    fn prefix_bound_models_ask_adaptive_and_enabled_thinking_to_drop_mismatched_blocks() {
         let block_binding = json!({"prefix_mismatch_behavior": DROP});
         let haiku = fields(
             Dialect::Anthropic,
@@ -280,7 +283,7 @@ mod tests {
         );
         assert_eq!(
             disabled,
-            json!({"thinking": {"type": "disabled", "block_binding": block_binding}, "max_tokens": 32000})
+            json!({"thinking": {"type": "disabled"}, "max_tokens": 32000})
         );
         let between = fields(
             Dialect::Anthropic,
@@ -289,11 +292,22 @@ mod tests {
             Some(Effort::None),
             true,
         );
-        assert_eq!(
-            between["thinking"],
-            json!({"type": "between_tools", "block_binding": block_binding})
-        );
+        assert_eq!(between["thinking"], json!({"type": "between_tools"}));
         assert!(between.get("output_config").is_none());
+        let mut budget = caps(Dialect::Anthropic, ANTHROPIC, "claude-sonnet-5-5");
+        budget.thinking = Thinking::Budget;
+        let sent = request_fields(
+            Dialect::Anthropic,
+            "claude-sonnet-5-5",
+            &budget,
+            Some(Effort::Low),
+            true,
+        )
+        .expect("low is accepted");
+        assert_eq!(
+            sent.fields["thinking"],
+            json!({"type": "enabled", "budget_tokens": 2048, "block_binding": block_binding})
+        );
     }
 
     #[test]
@@ -415,6 +429,21 @@ mod tests {
             assert_eq!(sent.fields["reasoning_effort"], "none");
             assert!(!sent.effort_ignored);
         }
+        let openrouter = "https://openrouter.ai/api/v1";
+        let routed_luna = caps(Dialect::Chat, openrouter, "openai/gpt-6-luna");
+        let sent = request_fields(
+            Dialect::Chat,
+            "openai/gpt-6-luna",
+            &routed_luna,
+            Some(Effort::Low),
+            true,
+        )
+        .expect("low is accepted");
+        assert_eq!(
+            Value::Object(sent.fields),
+            json!({"max_tokens": 32000, "reasoning_effort": "low"})
+        );
+        assert!(!sent.effort_ignored);
         let deepseek = |effort| {
             fields(
                 Dialect::Chat,

@@ -4,8 +4,11 @@
 //! The provider's count for the last step is the base, and everything
 //! appended since is estimated: a token per `BYTES_PER_TOKEN` bytes of
 //! rendered JSON, `IMAGE_TOKENS` per image, and `PDF_TOKENS` per started
-//! `PDF_CHUNK_BYTES` of a PDF. With no step counted yet, or after a
-//! compaction, the whole request is estimated.
+//! `PDF_CHUNK_BYTES` of a PDF. A server that drops old messages without an
+//! error reports the count of what it kept, so on such a server the base
+//! is the larger of that count and the estimate of the history held. With
+//! no step counted yet, or after a compaction, the whole request is
+//! estimated.
 
 use std::io;
 use std::path::Path;
@@ -179,11 +182,20 @@ pub struct Projection {
 
 impl Accounting {
     /// Counts a finished step; `estimated` when its usage came from the
-    /// estimate because the stream reported none.
-    pub fn step(&mut self, usage: &Usage, estimated: bool) {
-        self.base = Some(Projection {
-            tokens: usage.input_tokens.saturating_add(usage.output_tokens),
-            estimated,
+    /// estimate because the stream reported none. `held`, on a server that
+    /// drops old messages silently, is the estimate of the history the step
+    /// sent plus its output; the base is then the larger of the two counts.
+    pub fn step(&mut self, usage: &Usage, estimated: bool, held: Option<u64>) {
+        let reported = usage.input_tokens.saturating_add(usage.output_tokens);
+        self.base = Some(match held {
+            Some(held) if held > reported => Projection {
+                tokens: held,
+                estimated: true,
+            },
+            _ => Projection {
+                tokens: reported,
+                estimated,
+            },
         });
         self.appended = Estimate::default();
     }
@@ -473,7 +485,7 @@ mod tests {
             output_tokens: 300,
             ..Usage::default()
         };
-        accounting.step(&usage, false);
+        accounting.step(&usage, false, None);
         let mut result = Estimate::default();
         result.bytes(400);
         accounting.append(result);
@@ -485,7 +497,7 @@ mod tests {
                 estimated: false
             }
         );
-        accounting.step(&usage, true);
+        accounting.step(&usage, true, None);
         assert_eq!(
             accounting.projected(not_called),
             Projection {
@@ -504,6 +516,32 @@ mod tests {
         );
         accounting.reset();
         assert_eq!(accounting.projected(whole).tokens, 1000);
+    }
+
+    #[test]
+    fn a_server_that_truncates_silently_is_counted_by_the_history_held() {
+        let mut accounting = Accounting::default();
+        let truncated = Usage {
+            input_tokens: 1026,
+            output_tokens: 40,
+            ..Usage::default()
+        };
+        accounting.step(&truncated, false, Some(3040));
+        assert_eq!(
+            accounting.projected(not_called),
+            Projection {
+                tokens: 3040,
+                estimated: true
+            }
+        );
+        accounting.step(&truncated, false, Some(500));
+        assert_eq!(
+            accounting.projected(not_called),
+            Projection {
+                tokens: 1066,
+                estimated: false
+            }
+        );
     }
 
     #[test]

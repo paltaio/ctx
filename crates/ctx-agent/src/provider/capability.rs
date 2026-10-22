@@ -4,9 +4,11 @@
 //! `models` entry.
 //!
 //! Built-in model rows match the part of the model id after its last `/`,
-//! so `anthropic/claude-sonnet-5-5` gets the `claude-sonnet-5-5*` row.
-//! Provider `models` globs match the full id. Among matching globs the
-//! longest wins; of two the same length, the earlier one.
+//! with every `.` in the id and in the glob read as `-`, so
+//! `anthropic/claude-sonnet-5.5` gets the `claude-sonnet-5-5*` row. A row's `chat_tools` applies only on
+//! `api.openai.com`. Provider `models` globs match the full id as written.
+//! Among matching globs the longest wins; of two the same length, the
+//! earlier one.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -22,6 +24,10 @@ use crate::protocol::{
 
 /// The window must exceed the output cap by more than this many tokens.
 pub const WINDOW_MARGIN: u64 = 8192;
+
+const OPENAI_HOST: &str = "api.openai.com";
+/// The port Ollama listens on, on whatever host runs it.
+const OLLAMA_PORT: u16 = 11434;
 
 const MINIMAL_TO_MAX: &[Effort] = &[
     Effort::Minimal,
@@ -138,12 +144,19 @@ impl CapabilitySet {
     /// The set for `model` on the provider.
     pub fn resolve(source: CapabilitySource<'_>, model: &str) -> Self {
         let mut set = Self::defaults(source.dialect);
-        if let Some(row) = host_row(source.dialect, source.base_url) {
+        let address = address(source.base_url);
+        if let Some(row) = address
+            .as_ref()
+            .and_then(|(host, port)| host_row(source.dialect, host, *port))
+        {
             set.apply(&row);
         }
+        let openai = address
+            .as_ref()
+            .is_some_and(|(host, _)| host == OPENAI_HOST);
         let suffix = model.rsplit_once('/').map_or(model, |(_, name)| name);
         if let Some(row) = model_row(suffix) {
-            set.apply(&row.capabilities());
+            set.apply(&row.capabilities(openai));
         }
         if let Some(caps) = source.capabilities {
             set.apply(caps);
@@ -318,17 +331,20 @@ impl fmt::Display for BindingError {
 
 impl std::error::Error for BindingError {}
 
-/// The built-in values for the provider's host, read from `base_url`.
-fn host_row(dialect: Dialect, base_url: &str) -> Option<Capabilities> {
+/// The host of `base_url`, lowercased, and its explicit port.
+fn address(base_url: &str) -> Option<(String, Option<u16>)> {
     let uri: Uri = base_url.parse().ok()?;
-    let host = uri.host()?.to_ascii_lowercase();
-    let port = uri.port_u16();
-    let caps = match (host.as_str(), dialect) {
+    Some((uri.host()?.to_ascii_lowercase(), uri.port_u16()))
+}
+
+/// The built-in values for the provider's `host` and `port`.
+fn host_row(dialect: Dialect, host: &str, port: Option<u16>) -> Option<Capabilities> {
+    let caps = match (host, dialect) {
         ("api.anthropic.com", _) | ("openrouter.ai", Dialect::Anthropic) => Capabilities {
             cache: Some(CacheMode::Anthropic),
             ..Capabilities::default()
         },
-        ("api.openai.com", _) => Capabilities {
+        (OPENAI_HOST, _) => Capabilities {
             cache: Some(CacheMode::OpenaiKey),
             max_tokens_field: Some(MaxTokensField::MaxCompletionTokens),
             system_role: Some(SystemRole::Developer),
@@ -348,7 +364,7 @@ fn host_row(dialect: Dialect, base_url: &str) -> Option<Capabilities> {
             cache: Some(CacheMode::OpenaiKey),
             ..Capabilities::default()
         },
-        ("localhost", _) if port == Some(11434) => Capabilities {
+        _ if port == Some(OLLAMA_PORT) => Capabilities {
             silent_truncation: Some(true),
             ..Capabilities::default()
         },
@@ -507,7 +523,8 @@ const MODEL_ROWS: &[ModelRow] = &[
 ];
 
 impl ModelRow {
-    fn capabilities(&self) -> Capabilities {
+    /// The row's values; `chat_tools` only when `openai`.
+    fn capabilities(&self, openai: bool) -> Capabilities {
         let (thinking, thinking_off, binding) = match self.thinking {
             Some((thinking, off, binding)) => (Some(thinking), Some(off), Some(binding)),
             None => (None, None, None),
@@ -520,7 +537,7 @@ impl ModelRow {
             thinking_off,
             binding,
             efforts: Some(self.efforts.to_vec()),
-            chat_tools: self.chat_tools,
+            chat_tools: self.chat_tools.filter(|_| openai),
             image_input: Some(true),
             pdf_input: Some(true),
             ..Capabilities::default()
@@ -528,11 +545,15 @@ impl ModelRow {
     }
 }
 
+/// The built-in row for `name`, a `.` in it and in each glob read as `-`.
 fn model_row(name: &str) -> Option<&'static ModelRow> {
-    let globs = MODEL_ROWS
+    let dashed = |text: &str| text.replace('.', "-");
+    let globs: Vec<(String, &'static ModelRow)> = MODEL_ROWS
         .iter()
-        .flat_map(|row| row.globs.iter().map(move |glob| (*glob, row)));
-    longest_match(globs, name)
+        .flat_map(|row| row.globs.iter().map(move |glob| (dashed(glob), row)))
+        .collect();
+    let globs = globs.iter().map(|(glob, row)| (glob.as_str(), *row));
+    longest_match(globs, &dashed(name))
 }
 
 /// The value of the longest glob that matches `name`; of two the same
@@ -643,8 +664,62 @@ mod tests {
             "https://openrouter.ai/api/v1",
             "openai/gpt-6-luna",
         );
-        assert_eq!(chat.chat_tools, ChatTools::EffortNone);
+        assert_eq!(chat.chat_tools, ChatTools::Yes);
         assert_eq!(chat.window, 1_050_000);
+    }
+
+    #[test]
+    fn model_rows_read_a_dot_in_the_id_as_a_dash() {
+        let row = |model| resolve(Dialect::Anthropic, "https://openrouter.ai/api", model);
+        for (dotted, dashed) in [
+            ("anthropic/claude-sonnet-5.5", "claude-sonnet-5-5"),
+            ("claude-haiku-5.5", "claude-haiku-5-5"),
+            ("claude-fable-5.1", "claude-fable-5-1"),
+            ("claude-opus-4.8", "claude-opus-4-8"),
+            ("claude-haiku-4.5", "claude-haiku-4-5"),
+        ] {
+            assert_eq!(row(dotted), row(dashed), "{dotted}");
+            assert_ne!(row(dashed), row("no-row"), "{dashed}");
+        }
+        assert_eq!(row("claude-fable-5"), row("no-row"));
+
+        let gpt = |model| resolve(Dialect::Responses, "https://api.openai.com/v1", model);
+        assert_eq!(gpt("openai/gpt-6.1-sol"), gpt("gpt-6-1-sol"));
+        assert_ne!(gpt("gpt-6-1-sol"), gpt("no-row"));
+        assert_eq!(gpt("openai/gpt-6.1-sol").efforts, LOW_TO_MAX);
+        assert_eq!(gpt("openai/gpt-6.1-sol").chat_tools, ChatTools::No);
+        assert_eq!(gpt("gpt-6-sol").efforts, NONE_LOW_TO_MAX);
+        assert_eq!(gpt("gpt-6-sol").chat_tools, ChatTools::EffortNone);
+        let mini = gpt("openai/gpt-5.4-mini");
+        assert_eq!(
+            (mini.max_tokens, mini.chat_tools),
+            (Some(32_000), ChatTools::EffortNone)
+        );
+    }
+
+    #[test]
+    fn profile_globs_match_the_id_as_written() {
+        let models = BTreeMap::from([(
+            "anthropic/claude-sonnet-5-5*".to_owned(),
+            Capabilities {
+                window: Some(400_000),
+                ..Capabilities::default()
+            },
+        )]);
+        let window = |model| {
+            CapabilitySet::resolve(
+                source(
+                    Dialect::Anthropic,
+                    "https://openrouter.ai/api",
+                    None,
+                    &models,
+                ),
+                model,
+            )
+            .window
+        };
+        assert_eq!(window("anthropic/claude-sonnet-5-5"), 400_000);
+        assert_eq!(window("anthropic/claude-sonnet-5.5"), 1_000_000);
     }
 
     #[test]
@@ -725,7 +800,10 @@ mod tests {
         assert_eq!(xai(Dialect::Chat), CacheMode::None);
         let ollama = |url| resolve(Dialect::Chat, url, "qwen3:8b").silent_truncation;
         assert!(ollama("http://localhost:11434/v1"));
+        assert!(ollama("http://127.0.0.1:11434/v1"));
+        assert!(ollama("http://10.0.0.5:11434/v1"));
         assert!(!ollama("http://localhost:8080/v1"));
+        assert!(!ollama("http://10.0.0.5/v1"));
         assert!(!ollama("not a url"));
     }
 
@@ -800,6 +878,15 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "model gpt-6-astra cannot call tools on the chat dialect; use a responses profile"
+        );
+        let routed = resolve(
+            Dialect::Chat,
+            "https://openrouter.ai/api/v1",
+            "openai/gpt-6-astra",
+        );
+        assert_eq!(
+            routed.check(Dialect::Chat, "openai/gpt-6-astra", Some(Effort::Low)),
+            Ok(())
         );
         assert_eq!(
             astra.check(Dialect::Responses, "gpt-6-astra", Some(Effort::Low)),

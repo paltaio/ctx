@@ -1077,6 +1077,70 @@ fn the_no_effort_control_warning_goes_out_once_per_model() {
     assert_eq!(fake.requests().len(), 3);
 }
 
+/// The context size and the warnings of three turns on a chat profile at
+/// the fake whose `capabilities` are `caps`, the third on another model;
+/// the first turn sends a history of about 3,000 tokens and the fake
+/// reports 14 on each.
+fn three_chat_turns(caps: Capabilities) -> (Vec<u64>, Vec<String>) {
+    let setup = setup(Some(&"word ".repeat(2400)));
+    let sid = setup.sid.clone();
+    let reply = || Reply::sse(chat_stream(&[Block::text(&["ok"])], "stop", TOKENS));
+    let fake = FakeProvider::start([reply(), reply(), reply()]);
+    let mut provider = profile_on(&fake.base_url(), Dialect::Chat);
+    provider.provider.capabilities = Some(caps);
+    let mut worker = spawn(&setup);
+    worker.init(&init_frame(&setup, Some(provider), None, limits()));
+    let (_, mut frames) = worker.until("turn end", is_event("turn.finished"));
+    let sends = [
+        json!({"session": sid, "text": "again", "grant": true}),
+        json!({"session": sid, "text": "more", "model": "other-model", "grant": true}),
+    ];
+    for (n, send) in sends.iter().enumerate() {
+        worker.request(&format!("w{}", n + 1), "session.send", send);
+        let (_, turn) = worker.until("turn end", is_event("turn.finished"));
+        frames.extend(turn);
+    }
+    let tokens = data_of(&frames, "context.usage")
+        .iter()
+        .filter_map(|c| c["tokens"].as_u64())
+        .collect();
+    let warnings = data_of(&frames, "log")
+        .iter()
+        .filter(|l| l["level"] == "warn")
+        .filter_map(|l| l["message"].as_str().map(str::to_owned))
+        .collect();
+    (tokens, warnings)
+}
+
+#[test]
+fn a_server_that_truncates_silently_is_counted_by_the_history_and_warned_about_once_per_model() {
+    let truncating = Capabilities {
+        silent_truncation: Some(true),
+        ..Capabilities::default()
+    };
+    let (tokens, warnings) = three_chat_turns(truncating);
+    assert_eq!(tokens.len(), 3);
+    assert!(tokens.iter().all(|&t| t >= 3000), "{tokens:?}");
+    let warning = |model| {
+        format!(
+            "model {model}: the server drops old messages without an error; set max_tokens and \
+             set window to the server context size"
+        )
+    };
+    assert_eq!(warnings, [warning("fake-model"), warning("other-model")]);
+    let capped = Capabilities {
+        silent_truncation: Some(true),
+        max_tokens: Some(1024),
+        ..Capabilities::default()
+    };
+    let (tokens, warnings) = three_chat_turns(capped);
+    assert!(tokens.iter().all(|&t| t >= 3000), "{tokens:?}");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let (tokens, warnings) = three_chat_turns(Capabilities::default());
+    assert_eq!(tokens, [14, 14, 14]);
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
 /// `internal.init` with `resume: true` for `provider`.
 fn resume_frame(setup: &Setup, provider: ResolvedProvider) -> Value {
     resume_frame_with(setup, provider, limits())

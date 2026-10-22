@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::protocol::{InlineProvider, RetryReason, Stop, Thinking, Usage};
+use crate::protocol::{Effort, InlineProvider, RetryReason, Stop, Thinking, Usage};
 use crate::provider::fake::{
     Block as FakeBlock, FakeProvider, Frame, Reply, Tokens, anthropic_error, anthropic_stream,
 };
@@ -917,4 +917,21 @@ fn a_replay_to_the_same_model_keeps_thinking_blocks_verbatim() {
         body["messages"][1]["content"][0],
         json!({"type": "thinking", "thinking": "think", "signature": "sig-verbatim"})
     );
+}
+
+#[test]
+fn a_prefix_bound_model_with_thinking_off_gets_the_beta_header_and_no_block_binding() {
+    let sent = test_support::build(
+        request,
+        &provider("https://api.anthropic.com"),
+        "claude-haiku-5-5",
+        "be brief",
+        &[user("hi")],
+        Some(Effort::None),
+    );
+    assert!(sent.headers.contains(&(
+        "anthropic-beta".into(),
+        "thinking-binding-controls-2026-08-01".into()
+    )));
+    assert_eq!(sent_json(&sent)["thinking"], json!({"type": "disabled"}));
 }

@@ -310,6 +310,9 @@ struct Worker {
     held_compact: Option<HeldCompact>,
     /// Models the session's effort was reported as having no effect on.
     effort_warned: BTreeSet<String>,
+    /// Models the server was reported as dropping old messages silently
+    /// for.
+    truncation_warned: BTreeSet<String>,
     /// Why the profile binding of `internal.init` did not resolve.
     provider_error: Option<String>,
     /// Resolved profiles by name, from `internal.init` and forwarded sends.
@@ -377,6 +380,7 @@ impl Worker {
             context: None,
             held_compact: None,
             effort_warned: BTreeSet::new(),
+            truncation_warned: BTreeSet::new(),
             provider_error: init.provider_error,
             profiles,
             grants: 0,

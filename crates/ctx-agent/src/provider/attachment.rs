@@ -5,13 +5,18 @@
 //! blocks, [`MAX_NATIVE_BYTES`] in all, user items and tool results alike.
 //! The newest ones stay native; the first one, counting back from the end,
 //! that would break either bound and every one before it are sent as a
-//! note with the stored file's path.
+//! note with the stored file's path. An image above [`MAX_IMAGE_BYTES`] or
+//! [`MAX_IMAGE_SIDE`] pixels on a side is never sent as a block and takes
+//! no place in those bounds; it is sent as a note too.
+
+mod dimensions;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
+use self::dimensions::dimensions;
 use super::capability::CapabilitySet;
 use super::message::Message;
 use crate::log;
@@ -27,6 +32,10 @@ const MAX_NATIVE: usize = 20;
 const MAX_NATIVE_BYTES: u64 = 16 << 20;
 /// A PDF is sent as a PDF only when its bytes start with this.
 const PDF_MAGIC: &[u8; 5] = b"%PDF-";
+/// Decoded bytes of one native image at most: 5,242,880 bytes in base64.
+const MAX_IMAGE_BYTES: u64 = 3_932_160;
+/// Width and height of one native image at most, in pixels.
+const MAX_IMAGE_SIDE: u32 = 8000;
 
 /// How a request sends an attachment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +60,16 @@ pub(crate) struct Attachments<'a> {
     /// Files that would be native blocks but are past the request's
     /// bounds, with their sizes.
     left_out: HashMap<&'a str, u64>,
+    /// Images the model can view that are too large for one block.
+    too_large: HashMap<&'a str, Oversize>,
+}
+
+/// An image above the size or the dimensions one block takes.
+#[derive(Debug)]
+struct Oversize {
+    bytes: u64,
+    /// Width and height in pixels, when the header could be read.
+    dimensions: Option<(u32, u32)>,
 }
 
 impl<'a> Attachments<'a> {
@@ -69,6 +88,7 @@ impl<'a> Attachments<'a> {
             pdf_block: dialect != Dialect::Chat,
             native: HashSet::new(),
             left_out: HashMap::new(),
+            too_large: HashMap::new(),
         };
         let candidates: Vec<(&'a str, u64)> = messages
             .iter()
@@ -96,13 +116,21 @@ impl<'a> Attachments<'a> {
     }
 
     /// The file and size of a part this request would send as a native
-    /// block, budget aside: an image the model can view, or a PDF the
-    /// model and the dialect take whose bytes start like one.
-    fn candidate(&self, part: &'a StoredPart) -> Option<(&'a str, u64)> {
+    /// block, budget aside: an image the model can view that fits one
+    /// block, or a PDF the model and the dialect take whose bytes start
+    /// like one. An image too large for a block is kept in `too_large`.
+    fn candidate(&mut self, part: &'a StoredPart) -> Option<(&'a str, u64)> {
         match part {
             StoredPart::Image { file, .. } if self.image_input => {
-                let size = fs::metadata(self.dir.join(file)).ok()?.len();
-                Some((file, size))
+                let path = self.dir.join(file);
+                let bytes = fs::metadata(&path).ok()?.len();
+                let dimensions = dimensions(&path);
+                let over_side_limit = dimensions.is_some_and(|(w, h)| w.max(h) > MAX_IMAGE_SIDE);
+                if bytes > MAX_IMAGE_BYTES || over_side_limit {
+                    self.too_large.insert(file, Oversize { bytes, dimensions });
+                    return None;
+                }
+                Some((file, bytes))
             }
             StoredPart::File {
                 media_type, file, ..
@@ -116,6 +144,18 @@ impl<'a> Attachments<'a> {
     /// An image part stored at `file`.
     pub(crate) fn image(&self, media_type: &str, file: &str) -> Rendered {
         let path = self.dir.join(file);
+        if let Some(image) = self.too_large.get(file) {
+            let px = image
+                .dimensions
+                .map(|(w, h)| format!(", {w}x{h} px"))
+                .unwrap_or_default();
+            return Rendered::Text(format!(
+                "[image attached: {} ({media_type}, {} bytes{px}); too large to send: the limit is \
+                 {MAX_IMAGE_SIDE} px per side and {MAX_IMAGE_BYTES} bytes]",
+                path.display(),
+                image.bytes
+            ));
+        }
         if let Some(size) = self.left_out.get(file) {
             return Rendered::Text(format!(
                 "[image attached: {} ({media_type}, {size} bytes); not included in this request]",

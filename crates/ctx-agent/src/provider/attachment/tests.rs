@@ -96,27 +96,7 @@ fn the_newest_twenty_images_stay_native_and_older_ones_become_notes() {
         );
     }
 
-    let provider = test_support::provider(Dialect::Anthropic, "https://api.anthropic.com");
-    let caps = viewing();
-    let fields =
-        crate::provider::request_fields(Dialect::Anthropic, "claude-sonnet-5-5", &caps, None, true)
-            .expect("the binding runs");
-    let sent = anthropic::request(&crate::provider::RequestInput {
-        provider: &provider,
-        name: test_support::NAME,
-        cred: None,
-        model: "claude-sonnet-5-5",
-        session: "s1",
-        system: "",
-        messages: &messages,
-        tools: &[],
-        tool_choice: crate::provider::ToolChoice::Auto,
-        caps: &caps,
-        fields: &fields.fields,
-        cache_ttl: crate::config::CacheTtl::FiveMinutes,
-        dir: dir.path(),
-    });
-    let body = sent_json(&sent);
+    let body = rendered(Dialect::Anthropic, dir.path(), &messages);
     let blocks: Vec<&Value> = body["messages"]
         .as_array()
         .expect("messages")
@@ -133,6 +113,8 @@ fn the_newest_twenty_images_stay_native_and_older_ones_become_notes() {
 
 #[test]
 fn the_byte_bound_leaves_out_the_image_that_breaks_it_and_every_older_one() {
+    // Four fit in 16 MiB, a fifth does not.
+    const IMAGE_BYTES: u64 = 3_670_016;
     let dir = session_dir();
     let files: Vec<String> = (1..=6)
         .map(|n| {
@@ -140,8 +122,8 @@ fn the_byte_bound_leaves_out_the_image_that_breaks_it_and_every_older_one() {
             fs::File::options()
                 .write(true)
                 .open(dir.path().join(&file))
-                .and_then(|f| f.set_len(4 << 20))
-                .expect("a 4 MiB image");
+                .and_then(|f| f.set_len(IMAGE_BYTES))
+                .expect("a 3.5 MiB image");
             file
         })
         .collect();
@@ -151,12 +133,15 @@ fn the_byte_bound_leaves_out_the_image_that_breaks_it_and_every_older_one() {
     assert_eq!(attachments.native, native);
     assert_eq!(
         attachments.left_out,
-        HashMap::from([(files[0].as_str(), 4 << 20), (files[1].as_str(), 4 << 20)])
+        HashMap::from([
+            (files[0].as_str(), IMAGE_BYTES),
+            (files[1].as_str(), IMAGE_BYTES)
+        ])
     );
     assert_eq!(
         attachments.image("image/png", &files[1]),
         Rendered::Text(format!(
-            "[image attached: {} (image/png, 4194304 bytes); not included in this request]",
+            "[image attached: {} (image/png, 3670016 bytes); not included in this request]",
             absolute(dir.path(), &files[1])
         ))
     );
@@ -243,6 +228,149 @@ fn notes_name_the_absolute_path_and_why_the_model_does_not_see_the_file() {
         Rendered::Text(format!(
             "<file name=\"notes.txt\" path=\"{}\">\nline one\n</file>",
             absolute(dir.path(), &notes)
+        ))
+    );
+}
+
+/// A PNG of `width` by `height` pixels whose file is `bytes` long.
+fn png(width: u32, height: u32, bytes: usize) -> Vec<u8> {
+    let mut png = PNG.to_vec();
+    png.extend([0, 0, 0, 13]);
+    png.extend(b"IHDR");
+    png.extend(width.to_be_bytes());
+    png.extend(height.to_be_bytes());
+    png.resize(bytes.max(png.len()), 0);
+    png
+}
+
+/// The request `dialect` makes for `messages` on a model that views
+/// images, as JSON.
+fn rendered(dialect: Dialect, dir: &Path, messages: &[Message]) -> Value {
+    let (model, request): (&str, test_support::Request) = match dialect {
+        Dialect::Anthropic => ("claude-sonnet-5-5", anthropic::request),
+        Dialect::Responses => ("gpt-6-luna", crate::provider::responses::request),
+        Dialect::Chat => ("gpt-6-luna", crate::provider::chat::request),
+    };
+    let provider = test_support::provider(dialect, "https://example.com/v1");
+    let caps = caps(&provider, model);
+    assert!(caps.image_input, "{dialect:?}");
+    let fields = crate::provider::request_fields(dialect, model, &caps, None, true)
+        .expect("the binding runs");
+    sent_json(&request(&crate::provider::RequestInput {
+        provider: &provider,
+        name: test_support::NAME,
+        cred: None,
+        model,
+        session: "s1",
+        system: "",
+        messages,
+        tools: &[],
+        tool_choice: crate::provider::ToolChoice::Auto,
+        caps: &caps,
+        fields: &fields.fields,
+        cache_ttl: crate::config::CacheTtl::FiveMinutes,
+        dir,
+    }))
+}
+
+/// The native image blocks and the text values of `body`.
+fn walk<'a>(body: &'a Value, images: &mut usize, texts: &mut Vec<&'a str>) {
+    match body {
+        Value::Object(map) => {
+            if matches!(
+                map.get("type").and_then(Value::as_str),
+                Some("image" | "image_url" | "input_image")
+            ) {
+                *images += 1;
+            }
+            map.values().for_each(|v| walk(v, images, texts));
+        }
+        Value::Array(values) => values.iter().for_each(|v| walk(v, images, texts)),
+        Value::String(text) => texts.push(text),
+        _ => {}
+    }
+}
+
+#[test]
+fn an_image_too_large_for_one_block_is_a_note_on_every_dialect_and_outside_the_budget() {
+    let dir = session_dir();
+    let mut messages: Vec<Message> = (1..=20)
+        .map(|n| {
+            let file = stored(dir.path(), &format!("{n}-1-image.png"), &png(10, 10, 64));
+            Message::User(vec![image(&file)])
+        })
+        .collect();
+    let wide = stored(dir.path(), "21-1-image.png", &png(9000, 200, 5793));
+    let heavy = stored(dir.path(), "22-1-image.png", &png(100, 100, 3_932_161));
+    messages.push(Message::User(vec![image(&wide)]));
+    messages.push(Message::ToolResult(ToolResultMessage {
+        call_id: "c1".into(),
+        name: "read".into(),
+        ok: true,
+        content: vec![text("shot"), image(&heavy)],
+    }));
+    let wide_note = format!(
+        "[image attached: {} (image/png, 5793 bytes, 9000x200 px); too large to send: the limit \
+         is 8000 px per side and 3932160 bytes]",
+        absolute(dir.path(), &wide)
+    );
+    let heavy_note = format!(
+        "[image attached: {} (image/png, 3932161 bytes, 100x100 px); too large to send: the \
+         limit is 8000 px per side and 3932160 bytes]",
+        absolute(dir.path(), &heavy)
+    );
+    for dialect in [Dialect::Anthropic, Dialect::Responses, Dialect::Chat] {
+        let attachments = Attachments::new(&messages, dir.path(), &viewing(), dialect);
+        assert_eq!(attachments.native.len(), 20, "{dialect:?}");
+        assert!(attachments.left_out.is_empty(), "{dialect:?}");
+        let body = rendered(dialect, dir.path(), &messages);
+        let (mut images, mut texts) = (0, Vec::new());
+        walk(&body, &mut images, &mut texts);
+        assert_eq!(images, 20, "{dialect:?}");
+        assert!(
+            texts.contains(&wide_note.as_str()),
+            "{dialect:?}: {texts:?}"
+        );
+        assert!(
+            texts.contains(&heavy_note.as_str()),
+            "{dialect:?}: {texts:?}"
+        );
+    }
+}
+
+#[test]
+fn an_image_at_the_limits_or_without_readable_dimensions_stays_native() {
+    let dir = session_dir();
+    let limit = stored(dir.path(), "2-1-image.png", &png(8000, 8000, 3_932_160));
+    let mut cut = png(9000, 9000, 0);
+    cut.truncate(20);
+    let cut = stored(dir.path(), "2-2-image.png", &cut);
+    let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xC0, 0, 17, 8];
+    jpeg.extend(100_u16.to_be_bytes());
+    jpeg.extend(8001_u16.to_be_bytes());
+    let jpeg = stored(dir.path(), "2-3-image.jpeg", &jpeg);
+    let messages = [Message::User(vec![
+        image(&limit),
+        image(&cut),
+        image(&jpeg),
+    ])];
+    let attachments = Attachments::new(&messages, dir.path(), &viewing(), Dialect::Anthropic);
+    let native: HashSet<&str> = [limit.as_str(), cut.as_str()].into();
+    assert_eq!(attachments.native, native);
+    assert_eq!(
+        attachments.image("image/jpeg", &jpeg),
+        Rendered::Text(format!(
+            "[image attached: {} (image/jpeg, 11 bytes, 8001x100 px); too large to send: the \
+             limit is 8000 px per side and 3932160 bytes]",
+            absolute(dir.path(), &jpeg)
+        ))
+    );
+    let without = Attachments::new(&messages, dir.path(), &blind(), Dialect::Anthropic);
+    assert_eq!(
+        without.image("image/jpeg", &jpeg),
+        Rendered::Text(format!(
+            "[image attached: {} (image/jpeg, 11 bytes); the current model cannot view images]",
+            absolute(dir.path(), &jpeg)
         ))
     );
 }

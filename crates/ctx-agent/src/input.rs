@@ -162,7 +162,7 @@ fn accepted_image(media_type: &str) -> bool {
 
 /// The media type and file extension of an image, read from its leading
 /// bytes.
-fn sniff_image(data: &[u8]) -> Option<(&'static str, &'static str)> {
+pub(crate) fn sniff_image(data: &[u8]) -> Option<(&'static str, &'static str)> {
     match data {
         [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, ..] => Some(("image/png", "png")),
         [0xFF, 0xD8, 0xFF, ..] => Some(("image/jpeg", "jpeg")),

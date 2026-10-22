@@ -501,6 +501,21 @@ impl Worker {
                 message,
             }));
         }
+        if caps.silent_truncation
+            && caps.max_tokens.is_none()
+            && !self.truncation_warned.contains(&binding.model)
+        {
+            self.truncation_warned.insert(binding.model.clone());
+            let message = format!(
+                "model {}: the server drops old messages without an error; set max_tokens and set \
+                 window to the server context size",
+                binding.model
+            );
+            self.emit(&Event::Log(Log {
+                level: LogLevel::Warn,
+                message,
+            }));
+        }
         let system = self.system();
         let input = RequestInput {
             provider: &binding.provider,
@@ -954,7 +969,9 @@ impl Worker {
     }
 
     /// Reports a step's usage and the context size after it, and adds the
-    /// usage to the turn's.
+    /// usage to the turn's. On a server that drops old messages silently,
+    /// the context size is at least the estimate of the history held, the
+    /// step's output included.
     fn step_usage(&mut self, binding: &Resolved, usage: Usage, estimated: bool) {
         if let Some(turn) = &mut self.turn {
             turn.usage.add(&usage);
@@ -966,7 +983,11 @@ impl Worker {
             model: binding.model.clone(),
             estimated,
         }));
-        self.accounting.step(&usage, estimated);
+        let held = self
+            .caps(binding)
+            .silent_truncation
+            .then(|| self.request_estimate(binding.provider.dialect).tokens());
+        self.accounting.step(&usage, estimated, held);
         self.counted = Some(binding.key());
         let context = self.context_usage(binding, self.projected(binding));
         self.report_context(context);
