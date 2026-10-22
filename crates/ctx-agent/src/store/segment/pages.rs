@@ -1,11 +1,18 @@
 //! The page read of `session.history`. Every segment is opened before any
 //! item is read, and read only up to its readable end, the end of its last
-//! complete line when it was opened. The first item of a page is found by
-//! bisection on byte offsets in the first segment that holds an id above
+//! complete line when it was opened. The first item of a page is searched
+//! for on byte offsets in the first segment that holds an id above
 //! `after`; the read then goes forward through that segment and the later
 //! ones.
 //!
-//! The bisection relies on the order writers keep in a segment: line 2 is
+//! Every read starts on a block boundary and ends on one or at the readable
+//! end. A search for a `\n` reads one block at a time, and a line read
+//! whole reads no block past the one that holds its `\n`. The search
+//! places each probe where the ids at its bounds put `after`, and probes
+//! midpoints once a probe leaves more than half of the interval. The
+//! forward read reads at most [`FORWARD`] bytes at a time.
+//!
+//! The search relies on the order writers keep in a segment: line 2 is
 //! item 1; in a segment numbered above 1, line 3 is the rewrite's
 //! compaction item; the item lines after those ascend by id. The read
 //! checks that order on every line it sees and ends with
@@ -13,22 +20,25 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use super::super::record::{Item, Kind, Prefix, Probe, Record, item_id};
 use super::super::{LineAt, SkippedLine, StoreError};
-use super::{HistoryInfo, Unordered, active_header, archives, open_active, open_existing};
+use super::{HistoryInfo, Unordered, archives, open_active, open_existing};
 
-/// The bytes read at a line start to place the line.
+/// The unit of every read.
+const BLOCK: u64 = 4 << 10;
+/// The blocks a segment keeps from its latest reads.
+const KEPT: usize = 4;
+/// The bytes read at a line start to place the line when its prefix does
+/// not tell sooner.
 const HEAD: usize = 4 << 10;
-/// The chunk read while looking for the end of a line past its head.
-const CHUNK: usize = 64 << 10;
-/// Bounds this close end the bisection; the read goes forward from there.
+/// Bounds this close end the search; the read goes forward from there.
 const NARROW: u64 = 16 << 10;
-/// The read-ahead of the forward read.
-const READ_AHEAD: usize = 64 << 10;
+/// The largest read of the forward read.
+const FORWARD: u64 = 16 << 10;
 
 /// The outcome of a page read.
 pub(super) enum Paged<S> {
@@ -69,104 +79,232 @@ struct Placed {
     id: u64,
 }
 
-/// A segment file up to its readable end.
+/// A segment file up to its readable end, read in blocks.
 struct Readable {
     file: File,
+    /// The readable end, or the file's size while that is searched for.
     end: u64,
+    /// The latest blocks read, the most recent last: index and bytes.
+    kept: Vec<(u64, Vec<u8>)>,
 }
 
 impl Readable {
-    /// Reads at `at` until `buf` is full or the readable end; returns the
-    /// bytes read.
-    fn read_into(&self, buf: &mut [u8], at: u64) -> io::Result<usize> {
-        let left = usize::try_from(self.end.saturating_sub(at)).unwrap_or(usize::MAX);
-        let want = left.min(buf.len());
+    /// `file` read up to `end`.
+    fn new(file: File, end: u64) -> Self {
+        Self {
+            file,
+            end,
+            kept: Vec::new(),
+        }
+    }
+
+    /// A segment up to the end of its last complete line, which is searched
+    /// for backward from the file's size.
+    fn open(file: File) -> io::Result<Self> {
+        let size = file.metadata()?.len();
+        let mut src = Self::new(file, size);
+        src.end = src.rfind(0, size)?.map_or(0, |newline| newline + 1);
+        Ok(src)
+    }
+
+    /// Reads at `at` until `buf` is full or the file ends; returns the
+    /// bytes read. Every read of the file goes through here.
+    fn fill(&self, buf: &mut [u8], at: u64) -> io::Result<usize> {
         let mut done = 0;
-        while done < want {
-            match self.file.read_at(&mut buf[done..want], at + done as u64) {
+        while done < buf.len() {
+            match self.file.read_at(&mut buf[done..], at + done as u64) {
                 Ok(0) => break,
                 Ok(n) => done += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
             }
         }
+        #[cfg(test)]
+        reads::note(at, done);
         Ok(done)
     }
 
-    /// The first bytes of the line at `at`, cut at its `\n`, and the offset
-    /// of that `\n` when it is among them.
-    fn head(&self, at: u64) -> io::Result<(Vec<u8>, Option<u64>)> {
-        let mut head = vec![0; HEAD];
-        let n = self.read_into(&mut head, at)?;
-        head.truncate(n);
-        match head.iter().position(|&b| b == b'\n') {
-            Some(i) => {
-                head.truncate(i);
-                Ok((head, Some(at + i as u64)))
-            }
-            None => Ok((head, None)),
+    /// Block `index` up to the readable end, read unless it is among the
+    /// blocks kept.
+    fn block(&mut self, index: u64) -> io::Result<&[u8]> {
+        let start = index.saturating_mul(BLOCK);
+        if let Some(at) = self.kept.iter().position(|&(kept, _)| kept == index) {
+            let block = self.kept.remove(at);
+            self.kept.push(block);
+        } else {
+            let mut bytes = if self.kept.len() < KEPT {
+                Vec::new()
+            } else {
+                self.kept.remove(0).1
+            };
+            let want = self.end.saturating_sub(start).min(BLOCK);
+            bytes.resize(usize::try_from(want).map_err(io::Error::other)?, 0);
+            let n = self.fill(&mut bytes, start)?;
+            bytes.truncate(n);
+            self.kept.push((index, bytes));
         }
+        let left = usize::try_from(self.end.saturating_sub(start)).unwrap_or(usize::MAX);
+        Ok(self
+            .kept
+            .last()
+            .map_or(&[][..], |(_, bytes)| &bytes[..bytes.len().min(left)]))
+    }
+
+    /// The offset of the last `\n` at or after `floor` and before `before`.
+    fn rfind(&mut self, floor: u64, before: u64) -> io::Result<Option<u64>> {
+        let mut end = before.min(self.end);
+        while end > floor {
+            let start = (end - 1) / BLOCK * BLOCK;
+            let block = self.block(start / BLOCK)?;
+            let from = usize::try_from(floor.saturating_sub(start)).unwrap_or(usize::MAX);
+            let to = usize::try_from(end - start)
+                .unwrap_or(usize::MAX)
+                .min(block.len());
+            let found = block
+                .get(from..to)
+                .and_then(|bytes| bytes.iter().rposition(|&b| b == b'\n'));
+            if let Some(i) = found {
+                return Ok(Some(start + (from + i) as u64));
+            }
+            end = start;
+        }
+        Ok(None)
     }
 
     /// The offset of the first `\n` at or after `from`.
-    fn newline(&self, from: u64) -> io::Result<Option<u64>> {
-        let mut buf = vec![0; HEAD];
+    fn find(&mut self, from: u64) -> io::Result<Option<u64>> {
         let mut at = from;
         while at < self.end {
-            let n = self.read_into(&mut buf, at)?;
-            if n == 0 {
+            let block = self.block(at / BLOCK)?;
+            let skip = usize::try_from(at % BLOCK).unwrap_or(usize::MAX);
+            let Some(rest) = block.get(skip..).filter(|rest| !rest.is_empty()) else {
                 break;
-            }
-            if let Some(i) = buf[..n].iter().position(|&b| b == b'\n') {
+            };
+            if let Some(i) = rest.iter().position(|&b| b == b'\n') {
                 return Ok(Some(at + i as u64));
             }
-            at += n as u64;
-            buf.resize(CHUNK, 0);
+            at += rest.len() as u64;
         }
         Ok(None)
+    }
+
+    /// Appends to `line`, which holds the first bytes of the line at `at`,
+    /// the bytes after them, a block at a time, until `enough(line)`, the
+    /// line's `\n` or the readable end. Returns the offset of the `\n` when
+    /// it was reached; `line` never holds it.
+    fn extend_line(
+        &mut self,
+        at: u64,
+        line: &mut Vec<u8>,
+        enough: impl Fn(&[u8]) -> bool,
+    ) -> io::Result<Option<u64>> {
+        while !enough(line.as_slice()) {
+            let pos = at + line.len() as u64;
+            if pos >= self.end {
+                break;
+            }
+            let block = self.block(pos / BLOCK)?;
+            let skip = usize::try_from(pos % BLOCK).unwrap_or(usize::MAX);
+            let Some(rest) = block.get(skip..).filter(|rest| !rest.is_empty()) else {
+                break;
+            };
+            match rest.iter().position(|&b| b == b'\n') {
+                Some(i) => {
+                    line.extend_from_slice(&rest[..i]);
+                    return Ok(Some(pos + i as u64));
+                }
+                None => line.extend_from_slice(rest),
+            }
+        }
+        Ok(None)
+    }
+
+    /// The first bytes of the line at `at`, enough for its prefix to tell
+    /// or [`HEAD`] bytes, and the offset of its `\n` when they reach it.
+    fn head(&mut self, at: u64) -> io::Result<(Vec<u8>, Option<u64>)> {
+        let mut head = Vec::new();
+        let newline = self.extend_line(at, &mut head, |head| {
+            head.len() >= HEAD || Prefix::read(head) != Prefix::Unknown
+        })?;
+        Ok((head, newline))
     }
 
     /// The complete line at `at`, without its `\n`.
-    fn line(&self, at: u64) -> io::Result<Option<Vec<u8>>> {
+    fn line(&mut self, at: u64) -> io::Result<Option<Vec<u8>>> {
         let mut line = Vec::new();
-        let mut chunk = HEAD;
-        let mut pos = at;
-        while pos < self.end {
-            let old = line.len();
-            line.resize(old + chunk, 0);
-            let n = self.read_into(&mut line[old..], pos)?;
-            line.truncate(old + n);
-            if n == 0 {
-                break;
-            }
-            if let Some(i) = line[old..].iter().position(|&b| b == b'\n') {
-                line.truncate(old + i);
-                return Ok(Some(line));
-            }
-            pos += n as u64;
-            chunk = CHUNK;
+        Ok(self.extend_line(at, &mut line, |_| false)?.map(|_| line))
+    }
+}
+
+/// The complete lines of a segment from an offset on, read forward in
+/// reads of at most [`FORWARD`] bytes that start on a block boundary and
+/// end on one or at the readable end.
+struct Lines {
+    /// The bytes read from `base` on.
+    buf: Vec<u8>,
+    base: u64,
+    /// The bytes of `buf` before the next line.
+    used: usize,
+}
+
+impl Lines {
+    fn new(from: u64) -> Self {
+        let base = from - from % BLOCK;
+        Self {
+            buf: Vec::new(),
+            base,
+            used: usize::try_from(from - base).unwrap_or(0),
         }
-        Ok(None)
     }
 
-    /// The start of the line whose `\n` is at `newline`, at or after
-    /// `floor`, which follows a `\n`.
-    fn start_of(&self, newline: u64, floor: u64) -> io::Result<u64> {
-        Ok(super::rfind_newline(&self.file, floor, newline)?.map_or(floor, |p| p + 1))
+    /// The next complete line of `src`: its offset and its bytes without
+    /// the `\n`. Reads only when the bytes read hold no further `\n`.
+    fn next(&mut self, src: &Readable) -> io::Result<Option<(u64, &[u8])>> {
+        loop {
+            let rest = self.buf.get(self.used..).unwrap_or_default();
+            if let Some(i) = rest.iter().position(|&b| b == b'\n') {
+                let from = self.used;
+                self.used += i + 1;
+                return Ok(Some((self.base + from as u64, &self.buf[from..from + i])));
+            }
+            let next = self.base + self.buf.len() as u64;
+            if next >= src.end {
+                return Ok(None);
+            }
+            let done = self.used.min(self.buf.len());
+            self.buf.drain(..done);
+            self.base += done as u64;
+            self.used -= done;
+            let want = usize::try_from((src.end - next).min(FORWARD)).map_err(io::Error::other)?;
+            let old = self.buf.len();
+            self.buf.resize(old + want, 0);
+            let n = src.fill(&mut self.buf[old..], next)?;
+            self.buf.truncate(old + n);
+            if n == 0 {
+                return Ok(None);
+            }
+        }
     }
 }
 
-/// Reads a segment from an offset to its readable end.
-struct Cursor<'a> {
-    src: &'a Readable,
-    pos: u64,
-}
+/// The reads page reads make on this thread: offset and length of each.
+#[cfg(test)]
+pub(in crate::store) mod reads {
+    use std::cell::RefCell;
 
-impl Read for Cursor<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.src.read_into(buf, self.pos)?;
-        self.pos += n as u64;
-        Ok(n)
+    thread_local! {
+        static READS: RefCell<Vec<(u64, usize)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn note(at: u64, len: usize) {
+        if len > 0 {
+            READS.with_borrow_mut(|reads| reads.push((at, len)));
+        }
+    }
+
+    /// The reads made since the last call.
+    pub(in crate::store) fn take() -> Vec<(u64, usize)> {
+        READS.take()
     }
 }
 
@@ -265,13 +403,9 @@ impl Segment {
     /// Opens a segment and reads its first lines and its highest id.
     /// `number` is `None` for the active segment, which its header numbers.
     fn open(path: PathBuf, file: File, number: Option<u64>) -> Result<Self, Halt> {
-        let len = file.metadata().map_err(io_error(&path))?.len();
-        let end = super::rfind_newline(&file, 0, len)
-            .map_err(io_error(&path))?
-            .map_or(0, |newline| newline + 1);
-        let src = Readable { file, end };
+        let mut src = Readable::open(file).map_err(io_error(&path))?;
         let unordered = unordered(&path);
-        let line = |at| src.line(at).map_err(io_error(&path));
+        let mut line = |at| src.line(at).map_err(io_error(&path));
         let header = line(0)?.ok_or_else(|| unordered(0))?;
         let number = match number {
             Some(number) => number,
@@ -335,11 +469,16 @@ impl Segment {
     }
 
     /// The id of the last item line the probe reads, reading back from the
-    /// readable end.
+    /// readable end. A line whose prefix names a kind that is not an item
+    /// is stepped over unread.
     fn last_id(&mut self) -> Result<Option<u64>, Halt> {
         let mut end = self.src.end;
         while end > self.body {
-            let at = self.src.start_of(end - 1, self.body).map_err(self.io())?;
+            let at = self
+                .src
+                .rfind(self.body, end - 1)
+                .map_err(self.io())?
+                .map_or(self.body, |newline| newline + 1);
             if let Some(id) = self.probe_at(at)? {
                 return Ok(Some(id));
             }
@@ -356,7 +495,7 @@ impl Segment {
             if let Some(id) = self.probe_at(at)? {
                 return Ok(Some(id));
             }
-            match self.src.newline(at).map_err(self.io())? {
+            match self.src.find(at).map_err(self.io())? {
                 Some(newline) => at = newline + 1,
                 None => break,
             }
@@ -367,49 +506,56 @@ impl Segment {
     /// The probe's id for the item line at `at`; a line whose prefix names
     /// a kind that is not an item is not read past its head.
     fn probe_at(&mut self, at: u64) -> Result<Option<u64>, Halt> {
-        let (head, _) = self.src.head(at).map_err(self.io())?;
-        if Prefix::read(&head) == Prefix::Other {
+        let (mut line, newline) = self.src.head(at).map_err(self.io())?;
+        if Prefix::read(&line) == Prefix::Other {
             return Ok(None);
         }
-        let Some(line) = self.src.line(at).map_err(self.io())? else {
+        if newline.is_none() && self.whole(at, &mut line)?.is_none() {
             return Ok(None);
-        };
+        }
         self.checks
             .probe(at, &line)
             .map_err(|at| self.unordered(at))
     }
 
+    /// Reads the rest of the line at `at` whose first bytes `line` holds;
+    /// the offset of its `\n`, `None` when it has none.
+    fn whole(&mut self, at: u64, line: &mut Vec<u8>) -> Result<Option<u64>, Halt> {
+        self.src.extend_line(at, line, |_| false).map_err(self.io())
+    }
+
     /// The id the line at `at` is placed by, and where its `\n` is or is
     /// to be looked for.
     fn place_at(&mut self, at: u64) -> Result<(Option<u64>, LineEnd), Halt> {
-        let (head, newline) = self.src.head(at).map_err(self.io())?;
-        let scanned = at + head.len() as u64;
-        let (id, newline) = match (Prefix::read(&head), newline) {
-            (Prefix::Item(_, id), _) => {
+        let (mut head, newline) = self.src.head(at).map_err(self.io())?;
+        let id = match Prefix::read(&head) {
+            Prefix::Item(_, id) => {
                 self.checks
                     .observe(at, id)
                     .map_err(|at| self.unordered(at))?;
-                (Some(id), newline)
+                Some(id)
             }
-            (Prefix::Other, _) => (None, newline),
-            (Prefix::Unknown, Some(newline)) => (self.place_line(at, &head)?, Some(newline)),
-            (Prefix::Unknown, None) => {
-                let Some(line) = self.src.line(at).map_err(self.io())? else {
-                    return Ok((None, LineEnd::Past));
+            Prefix::Other => None,
+            Prefix::Unknown => {
+                let newline = match newline {
+                    Some(newline) => newline,
+                    None => match self.whole(at, &mut head)? {
+                        Some(newline) => newline,
+                        None => return Ok((None, LineEnd::Past)),
+                    },
                 };
-                let newline = at + line.len() as u64;
-                (self.place_line(at, &line)?, Some(newline))
+                return Ok((self.place_line(at, &head)?, LineEnd::At(newline)));
             }
         };
-        let end = newline.map_or(LineEnd::After(scanned), LineEnd::At);
-        Ok((id, end))
+        let scanned = at + head.len() as u64;
+        Ok((id, newline.map_or(LineEnd::After(scanned), LineEnd::At)))
     }
 
     /// The start of the line after the one ending at `end`.
-    fn next_line(&self, end: LineEnd) -> Result<Option<u64>, Halt> {
+    fn next_line(&mut self, end: LineEnd) -> Result<Option<u64>, Halt> {
         let newline = match end {
             LineEnd::At(newline) => Some(newline),
-            LineEnd::After(from) => self.src.newline(from).map_err(self.io())?,
+            LineEnd::After(from) => self.src.find(from).map_err(self.io())?,
             LineEnd::Past => None,
         };
         Ok(newline.map(|n| n + 1).filter(|&next| next < self.src.end))
@@ -424,11 +570,11 @@ impl Segment {
     }
 
     /// The start of the first line at or after `pos` in the body.
-    fn next_start(&self, pos: u64) -> Result<Option<u64>, Halt> {
+    fn next_start(&mut self, pos: u64) -> Result<Option<u64>, Halt> {
         if pos <= self.body {
             return Ok((self.body < self.src.end).then_some(self.body));
         }
-        let newline = self.src.newline(pos - 1).map_err(self.io())?;
+        let newline = self.src.find(pos - 1).map_err(self.io())?;
         Ok(newline.map(|n| n + 1).filter(|&next| next < self.src.end))
     }
 
@@ -445,30 +591,51 @@ impl Segment {
         Ok(None)
     }
 
-    /// The start of the first item line of the body with an id above
-    /// `after`.
-    fn bisect(&mut self, after: u64) -> Result<Option<u64>, Halt> {
-        // Every item line that starts before `lo` has an id at or below
-        // `after`; the first one above it starts before `hi`, or is the
-        // first item line at or after `hi`.
+    /// Where the forward read for the ids above `after` starts: a line
+    /// start in the body with no item line above `after` before it, and
+    /// the first such item line less than [`NARROW`] bytes after it or the
+    /// first item line at or after that.
+    fn search(&mut self, after: u64) -> Result<u64, Halt> {
+        // Every item line that starts before `lo`, and the one at `lo`, has
+        // an id at or below `after`; `id_lo` is the id of the one at `lo`,
+        // or of the body's first item line while `lo` is the body's start.
+        // The first id above `after` starts before `hi`, or is the first
+        // item line at or after `hi`, whose id is `id_hi`.
         let (mut lo, mut hi) = (self.body, self.src.end);
+        let Some((_, mut id_lo)) = self.item_from(lo, hi)? else {
+            return Ok(lo);
+        };
+        if id_lo > after {
+            return Ok(lo);
+        }
+        let mut id_hi = self.highest.saturating_add(1);
+        let mut interpolate = true;
         while hi - lo > NARROW {
-            let mid = lo + (hi - lo) / 2;
-            match self.item_from(mid, hi)? {
-                Some((start, id)) if id <= after => lo = start + 1,
-                _ => hi = mid,
+            let width = hi - lo;
+            let at = if interpolate {
+                interpolated(lo, hi, id_lo, id_hi, after)
+            } else {
+                lo + width / 2
+            };
+            let at = at.max(lo + BLOCK).min(hi - BLOCK);
+            match self.item_from(at, hi)? {
+                Some((start, id)) if id <= after => (lo, id_lo) = (start, id),
+                Some((_, id)) => (hi, id_hi) = (at, id),
+                None => hi = at,
             }
+            interpolate &= (hi - lo).saturating_mul(2) <= width;
         }
-        let mut at = self.next_start(lo)?;
-        while let Some(start) = at {
-            let (id, end) = self.place_at(start)?;
-            if id.is_some_and(|id| id > after) {
-                return Ok(Some(start));
-            }
-            at = self.next_line(end)?;
-        }
-        Ok(None)
+        Ok(lo)
     }
+}
+
+/// The offset between `lo` and `hi` that id `after + 1` would start at if
+/// ids grew evenly from `id_lo` at `lo` to `id_hi` at `hi`.
+fn interpolated(lo: u64, hi: u64, id_lo: u64, id_hi: u64, after: u64) -> u64 {
+    let ids = u128::from(id_hi.saturating_sub(id_lo)).max(1);
+    let ahead = u128::from(after.saturating_add(1).saturating_sub(id_lo));
+    let step = u128::from(hi.saturating_sub(lo)) * ahead / ids;
+    lo.saturating_add(u64::try_from(step).unwrap_or(u64::MAX))
 }
 
 /// What taking one line did.
@@ -559,23 +726,16 @@ fn forward<S>(
     state: &mut S,
     take: &mut impl FnMut(&mut S, Item) -> bool,
 ) -> Result<bool, Halt> {
-    let path: &Path = &segment.path;
-    let src = &segment.src;
-    let checks = &mut segment.checks;
+    let Segment {
+        path, src, checks, ..
+    } = segment;
+    let path = path.as_path();
     let unordered = unordered(path);
-    let mut reader = BufReader::with_capacity(READ_AHEAD, Cursor { src, pos: start });
-    let mut line = Vec::new();
-    let mut at = start;
-    loop {
-        line.clear();
-        let read = reader
-            .read_until(b'\n', &mut line)
-            .map_err(io_error(path))?;
-        let Some((b'\n', bytes)) = line.split_last() else {
-            return Ok(true);
-        };
-        let here = at;
-        at += read as u64;
+    if start >= src.end {
+        return Ok(true);
+    }
+    let mut lines = Lines::new(start);
+    while let Some((here, bytes)) = lines.next(src).map_err(io_error(path))? {
         let Some((kind, id)) = checks.place(here, bytes).map_err(unordered)? else {
             continue;
         };
@@ -603,6 +763,7 @@ fn forward<S>(
             return Ok(false);
         }
     }
+    Ok(true)
 }
 
 /// Opens the active segment, then every archive, and opens them all once
@@ -611,10 +772,23 @@ fn forward<S>(
 fn open_all(dir: &Path, sid: &str) -> Result<Vec<Segment>, Halt> {
     let segments = open_once(dir, sid)?;
     let active = segments.last().map(|s| s.number);
-    match active_header(dir)? {
-        Some(header) if Some(header.segment) != active => open_once(dir, sid),
+    match active_number(dir)? {
+        Some(number) if Some(number) != active => open_once(dir, sid),
         _ => Ok(segments),
     }
+}
+
+/// The header `segment` of the session's active segment.
+fn active_number(dir: &Path) -> Result<Option<u64>, Halt> {
+    let Some((path, file)) = open_active(dir)? else {
+        return Ok(None);
+    };
+    let size = file.metadata().map_err(io_error(&path))?.len();
+    let header = Readable::new(file, size).line(0).map_err(io_error(&path))?;
+    Ok(match header.as_deref().and_then(Record::parse) {
+        Some(Record::Header(header)) => Some(header.segment),
+        _ => None,
+    })
 }
 
 fn open_once(dir: &Path, sid: &str) -> Result<Vec<Segment>, Halt> {
@@ -661,13 +835,11 @@ fn page<S>(
         }
         let mut pending = segment.compaction.filter(|c| c.id > taken);
         let start = if k == first {
-            segment.bisect(taken)?
+            segment.search(taken)?
         } else {
-            segment.next_start(segment.body)?
+            segment.body
         };
-        if let Some(start) = start
-            && !forward(segment, start, &mut taken, &mut pending, state, take)?
-        {
+        if !forward(segment, start, &mut taken, &mut pending, state, take)? {
             return Ok(true);
         }
         if let Some(compaction) = pending.filter(|c| c.id > taken)
@@ -696,7 +868,7 @@ fn bounds(segments: &mut [Segment]) -> Result<(u64, u64), Halt> {
 }
 
 /// Reads the items with an id above `after` as [`super::read_history`]
-/// does, by bisection.
+/// does, from the page's first item on.
 pub(super) fn read<S>(
     dir: &Path,
     sid: &str,

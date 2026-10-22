@@ -1,4 +1,5 @@
 use std::assert_matches;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -2021,6 +2022,88 @@ fn swapped_item_lines_fall_back_to_the_full_scan() {
     let message = unordered.to_string();
     assert!(message.contains(&sid) && message.contains(&format!("byte {}", unordered.at)));
     assert!(compare_reads(&sup, &sid, swapped) > 0);
+}
+
+#[test]
+fn a_page_reads_whole_blocks_and_little_besides_its_own_lines() {
+    const BLOCK: u64 = 4096;
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let path = transcript(&sup, &sid);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    let mut next = history_ids(&sup, &sid, 0).1.last_item + 1;
+    let mut n = 0u64;
+    while fs::metadata(&path).expect("segment").len() < 8 << 20 {
+        let length = 200 + n * 2_347 % 4_301;
+        let empty = Record::from(user(1, "", Vec::new()).stamped(next, now()));
+        let overhead = serde_json::to_vec(&empty).expect("encodes").len() as u64;
+        let text = "x".repeat(usize::try_from(length - overhead).expect("small"));
+        next = worker
+            .append_item(user(1, &text, Vec::new()))
+            .expect("item")
+            .id()
+            + 1;
+        n += 1;
+    }
+    worker
+        .append_state(state(SessionState::Completed, 1))
+        .expect("turn end");
+    drop(worker);
+
+    let bytes = fs::read(&path).expect("segment");
+    let size = bytes.len() as u64;
+    let mut lines = Vec::new();
+    let mut items = HashMap::new();
+    let mut offset = 0;
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        let len = line.len() as u64 - 1;
+        if let Prefix::Item(_, id) = Prefix::read(line) {
+            assert!(lines.len() < 2 || (200..=4_500).contains(&len), "{len}");
+            items.insert(id, (offset, len));
+        }
+        lines.push((offset, len));
+        offset += len + 1;
+    }
+    let blocks = |&(offset, len): &(u64, u64)| offset / BLOCK..=(offset + len) / BLOCK;
+    let last = next - 1;
+    for after in [0, last / 2, last - 40, last] {
+        segment::reads::take();
+        let ((ids, _), info) = read_history(
+            sup.state(),
+            &sid,
+            after,
+            || (Vec::new(), 0),
+            paging(262_144),
+        )
+        .expect("page read");
+        let reads = segment::reads::take();
+        let ((scanned, _), _) =
+            segment::scan_history(sup.state(), &sid, after, (Vec::new(), 0), paging(262_144))
+                .expect("full scan");
+        assert_eq!(ids, scanned, "after {after}");
+        assert!(info.unordered.is_none());
+        let refused = info.more.then(|| ids.last().copied().unwrap_or(after) + 1);
+        let mut held: BTreeSet<u64> = lines[..2].iter().flat_map(blocks).collect();
+        for id in ids.iter().copied().chain(refused) {
+            held.extend(blocks(&items[&id]));
+        }
+        let held: u64 = held.iter().map(|b| (size - b * BLOCK).min(BLOCK)).sum();
+        let read: u64 = reads.iter().map(|&(_, len)| len as u64).sum();
+        assert!(
+            read <= held + (160 << 10),
+            "after {after}: {read} bytes read in {} reads, {held} in the blocks of its lines",
+            reads.len()
+        );
+        for &(at, len) in &reads {
+            let end = at + len as u64;
+            assert!(
+                at.is_multiple_of(BLOCK)
+                    && end - at <= 16 << 10
+                    && (end.is_multiple_of(BLOCK) || end == size),
+                "after {after}: {len} bytes at {at}"
+            );
+        }
+    }
 }
 
 // An unoptimized build needs a larger stack, so this test exists only in release builds.

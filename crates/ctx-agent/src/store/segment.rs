@@ -3,6 +3,9 @@
 
 mod pages;
 
+#[cfg(test)]
+pub(super) use pages::reads;
+
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -590,8 +593,8 @@ impl SegmentIndex {
 /// `take` folds each item in turn into a state from `init` and returns
 /// false to refuse it, which ends the read with `more` set.
 ///
-/// The page is found by bisection over each segment's byte offsets. When
-/// that read finds item lines out of order, the page is read again, into a
+/// The page's first item is searched for on byte offsets. When that read
+/// finds item lines out of order, the page is read again, into a
 /// fresh state, by a full scan of every line of every segment, and
 /// [`HistoryInfo::unordered`] says where.
 pub fn read_history<S>(
