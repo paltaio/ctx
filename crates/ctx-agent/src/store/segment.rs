@@ -1,7 +1,11 @@
 //! Segment files: reading complete lines, crash repair of the active
-//! segment, archive listing and history across segments.
+//! segment, archive listing, history across segments and the last turns
+//! of a session.
 
+mod backward;
 mod pages;
+
+pub use backward::{TurnBody, TurnEnds, read_turn_body, read_turn_ends};
 
 #[cfg(test)]
 pub(super) use pages::reads;
@@ -21,7 +25,7 @@ use super::record::{
 };
 use super::summary::Summary;
 use super::{
-    CREDENTIALS_TMP, LineAt, SkippedLine, StateDir, StoreError, TRANSCRIPT, TRANSCRIPT_TMP,
+    CREDENTIALS_TMP, Line, LineAt, SkippedLine, StateDir, StoreError, TRANSCRIPT, TRANSCRIPT_TMP,
     remove_if_present, sync_dir,
 };
 use crate::protocol::{Reason, SessionState, TurnStatus};
@@ -29,11 +33,32 @@ use crate::protocol::{Reason, SessionState, TurnStatus};
 /// Calls `visit` with the 1-based number, byte offset and bytes (without
 /// the `\n`) of every complete line. An unterminated last line is not
 /// visited.
-fn for_each_line(mut file: &File, mut visit: impl FnMut(u64, u64, &[u8])) -> io::Result<()> {
-    file.seek(SeekFrom::Start(0))?;
-    let mut reader = BufReader::new(file);
+fn for_each_line(file: &File, visit: impl FnMut(u64, u64, &[u8])) -> io::Result<()> {
+    for_each_line_from(file, 0, 0, visit)
+}
+
+/// [`for_each_line`] from byte `from` on, which starts a line, numbering
+/// that line `number + 1`.
+fn for_each_line_from(
+    mut file: &File,
+    from: u64,
+    number: u64,
+    visit: impl FnMut(u64, u64, &[u8]),
+) -> io::Result<()> {
+    file.seek(SeekFrom::Start(from))?;
+    each_line(BufReader::new(file), from, number, visit)
+}
+
+/// The complete lines of `reader`, whose first byte is at offset `from`
+/// and starts line `number + 1`.
+fn each_line(
+    mut reader: impl BufRead,
+    from: u64,
+    mut number: u64,
+    mut visit: impl FnMut(u64, u64, &[u8]),
+) -> io::Result<()> {
     let mut line = Vec::new();
-    let (mut number, mut offset) = (0u64, 0u64);
+    let mut offset = from;
     loop {
         line.clear();
         let read = reader.read_until(b'\n', &mut line)?;
@@ -132,79 +157,212 @@ fn skipped(sid: &str, file: &Path, line: u64) -> SkippedLine {
     }
 }
 
+/// The start of every `clear` record line.
+const CLEAR_PREFIX: &[u8] = b"{\"k\":\"clear\"";
+
+fn is_json(line: &[u8]) -> bool {
+    serde_json::from_slice::<IgnoredAny>(line).is_ok()
+}
+
+/// Folds line `number`, at byte `offset`, into `summary` the way the index
+/// scan reads it; a JSON line moves the fold position past it. Returns
+/// false for a line that is not a record this build reads.
+fn fold_line(summary: &mut Summary, number: u64, offset: u64, line: &[u8]) -> bool {
+    let end = offset + line.len() as u64 + 1;
+    if let Some((scanned, at)) = ScanLine::parse(line) {
+        summary.apply_scan(&scanned, &at);
+        summary.folded(end, number);
+        return true;
+    }
+    let id = item_id(line);
+    summary.note_item(id);
+    if id.is_some() || is_json(line) {
+        summary.folded(end, number);
+    }
+    false
+}
+
+/// Folds every complete line of `reader`, which holds a segment from its
+/// first byte, into a summary built from its header. `None` when the first
+/// line is not a header.
+fn fold_segment(
+    reader: impl BufRead,
+    sid: &str,
+    path: &Path,
+) -> io::Result<(Option<Summary>, Vec<SkippedLine>)> {
+    let mut summary: Option<Summary> = None;
+    let mut bad_header = false;
+    let mut skips = Vec::new();
+    each_line(reader, 0, 0, |number, offset, line| {
+        match (&mut summary, ScanLine::parse(line)) {
+            (None, Some((ScanLine::Header(header), _))) if !bad_header => {
+                let mut first = Summary::new(*header);
+                first.folded(offset + line.len() as u64 + 1, number);
+                summary = Some(first);
+            }
+            (None, _) => bad_header = true,
+            (Some(summary), _) => {
+                if !fold_line(summary, number, offset, line) {
+                    skips.push(skipped(sid, path, number));
+                }
+            }
+        }
+    })?;
+    Ok((summary, skips))
+}
+
+/// The row folded on from its fold position, when the open file is still
+/// the segment the row last read: the same header `segment`, at least the
+/// position's bytes, and a `\n` right before the position.
+fn fold_on(
+    mut file: &File,
+    sid: &str,
+    path: &Path,
+    row: &Summary,
+) -> io::Result<Option<(Summary, Vec<SkippedLine>)>> {
+    let at = row.fold_at();
+    let Some(before) = at.offset.checked_sub(1) else {
+        return Ok(None);
+    };
+    if read_header(file)?.is_none_or(|header| header.segment != at.segment) {
+        return Ok(None);
+    }
+    let mut byte = [0];
+    match file.read_exact_at(&mut byte, before) {
+        Ok(()) if byte == *b"\n" => {}
+        Ok(()) => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let mut summary = row.clone();
+    let mut skips = Vec::new();
+    file.seek(SeekFrom::Start(at.offset))?;
+    each_line(
+        BufReader::new(file),
+        at.offset,
+        at.line,
+        |number, offset, line| {
+            if !fold_line(&mut summary, number, offset, line) {
+                skips.push(skipped(sid, path, number));
+            }
+        },
+    )?;
+    Ok(Some((summary, skips)))
+}
+
 /// The active segment, or the rewrite's temp file when a rotation left
-/// only that, read with the light scan. `None` when neither file exists,
-/// or the file has no complete header line or no context item.
+/// only that, read with the light scan. With `row`, a summary an earlier
+/// scan of the session returned, the read goes on from the row's fold
+/// position when the file allows it, and reads the whole file otherwise.
+/// `None` when neither file exists, or the file has no complete header
+/// line or no context item.
 pub(super) fn scan_active(
     dir: &Path,
     sid: &str,
+    row: Option<&Summary>,
 ) -> Result<Option<(Summary, Vec<SkippedLine>)>, StoreError> {
     let Some((path, file)) = open_active(dir)? else {
         return Ok(None);
     };
-    let mut summary: Option<Summary> = None;
-    let mut bad_header = false;
-    let mut skips = Vec::new();
-    for_each_line(&file, |number, _, line| {
-        match (&mut summary, ScanLine::parse(line)) {
-            (None, Some((ScanLine::Header(header), _))) if !bad_header => {
-                summary = Some(Summary::new(*header));
-            }
-            (None, _) => bad_header = true,
-            (Some(summary), Some((scanned, at))) => summary.apply_scan(&scanned, &at),
-            (Some(summary), None) => {
-                summary.note_item(item_id(line));
-                skips.push(skipped(sid, &path, number));
-            }
-        }
-    })
-    .map_err(|source| StoreError::io(&path, source))?;
+    let io = |source| StoreError::io(&path, source);
+    let folded = if let Some(row) = row {
+        fold_on(&file, sid, &path, row).map_err(io)?
+    } else {
+        None
+    };
+    let (summary, skips) = if let Some((summary, skips)) = folded {
+        (Some(summary), skips)
+    } else {
+        (&file).seek(SeekFrom::Start(0)).map_err(io)?;
+        fold_segment(BufReader::new(&file), sid, &path).map_err(io)?
+    };
     Ok(summary
         .filter(Summary::has_context_item)
         .map(|summary| (summary, skips)))
 }
 
-/// The active segment read in full, for a worker. `None` as for
-/// [`scan_active`].
+/// The summary of a segment written whole in `text`, as the index scan
+/// would fold it.
+pub(super) fn fold_text(text: &[u8], sid: &str, path: &Path) -> Option<Summary> {
+    fold_segment(text, sid, path)
+        .ok()
+        .and_then(|(summary, _)| summary)
+}
+
+/// The active segment read in full, for a worker. The `clear` records are
+/// read first, and every tool result one of them lists is loaded without
+/// its content. `None` as for [`scan_active`].
 pub(super) fn load_active(dir: &Path, sid: &str) -> Result<Option<LoadedSegment>, StoreError> {
     let path = dir.join(TRANSCRIPT);
     let Some(file) = open_existing(&path)? else {
         return Ok(None);
     };
+    let io = |source| StoreError::io(&path, source);
+    let mut cleared = HashSet::new();
+    for_each_line(&file, |_, _, line| {
+        if line.starts_with(CLEAR_PREFIX)
+            && let Some(Record::Clear(clear)) = Record::parse(line)
+        {
+            cleared.extend(clear.items);
+        }
+    })
+    .map_err(io)?;
     let mut summary: Option<Summary> = None;
     let mut bad_header = false;
     let mut records = Vec::new();
+    let mut lines = Vec::new();
     let mut skips = Vec::new();
-    for_each_line(&file, |number, _, line| {
+    for_each_line(&file, |number, offset, line| {
+        let end = offset + line.len() as u64 + 1;
         match (&mut summary, Record::parse(line)) {
             (None, Some(Record::Header(header))) if !bad_header => {
-                summary = Some(Summary::new(header));
+                let mut first = Summary::new(header);
+                first.folded(end, number);
+                summary = Some(first);
             }
             (None, _) => bad_header = true,
-            (Some(summary), Some(record)) => {
+            (Some(summary), Some(mut record)) => {
                 summary.apply(&record);
+                summary.folded(end, number);
+                if let Record::ToolResult(result) = &mut record
+                    && cleared.contains(&result.id)
+                {
+                    result.content = Vec::new();
+                }
                 records.push(record);
+                lines.push(Line::new(offset, line.len()));
             }
             (Some(summary), None) => {
-                summary.note_item(item_id(line));
+                let id = item_id(line);
+                summary.note_item(id);
+                if id.is_some() || is_json(line) {
+                    summary.folded(end, number);
+                }
                 skips.push(skipped(sid, &path, number));
             }
         }
     })
-    .map_err(|source| StoreError::io(&path, source))?;
+    .map_err(io)?;
     Ok(summary
         .filter(Summary::has_context_item)
         .map(|summary| LoadedSegment {
             summary,
             records,
+            lines,
+            cleared,
             skipped: skips,
         }))
 }
 
 pub(super) struct LoadedSegment {
     pub(super) summary: Summary,
-    /// Every record after the header.
+    /// Every record after the header, each cleared tool result without its
+    /// content.
     pub(super) records: Vec<Record>,
+    /// Where each record's line is.
+    pub(super) lines: Vec<Line>,
+    /// The tool results the `clear` records list.
+    pub(super) cleared: HashSet<u64>,
     pub(super) skipped: Vec<SkippedLine>,
 }
 

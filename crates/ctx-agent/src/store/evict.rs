@@ -14,6 +14,7 @@ use super::index::IndexEntry;
 use super::lock::{SessionLock, SupervisorLock};
 use super::record::Header;
 use super::segment::{self, archives};
+use super::summary::Summary;
 use super::{
     DELETING, FILES, SPILL, StateDir, StoreError, is_session_id, remove_dir_if_present,
     remove_if_present,
@@ -249,10 +250,16 @@ fn remove_dirs(state: &StateDir, sids: &[String]) -> Result<(), StoreError> {
 }
 
 /// Whether no session of `sids` has a pending input or a turn in
-/// progress, as its active segment says now.
-fn settled(state: &StateDir, sids: &[String]) -> Result<bool, StoreError> {
+/// progress, as its active segment says now. A session `rows` holds is
+/// read on from where its row's read stopped.
+fn settled(
+    state: &StateDir,
+    sids: &[String],
+    rows: &HashMap<&str, &Summary>,
+) -> Result<bool, StoreError> {
     for sid in sids {
-        if let Some((summary, _)) = segment::scan_active(&state.session(sid)?, sid)?
+        let row = rows.get(sid.as_str()).copied();
+        if let Some((summary, _)) = segment::scan_active(&state.session(sid)?, sid, row)?
             && (!summary.pending().is_empty() || summary.state().in_turn())
         {
             return Ok(false);
@@ -442,6 +449,10 @@ impl SupervisorLock {
                 .or_default();
             *updated = (*updated).max(entry.summary.updated());
         }
+        let rows: HashMap<&str, &Summary> = entries
+            .iter()
+            .map(|entry| (entry.session(), &entry.summary))
+            .collect();
         let mut roots: Vec<(&str, &str)> = newest.into_iter().collect();
         roots.sort_by_key(|&(_, updated)| updated);
         for (root, _) in roots {
@@ -459,7 +470,7 @@ impl SupervisorLock {
             let Ok(locked) = lock_all(self.state(), members)? else {
                 continue;
             };
-            if !settled(self.state(), &locked.sids)? {
+            if !settled(self.state(), &locked.sids, &rows)? {
                 continue;
             }
             before_remove(&locked.sids);

@@ -947,10 +947,10 @@ impl Worker {
         Ok(item)
     }
 
-    /// Adds an appended item to the conversation and its estimate to the
-    /// projection.
+    /// Adds the item appended last to the conversation and its estimate to
+    /// the projection.
     pub(super) fn remember(&mut self, item: Item) {
-        let estimate = self.conversation.add(item);
+        let estimate = self.conversation.add(item, self.session.last_line());
         self.accounting.append(estimate);
     }
 

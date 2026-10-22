@@ -16,7 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ctx_agent::protocol::{CompactionTrigger, ItemRange, Usage};
-use ctx_agent::store::{Item, NewCompaction, Record, StateDir, TailRecord, WorkerSession};
+use ctx_agent::store::{NewCompaction, Record, StateDir, TailRecord, WorkerSession};
 use ctx_agent::transport::upgrade;
 use ctx_agent::transport::ws::{self, CloseFrame, Endpoint, FrameReader, Message, Opcode};
 use nix::errno::Errno;
@@ -1777,12 +1777,13 @@ fn history_pages_across_archived_segments_without_a_worker() {
     let state = StateDir::new(env.state());
     let (mut session, loaded) =
         WorkerSession::open(&state, &sid).expect("the session lock is free");
-    let last = loaded
+    let (last, line) = loaded
         .records
         .iter()
+        .zip(&loaded.lines)
         .rev()
-        .find_map(|r| match r {
-            Record::User(user) => Some(user.clone()),
+        .find_map(|(r, &line)| match r {
+            Record::User(user) => Some((user.id, line)),
             _ => None,
         })
         .expect("a user item");
@@ -1800,9 +1801,10 @@ fn history_pages_across_archived_segments_without_a_worker() {
                 turn_step: 0,
                 turn_usage: Usage::default(),
             },
-            vec![TailRecord::Item(Item::User(last))],
+            vec![TailRecord::Item { id: last, line }],
         )
-        .expect("rotation");
+        .expect("rotation")
+        .item;
     assert_eq!(compaction.id, 8);
     drop(session);
 

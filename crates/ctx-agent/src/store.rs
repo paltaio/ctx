@@ -39,10 +39,14 @@ pub use record::{
     NeutralPart, ProviderRef, Queued, Record, StateRecord, StoredPart, StoredSystem,
     StoredSystemMode, ToolResultRecord, Totals, UserRecord,
 };
-pub use segment::{HistoryInfo, TurnEnd, Turns, Unordered, read_history, read_turns};
+pub use segment::{
+    HistoryInfo, TurnBody, TurnEnd, TurnEnds, Turns, Unordered, read_history, read_turn_body,
+    read_turn_ends, read_turns,
+};
 pub use session::{
     Attachment, ClientInput, Created, InputPart, Loaded, NewCompaction, NewProvider, NewSession,
-    QueuedAt, QueuedInput, SupervisorSession, SupervisorState, TailRecord, WorkerSession,
+    QueuedAt, QueuedInput, Rewritten, SupervisorSession, SupervisorState, TailRecord,
+    WorkerSession,
 };
 pub use summary::{BindingRef, PendingInput, Summary};
 
@@ -206,6 +210,23 @@ fn remove_dir_if_present(path: &Path) -> Result<(), StoreError> {
     match fs::remove_dir_all(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(StoreError::io(path, e)),
         _ => Ok(()),
+    }
+}
+
+/// Where a record's line is in a segment: the offset of its first byte and
+/// its length without the `\n`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Line {
+    at: u64,
+    len: u64,
+}
+
+impl Line {
+    fn new(at: u64, len: usize) -> Self {
+        Self {
+            at,
+            len: len as u64,
+        }
     }
 }
 

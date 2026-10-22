@@ -1,24 +1,47 @@
 //! The session's items as the next request renders them, kept in memory
-//! for the worker's life, with the token estimate of each and the `clear`
-//! records that apply to them.
+//! for the worker's life: one message per item, with the `clear` records
+//! that apply to them, and per item a fixed-size entry that says where its
+//! line is and what it costs. Content lives only in the messages.
 
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::provider::{CLEARED_RESULT, Estimate, Message, compaction_text, item_estimate};
-use crate::store::{Clear, Item, NeutralPart, Record, StoredPart};
+use crate::store::{Clear, CompactionRecord, Item, Line, Loaded, NeutralPart, Record, StoredPart};
+
+/// The kind of an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    User,
+    Assistant,
+    ToolResult,
+    Compaction,
+}
+
+/// An item of the active segment without its content.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Entry {
+    pub(super) id: u64,
+    pub(super) kind: Kind,
+    pub(super) turn: u64,
+    /// Where the item's line is in the active segment.
+    pub(super) line: Line,
+    /// The item's estimate as requests render it.
+    estimate: Estimate,
+    /// Its estimate with its content replaced by the clear placeholder; the
+    /// same as `estimate` for an item that is not a tool result.
+    cleared: Estimate,
+}
 
 #[derive(Debug)]
 pub(super) struct Conversation {
     /// The session directory attachment paths are relative to.
     dir: PathBuf,
     /// The items of the active segment in file order.
-    items: Vec<Item>,
+    entries: Vec<Entry>,
     /// Each item as requests render it.
     messages: Vec<Message>,
-    /// Each item's estimate as requests render it.
-    estimates: Vec<Estimate>,
     /// The tool results a `clear` record lists.
     cleared: HashSet<u64>,
     clears: Vec<Clear>,
@@ -27,28 +50,45 @@ pub(super) struct Conversation {
     rewrites: Vec<(u64, u64)>,
 }
 
+/// The cleared placeholder content.
+fn placeholder() -> Vec<StoredPart> {
+    vec![StoredPart::Text {
+        text: CLEARED_RESULT.to_owned(),
+    }]
+}
+
 impl Conversation {
-    /// The items of the active segment, `clear` records applied.
-    pub(super) fn from_records(dir: &Path, records: &[Record]) -> Self {
+    /// The items of a session as its worker loaded them, each record moved
+    /// into its message. The tool results `loaded.cleared` lists render as
+    /// the placeholder.
+    pub(super) fn from_loaded(dir: &Path, loaded: Loaded) -> Self {
+        let Loaded {
+            records,
+            lines,
+            cleared,
+            ..
+        } = loaded;
         let mut conversation = Self {
             dir: dir.to_owned(),
-            items: Vec::new(),
+            entries: Vec::new(),
             messages: Vec::new(),
-            estimates: Vec::new(),
-            cleared: HashSet::new(),
+            cleared,
             clears: Vec::new(),
             rewrites: Vec::new(),
         };
-        for record in records {
+        for (record, line) in records.into_iter().zip(lines) {
             match record {
-                Record::User(r) => conversation.push(Item::User(r.clone())),
-                Record::Assistant(r) => conversation.push(Item::Assistant(r.clone())),
-                Record::ToolResult(r) => conversation.push(Item::ToolResult(r.clone())),
+                Record::User(r) => conversation.push(Item::User(r), line),
+                Record::Assistant(r) => conversation.push(Item::Assistant(r), line),
+                Record::ToolResult(r) => conversation.push(Item::ToolResult(r), line),
                 Record::Compaction(r) => {
                     conversation.rewrites.push((r.replaces.from, r.id));
-                    conversation.push(Item::Compaction(r.clone()));
+                    conversation.push(Item::Compaction(r), line);
                 }
-                Record::Clear(clear) => conversation.clear(clear.clone()),
+                Record::Clear(clear) => {
+                    conversation.rewrites.push((clear.first, clear.rewrite));
+                    conversation.clears.push(clear);
+                }
                 _ => {}
             }
         }
@@ -60,21 +100,21 @@ impl Conversation {
         &self.messages
     }
 
-    pub(super) fn items(&self) -> &[Item] {
-        &self.items
+    pub(super) fn entries(&self) -> &[Entry] {
+        &self.entries
     }
 
     /// Whether a tool result for call `call_id` is among the items.
     pub(super) fn has_result(&self, call_id: &str) -> bool {
-        self.items
+        self.messages
             .iter()
-            .any(|item| matches!(item, Item::ToolResult(r) if r.call_id == call_id))
+            .any(|message| matches!(message, Message::ToolResult(r) if r.call_id == call_id))
     }
 
     /// The `clear` records of the active segment that list an item from
     /// index `start` on, each keeping only those items.
     pub(super) fn clears_from(&self, start: usize) -> Vec<Clear> {
-        let kept: HashSet<u64> = self.items.iter().skip(start).map(Item::id).collect();
+        let kept: HashSet<u64> = self.entries.iter().skip(start).map(|e| e.id).collect();
         self.clears
             .iter()
             .filter_map(|clear| {
@@ -94,14 +134,17 @@ impl Conversation {
 
     /// The estimate of item `index` as requests render it.
     pub(super) fn estimate(&self, index: usize) -> Estimate {
-        self.estimates.get(index).copied().unwrap_or_default()
+        self.entries
+            .get(index)
+            .map(|e| e.estimate)
+            .unwrap_or_default()
     }
 
     /// The estimate of every item.
     pub(super) fn total(&self) -> Estimate {
         let mut total = Estimate::default();
-        for estimate in &self.estimates {
-            total.add(*estimate);
+        for entry in &self.entries {
+            total.add(entry.estimate);
         }
         total
     }
@@ -109,22 +152,35 @@ impl Conversation {
     /// The estimate of item `index` with its content replaced by the clear
     /// placeholder.
     pub(super) fn cleared_estimate(&self, index: usize) -> Estimate {
-        self.items
+        self.entries
             .get(index)
-            .map(|item| item_estimate(&self.dir, item, true))
+            .map(|e| e.cleared)
             .unwrap_or_default()
     }
 
-    /// Adds an item appended to the transcript and returns its estimate.
-    pub(super) fn add(&mut self, item: Item) -> Estimate {
-        self.push(item);
-        self.estimate(self.items.len() - 1)
+    /// Adds an item appended to the transcript at `line` and returns its
+    /// estimate.
+    pub(super) fn add(&mut self, item: Item, line: Line) -> Estimate {
+        self.push(item, line);
+        self.estimate(self.entries.len() - 1)
     }
 
-    fn push(&mut self, item: Item) {
-        let cleared = self.cleared.contains(&item.id());
+    fn push(&mut self, item: Item, line: Line) {
+        let id = item.id();
+        let cleared = self.cleared.contains(&id);
         let estimate = item_estimate(&self.dir, &item, cleared);
-        let mut message = match item.clone() {
+        let (kind, turn, cleared_estimate) = match &item {
+            Item::User(r) => (Kind::User, r.turn, estimate),
+            Item::Assistant(r) => (Kind::Assistant, r.turn, estimate),
+            Item::ToolResult(r) if cleared => (Kind::ToolResult, r.turn, estimate),
+            Item::ToolResult(r) => (
+                Kind::ToolResult,
+                r.turn,
+                item_estimate(&self.dir, &item, true),
+            ),
+            Item::Compaction(r) => (Kind::Compaction, r.turn, estimate),
+        };
+        let mut message = match item {
             Item::User(r) => Message::from(r),
             Item::Assistant(r) => Message::from(r),
             Item::ToolResult(r) => Message::from(r),
@@ -133,13 +189,17 @@ impl Conversation {
             }]),
         };
         if cleared && let Message::ToolResult(result) = &mut message {
-            result.content = vec![StoredPart::Text {
-                text: CLEARED_RESULT.to_owned(),
-            }];
+            result.content = placeholder();
         }
-        self.items.push(item);
+        self.entries.push(Entry {
+            id,
+            kind,
+            turn,
+            line,
+            estimate,
+            cleared: cleared_estimate,
+        });
         self.messages.push(message);
-        self.estimates.push(estimate);
     }
 
     /// Applies a `clear` record: its results render as the placeholder,
@@ -147,17 +207,14 @@ impl Conversation {
     /// lose bound thinking.
     pub(super) fn clear(&mut self, clear: Clear) {
         let ids: HashSet<u64> = clear.items.iter().copied().collect();
-        for index in 0..self.items.len() {
-            let Item::ToolResult(result) = &self.items[index] else {
-                continue;
-            };
-            if ids.contains(&result.id) && !self.cleared.contains(&result.id) {
-                let estimate = self.cleared_estimate(index);
-                self.estimates[index] = estimate;
-                if let Message::ToolResult(message) = &mut self.messages[index] {
-                    message.content = vec![StoredPart::Text {
-                        text: CLEARED_RESULT.to_owned(),
-                    }];
+        for (entry, message) in self.entries.iter_mut().zip(&mut self.messages) {
+            if entry.kind == Kind::ToolResult
+                && ids.contains(&entry.id)
+                && !self.cleared.contains(&entry.id)
+            {
+                entry.estimate = entry.cleared;
+                if let Message::ToolResult(result) = message {
+                    result.content = placeholder();
                 }
             }
         }
@@ -167,10 +224,49 @@ impl Conversation {
         self.mark_rewritten();
     }
 
+    /// The conversation after a rewrite: the context item, the compaction
+    /// item, then the items from index `tail` on, at `lines` in the new
+    /// segment in that order, with `clears`, the clear records the rewrite
+    /// carried.
+    pub(super) fn rewritten(
+        &mut self,
+        tail: usize,
+        compaction: CompactionRecord,
+        lines: &[Line],
+        clears: Vec<Clear>,
+    ) {
+        let entries = self.entries.split_off(tail);
+        let messages = self.messages.split_off(tail);
+        self.entries.truncate(1);
+        self.messages.truncate(1);
+        let mut lines = lines.iter().copied();
+        if let (Some(context), Some(line)) = (self.entries.first_mut(), lines.next()) {
+            context.line = line;
+        }
+        self.cleared = clears
+            .iter()
+            .flat_map(|c| c.items.iter().copied())
+            .collect();
+        self.rewrites = vec![(compaction.replaces.from, compaction.id)];
+        self.rewrites
+            .extend(clears.iter().map(|c| (c.first, c.rewrite)));
+        self.clears = clears;
+        self.push(
+            Item::Compaction(compaction),
+            lines.next().unwrap_or_default(),
+        );
+        for ((mut entry, message), line) in entries.into_iter().zip(messages).zip(lines) {
+            entry.line = line;
+            self.entries.push(entry);
+            self.messages.push(message);
+        }
+        self.mark_rewritten();
+    }
+
     fn mark_rewritten(&mut self) {
-        for (item, message) in self.items.iter().zip(&mut self.messages) {
+        for (entry, message) in self.entries.iter().zip(&mut self.messages) {
             if let Message::Assistant(assistant) = message {
-                let id = item.id();
+                let id = entry.id;
                 assistant.drop_thinking = self.rewrites.iter().any(|&(a, r)| a <= id && id < r);
             }
         }
@@ -184,12 +280,12 @@ impl Conversation {
     /// item, so that group holds its call and a cut never separates them.
     pub(super) fn groups(&self) -> Vec<Range<usize>> {
         let mut groups: Vec<Range<usize>> = Vec::new();
-        for (index, item) in self.items.iter().enumerate().skip(1) {
-            let joins = match item {
-                Item::ToolResult(_) => groups
+        for (index, entry) in self.entries.iter().enumerate().skip(1) {
+            let joins = match entry.kind {
+                Kind::ToolResult => groups
                     .iter()
-                    .rposition(|g| matches!(self.items[g.start], Item::Assistant(_))),
-                Item::User(_) | Item::Assistant(_) | Item::Compaction(_) => None,
+                    .rposition(|g| self.entries[g.start].kind == Kind::Assistant),
+                Kind::User | Kind::Assistant | Kind::Compaction => None,
             };
             match joins {
                 Some(at) => {
@@ -204,24 +300,22 @@ impl Conversation {
 
     /// The index of the last assistant item.
     fn last_assistant(&self) -> Option<usize> {
-        self.items
-            .iter()
-            .rposition(|item| matches!(item, Item::Assistant(_)))
+        self.entries.iter().rposition(|e| e.kind == Kind::Assistant)
     }
 
     /// Whether the last assistant item belongs to turn `turn` and has a
     /// tool call: a tool round of that turn is open.
     pub(super) fn open_exchange(&self, turn: u64) -> bool {
-        self.last_assistant()
-            .is_some_and(|index| match &self.items[index] {
-                Item::Assistant(r) => {
-                    r.turn == turn
-                        && r.parts
-                            .iter()
-                            .any(|p| matches!(p, NeutralPart::ToolCall { .. }))
+        self.last_assistant().is_some_and(|index| {
+            self.entries[index].turn == turn
+                && match &self.messages[index] {
+                    Message::Assistant(a) => a
+                        .parts
+                        .iter()
+                        .any(|p| matches!(p, NeutralPart::ToolCall { .. })),
+                    _ => false,
                 }
-                _ => false,
-            })
+        })
     }
 
     /// The indices within `within` of the tool results no `clear` record
@@ -231,9 +325,9 @@ impl Conversation {
         let before = self.last_assistant().unwrap_or(0);
         within
             .filter(|&index| index < before)
-            .filter(|&index| match &self.items[index] {
-                Item::ToolResult(r) => !self.cleared.contains(&r.id),
-                _ => false,
+            .filter(|&index| {
+                let entry = &self.entries[index];
+                entry.kind == Kind::ToolResult && !self.cleared.contains(&entry.id)
             })
             .collect()
     }
@@ -331,8 +425,24 @@ pub(super) mod tests {
         })
     }
 
+    /// The conversation of `records` as a worker loads them: the `clear`
+    /// records read first.
     pub(in crate::worker) fn conversation(records: &[Record]) -> Conversation {
-        Conversation::from_records(Path::new("/nonexistent"), records)
+        let cleared = records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Clear(clear) => Some(clear.items.iter().copied()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let loaded = Loaded {
+            records: records.to_vec(),
+            lines: vec![Line::default(); records.len()],
+            cleared,
+            skipped: Vec::new(),
+        };
+        Conversation::from_loaded(Path::new("/nonexistent"), loaded)
     }
 
     #[test]
@@ -450,5 +560,128 @@ pub(super) mod tests {
             })
             .collect();
         assert_eq!(dropped, [false, true, false]);
+    }
+
+    fn item(record: Record) -> Item {
+        match record {
+            Record::User(r) => Item::User(r),
+            Record::Assistant(r) => Item::Assistant(r),
+            Record::ToolResult(r) => Item::ToolResult(r),
+            Record::Compaction(r) => Item::Compaction(r),
+            other => unreachable!("an item: {other:?}"),
+        }
+    }
+
+    /// A new session with no input.
+    fn session(sup: &crate::store::SupervisorLock) -> String {
+        use crate::store::{NewProvider, NewSession, StoredSystem, StoredSystemMode};
+
+        sup.create_session(NewSession {
+            parent: None,
+            root: None,
+            depth: 0,
+            cwd: "/root/src/app".into(),
+            provider: NewProvider::Profile("anthropic".into()),
+            model: "claude-sonnet-5-5".into(),
+            effort: None,
+            system: StoredSystem {
+                mode: StoredSystemMode::Default,
+                text: None,
+            },
+            compaction: true,
+            subagents: false,
+            tools: Vec::new(),
+            title: None,
+            context: "<environment>\n</environment>".into(),
+            input: None,
+        })
+        .expect("session is created")
+        .summary
+        .session()
+        .to_owned()
+    }
+
+    #[test]
+    fn a_rewritten_conversation_equals_the_one_loaded_from_the_new_segment() {
+        use crate::store::{
+            NewCompaction, StateDir, SupervisorLock, SupervisorMode, TailRecord, WorkerSession,
+        };
+
+        let _forks = crate::FORKS
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let sup = SupervisorLock::acquire(
+            StateDir::new(tmp.path().join("state")),
+            SupervisorMode::Serve,
+        )
+        .expect("state directory locks");
+        let sid = session(&sup);
+        let (mut session, loaded) = WorkerSession::open(sup.state(), &sid).expect("worker");
+        let mut conversation = Conversation::from_loaded(session.dir(), loaded);
+        let append = |session: &mut WorkerSession, conversation: &mut Conversation, r: Record| {
+            let item = session.append_item(item(r)).expect("item");
+            conversation.add(item, session.last_line());
+        };
+        for record in [
+            user(2, "go"),
+            assistant(3, &[4, 5]),
+            result(4, 300),
+            result(5, 30),
+            assistant(6, &[7]),
+            result(7, 500),
+            user(8, "note"),
+        ] {
+            append(&mut session, &mut conversation, record);
+        }
+        let clear = session.append_clear(4, vec![4, 7]).expect("clear");
+        conversation.clear(clear);
+        append(&mut session, &mut conversation, assistant(9, &[]));
+
+        let tail = 5;
+        let clears = conversation.clears_from(tail);
+        let records = conversation.entries()[tail..]
+            .iter()
+            .map(|entry| TailRecord::Item {
+                id: entry.id,
+                line: entry.line,
+            })
+            .chain(clears.iter().cloned().map(TailRecord::Clear))
+            .collect();
+        let rewritten = session
+            .rewrite(
+                NewCompaction {
+                    turn: 1,
+                    replaces: ItemRange { from: 2, to: 5 },
+                    summary: "did things".into(),
+                    trigger: CompactionTrigger::Auto,
+                    tokens_before: 10,
+                    tokens_after: 2,
+                    provider: "p".into(),
+                    model: "m".into(),
+                    turn_step: 0,
+                    turn_usage: Usage::default(),
+                },
+                records,
+            )
+            .expect("rewrite");
+        conversation.rewritten(tail, rewritten.item, &rewritten.lines, clears);
+        append(&mut session, &mut conversation, user(11, "after"));
+        drop(session);
+
+        let (session, loaded) = WorkerSession::open(sup.state(), &sid).expect("worker reopens");
+        let reloaded = Conversation::from_loaded(session.dir(), loaded);
+        assert_eq!(
+            conversation
+                .entries()
+                .iter()
+                .map(|e| e.id)
+                .collect::<Vec<_>>(),
+            [1, 10, 6, 7, 8, 9, 11]
+        );
+        assert_eq!(conversation.entries(), reloaded.entries());
+        assert_eq!(conversation.messages(), reloaded.messages());
+        assert_eq!(conversation.clears_from(0), reloaded.clears_from(0));
+        assert_eq!(text(&conversation.messages()[3]), CLEARED_RESULT);
     }
 }

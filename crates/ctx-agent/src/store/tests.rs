@@ -1,5 +1,5 @@
 use std::assert_matches;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -18,7 +18,7 @@ use super::segment;
 use super::*;
 use crate::protocol::{
     CompactionTrigger, Dialect, Effort, ErrorCode, ErrorReason, InlineProvider, ItemRange, Origin,
-    Reason, SessionState, Stop, Usage, WireError,
+    Reason, SessionState, Stop, TurnStatus, Usage, WireError,
 };
 
 const CONTEXT: &str = "<environment>\n</environment>";
@@ -239,6 +239,24 @@ fn compaction(turn: u64, from: u64, to: u64) -> NewCompaction {
     }
 }
 
+/// The tail record that copies item `id` from the session's active
+/// segment.
+fn tail_of(sup: &SupervisorLock, sid: &str, id: u64) -> TailRecord {
+    let text = fs::read(transcript(sup, sid)).expect("transcript");
+    let mut at = 0;
+    for line in text.split_inclusive(|&b| b == b'\n') {
+        let bytes = line.strip_suffix(b"\n").unwrap_or(line);
+        if record::item_id(bytes) == Some(id) {
+            return TailRecord::Item {
+                id,
+                line: Line::new(at, bytes.len()),
+            };
+        }
+        at += line.len() as u64;
+    }
+    unreachable!("item {id} is in the active segment")
+}
+
 fn pending_qs(worker: &WorkerSession) -> Vec<u64> {
     worker.pending_inputs().map(|q| q.q).collect()
 }
@@ -325,7 +343,7 @@ fn truncated_last_line_is_cut_before_the_next_write() {
     assert_eq!(lines(&path).len(), 2);
 
     append_raw(&path, "{\"k\":\"sta\n");
-    let mut session = sup.open_session(&sid).expect("supervisor opens");
+    let mut session = sup.open_session(&sid, None).expect("supervisor opens");
     session
         .update(Some("Build fix".into()), None)
         .expect("meta");
@@ -349,7 +367,7 @@ fn missing_active_segment_is_promoted_from_the_temp_file() {
     drop(worker);
 
     fs::write(d.join(TRANSCRIPT_TMP), "{\"k\":\"header\"").expect("stale temp file");
-    drop(sup.open_session(&sid).expect("supervisor opens"));
+    drop(sup.open_session(&sid, None).expect("supervisor opens"));
     assert!(!d.join(TRANSCRIPT_TMP).exists());
     assert_eq!(lines(&d.join(TRANSCRIPT)).len(), 3);
 }
@@ -360,7 +378,7 @@ fn leftover_credentials_temp_file_is_removed() {
     let sid = create(&sup, None);
     let d = dir(&sup, &sid);
     fs::write(d.join(CREDENTIALS_TMP), "{").expect("leftover temp file");
-    let mut session = sup.open_session(&sid).expect("supervisor opens");
+    let mut session = sup.open_session(&sid, None).expect("supervisor opens");
     assert!(!d.join(CREDENTIALS_TMP).exists());
     let mut input = client("use this provider");
     input.provider = Some(inline("https://api.deepseek.com", "sk-one"));
@@ -389,7 +407,7 @@ fn credentials_are_private_and_replaced_atomically() {
         json!({"inline": {"dialect": "chat", "base_url": "https://api.deepseek.com", "cred": "1"}})
     );
 
-    let mut session = sup.open_session(&sid).expect("supervisor opens");
+    let mut session = sup.open_session(&sid, None).expect("supervisor opens");
     let mut input = client("switch");
     input.provider = Some(inline("https://openrouter.ai/api/v1", "sk-queued"));
     session.queue_input(input).expect("queued");
@@ -445,7 +463,7 @@ fn an_inline_provider_equal_to_the_next_binding_reuses_its_entry() {
             .cloned()
             .collect()
     };
-    let mut session = sup.open_session(&sid).expect("supervisor opens");
+    let mut session = sup.open_session(&sid, None).expect("supervisor opens");
     let mut same = client("same provider");
     same.provider = Some(inline("https://api.deepseek.com", "sk-one"));
     session.queue_input(same).expect("queued");
@@ -488,7 +506,7 @@ fn the_next_cred_id_counts_the_ones_assistant_items_reference() {
         }))
         .expect("assistant");
     drop(worker);
-    let mut session = sup.open_session(&sid).expect("supervisor opens");
+    let mut session = sup.open_session(&sid, None).expect("supervisor opens");
     let mut input = client("switch");
     input.provider = Some(inline("https://api.deepseek.com", "sk-one"));
     session.queue_input(input).expect("queued");
@@ -502,7 +520,7 @@ fn pending_queued_inputs_drain_into_the_next_turn() {
     let (_tmp, sup) = serve();
     let sid = create(&sup, Some("first"));
     let at = sup
-        .open_session(&sid)
+        .open_session(&sid, None)
         .expect("supervisor opens")
         .queue_input(client("second"))
         .expect("queued");
@@ -532,7 +550,7 @@ fn pending_queued_inputs_drain_into_the_next_turn() {
 fn pending_inputs_carry_their_binding_switches() {
     let (_tmp, sup) = serve();
     let sid = create(&sup, Some("first"));
-    let mut session = sup.open_session(&sid).expect("supervisor opens");
+    let mut session = sup.open_session(&sid, None).expect("supervisor opens");
     let switch = |model: Option<&str>, effort| ClientInput {
         model: model.map(str::to_owned),
         effort,
@@ -578,7 +596,7 @@ fn pending_inputs_carry_their_binding_switches() {
 fn killed_record_cancels_earlier_queued_inputs() {
     let (_tmp, sup) = serve();
     let sid = create(&sup, Some("first"));
-    let mut session = sup.open_session(&sid).expect("supervisor opens");
+    let mut session = sup.open_session(&sid, None).expect("supervisor opens");
     session.queue_input(client("second")).expect("queued");
     assert!(
         session
@@ -615,7 +633,7 @@ fn an_interrupt_record_needs_a_turn_in_progress() {
     let (_tmp, sup) = serve();
     let sid = create(&sup, Some("go"));
     let before = lines(&transcript(&sup, &sid)).len();
-    let mut session = sup.open_session(&sid).expect("supervisor opens");
+    let mut session = sup.open_session(&sid, None).expect("supervisor opens");
     assert!(
         !session
             .record_state(SupervisorState::Interrupted)
@@ -632,7 +650,7 @@ fn an_interrupt_record_needs_a_turn_in_progress() {
         .append_state(state(SessionState::Completed, 1))
         .expect("completed");
     drop(worker);
-    let mut session = sup.open_session(&sid).expect("supervisor opens");
+    let mut session = sup.open_session(&sid, None).expect("supervisor opens");
     assert!(
         !session
             .record_state(SupervisorState::Interrupted)
@@ -645,7 +663,7 @@ fn an_interrupt_record_needs_a_turn_in_progress() {
         .append_state(state(SessionState::Running, 2))
         .expect("running");
     drop(worker);
-    let mut session = sup.open_session(&sid).expect("supervisor opens");
+    let mut session = sup.open_session(&sid, None).expect("supervisor opens");
     assert!(
         session
             .record_state(SupervisorState::Interrupted)
@@ -673,7 +691,7 @@ fn supervisor_turn_ends_keep_turn_and_totals() {
         .append_state(state(SessionState::Running, 4))
         .expect("running");
     drop(worker);
-    let mut session = sup.open_session(&sid).expect("supervisor opens");
+    let mut session = sup.open_session(&sid, None).expect("supervisor opens");
     assert!(
         session
             .record_state(SupervisorState::CrashLoop)
@@ -777,6 +795,7 @@ fn item_ids_and_q_survive_reload_and_rewrite() {
     let id = worker
         .rewrite(compaction(1, 2, 2), Vec::new())
         .expect("rewrite")
+        .item
         .id;
     assert_eq!(id, 3);
     assert_eq!(worker.summary().header().q, 2);
@@ -817,7 +836,7 @@ fn rewrite_writes_a_self_describing_segment() {
         .queue_input(queued_text(Origin::Client, "later"))
         .expect("pending input");
     let tail = vec![
-        TailRecord::Item(result),
+        tail_of(&sup, &sid, result.id()),
         TailRecord::Clear(Clear {
             at: "2026-10-20T14:00:00.000Z".into(),
             rewrite: 5,
@@ -828,6 +847,7 @@ fn rewrite_writes_a_self_describing_segment() {
     let id = worker
         .rewrite(compaction(1, 2, 3), tail)
         .expect("rewrite")
+        .item
         .id;
     assert_eq!(id, 5);
     drop(worker);
@@ -998,8 +1018,9 @@ fn history_reads_every_segment_once_by_ascending_id() {
         .append_item(user(1, "d", Vec::new()))
         .expect("item 5");
     let rewrite = worker
-        .rewrite(compaction(1, 2, 4), vec![TailRecord::Item(tail)])
+        .rewrite(compaction(1, 2, 4), vec![tail_of(&sup, &sid, tail.id())])
         .expect("rewrite")
+        .item
         .id;
     assert_eq!(rewrite, 6);
     worker
@@ -1217,7 +1238,7 @@ fn eviction_skips_a_session_whose_lock_is_held() {
         Err(StoreError::OwnedElsewhere { session }) if session == held
     );
     assert_matches!(
-        sup.open_session(&held),
+        sup.open_session(&held, None),
         Err(StoreError::OwnedElsewhere { .. })
     );
     assert!(sup.state().is_locked(&held).expect("probe"));
@@ -1284,7 +1305,7 @@ fn eviction_skips_a_tree_queued_into_after_the_index() {
     let child = child_of(&sup, &root, None);
     let entries = sup.scan().expect("scan").entries;
     assert!(entries.iter().all(|e| e.summary.pending().is_empty()));
-    sup.open_session(&child)
+    sup.open_session(&child, None)
         .expect("supervisor opens")
         .queue_input(client("more"))
         .expect("queued");
@@ -1303,7 +1324,7 @@ fn eviction_removes_a_child_missing_from_the_index() {
     let other = create(&sup, None);
     let entries = sup.scan().expect("scan").entries;
     let child = child_of(&sup, &root, Some("not in the index"));
-    sup.open_session(&child)
+    sup.open_session(&child, None)
         .expect("supervisor opens")
         .record_state(SupervisorState::Killed { wake: true })
         .expect("killed");
@@ -1431,7 +1452,10 @@ fn evicting_an_archive_removes_the_files_only_it_referenced() {
     worker
         .rewrite(
             compaction(1, 2, 3),
-            vec![TailRecord::Item(kept_input), TailRecord::Item(kept_result)],
+            vec![
+                tail_of(&sup, &sid, kept_input.id()),
+                tail_of(&sup, &sid, kept_result.id()),
+            ],
         )
         .expect("rotation");
     drop(worker);
@@ -1509,7 +1533,7 @@ fn attachment_names_cannot_leave_the_files_directory() {
     let (_tmp, sup) = serve();
     let sid = create(&sup, None);
     for name in ["", "a/b", "nul\0"] {
-        let mut session = sup.open_session(&sid).expect("supervisor opens");
+        let mut session = sup.open_session(&sid, None).expect("supervisor opens");
         let input = ClientInput {
             parts: vec![InputPart::File {
                 name: name.into(),
@@ -1574,7 +1598,7 @@ fn store_errors_map_to_wire_codes() {
 fn attachment_file_names_fit_one_path_component() {
     let (_tmp, sup) = serve();
     let sid = create(&sup, None);
-    let mut session = sup.open_session(&sid).expect("supervisor opens");
+    let mut session = sup.open_session(&sid, None).expect("supervisor opens");
     let input = |name: String| ClientInput {
         parts: vec![InputPart::Image {
             media_type: "image/png".into(),
@@ -1683,12 +1707,12 @@ fn descendants_and_single_session_reads_come_from_disk() {
     assert!(sup.descendants(&other).expect("descendants").is_empty());
 
     let (summary, skipped) = sup
-        .read_summary(&root)
+        .read_summary(&root, None)
         .expect("readable")
         .expect("complete");
     assert_eq!(summary.session(), root);
     assert!(skipped.is_empty());
-    let mut session = sup.open_session(&root).expect("supervisor opens");
+    let mut session = sup.open_session(&root, None).expect("supervisor opens");
     session
         .queue_input(ClientInput {
             provider: Some(NewProvider::Profile("other".into())),
@@ -1697,7 +1721,7 @@ fn descendants_and_single_session_reads_come_from_disk() {
         .expect("queued");
     drop(session);
     let (summary, _) = sup
-        .read_summary(&root)
+        .read_summary(&root, None)
         .expect("readable")
         .expect("complete");
     assert_eq!(
@@ -1754,8 +1778,7 @@ fn segmented(sup: &SupervisorLock, turns: u64, tails: &[usize]) -> String {
     for &tail in tails {
         let kept = items[items.len() - tail..]
             .iter()
-            .cloned()
-            .map(TailRecord::Item)
+            .map(|item| tail_of(sup, &sid, item.id()))
             .collect();
         let to = items[items.len() - tail - 1].id();
         worker
@@ -2167,4 +2190,456 @@ fn a_reader_on_the_smallest_stack_serves_items_nested_as_deep_as_serde_json_read
         .expect("the page reads");
     assert!(frame.contains("\"id\":2,"), "{frame}");
     assert!(frame.contains(&format!("\"args\":{args}")));
+}
+
+/// A turn-end `state` record of turn `turn`.
+fn turn_end(
+    turn: u64,
+    ended: SessionState,
+    status: TurnStatus,
+    reason: Option<Reason>,
+) -> StateRecord {
+    StateRecord {
+        status: Some(status),
+        reason,
+        ..state(ended, turn)
+    }
+}
+
+/// An assistant item of turn `turn` with one text part.
+fn answer(turn: u64, text: &str) -> Item {
+    let Item::Assistant(mut record) = assistant(turn, &[]) else {
+        unreachable!("an assistant item");
+    };
+    record.parts = vec![NeutralPart::Text { text: text.into() }];
+    record.stop = Stop::End;
+    Item::Assistant(record)
+}
+
+/// The row the start scan builds from the session's files as they are.
+fn start_row(sup: &SupervisorLock, sid: &str) -> Summary {
+    sup.read_summary(sid, None)
+        .expect("readable")
+        .expect("complete")
+        .0
+}
+
+/// `row` read on from its fold position: it must equal the start scan's
+/// row of the same files. Returns the lines the read skipped.
+fn read_on(sup: &SupervisorLock, sid: &str, row: &mut Summary) -> Vec<SkippedLine> {
+    let (next, skipped) = sup
+        .read_summary(sid, Some(row))
+        .expect("readable")
+        .expect("complete");
+    assert_eq!(next, start_row(sup, sid));
+    *row = next;
+    skipped
+}
+
+/// Turn 1 of a session whose `queued` record 1 holds its input: a tool
+/// call, a line that is not JSON, a clear, a title, two inputs queued
+/// meanwhile and the turn end. Returns the worker's summary.
+fn first_turn(sup: &SupervisorLock, sid: &str) -> Summary {
+    let path = transcript(sup, sid);
+    let (mut worker, _) = WorkerSession::open(sup.state(), sid).expect("worker");
+    worker
+        .append_state(state(SessionState::Running, 1))
+        .expect("running");
+    worker.append_item(user(1, "first", vec![1])).expect("user");
+    worker
+        .append_item(assistant(1, &["call_a"]))
+        .expect("assistant");
+    let result = worker
+        .append_item(tool_result(1, "call_a"))
+        .expect("result");
+    append_raw(&path, "not json\n");
+    worker
+        .append_clear(result.id(), vec![result.id()])
+        .expect("clear");
+    worker
+        .append_meta(Meta {
+            at: String::new(),
+            title: Some("Build fix".into()),
+            compaction: None,
+        })
+        .expect("meta");
+    worker
+        .queue_input(queued_text(Origin::Client, "later"))
+        .expect("queued");
+    let mut input = queued_text(Origin::Wake, "[subagent s1 finished: completed]");
+    input.wake = Some(("s019a0000000000000001".into(), 2));
+    worker.queue_input(input).expect("wake-up");
+    worker
+        .append_state(turn_end(
+            1,
+            SessionState::Completed,
+            TurnStatus::Completed,
+            None,
+        ))
+        .expect("turn end");
+    worker.summary().clone()
+}
+
+#[test]
+fn a_row_read_on_from_its_fold_position_equals_the_start_scan() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, Some("first"));
+    let path = transcript(&sup, &sid);
+    let mut row = start_row(&sup, &sid);
+    assert_eq!(
+        row.fold_at().offset,
+        fs::metadata(&path).expect("transcript").len()
+    );
+
+    let written = first_turn(&sup, &sid);
+    let skipped = read_on(&sup, &sid, &mut row);
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(row.pending().len(), 2);
+    assert_eq!(row.title(), Some("Build fix"));
+    let mut stale = written;
+    assert_eq!(read_on(&sup, &sid, &mut stale).len(), 1);
+    assert_eq!(
+        sup.read_summary(&sid, Some(&row))
+            .expect("readable")
+            .expect("complete")
+            .1,
+        [],
+        "a read on from the end skips nothing"
+    );
+
+    let before = row.clone();
+    let mut session = sup
+        .open_session(&sid, Some(&row))
+        .expect("supervisor opens");
+    session.queue_input(client("second")).expect("queued");
+    session.update(None, Some(false)).expect("session.update");
+    let written = session.summary().clone();
+    drop(session);
+    assert_eq!(written, start_row(&sup, &sid));
+    let mut stale = before;
+    read_on(&sup, &sid, &mut stale);
+    read_on(&sup, &sid, &mut row);
+    assert_eq!(row.pending().len(), 3);
+
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    worker
+        .append_state(state(SessionState::Running, 2))
+        .expect("running");
+    let kept = worker
+        .append_item(user(2, "later second", vec![2, 3, 4]))
+        .expect("user");
+    worker
+        .rewrite(compaction(2, 2, 4), vec![tail_of(&sup, &sid, kept.id())])
+        .expect("rewrite");
+    worker.append_item(answer(2, "done")).expect("answer");
+    worker
+        .append_state(turn_end(
+            2,
+            SessionState::Completed,
+            TurnStatus::Completed,
+            None,
+        ))
+        .expect("turn end");
+    assert_eq!(worker.summary(), &start_row(&sup, &sid));
+    drop(worker);
+    read_on(&sup, &sid, &mut row);
+    assert_eq!(row.header().segment, 2);
+    assert!(row.pending().is_empty());
+
+    append_raw(&path, r#"{"k":"meta","at":"2026-10-22T10:00:00.000Z","ti"#);
+    read_on(&sup, &sid, &mut row);
+    let mut session = sup
+        .open_session(&sid, Some(&row))
+        .expect("supervisor opens");
+    session
+        .update(Some("Cut".into()), None)
+        .expect("session.update");
+    assert_eq!(session.summary(), &start_row(&sup, &sid));
+    drop(session);
+    read_on(&sup, &sid, &mut row);
+    assert_eq!(row.title(), Some("Cut"));
+
+    append_raw(&path, "not json either\n");
+    read_on(&sup, &sid, &mut row);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    worker
+        .queue_input(queued_text(Origin::Client, "third"))
+        .expect("queued");
+    assert_eq!(worker.summary(), &start_row(&sup, &sid));
+    drop(worker);
+    assert_eq!(read_on(&sup, &sid, &mut row), []);
+    assert_eq!(
+        row.fold_at().offset,
+        fs::metadata(&path).expect("transcript").len()
+    );
+}
+
+/// The ends and bodies a reconciliation recovers above turn `after`, from
+/// the full read of the active segment.
+fn full_ends(turns: &Turns, after: u64) -> Vec<(TurnEnd, Option<String>)> {
+    let mut seen = after;
+    let mut ends = Vec::new();
+    for end in &turns.ends {
+        if end.turn <= seen {
+            continue;
+        }
+        seen = end.turn;
+        let last = turns.end(end.turn).expect("the turn has an end");
+        ends.push((last, turns.text(end.turn).map(str::to_owned)));
+    }
+    ends
+}
+
+/// Checks the backward reads of `sid` against the full read, for every
+/// turn and every last delivered turn.
+fn compare_turn_reads(sup: &SupervisorLock, sid: &str) {
+    let full = read_turns(sup.state(), sid).expect("full read");
+    let last = full.last.expect("the session has turns");
+    for turn in 0..=last + 1 {
+        let back = read_turn_body(sup.state(), sid, turn).expect("body read");
+        assert_eq!(back.end, full.end(turn), "end of turn {turn}");
+        assert_eq!(
+            back.end.and(back.body.as_deref()),
+            full.end(turn).and(full.text(turn)),
+            "body of turn {turn}"
+        );
+    }
+    for after in 0..=last + 1 {
+        let back = read_turn_ends(sup.state(), sid, after).expect("ends read");
+        assert_eq!(back.ends, full_ends(&full, after), "ends after {after}");
+        let above = |turn: Option<u64>| turn.filter(|&t| t > after);
+        assert_eq!(above(back.last), above(full.last), "last after {after}");
+        let archived = |first: Option<u64>| first.is_some_and(|f| f > after + 1);
+        assert_eq!(
+            archived(back.first),
+            archived(full.first),
+            "archived turns after {after}"
+        );
+    }
+}
+
+/// Appends turn `turn`: its start, a user item, an assistant item with a
+/// call and its result, then `text` as the answer when given.
+fn tool_turn(worker: &mut WorkerSession, turn: u64, text: Option<&str>) {
+    worker
+        .append_state(state(SessionState::Running, turn))
+        .expect("running");
+    worker
+        .append_item(user(turn, "go", Vec::new()))
+        .expect("user");
+    let call = format!("call-{turn}");
+    worker
+        .append_item(answer(turn, &format!("looking at {turn}")))
+        .expect("first answer");
+    worker
+        .append_item(assistant(turn, &[&call]))
+        .expect("assistant");
+    worker
+        .append_item(tool_result(turn, &call))
+        .expect("result");
+    if let Some(text) = text {
+        worker.append_item(answer(turn, text)).expect("answer");
+    }
+}
+
+fn completed(worker: &mut WorkerSession, turn: u64) {
+    worker
+        .append_state(turn_end(
+            turn,
+            SessionState::Completed,
+            TurnStatus::Completed,
+            None,
+        ))
+        .expect("turn end");
+}
+
+#[test]
+fn backward_turn_reads_match_the_full_read_across_a_rotation_at_a_turn_end() {
+    let (_tmp, sup) = serve();
+    let parent = create(&sup, None);
+    let sid = child_of(&sup, &parent, None);
+    let path = transcript(&sup, &sid);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    tool_turn(&mut worker, 1, Some("one"));
+    completed(&mut worker, 1);
+    tool_turn(&mut worker, 2, None);
+    append_raw(&path, "not json\n");
+    worker
+        .append_state(turn_end(
+            2,
+            SessionState::Failed,
+            TurnStatus::Failed,
+            Some(Reason::RateLimited),
+        ))
+        .expect("turn end");
+    tool_turn(&mut worker, 3, Some("three"));
+    let kept = worker
+        .append_item(answer(3, "three again"))
+        .expect("answer");
+    completed(&mut worker, 3);
+    let mut compact = state(SessionState::Running, 4);
+    compact.compact = true;
+    worker.append_state(compact).expect("compact turn");
+    worker
+        .rewrite(
+            compaction(4, 2, kept.id() - 1),
+            vec![tail_of(&sup, &sid, kept.id())],
+        )
+        .expect("rewrite");
+    completed(&mut worker, 4);
+    tool_turn(&mut worker, 5, Some("five"));
+    append_raw(
+        &path,
+        "{\"k\":\"state\",\"at\":\"2026-10-22T10:00:00.000Z\",\"turn\":\"five\"}\n",
+    );
+    completed(&mut worker, 5);
+    tool_turn(&mut worker, 6, None);
+    drop(worker);
+    sup.open_session(&sid, None)
+        .and_then(|mut session| session.record_state(SupervisorState::Killed { wake: false }))
+        .expect("killed");
+    compare_turn_reads(&sup, &sid);
+    let back = read_turn_ends(sup.state(), &sid, 3).expect("ends read");
+    assert_eq!(
+        back.ends
+            .iter()
+            .map(|(end, _)| (end.turn, end.compact, end.wake))
+            .collect::<Vec<_>>(),
+        [(4, true, true), (5, false, true), (6, false, false)]
+    );
+    let broken = fs::read_to_string(&path)
+        .expect("transcript")
+        .find("\"turn\":\"five\"")
+        .and_then(|at| fs::read_to_string(&path).expect("transcript")[..at].rfind('\n'))
+        .expect("the broken line");
+    assert_eq!(back.skipped.len(), 1);
+    assert_eq!(back.skipped[0].at, LineAt::Offset(broken as u64 + 1));
+}
+
+#[test]
+fn backward_turn_reads_match_the_full_read_across_a_rotation_mid_turn() {
+    let (_tmp, sup) = serve();
+    let parent = create(&sup, None);
+    let sid = child_of(&sup, &parent, None);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    tool_turn(&mut worker, 1, Some("one"));
+    completed(&mut worker, 1);
+    tool_turn(&mut worker, 2, Some("two"));
+    completed(&mut worker, 2);
+    worker
+        .append_state(state(SessionState::Running, 3))
+        .expect("running");
+    let first = worker.append_item(user(3, "go", Vec::new())).expect("user");
+    worker.append_item(answer(3, "partly")).expect("answer");
+    let ids: Vec<u64> = (first.id() - 2..=first.id() + 1).collect();
+    let tail = ids.iter().map(|&id| tail_of(&sup, &sid, id)).collect();
+    worker
+        .rewrite(compaction(3, 2, first.id() - 3), tail)
+        .expect("rewrite");
+    worker
+        .append_item(assistant(3, &["call-3b"]))
+        .expect("assistant");
+    drop(worker);
+    sup.open_session(&sid, None)
+        .and_then(|mut session| session.record_state(SupervisorState::Interrupted))
+        .expect("interrupted");
+    let (mut worker, loaded) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    let Some(Record::ToolResult(repaired)) = loaded.records.last() else {
+        unreachable!("the repair appends a result after the end record");
+    };
+    assert_eq!(repaired.turn, 3);
+    tool_turn(&mut worker, 4, Some("four"));
+    completed(&mut worker, 4);
+    drop(worker);
+    compare_turn_reads(&sup, &sid);
+    let back = read_turn_body(sup.state(), &sid, 3).expect("body read");
+    assert_eq!(back.body.as_deref(), Some("partly"));
+    assert_eq!(
+        back.end.map(|end| end.status),
+        Some(TurnStatus::Interrupted)
+    );
+}
+
+#[test]
+fn the_load_reads_clears_first_and_drops_cleared_content() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    worker
+        .append_item(assistant(1, &["call_a", "call_b"]))
+        .expect("assistant");
+    let a = worker
+        .append_item(tool_result(1, "call_a"))
+        .expect("result a");
+    let b = worker
+        .append_item(tool_result(1, "call_b"))
+        .expect("result b");
+    worker.append_clear(a.id(), vec![a.id()]).expect("clear");
+    drop(worker);
+    let (_worker, loaded) = WorkerSession::open(sup.state(), &sid).expect("worker reopens");
+    assert_eq!(loaded.cleared, HashSet::from([a.id()]));
+    let content = |id: u64| {
+        loaded.records.iter().find_map(|r| match r {
+            Record::ToolResult(r) if r.id == id => Some(r.content.clone()),
+            _ => None,
+        })
+    };
+    assert_eq!(content(a.id()), Some(Vec::new()));
+    assert_eq!(
+        content(b.id()),
+        Some(vec![StoredPart::Text { text: "ok".into() }])
+    );
+    let text = fs::read(transcript(&sup, &sid)).expect("transcript");
+    assert_eq!(loaded.lines.len(), loaded.records.len());
+    for (record, line) in loaded.records.iter().zip(&loaded.lines) {
+        let bytes = &text[usize::try_from(line.at).expect("small")..]
+            [..usize::try_from(line.len).expect("small")];
+        let id = record.clone().into_item().map(|item| item.id());
+        assert_eq!(record::item_id(bytes), id);
+        assert_eq!(
+            text[usize::try_from(line.at + line.len).expect("small")],
+            b'\n'
+        );
+    }
+}
+
+#[test]
+fn a_rewrite_copies_tail_lines_byte_for_byte_and_refuses_a_wrong_line() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let path = transcript(&sup, &sid);
+    let raw = r#"{"k": "user", "at": "2026-10-22T10:00:00.000Z", "id": 2, "turn": 1, "origin": "client", "content": [{"type": "text", "text": "spaced"}]}"#;
+    append_raw(&path, &format!("{raw}\n"));
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    let next = worker
+        .append_item(user(1, "next", Vec::new()))
+        .expect("user");
+    assert_eq!(next.id(), 3);
+    let line = worker.last_line();
+    let before = fs::read(&path).expect("transcript");
+    let wrong = worker.rewrite(compaction(1, 2, 2), vec![TailRecord::Item { id: 2, line }]);
+    assert_matches!(wrong, Err(StoreError::Io { .. }));
+    assert_eq!(fs::read(&path).expect("transcript"), before);
+    assert!(!dir(&sup, &sid).join("transcript.1.jsonl").exists());
+    drop(worker);
+
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker reopens");
+    let tail = vec![tail_of(&sup, &sid, 2), tail_of(&sup, &sid, 3)];
+    let rewritten = worker.rewrite(compaction(1, 1, 1), tail).expect("rewrite");
+    let text = fs::read(&path).expect("transcript");
+    let line_text = |line: Line| {
+        let at = usize::try_from(line.at).expect("small");
+        String::from_utf8(text[at..at + usize::try_from(line.len).expect("small")].to_vec())
+            .expect("UTF-8")
+    };
+    let copied: Vec<String> = rewritten.lines[2..].iter().map(|&l| line_text(l)).collect();
+    let old = fs::read_to_string(dir(&sup, &sid).join("transcript.1.jsonl")).expect("archive");
+    let old: Vec<&str> = old.lines().collect();
+    assert_eq!(copied, [raw, old[old.len() - 1]]);
+    assert_eq!(
+        line_text(rewritten.lines[1]),
+        serde_json::to_string(&Record::Compaction(rewritten.item.clone())).expect("encodes")
+    );
+    assert_eq!(worker.summary(), &start_row(&sup, &sid));
+    assert_eq!(worker.summary().next_item_id(), rewritten.item.id + 1);
 }

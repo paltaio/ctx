@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::time::Duration;
 
-use super::conversation::Conversation;
+use super::conversation::{Conversation, Kind};
 use super::step::{Attempts, Resolved, encode, response_usage};
 use super::turn::End;
 use super::{Turn, Worker};
@@ -27,9 +27,7 @@ use crate::provider::{
     CLEARED_RESULT, Estimate, Failure, FailureKind, Message, Projection, RequestInput, StepId,
     StepOutput, StepStop, ToolChoice, ceiling, compaction_text, request_overhead,
 };
-use crate::store::{
-    Item, NewCompaction, Record, StateRecord, StoreError, StoredPart, TailRecord, Totals,
-};
+use crate::store::{Item, NewCompaction, StateRecord, StoreError, StoredPart, TailRecord, Totals};
 
 /// Tokens a summary request leaves free below the window.
 const SUMMARY_RESERVE: u64 = 8192;
@@ -197,12 +195,12 @@ fn plan(
     budget: u64,
     open_exchange: bool,
 ) -> Option<(Vec<Range<usize>>, usize)> {
-    let items = conversation.items();
+    let entries = conversation.entries();
     let groups = conversation.groups();
-    let starts_with = |g: &Range<usize>, assistant: bool| match &items[g.start] {
-        Item::Assistant(_) => assistant,
-        Item::User(_) => !assistant,
-        Item::ToolResult(_) | Item::Compaction(_) => false,
+    let starts_with = |g: &Range<usize>, assistant: bool| match entries[g.start].kind {
+        Kind::Assistant => assistant,
+        Kind::User => !assistant,
+        Kind::ToolResult | Kind::Compaction => false,
     };
     let last_assistant = groups.iter().rposition(|g| starts_with(g, true));
     let kept = match last_assistant {
@@ -236,11 +234,11 @@ fn plan(
     let span = groups[..start].to_vec();
     if span
         .iter()
-        .all(|g| matches!(items[g.start], Item::Compaction(_)))
+        .all(|g| entries[g.start].kind == Kind::Compaction)
     {
         return None;
     }
-    let tail = groups.get(start).map_or(items.len(), |g| g.start);
+    let tail = groups.get(start).map_or(entries.len(), |g| g.start);
     Some((span, tail))
 }
 
@@ -287,7 +285,7 @@ impl Worker {
         ceiling: u64,
     ) -> Result<bool, StoreError> {
         let keep = self.keep_tool_results();
-        let all = self.conversation.items().len();
+        let all = self.conversation.entries().len();
         let candidates = self.conversation.clear_candidates(0..all);
         let cleared = &candidates[..candidates.len().saturating_sub(keep)];
         if cleared.is_empty() {
@@ -306,7 +304,7 @@ impl Worker {
         }
         let ids: Vec<u64> = cleared
             .iter()
-            .map(|&index| self.conversation.items()[index].id())
+            .map(|&index| self.conversation.entries()[index].id)
             .collect();
         let first = ids.iter().copied().min().unwrap_or_default();
         let count = u32::try_from(ids.len()).unwrap_or(u32::MAX);
@@ -543,7 +541,8 @@ impl Worker {
     }
 
     /// Rotates the transcript to a segment holding the summary and the
-    /// tail, reports the compaction and goes on.
+    /// tail, whose lines are copied from the active segment, reports the
+    /// compaction and goes on.
     fn complete_summary(&mut self, summary: String) -> Result<(), StoreError> {
         let Some(binding) = self.binding().cloned() else {
             return Ok(());
@@ -556,32 +555,33 @@ impl Worker {
         };
         let (number, turn_step, turn_usage) =
             (turn.number, turn.next_step.saturating_sub(1), turn.usage);
-        let items = self.conversation.items();
+        let entries = self.conversation.entries();
         let ids = summarize
             .span
             .iter()
             .flat_map(Range::clone)
-            .map(|index| items[index].id());
+            .map(|index| entries[index].id);
         let replaces = ItemRange {
             from: ids.clone().min().unwrap_or_default(),
             to: ids.max().unwrap_or_default(),
         };
-        let tail: Vec<Item> = items[summarize.tail..].to_vec();
         let clears = self.conversation.clears_from(summarize.tail);
         let mut after = request_overhead(binding.provider.dialect, &self.system(), &self.tools);
         after.add(self.conversation.estimate(0));
-        for index in summarize.tail..items.len() {
+        for index in summarize.tail..entries.len() {
             after.add(self.conversation.estimate(index));
         }
         after.bytes(compaction_text(replaces, &summary).len() as u64);
         let tokens_after = after.tokens();
-        let records: Vec<TailRecord> = tail
+        let records: Vec<TailRecord> = entries[summarize.tail..]
             .iter()
-            .cloned()
-            .map(TailRecord::Item)
+            .map(|entry| TailRecord::Item {
+                id: entry.id,
+                line: entry.line,
+            })
             .chain(clears.iter().cloned().map(TailRecord::Clear))
             .collect();
-        let item = self.session.rewrite(
+        let rewritten = self.session.rewrite(
             NewCompaction {
                 turn: number,
                 replaces,
@@ -596,13 +596,9 @@ impl Worker {
             },
             records,
         )?;
-        let mut segment = vec![
-            Record::User(self.session.context_item().clone()),
-            Record::Compaction(item.clone()),
-        ];
-        segment.extend(tail.into_iter().map(Record::from));
-        segment.extend(clears.into_iter().map(Record::Clear));
-        self.conversation = Conversation::from_records(self.session.dir(), &segment);
+        let item = rewritten.item;
+        self.conversation
+            .rewritten(summarize.tail, item.clone(), &rewritten.lines, clears);
         self.accounting.reset();
         let context = self.context_usage(
             &binding,
@@ -696,7 +692,7 @@ impl Worker {
 mod tests {
     use super::*;
     use crate::protocol::{Origin, Usage};
-    use crate::store::{Clear, CompactionRecord, UserRecord};
+    use crate::store::{Clear, CompactionRecord, Record, UserRecord};
     use crate::worker::conversation::tests::{assistant, conversation, result};
 
     fn user(id: u64, text: &str) -> Record {
@@ -715,7 +711,7 @@ mod tests {
     fn ids(conversation: &Conversation, span: &[Range<usize>]) -> Vec<u64> {
         span.iter()
             .flat_map(Range::clone)
-            .map(|i| conversation.items()[i].id())
+            .map(|i| conversation.entries()[i].id)
             .collect()
     }
 
@@ -734,10 +730,10 @@ mod tests {
         let conversation = conversation(&records);
         let (span, tail) = plan(&conversation, 600, false).expect("a span");
         assert_eq!(ids(&conversation, &span), [2, 3, 4, 5]);
-        assert_eq!(conversation.items()[tail].id(), 6);
+        assert_eq!(conversation.entries()[tail].id, 6);
         let (span, tail) = plan(&conversation, 0, false).expect("a span");
         assert_eq!(ids(&conversation, &span), [2, 3, 4, 5, 6, 7]);
-        assert_eq!(conversation.items()[tail].id(), 8);
+        assert_eq!(conversation.entries()[tail].id, 8);
     }
 
     #[test]
@@ -753,7 +749,7 @@ mod tests {
             let conversation = conversation(&records);
             let (span, tail) = plan(&conversation, 0, false).expect("a span");
             assert_eq!(ids(&conversation, &span), [2, 3, 4]);
-            assert_eq!(conversation.items()[tail].id(), 5);
+            assert_eq!(conversation.entries()[tail].id, 5);
         }
 
         let records = [

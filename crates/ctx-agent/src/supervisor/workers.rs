@@ -16,7 +16,7 @@ use serde_json::Value;
 use super::conn::{publish, publish_event};
 use super::hub::{Hub, Timer, Waiting};
 use super::recovery::crash_detail;
-use super::rows::{HeldCompact, Owed};
+use super::rows::{HeldCompact, Owed, Row};
 use super::{ConnId, Msg, WorkerId, cap, gone, internal_error, worker_conn};
 use crate::config::KeySource;
 use crate::internal::{
@@ -1180,16 +1180,19 @@ impl Hub {
         kill: KillRecord,
     ) -> Result<Option<Summary>, StoreError> {
         let wake = !self.ends.values().any(|end| end.cancels(sid));
-        let written = self.lock.open_session(sid).and_then(|mut session| {
-            let in_turn = session.summary().state().in_turn();
-            let turn = session.summary().turn();
-            let state = match kill {
-                KillRecord::End => SupervisorState::Killed { wake },
-                KillRecord::Interrupt => SupervisorState::Interrupted,
-            };
-            let wrote = session.record_state(state)?;
-            Ok((wrote, in_turn, turn, session.summary().clone()))
-        });
+        let written = self
+            .lock
+            .open_session(sid, self.sessions.rows.get(sid).map(Row::summary))
+            .and_then(|mut session| {
+                let in_turn = session.summary().state().in_turn();
+                let turn = session.summary().turn();
+                let state = match kill {
+                    KillRecord::End => SupervisorState::Killed { wake },
+                    KillRecord::Interrupt => SupervisorState::Interrupted,
+                };
+                let wrote = session.record_state(state)?;
+                Ok((wrote, in_turn, turn, session.summary().clone()))
+            });
         let (wrote, in_turn, turn, summary) = written?;
         if wrote && in_turn {
             let agent_id = sid.to_owned();
@@ -1282,7 +1285,8 @@ impl Hub {
         if !self.sessions.rows.contains_key(sid) {
             return;
         }
-        let summary = match self.lock.read_summary(sid) {
+        let row = self.sessions.rows.get(sid).map(Row::summary);
+        let summary = match self.lock.read_summary(sid, row) {
             Ok(Some((summary, skipped))) => {
                 for line in &skipped {
                     log::warn(line);

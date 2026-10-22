@@ -11,6 +11,9 @@ use std::process::ExitCode;
 use cli::{Command, UsageError};
 use ctx_agent::update::{Report, Request};
 
+#[global_allocator]
+static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
+
 fn main() -> ExitCode {
     let args = std::env::args_os()
         .skip(1)

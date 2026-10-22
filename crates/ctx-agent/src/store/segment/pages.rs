@@ -29,7 +29,7 @@ use super::super::{LineAt, SkippedLine, StoreError};
 use super::{HistoryInfo, Unordered, archives, open_active, open_existing};
 
 /// The unit of every read.
-const BLOCK: u64 = 4 << 10;
+pub(super) const BLOCK: u64 = 4 << 10;
 /// The blocks a segment keeps from its latest reads.
 const KEPT: usize = 4;
 /// The bytes read at a line start to place the line when its prefix does
@@ -80,7 +80,7 @@ struct Placed {
 }
 
 /// A segment file up to its readable end, read in blocks.
-struct Readable {
+pub(super) struct Readable {
     file: File,
     /// The readable end, or the file's size while that is searched for.
     end: u64,
@@ -100,7 +100,7 @@ impl Readable {
 
     /// A segment up to the end of its last complete line, which is searched
     /// for backward from the file's size.
-    fn open(file: File) -> io::Result<Self> {
+    pub(super) fn open(file: File) -> io::Result<Self> {
         let size = file.metadata()?.len();
         let mut src = Self::new(file, size);
         src.end = src.rfind(0, size)?.map_or(0, |newline| newline + 1);
@@ -124,9 +124,14 @@ impl Readable {
         Ok(done)
     }
 
+    /// The end of the last complete line when the file was opened.
+    pub(super) fn end(&self) -> u64 {
+        self.end
+    }
+
     /// Block `index` up to the readable end, read unless it is among the
     /// blocks kept.
-    fn block(&mut self, index: u64) -> io::Result<&[u8]> {
+    pub(super) fn block(&mut self, index: u64) -> io::Result<&[u8]> {
         let start = index.saturating_mul(BLOCK);
         if let Some(at) = self.kept.iter().position(|&(kept, _)| kept == index) {
             let block = self.kept.remove(at);

@@ -581,15 +581,18 @@ impl Hub {
             return self.fail(conn, id, WireError::from(&e));
         }
         self.append_wakes(sid);
-        let queued = self.lock.open_session(sid).and_then(|mut session| {
-            let at = session.queue_input(ClientInput {
-                parts,
-                provider,
-                model: send.model,
-                effort: send.effort,
-            })?;
-            Ok((at, session.summary().clone()))
-        });
+        let queued = self
+            .lock
+            .open_session(sid, self.sessions.rows.get(sid).map(Row::summary))
+            .and_then(|mut session| {
+                let at = session.queue_input(ClientInput {
+                    parts,
+                    provider,
+                    model: send.model,
+                    effort: send.effort,
+                })?;
+                Ok((at, session.summary().clone()))
+            });
         let (at, summary) = match queued {
             Ok(queued) => queued,
             Err(e) => return self.fail(conn, id, WireError::from(&e)),
@@ -758,10 +761,13 @@ impl Hub {
                 if let Err(e) = self.settle_owed(&sid) {
                     return self.fail(conn, id, WireError::from(&e));
                 }
-                let updated = self.lock.open_session(&sid).and_then(|mut session| {
-                    session.update(update.title, update.compaction)?;
-                    Ok(session.summary().clone())
-                });
+                let updated = self
+                    .lock
+                    .open_session(&sid, self.sessions.rows.get(&sid).map(Row::summary))
+                    .and_then(|mut session| {
+                        session.update(update.title, update.compaction)?;
+                        Ok(session.summary().clone())
+                    });
                 match updated {
                     Ok(summary) => {
                         if let Some(row) = self.sessions.rows.get_mut(&sid) {

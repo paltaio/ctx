@@ -73,7 +73,7 @@ impl SupervisorLock {
                 continue;
             }
             let sid = name;
-            let summary = match segment::scan_active(&dir, sid)? {
+            let summary = match segment::scan_active(&dir, sid, None)? {
                 Some((summary, skipped)) => {
                     scan.skipped.extend(skipped);
                     summary
@@ -93,14 +93,17 @@ impl SupervisorLock {
     }
 
     /// Reads one session's active segment the way the scan does, without a
-    /// lock. `None` when the session has no complete header and context
-    /// item.
+    /// lock. With `row`, the summary of an earlier read, the read goes on
+    /// from where that one stopped while the segment is the same one, and
+    /// the lines it skips are those after that point. `None` when the
+    /// session has no complete header and context item.
     pub fn read_summary(
         &self,
         sid: &str,
+        row: Option<&Summary>,
     ) -> Result<Option<(Summary, Vec<SkippedLine>)>, StoreError> {
         let dir = self.state().session(sid)?;
-        segment::scan_active(&dir, sid)
+        segment::scan_active(&dir, sid, row)
     }
 
     fn complete_or_remove(
@@ -119,7 +122,7 @@ impl SupervisorLock {
             Err(err) => return Err(err),
         };
         segment::repair(dir)?;
-        if let Some((summary, skipped)) = segment::scan_active(dir, sid)? {
+        if let Some((summary, skipped)) = segment::scan_active(dir, sid, None)? {
             scan.skipped.extend(skipped);
             return Ok(Some(summary));
         }

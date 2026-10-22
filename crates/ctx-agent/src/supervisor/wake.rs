@@ -12,11 +12,12 @@
 use super::WorkerId;
 use super::conn::publish_event;
 use super::hub::Hub;
+use super::rows::Row;
 use super::workers::{ForwardKind, Worker};
 use crate::internal::{Forwarded, Payload, ShutdownReason, Wake};
 use crate::log;
 use crate::protocol::{self, ChildFinished, Event, Reason, SessionState, TurnFinished, TurnStatus};
-use crate::store::{StoreError, TurnEnd, read_turns};
+use crate::store::{StoreError, TurnEnd, read_turn_body, read_turn_ends};
 
 /// The child's answer in a wake-up keeps this many characters.
 const BODY_CHARS: usize = 8000;
@@ -158,8 +159,9 @@ impl Hub {
     /// Turn `turn` of `child` ended and its record is on disk: the parent
     /// gets the wake-up, unless the turn compacted the child, was ended by
     /// the parent's `agent_cancel`, or the parent takes no wake-ups. The
-    /// record is read from the child's active segment; `reported` stands
-    /// in, with no body, when a rotation already took it away.
+    /// record and the answer are read backward from the end of the child's
+    /// active segment; `reported` stands in, with no body, when a rotation
+    /// already took the record away.
     pub(super) fn child_turn_ended(
         &mut self,
         child: &str,
@@ -184,20 +186,20 @@ impl Hub {
         {
             return;
         }
-        let turns = match read_turns(self.lock.state(), child) {
-            Ok(turns) => {
-                for line in &turns.skipped {
+        let read = match read_turn_body(self.lock.state(), child, turn) {
+            Ok(read) => {
+                for line in &read.skipped {
                     log::warn(line);
                 }
-                Some(turns)
+                Some(read)
             }
             Err(e) => {
                 log::warn(format_args!("session {child}: {e}"));
                 None
             }
         };
-        let found = turns.as_ref().and_then(|t| t.end(turn));
-        let body = found.and(turns.as_ref()).and_then(|t| t.text(turn));
+        let found = read.as_ref().and_then(|r| r.end);
+        let body = found.and(read.as_ref()).and_then(|r| r.body.as_deref());
         let Some(end) = found.or(reported) else {
             log::warn(format_args!(
                 "session {child}: the end of turn {turn} is not on disk; its parent is not woken"
@@ -320,9 +322,10 @@ impl Hub {
         };
         let mut held = Vec::new();
         let mut wrote = false;
-        let opened = self
-            .settle_owed(parent)
-            .and_then(|()| self.lock.open_session(parent));
+        let opened = self.settle_owed(parent).and_then(|()| {
+            self.lock
+                .open_session(parent, self.sessions.rows.get(parent).map(Row::summary))
+        });
         let summary = match opened {
             Err(e) => {
                 log::error(format_args!(
@@ -404,12 +407,13 @@ impl Hub {
         }
     }
 
-    /// Recovers the wake-ups of `parent`'s children from their transcripts:
-    /// every turn end above the last turn delivered or held for that
-    /// child, in ascending turn order, joins the held wake-ups of
-    /// `parent`. Turn ends only archived segments hold are not recovered.
-    /// A child marked with a turn at least its last is skipped. Returns
-    /// each child read with the last turn its read found.
+    /// Recovers the wake-ups of `parent`'s children from their transcripts,
+    /// each read backward from the end of its active segment: every turn
+    /// end above the last turn delivered or held for that child, in
+    /// ascending turn order, joins the held wake-ups of `parent`. Turn ends
+    /// only archived segments hold are not recovered. A child marked with a
+    /// turn at least its last is skipped. Returns each child read with the
+    /// last turn its read found.
     fn reconcile_children(&mut self, parent: &str) -> Vec<(String, u64)> {
         let mut read = Vec::new();
         let Some(row) = self.sessions.rows.get(parent) else {
@@ -448,7 +452,7 @@ impl Hub {
             })
             .collect();
         for (child, delivered) in behind {
-            let turns = match read_turns(self.lock.state(), &child) {
+            let turns = match read_turn_ends(self.lock.state(), &child, delivered) {
                 Ok(turns) => turns,
                 Err(e) => {
                     log::warn(format_args!("session {child}: {e}"));
@@ -469,16 +473,11 @@ impl Hub {
                     first - 1
                 ));
             }
-            let mut last = delivered;
-            for turn in turns.ends.iter().map(|end| end.turn) {
-                if turn <= last {
+            for (end, body) in &turns.ends {
+                if end.compact || !end.wake {
                     continue;
                 }
-                last = turn;
-                let Some(end) = turns.end(turn).filter(|end| !end.compact && end.wake) else {
-                    continue;
-                };
-                let wake = build_wake(&child, &end, None, turns.text(turn));
+                let wake = build_wake(&child, end, None, body.as_deref());
                 self.announce_wake(parent, &wake);
                 if let Some(row) = self.sessions.rows.get_mut(parent) {
                     row.wakes.push(wake);

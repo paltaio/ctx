@@ -113,6 +113,7 @@ pub fn start(
     let socket = Arc::new(Mutex::new(Socket::Connecting));
     let connector = ProviderConnector {
         socket: Arc::clone(&socket),
+        body: Some(request.body.len()),
     };
     thread::Builder::new()
         .name("provider".to_owned())
@@ -138,6 +139,7 @@ pub(crate) fn agent(
 ) -> Agent {
     let connector = ProviderConnector {
         socket: Arc::new(Mutex::new(Socket::Connecting)),
+        body: None,
     };
     Agent::with_parts(
         timeouts(config()).build(),
@@ -210,10 +212,25 @@ fn run(
 
 /// Connects over TCP, keeps a handle on the socket for [`Attempt::abandon`],
 /// and runs the TLS handshake on the process's client configuration for
-/// `https`.
+/// `https`. Each connection logs one `debug` line.
 #[derive(Debug)]
 struct ProviderConnector {
     socket: Arc<Mutex<Socket>>,
+    /// The request body's length in bytes, for a provider attempt.
+    body: Option<usize>,
+}
+
+impl ProviderConnector {
+    /// Logs how the connection to `host` went: `how`, then the request
+    /// body's length for a provider attempt.
+    fn log(&self, host: &str, how: fmt::Arguments<'_>) {
+        match self.body {
+            Some(bytes) => log::debug(format_args!(
+                "provider request to {host}: {how}; request body {bytes} bytes"
+            )),
+            None => log::debug(format_args!("connection to {host}: {how}")),
+        }
+    }
 }
 
 impl Connector for ProviderConnector {
@@ -229,7 +246,19 @@ impl Connector for ProviderConnector {
             .timeout
             .not_zero()
             .map(|after| Instant::now() + *after);
-        let stream = tcp(&details.addrs, deadline, reason)?;
+        let host = details
+            .uri
+            .host()
+            .unwrap_or_default()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        let stream = match tcp(&details.addrs, deadline, reason) {
+            Ok(stream) => stream,
+            Err(e) => {
+                self.log(host, format_args!("cannot connect"));
+                return Err(e);
+            }
+        };
         stream.set_nodelay(true)?;
         {
             let mut socket = lock(&self.socket);
@@ -248,15 +277,10 @@ impl Connector for ProviderConnector {
             write_timeout: None,
         };
         if !details.needs_tls() {
+            self.log(host, format_args!("no TLS"));
             return Ok(Some(Either::A(transport(stream))));
         }
         let tls = crate::tls::client_config()?;
-        let host = details
-            .uri
-            .host()
-            .unwrap_or_default()
-            .trim_start_matches('[')
-            .trim_end_matches(']');
         let name = ServerName::try_from(host.to_owned())
             .map_err(|_| ureq::Error::Tls("the host is not a valid TLS server name"))?;
         let mut conn = ClientConnection::new(tls, name)?;
@@ -265,12 +289,12 @@ impl Connector for ProviderConnector {
             stream: &stream,
             deadline,
         });
+        let ms = started.elapsed().as_millis();
         if handshake.is_ok() {
-            log::debug(format_args!(
-                "TLS handshake with {host}: {}, {} ms",
-                handshake_name(conn.handshake_kind()),
-                started.elapsed().as_millis()
-            ));
+            let kind = handshake_name(conn.handshake_kind());
+            self.log(host, format_args!("TLS handshake {kind}, {ms} ms"));
+        } else {
+            self.log(host, format_args!("TLS handshake failed after {ms} ms"));
         }
         // The transport starts with no socket timeouts and sets them only
         // when a read or write asks for different ones.

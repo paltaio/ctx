@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::conn::publish_event;
 use super::hub::{Hub, Timer, Waiting};
-use super::rows::{Owed, Restart};
+use super::rows::{Owed, Restart, Row};
 use super::workers::KillRecord;
 use crate::log;
 use crate::protocol::{
@@ -161,14 +161,17 @@ impl Hub {
     /// row's. A failure leaves the record owed. A record it writes wakes
     /// the parent. Returns the turn the record ended, if it wrote one.
     pub(super) fn record_end(&mut self, sid: &str, owed: Owed) -> Result<Option<u64>, StoreError> {
-        let written = self.lock.open_session(sid).and_then(|mut session| {
-            let summary = session.summary();
-            let turn = summary.state().in_turn().then(|| summary.turn());
-            if turn.is_some() {
-                session.record_state(owed.state())?;
-            }
-            Ok((turn, session.summary().clone()))
-        });
+        let written = self
+            .lock
+            .open_session(sid, self.sessions.rows.get(sid).map(Row::summary))
+            .and_then(|mut session| {
+                let summary = session.summary();
+                let turn = summary.state().in_turn().then(|| summary.turn());
+                if turn.is_some() {
+                    session.record_state(owed.state())?;
+                }
+                Ok((turn, session.summary().clone()))
+            });
         let Some(row) = self.sessions.rows.get_mut(sid) else {
             return written.map(|(turn, _)| turn);
         };

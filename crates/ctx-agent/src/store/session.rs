@@ -7,21 +7,22 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::io::{self, Seek, Write};
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::credentials::{self, CredId, Credentials};
 use super::lock::{SessionLock, SupervisorLock};
 use super::record::{
-    Clear, CompactionRecord, ConfigRecord, Header, InlineRef, Item, Meta, NeutralPart, ProviderRef,
-    Queued, Record, StateRecord, StoredPart, StoredSystem, ToolResultRecord, UserRecord,
+    Clear, CompactionRecord, ConfigRecord, Header, InlineRef, Item, Meta, NeutralPart, Prefix,
+    ProviderRef, Queued, Record, StateRecord, StoredPart, StoredSystem, ToolResultRecord,
+    UserRecord, item_id,
 };
 use super::segment::{self, archive_name};
 use super::summary::{self, Summary};
 use super::{
-    FILES, INTERRUPTED_CALL, SkippedLine, StateDir, StoreError, TRANSCRIPT, TRANSCRIPT_TMP,
+    FILES, INTERRUPTED_CALL, Line, SkippedLine, StateDir, StoreError, TRANSCRIPT, TRANSCRIPT_TMP,
     new_session_id, now, sync_dir,
 };
 use crate::protocol::{
@@ -98,6 +99,8 @@ struct Writer {
     file: File,
     summary: Summary,
     stopped: bool,
+    /// The line of the record written last.
+    last: Line,
 }
 
 fn append_fd(path: &Path) -> Result<File, StoreError> {
@@ -202,6 +205,7 @@ impl Writer {
             file,
             summary,
             stopped: false,
+            last: Line::default(),
         }
     }
 
@@ -221,20 +225,28 @@ impl Writer {
         result
     }
 
+    /// Appends `record` and folds it into the summary. The fold position
+    /// moves past the line only when the summary had read every line
+    /// before it.
     fn write(&mut self, record: &Record) -> Result<(), StoreError> {
         self.guarded(|w| {
             let mut line = serde_json::to_vec(record).map_err(StoreError::Encode)?;
             line.push(b'\n');
-            write_once(&mut w.file, &line)
+            let end = write_once(&mut w.file, &line)
                 .and_then(|()| {
                     if syncs(record) {
-                        w.file.sync_data()
-                    } else {
-                        Ok(())
+                        w.file.sync_data()?;
                     }
+                    w.file.stream_position()
                 })
                 .map_err(|source| StoreError::io(&w.dir.join(TRANSCRIPT), source))?;
+            let at = end - line.len() as u64;
             w.summary.apply(record);
+            let fold = w.summary.fold_at();
+            if fold.offset == at {
+                w.summary.folded(end, fold.line + 1);
+            }
+            w.last = Line::new(at, line.len() - 1);
             Ok(())
         })
     }
@@ -380,8 +392,13 @@ impl Writer {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Loaded {
     /// The active segment after the header, the results recorded for
-    /// interrupted tool calls included.
+    /// interrupted tool calls included. A tool result a `clear` record
+    /// lists has no content.
     pub records: Vec<Record>,
+    /// Where each record's line is in the active segment.
+    pub lines: Vec<Line>,
+    /// The tool results the `clear` records list.
+    pub cleared: HashSet<u64>,
     pub skipped: Vec<SkippedLine>,
 }
 
@@ -396,8 +413,21 @@ pub struct WorkerSession {
 /// Records copied after the compaction item by a rewrite.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TailRecord {
-    Item(Item),
+    /// Item `id`, copied byte for byte from its line in the active
+    /// segment.
+    Item {
+        id: u64,
+        line: Line,
+    },
     Clear(Clear),
+}
+
+/// A rewrite's compaction item, and the lines of the new segment's
+/// context item, compaction item and tail items, in that order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rewritten {
+    pub item: CompactionRecord,
+    pub lines: Vec<Line>,
 }
 
 /// The compaction item of a rewrite; the store assigns its id.
@@ -450,18 +480,26 @@ impl WorkerSession {
             context,
             queued,
         };
-        let mut records = loaded.records;
+        let (mut records, mut lines) = (loaded.records, loaded.lines);
         for result in interrupted_calls(&records) {
             let item = session.append_item(Item::ToolResult(result))?;
             records.push(item.into());
+            lines.push(session.last_line());
         }
         Ok((
             session,
             Loaded {
                 records,
+                lines,
+                cleared: loaded.cleared,
                 skipped: loaded.skipped,
             },
         ))
+    }
+
+    /// The line of the record appended last.
+    pub fn last_line(&self) -> Line {
+        self.w.last
     }
 
     pub fn summary(&self) -> &Summary {
@@ -607,16 +645,18 @@ impl WorkerSession {
     /// Rotates the active segment. The new segment holds, in order: the
     /// header with the current binding, title, compaction flag, preview,
     /// highest `q` and delivered wake-ups; the context item; the
-    /// compaction item with the next id; `tail`; the latest `state`
-    /// record; the pending `queued` records. It is written and synced as
+    /// compaction item with the next id; `tail`, each item line copied
+    /// from the active segment; the latest `state` record; the pending
+    /// `queued` records. It is written and synced as
     /// `transcript.jsonl.tmp`, the active segment is renamed to
     /// `transcript.<s>.jsonl` (its header `segment`), and the temp file
-    /// becomes the active segment. Returns the compaction item as written.
+    /// becomes the active segment. A tail line that does not hold its item
+    /// fails the rewrite before any rename.
     pub fn rewrite(
         &mut self,
         compaction: NewCompaction,
         tail: Vec<TailRecord>,
-    ) -> Result<CompactionRecord, StoreError> {
+    ) -> Result<Rewritten, StoreError> {
         self.w.refuse_ended()?;
         let summary = &self.w.summary;
         let id = summary.next_item_id();
@@ -649,27 +689,43 @@ impl WorkerSession {
             delivered: summary.delivered().clone(),
             ..old.clone()
         };
-        let mut records = vec![
-            Record::User(self.context.clone()),
-            Record::Compaction(item.clone()),
-        ];
-        records.extend(tail.into_iter().map(|t| match t {
-            TailRecord::Item(item) => item.into(),
-            TailRecord::Clear(clear) => Record::Clear(clear),
-        }));
-        records.extend(summary.last_state().cloned().map(Record::State));
-        records.extend(self.queued.values().cloned().map(Record::Queued));
+        let last_state = summary.last_state().cloned().map(Record::State);
         let archive = archive_name(old.segment);
-        self.w.guarded(|w| {
-            rotate(w, &header, &records, &archive)?;
-            let mut fresh = Summary::new(header.clone());
-            for record in &records {
-                fresh.apply(record);
+        let (context, queued) = (&self.context, &self.queued);
+        let lines = self.w.guarded(|w| {
+            let active = w.dir.join(TRANSCRIPT);
+            let source = File::open(&active).map_err(|source| StoreError::io(&active, source))?;
+            let mut text = Vec::new();
+            push_line(&mut text, &Record::Header(header))?;
+            let mut lines = vec![
+                push_line(&mut text, &Record::User(context.clone()))?,
+                push_line(&mut text, &Record::Compaction(item.clone()))?,
+            ];
+            for record in tail {
+                match record {
+                    TailRecord::Item { id, line } => {
+                        lines.push(copy_line(&mut text, &source, &active, id, line)?);
+                    }
+                    TailRecord::Clear(clear) => {
+                        push_line(&mut text, &Record::Clear(clear))?;
+                    }
+                }
             }
-            w.summary = fresh;
-            Ok(())
+            if let Some(state) = &last_state {
+                push_line(&mut text, state)?;
+            }
+            for input in queued.values() {
+                push_line(&mut text, &Record::Queued(input.clone()))?;
+            }
+            rotate(w, &text, &archive)?;
+            w.summary = segment::fold_text(&text, &w.sid, &active).ok_or_else(|| {
+                StoreError::Incomplete {
+                    session: w.sid.clone(),
+                }
+            })?;
+            Ok(lines)
         })?;
-        Ok(item)
+        Ok(Rewritten { item, lines })
     }
 
     /// Points appends at another file, so a test can make them fail.
@@ -690,24 +746,54 @@ fn rotate_pause() -> Duration {
         .map_or(Duration::ZERO, Duration::from_millis)
 }
 
-fn rotate(
-    w: &mut Writer,
-    header: &Header,
-    records: &[Record],
-    archive: &str,
-) -> Result<(), StoreError> {
+/// Appends `record` as a line to `text` and returns where the line is.
+fn push_line(text: &mut Vec<u8>, record: &Record) -> Result<Line, StoreError> {
+    let at = text.len();
+    serde_json::to_writer(&mut *text, record).map_err(StoreError::Encode)?;
+    let line = Line::new(at as u64, text.len() - at);
+    text.push(b'\n');
+    Ok(line)
+}
+
+/// Appends to `text` the line of item `id` in `source` at `line`, with its
+/// `\n`, and returns where it is in `text`.
+fn copy_line(
+    text: &mut Vec<u8>,
+    source: &File,
+    path: &Path,
+    id: u64,
+    line: Line,
+) -> Result<Line, StoreError> {
+    let start = text.len();
+    let len = usize::try_from(line.len).map_err(|e| StoreError::io(path, io::Error::other(e)))?;
+    text.resize(start + len + 1, 0);
+    source
+        .read_exact_at(&mut text[start..], line.at)
+        .map_err(|source| StoreError::io(path, source))?;
+    let bytes = &text[start..start + len];
+    let found = match Prefix::read(bytes) {
+        Prefix::Item(_, found) => Some(found),
+        _ => item_id(bytes),
+    };
+    if text.last() != Some(&b'\n') || found != Some(id) {
+        return Err(StoreError::io(
+            path,
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the line at byte {} is not item {id}", line.at),
+            ),
+        ));
+    }
+    Ok(Line::new(start as u64, len))
+}
+
+fn rotate(w: &mut Writer, text: &[u8], archive: &str) -> Result<(), StoreError> {
     let active = w.dir.join(TRANSCRIPT);
     let tmp = w.dir.join(TRANSCRIPT_TMP);
     let archive = w.dir.join(archive);
     w.file
         .sync_data()
         .map_err(|source| StoreError::io(&active, source))?;
-    let mut text = Vec::new();
-    let header = Record::Header(header.clone());
-    for record in std::iter::once(&header).chain(records) {
-        serde_json::to_writer(&mut text, record).map_err(StoreError::Encode)?;
-        text.push(b'\n');
-    }
     OpenOptions::new()
         .write(true)
         .create(true)
@@ -715,7 +801,7 @@ fn rotate(
         .mode(0o600)
         .open(&tmp)
         .and_then(|mut file| {
-            file.write_all(&text)?;
+            file.write_all(text)?;
             file.sync_all()
         })
         .map_err(|source| StoreError::io(&tmp, source))?;
@@ -828,13 +914,19 @@ pub struct SupervisorSession<'a> {
 
 impl SupervisorLock {
     /// Takes the session lock, retrying a held one briefly, and repairs
-    /// the active segment.
-    pub fn open_session(&self, sid: &str) -> Result<SupervisorSession<'_>, StoreError> {
+    /// the active segment. With `row`, the summary of an earlier read of
+    /// the session, the segment is read on from where that read stopped
+    /// while it is the same segment.
+    pub fn open_session(
+        &self,
+        sid: &str,
+        row: Option<&Summary>,
+    ) -> Result<SupervisorSession<'_>, StoreError> {
         let lock = SessionLock::acquire(self.state(), sid)?;
         let dir = self.state().session(sid)?;
         segment::repair(&dir)?;
         let (summary, _) =
-            segment::scan_active(&dir, sid)?.ok_or_else(|| StoreError::Incomplete {
+            segment::scan_active(&dir, sid, row)?.ok_or_else(|| StoreError::Incomplete {
                 session: sid.to_owned(),
             })?;
         let file = append_fd(&dir.join(TRANSCRIPT))?;

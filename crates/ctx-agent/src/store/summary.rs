@@ -37,9 +37,22 @@ pub struct BindingRef<'a> {
     pub effort: Option<Effort>,
 }
 
+/// How far a fold of the active segment has read: the header `segment` of
+/// the file, the end of the last complete line there that is JSON, and
+/// that line's 1-based number. Lines before it never change while the
+/// segment is active: writers only append, crash repair cuts only after
+/// the last complete JSON line, and a rotation changes the `segment`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FoldAt {
+    pub(super) segment: u64,
+    pub(super) offset: u64,
+    pub(super) line: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Summary {
     header: Header,
+    fold: FoldAt,
     provider: ProviderRef,
     model: String,
     effort: Option<Effort>,
@@ -57,8 +70,14 @@ pub struct Summary {
 }
 
 impl Summary {
+    /// A summary of the header alone, before its line is folded.
     pub(super) fn new(header: Header) -> Self {
         Self {
+            fold: FoldAt {
+                segment: header.segment,
+                offset: 0,
+                line: 0,
+            },
             provider: header.provider.clone(),
             model: header.model.clone(),
             effort: header.effort,
@@ -191,7 +210,9 @@ impl Summary {
             self.deliver(child, turn);
         }
         self.preview_from(pending.origin, text);
-        self.pending.push(pending);
+        if !self.is_pending(pending.q) {
+            self.pending.push(pending);
+        }
     }
 
     fn user(
@@ -247,6 +268,18 @@ impl Summary {
         if let Some(cred) = cred {
             self.max_cred = self.max_cred.max(cred.get());
         }
+    }
+
+    /// Where the fold of the active segment stopped.
+    pub(super) fn fold_at(&self) -> FoldAt {
+        self.fold
+    }
+
+    /// Records that the fold read the JSON line `line`, which ends at byte
+    /// `end`.
+    pub(super) fn folded(&mut self, end: u64, line: u64) {
+        self.fold.offset = end;
+        self.fold.line = line;
     }
 
     /// Sets `updated` to the current time.

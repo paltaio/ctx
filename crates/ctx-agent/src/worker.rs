@@ -127,7 +127,7 @@ pub fn run(state_dir: PathBuf, sid: String) -> ExitCode {
         None
     };
     let resume_error = init.resume_provider_error.take();
-    let conversation = Conversation::from_records(session.dir(), &loaded.records);
+    let conversation = Conversation::from_loaded(session.dir(), loaded);
     let mut worker = Worker::new(
         sid,
         session,
