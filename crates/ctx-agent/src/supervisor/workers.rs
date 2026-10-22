@@ -17,16 +17,16 @@ use super::conn::{publish, publish_event};
 use super::hub::{Hub, Timer, Waiting};
 use super::recovery::crash_detail;
 use super::rows::{HeldCompact, Owed};
-use super::{ConnId, Msg, WorkerId, cap, gone, internal_error, not_available, store_error};
+use super::{ConnId, Msg, WorkerId, cap, gone, internal_error, store_error, worker_conn};
 use crate::config::KeySource;
 use crate::internal::{
     self, Forwarded, Init, InitConfig, Payload, ResolvedProvider, Shutdown, ShutdownReason, Slot,
-    SlotCause, State, ToolPgid,
+    SlotCause, State, ToolPgid, Wake,
 };
 use crate::log::{self, Level};
 use crate::protocol::{
     Event, Frame, PROTO_VERSION, Reason, ReqFrame, Request, ResFrame, SessionState,
-    SessionStateChanged, TurnFinished, TurnInterrupted, TurnStatus, Usage, decode_data,
+    SessionStateChanged, TurnFinished, TurnInterrupted, TurnStatus, Usage, decode_data, wire_name,
 };
 use crate::store::{ProviderRef, StoreError, Summary, SupervisorState};
 use crate::tools::group::kill_group;
@@ -88,6 +88,8 @@ pub(super) enum ForwardKind {
     /// `internal.shutdown {reason: "interrupt"}`.
     ShutdownInterrupt,
     Shutdown,
+    /// `internal.wake`.
+    Wake,
     Other,
 }
 
@@ -124,6 +126,8 @@ pub(super) struct Worker {
     pub(super) init_reply: Option<(ConnId, String, Value)>,
     /// `internal.init` was refused: the worker never started.
     pub(super) init_failed: bool,
+    /// Wake-ups sent and not answered yet, by request id, in send order.
+    pub(super) wakes: Vec<(String, Wake)>,
 }
 
 impl Worker {
@@ -240,6 +244,7 @@ fn spawn(
         eof_at: None,
         init_reply: None,
         init_failed: false,
+        wakes: Vec::new(),
     })
 }
 
@@ -313,6 +318,7 @@ impl Hub {
             log::error(format_args!("session {sid}: {e}"));
             return Start::Owed;
         }
+        self.reconcile_and_append(sid);
         self.reload_config();
         let Some((binding, resume, open)) = self.sessions.rows.get(sid).map(|row| {
             let summary = row.summary();
@@ -373,8 +379,11 @@ impl Hub {
         worker.issued = 1;
         worker.slot = true;
         worker.init_reply = reply;
+        self.conns
+            .add_worker(worker_conn(wid), worker.input.clone());
         self.workers.insert(wid, worker);
         if !self.forward(wid, ForwardKind::Init, None, Init::TYPE, &init) {
+            self.conns.remove_worker(worker_conn(wid));
             if let Some(mut worker) = self.workers.remove(&wid) {
                 worker.kill_now(KillCause::Stop);
                 let _ = worker.child.wait();
@@ -427,6 +436,19 @@ impl Hub {
         wire_type: &str,
         data: &impl Serialize,
     ) -> bool {
+        self.forward_id(wid, kind, client, wire_type, data)
+            .is_some()
+    }
+
+    /// [`Hub::forward`], returning the id the request went out with.
+    pub(super) fn forward_id(
+        &mut self,
+        wid: WorkerId,
+        kind: ForwardKind,
+        client: Option<(ConnId, String)>,
+        wire_type: &str,
+        data: &impl Serialize,
+    ) -> Option<String> {
         let refused = match (self.workers.contains_key(&wid), serde_json::to_value(data)) {
             (true, Ok(data)) => Ok(data),
             (false, _) => Err(gone()),
@@ -439,12 +461,10 @@ impl Hub {
                     Some((conn, id)) => self.fail(conn, id, error),
                     None => log::error(format_args!("worker {wid}: {}", error.message)),
                 }
-                return false;
+                return None;
             }
         };
-        let Some(worker) = self.workers.get_mut(&wid) else {
-            return false;
-        };
+        let worker = self.workers.get_mut(&wid)?;
         self.next_forward += 1;
         let id = format!("w{}", self.next_forward);
         worker.send(&Frame::Req(ReqFrame {
@@ -462,11 +482,11 @@ impl Hub {
                 Instant::now() + KILL_AFTER,
                 Timer::Answer {
                     worker: wid,
-                    forward: id,
+                    forward: id.clone(),
                 },
             );
         }
-        true
+        Some(id)
     }
 
     /// Forwards a send, compact or wake-up. An idle worker gets it as a
@@ -548,7 +568,22 @@ impl Hub {
             Frame::Event(event) if internal::is_internal(&event.r#type) => {
                 self.worker_report(wid, &sid, &event.r#type, event.data);
             }
-            Frame::Event(event) => publish(&mut self.sessions, &mut self.conns, &sid, event),
+            Frame::Event(event) => {
+                let child = self
+                    .sessions
+                    .rows
+                    .get(&sid)
+                    .is_some_and(|row| row.parent().is_some());
+                let finished = if child && event.r#type == "turn.finished" {
+                    decode_data::<TurnFinished>(event.data.clone()).ok()
+                } else {
+                    None
+                };
+                publish(&mut self.sessions, &mut self.conns, &sid, event);
+                if let Some(finished) = finished {
+                    self.turn_finished(&sid, &finished);
+                }
+            }
         }
     }
 
@@ -678,6 +713,9 @@ impl Hub {
                 if let Some((conn, res)) = answer {
                     self.conns.respond(conn, res);
                 }
+                if res.ok {
+                    self.flush_wakes(sid);
+                }
                 let held = self
                     .sessions
                     .rows
@@ -702,6 +740,7 @@ impl Hub {
                 }
             }
             ForwardKind::Shutdown | ForwardKind::ShutdownInterrupt => {}
+            ForwardKind::Wake => self.wake_answered(wid, sid, &res),
             ForwardKind::End => {
                 if !res.ok {
                     let error = res
@@ -741,13 +780,31 @@ impl Hub {
         }
     }
 
-    /// Requests from a worker. Only `internal.slot` is served here.
+    /// A worker answered a wake-up. One it refused is held again, to be
+    /// delivered with the next one or after its exit.
+    fn wake_answered(&mut self, wid: WorkerId, sid: &str, res: &ResFrame) {
+        let wake = self.workers.get_mut(&wid).and_then(|w| {
+            let at = w.wakes.iter().position(|(id, _)| *id == res.id)?;
+            Some(w.wakes.remove(at).1)
+        });
+        if !res.ok
+            && let Some(wake) = wake
+        {
+            let reason = res.error.as_ref().map_or("", |e| e.message.as_str());
+            log::warn(format_args!(
+                "session {sid}: the worker refused a wake-up: {reason}"
+            ));
+            if let Some(row) = self.sessions.rows.get_mut(sid) {
+                row.wakes.push(wake);
+            }
+        }
+    }
+
+    /// Requests from a worker: `internal.slot` here, every other one in
+    /// [`Hub::agent_request`].
     fn worker_request(&mut self, wid: WorkerId, req: ReqFrame) {
         if req.r#type != Slot::TYPE {
-            if let Some(worker) = self.workers.get(&wid) {
-                let res = ResFrame::err(req.id, not_available(&req.r#type));
-                worker.send(&Frame::Res(res));
-            }
+            self.agent_request(wid, req);
             return;
         }
         let cause = decode_data::<Slot>(req.data).map_or_else(
@@ -767,6 +824,11 @@ impl Hub {
         let Some(worker) = self.workers.get_mut(&wid) else {
             return;
         };
+        log::debug(format_args!(
+            "session {}: worker {wid} asks for a run slot ({})",
+            worker.sid,
+            wire_name(&cause)
+        ));
         if worker.slot {
             worker.issued += 1;
             worker.send(&Frame::Res(ResFrame::ok(id, None)));
@@ -954,6 +1016,7 @@ impl Hub {
         let Some(mut worker) = self.workers.remove(&wid) else {
             return;
         };
+        self.conns.remove_worker(worker_conn(wid));
         let sid = worker.sid.clone();
         self.queue
             .retain(|w| !matches!(w, Waiting::Slot(id) if *id == wid));
@@ -997,6 +1060,8 @@ impl Hub {
         }
         let unasked = status.success() && worker.kill.is_none() && !worker.stopping && !end_pending;
         self.refresh_after_exit(&sid, unasked);
+        self.unreported_turn_end(&sid);
+        self.wakes_after_exit(&sid, std::mem::take(&mut worker.wakes));
         self.answer_unanswered(&mut worker, record_error.as_ref());
         let (ending, retry) = self
             .sessions
@@ -1103,11 +1168,12 @@ impl Hub {
         sid: &str,
         kill: KillRecord,
     ) -> Result<Option<Summary>, StoreError> {
+        let wake = !self.ends.values().any(|end| end.cancels(sid));
         let written = self.lock.open_session(sid).and_then(|mut session| {
             let in_turn = session.summary().state().in_turn();
             let turn = session.summary().turn();
             let state = match kill {
-                KillRecord::End => SupervisorState::Killed,
+                KillRecord::End => SupervisorState::Killed { wake },
                 KillRecord::Interrupt => SupervisorState::Interrupted,
             };
             let wrote = session.record_state(state)?;
@@ -1143,6 +1209,12 @@ impl Hub {
         }
         if kill == KillRecord::End {
             self.killed(sid, summary.clone());
+        }
+        if in_turn {
+            if let Some(row) = self.sessions.rows.get_mut(sid) {
+                row.finished = Some((turn, None));
+            }
+            self.child_turn_ended(sid, turn, None, None);
         }
         Ok(Some(summary))
     }

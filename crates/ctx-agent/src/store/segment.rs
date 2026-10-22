@@ -1,20 +1,24 @@
 //! Segment files: reading complete lines, crash repair of the active
 //! segment, archive listing and history across segments.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
+use serde::Deserialize;
 use serde::de::IgnoredAny;
 
-use super::record::{Header, Item, Kind, Probe, Record, ScanLine, StoredPart, item_id};
+use super::record::{
+    Header, Item, Kind, Probe, Record, ScanLine, StateRecord, StoredPart, item_id,
+};
 use super::summary::Summary;
 use super::{
     CREDENTIALS_TMP, SkippedLine, StateDir, StoreError, TRANSCRIPT, TRANSCRIPT_TMP,
     remove_if_present, sync_dir,
 };
+use crate::protocol::{Reason, SessionState, TurnStatus};
 
 /// Calls `visit` with the 1-based number, byte offset and bytes (without
 /// the `\n`) of every complete line. An unterminated last line is not
@@ -291,6 +295,145 @@ pub(super) fn active_header(dir: &Path) -> Result<Option<Header>, StoreError> {
         Some((path, file)) => read_header(&file).map_err(|source| StoreError::io(&path, source)),
         None => Ok(None),
     }
+}
+
+/// A turn end, as its `state` record holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnEnd {
+    pub turn: u64,
+    pub state: SessionState,
+    pub status: TurnStatus,
+    pub reason: Option<Reason>,
+    /// The turn's start record carries `compact: true`.
+    pub compact: bool,
+    /// The turn end wakes the session's parent.
+    pub wake: bool,
+}
+
+/// What a session's active segment says about its turns and answers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Turns {
+    /// Turn ends in file order, which is ascending turn order.
+    pub ends: Vec<TurnEnd>,
+    /// The lowest `turn` of any `state` record; earlier turns are only in
+    /// archived segments.
+    pub first: Option<u64>,
+    /// The highest `turn` of any `state` record.
+    pub last: Option<u64>,
+    /// Per turn, the text of its last assistant item that has some.
+    texts: BTreeMap<u64, String>,
+    /// The text of the last assistant item that has some, any turn.
+    last_text: Option<String>,
+    pub skipped: Vec<SkippedLine>,
+}
+
+impl Turns {
+    /// The end of turn `turn`: its last turn-end record.
+    pub fn end(&self, turn: u64) -> Option<TurnEnd> {
+        self.ends.iter().rev().find(|end| end.turn == turn).copied()
+    }
+
+    /// The text of turn `turn`'s last assistant item with non-empty text.
+    pub fn text(&self, turn: u64) -> Option<&str> {
+        self.texts.get(&turn).map(String::as_str)
+    }
+
+    /// The text of the last assistant item with non-empty text.
+    pub fn last_text(&self) -> Option<&str> {
+        self.last_text.as_deref()
+    }
+}
+
+/// An assistant item as the turn scan reads it: its turn and the text of
+/// its parts.
+#[derive(Deserialize)]
+struct AssistantText {
+    turn: u64,
+    parts: Vec<PartText>,
+}
+
+#[derive(Deserialize)]
+struct PartText {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+impl AssistantText {
+    /// Its text parts joined; `None` when that is empty.
+    fn text(self) -> Option<String> {
+        let text: String = self
+            .parts
+            .into_iter()
+            .filter(|part| part.kind == "text")
+            .filter_map(|part| part.text)
+            .collect();
+        (!text.is_empty()).then_some(text)
+    }
+}
+
+/// Reads the turn ends and assistant texts of a session's active segment,
+/// complete lines only. When a rotation replaced the active segment
+/// during the read, it is read once more.
+pub fn read_turns(state: &StateDir, sid: &str) -> Result<Turns, StoreError> {
+    let dir = state.session(sid)?;
+    let (segment, turns) = scan_turns(&dir, sid)?;
+    if segment == active_header(&dir)?.map(|h| h.segment) {
+        return Ok(turns);
+    }
+    scan_turns(&dir, sid).map(|(_, turns)| turns)
+}
+
+fn scan_turns(dir: &Path, sid: &str) -> Result<(Option<u64>, Turns), StoreError> {
+    let Some((path, file)) = open_active(dir)? else {
+        return Err(StoreError::NotFound {
+            session: sid.to_owned(),
+        });
+    };
+    let segment = read_header(&file)
+        .map_err(|source| StoreError::io(&path, source))?
+        .map(|h| h.segment);
+    let mut turns = Turns::default();
+    let mut compact = HashSet::new();
+    for_each_line(&file, |number, _, line| {
+        let read = Probe::read(line).and_then(|probe| match probe.kind {
+            Kind::State => {
+                let record: StateRecord = serde_json::from_slice(line).ok()?;
+                turns.first = Some(turns.first.map_or(record.turn, |t| t.min(record.turn)));
+                turns.last = Some(turns.last.map_or(record.turn, |t| t.max(record.turn)));
+                if record.compact {
+                    compact.insert(record.turn);
+                }
+                if let Some(status) = record.status {
+                    turns.ends.push(TurnEnd {
+                        turn: record.turn,
+                        state: record.state,
+                        status,
+                        reason: record.reason,
+                        compact: compact.contains(&record.turn),
+                        wake: record.wake,
+                    });
+                }
+                Some(())
+            }
+            Kind::Assistant => {
+                let item: AssistantText = serde_json::from_slice(line).ok()?;
+                let turn = item.turn;
+                if let Some(text) = item.text() {
+                    turns.texts.insert(turn, text.clone());
+                    turns.last_text = Some(text);
+                }
+                Some(())
+            }
+            _ => Some(()),
+        });
+        if read.is_none() {
+            turns.skipped.push(skipped(sid, &path, number));
+        }
+    })
+    .map_err(|source| StoreError::io(&path, source))?;
+    Ok((segment, turns))
 }
 
 /// What `session.history` reads besides the items.

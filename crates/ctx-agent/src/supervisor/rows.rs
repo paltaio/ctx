@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use super::conn::Conns;
 use super::{ConnId, WorkerId, count};
-use crate::internal::State;
+use crate::internal::{State, Wake};
 use crate::protocol::{
     ContextUsage, Origin, Reason, Request, SessionCompact, SessionRow, SessionState, Snapshot,
 };
@@ -118,6 +118,15 @@ pub(super) struct Row {
     /// The row shows it, and it is appended before any other write or
     /// worker start.
     pub(super) owed: Option<Owed>,
+    /// Wake-ups for this session not yet with its worker or on its
+    /// transcript, in delivery order.
+    pub(super) wakes: Vec<Wake>,
+    /// The turn and error message of the last `turn.finished` seen or
+    /// emitted for the session.
+    pub(super) finished: Option<(u64, Option<String>)>,
+    /// The last turn a reconciliation of the parent read from this child
+    /// with all its wake-ups on the parent's transcript.
+    pub(super) reconciled: Option<u64>,
 }
 
 impl Row {
@@ -138,6 +147,9 @@ impl Row {
             restart: None,
             crashes: Crashes::default(),
             owed: None,
+            wakes: Vec::new(),
+            finished: None,
+            reconciled: None,
         }
     }
 

@@ -29,11 +29,11 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 #[path = "../src/provider/fake.rs"]
-#[expect(
-    dead_code,
-    reason = "these tests use the Anthropic part of the fake provider"
-)]
+#[expect(dead_code, reason = "these tests use part of the fake provider")]
 mod fake;
+
+#[path = "supervisor/subagents.rs"]
+mod subagents;
 
 use fake::{Block, FakeProvider, Frame, Reply, Tokens, anthropic_stream};
 
@@ -393,13 +393,14 @@ fn hello_data() -> Value {
     json!({"proto": [1], "client": {"name": "test", "version": "1"}})
 }
 
-/// A `stdio` process and its client, before `hello`.
-fn stdio_unready(env: &Env, hold: Hold) -> (Child, Client) {
+/// A `stdio` process and its client, before `hello`; its stderr, its
+/// workers' included, goes to `stderr`.
+fn stdio_unready(env: &Env, hold: Hold, stderr: Stdio) -> (Child, Client) {
     let mut child = env
         .command("stdio", hold)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(stderr)
         .spawn()
         .expect("stdio starts");
     let client = Client::stdio(&mut child);
@@ -407,7 +408,7 @@ fn stdio_unready(env: &Env, hold: Hold) -> (Child, Client) {
 }
 
 fn stdio(env: &Env, hold: Hold) -> (Child, Client) {
-    let (child, mut client) = stdio_unready(env, hold);
+    let (child, mut client) = stdio_unready(env, hold, Stdio::inherit());
     client.hello(None);
     (child, client)
 }
@@ -1177,7 +1178,7 @@ fn an_end_whose_kill_record_fails_is_answered_with_the_error() {
 #[test]
 fn stdin_end_still_delivers_what_is_queued_before_exit() {
     let env = Env::new("");
-    let (mut child, mut client) = stdio_unready(&env, Hold::Long);
+    let (mut child, mut client) = stdio_unready(&env, Hold::Long, Stdio::inherit());
     client.request("hello", &hello_data());
     let create = client.request("session.create", &json!({"cwd": env.work(), "input": "go"}));
     client.close_stdin();

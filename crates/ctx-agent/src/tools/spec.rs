@@ -37,27 +37,77 @@ const SHELL_SCHEMA: &str = r#"{"type":"object","properties":{
 
 const SHELL: &str = "Run a shell command with /bin/sh -c in the session working directory. Each call is a new process: cd and exported variables do not carry over. The command is killed at its timeout (default 120 s, max 600 s). For long-running processes, start them in the background with output redirected to a file (cmd > /tmp/cmd.log 2>&1 &) and check the file later. Large output is cut to its head and tail; the full output is saved to a file named in the result.";
 
+const SPAWN_SCHEMA: &str = r#"{"type":"object","properties":{
+  "prompt":{"type":"string","description":"Complete task for the subagent. It does not see this conversation."},
+  "provider":{"type":"string","description":"Provider profile name. Default: this session's provider."},
+  "model":{"type":"string","description":"Model id. Default: the provider's default model, or this session's model when provider is omitted."},
+  "effort":{"type":"string","enum":["none","minimal","low","medium","high","xhigh","max"]},
+  "cwd":{"type":"string","description":"Working directory. Default: this session's."},
+  "title":{"type":"string","description":"Short label shown to users."},
+  "system_append":{"type":"string","description":"Extra instructions appended to the subagent's system prompt."}},
+ "required":["prompt"],"additionalProperties":false}"#;
+
+const SPAWN: &str = "Start a subagent session that works on a task in parallel, on any configured provider and model. Returns its id at once. Its final answer arrives later as a new message; do not poll.";
+
+const STATUS_SCHEMA: &str = r#"{"type":"object","properties":{
+  "id":{"type":"string","description":"A subagent id. Omit to list all subagents of this session."}},
+ "additionalProperties":false}"#;
+
+const STATUS: &str =
+    "List this session's subagents with their state, or show one subagent with its last answer.";
+
+const SEND_SCHEMA: &str = r#"{"type":"object","properties":{
+  "id":{"type":"string"},
+  "message":{"type":"string","description":"Message to send; it starts or queues a turn for the subagent."}},
+ "required":["id","message"],"additionalProperties":false}"#;
+
+const SEND: &str =
+    "Send a message to one of this session's subagents. Its reply arrives later as a new message.";
+
+const CANCEL_SCHEMA: &str = r#"{"type":"object","properties":{"id":{"type":"string"}},
+ "required":["id"],"additionalProperties":false}"#;
+
+const CANCEL: &str = "End a subagent and every subagent it started.";
+
+fn defs(tools: &[(&str, &str, &str)]) -> Vec<ToolDef> {
+    tools
+        .iter()
+        .map(|&(name, description, schema)| ToolDef {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            schema: serde_json::from_str::<Value>(schema).expect("tool schemas are valid JSON"),
+        })
+        .collect()
+}
+
 /// The built-in tools in the order requests send them.
 pub(crate) fn built_in() -> Vec<ToolDef> {
-    [
+    defs(&[
         ("read", READ, READ_SCHEMA),
         ("write", WRITE, WRITE_SCHEMA),
         ("edit", EDIT, EDIT_SCHEMA),
         ("shell", SHELL, SHELL_SCHEMA),
-    ]
-    .into_iter()
-    .map(|(name, description, schema)| ToolDef {
-        name: name.to_owned(),
-        description: description.to_owned(),
-        schema: serde_json::from_str::<Value>(schema).expect("built-in schemas are valid JSON"),
-    })
-    .collect()
+    ])
 }
 
-/// The tools a session's requests offer: the built-ins, then its callback
-/// tools in the order they were declared.
-pub(crate) fn offered(callbacks: &[CallbackTool]) -> Vec<ToolDef> {
+/// The subagent tools in the order requests send them.
+pub(crate) fn subagent() -> Vec<ToolDef> {
+    defs(&[
+        ("agent_spawn", SPAWN, SPAWN_SCHEMA),
+        ("agent_status", STATUS, STATUS_SCHEMA),
+        ("agent_send", SEND, SEND_SCHEMA),
+        ("agent_cancel", CANCEL, CANCEL_SCHEMA),
+    ])
+}
+
+/// The tools a session's requests offer: the built-ins, the subagent
+/// tools when `subagents` holds, then its callback tools in the order
+/// they were declared.
+pub(crate) fn offered(subagents: bool, callbacks: &[CallbackTool]) -> Vec<ToolDef> {
     let mut tools = built_in();
+    if subagents {
+        tools.extend(subagent());
+    }
     tools.extend(callbacks.iter().map(|tool| ToolDef {
         name: tool.name.clone(),
         description: tool.description.clone(),
@@ -105,10 +155,47 @@ mod tests {
                 .unwrap_or_default(),
             timeout_s: 300,
         };
-        let tools = offered(&[tool("zeta"), tool("alpha")]);
+        let tools = offered(false, &[tool("zeta"), tool("alpha")]);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["read", "write", "edit", "shell", "zeta", "alpha"]);
         assert_eq!(tools[4].description, "zeta tool");
         assert_eq!(tools[4].schema["properties"]["q"]["type"], "string");
+    }
+
+    #[test]
+    fn subagent_tools_sit_between_the_built_ins_and_the_callback_tools() {
+        let pick = CallbackTool {
+            name: "pick".into(),
+            description: "Pick a file.".into(),
+            input_schema: serde_json::Map::new(),
+            timeout_s: 300,
+        };
+        let tools = offered(true, &[pick]);
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "read",
+                "write",
+                "edit",
+                "shell",
+                "agent_spawn",
+                "agent_status",
+                "agent_send",
+                "agent_cancel",
+                "pick"
+            ]
+        );
+        assert_eq!(tools[4].schema["required"], json!(["prompt"]));
+        assert_eq!(
+            tools[4].schema["properties"]["effort"]["enum"],
+            json!(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+        );
+        assert!(tools[5].schema.get("required").is_none());
+        assert_eq!(tools[6].schema["required"], json!(["id", "message"]));
+        assert_eq!(tools[7].schema["required"], json!(["id"]));
+        for tool in &tools[4..8] {
+            assert_eq!(tool.schema["additionalProperties"], false, "{}", tool.name);
+        }
     }
 }

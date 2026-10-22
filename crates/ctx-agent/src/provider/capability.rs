@@ -23,15 +23,6 @@ use crate::protocol::{
 /// The window must exceed the output cap by more than this many tokens.
 pub const WINDOW_MARGIN: u64 = 8192;
 
-const ALL: &[Effort] = &[
-    Effort::None,
-    Effort::Minimal,
-    Effort::Low,
-    Effort::Medium,
-    Effort::High,
-    Effort::Xhigh,
-    Effort::Max,
-];
 const MINIMAL_TO_MAX: &[Effort] = &[
     Effort::Minimal,
     Effort::Low,
@@ -129,7 +120,7 @@ impl CapabilitySet {
             thinking: Thinking::None,
             thinking_off: ThinkingOff::Never,
             binding: false,
-            efforts: ALL.to_vec(),
+            efforts: Effort::ALL.to_vec(),
             chat_tools: ChatTools::Yes,
             image_input: false,
             pdf_input: false,
@@ -437,14 +428,14 @@ const MODEL_ROWS: &[ModelRow] = &[
         1_000_000,
         128_000,
         (ADAPTIVE, BETWEEN_TOOLS, true),
-        ALL,
+        Effort::ALL,
     ),
     claude(
         &["claude-haiku-5-5*"],
         1_000_000,
         128_000,
         (ADAPTIVE, DISABLED, true),
-        ALL,
+        Effort::ALL,
     ),
     claude(
         &["claude-fable-5-1*"],
@@ -465,7 +456,7 @@ const MODEL_ROWS: &[ModelRow] = &[
         1_000_000,
         128_000,
         (ADAPTIVE, DISABLED, false),
-        ALL,
+        Effort::ALL,
     ),
     claude(
         &["claude-sonnet-5*"],
@@ -484,14 +475,14 @@ const MODEL_ROWS: &[ModelRow] = &[
         1_000_000,
         128_000,
         (ADAPTIVE, DISABLED, false),
-        ALL,
+        Effort::ALL,
     ),
     claude(
         &["claude-*-4-5*", "claude-opus-4*", "claude-sonnet-4*"],
         200_000,
         64_000,
         (BUDGET, DISABLED, false),
-        ALL,
+        Effort::ALL,
     ),
     gpt(&["gpt-6-astra*"], GPT_6, LOW_TO_MAX, ChatTools::No),
     gpt(&["gpt-6.1-sol*"], GPT_6, LOW_TO_MAX, ChatTools::No),
@@ -510,7 +501,7 @@ const MODEL_ROWS: &[ModelRow] = &[
     gpt(
         &["gpt-5.4*", "gpt-5.5*", "gpt-5.6*"],
         None,
-        ALL,
+        Effort::ALL,
         ChatTools::EffortNone,
     ),
 ];
@@ -680,7 +671,7 @@ mod tests {
             let set = row(budget);
             assert_eq!(set.thinking, Thinking::Budget, "{budget}");
             assert_eq!((set.window, set.max_output), (200_000, Some(64_000)));
-            assert_eq!(set.efforts, ALL, "{budget}");
+            assert_eq!(set.efforts, Effort::ALL, "{budget}");
         }
     }
 
@@ -710,7 +701,7 @@ mod tests {
             (anthropic.thinking, anthropic.thinking_off),
             (Thinking::None, ThinkingOff::Never)
         );
-        assert_eq!(anthropic.efforts, ALL);
+        assert_eq!(anthropic.efforts, Effort::ALL);
     }
 
     #[test]
@@ -880,7 +871,7 @@ mod tests {
             "claude-opus-4-6",
             "claude-sonnet-4-6",
         ] {
-            assert_eq!(efforts(model), ALL, "{model}");
+            assert_eq!(efforts(model), Effort::ALL, "{model}");
         }
         for model in [
             "claude-opus-5-5",

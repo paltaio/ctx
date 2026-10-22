@@ -20,8 +20,11 @@ pub(super) enum End {
     },
     /// A client or the supervisor interrupted it.
     Interrupted,
-    /// The session was ended during the turn.
-    Killed,
+    /// The session was ended during the turn. Without `wake`, the end
+    /// came from the parent's `agent_cancel`.
+    Killed {
+        wake: bool,
+    },
     /// The transcript showed the turn in progress when the worker started.
     Stale,
 }
@@ -51,7 +54,7 @@ impl End {
                 Some(Reason::Interrupted),
                 TurnStatus::Interrupted,
             ),
-            Self::Killed => (SessionState::Killed, None, TurnStatus::Interrupted),
+            Self::Killed { .. } => (SessionState::Killed, None, TurnStatus::Interrupted),
         }
     }
 

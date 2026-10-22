@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{CacheTtl, Compaction, Limits, Retry};
 use crate::protocol::{
     ContextUsage, EventFrame, InlineProvider, PROTO_VERSION, Reason, ReqFrame, SessionState,
+    TurnStatus,
 };
 use crate::store::Totals;
 
@@ -138,6 +139,51 @@ pub struct Forwarded<'a, T: Serialize> {
     /// The profile the send names, resolved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved: Option<&'a ResolvedProvider>,
+}
+
+/// A child's turn ended: the wake-up its parent's worker records as input.
+/// Forwarded with `grant` like a send.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wake {
+    pub child: String,
+    pub child_turn: u64,
+    pub status: TurnStatus,
+    /// What the parent's model reads.
+    pub text: String,
+}
+
+impl Payload for Wake {
+    const TYPE: &'static str = "internal.wake";
+}
+
+/// A `session.end` as the supervisor forwards it. `wake: false` marks the
+/// target of a parent's `agent_cancel`: the turn the end interrupts wakes
+/// nobody.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndForward {
+    pub session: String,
+    #[serde(
+        default = "crate::protocol::yes",
+        skip_serializing_if = "crate::protocol::is_yes"
+    )]
+    pub wake: bool,
+}
+
+/// The answer to a `session.create` from a worker: the child and the
+/// binding the supervisor gave it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildCreated {
+    pub session: String,
+    pub state: SessionState,
+    /// The profile name, or `inline`.
+    pub provider: String,
+    pub model: String,
+}
+
+/// The error for an agent call that names a session that is not a child
+/// of the caller's.
+pub fn not_a_subagent(id: &str) -> String {
+    format!("{id} is not a subagent of this session")
 }
 
 /// A worker asks for a run slot. The ok answer is a grant.

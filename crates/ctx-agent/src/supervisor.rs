@@ -15,6 +15,7 @@ mod recovery;
 mod route;
 mod rows;
 mod signals;
+mod wake;
 mod workers;
 
 use std::fmt;
@@ -95,6 +96,18 @@ impl fmt::Display for WorkerId {
 /// The stdio connection's id; listener and connect-out connections count
 /// up from 1.
 const STDIO_CONN: ConnId = ConnId(0);
+/// Requests a worker sends are answered as if from a connection whose id
+/// is its worker id with this bit set.
+const WORKER_CONNS: u64 = 1 << 63;
+
+/// The connection a worker's requests are answered on.
+fn worker_conn(wid: WorkerId) -> ConnId {
+    ConnId(WORKER_CONNS | wid.0)
+}
+
+fn is_worker_conn(conn: ConnId) -> bool {
+    conn.0 & WORKER_CONNS != 0
+}
 
 /// Hands out the ids of listener and connect-out connections.
 #[derive(Debug, Default)]
@@ -173,6 +186,10 @@ fn conflict(reason: ErrorReason, message: impl Into<String>) -> WireError {
     wire(ErrorCode::Conflict, Some(reason), message)
 }
 
+fn denied(message: impl Into<String>) -> WireError {
+    wire(ErrorCode::Denied, None, message)
+}
+
 fn at_capacity(message: impl Into<String>) -> WireError {
     wire(ErrorCode::Denied, Some(ErrorReason::AtCapacity), message)
 }
@@ -180,11 +197,6 @@ fn at_capacity(message: impl Into<String>) -> WireError {
 /// The session's worker went away before a request reached it.
 fn gone() -> WireError {
     internal_error("the session's worker is gone")
-}
-
-/// A request type this build does not serve.
-fn not_available(wire_type: &str) -> WireError {
-    internal_error(format!("{wire_type} is not available in this build"))
 }
 
 fn ended(sid: &str) -> WireError {

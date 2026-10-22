@@ -98,6 +98,17 @@ pub enum Effort {
 }
 
 impl Effort {
+    /// Every effort a request may name, from least to most.
+    pub const ALL: &'static [Effort] = &[
+        Self::None,
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Xhigh,
+        Self::Max,
+    ];
+
     /// The wire name.
     pub fn as_str(self) -> &'static str {
         match self {

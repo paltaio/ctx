@@ -1,6 +1,7 @@
 //! Crash and restart recovery: restarts after a worker's crash, the
 //! crash loop that stops them, and resumes of turns left open on disk.
 
+use std::collections::BTreeSet;
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::time::{Duration, Instant};
@@ -157,8 +158,8 @@ impl Hub {
 
     /// Appends `owed`'s state record under the session lock when the
     /// session's turn is still open on disk, and takes the summary as the
-    /// row's. A failure leaves the record owed. Returns the turn the record
-    /// ended, if it wrote one.
+    /// row's. A failure leaves the record owed. A record it writes wakes
+    /// the parent. Returns the turn the record ended, if it wrote one.
     pub(super) fn record_end(&mut self, sid: &str, owed: Owed) -> Result<Option<u64>, StoreError> {
         let written = self.lock.open_session(sid).and_then(|mut session| {
             let summary = session.summary();
@@ -175,6 +176,10 @@ impl Hub {
             Ok((turn, summary)) => {
                 row.owed = None;
                 row.replace_summary(summary);
+                if let Some(turn) = turn {
+                    let message = self.finished_message(sid, turn);
+                    self.child_turn_ended(sid, turn, message.as_deref(), None);
+                }
                 Ok(turn)
             }
             Err(e) => {
@@ -189,6 +194,11 @@ impl Hub {
     /// appended it is owed, and the row shows it all the same.
     fn crash_loop(&mut self, sid: &str, attempt: u32) {
         let before = self.row_state(sid);
+        let minutes = CRASH_WINDOW.as_secs() / 60;
+        let message = format!("the worker crashed {attempt} times within {minutes} minutes");
+        if let Some(row) = self.sessions.rows.get_mut(sid) {
+            row.finished = Some((row.summary().turn(), Some(message.clone())));
+        }
         let turn = match self.record_end(sid, Owed::CrashLoop) {
             Ok(Some(turn)) => turn,
             Ok(None) => return,
@@ -203,7 +213,6 @@ impl Hub {
         log::error(format_args!(
             "session {sid}: the worker crashed {attempt} times; no more restarts"
         ));
-        let minutes = CRASH_WINDOW.as_secs() / 60;
         publish_event(
             &mut self.sessions,
             &mut self.conns,
@@ -215,7 +224,7 @@ impl Hub {
                 stop: None,
                 error: Some(TurnError {
                     kind: Reason::CrashLoop,
-                    message: format!("the worker crashed {attempt} times within {minutes} minutes"),
+                    message,
                     http_status: None,
                 }),
                 usage: Usage::default(),
@@ -273,11 +282,21 @@ impl Hub {
         Ok(())
     }
 
-    /// At `serve` start, in session-id order: every session with a turn
-    /// open on disk is queued with the resume mark when `resume` holds,
-    /// and every session with pending input is queued for a run. An ended
-    /// session is never run again.
+    /// At `serve` start: the wake-ups of every parent's children are
+    /// recovered onto the parent's transcript; then, in session-id order,
+    /// every session with a turn open on disk is queued with the resume
+    /// mark when `resume` holds, and every session with pending input is
+    /// queued for a run. An ended session is never run again.
     pub(super) fn resume_at_start(&mut self, resume: bool) {
+        let parents: BTreeSet<String> = self
+            .sessions
+            .rows
+            .values()
+            .filter_map(|row| row.parent().map(str::to_owned))
+            .collect();
+        for parent in &parents {
+            self.reconcile_and_append(parent);
+        }
         let due: Vec<(String, bool)> = self
             .sessions
             .rows

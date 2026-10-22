@@ -1,5 +1,6 @@
-//! Client requests: decoded, checked, then served from the index, written
-//! by the supervisor for a session without a worker, or forwarded to the
+//! Client requests, and the requests a worker sends for its agent calls:
+//! decoded, checked, then served from the index, written by the
+//! supervisor for a session without a worker, or forwarded to the
 //! session's worker.
 
 use std::path::PathBuf;
@@ -13,17 +14,19 @@ use super::hub::Hub;
 use super::rows::{HeldCompact, Parked, Row};
 use super::workers::{ForwardKind, Start};
 use super::{
-    ConnId, WorkerId, at_capacity, cap, conflict, ended, internal_error, invalid, not_found,
-    store_error, wire,
+    ConnId, WorkerId, at_capacity, cap, conflict, denied, ended, internal_error, invalid,
+    is_worker_conn, not_found, store_error, wire, worker_conn,
 };
+use crate::config::Limits;
 use crate::history;
+use crate::internal::{ChildCreated, not_a_subagent};
 use crate::log;
 use crate::prompt;
 use crate::protocol::{
-    AgentModel, DecodeError, ErrorCode, ErrorReason, Event, OkFrame, ReqFrame, Request, ResFrame,
-    SessionCompact, SessionCreate, SessionCreateOk, SessionHistory, SessionList, SessionListOk,
-    SessionRow, SessionSend, SessionSendOk, SessionState, SessionTarget, SessionUpdate, ToolResult,
-    WireError,
+    AgentModel, ChildStarted, DecodeError, ErrorCode, ErrorReason, Event, OkFrame, ReqFrame,
+    Request, ResFrame, SessionCompact, SessionCreate, SessionCreateOk, SessionHistory, SessionList,
+    SessionListOk, SessionRow, SessionSend, SessionSendOk, SessionState, SessionTarget,
+    SessionUpdate, ToolResult, WireError,
 };
 use crate::provider::CapabilitySource;
 use crate::store::{self, ClientInput, IndexEntry, NewProvider, NewSession, ProviderRef};
@@ -37,6 +40,37 @@ enum WorkerOf {
     /// The worker was told to stop; requests wait for its exit.
     Stopping,
     Running(WorkerId),
+}
+
+/// What the spawn caps count for a new child of a session.
+#[derive(Debug, Clone, Copy)]
+struct SpawnCounts {
+    /// The parent's depth.
+    depth: u32,
+    /// The parent's children that are not `completed`, `failed` or
+    /// `killed`.
+    live_children: usize,
+    /// The sessions of the parent's tree, its root left out.
+    tree: usize,
+}
+
+impl SpawnCounts {
+    /// The message for the first cap a new child would pass, in the order
+    /// `max_depth`, `max_live_children`, `max_tree_spawns`.
+    fn cap_reached(self, limits: &Limits) -> Option<String> {
+        [
+            ("max_depth", cap(self.depth), limits.max_depth),
+            (
+                "max_live_children",
+                self.live_children,
+                limits.max_live_children,
+            ),
+            ("max_tree_spawns", self.tree, limits.max_tree_spawns),
+        ]
+        .into_iter()
+        .find(|&(_, used, limit)| used >= cap(limit))
+        .map(|(name, _, limit)| format!("subagent limit reached: {name} = {limit}"))
+    }
 }
 
 /// What a new child session inherits from its parent.
@@ -78,8 +112,67 @@ impl Hub {
             Request::SessionCompact(compact) => self.compact(conn, id, compact),
             Request::SessionUpdate(update) => self.update(conn, id, update),
             Request::ToolResult(result) => self.tool_result(conn, id, &result),
-            Request::SessionEnd(target) => self.end(conn, id, target),
+            Request::SessionEnd(target) => self.end(conn, id, target, is_worker_conn(conn)),
             Request::SessionDelete(target) => self.delete(conn, id, target),
+        }
+    }
+
+    /// A request from `wid`'s worker other than `internal.slot`, answered
+    /// on the worker's connection. The requests of its agent calls are
+    /// served as a client's: a create makes a child of the worker's
+    /// session; a send or end must name one of its children, and a list
+    /// must ask for them. Any other type is unsupported.
+    pub(super) fn agent_request(&mut self, wid: WorkerId, req: ReqFrame) {
+        let Some(sid) = self.workers.get(&wid).map(|w| w.sid.clone()) else {
+            return;
+        };
+        let conn = worker_conn(wid);
+        let ReqFrame {
+            id,
+            r#type: wire_type,
+            data,
+            ..
+        } = req;
+        let request = match Request::decode(&wire_type, data) {
+            Ok(request) => Some(request),
+            Err(DecodeError::UnknownType(_)) => None,
+            Err(e) => return self.fail(conn, id, invalid(e.to_string())),
+        };
+        let not_a_child = |id: &str| denied(not_a_subagent(id));
+        let child_of = |hub: &Self, target: &str| {
+            hub.sessions
+                .rows
+                .get(target)
+                .is_some_and(|row| row.parent() == Some(sid.as_str()))
+        };
+        match request {
+            Some(Request::SessionCreate(mut create)) => {
+                create.parent = Some(sid.clone());
+                create.attach = false;
+                self.dispatch(conn, id, Request::SessionCreate(create));
+            }
+            Some(Request::SessionSend(send)) if !child_of(self, &send.session) => {
+                self.fail(conn, id, not_a_child(&send.session));
+            }
+            Some(Request::SessionEnd(target)) if !child_of(self, &target.session) => {
+                self.fail(conn, id, not_a_child(&target.session));
+            }
+            Some(Request::SessionList(SessionList::Children(parent))) if parent != sid => {
+                self.fail(conn, id, not_a_child(&parent));
+            }
+            Some(Request::SessionList(SessionList::All | SessionList::Roots)) => {
+                let error = denied(format!("a subagent list needs parent {sid}"));
+                self.fail(conn, id, error);
+            }
+            Some(
+                request @ (Request::SessionSend(_)
+                | Request::SessionEnd(_)
+                | Request::SessionList(_)),
+            ) => self.dispatch(conn, id, request),
+            _ => {
+                let message = format!("unknown request type {wire_type:?}");
+                self.fail(conn, id, wire(ErrorCode::Unsupported, None, message));
+            }
         }
     }
 
@@ -105,33 +198,22 @@ impl Hub {
         }
     }
 
+    /// The parent of a new child: indexed, neither ended nor being ended,
+    /// and under the spawn caps.
     fn check_parent(&self, parent: &str) -> Result<ParentInfo, WireError> {
         let Some(row) = self.sessions.rows.get(parent) else {
             return Err(not_found(parent));
         };
-        if row.state() == SessionState::Killed {
+        if row.state() == SessionState::Killed || self.being_ended(parent) {
             return Err(ended(parent));
         }
-        let limits = &self.limits;
-        let caps = [
-            ("max_depth", cap(row.depth()), limits.max_depth),
-            (
-                "max_live_children",
-                self.sessions.live_children(parent),
-                limits.max_live_children,
-            ),
-            (
-                "max_tree_spawns",
-                self.sessions.tree_size(row.root()),
-                limits.max_tree_spawns,
-            ),
-        ];
-        for (name, used, limit) in caps {
-            if used >= cap(limit) {
-                return Err(at_capacity(format!(
-                    "subagent limit reached: {name} = {limit}"
-                )));
-            }
+        let counts = SpawnCounts {
+            depth: row.depth(),
+            live_children: self.sessions.live_children(parent),
+            tree: self.sessions.tree_size(row.root()),
+        };
+        if let Some(reached) = counts.cap_reached(&self.limits) {
+            return Err(at_capacity(reached));
         }
         Ok(ParentInfo {
             sid: parent.to_owned(),
@@ -182,6 +264,9 @@ impl Hub {
         };
         let sid = created.summary.session().to_owned();
         let state = created.summary.state();
+        let provider = created.summary.provider().name().to_owned();
+        let model = created.summary.model().to_owned();
+        let title = created.summary.title().map(str::to_owned);
         let size = self.lock.state().session_size(&sid).unwrap_or(0);
         let mut row = Row::new(IndexEntry {
             summary: created.summary,
@@ -191,14 +276,38 @@ impl Hub {
             row.subscribe(&self.conns, conn);
         }
         self.sessions.rows.insert(sid.clone(), row);
-        self.reply(
-            conn,
-            id,
-            &SessionCreateOk {
+        if is_worker_conn(conn) {
+            let created = ChildCreated {
                 session: sid.clone(),
                 state,
-            },
-        );
+                provider: provider.clone(),
+                model: model.clone(),
+            };
+            self.reply(conn, id, &created);
+        } else {
+            self.reply(
+                conn,
+                id,
+                &SessionCreateOk {
+                    session: sid.clone(),
+                    state,
+                },
+            );
+        }
+        if let Some(parent) = &parent {
+            publish_event(
+                &mut self.sessions,
+                &mut self.conns,
+                &parent.sid,
+                &Event::ChildStarted(ChildStarted {
+                    agent_id: parent.sid.clone(),
+                    child: sid.clone(),
+                    provider,
+                    model,
+                    title,
+                }),
+            );
+        }
         if has_input {
             self.schedule(&sid);
             self.pump();
@@ -411,8 +520,9 @@ impl Hub {
         }
     }
 
-    /// Records the input as `queued`, then starts the worker at once or
-    /// puts the session in the run queue. A send that starts the worker is
+    /// Records the input as `queued`, after the session's held wake-ups,
+    /// then starts the worker at once or puts the session in the run
+    /// queue. A send that starts the worker is
     /// answered once the worker took its session; when the worker cannot
     /// start, the session waits in the queue for the next try. A session
     /// whose crashed worker waits for its restart keeps waiting.
@@ -446,6 +556,7 @@ impl Hub {
         if let Err(e) = self.settle_owed(sid) {
             return self.fail(conn, id, store_error(&e));
         }
+        self.append_wakes(sid);
         let queued = self.lock.open_session(sid).and_then(|mut session| {
             let at = session.queue_input(ClientInput {
                 parts,
@@ -659,5 +770,58 @@ impl Hub {
                 self.fail(conn, id, wire(ErrorCode::NotFound, None, message));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn limits(max_depth: u32, max_live_children: u32, max_tree_spawns: u32) -> Limits {
+        Limits {
+            max_depth,
+            max_live_children,
+            max_tree_spawns,
+            ..Limits::default()
+        }
+    }
+
+    #[test]
+    fn spawn_caps_name_the_first_cap_reached() {
+        let counts = SpawnCounts {
+            depth: 1,
+            live_children: 2,
+            tree: 7,
+        };
+        assert_eq!(counts.cap_reached(&limits(3, 5, 20)), None);
+        assert_eq!(
+            counts.cap_reached(&limits(1, 2, 7)).as_deref(),
+            Some("subagent limit reached: max_depth = 1")
+        );
+        assert_eq!(
+            counts.cap_reached(&limits(3, 2, 7)).as_deref(),
+            Some("subagent limit reached: max_live_children = 2")
+        );
+        assert_eq!(
+            counts.cap_reached(&limits(3, 5, 7)).as_deref(),
+            Some("subagent limit reached: max_tree_spawns = 7")
+        );
+        let root = SpawnCounts {
+            depth: 0,
+            live_children: 0,
+            tree: 0,
+        };
+        assert_eq!(
+            root.cap_reached(&limits(0, 5, 20)).as_deref(),
+            Some("subagent limit reached: max_depth = 0")
+        );
+        assert_eq!(
+            root.cap_reached(&limits(3, 0, 20)).as_deref(),
+            Some("subagent limit reached: max_live_children = 0")
+        );
+        assert_eq!(
+            root.cap_reached(&limits(3, 5, 0)).as_deref(),
+            Some("subagent limit reached: max_tree_spawns = 0")
+        );
     }
 }

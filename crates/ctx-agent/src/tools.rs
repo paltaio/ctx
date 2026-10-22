@@ -12,7 +12,7 @@ mod shell;
 mod spec;
 mod write;
 
-pub(crate) use args::{Call, FileCall, ShellArgs, prepare};
+pub(crate) use args::{AgentCall, Call, FileCall, ShellArgs, SpawnArgs, prepare};
 pub(crate) use file::Ledger;
 pub(crate) use loops::{Detection, LOOP_NOTE, Window, call_key};
 pub(crate) use shell::{Backlog, Capture, LiveTail, Spill, Status, result_text, spawn_reader};

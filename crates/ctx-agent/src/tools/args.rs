@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::{Map, Value};
 
-use crate::protocol::CallbackTool;
+use crate::protocol::{CallbackTool, Effort};
 use crate::provider::{ToolDef, parse_arguments};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,11 +46,40 @@ pub(crate) enum FileCall {
     Edit(EditArgs),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SpawnArgs {
+    pub(crate) prompt: String,
+    pub(crate) provider: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<Effort>,
+    pub(crate) cwd: Option<String>,
+    pub(crate) title: Option<String>,
+    pub(crate) system_append: Option<String>,
+}
+
+/// A call to a subagent tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AgentCall {
+    Spawn(SpawnArgs),
+    /// One subagent, or all of them without `id`.
+    Status {
+        id: Option<String>,
+    },
+    Send {
+        id: String,
+        message: String,
+    },
+    Cancel {
+        id: String,
+    },
+}
+
 /// A call whose arguments passed their checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Call {
     File(FileCall),
     Shell(ShellArgs),
+    Agent(AgentCall),
     /// A call to a tool the client runs, with its arguments as parsed and
     /// the seconds the client has to answer. The client checks the
     /// arguments against its own schema.
@@ -65,6 +94,8 @@ enum Kind {
     String,
     Integer,
     Boolean,
+    /// A string naming an effort.
+    Effort,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -116,6 +147,22 @@ const SHELL: [Field; 2] = [
     ranged("timeout_s", 1, Some(600)),
 ];
 
+const SPAWN: [Field; 7] = [
+    field("prompt", Kind::String, true),
+    field("provider", Kind::String, false),
+    field("model", Kind::String, false),
+    field("effort", Kind::Effort, false),
+    field("cwd", Kind::String, false),
+    field("title", Kind::String, false),
+    field("system_append", Kind::String, false),
+];
+const STATUS: [Field; 1] = [field("id", Kind::String, false)];
+const SEND: [Field; 2] = [
+    field("id", Kind::String, true),
+    field("message", Kind::String, true),
+];
+const CANCEL: [Field; 1] = [field("id", Kind::String, true)];
+
 const DEFAULT_LIMIT: u64 = 2000;
 const DEFAULT_TIMEOUT_S: u32 = 120;
 
@@ -126,8 +173,8 @@ fn unknown_tool(name: &str, tools: &[ToolDef]) -> String {
 }
 
 /// Checks a call to tool `name` with argument text `args` against the
-/// tools the request offered: the built-ins and the session's callback
-/// tools `callbacks`.
+/// tools the request offered: the built-ins, the subagent tools and the
+/// session's callback tools `callbacks`.
 pub(crate) fn prepare(
     name: &str,
     args: &str,
@@ -170,6 +217,35 @@ pub(crate) fn prepare(
                 timeout_s: v.integer("timeout_s").unwrap_or(DEFAULT_TIMEOUT_S),
             })
         }
+        "agent_spawn" => {
+            let v = check(&SPAWN, map, args)?;
+            Call::Agent(AgentCall::Spawn(SpawnArgs {
+                prompt: v.string("prompt"),
+                provider: v.optional("provider"),
+                model: v.optional("model"),
+                effort: v.effort("effort"),
+                cwd: v.optional("cwd"),
+                title: v.optional("title"),
+                system_append: v.optional("system_append"),
+            }))
+        }
+        "agent_status" => {
+            let v = check(&STATUS, map, args)?;
+            Call::Agent(AgentCall::Status {
+                id: v.optional("id"),
+            })
+        }
+        "agent_send" => {
+            let v = check(&SEND, map, args)?;
+            Call::Agent(AgentCall::Send {
+                id: v.string("id"),
+                message: v.string("message"),
+            })
+        }
+        "agent_cancel" => {
+            let v = check(&CANCEL, map, args)?;
+            Call::Agent(AgentCall::Cancel { id: v.string("id") })
+        }
         _ => match callbacks.iter().find(|tool| tool.name == name) {
             Some(tool) => Call::Callback {
                 args: map,
@@ -191,6 +267,16 @@ impl Checked {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned()
+    }
+
+    fn optional(&self, name: &str) -> Option<String> {
+        self.0.get(name).and_then(Value::as_str).map(str::to_owned)
+    }
+
+    fn effort(&self, name: &str) -> Option<Effort> {
+        self.0
+            .get(name)
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
     }
 
     fn integer<T: TryFrom<i64>>(&self, name: &str) -> Option<T> {
@@ -247,6 +333,14 @@ fn convert(field: &Field, value: Value) -> Result<Value, String> {
                 Err("field path must not be empty".to_owned())
             }
             Value::String(text) => Ok(Value::String(text)),
+            _ => Err(format!("field {name} must be a string")),
+        },
+        Kind::Effort => match serde_json::from_value::<Effort>(value.clone()) {
+            Ok(effort) if effort != Effort::Unknown => Ok(value),
+            _ if value.is_string() => {
+                let names: Vec<&str> = Effort::ALL.iter().map(|e| e.as_str()).collect();
+                Err(format!("field {name} must be one of {}", names.join(", ")))
+            }
             _ => Err(format!("field {name} must be a string")),
         },
         Kind::Boolean => match value {
@@ -355,10 +449,10 @@ fn decimal(text: &str) -> Option<i128> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::spec::built_in;
+    use crate::tools::spec::{built_in, subagent};
 
     fn call(name: &str, args: &str) -> Result<Call, String> {
-        prepare(name, args, &built_in(), &[])
+        prepare(name, args, &crate::tools::offered(true, &[]), &[])
     }
 
     fn error(name: &str, args: &str) -> String {
@@ -431,8 +525,102 @@ mod tests {
     fn unknown_tools_name_the_tools_in_send_order() {
         assert_eq!(
             error("grep", "{}"),
-            "unknown tool grep; the tools are read, write, edit, shell"
+            "unknown tool grep; the tools are read, write, edit, shell, agent_spawn, \
+             agent_status, agent_send, agent_cancel"
         );
+        assert_eq!(
+            prepare("agent_spawn", "{}", &built_in(), &[]).map(|_| ()),
+            Err("unknown tool agent_spawn; the tools are read, write, edit, shell".to_owned())
+        );
+    }
+
+    #[test]
+    fn subagent_calls_take_their_fields() {
+        assert_eq!(
+            call(
+                "agent_spawn",
+                r#"{"prompt": "run the tests", "provider": "fast", "effort": "low",
+                    "cwd": "sub", "title": "tests", "system_append": "Be brief."}"#
+            ),
+            Ok(Call::Agent(AgentCall::Spawn(SpawnArgs {
+                prompt: "run the tests".into(),
+                provider: Some("fast".into()),
+                model: None,
+                effort: Some(Effort::Low),
+                cwd: Some("sub".into()),
+                title: Some("tests".into()),
+                system_append: Some("Be brief.".into()),
+            })))
+        );
+        assert_eq!(
+            call("agent_status", "{}"),
+            Ok(Call::Agent(AgentCall::Status { id: None }))
+        );
+        assert_eq!(
+            call("agent_status", r#"{"id": "s1"}"#),
+            Ok(Call::Agent(AgentCall::Status {
+                id: Some("s1".into())
+            }))
+        );
+        assert_eq!(
+            call("agent_send", r#"{"id": "s1", "message": "go on"}"#),
+            Ok(Call::Agent(AgentCall::Send {
+                id: "s1".into(),
+                message: "go on".into()
+            }))
+        );
+        assert_eq!(
+            call("agent_cancel", r#"{"id": "s1"}"#),
+            Ok(Call::Agent(AgentCall::Cancel { id: "s1".into() }))
+        );
+    }
+
+    #[test]
+    fn subagent_field_errors_follow_the_check_order() {
+        let cases = [
+            ("agent_spawn", "{}", "missing required field prompt"),
+            (
+                "agent_spawn",
+                r#"{"prompt": 1, "effort": "huge"}"#,
+                "field prompt must be a string",
+            ),
+            (
+                "agent_spawn",
+                r#"{"prompt": "p", "effort": "huge"}"#,
+                "field effort must be one of none, minimal, low, medium, high, xhigh, max",
+            ),
+            (
+                "agent_spawn",
+                r#"{"prompt": "p", "effort": 3}"#,
+                "field effort must be a string",
+            ),
+            (
+                "agent_spawn",
+                r#"{"prompt": "p", "parent": "s1"}"#,
+                "unknown field parent; the fields are prompt, provider, model, effort, cwd, \
+                 title, system_append",
+            ),
+            ("agent_status", r#"{"id": 7}"#, "field id must be a string"),
+            (
+                "agent_status",
+                r#"{"all": true}"#,
+                "unknown field all; the fields are id",
+            ),
+            (
+                "agent_send",
+                r#"{"message": "hi"}"#,
+                "missing required field id",
+            ),
+            (
+                "agent_send",
+                r#"{"id": "s1"}"#,
+                "missing required field message",
+            ),
+            ("agent_cancel", "{}", "missing required field id"),
+        ];
+        for (tool, args, expected) in cases {
+            assert_eq!(error(tool, args), expected, "{tool} {args}");
+        }
     }
 
     fn pick_file() -> CallbackTool {
@@ -447,7 +635,7 @@ mod tests {
     #[test]
     fn callback_tools_take_any_object_and_are_named_among_the_tools() {
         let callbacks = [pick_file()];
-        let tools = crate::tools::offered(&callbacks);
+        let tools = crate::tools::offered(false, &callbacks);
         let args = r#"{"glob": 3, "extra": true}"#;
         let Ok(Call::Callback { args, timeout_s }) = prepare("pick_file", args, &tools, &callbacks)
         else {
@@ -465,16 +653,13 @@ mod tests {
     fn an_offered_tool_that_is_neither_built_in_nor_declared_is_unknown() {
         let mut tools = built_in();
         tools.push(ToolDef {
-            name: "agent_status".into(),
-            description: "List subagents.".into(),
+            name: "grep".into(),
+            description: "Search files.".into(),
             schema: serde_json::json!({"type": "object"}),
         });
         assert_eq!(
-            prepare("agent_status", "{}", &tools, &[pick_file()]).map(|_| ()),
-            Err(
-                "unknown tool agent_status; the tools are read, write, edit, shell, agent_status"
-                    .to_owned()
-            )
+            prepare("grep", "{}", &tools, &[pick_file()]).map(|_| ()),
+            Err("unknown tool grep; the tools are read, write, edit, shell, grep".to_owned())
         );
     }
 
@@ -565,7 +750,8 @@ mod tests {
 
     #[test]
     fn the_schemas_offer_the_fields_bounds_and_defaults_the_checks_apply() {
-        let tools = built_in();
+        let mut tools = built_in();
+        tools.extend(subagent());
         let tool = |name: &str| {
             tools
                 .iter()
@@ -577,6 +763,10 @@ mod tests {
             ("write", &WRITE[..]),
             ("edit", &EDIT[..]),
             ("shell", &SHELL[..]),
+            ("agent_spawn", &SPAWN[..]),
+            ("agent_status", &STATUS[..]),
+            ("agent_send", &SEND[..]),
+            ("agent_cancel", &CANCEL[..]),
         ] {
             let schema = &tool(name).schema;
             let properties = schema["properties"].as_object().expect("properties");
@@ -586,11 +776,15 @@ mod tests {
                 .filter(|f| f.required)
                 .map(|f| f.name)
                 .collect();
-            assert_eq!(schema["required"], serde_json::json!(required), "{name}");
+            if required.is_empty() {
+                assert!(schema.get("required").is_none(), "{name}");
+            } else {
+                assert_eq!(schema["required"], serde_json::json!(required), "{name}");
+            }
             for field in fields {
                 let property = properties.get(field.name).expect("a schema property");
                 let kind = match field.kind {
-                    Kind::String => "string",
+                    Kind::String | Kind::Effort => "string",
                     Kind::Integer => "integer",
                     Kind::Boolean => "boolean",
                 };

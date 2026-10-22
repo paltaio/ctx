@@ -37,7 +37,7 @@ pub use record::{
     NeutralPart, ProviderRef, Queued, Record, StateRecord, StoredPart, StoredSystem,
     StoredSystemMode, ToolResultRecord, Totals, UserRecord,
 };
-pub use segment::{HistoryInfo, read_history};
+pub use segment::{HistoryInfo, TurnEnd, Turns, read_history, read_turns};
 pub use session::{
     Attachment, ClientInput, Created, InputPart, Loaded, NewCompaction, NewProvider, NewSession,
     QueuedAt, QueuedInput, SupervisorSession, SupervisorState, TailRecord, WorkerSession,

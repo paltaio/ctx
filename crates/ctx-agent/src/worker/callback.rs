@@ -49,16 +49,16 @@ impl Callback {
     }
 }
 
-/// `text` cut at a character boundary to `room` bytes and ending with the
-/// cut marker, or unchanged when it fits. With nothing kept, the marker
-/// stands alone.
-fn cut_text(text: String, room: usize) -> String {
+/// `text` cut at a character boundary to `room` bytes and ending with
+/// `marker` on a line of its own, or unchanged when it fits. With nothing
+/// kept, the marker stands alone.
+pub(super) fn cut_text(text: String, room: usize, marker: &str) -> String {
     if text.len() <= room {
         return text;
     }
     match cut(&text, room) {
-        "" => CUT_MARKER.to_owned(),
-        kept => format!("{kept}\n{CUT_MARKER}"),
+        "" => marker.to_owned(),
+        kept => format!("{kept}\n{marker}"),
     }
 }
 
@@ -88,7 +88,7 @@ fn result_parts(name: &str, parts: Vec<InputPart>) -> Vec<InputPart> {
                 } else {
                     room = Some(left - text.len());
                 }
-                Some(InputPart::Text(cut_text(text, left)))
+                Some(InputPart::Text(cut_text(text, left, CUT_MARKER)))
             }
             other => Some(other),
         })
@@ -99,7 +99,7 @@ fn result_parts(name: &str, parts: Vec<InputPart>) -> Vec<InputPart> {
 fn error_text(name: &str, error: String) -> String {
     format!(
         "callback tool {name} failed: {}",
-        cut_text(error, RESULT_BYTES)
+        cut_text(error, RESULT_BYTES, CUT_MARKER)
     )
 }
 

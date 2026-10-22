@@ -586,6 +586,7 @@ impl Worker {
                 usage: totals.usage,
             },
             compact: true,
+            wake: true,
         })?;
         self.turn = Some(Turn::new(number, self.limits.turn_max_s));
         self.settle();

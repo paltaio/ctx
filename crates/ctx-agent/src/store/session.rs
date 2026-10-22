@@ -806,8 +806,9 @@ pub struct Created {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SupervisorState {
     /// `killed`: `session.end`, an ended ancestor, or the kill after an
-    /// end request went unanswered.
-    Killed,
+    /// end request went unanswered. Without `wake`, a turn it ends wakes
+    /// nobody.
+    Killed { wake: bool },
     /// `completed` with reason `interrupted`: the kill after an interrupt
     /// went unanswered.
     Interrupted,
@@ -983,6 +984,31 @@ impl SupervisorSession<'_> {
         Ok(at)
     }
 
+    /// Records the wake-up of `child` for `child_turn` as a `queued`
+    /// record with origin `wake` and the one text part `text`, unless the
+    /// transcript already records that pair. Returns whether it wrote one.
+    /// Refused on a `killed` session.
+    pub fn queue_wake(
+        &mut self,
+        child: &str,
+        child_turn: u64,
+        text: String,
+    ) -> Result<bool, StoreError> {
+        self.w.refuse_ended()?;
+        if self.w.summary.is_delivered(child, child_turn) {
+            return Ok(false);
+        }
+        self.w.queue(QueuedInput {
+            origin: Origin::Wake,
+            parts: vec![InputPart::Text(text)],
+            provider: None,
+            model: None,
+            effort: None,
+            wake: Some((child.to_owned(), child_turn)),
+        })?;
+        Ok(true)
+    }
+
     /// Appends a `meta` record for `session.update`. Refused on a `killed`
     /// session.
     pub fn update(
@@ -1006,7 +1032,7 @@ impl SupervisorSession<'_> {
     pub fn record_state(&mut self, state: SupervisorState) -> Result<bool, StoreError> {
         let summary = &self.w.summary;
         let nothing_to_end = match state {
-            SupervisorState::Killed => summary.state() == SessionState::Killed,
+            SupervisorState::Killed { .. } => summary.state() == SessionState::Killed,
             SupervisorState::Interrupted => !summary.state().in_turn(),
             SupervisorState::CrashLoop | SupervisorState::Storage => false,
         };
@@ -1015,8 +1041,9 @@ impl SupervisorSession<'_> {
         }
         self.w.refuse_ended()?;
         let in_turn = summary.state().in_turn();
+        let wake = !(in_turn && state == SupervisorState::Killed { wake: false });
         let (state, reason, status) = match state {
-            SupervisorState::Killed => (
+            SupervisorState::Killed { .. } => (
                 SessionState::Killed,
                 None,
                 in_turn.then_some(TurnStatus::Interrupted),
@@ -1046,6 +1073,7 @@ impl SupervisorSession<'_> {
             usage: None,
             totals: summary.totals(),
             compact: false,
+            wake,
         });
         self.w.write(&record)?;
         Ok(true)

@@ -217,6 +217,7 @@ fn state(state: SessionState, turn: u64) -> StateRecord {
             usage: Usage::default(),
         },
         compact: false,
+        wake: true,
     }
 }
 
@@ -578,13 +579,13 @@ fn killed_record_cancels_earlier_queued_inputs() {
     session.queue_input(client("second")).expect("queued");
     assert!(
         session
-            .record_state(SupervisorState::Killed)
+            .record_state(SupervisorState::Killed { wake: true })
             .expect("killed")
     );
     assert!(session.summary().pending().is_empty());
     assert!(
         !session
-            .record_state(SupervisorState::Killed)
+            .record_state(SupervisorState::Killed { wake: true })
             .expect("no-op")
     );
     assert_matches!(
@@ -1290,7 +1291,7 @@ fn eviction_removes_a_child_missing_from_the_index() {
     let child = child_of(&sup, &root, Some("not in the index"));
     sup.open_session(&child)
         .expect("supervisor opens")
-        .record_state(SupervisorState::Killed)
+        .record_state(SupervisorState::Killed { wake: true })
         .expect("killed");
     assert!(sup.state().session_size(&child).expect("size") > 0);
     let remaining = sup.state().session_size(&other).expect("size");

@@ -256,6 +256,28 @@ pub(crate) fn decode_data<T: serde::de::DeserializeOwned>(data: Value) -> Result
     T::deserialize(object_data(data)?).map_err(DecodeError::Payload)
 }
 
+/// The default of a boolean field that is written only when false.
+pub(crate) fn yes() -> bool {
+    true
+}
+
+/// Whether a boolean field written only when false is left out.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes skipped fields by reference"
+)]
+pub(crate) fn is_yes(value: &bool) -> bool {
+    *value
+}
+
+/// The wire name of a unit enum value, such as a state or a reason.
+pub(crate) fn wire_name(value: &impl Serialize) -> String {
+    match serde_json::to_value(value) {
+        Ok(Value::String(name)) => name,
+        _ => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::assert_matches;

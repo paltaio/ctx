@@ -92,6 +92,9 @@ pub(super) struct Conns {
     map: BTreeMap<ConnId, Conn>,
     /// Connections that became slow consumers since the hub last looked.
     slow: Vec<ConnId>,
+    /// The stdin of each worker, for the answers to the requests it sends.
+    /// Workers take no events.
+    workers: BTreeMap<ConnId, Sender<String>>,
 }
 
 impl Conns {
@@ -101,6 +104,15 @@ impl Conns {
 
     pub(super) fn remove(&mut self, id: ConnId) -> Option<Conn> {
         self.map.remove(&id)
+    }
+
+    /// Answers to requests from `id` go to a worker's stdin.
+    pub(super) fn add_worker(&mut self, id: ConnId, stdin: Sender<String>) {
+        self.workers.insert(id, stdin);
+    }
+
+    pub(super) fn remove_worker(&mut self, id: ConnId) {
+        self.workers.remove(&id);
     }
 
     pub(super) fn take_slow(&mut self) -> Vec<ConnId> {
@@ -114,7 +126,10 @@ impl Conns {
 
     fn deliver_encoded(&mut self, id: ConnId, frame: &Encoded) -> Delivery {
         let Some(conn) = self.map.get_mut(&id) else {
-            return Delivery::Lost;
+            return match self.workers.get(&id) {
+                Some(stdin) if stdin.send(frame.as_str().to_owned()).is_ok() => Delivery::Sent,
+                _ => Delivery::Lost,
+            };
         };
         if conn.slow {
             return Delivery::Lost;

@@ -246,6 +246,11 @@ impl Encoded {
     pub fn new(frame: &impl Serialize) -> Result<Self, serde_json::Error> {
         serde_json::to_string(frame).map(|text| Self(Arc::new(text)))
     }
+
+    /// The serialized frame.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// Why an encoded frame was not queued.

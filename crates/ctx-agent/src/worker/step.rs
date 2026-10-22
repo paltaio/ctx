@@ -258,7 +258,8 @@ impl Worker {
         if let Some(calls) = &step.calls {
             return Some(match calls.deadline() {
                 Some(at) => at.min(turn.deadline),
-                None => self.now_unless_cancelled(turn.deadline),
+                None if calls.ready() => self.now_unless_cancelled(turn.deadline),
+                None => turn.deadline,
             });
         }
         let at = step.attempts.deadline();

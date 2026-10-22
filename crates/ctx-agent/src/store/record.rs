@@ -200,6 +200,14 @@ pub struct StateRecord {
     /// session.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compact: bool,
+    /// False on the `killed` record that ends a turn the parent's
+    /// `agent_cancel` ended: that turn end wakes nobody. Written only when
+    /// false.
+    #[serde(
+        default = "crate::protocol::yes",
+        skip_serializing_if = "crate::protocol::is_yes"
+    )]
+    pub wake: bool,
 }
 
 /// The session's cumulative turn count and usage.

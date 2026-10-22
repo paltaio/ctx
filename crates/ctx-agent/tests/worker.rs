@@ -42,6 +42,9 @@ mod fake;
 #[path = "worker/callback.rs"]
 mod callback;
 
+#[path = "worker/subagent.rs"]
+mod subagent;
+
 use fake::{
     Block, FakeProvider, Frame, Reply, Tokens, anthropic_error, anthropic_stream, chat_stream,
     responses_stream,
@@ -58,6 +61,17 @@ const TOKENS: Tokens = Tokens {
 };
 /// A pause no test outlasts.
 const LONG: Duration = Duration::from_mins(1);
+/// The tools a root session with subagents offers, in send order.
+const TOOL_NAMES: [&str; 8] = [
+    "read",
+    "write",
+    "edit",
+    "shell",
+    "agent_spawn",
+    "agent_status",
+    "agent_send",
+    "agent_cancel",
+];
 
 /// A state directory with one session in it.
 struct Setup {
@@ -1088,6 +1102,7 @@ fn state_record(state: SessionState, turn: u64) -> StateRecord {
             usage: Usage::default(),
         },
         compact: false,
+        wake: true,
     }
 }
 
@@ -2223,7 +2238,7 @@ fn check_chat_requests(fake: &FakeProvider) {
             .iter()
             .filter_map(|t| t["function"]["name"].as_str())
             .collect();
-        assert_eq!(names, ["read", "write", "edit", "shell"]);
+        assert_eq!(names, TOOL_NAMES);
         assert_eq!(body["tool_choice"], "auto");
         assert_eq!(body["stream_options"], json!({"include_usage": true}));
     }
@@ -2377,7 +2392,7 @@ fn check_responses_requests(fake: &FakeProvider, assistants: &[Value]) {
             .filter(|t| t["type"] == "function" && t["strict"] == false)
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert_eq!(names, ["read", "write", "edit", "shell"]);
+        assert_eq!(names, TOOL_NAMES);
         assert_eq!(body["tool_choice"], "auto");
         assert_eq!(body["store"], false);
         assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
@@ -3125,7 +3140,7 @@ fn check_tool_turn_requests(fake: &FakeProvider) {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(names, ["read", "write", "edit", "shell"]);
+    assert_eq!(names, TOOL_NAMES);
     for request in &requests {
         let body = request.json();
         assert_eq!(body["tools"], tools);
@@ -3154,12 +3169,12 @@ fn unknown_tools_and_bad_arguments_get_error_results_and_the_turn_goes_on() {
     ]);
     let (finished, frames) = run_turn(&setup, &init_for(&setup, &fake));
     assert_eq!(finished["data"]["status"], "completed");
-    let unknown = "unknown tool grep; the tools are read, write, edit, shell";
+    let unknown = format!("unknown tool grep; the tools are {}", TOOL_NAMES.join(", "));
     let invalid = r#"{"INVALID_JSON":"{\"path\": \"a"}"#;
     assert_eq!(
         result_texts(&setup),
         [
-            ("t1".into(), false, unknown.into()),
+            ("t1".into(), false, unknown.clone()),
             ("t2".into(), false, invalid.into()),
             ("t3".into(), false, "missing required field path".into()),
             (

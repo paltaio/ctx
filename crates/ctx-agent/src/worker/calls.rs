@@ -3,7 +3,7 @@
 //! call per main-loop pass. A shell call runs in a process group of its
 //! own while the main loop serves its queue; a thread reads its output
 //! into that queue. A callback call stays running until a client answers
-//! or its timeout passes.
+//! or its timeout passes, an agent call until the supervisor answers.
 
 use std::collections::VecDeque;
 use std::io;
@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use super::agent::AgentWait;
 use super::callback::{Callback, INTERRUPTED};
 use super::link::Msg;
 use super::turn::End;
@@ -57,6 +58,7 @@ pub(super) struct Calls {
     cut_call: bool,
     shell: Option<Box<Shell>>,
     pub(super) callback: Option<Box<Callback>>,
+    pub(super) agent: Option<Box<AgentWait>>,
 }
 
 impl Calls {
@@ -69,15 +71,17 @@ impl Calls {
             cut_call,
             shell: None,
             callback: None,
+            agent: None,
         }
     }
 
     /// The next call can start: none runs.
     pub(super) fn ready(&self) -> bool {
-        self.shell.is_none() && self.callback.is_none()
+        self.shell.is_none() && self.callback.is_none() && self.agent.is_none()
     }
 
-    /// The nearest time the running call needs the main loop.
+    /// The nearest time the running call needs the main loop; an agent
+    /// call needs it only when its answer arrives.
     pub(super) fn deadline(&self) -> Option<Instant> {
         self.shell
             .as_ref()
@@ -99,7 +103,13 @@ impl Calls {
             args: callback.args.clone(),
             output_tail: String::new(),
         });
-        shell.chain(callback).collect()
+        let agent = self.agent.iter().map(|wait| InflightTool {
+            call_id: wait.call.call_id.clone(),
+            tool: wait.call.name.clone(),
+            args: call_args(&wait.call.args),
+            output_tail: String::new(),
+        });
+        shell.chain(callback).chain(agent).collect()
     }
 }
 
@@ -225,6 +235,7 @@ impl Worker {
                 self.start_shell(call, &args, Capture::new(turn, step, number))
             }
             Ok(Call::Callback { args, timeout_s }) => self.start_callback(call, args, timeout_s),
+            Ok(Call::Agent(agent)) => self.start_agent(call, agent),
         }
     }
 
@@ -441,7 +452,7 @@ impl Worker {
     /// Records a call's result: the `tool_result` append, `tool.finished`
     /// and `item.added`. `counted`: loop detection counts the call, and
     /// the step ends after its last call.
-    fn finish_call(
+    pub(super) fn finish_call(
         &mut self,
         call: &PendingCall,
         outcome: Outcome,
@@ -547,11 +558,13 @@ impl Worker {
 
     /// The turn is ending while calls of its step remain: the running
     /// shell is killed and gets its result, a running callback call gets
-    /// one saying it was interrupted, and every call not started gets one
-    /// saying it did not run.
+    /// one saying it was interrupted, a running agent call one saying it
+    /// may have taken effect, and every call not started gets one saying
+    /// it did not run.
     pub(super) fn close_calls(&mut self, end: &End) -> Result<(), StoreError> {
         self.finish_shell(Some(end))?;
         self.resolve_callback(false, vec![InputPart::Text(INTERRUPTED.to_owned())], false)?;
+        self.close_agent()?;
         let Some(calls) = self.calls_mut() else {
             return Ok(());
         };
@@ -589,7 +602,10 @@ mod tests {
             not_run(&End::Interrupted),
             "[not run: the turn was interrupted]"
         );
-        assert_eq!(not_run(&End::Killed), "[not run: the turn was interrupted]");
+        assert_eq!(
+            not_run(&End::Killed { wake: false }),
+            "[not run: the turn was interrupted]"
+        );
         assert_eq!(
             not_run(&End::Timeout { limit_s: 1 }),
             "[not run: the turn timed out]"

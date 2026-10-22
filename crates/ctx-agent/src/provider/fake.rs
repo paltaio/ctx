@@ -1,6 +1,7 @@
 //! A provider HTTP server for tests. Each request gets the next scripted
 //! reply: an SSE stream or a JSON body with any status, optionally delayed,
-//! paused between frames, or cut off after a number of body bytes. Every
+//! paused between frames or until a file exists, or cut off after a number
+//! of body bytes. Every
 //! request is captured for assertions. A request with no reply left gets
 //! the default reply when one is set, else a 400.
 //!
@@ -15,6 +16,7 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -291,6 +293,8 @@ pub(crate) struct Reply {
 enum Piece {
     Bytes(Vec<u8>),
     Pause(Duration),
+    /// Nothing is sent until this file exists.
+    Gate(PathBuf),
 }
 
 impl Reply {
@@ -351,7 +355,7 @@ fn write_reply(mut stream: &TcpStream, reply: &Reply, stop: &AtomicBool) -> io::
             .iter()
             .map(|piece| match piece {
                 Piece::Bytes(bytes) => bytes.len(),
-                Piece::Pause(_) => 0,
+                Piece::Pause(_) | Piece::Gate(_) => 0,
             })
             .sum();
         let _ = write!(head, "content-length: {length}\r\n");
@@ -371,6 +375,11 @@ fn write_reply(mut stream: &TcpStream, reply: &Reply, stop: &AtomicBool) -> io::
         match piece {
             Piece::Pause(duration) => {
                 if !pause(*duration, stop) {
+                    return Ok(());
+                }
+            }
+            Piece::Gate(path) => {
+                if !gate(path, stop) {
                     return Ok(());
                 }
             }
@@ -415,6 +424,19 @@ fn pause(duration: Duration, stop: &AtomicBool) -> bool {
     }
 }
 
+/// Waits until `path` exists; `false` when the server stopped first.
+fn gate(path: &Path, stop: &AtomicBool) -> bool {
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        if path.exists() {
+            return true;
+        }
+        thread::sleep(POLL);
+    }
+}
+
 /// One piece of an SSE body.
 #[derive(Debug, Clone)]
 pub(crate) struct Frame(Piece);
@@ -448,6 +470,11 @@ impl Frame {
     /// Sends nothing for `duration`.
     pub(crate) fn pause(duration: Duration) -> Self {
         Self(Piece::Pause(duration))
+    }
+
+    /// Sends nothing until `path` exists.
+    pub(crate) fn gate(path: impl Into<PathBuf>) -> Self {
+        Self(Piece::Gate(path.into()))
     }
 }
 

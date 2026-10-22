@@ -7,6 +7,7 @@
 //! answer to its `internal.slot`), counts every grant it receives and
 //! reports the count in every `internal.state`.
 
+mod agent;
 mod callback;
 mod calls;
 mod compact;
@@ -32,8 +33,8 @@ use serde_json::Value;
 use crate::config::Limits;
 use crate::input;
 use crate::internal::{
-    self, Init, InitConfig, Payload, ResolvedProvider, Shutdown, ShutdownReason, Slot, SlotCause,
-    ToolPgid,
+    self, EndForward, Init, InitConfig, Payload, ResolvedProvider, Shutdown, ShutdownReason, Slot,
+    SlotCause, ToolPgid, Wake,
 };
 use crate::log;
 use crate::protocol::{
@@ -63,6 +64,17 @@ use turn::{Binding, End};
 const STACK_BYTES: usize = 256 << 10;
 /// Between SIGTERM and SIGKILL when a tool group is stopped.
 const GROUP_GRACE: Duration = Duration::from_secs(2);
+/// Test hook, read from the worker's environment: after the record that
+/// ends a turn, the worker waits this many milliseconds before it
+/// announces the end.
+const TEST_TURN_END_PAUSE_VAR: &str = "CTX_AGENT_TEST_TURN_END_PAUSE_MS";
+
+fn turn_end_pause() -> Duration {
+    std::env::var(TEST_TURN_END_PAUSE_VAR)
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(Duration::ZERO, Duration::from_millis)
+}
 
 /// Serves session `sid` until the supervisor ends it or goes away.
 pub fn run(state_dir: PathBuf, sid: String) -> ExitCode {
@@ -96,7 +108,8 @@ pub fn run(state_dir: PathBuf, sid: String) -> ExitCode {
         )));
         return ExitCode::FAILURE;
     }
-    let (session, loaded) = match WorkerSession::open(&StateDir::new(state_dir), &sid) {
+    let state = StateDir::new(state_dir);
+    let (session, loaded) = match WorkerSession::open(&state, &sid) {
         Ok(opened) => opened,
         Err(e) => {
             log::error(format_args!("session {sid}: cannot open the session: {e}"));
@@ -126,6 +139,7 @@ pub fn run(state_dir: PathBuf, sid: String) -> ExitCode {
         },
         init,
         conversation,
+        state,
     );
     match worker.start(id, open, resume_error) {
         Flow::Exit(code) => code,
@@ -258,6 +272,9 @@ enum EndRecord {
 
 /// An input that starts a turn directly instead of waiting as `queued`.
 struct Direct {
+    origin: Origin,
+    /// The child and child turn of a wake-up.
+    wake: Option<(String, u64)>,
     parts: Vec<InputPart>,
     provider: Option<NewProvider>,
     model: Option<String>,
@@ -267,6 +284,8 @@ struct Direct {
 struct Worker {
     sid: String,
     session: WorkerSession,
+    /// The state directory, where the children's transcripts are read.
+    state: StateDir,
     out: Output,
     /// Handed to attempt threads, which feed the queue.
     tx: Sender<Msg>,
@@ -326,6 +345,7 @@ impl Worker {
         pipes: Pipes,
         init: Init,
         conversation: Conversation,
+        state: StateDir,
     ) -> Self {
         let profiles = init
             .provider
@@ -335,10 +355,13 @@ impl Worker {
             .collect();
         let caps = SpillCaps::new(init.limits.max_store_bytes.unwrap_or(u64::MAX));
         let spill = Spill::new(session.dir(), caps);
-        let tools = tools::offered(&session.summary().header().tools);
+        let header = session.summary().header();
+        let subagents = header.subagents && header.depth < init.limits.max_depth;
+        let tools = tools::offered(subagents, &header.tools);
         Self {
             sid,
             session,
+            state,
             out: pipes.out,
             tx: pipes.tx,
             rx: pipes.rx,
@@ -472,10 +495,7 @@ impl Worker {
             "session.update" => self.on_update(id, data),
             "session.attach" => Ok(self.on_attach(id, data)),
             "session.compact" => self.on_compact(id, data),
-            "internal.wake" => {
-                self.not_available(&id, &data, &r#type);
-                Ok(Flow::Continue)
-            }
+            t if t == Wake::TYPE => self.on_wake(id, data),
             "tool.result" => self.on_tool_result(id, data),
             t if t == Shutdown::TYPE => self.on_shutdown(id, data),
             t if t == Init::TYPE => {
@@ -495,9 +515,12 @@ impl Worker {
         }
     }
 
-    /// The answer to `internal.slot`: an ok is a grant, used at once or
-    /// lapsed.
+    /// The answer to the running agent call's request, or to
+    /// `internal.slot`: an ok is a grant, used at once or lapsed.
     fn on_response(&mut self, res: &ResFrame) -> Flow {
+        if self.awaits_agent(&res.id) {
+            return self.on_agent_answer(res);
+        }
         if self.slot_request.as_deref() != Some(res.id.as_str()) {
             log::debug(format_args!(
                 "session {}: ignored a response to {}",
@@ -577,6 +600,7 @@ impl Worker {
             usage: None,
             totals: summary.totals(),
             compact: false,
+            wake: true,
         };
         self.session.append_state(record)?;
         self.settle();
@@ -636,6 +660,8 @@ impl Worker {
         });
         if grant && self.turn.is_none() {
             self.start_turn(Some(Direct {
+                origin: Origin::Client,
+                wake: None,
                 parts,
                 provider,
                 model: send.model,
@@ -734,9 +760,10 @@ impl Worker {
         Ok(Flow::Continue)
     }
 
-    /// Records `killed`, answers and exits.
+    /// Records `killed`, answers and exits. An end without `wake` comes
+    /// from the parent's `agent_cancel`: the turn it ends wakes nobody.
     fn on_end(&mut self, id: String, data: Value) -> Result<Flow, StoreError> {
-        let Some(target) = self.decode::<SessionTarget>(&id, data) else {
+        let Some(target) = self.decode::<EndForward>(&id, data) else {
             return Ok(Flow::Continue);
         };
         if self.wrong_session(&id, &target.session) {
@@ -752,7 +779,7 @@ impl Worker {
             );
         }
         if self.turn.is_some() {
-            self.end_turn(&End::Killed)?;
+            self.end_turn(&End::Killed { wake: target.wake })?;
         } else if self.session.summary().state() != SessionState::Killed {
             self.change_state(SessionState::Killed)?;
         }
@@ -806,15 +833,6 @@ impl Worker {
         Ok(Flow::Exit(ExitCode::SUCCESS))
     }
 
-    /// Requests this build does not serve. A grant they carry lapses.
-    fn not_available(&mut self, id: &str, data: &Value, wire_type: &str) {
-        if self.take_grant(data) {
-            self.lapse();
-        }
-        let message = format!("{wire_type} is not available in this build");
-        self.reply_error(id, ErrorCode::Internal, None, message);
-    }
-
     /// Records `state` with the turn and totals of the last state record,
     /// reports it and announces it.
     fn change_state(&mut self, state: SessionState) -> Result<(), StoreError> {
@@ -828,6 +846,7 @@ impl Worker {
             usage: None,
             totals: summary.totals(),
             compact: false,
+            wake: true,
         };
         self.session.append_state(record)?;
         self.send_state();
@@ -885,10 +904,12 @@ impl Worker {
                 usage,
                 totals,
                 compact: false,
+                wake: !matches!(end, End::Killed { wake: false }),
             })?;
             self.send_state();
+            std::thread::sleep(turn_end_pause());
         }
-        if matches!(end, End::Interrupted | End::Killed) {
+        if matches!(end, End::Interrupted | End::Killed { .. }) {
             self.emit(&Event::TurnInterrupted(TurnInterrupted {
                 agent_id: self.sid.clone(),
             }));
@@ -907,7 +928,7 @@ impl Worker {
 
     /// Starts a turn on a grant: the binding switch, the `running` record,
     /// then one user item per pending input and one for `direct`.
-    fn start_turn(&mut self, direct: Option<Direct>) -> Result<(), StoreError> {
+    fn start_turn(&mut self, mut direct: Option<Direct>) -> Result<(), StoreError> {
         if let Some(held) = self.held_compact.take() {
             self.reply_busy(&held.id);
         }
@@ -922,15 +943,14 @@ impl Worker {
         for queued in self.session.pending_inputs() {
             binding.apply_queued(queued);
         }
-        let mut direct_parts = None;
-        if let Some(direct) = direct {
+        if let Some(direct) = &mut direct {
             let provider = direct
                 .provider
+                .take()
                 .map(|provider| self.session.provider_ref(provider))
                 .transpose()?
                 .flatten();
             binding.apply(provider.as_ref(), direct.model.as_deref(), direct.effort);
-            direct_parts = Some(direct.parts);
         }
         if binding != current {
             self.session.append_config(ConfigRecord {
@@ -954,6 +974,7 @@ impl Worker {
                 usage: totals.usage,
             },
             compact: false,
+            wake: true,
         })?;
         self.turn = Some(Turn::new(number, self.limits.turn_max_s));
         self.settle();
@@ -963,7 +984,7 @@ impl Worker {
             reason: None,
         }));
         let pending: Vec<Queued> = self.session.pending_inputs().cloned().collect();
-        let users = self.append_inputs(number, pending, direct_parts)?;
+        let users = self.append_inputs(number, pending, direct)?;
         let cause = if !users.is_empty() && users.iter().all(|u| u.origin == Origin::Wake) {
             TurnCause::Wake
         } else {
@@ -1071,13 +1092,13 @@ impl Worker {
         }
     }
 
-    /// Appends `pending` in `q` order, then `direct`, each as a user item
-    /// of turn `number`.
+    /// Appends `pending` in `q` order, then `direct` with its origin and
+    /// wake-up pair, each as a user item of turn `number`.
     fn append_inputs(
         &mut self,
         number: u64,
         pending: Vec<Queued>,
-        direct: Option<Vec<InputPart>>,
+        direct: Option<Direct>,
     ) -> Result<Vec<UserRecord>, StoreError> {
         let mut items = Vec::new();
         for queued in pending {
@@ -1092,10 +1113,10 @@ impl Worker {
                 child_turn: queued.child_turn,
             }))?);
         }
-        if let Some(parts) = direct {
-            let item = self
-                .session
-                .append_input(number, Origin::Client, parts, None)?;
+        if let Some(direct) = direct {
+            let item =
+                self.session
+                    .append_input(number, direct.origin, direct.parts, direct.wake)?;
             self.remember(item.clone());
             items.push(item);
             self.send_state();

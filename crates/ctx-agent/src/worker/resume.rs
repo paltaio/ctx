@@ -143,6 +143,7 @@ mod tests {
                 usage: Usage::default(),
             },
             compact,
+            wake: true,
         })
     }
 

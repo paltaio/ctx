@@ -286,6 +286,25 @@ fn delays_pauses_and_raw_frames() {
 }
 
 #[test]
+fn a_gated_frame_waits_for_its_file() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let open = dir.path().join("open");
+    let fake = FakeProvider::start([Reply::sse([
+        Frame::gate(&open),
+        Frame::data(&json!({"a": 1})),
+    ])]);
+    let opener = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(150));
+        std::fs::write(open, "").expect("the gate file");
+    });
+    let started = Instant::now();
+    let body = read_body(post(&fake, "/gated", &json!({})));
+    assert!(started.elapsed() >= Duration::from_millis(150));
+    assert_eq!(body, "data: {\"a\":1}\n\n");
+    opener.join().expect("the opener");
+}
+
+#[test]
 fn unscripted_requests_get_a_400_and_replies_can_be_pushed() {
     let fake = FakeProvider::start([]);
     assert_eq!(post(&fake, "/x", &json!({})).status().as_u16(), 400);

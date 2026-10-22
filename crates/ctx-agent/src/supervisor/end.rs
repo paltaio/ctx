@@ -7,7 +7,7 @@ use serde_json::json;
 use super::hub::{Hub, Waiting, announce_deleted};
 use super::workers::{ForwardKind, KillRecord, Worker};
 use super::{ConnId, conflict, ended, gone, not_found, store_error};
-use crate::internal::ShutdownReason;
+use crate::internal::{EndForward, ShutdownReason};
 use crate::log;
 use crate::protocol::{ErrorReason, Request, ResFrame, SessionTarget, WireError};
 use crate::store::StoreError;
@@ -21,12 +21,30 @@ pub(super) struct EndOp {
     /// Members whose lock another process holds.
     skipped: Vec<String>,
     error: Option<WireError>,
+    /// The target, when the end is its parent's `agent_cancel`.
+    cancelled: Option<String>,
+    /// Every member of the set: the target and its descendants.
+    members: BTreeSet<String>,
+}
+
+impl EndOp {
+    /// Whether `sid` is a member of this end's set.
+    pub(super) fn has(&self, sid: &str) -> bool {
+        self.members.contains(sid)
+    }
+
+    /// Whether this end is the `agent_cancel` of `sid`'s parent.
+    pub(super) fn cancels(&self, sid: &str) -> bool {
+        self.cancelled.as_deref() == Some(sid)
+    }
 }
 
 impl Hub {
     /// Ends a session and every session whose parent chain reaches it, all
-    /// at once, and answers once each has its `killed` record.
-    pub(super) fn end(&mut self, conn: ConnId, id: String, target: SessionTarget) {
+    /// at once, and answers once each has its `killed` record. With
+    /// `cancel`, the end is the parent's `agent_cancel`: the turn it ends
+    /// in the target wakes nobody.
+    pub(super) fn end(&mut self, conn: ConnId, id: String, target: SessionTarget, cancel: bool) {
         let sid = target.session;
         let Some(has_worker) = self.sessions.rows.get(&sid).map(|row| row.worker.is_some()) else {
             self.fail(conn, id, not_found(&sid));
@@ -56,6 +74,10 @@ impl Hub {
                 waiting: BTreeSet::new(),
                 skipped: Vec::new(),
                 error: None,
+                cancelled: cancel.then(|| sid.clone()),
+                members: std::iter::once(sid.clone())
+                    .chain(descendants.iter().cloned())
+                    .collect(),
             },
         );
         for member in std::iter::once(sid.clone()).chain(descendants) {
@@ -64,23 +86,29 @@ impl Hub {
         self.finish_end_if_done(op);
     }
 
+    /// Ends one member of an end's set. Its held wake-ups are dropped.
     fn end_member(&mut self, op: u64, sid: &str, target: bool) {
-        let (owner, worker) = match self.sessions.rows.get(sid) {
-            Some(row) => (row.ending, row.worker),
+        let (owner, worker) = match self.sessions.rows.get_mut(sid) {
+            Some(row) => {
+                row.wakes.clear();
+                (row.ending, row.worker)
+            }
             None => (None, None),
         };
         if owner.is_some() {
             self.wait_for(op, sid);
             return;
         }
+        let cancel = self.ends.get(&op).is_some_and(|end| end.cancels(sid));
         if let Some(wid) = worker {
             let stopping = self.workers.get(&wid).is_some_and(|w| w.stopping);
             if let Some(row) = self.sessions.rows.get_mut(sid) {
                 row.ending = Some(op);
             }
             self.wait_for(op, sid);
-            let target = SessionTarget {
+            let target = EndForward {
                 session: sid.to_owned(),
+                wake: !cancel,
             };
             if !stopping && !self.forward(wid, ForwardKind::End, None, "session.end", &target) {
                 self.member_error(sid, &gone());
@@ -119,6 +147,12 @@ impl Hub {
         if let Some(end) = self.ends.get_mut(&op) {
             end.waiting.insert(sid.to_owned());
         }
+    }
+
+    /// Whether `sid` is being ended: a member of the set of a
+    /// `session.end` not answered yet.
+    pub(super) fn being_ended(&self, sid: &str) -> bool {
+        self.ends.values().any(|end| end.has(sid))
     }
 
     /// Writes `killed` for a session without a worker, with the turn
