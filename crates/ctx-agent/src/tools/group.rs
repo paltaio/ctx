@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
-use nix::sys::signal::{Signal, killpg};
+use nix::sys::signal::{SigSet, Signal, killpg};
 use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
 use nix::unistd::Pid;
 
@@ -45,6 +45,55 @@ pub fn kill_group(id: u32) -> io::Result<()> {
     signal_group(group_pid(id)?, Signal::SIGKILL)
 }
 
+/// Spawns `command` with SIGTERM and SIGINT unblocked in the child.
+///
+/// A child starts with the signal mask of the thread that spawns it, and a
+/// worker has both signals blocked in every thread, from its supervisor.
+/// They are unblocked in the calling thread only for the spawn. One that
+/// is already pending would be delivered then and end the caller, so it is
+/// taken and dropped first; a caller that blocks it never acts on it. One
+/// that arrives during the spawn itself still ends the caller.
+fn spawn_unblocked(command: &mut Command) -> io::Result<Child> {
+    let mask = SigSet::thread_get_mask()?;
+    let stop: SigSet = [Signal::SIGTERM, Signal::SIGINT]
+        .into_iter()
+        .filter(|&signal| mask.contains(signal))
+        .collect();
+    if stop.iter().next().is_none() {
+        return command.spawn();
+    }
+    let pending = pending_signals()?;
+    for signal in &stop {
+        if pending & signal_bit(signal) != 0 {
+            SigSet::from(signal).wait()?;
+        }
+    }
+    stop.thread_unblock()?;
+    let spawned = command.spawn();
+    mask.thread_set_mask()?;
+    spawned
+}
+
+fn signal_bit(signal: Signal) -> u64 {
+    1 << (signal as u32 - 1)
+}
+
+/// The signals pending for the calling thread: its own and the process's.
+fn pending_signals() -> io::Result<u64> {
+    let status = std::fs::read_to_string("/proc/thread-self/status")?;
+    let mut pending = 0;
+    for line in status.lines() {
+        if let Some(hex) = line
+            .strip_prefix("SigPnd:")
+            .or_else(|| line.strip_prefix("ShdPnd:"))
+        {
+            pending |= u64::from_str_radix(hex.trim(), 16)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        }
+    }
+    Ok(pending)
+}
+
 /// How a group's leader ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeaderExit {
@@ -60,9 +109,10 @@ pub struct ProcessGroup {
 }
 
 impl ProcessGroup {
-    /// Starts `command` as the leader of a new process group.
+    /// Starts `command` as the leader of a new process group, with SIGTERM
+    /// and SIGINT unblocked.
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
-        let child = command.process_group(0).spawn()?;
+        let child = spawn_unblocked(command.process_group(0))?;
         let pgid = group_pid(child.id())?;
         Ok(Self { child, pgid })
     }
@@ -178,7 +228,7 @@ mod tests {
     use std::process::Stdio;
     use std::sync::PoisonError;
 
-    use nix::sys::signal::kill;
+    use nix::sys::signal::{SigmaskHow, kill, raise};
 
     use super::*;
 
@@ -247,6 +297,88 @@ mod tests {
         assert_eq!(status.signal(), Some(Signal::SIGTERM as i32));
         assert!(groups.release(id).is_none());
         wait_exited(background);
+    }
+
+    /// Blocks SIGTERM and SIGINT in the calling thread, as a worker has them
+    /// from its supervisor, until dropped.
+    struct Blocked(SigSet);
+
+    impl Blocked {
+        fn stop_signals() -> Self {
+            let mut set = SigSet::empty();
+            set.add(Signal::SIGTERM);
+            set.add(Signal::SIGINT);
+            Self(set.thread_swap_mask(SigmaskHow::SIG_BLOCK).expect("block"))
+        }
+    }
+
+    impl Drop for Blocked {
+        fn drop(&mut self) {
+            let _ = self.0.thread_set_mask();
+        }
+    }
+
+    /// The `SigBlk` mask of process `pid`.
+    fn blocked_mask(pid: i32) -> u64 {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("status");
+        let hex = status
+            .lines()
+            .find_map(|line| line.strip_prefix("SigBlk:"))
+            .expect("SigBlk line");
+        u64::from_str_radix(hex.trim(), 16).expect("hex mask")
+    }
+
+    #[test]
+    fn a_group_gets_sigterm_even_when_the_caller_blocks_it() {
+        let blocked = Blocked::stop_signals();
+        let mut groups = Groups::default();
+        let (id, line) = start(&mut groups, "sleep 30 & echo $! > \"$OUT\"; wait");
+        let background: i32 = line.parse().expect("background pid");
+        let mask = blocked_mask(background);
+        for signal in [Signal::SIGTERM, Signal::SIGINT] {
+            assert_eq!(
+                mask & signal_bit(signal),
+                0,
+                "{signal} is blocked in the tool process (SigBlk {mask:016x})"
+            );
+        }
+        assert!(
+            SigSet::thread_get_mask()
+                .expect("mask")
+                .contains(Signal::SIGTERM),
+            "the caller's mask was not restored"
+        );
+        let started = Instant::now();
+        let stopped = groups.terminate_all(Duration::from_secs(2));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "SIGTERM was not delivered"
+        );
+        let (stopped_id, status) = &stopped[0];
+        assert_eq!(*stopped_id, id);
+        let status = status.as_ref().expect("leader reaped");
+        assert_eq!(status.signal(), Some(Signal::SIGTERM as i32));
+        wait_exited(background);
+        drop(blocked);
+    }
+
+    #[test]
+    fn a_stop_signal_pending_in_the_caller_is_dropped_at_the_spawn() {
+        let blocked = Blocked::stop_signals();
+        raise(Signal::SIGTERM).expect("raise");
+        assert_ne!(
+            pending_signals().expect("pending") & signal_bit(Signal::SIGTERM),
+            0
+        );
+        let mut groups = Groups::default();
+        let (id, _) = start(&mut groups, "echo ready > \"$OUT\"");
+        assert_eq!(
+            pending_signals().expect("pending") & signal_bit(Signal::SIGTERM),
+            0
+        );
+        let status = groups.release(id).expect("running").expect("reaped");
+        assert_eq!(status.code(), Some(0));
+        drop(blocked);
     }
 
     #[test]

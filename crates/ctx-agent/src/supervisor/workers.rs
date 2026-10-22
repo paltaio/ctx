@@ -184,6 +184,12 @@ impl Worker {
 
 /// Starts `ctx-agent worker` for `sid`, with the threads that carry its
 /// stdin and stdout. `hide` names variables left out of its environment.
+///
+/// The worker inherits the supervisor's signal mask: SIGTERM and SIGINT
+/// stay blocked in it, so the SIGTERM a service manager's stop sends to
+/// every process does not end it, and the supervisor stops it with
+/// `internal.shutdown`. Its tool groups start with both unblocked
+/// (`ProcessGroup::spawn`).
 fn spawn(
     id: WorkerId,
     sid: &str,
