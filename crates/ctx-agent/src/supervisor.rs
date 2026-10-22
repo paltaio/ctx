@@ -203,6 +203,13 @@ fn ended(sid: &str) -> WireError {
     conflict(ErrorReason::Ended, format!("session {sid} has ended"))
 }
 
+/// Another process holds the session's lock.
+fn owned_elsewhere(sid: &str) -> WireError {
+    store_error(&StoreError::OwnedElsewhere {
+        session: sid.to_owned(),
+    })
+}
+
 fn store_error(e: &StoreError) -> WireError {
     match e {
         StoreError::OwnedElsewhere { .. } => conflict(ErrorReason::OwnedElsewhere, e.to_string()),

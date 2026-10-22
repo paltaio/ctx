@@ -26,7 +26,8 @@ use crate::internal::{
 use crate::log::{self, Level};
 use crate::protocol::{
     Event, Frame, PROTO_VERSION, Reason, ReqFrame, Request, ResFrame, SessionState,
-    SessionStateChanged, TurnFinished, TurnInterrupted, TurnStatus, Usage, decode_data, wire_name,
+    SessionStateChanged, TurnFinished, TurnInterrupted, TurnStatus, Usage, WireError, decode_data,
+    wire_name,
 };
 use crate::store::{ProviderRef, StoreError, Summary, SupervisorState};
 use crate::tools::group::kill_group;
@@ -124,8 +125,10 @@ pub(super) struct Worker {
     /// The request that started the worker, answered with this data once
     /// `internal.init` succeeds, or with the init error.
     pub(super) init_reply: Option<(ConnId, String, Value)>,
-    /// `internal.init` was refused: the worker never started.
-    pub(super) init_failed: bool,
+    /// The answer to `internal.init` when the worker refused it: the
+    /// worker never started, and the requests forwarded to it get this
+    /// error.
+    pub(super) init_error: Option<WireError>,
     /// Wake-ups sent and not answered yet, by request id, in send order.
     pub(super) wakes: Vec<(String, Wake)>,
 }
@@ -243,7 +246,7 @@ fn spawn(
         kill: None,
         eof_at: None,
         init_reply: None,
-        init_failed: false,
+        init_error: None,
         wakes: Vec::new(),
     })
 }
@@ -691,27 +694,27 @@ impl Hub {
         };
         match forward.kind {
             ForwardKind::Init => {
+                let refused = (!res.ok).then(|| {
+                    let error = res
+                        .error
+                        .unwrap_or_else(|| internal_error("the worker refused its start"));
+                    log::error(format_args!(
+                        "session {sid}: the worker could not take its session: {}",
+                        error.message
+                    ));
+                    error
+                });
                 let reply = self.workers.get_mut(&wid).and_then(|w| {
-                    w.init_failed = !res.ok;
+                    w.init_error.clone_from(&refused);
                     w.init_reply.take()
                 });
                 self.init_answered(sid, res.ok);
-                let answer = match (&res.error, res.ok) {
-                    (_, true) => reply.map(|(conn, id, data)| (conn, ResFrame::ok(id, Some(data)))),
-                    (Some(error), false) => {
-                        log::error(format_args!(
-                            "session {sid}: the worker could not take its session: {}",
-                            error.message
-                        ));
-                        reply.map(|(conn, id, _)| (conn, ResFrame::err(id, error.clone())))
-                    }
-                    (None, false) => reply.map(|(conn, id, _)| {
-                        let error = internal_error("the worker refused its start");
-                        (conn, ResFrame::err(id, error))
-                    }),
-                };
-                if let Some((conn, res)) = answer {
-                    self.conns.respond(conn, res);
+                if let Some((conn, id, data)) = reply {
+                    let answer = match &refused {
+                        None => ResFrame::ok(id, Some(data)),
+                        Some(error) => ResFrame::err(id, error.clone()),
+                    };
+                    self.conns.respond(conn, answer);
                 }
                 if res.ok {
                     self.flush_wakes(sid);
@@ -722,20 +725,16 @@ impl Hub {
                     .get_mut(sid)
                     .and_then(|row| row.held_compact.take());
                 if let Some(HeldCompact { conn, id, compact }) = held {
-                    if res.ok {
-                        self.forward_input(
+                    match refused {
+                        None => self.forward_input(
                             (conn, id),
                             wid,
                             "session.compact",
                             compact,
                             None,
                             Request::SessionCompact,
-                        );
-                    } else {
-                        let error = res
-                            .error
-                            .unwrap_or_else(|| internal_error("the worker refused its start"));
-                        self.fail(conn, id, error);
+                        ),
+                        Some(error) => self.fail(conn, id, error),
                     }
                 }
             }
@@ -1033,7 +1032,7 @@ impl Hub {
             _ => None,
         };
         let hung = worker.kill == Some(KillCause::Hung);
-        let crash = (!worker.init_failed
+        let crash = (worker.init_error.is_none()
             && !end_pending
             && (hung || (!status.success() && worker.kill.is_none())))
         .then(|| crash_detail(status, hung));
@@ -1082,7 +1081,7 @@ impl Hub {
             }
         }
         let requeue = crash.is_none()
-            && !worker.init_failed
+            && worker.init_error.is_none()
             && self.shutdown.is_none()
             && self.sessions.rows.get(&sid).is_some_and(|row| {
                 !row.summary().pending().is_empty() && row.summary().state() != SessionState::Killed
@@ -1131,9 +1130,15 @@ impl Hub {
 
     /// Answers the requests an exited worker left unanswered. An interrupt
     /// is done once the worker is gone, unless the record of the kill
-    /// failed with `record_error`.
+    /// failed with `record_error`. The others get the worker's refusal of
+    /// `internal.init` when it refused it.
     fn answer_unanswered(&mut self, worker: &mut Worker, record_error: Option<&StoreError>) {
-        let exited = || internal_error("the session's worker exited before answering");
+        let exited = || {
+            worker
+                .init_error
+                .clone()
+                .unwrap_or_else(|| internal_error("the session's worker exited before answering"))
+        };
         if let Some((conn, id, _)) = worker.init_reply.take() {
             self.fail(conn, id, exited());
         }

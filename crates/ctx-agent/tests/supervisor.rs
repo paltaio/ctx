@@ -176,6 +176,18 @@ impl Env {
     fn last_state(&self, sid: &str) -> Value {
         self.last_state_or_none(sid).expect("a state record")
     }
+
+    /// Takes the session's lock as another process would; dropping the
+    /// file releases it.
+    fn hold_lock(&self, sid: &str) -> fs::File {
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.state().join("sessions").join(sid).join("lock"))
+            .expect("lock file");
+        lock.try_lock().expect("the test takes the session lock");
+        lock
+    }
 }
 
 enum Link {
@@ -634,14 +646,14 @@ fn worker_pid(supervisor: u32, sid: &str, old: Option<u32>) -> u32 {
     poll(&format!("a worker of {sid}"), || {
         children(supervisor)
             .into_iter()
-            .find(|(pid, args)| {
-                Some(*pid) != old
-                    && !exited(*pid)
-                    && args.get(1).is_some_and(|a| a == "worker")
-                    && args.iter().any(|a| a == sid)
-            })
+            .find(|(pid, args)| Some(*pid) != old && !exited(*pid) && is_worker_of(args, sid))
             .map(|(pid, _)| pid)
     })
+}
+
+/// The arguments are those of a worker of `sid`.
+fn is_worker_of(args: &[String], sid: &str) -> bool {
+    args.get(1).is_some_and(|a| a == "worker") && args.iter().any(|a| a == sid)
 }
 
 /// Kills the worker of `sid` mid-turn three times, checking each restart,
@@ -988,20 +1000,76 @@ fn an_idle_worker_exits_after_worker_idle_s() {
     assert!(wait_exit(&mut child).success());
 }
 
+/// Waits for a worker of `sid` under `supervisor` without pausing between
+/// looks, and stops it with SIGSTOP as soon as it appears.
+fn stop_new_worker(supervisor: u32, sid: &str) -> u32 {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let found = children(supervisor)
+            .into_iter()
+            .find(|(_, args)| is_worker_of(args, sid));
+        if let Some((pid, _)) = found {
+            signal(pid, Signal::SIGSTOP);
+            return pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no worker of {sid} within {WAIT:?}"
+        );
+    }
+}
+
+#[test]
+fn an_end_waits_out_a_short_hold_on_its_target_lock() {
+    let env = Env::new("");
+    let (mut child, mut client) = stdio(&env, Hold::None);
+    let sid = client.create(&env, None);
+    let lock = env.hold_lock(&sid);
+    let release = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        drop(lock);
+    });
+    let ended = client.ok("session.end", &json!({"session": sid}));
+    release.join().expect("release");
+    assert_eq!(ended, json!({"skipped": []}));
+    assert_eq!(client.row(&sid)["state"], "killed");
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
 #[test]
 fn a_worker_that_cannot_take_its_session_never_started() {
     let env = Env::new("max_workers = 1");
-    let (mut child, mut client) = stdio(&env, Hold::Long);
+    let (mut child, mut client) = stdio_unready(&env, Hold::Long, Stdio::piped());
+    let logs = log_lines(&mut child);
+    client.hello(None);
     let first = client.create(&env, Some("one"));
     client.until("first turn", is_event(&first, "turn.started"));
     let second = client.create(&env, Some("two"));
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(env.state().join("sessions").join(&second).join("lock"))
-        .expect("lock file");
-    lock.try_lock().expect("the test takes the session lock");
-    client.ok("session.interrupt", &json!({"session": first}));
+    let lock = env.hold_lock(&second);
+    let mark = client.seen.len();
+    let interrupt = client.request("session.interrupt", &json!({"session": first}));
+    let worker = stop_new_worker(child.id(), &second);
+    let forwarded_send =
+        client.request("session.send", &json!({"session": second, "text": "more"}));
+    let forwarded_update =
+        client.request("session.update", &json!({"session": second, "title": "t"}));
+    let row = client.row(&second);
+    assert_eq!(row["owned_elsewhere"], false, "{row}");
+    assert!(
+        !logs
+            .try_iter()
+            .any(|line| line.contains("cannot open the session")),
+        "the worker answered its start before it was stopped"
+    );
+    signal(worker, Signal::SIGCONT);
+    let res = client.since(mark, "the interrupt answer", is_res(&interrupt));
+    assert_eq!(res["ok"], true, "{res}");
+    for id in [&forwarded_send, &forwarded_update] {
+        let res = client.since(mark, "the answer of a forwarded request", is_res(id));
+        assert_eq!(res["error"]["code"], "conflict", "{res}");
+        assert_eq!(res["error"]["reason"], "owned_elsewhere", "{res}");
+    }
     let row = poll("the failed start", || {
         let row = client.row(&second);
         (row["scheduled"] == false && row["owned_elsewhere"] == true).then_some(row)
@@ -1204,6 +1272,36 @@ fn an_end_whose_kill_record_fails_is_answered_with_the_error() {
     wait_gone(worker);
     fs::set_permissions(&transcript, fs::Permissions::from_mode(0o600)).expect("chmod");
     assert_eq!(env.last_state(&sid)["state"], "running");
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn an_end_whose_target_record_fails_leaves_the_target_waiting_to_run() {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let env = Env::new("max_workers = 1");
+    let (mut child, mut client) = stdio(&env, Hold::Long);
+    let first = client.create(&env, Some("one"));
+    client.until("first turn", is_event(&first, "turn.started"));
+    let second = client.create(&env, Some("two"));
+    assert_eq!(client.row(&second)["scheduled"], true);
+    let transcript = env
+        .state()
+        .join("sessions")
+        .join(&second)
+        .join("transcript.jsonl");
+    fs::set_permissions(&transcript, fs::Permissions::from_mode(0o400)).expect("chmod");
+    let error = client.error("session.end", &json!({"session": second}));
+    assert_eq!(error["code"], "internal", "{error}");
+    fs::set_permissions(&transcript, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let row = client.row(&second);
+    assert_eq!(row["state"], "created");
+    assert_eq!(row["scheduled"], true);
+    let mark = client.seen.len();
+    client.ok("session.interrupt", &json!({"session": first}));
+    client.since(mark, "second turn", is_event(&second, "turn.started"));
     client.close_stdin();
     assert!(wait_exit(&mut child).success());
 }
@@ -1961,6 +2059,30 @@ fn an_attach_under_stdio_closes_a_turn_left_open() {
     let last = env.last_state(&sid);
     assert_eq!(last["state"], "completed");
     assert_eq!(last["reason"], "interrupted");
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn an_attach_to_a_turn_left_open_under_a_held_lock_starts_no_worker() {
+    let env = Env::new("");
+    let sid = leave_open_turn(&env);
+    let lock = env.hold_lock(&sid);
+    let (mut child, mut client) = stdio(&env, Hold::None);
+    let error = client.error("session.attach", &json!({"session": sid}));
+    assert_eq!(error["code"], "conflict");
+    assert_eq!(error["reason"], "owned_elsewhere");
+    let row = client.row(&sid);
+    assert_eq!(row["state"], "running");
+    assert_eq!(row["scheduled"], false);
+    assert_eq!(row["owned_elsewhere"], true);
+    drop(lock);
+    let mark = client.seen.len();
+    let snapshot = client.ok("session.attach", &json!({"session": sid}));
+    assert_eq!(snapshot["state"], "running");
+    let finished = client.since(mark, "the closed turn", is_event(&sid, "turn.finished"));
+    assert_eq!(finished["data"]["status"], "interrupted");
+    assert_eq!(env.last_state(&sid)["reason"], "interrupted");
     client.close_stdin();
     assert!(wait_exit(&mut child).success());
 }

@@ -43,19 +43,12 @@ impl Hub {
     /// Ends a session and every session whose parent chain reaches it, all
     /// at once, and answers once each has its `killed` record. With
     /// `cancel`, the end is the parent's `agent_cancel`: the turn it ends
-    /// in the target wakes nobody.
+    /// in the target wakes nobody. When the target's `killed` record fails
+    /// because another process holds its lock, no descendant is ended.
     pub(super) fn end(&mut self, conn: ConnId, id: String, target: SessionTarget, cancel: bool) {
         let sid = target.session;
-        let Some(has_worker) = self.sessions.rows.get(&sid).map(|row| row.worker.is_some()) else {
+        if !self.sessions.rows.contains_key(&sid) {
             self.fail(conn, id, not_found(&sid));
-            return;
-        };
-        if !has_worker && self.lock.state().is_locked(&sid).unwrap_or(false) {
-            let error = conflict(
-                ErrorReason::OwnedElsewhere,
-                format!("session {sid} is locked by another process"),
-            );
-            self.fail(conn, id, error);
             return;
         }
         let descendants = match self.lock.descendants(&sid) {
@@ -80,24 +73,33 @@ impl Hub {
                     .collect(),
             },
         );
-        for member in std::iter::once(sid.clone()).chain(descendants) {
-            self.end_member(op, &member, member == sid);
+        if self.end_member(op, &sid, true) {
+            for member in descendants {
+                self.end_member(op, &member, false);
+            }
         }
         self.finish_end_if_done(op);
     }
 
-    /// Ends one member of an end's set. Its held wake-ups are dropped.
-    fn end_member(&mut self, op: u64, sid: &str, target: bool) {
-        let (owner, worker) = match self.sessions.rows.get_mut(sid) {
-            Some(row) => {
-                row.wakes.clear();
-                (row.ending, row.worker)
-            }
-            None => (None, None),
-        };
+    /// Ends one member of an end's set. Its held wake-ups are dropped; for
+    /// a member without a worker, its run-queue entry and held compact go
+    /// too, once its `killed` record is written, and a member whose record
+    /// fails is left as it was. Returns false only when another process
+    /// holds the lock of the target.
+    fn end_member(&mut self, op: u64, sid: &str, target: bool) -> bool {
+        let (owner, worker) = self
+            .sessions
+            .rows
+            .get(sid)
+            .map_or((None, None), |row| (row.ending, row.worker));
+        if (owner.is_some() || worker.is_some())
+            && let Some(row) = self.sessions.rows.get_mut(sid)
+        {
+            row.wakes.clear();
+        }
         if owner.is_some() {
             self.wait_for(op, sid);
-            return;
+            return true;
         }
         let cancel = self.ends.get(&op).is_some_and(|end| end.cancels(sid));
         if let Some(wid) = worker {
@@ -114,19 +116,22 @@ impl Hub {
                 self.member_error(sid, &gone());
                 self.member_done(sid);
             }
-            return;
-        }
-        self.queue
-            .retain(|w| !matches!(w, Waiting::Run(s) if s == sid));
-        let held = self.sessions.rows.get_mut(sid).and_then(|row| {
-            row.scheduled = false;
-            row.held_compact.take()
-        });
-        if let Some(held) = held {
-            self.fail(held.conn, held.id, ended(sid));
+            return true;
         }
         match self.end_without_worker(sid) {
-            Ok(()) => {}
+            Ok(()) => {
+                self.queue
+                    .retain(|w| !matches!(w, Waiting::Run(s) if s == sid));
+                let held = self.sessions.rows.get_mut(sid).and_then(|row| {
+                    row.wakes.clear();
+                    row.scheduled = false;
+                    row.held_compact.take()
+                });
+                if let Some(held) = held {
+                    self.fail(held.conn, held.id, ended(sid));
+                }
+                true
+            }
             Err(StoreError::OwnedElsewhere { .. }) if !target => {
                 log::warn(format_args!(
                     "session {sid}: not ended, its lock is held by another process"
@@ -134,11 +139,14 @@ impl Hub {
                 if let Some(end) = self.ends.get_mut(&op) {
                     end.skipped.push(sid.to_owned());
                 }
+                true
             }
             Err(e) => {
+                let held_elsewhere = matches!(e, StoreError::OwnedElsewhere { .. });
                 if let Some(end) = self.ends.get_mut(&op) {
                     end.error.get_or_insert_with(|| store_error(&e));
                 }
+                !held_elsewhere
             }
         }
     }

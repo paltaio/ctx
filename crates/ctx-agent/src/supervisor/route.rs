@@ -15,7 +15,7 @@ use super::rows::{HeldCompact, Parked, Row};
 use super::workers::{ForwardKind, Start};
 use super::{
     ConnId, WorkerId, at_capacity, cap, conflict, denied, ended, internal_error, invalid,
-    is_worker_conn, not_found, store_error, wire, worker_conn,
+    is_worker_conn, not_found, owned_elsewhere, store_error, wire, worker_conn,
 };
 use crate::config::Limits;
 use crate::history;
@@ -355,7 +355,8 @@ impl Hub {
     /// Answers with the session's snapshot. With `subscribe`, the
     /// connection gets the session's events from that snapshot on. A
     /// session without a worker whose turn is in progress is queued for a
-    /// start.
+    /// start. A session without a worker whose lock another process holds
+    /// fails `owned_elsewhere`: its events go to that process.
     fn attach(&mut self, conn: ConnId, id: String, target: SessionTarget, subscribe: bool) {
         let sid = target.session;
         match self.worker_of(&sid) {
@@ -381,6 +382,9 @@ impl Hub {
                     "session.attach",
                     &target,
                 );
+            }
+            WorkerOf::None if self.lock.state().is_locked(&sid).unwrap_or(false) => {
+                self.fail(conn, id, owned_elsewhere(&sid));
             }
             WorkerOf::None => match self.sessions.rows.get_mut(&sid) {
                 Some(row) => {

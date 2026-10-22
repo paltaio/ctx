@@ -440,10 +440,16 @@ fn discard(input: &mut BufReader<Input>, limit: Duration) {
     let _ = io::copy(input, &mut io::sink());
 }
 
+/// The longest single wait on the socket while a deadline or the silence
+/// timer runs. A long receive timeout can fire seconds late, so the reader
+/// wakes at least this often to check its timers.
+const READ_WAIT_MAX: Duration = Duration::from_secs(1);
+
 /// A socket whose reads fail with `TimedOut` once `deadline` or the
-/// silence timer runs out, whichever comes first. With neither set, reads
-/// wait without a limit. A read that starts after the silence timer ran
-/// out still returns bytes that have already arrived.
+/// silence timer runs out, whichever comes first, less than
+/// [`READ_WAIT_MAX`] after it. With neither set, reads wait without a
+/// limit. A read that starts after the silence timer ran out still returns
+/// bytes that have already arrived.
 pub(super) struct Timed {
     stream: TcpStream,
     deadline: Option<Instant>,
@@ -489,11 +495,7 @@ impl Read for Timed {
                 // waits the shortest time it can.
                 Some(Duration::from_micros(1))
             } else {
-                [self.deadline, self.silence.as_ref().map(|s| s.until)]
-                    .into_iter()
-                    .flatten()
-                    .min()
-                    .map(|until| until.saturating_duration_since(now))
+                read_wait(now, self.deadline, self.silence.as_ref().map(|s| s.until))
             };
             self.stream.set_read_timeout(left)?;
             match self.stream.read(buf) {
@@ -519,5 +521,40 @@ impl Read for Timed {
                 Err(e) => return Err(e),
             }
         }
+    }
+}
+
+/// How long one read waits on the socket at `now`.
+fn read_wait(
+    now: Instant,
+    deadline: Option<Instant>,
+    silent_at: Option<Instant>,
+) -> Option<Duration> {
+    [deadline, silent_at]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|until| until.saturating_duration_since(now).min(READ_WAIT_MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_waits_are_capped_at_read_wait_max() {
+        let now = Instant::now();
+        let at = |ms| Some(now + Duration::from_millis(ms));
+        assert_eq!(read_wait(now, at(90_000), None), Some(READ_WAIT_MAX));
+        assert_eq!(read_wait(now, None, at(90_000)), Some(READ_WAIT_MAX));
+        assert_eq!(
+            read_wait(now, at(300), at(90_000)),
+            Some(Duration::from_millis(300))
+        );
+        assert_eq!(
+            read_wait(now, at(10_000), at(300)),
+            Some(Duration::from_millis(300))
+        );
+        assert_eq!(read_wait(now, None, None), None);
     }
 }
