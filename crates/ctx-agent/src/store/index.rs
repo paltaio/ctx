@@ -3,6 +3,7 @@
 //! under `serve`, removal of session directories a crashed create left
 //! without a header or context item.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -44,11 +45,12 @@ pub struct Scan {
 }
 
 impl Scan {
-    /// The sum of the sizes of every entry and every directory left out
-    /// as unreadable.
-    pub fn store_bytes(&self) -> u64 {
-        let entries: u64 = self.entries.iter().map(|e| e.size).sum();
-        entries + self.unreadable.iter().map(|u| u.size).sum::<u64>()
+    /// The bytes of each session directory left out as unreadable.
+    pub fn unreadable_sizes(&self) -> HashMap<String, u64> {
+        self.unreadable
+            .iter()
+            .map(|u| (u.session.clone(), u.size))
+            .collect()
     }
 }
 

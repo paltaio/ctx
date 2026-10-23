@@ -1295,7 +1295,7 @@ impl Hub {
     }
 
     /// Folds a session's row on to the end of its transcript while its
-    /// worker lives; the worker's report stays what clients see.
+    /// worker lives.
     fn fold_under_report(&mut self, sid: &str) {
         let Some(fold) = self.read_row(sid) else {
             return;

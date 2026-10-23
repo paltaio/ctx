@@ -51,7 +51,7 @@ impl Hub {
             self.fail(conn, id, not_found(&sid));
             return;
         }
-        let descendants = match self.lock.descendants(&sid) {
+        let descendants = match self.lock.descendants(&sid, &self.unreadable) {
             Ok(descendants) => descendants,
             Err(e) => {
                 self.fail(conn, id, WireError::from(&e));
@@ -261,9 +261,12 @@ impl Hub {
                 lock,
                 sessions,
                 conns,
+                unreadable,
                 ..
             } = self;
-            lock.delete_session(&sid, |sids| announce_deleted(sessions, conns, sids))
+            lock.delete_session(&sid, unreadable, |sids| {
+                announce_deleted(sessions, conns, sids);
+            })
         };
         match deleted {
             Ok(sids) => {

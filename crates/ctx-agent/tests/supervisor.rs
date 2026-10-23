@@ -154,13 +154,15 @@ impl Env {
         command
     }
 
-    fn records(&self, sid: &str) -> Vec<Value> {
-        let path = self
-            .state()
+    fn transcript(&self, sid: &str) -> PathBuf {
+        self.state()
             .join("sessions")
             .join(sid)
-            .join("transcript.jsonl");
-        fs::read_to_string(path)
+            .join("transcript.jsonl")
+    }
+
+    fn records(&self, sid: &str) -> Vec<Value> {
+        fs::read_to_string(self.transcript(sid))
             .expect("transcript reads")
             .lines()
             .map(|line| serde_json::from_str(line).expect("JSON line"))
@@ -955,6 +957,120 @@ fn ending_a_parent_ends_its_children() {
     assert!(wait_exit(&mut child).success());
 }
 
+/// A root session with two children and an unrelated root session. The
+/// second child's context item is then replaced by a line that is not
+/// JSON and its lock file removed, so a start scan leaves it out of the
+/// index. Returns the root, the readable child, the unreadable one and the
+/// unrelated root.
+fn tree_with_an_unreadable_child(env: &Env) -> [String; 4] {
+    let (mut child, mut client) = stdio(env, Hold::None);
+    let root = client.create(env, None);
+    let [kid, unreadable] = [(); 2].map(|()| {
+        let created = client.ok(
+            "session.create",
+            &json!({"cwd": env.work(), "parent": root}),
+        );
+        created["session"].as_str().expect("id").to_owned()
+    });
+    let other = client.create(env, None);
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+    let path = env.transcript(&unreadable);
+    let text = fs::read_to_string(&path).expect("transcript");
+    let header = text.lines().next().expect("header");
+    fs::write(&path, format!("{header}\nnot json\n")).expect("transcript");
+    fs::remove_file(env.state().join("sessions").join(&unreadable).join("lock"))
+        .expect("lock file");
+    [root, kid, unreadable, other]
+}
+
+/// The names and contents of the entries of a session directory, sorted;
+/// a directory's contents are empty.
+fn session_files(env: &Env, sid: &str) -> Vec<(String, Vec<u8>)> {
+    let dir = env.state().join("sessions").join(sid);
+    let mut files: Vec<_> = fs::read_dir(dir)
+        .expect("session dir")
+        .map(|entry| {
+            let entry = entry.expect("entry");
+            let name = entry.file_name().into_string().expect("utf-8");
+            let is_file = entry.file_type().expect("file type").is_file();
+            let bytes = if is_file {
+                fs::read(entry.path()).expect("file")
+            } else {
+                Vec::new()
+            };
+            (name, bytes)
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+fn listed(client: &mut Client) -> BTreeSet<String> {
+    client
+        .list()
+        .iter()
+        .map(|row| row["session"].as_str().expect("id").to_owned())
+        .collect()
+}
+
+#[test]
+fn eviction_skips_a_tree_with_an_unreadable_member() {
+    let env = Env::new("max_store_bytes = 1");
+    let [root, kid, unreadable, other] = tree_with_an_unreadable_child(&env);
+    let before = session_files(&env, &unreadable);
+
+    let (mut child, mut client) = stdio(&env, Hold::None);
+    assert_eq!(listed(&mut client), BTreeSet::from([root, kid]));
+    assert!(!env.state().join("sessions").join(&other).exists());
+    assert_eq!(session_files(&env, &unreadable), before);
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn delete_leaves_an_unreadable_member_untouched() {
+    let env = Env::new("");
+    let [root, kid, unreadable, other] = tree_with_an_unreadable_child(&env);
+    let before = session_files(&env, &unreadable);
+
+    let (mut child, mut client) = stdio(&env, Hold::None);
+    for sid in [&root, &kid] {
+        client.ok("session.attach", &json!({"session": sid}));
+    }
+    let (res, frames) = client.call("session.delete", &json!({"session": root}));
+    assert_eq!(res["ok"], true, "{res}");
+    let deleted: BTreeSet<&str> = frames
+        .iter()
+        .filter(|f| f["type"] == "session.deleted")
+        .map(|f| f["sid"].as_str().expect("sid"))
+        .collect();
+    assert_eq!(deleted, BTreeSet::from([root.as_str(), kid.as_str()]));
+    assert_eq!(listed(&mut client), BTreeSet::from([other]));
+    for sid in [&root, &kid] {
+        assert!(!env.state().join("sessions").join(sid).exists());
+    }
+    assert_eq!(session_files(&env, &unreadable), before);
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn ending_a_root_leaves_an_unreadable_member_untouched() {
+    let env = Env::new("");
+    let [root, kid, unreadable, _] = tree_with_an_unreadable_child(&env);
+    let before = session_files(&env, &unreadable);
+
+    let (mut child, mut client) = stdio(&env, Hold::None);
+    let ended = client.ok("session.end", &json!({"session": root}));
+    assert_eq!(ended, json!({"skipped": []}));
+    assert_eq!(env.last_state(&root)["state"], "killed");
+    assert_eq!(env.last_state(&kid)["state"], "killed");
+    assert_eq!(session_files(&env, &unreadable), before);
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
 #[test]
 fn serve_over_websocket_and_one_supervisor_per_state_directory() {
     let env = Env::new("");
@@ -1029,10 +1145,12 @@ const KEY_VAR: &str = "CTX_AGENT_TEST_PROFILE_KEY";
 /// A profile whose key comes from [`KEY_VAR`]. A turn bound to it under a
 /// supervisor started without the variable fails `provider_unavailable`
 /// before its first step.
-const UNSET_PROFILE: &str = "[providers.unset]\ndialect = \"anthropic\"\n\
-                             base_url = \"http://127.0.0.1:9\"\n\
-                             default_model = \"unset-model\"\n\
-                             api_key_env = \"CTX_AGENT_TEST_PROFILE_KEY\"\n";
+fn unset_profile() -> String {
+    format!(
+        "[providers.unset]\ndialect = \"anthropic\"\nbase_url = \"http://127.0.0.1:9\"\n\
+         default_model = \"unset-model\"\napi_key_env = \"{KEY_VAR}\"\n"
+    )
+}
 
 /// A session bound to the `unset` profile, created under a `stdio` process
 /// that has [`KEY_VAR`]; then a `stdio` process without it, whose log
@@ -1074,12 +1192,7 @@ fn row_read(lines: &Receiver<String>, sid: &str) -> (u64, u64) {
 }
 
 fn transcript_len(env: &Env, sid: &str) -> u64 {
-    let path = env
-        .state()
-        .join("sessions")
-        .join(sid)
-        .join("transcript.jsonl");
-    fs::metadata(path).expect("transcript").len()
+    fs::metadata(env.transcript(sid)).expect("transcript").len()
 }
 
 /// The `session.list` row of `sid` without `updated`, which differs between
@@ -1102,7 +1215,7 @@ fn start_scan_row(env: &Env, sid: &str) -> Value {
 
 #[test]
 fn each_turn_end_folds_the_row_and_the_exit_reread_reads_only_what_follows() {
-    let env = Env::with_tables("", "worker_idle_s = 2", UNSET_PROFILE);
+    let env = Env::with_tables("", "worker_idle_s = 2", &unset_profile());
     let (mut child, mut client, lines, sid) = stdio_unset(&env);
     let mut end = None;
     for (turn, size) in [(1u64, 100usize), (2, 50_000), (3, 300_000)] {
@@ -1176,7 +1289,7 @@ fn each_turn_end_folds_the_row_and_the_exit_reread_reads_only_what_follows() {
 
 #[test]
 fn the_crash_reread_reads_on_from_the_last_turn_end() {
-    let env = Env::with_tables("", "", UNSET_PROFILE);
+    let env = Env::with_tables("", "", &unset_profile());
     let (mut child, mut client, lines, sid) = stdio_unset(&env);
     let mark = client.seen.len();
     client.ok("session.send", &json!({"session": sid, "text": "go"}));
@@ -1434,11 +1547,7 @@ fn an_interrupt_whose_kill_record_fails_is_answered_with_the_error() {
     stepping(worker);
     client.ok("session.attach", &json!({"session": sid}));
     signal(worker, Signal::SIGSTOP);
-    let transcript = env
-        .state()
-        .join("sessions")
-        .join(&sid)
-        .join("transcript.jsonl");
+    let transcript = env.transcript(&sid);
     fs::set_permissions(&transcript, fs::Permissions::from_mode(0o400)).expect("chmod");
     let error = client.error("session.interrupt", &json!({"session": sid}));
     assert_eq!(error["code"], "internal", "{error}");
@@ -1462,11 +1571,7 @@ fn an_end_whose_kill_record_fails_is_answered_with_the_error() {
     stepping(worker);
     client.ok("session.attach", &json!({"session": sid}));
     signal(worker, Signal::SIGSTOP);
-    let transcript = env
-        .state()
-        .join("sessions")
-        .join(&sid)
-        .join("transcript.jsonl");
+    let transcript = env.transcript(&sid);
     fs::set_permissions(&transcript, fs::Permissions::from_mode(0o400)).expect("chmod");
     let error = client.error("session.end", &json!({"session": sid}));
     assert_eq!(error["code"], "internal", "{error}");
@@ -1488,11 +1593,7 @@ fn an_end_whose_target_record_fails_leaves_the_target_waiting_to_run() {
     client.until("first turn", is_event(&first, "turn.started"));
     let second = client.create(&env, Some("two"));
     assert_eq!(client.row(&second)["scheduled"], true);
-    let transcript = env
-        .state()
-        .join("sessions")
-        .join(&second)
-        .join("transcript.jsonl");
+    let transcript = env.transcript(&second);
     fs::set_permissions(&transcript, fs::Permissions::from_mode(0o400)).expect("chmod");
     let error = client.error("session.end", &json!({"session": second}));
     assert_eq!(error["code"], "internal", "{error}");
@@ -2408,11 +2509,7 @@ fn a_crash_loop_record_that_cannot_be_written_is_owed_until_the_next_write() {
     let sid = client.create(&env, Some("go"));
     client.until("turn start", is_event(&sid, "turn.started"));
     let worker = crash_three_times(&mut client, child.id(), &sid);
-    let transcript = env
-        .state()
-        .join("sessions")
-        .join(&sid)
-        .join("transcript.jsonl");
+    let transcript = env.transcript(&sid);
     fs::set_permissions(&transcript, fs::Permissions::from_mode(0o400)).expect("chmod");
     signal(worker, Signal::SIGKILL);
     let (finished, _) = client.until("the failed turn", is_event(&sid, "turn.finished"));

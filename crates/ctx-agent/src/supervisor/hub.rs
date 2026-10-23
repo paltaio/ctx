@@ -112,9 +112,9 @@ pub(super) struct Hub {
     pub(super) tx: Sender<Msg>,
     rx: Receiver<Msg>,
     pub(super) sessions: Sessions,
-    /// Bytes of the session directories the start scan left out of the
-    /// index because their first lines cannot be read.
-    unindexed_bytes: u64,
+    /// The session directories the start scan left out of the index
+    /// because their first lines cannot be read, with their bytes.
+    pub(super) unreadable: HashMap<String, u64>,
     pub(super) conns: Conns,
     pub(super) readers: Readers,
     pub(super) workers: BTreeMap<WorkerId, Worker>,
@@ -194,7 +194,7 @@ impl Hub {
         for unreadable in &scan.unreadable {
             log::warn(unreadable);
         }
-        let unindexed_bytes = scan.unreadable.iter().map(|u| u.size).sum();
+        let unreadable = scan.unreadable_sizes();
         let readers = reader_count(&boot.limits, stdio);
         let limits = Limits {
             max_store_bytes: Some(cap.max_store_bytes),
@@ -221,7 +221,7 @@ impl Hub {
             tx,
             rx,
             sessions: Sessions::new(scan.entries),
-            unindexed_bytes,
+            unreadable,
             conns: Conns::default(),
             readers,
             workers: BTreeMap::new(),
@@ -601,12 +601,12 @@ impl Hub {
             lock,
             sessions,
             conns,
-            unindexed_bytes,
+            unreadable,
             ..
         } = self;
         let evicted = lock.evict(
             &entries,
-            *unindexed_bytes,
+            unreadable,
             cap,
             |sid| activity.get(sid).copied().unwrap_or_default(),
             |sids| announce_deleted(sessions, conns, sids),

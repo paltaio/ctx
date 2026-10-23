@@ -1181,10 +1181,6 @@ fn scan_leaves_a_session_whose_first_lines_cannot_be_read_untouched() {
             assert_eq!(fs::read_to_string(&path).expect("kept"), *text, "{mode:?}");
             assert!(!dir(&sup, sid).join(LOCK).exists(), "{mode:?}");
         }
-        assert_eq!(
-            scan.store_bytes(),
-            scan.entries[0].size + scan.unreadable.iter().map(|u| u.size).sum::<u64>()
-        );
         let mut removed = scan.removed.clone();
         removed.sort();
         if mode == SupervisorMode::Serve {
@@ -1253,7 +1249,7 @@ fn evict_all(sup: &SupervisorLock, workers: &[&str]) -> (Eviction, Vec<Vec<Strin
     let eviction = sup
         .evict(
             &entries,
-            0,
+            &HashMap::new(),
             0,
             |sid| Activity {
                 worker: workers.contains(&sid),
@@ -1300,7 +1296,7 @@ fn eviction_skips_a_session_whose_lock_is_held() {
     assert!(dir(&sup, &held).exists());
     assert!(!dir(&sup, &free).exists());
     assert_matches!(
-        sup.delete_session(&held, |_| {}),
+        sup.delete_session(&held, &HashMap::new(), |_| {}),
         Err(StoreError::OwnedElsewhere { session }) if session == held
     );
     assert_matches!(
@@ -1311,7 +1307,8 @@ fn eviction_skips_a_session_whose_lock_is_held() {
     drop(worker);
     assert!(!sup.state().is_locked(&held).expect("probe"));
     assert_eq!(
-        sup.delete_session(&held, |_| {}).expect("deleted"),
+        sup.delete_session(&held, &HashMap::new(), |_| {})
+            .expect("deleted"),
         std::slice::from_ref(&held)
     );
     assert!(!dir(&sup, &held).exists());
@@ -1331,7 +1328,7 @@ fn delete_removes_descendants_created_after_the_index() {
     let grandchild = create_with(&sup, new);
     let mut announced = Vec::new();
     let removed = sup
-        .delete_session(&parent, |sids| announced = sids.to_vec())
+        .delete_session(&parent, &HashMap::new(), |sids| announced = sids.to_vec())
         .expect("deleted");
     assert_eq!(removed, [grandchild, child, parent]);
     assert_eq!(announced, removed);
@@ -1341,7 +1338,7 @@ fn delete_removes_descendants_created_after_the_index() {
         .collect();
     assert_eq!(left, [other]);
     assert_matches!(
-        sup.delete_session(&removed[2], |_| {}),
+        sup.delete_session(&removed[2], &HashMap::new(), |_| {}),
         Err(StoreError::NotFound { .. })
     );
 }
@@ -1376,7 +1373,13 @@ fn eviction_skips_a_tree_queued_into_after_the_index() {
         .queue_input(client("more"))
         .expect("queued");
     let eviction = sup
-        .evict(&entries, 0, 0, |_| Activity::default(), |_| {})
+        .evict(
+            &entries,
+            &HashMap::new(),
+            0,
+            |_| Activity::default(),
+            |_| {},
+        )
         .expect("eviction");
     assert!(eviction.trees.is_empty());
     assert!(dir(&sup, &root).exists() && dir(&sup, &child).exists());
@@ -1397,7 +1400,13 @@ fn eviction_removes_a_child_missing_from_the_index() {
     assert!(sup.state().session_size(&child).expect("size") > 0);
     let remaining = sup.state().session_size(&other).expect("size");
     let eviction = sup
-        .evict(&entries, 0, remaining, |_| Activity::default(), |_| {})
+        .evict(
+            &entries,
+            &HashMap::new(),
+            remaining,
+            |_| Activity::default(),
+            |_| {},
+        )
         .expect("eviction");
     assert_eq!(eviction.trees, [vec![child.clone(), root.clone()]]);
     assert!(!dir(&sup, &child).exists());
@@ -1452,7 +1461,13 @@ fn eviction_removes_archives_first_and_stops_at_the_cap() {
     let entries = sup.scan().expect("scan").entries;
     let cap = entries[0].size - first;
     let eviction = sup
-        .evict(&entries, 0, cap, |_| Activity::default(), |_| {})
+        .evict(
+            &entries,
+            &HashMap::new(),
+            cap,
+            |_| Activity::default(),
+            |_| {},
+        )
         .expect("eviction");
     assert_eq!(eviction.archives.len(), 1);
     assert_eq!(eviction.archives[0].segment, 1);
@@ -1531,7 +1546,13 @@ fn evicting_an_archive_removes_the_files_only_it_referenced() {
     let entries = sup.scan().expect("scan").entries;
     let cap = entries[0].size - 1;
     let eviction = sup
-        .evict(&entries, 0, cap, |_| Activity::default(), |_| {})
+        .evict(
+            &entries,
+            &HashMap::new(),
+            cap,
+            |_| Activity::default(),
+            |_| {},
+        )
         .expect("eviction");
     assert_eq!(eviction.archives.len(), 1);
     assert_eq!(eviction.archives[0].bytes, archive + 1000 + 2000);
@@ -1766,11 +1787,20 @@ fn descendants_and_single_session_reads_come_from_disk() {
     };
     let other = create(&sup, None);
     assert_eq!(
-        sup.descendants(&root).expect("descendants"),
+        sup.descendants(&root, &HashMap::new())
+            .expect("descendants"),
         [grandchild.clone(), child.clone()]
     );
-    assert_eq!(sup.descendants(&child).expect("descendants"), [grandchild]);
-    assert!(sup.descendants(&other).expect("descendants").is_empty());
+    assert_eq!(
+        sup.descendants(&child, &HashMap::new())
+            .expect("descendants"),
+        [grandchild]
+    );
+    assert!(
+        sup.descendants(&other, &HashMap::new())
+            .expect("descendants")
+            .is_empty()
+    );
 
     let fold = sup
         .read_summary(&root, None)

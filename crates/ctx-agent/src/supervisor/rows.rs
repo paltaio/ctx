@@ -173,8 +173,7 @@ impl Row {
     /// Takes a summary read or written under the session lock in place of
     /// the worker's last report.
     pub(super) fn replace_summary(&mut self, summary: Summary) {
-        self.entry.summary = summary;
-        self.entry.summary.touch();
+        self.fold_under_report(summary);
         self.live = None;
         if self.summary().state() == SessionState::Killed {
             self.resume = false;

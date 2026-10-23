@@ -270,8 +270,12 @@ fn settled(
 
 impl SupervisorLock {
     /// Every session whose `parent` chain reaches `sid`, as the headers on
-    /// disk say now, the deepest first.
-    pub fn descendants(&self, sid: &str) -> Result<Vec<String>, StoreError> {
+    /// disk say now, other than those in `unreadable`, the deepest first.
+    pub fn descendants(
+        &self,
+        sid: &str,
+        unreadable: &HashMap<String, u64>,
+    ) -> Result<Vec<String>, StoreError> {
         let headers = headers(self.state())?;
         let parents: HashMap<&str, Option<&str>> = headers
             .iter()
@@ -288,19 +292,21 @@ impl SupervisorLock {
             }
             false
         };
-        Ok(deepest_first(
-            headers.iter().filter(|(s, _)| s != sid && reaches(s)),
-        ))
+        Ok(deepest_first(headers.iter().filter(|(s, _)| {
+            s != sid && !unreadable.contains_key(s) && reaches(s)
+        })))
     }
 
     /// Removes a session and every session whose `parent` chain reaches
     /// it, as their headers on disk say, under every one of their locks
-    /// taken without waiting. `before_remove` runs once all locks are
-    /// held. Returns the removed sessions, descendants first. A held lock
-    /// fails with [`StoreError::OwnedElsewhere`] and removes nothing.
+    /// taken without waiting. Sessions in `unreadable` are left untouched.
+    /// `before_remove` runs once all locks are held. Returns the removed
+    /// sessions, descendants first. A held lock fails with
+    /// [`StoreError::OwnedElsewhere`] and removes nothing.
     pub fn delete_session(
         &self,
         sid: &str,
+        unreadable: &HashMap<String, u64>,
         before_remove: impl FnOnce(&[String]),
     ) -> Result<Vec<String>, StoreError> {
         let not_found = || StoreError::NotFound {
@@ -309,7 +315,7 @@ impl SupervisorLock {
         if !segment::exists(&self.state().session(sid)?)? {
             return Err(not_found());
         }
-        let mut sids = self.descendants(sid)?;
+        let mut sids = self.descendants(sid, unreadable)?;
         sids.push(sid.to_owned());
         let locked = lock_all(self.state(), sids)?
             .map_err(|session| StoreError::OwnedElsewhere { session })?;
@@ -327,24 +333,25 @@ impl SupervisorLock {
     /// spill files no remaining segment references. Then whole root trees,
     /// the roots of `entries` whose latest `updated` is oldest first. A
     /// tree's members are the sessions whose header on disk names its root.
-    /// A tree is skipped when a member has a worker or waits in the run
-    /// queue, when a member's lock is held, or when, under the locks, a
-    /// member's active segment has a pending input or is `running` or
-    /// `waiting_input`. A held session lock skips that session's archives.
-    /// `before_remove` runs for each tree once its locks are held.
-    /// `unindexed` counts the bytes of session directories outside
-    /// `entries`, which are never removed.
+    /// A tree is skipped when a member is in `unreadable`, has a worker or
+    /// waits in the run queue, when a member's lock is held, or when, under
+    /// the locks, a member's active segment has a pending input or is
+    /// `running` or `waiting_input`. A held session lock skips that
+    /// session's archives. `before_remove` runs for each tree once its
+    /// locks are held. `unreadable` holds the bytes of each session
+    /// directory outside `entries` whose first lines cannot be read; they
+    /// count in the store size.
     pub fn evict(
         &self,
         entries: &[IndexEntry],
-        unindexed: u64,
+        unreadable: &HashMap<String, u64>,
         cap: u64,
         activity: impl Fn(&str) -> Activity,
         mut before_remove: impl FnMut(&[String]),
     ) -> Result<Eviction, StoreError> {
         let mut sizes: HashMap<&str, u64> = entries.iter().map(|e| (e.session(), e.size)).collect();
         let mut eviction = Eviction {
-            store_bytes: sizes.values().sum::<u64>() + unindexed,
+            store_bytes: sizes.values().sum::<u64>() + unreadable.values().sum::<u64>(),
             cap,
             ..Eviction::default()
         };
@@ -355,6 +362,7 @@ impl SupervisorLock {
         if eviction.over_cap() {
             self.evict_trees(
                 entries,
+                unreadable,
                 &activity,
                 &mut sizes,
                 &mut eviction,
@@ -440,6 +448,7 @@ impl SupervisorLock {
     fn evict_trees(
         &self,
         entries: &[IndexEntry],
+        unreadable: &HashMap<String, u64>,
         activity: &impl Fn(&str) -> Activity,
         sizes: &mut HashMap<&str, u64>,
         eviction: &mut Eviction,
@@ -466,7 +475,7 @@ impl SupervisorLock {
             let members = deepest_first(headers.iter().filter(|(_, h)| h.root == root));
             if members.iter().any(|sid| {
                 let a = activity(sid);
-                a.worker || a.scheduled
+                unreadable.contains_key(sid) || a.worker || a.scheduled
             }) {
                 continue;
             }
