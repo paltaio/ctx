@@ -700,8 +700,8 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{Origin, Usage};
-    use crate::provider::oracle::owned;
+    use crate::protocol::{Dialect, Origin, Usage};
+    use crate::provider::test_support;
     use crate::provider::{CLEARED_RESULT, Message};
     use crate::store::{Clear, CompactionRecord, Record, UserRecord};
     use crate::worker::conversation::tests::{assistant, conversation, result};
@@ -875,6 +875,7 @@ mod tests {
             assert_eq!(all.len(), groups + 1);
             let span = &all[..groups];
             let keep = groups % 3;
+            let dialect = [Dialect::Anthropic, Dialect::Responses, Dialect::Chat][groups / 3 % 3];
             let instructions = groups.is_multiple_of(2).then_some("Keep the file names.");
             let cost = SpanCost::new(&conversation, span, keep);
             let from_scratch = |dropped, limit| {
@@ -914,7 +915,11 @@ mod tests {
                         &cost.cleared,
                         &prompt,
                     );
-                    assert_eq!(owned(messages), expected, "{what}");
+                    assert_eq!(
+                        String::from_utf8(test_support::body(dialect, messages)),
+                        String::from_utf8(test_support::body(dialect, Messages::new(&expected))),
+                        "{what}, {dialect:?}"
+                    );
                 }
             }
         }

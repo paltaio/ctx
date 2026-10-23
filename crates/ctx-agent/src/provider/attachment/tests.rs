@@ -291,21 +291,24 @@ fn rendered(dialect: Dialect, dir: &Path, messages: &[Message]) -> Value {
     assert!(caps.image_input, "{dialect:?}");
     let fields = crate::provider::request_fields(dialect, model, &caps, None, true)
         .expect("the binding runs");
-    sent_json(&request(&crate::provider::RequestInput {
-        provider: &provider,
-        name: test_support::NAME,
-        cred: None,
-        model,
-        session: "s1",
-        system: "",
-        messages: crate::provider::Messages::new(messages),
-        tools: &[],
-        tool_choice: crate::provider::ToolChoice::Auto,
-        caps: &caps,
-        fields: &fields.fields,
-        cache_ttl: crate::config::CacheTtl::FiveMinutes,
-        dir,
-    }))
+    sent_json(&test_support::checked(
+        request,
+        &crate::provider::RequestInput {
+            provider: &provider,
+            name: test_support::NAME,
+            cred: None,
+            model,
+            session: "s1",
+            system: "",
+            messages: crate::provider::Messages::new(messages),
+            tools: &[],
+            tool_choice: crate::provider::ToolChoice::Auto,
+            caps: &caps,
+            fields: &fields.fields,
+            cache_ttl: crate::config::CacheTtl::FiveMinutes,
+            dir,
+        },
+    ))
 }
 
 /// The native image blocks and the text values of `body`.

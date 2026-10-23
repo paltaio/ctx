@@ -772,21 +772,24 @@ fn a_keyless_binding_sends_only_the_fields_its_capabilities_enable() {
     });
     let caps = caps(&provider, "qwen");
     let fields = request_fields(Dialect::Chat, "qwen", &caps, None, true).expect("fields");
-    let sent = request(&RequestInput {
-        provider: &provider,
-        name: NAME,
-        cred: None,
-        model: "qwen",
-        session: "s1",
-        system: "",
-        messages: Messages::new(&[user("hi")]),
-        tools: &[],
-        tool_choice: crate::provider::ToolChoice::Auto,
-        caps: &caps,
-        fields: &fields.fields,
-        cache_ttl: CacheTtl::FiveMinutes,
-        dir: Path::new("/nonexistent"),
-    });
+    let sent = test_support::checked(
+        request,
+        &RequestInput {
+            provider: &provider,
+            name: NAME,
+            cred: None,
+            model: "qwen",
+            session: "s1",
+            system: "",
+            messages: Messages::new(&[user("hi")]),
+            tools: &[],
+            tool_choice: crate::provider::ToolChoice::Auto,
+            caps: &caps,
+            fields: &fields.fields,
+            cache_ttl: CacheTtl::FiveMinutes,
+            dir: Path::new("/nonexistent"),
+        },
+    );
     assert_eq!(
         sent.headers,
         [("content-type".to_owned(), "application/json".to_owned())]
@@ -849,6 +852,37 @@ fn chat_cache_control_marks_the_system_text_and_the_last_part() {
         json!([{"role": "user", "content": [{"type": "text", "text": "a"},
                {"type": "text", "text": "b", "cache_control": {"type": "ephemeral"}}]}])
     );
+}
+
+#[test]
+fn chat_cache_control_leaves_a_native_message_ending_in_a_part_that_is_not_an_object() {
+    let base = "https://openrouter.ai/api/v1";
+    let model = "openai/gpt-4.1-nano";
+    let mut provider = provider(base);
+    provider.capabilities = Some(Capabilities {
+        cache: Some(CacheMode::ChatCacheControl),
+        ..Capabilities::default()
+    });
+    for last in [json!("b"), json!(7), json!([1]), json!(true)] {
+        let native = json!({"role": "assistant", "content": [{"type": "text", "text": "a"}, last]});
+        let messages = [
+            user("hi"),
+            assistant(
+                Dialect::Chat,
+                base,
+                model,
+                native.clone(),
+                vec![NeutralPart::Text { text: "a".into() }],
+            ),
+        ];
+        let sent = build(&provider, model, "", &messages, None);
+        assert_eq!(
+            sent_json(&sent)["messages"][1]["content"],
+            native["content"]
+        );
+        let body = String::from_utf8(sent.body).expect("UTF-8");
+        assert!(!body.contains("cache_control"), "{body}");
+    }
 }
 
 /// A stored Chat item with every reasoning field and a call.

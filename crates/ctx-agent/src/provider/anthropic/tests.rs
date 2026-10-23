@@ -29,21 +29,24 @@ fn step_request(base_url: &str, messages: &[Message]) -> HttpRequest {
     let caps = caps(&provider, "claude-sonnet-5-5");
     let fields = request_fields(Dialect::Anthropic, "claude-sonnet-5-5", &caps, None, true)
         .expect("the binding runs");
-    request(&RequestInput {
-        provider: &provider,
-        name: NAME,
-        cred: None,
-        model: "claude-sonnet-5-5",
-        session: "s1",
-        system: "be brief",
-        messages: Messages::new(messages),
-        tools: &[],
-        tool_choice: crate::provider::ToolChoice::Auto,
-        caps: &caps,
-        fields: &fields.fields,
-        cache_ttl: CacheTtl::FiveMinutes,
-        dir: Path::new("/nonexistent"),
-    })
+    test_support::checked(
+        request,
+        &RequestInput {
+            provider: &provider,
+            name: NAME,
+            cred: None,
+            model: "claude-sonnet-5-5",
+            session: "s1",
+            system: "be brief",
+            messages: Messages::new(messages),
+            tools: &[],
+            tool_choice: crate::provider::ToolChoice::Auto,
+            caps: &caps,
+            fields: &fields.fields,
+            cache_ttl: CacheTtl::FiveMinutes,
+            dir: Path::new("/nonexistent"),
+        },
+    )
 }
 
 /// Sends one step to a fake with `reply` scripted and reads its response
@@ -594,21 +597,24 @@ fn the_request_carries_auth_cache_breakpoints_and_the_conversation() {
     let native = json!([thinking, {"type": "text", "text": "ok"},
         {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {"path": "a"}}]);
     let messages = conversation(model, &native);
-    let sent = request(&RequestInput {
-        provider: &provider,
-        name: NAME,
-        cred: None,
-        model,
-        session: "s1",
-        system: "be brief",
-        messages: Messages::new(&messages),
-        tools: &tools(),
-        tool_choice: crate::provider::ToolChoice::Auto,
-        caps: &caps,
-        fields: &fields.fields,
-        cache_ttl: CacheTtl::OneHour,
-        dir: Path::new("/nonexistent"),
-    });
+    let sent = test_support::checked(
+        request,
+        &RequestInput {
+            provider: &provider,
+            name: NAME,
+            cred: None,
+            model,
+            session: "s1",
+            system: "be brief",
+            messages: Messages::new(&messages),
+            tools: &tools(),
+            tool_choice: crate::provider::ToolChoice::Auto,
+            caps: &caps,
+            fields: &fields.fields,
+            cache_ttl: CacheTtl::OneHour,
+            dir: Path::new("/nonexistent"),
+        },
+    );
     assert_eq!(sent.url, "https://api.anthropic.com/v1/messages");
     let headers: Vec<(&str, &str)> = sent
         .headers
@@ -745,21 +751,24 @@ fn auth_follows_the_profile_and_no_cache_mode_sends_no_breakpoints() {
     let caps = caps(&provider, model);
     assert_eq!(caps.cache, CacheMode::None);
     let build = |provider: &InlineProvider| {
-        request(&RequestInput {
-            provider,
-            name: NAME,
-            cred: None,
-            model,
-            session: "s1",
-            system: "",
-            messages: Messages::new(&[user("hi")]),
-            tools: &tools(),
-            tool_choice: crate::provider::ToolChoice::Auto,
-            caps: &caps,
-            fields: &Map::new(),
-            cache_ttl: CacheTtl::OneHour,
-            dir: Path::new("/nonexistent"),
-        })
+        test_support::checked(
+            request,
+            &RequestInput {
+                provider,
+                name: NAME,
+                cred: None,
+                model,
+                session: "s1",
+                system: "",
+                messages: Messages::new(&[user("hi")]),
+                tools: &tools(),
+                tool_choice: crate::provider::ToolChoice::Auto,
+                caps: &caps,
+                fields: &Map::new(),
+                cache_ttl: CacheTtl::OneHour,
+                dir: Path::new("/nonexistent"),
+            },
+        )
     };
     let names = |sent: &HttpRequest| -> Vec<String> {
         sent.headers.iter().map(|(n, _)| n.clone()).collect()
@@ -794,21 +803,24 @@ fn without_system_text_the_prefix_breakpoint_goes_on_the_last_tool() {
     let model = "claude-sonnet-5-5";
     let caps = caps(&provider, model);
     let build = |system: &str, tools: &[ToolDef]| {
-        let sent = request(&RequestInput {
-            provider: &provider,
-            name: NAME,
-            cred: None,
-            model,
-            session: "s1",
-            system,
-            messages: Messages::new(&[user("hi")]),
-            tools,
-            tool_choice: crate::provider::ToolChoice::Auto,
-            caps: &caps,
-            fields: &Map::new(),
-            cache_ttl: CacheTtl::FiveMinutes,
-            dir: Path::new("/nonexistent"),
-        });
+        let sent = test_support::checked(
+            request,
+            &RequestInput {
+                provider: &provider,
+                name: NAME,
+                cred: None,
+                model,
+                session: "s1",
+                system,
+                messages: Messages::new(&[user("hi")]),
+                tools,
+                tool_choice: crate::provider::ToolChoice::Auto,
+                caps: &caps,
+                fields: &Map::new(),
+                cache_ttl: CacheTtl::FiveMinutes,
+                dir: Path::new("/nonexistent"),
+            },
+        );
         sent_json(&sent)
     };
     let body = build("", &tools());

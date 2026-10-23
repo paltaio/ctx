@@ -71,8 +71,6 @@ pub fn request(input: &RequestInput<'_>) -> HttpRequest {
         key: "messages",
         value: conversation,
     });
-    #[cfg(test)]
-    super::oracle::check(input, &body);
 
     let mut headers = vec![
         ("content-type".to_owned(), "application/json".to_owned()),

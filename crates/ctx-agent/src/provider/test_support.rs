@@ -1,12 +1,15 @@
 //! What the codec tests share: a binding, its capability set and tools,
-//! the messages of a conversation, and one step sent to the fake provider
-//! and read the way the worker's main thread reads it.
+//! the messages of a conversation, the canonical form every request body
+//! is checked for, and one step sent to the fake provider and read the way
+//! the worker's main thread reads it.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::{Value, json};
 
 use super::fake::{FakeProvider, Frame, Reply};
@@ -172,6 +175,112 @@ pub(crate) fn sent_json(sent: &HttpRequest) -> Value {
     serde_json::from_slice(&sent.body).expect("a JSON body")
 }
 
+/// The top-level keys of a Chat body, in the order they go out.
+const CHAT_KEYS: [&str; 10] = [
+    "model",
+    "messages",
+    "tools",
+    "tool_choice",
+    "stream",
+    "stream_options",
+    "max_tokens",
+    "max_completion_tokens",
+    "reasoning_effort",
+    "prompt_cache_key",
+];
+
+/// The top-level keys of a Responses body, in the order they go out.
+const RESPONSES_KEYS: [&str; 11] = [
+    "model",
+    "instructions",
+    "input",
+    "tools",
+    "tool_choice",
+    "store",
+    "stream",
+    "include",
+    "reasoning",
+    "max_output_tokens",
+    "prompt_cache_key",
+];
+
+/// A JSON object's entries in the order they are written.
+struct Entries(Vec<(String, Value)>);
+
+impl<'de> Deserialize<'de> for Entries {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Read;
+
+        impl<'de> Visitor<'de> for Read {
+            type Value = Entries;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Entries, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    entries.push(entry);
+                }
+                Ok(Entries(entries))
+            }
+        }
+
+        deserializer.deserialize_map(Read)
+    }
+}
+
+/// Asserts that `body`, sent on `dialect`, is compact JSON whose objects
+/// below the top level have their keys sorted, its top-level keys sorted
+/// for Anthropic and in the dialect's order for Chat and Responses. Each
+/// top-level value, written again from a `serde_json::Value`, has to equal
+/// its bytes in the body.
+pub(crate) fn assert_canonical(dialect: Dialect, body: &[u8]) {
+    let Entries(entries) = serde_json::from_slice(body).expect("a JSON object");
+    let mut written = b"{".to_vec();
+    for (at, (key, value)) in entries.iter().enumerate() {
+        if at > 0 {
+            written.push(b',');
+        }
+        serde_json::to_writer(&mut written, key).expect("a key serializes");
+        written.push(b':');
+        serde_json::to_writer(&mut written, value).expect("a value serializes");
+    }
+    written.push(b'}');
+    assert_eq!(
+        String::from_utf8_lossy(body),
+        String::from_utf8_lossy(&written),
+        "the body is not in canonical form"
+    );
+    let keys: Vec<&str> = entries.iter().map(|(key, _)| key.as_str()).collect();
+    let order: &[&str] = match dialect {
+        Dialect::Anthropic => {
+            assert!(
+                keys.array_windows().all(|[a, b]| a < b),
+                "Anthropic top-level keys out of order: {keys:?}"
+            );
+            return;
+        }
+        Dialect::Chat => &CHAT_KEYS,
+        Dialect::Responses => &RESPONSES_KEYS,
+    };
+    let places: Option<Vec<usize>> = keys
+        .iter()
+        .map(|key| order.iter().position(|known| known == key))
+        .collect();
+    let ordered = places.is_some_and(|places| places.array_windows().all(|[a, b]| a < b));
+    assert!(ordered, "{dialect:?} top-level keys out of order: {keys:?}");
+}
+
+/// The request `request` makes for `input`, its body checked by
+/// [`assert_canonical`].
+pub(crate) fn checked(request: Request, input: &RequestInput<'_>) -> HttpRequest {
+    let sent = request(input);
+    assert_canonical(input.provider.dialect, &sent.body);
+    sent
+}
+
 /// The request `request` makes for one step on `provider` that sends
 /// `messages` with `system` and the two tools at `effort`.
 pub(crate) fn build(
@@ -182,24 +291,58 @@ pub(crate) fn build(
     messages: &[Message],
     effort: Option<Effort>,
 ) -> HttpRequest {
+    send(
+        request,
+        provider,
+        model,
+        system,
+        Messages::new(messages),
+        effort,
+    )
+}
+
+/// The body a step on a `dialect` binding writes for `messages`, with
+/// system text and the two tools.
+pub(crate) fn body(dialect: Dialect, messages: Messages<'_>) -> Vec<u8> {
+    let (request, model): (Request, &str) = match dialect {
+        Dialect::Anthropic => (super::anthropic::request, "claude-sonnet-5-5"),
+        Dialect::Responses => (super::responses::request, "gpt-6-luna"),
+        Dialect::Chat => (super::chat::request, "gpt-6-luna"),
+    };
+    let provider = provider(dialect, "https://example.com/v1");
+    send(request, &provider, model, "be brief", messages, None).body
+}
+
+/// [`build`] with `messages` as they are sent.
+fn send(
+    request: Request,
+    provider: &InlineProvider,
+    model: &str,
+    system: &str,
+    messages: Messages<'_>,
+    effort: Option<Effort>,
+) -> HttpRequest {
     let caps = caps(provider, model);
     let fields =
         request_fields(provider.dialect, model, &caps, effort, true).expect("the binding runs");
-    request(&RequestInput {
-        provider,
-        name: NAME,
-        cred: None,
-        model,
-        session: "s1",
-        system,
-        messages: Messages::new(messages),
-        tools: &tools(),
-        tool_choice: crate::provider::ToolChoice::Auto,
-        caps: &caps,
-        fields: &fields.fields,
-        cache_ttl: CacheTtl::FiveMinutes,
-        dir: Path::new("/nonexistent"),
-    })
+    checked(
+        request,
+        &RequestInput {
+            provider,
+            name: NAME,
+            cred: None,
+            model,
+            session: "s1",
+            system,
+            messages,
+            tools: &tools(),
+            tool_choice: crate::provider::ToolChoice::Auto,
+            caps: &caps,
+            fields: &fields.fields,
+            cache_ttl: CacheTtl::FiveMinutes,
+            dir: Path::new("/nonexistent"),
+        },
+    )
 }
 
 /// Sends a `hi` step on `dialect`, made by `request`, to a fake with

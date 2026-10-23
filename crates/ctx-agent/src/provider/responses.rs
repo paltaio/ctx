@@ -43,8 +43,6 @@ pub fn request(input: &RequestInput<'_>) -> HttpRequest {
         },
         tools: (!input.tools.is_empty()).then(|| tools(input.tools)),
     });
-    #[cfg(test)]
-    super::oracle::check(input, &body);
     bearer_request(input.provider, "/responses", body)
 }
 

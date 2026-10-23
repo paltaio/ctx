@@ -942,21 +942,24 @@ fn a_keyless_binding_without_tools_or_effort_sends_only_what_its_rules_send() {
     provider.api_key = None;
     let caps = caps(&provider, "qwen");
     let fields = request_fields(Dialect::Responses, "qwen", &caps, None, true).expect("fields");
-    let sent = request(&RequestInput {
-        provider: &provider,
-        name: NAME,
-        cred: None,
-        model: "qwen",
-        session: "s1",
-        system: "",
-        messages: Messages::new(&[user("hi")]),
-        tools: &[],
-        tool_choice: crate::provider::ToolChoice::Auto,
-        caps: &caps,
-        fields: &fields.fields,
-        cache_ttl: CacheTtl::FiveMinutes,
-        dir: Path::new("/nonexistent"),
-    });
+    let sent = test_support::checked(
+        request,
+        &RequestInput {
+            provider: &provider,
+            name: NAME,
+            cred: None,
+            model: "qwen",
+            session: "s1",
+            system: "",
+            messages: Messages::new(&[user("hi")]),
+            tools: &[],
+            tool_choice: crate::provider::ToolChoice::Auto,
+            caps: &caps,
+            fields: &fields.fields,
+            cache_ttl: CacheTtl::FiveMinutes,
+            dir: Path::new("/nonexistent"),
+        },
+    );
     assert_eq!(
         sent.headers,
         [("content-type".to_owned(), "application/json".to_owned())]

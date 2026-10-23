@@ -19,13 +19,13 @@ mod sse;
 mod tokens;
 
 #[cfg(test)]
+mod canonical_tests;
+#[cfg(test)]
 pub(crate) mod fake;
 #[cfg(test)]
 mod fake_tests;
 #[cfg(test)]
-pub(crate) mod oracle;
-#[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 
 pub use capability::{BindingError, CapabilitySet, CapabilitySource, WINDOW_MARGIN, check_binding};
 pub use effort::{RequestFields, request_fields, sent_max_tokens};
