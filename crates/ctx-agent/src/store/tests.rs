@@ -1138,6 +1138,65 @@ fn scan_removes_an_incomplete_session_directory() {
 }
 
 #[test]
+fn scan_leaves_a_session_whose_first_lines_cannot_be_read_untouched() {
+    for mode in [SupervisorMode::Serve, SupervisorMode::Stdio] {
+        let (_tmp, sup) = supervisor(mode);
+        let kept = create(&sup, None);
+        let text = fs::read_to_string(transcript(&sup, &kept)).expect("transcript");
+        let mut lines = text.lines();
+        let header = lines.next().expect("header");
+        let context = lines.next().expect("context item");
+        let bad_header = "s019a00000000dddddddd";
+        let bad_context = "s019a00000000eeeeeeee";
+        let header_only = "s019a00000000aaaaaaaa";
+        let empty = "s019a00000000bbbbbbbb";
+        let written = [
+            (bad_header, format!("not json\n{context}\n")),
+            (bad_context, format!("{header}\nnot json\n")),
+            (header_only, format!("{header}\n")),
+        ];
+        for (sid, text) in &written {
+            fs::create_dir(sup.state().sessions().join(sid)).expect("dir");
+            fs::write(dir(&sup, sid).join(TRANSCRIPT), text).expect("transcript");
+        }
+        fs::create_dir_all(dir(&sup, empty).join("files")).expect("files dir");
+
+        let scan = sup.scan().expect("scan");
+        let indexed: Vec<_> = scan.entries.iter().map(IndexEntry::session).collect();
+        assert_eq!(indexed, [kept.as_str()], "{mode:?}");
+        let mut unreadable: Vec<_> = scan.unreadable.iter().map(|u| u.session.as_str()).collect();
+        unreadable.sort_unstable();
+        assert_eq!(unreadable, [bad_header, bad_context], "{mode:?}");
+        for left in &scan.unreadable {
+            let path = transcript(&sup, &left.session);
+            assert_eq!(left.file, path);
+            assert_eq!(left.size, fs::metadata(&path).expect("transcript").len());
+            let warning = left.to_string();
+            assert!(
+                warning.contains(&left.session) && warning.contains(&path.display().to_string())
+            );
+        }
+        for (sid, text) in &written[..2] {
+            let path = dir(&sup, sid).join(TRANSCRIPT);
+            assert_eq!(fs::read_to_string(&path).expect("kept"), *text, "{mode:?}");
+            assert!(!dir(&sup, sid).join(LOCK).exists(), "{mode:?}");
+        }
+        assert_eq!(
+            scan.store_bytes(),
+            scan.entries[0].size + scan.unreadable.iter().map(|u| u.size).sum::<u64>()
+        );
+        let mut removed = scan.removed.clone();
+        removed.sort();
+        if mode == SupervisorMode::Serve {
+            assert_eq!(removed, [header_only, empty]);
+        } else {
+            assert!(removed.is_empty());
+            assert!(dir(&sup, header_only).exists() && dir(&sup, empty).exists());
+        }
+    }
+}
+
+#[test]
 fn stdio_scan_leaves_an_incomplete_session_directory_untouched() {
     let (_tmp, sup) = supervisor(SupervisorMode::Stdio);
     let kept = create(&sup, None);
@@ -1194,6 +1253,7 @@ fn evict_all(sup: &SupervisorLock, workers: &[&str]) -> (Eviction, Vec<Vec<Strin
     let eviction = sup
         .evict(
             &entries,
+            0,
             0,
             |sid| Activity {
                 worker: workers.contains(&sid),
@@ -1316,7 +1376,7 @@ fn eviction_skips_a_tree_queued_into_after_the_index() {
         .queue_input(client("more"))
         .expect("queued");
     let eviction = sup
-        .evict(&entries, 0, |_| Activity::default(), |_| {})
+        .evict(&entries, 0, 0, |_| Activity::default(), |_| {})
         .expect("eviction");
     assert!(eviction.trees.is_empty());
     assert!(dir(&sup, &root).exists() && dir(&sup, &child).exists());
@@ -1337,7 +1397,7 @@ fn eviction_removes_a_child_missing_from_the_index() {
     assert!(sup.state().session_size(&child).expect("size") > 0);
     let remaining = sup.state().session_size(&other).expect("size");
     let eviction = sup
-        .evict(&entries, remaining, |_| Activity::default(), |_| {})
+        .evict(&entries, 0, remaining, |_| Activity::default(), |_| {})
         .expect("eviction");
     assert_eq!(eviction.trees, [vec![child.clone(), root.clone()]]);
     assert!(!dir(&sup, &child).exists());
@@ -1392,7 +1452,7 @@ fn eviction_removes_archives_first_and_stops_at_the_cap() {
     let entries = sup.scan().expect("scan").entries;
     let cap = entries[0].size - first;
     let eviction = sup
-        .evict(&entries, cap, |_| Activity::default(), |_| {})
+        .evict(&entries, 0, cap, |_| Activity::default(), |_| {})
         .expect("eviction");
     assert_eq!(eviction.archives.len(), 1);
     assert_eq!(eviction.archives[0].segment, 1);
@@ -1471,7 +1531,7 @@ fn evicting_an_archive_removes_the_files_only_it_referenced() {
     let entries = sup.scan().expect("scan").entries;
     let cap = entries[0].size - 1;
     let eviction = sup
-        .evict(&entries, cap, |_| Activity::default(), |_| {})
+        .evict(&entries, 0, cap, |_| Activity::default(), |_| {})
         .expect("eviction");
     assert_eq!(eviction.archives.len(), 1);
     assert_eq!(eviction.archives[0].bytes, archive + 1000 + 2000);
@@ -1712,12 +1772,12 @@ fn descendants_and_single_session_reads_come_from_disk() {
     assert_eq!(sup.descendants(&child).expect("descendants"), [grandchild]);
     assert!(sup.descendants(&other).expect("descendants").is_empty());
 
-    let (summary, skipped) = sup
+    let fold = sup
         .read_summary(&root, None)
         .expect("readable")
         .expect("complete");
-    assert_eq!(summary.session(), root);
-    assert!(skipped.is_empty());
+    assert_eq!(fold.summary.session(), root);
+    assert!(fold.skipped.is_empty());
     let mut session = sup.open_session(&root, None).expect("supervisor opens");
     session
         .queue_input(ClientInput {
@@ -1726,10 +1786,11 @@ fn descendants_and_single_session_reads_come_from_disk() {
         })
         .expect("queued");
     drop(session);
-    let (summary, _) = sup
+    let summary = sup
         .read_summary(&root, None)
         .expect("readable")
-        .expect("complete");
+        .expect("complete")
+        .summary;
     assert_eq!(
         summary.pending()[0].provider,
         Some(ProviderRef::Profile("other".into()))
@@ -2060,42 +2121,62 @@ const BLOCK: u64 = 4096;
 /// The offset of a line in a segment and its length without the newline.
 type Extent = (u64, u64);
 
-/// The first two lines of a segment and each of its item lines by id.
-fn line_index(bytes: &[u8]) -> (Vec<Extent>, HashMap<u64, Extent>) {
-    let mut first_lines = Vec::new();
-    let mut items = HashMap::new();
+/// Every complete line of a segment, with its item id when it is an item
+/// line.
+fn segment_lines(bytes: &[u8]) -> Vec<(Extent, Option<u64>)> {
+    let mut lines = Vec::new();
     let mut offset = 0;
     for line in bytes.split_inclusive(|&b| b == b'\n') {
+        if line.last() != Some(&b'\n') {
+            break;
+        }
         let len = line.len() as u64 - 1;
-        if let Prefix::Item(_, id) = Prefix::read(line) {
-            items.insert(id, (offset, len));
-        }
-        if first_lines.len() < 2 {
-            first_lines.push((offset, len));
-        }
+        let id = match Prefix::read(line) {
+            Prefix::Item(_, id) => Some(id),
+            _ => None,
+        };
+        lines.push(((offset, len), id));
         offset += len + 1;
     }
-    (first_lines, items)
+    lines
 }
 
-/// The bytes of a segment of `size` bytes in the blocks that hold
-/// `first_lines` and the item lines of `ids` and `refused`, each block
-/// counted once.
-fn held_bytes(
-    first_lines: &[Extent],
-    items: &HashMap<u64, Extent>,
-    ids: &[u64],
-    refused: Option<u64>,
-    size: u64,
-) -> u64 {
-    let blocks = |&(offset, len): &Extent| offset / BLOCK..=(offset + len) / BLOCK;
-    let mut held: BTreeSet<u64> = first_lines.iter().flat_map(blocks).collect();
-    for id in ids.iter().copied().chain(refused) {
-        held.extend(blocks(&items[&id]));
+/// The most bytes a page read of a session whose only segment is `bytes`
+/// may read for a page of `ids` that refused `refused`: the blocks of lines
+/// 1 and 2 and of every line from the page's first item through the
+/// refused item, or through the readable end when none is refused, each
+/// block once; the blocks of every line longer than 16 KiB between the
+/// body's start and the last item line; twice the bytes from the start of
+/// the last item line to the end of the file; plus 160 KiB.
+fn page_bound(bytes: &[u8], ids: &[u64], refused: Option<u64>) -> u64 {
+    let size = bytes.len() as u64;
+    let lines = segment_lines(bytes);
+    let blocks =
+        |&((offset, len), _): &(Extent, Option<u64>)| offset / BLOCK..=(offset + len) / BLOCK;
+    let block_bytes = |block: u64| (size - block * BLOCK).min(BLOCK);
+    let line_of = |id: u64| {
+        lines
+            .iter()
+            .position(|&(_, item)| item == Some(id))
+            .expect("an item line")
+    };
+    let mut held: BTreeSet<u64> = lines.iter().take(2).flat_map(blocks).collect();
+    if let Some(&first) = ids.first() {
+        let through = refused.map_or(lines.len() - 1, line_of);
+        held.extend(lines[line_of(first)..=through].iter().flat_map(blocks));
     }
-    held.into_iter()
-        .map(|b| (size - b * BLOCK).min(BLOCK))
-        .sum()
+    let last = lines
+        .iter()
+        .rposition(|&(_, item)| item.is_some())
+        .expect("an item line");
+    let searched: u64 = lines[2..last]
+        .iter()
+        .filter(|((_, len), _)| *len > 16 << 10)
+        .flat_map(blocks)
+        .map(block_bytes)
+        .sum();
+    let tail = 2 * (size - lines[last].0.0);
+    held.into_iter().map(block_bytes).sum::<u64>() + searched + tail + (160 << 10)
 }
 
 #[test]
@@ -2125,7 +2206,6 @@ fn a_page_reads_whole_blocks_and_little_besides_its_own_lines() {
 
     let bytes = fs::read(&path).expect("segment");
     let size = bytes.len() as u64;
-    let (first_lines, items) = line_index(&bytes);
     let last = next - 1;
     for after in [0, last / 2, last - 40, last] {
         segment::reads::start();
@@ -2144,11 +2224,11 @@ fn a_page_reads_whole_blocks_and_little_besides_its_own_lines() {
         assert_eq!(ids, scanned, "after {after}");
         assert!(info.unordered.is_none());
         let refused = info.more.then(|| ids.last().copied().unwrap_or(after) + 1);
-        let held = held_bytes(&first_lines, &items, &ids, refused, size);
+        let bound = page_bound(&bytes, &ids, refused);
         let read: u64 = reads.iter().map(|&(_, len)| len as u64).sum();
         assert!(
-            read <= held + (160 << 10),
-            "after {after}: {read} bytes read in {} reads, {held} in the blocks of its lines",
+            read <= bound,
+            "after {after}: {read} bytes read in {} reads, bound {bound}",
             reads.len()
         );
         for &(at, len) in &reads {
@@ -2163,19 +2243,12 @@ fn a_page_reads_whole_blocks_and_little_besides_its_own_lines() {
     }
 }
 
-/// Reads the page of each `after` from the single segment of `sid`, checks
-/// it against the full scan, and bounds the bytes it read.
-fn assert_long_line_pages(sup: &SupervisorLock, sid: &str, long: u64, afters: &[u64]) {
+/// Reads the page of each `after` from the single segment of `sid` at the
+/// largest page size, checks it against the full scan, and bounds the
+/// bytes it read with [`page_bound`]. Returns the ids of each page.
+fn assert_bounded_pages(sup: &SupervisorLock, sid: &str, afters: &[u64]) -> Vec<Vec<u64>> {
     let bytes = fs::read(transcript(sup, sid)).expect("segment");
-    let size = bytes.len() as u64;
-    let (first_lines, items) = line_index(&bytes);
-    let last = *items.keys().max().expect("an item line");
-    assert!(items[&long].1 >= 4 << 20);
-    let line_blocks = |id: u64| held_bytes(&[], &items, &[id], None, size);
-    // The blocks of `long` once more, unless it is the last item line.
-    let searched = if long == last { 0 } else { line_blocks(long) };
-    // The open reads the last item line back to its start, then parses it.
-    let extra = searched + 2 * line_blocks(last);
+    let mut pages = Vec::new();
     for &after in afters {
         segment::reads::start();
         let ((ids, _), info) = read_history(
@@ -2196,7 +2269,6 @@ fn assert_long_line_pages(sup: &SupervisorLock, sid: &str, long: u64, afters: &[
         )
         .expect("full scan");
         assert_eq!(ids, scanned, "after {after}");
-        assert_eq!(ids.contains(&long), after < long, "after {after}");
         assert_eq!(
             (info.more, info.first_item, info.last_item),
             (expected.more, expected.first_item, expected.last_item),
@@ -2204,13 +2276,29 @@ fn assert_long_line_pages(sup: &SupervisorLock, sid: &str, long: u64, afters: &[
         );
         assert!(info.unordered.is_none());
         let refused = info.more.then(|| ids.last().copied().unwrap_or(after) + 1);
-        let bound = held_bytes(&first_lines, &items, &ids, refused, size) + extra + (160 << 10);
+        let bound = page_bound(&bytes, &ids, refused);
         let read: u64 = reads.iter().map(|&(_, len)| len as u64).sum();
         assert!(
             read <= bound,
             "after {after}: {read} bytes read in {} reads, bound {bound}",
             reads.len()
         );
+        pages.push(ids);
+    }
+    pages
+}
+
+/// [`assert_bounded_pages`] on a session whose item `long` is at least 4
+/// MiB; each page holds `long` exactly when it starts before it.
+fn assert_long_line_pages(sup: &SupervisorLock, sid: &str, long: u64, afters: &[u64]) {
+    let bytes = fs::read(transcript(sup, sid)).expect("segment");
+    let (extent, _) = segment_lines(&bytes)
+        .into_iter()
+        .find(|&(_, id)| id == Some(long))
+        .expect("the long item line");
+    assert!(extent.1 >= 4 << 20);
+    for (after, ids) in afters.iter().zip(assert_bounded_pages(sup, sid, afters)) {
+        assert_eq!(ids.contains(&long), *after < long, "after {after}");
     }
 }
 
@@ -2240,6 +2328,38 @@ fn a_page_holding_a_long_item_line_matches_the_full_scan() {
         .expect("turn end");
     drop(worker);
     assert_long_line_pages(&sup, &sid, long, &[0, long - 1]);
+}
+
+#[test]
+fn a_page_reads_past_a_long_queued_record_within_its_bound() {
+    let (_tmp, sup) = serve();
+    let long_input = || queued_text(Origin::Client, &"x".repeat(1 << 20));
+
+    let sid = create(&sup, None);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    let last = write_turns(&mut worker, 1..4).last().expect("items").id();
+    worker.queue_input(long_input()).expect("queued");
+    drop(worker);
+    let bytes = fs::read(transcript(&sup, &sid)).expect("segment");
+    let ((_, len), id) = *segment_lines(&bytes).last().expect("lines");
+    assert!(
+        id.is_none() && len >= 1 << 20,
+        "the segment ends with the record"
+    );
+    let pages = assert_bounded_pages(&sup, &sid, &[0, last - 1, last]);
+    assert_eq!(pages[1], [last]);
+    assert!(pages[2].is_empty());
+
+    let sid = create(&sup, None);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    let before = write_turns(&mut worker, 1..4).last().expect("items").id();
+    worker.queue_input(long_input()).expect("queued");
+    let last = write_turns(&mut worker, 4..7).last().expect("items").id();
+    drop(worker);
+    let pages = assert_bounded_pages(&sup, &sid, &[0, before - 1, before, last - 1]);
+    assert!(pages[1].starts_with(&[before, before + 1]));
+    assert_eq!(pages[2].first(), Some(&(before + 1)));
+    assert_eq!(pages[3], [last]);
 }
 
 // An unoptimized build needs a larger stack, so this test exists only in release builds.
@@ -2334,19 +2454,19 @@ fn start_row(sup: &SupervisorLock, sid: &str) -> Summary {
     sup.read_summary(sid, None)
         .expect("readable")
         .expect("complete")
-        .0
+        .summary
 }
 
 /// `row` read on from its fold position: it must equal the start scan's
 /// row of the same files. Returns the lines the read skipped.
 fn read_on(sup: &SupervisorLock, sid: &str, row: &mut Summary) -> Vec<SkippedLine> {
-    let (next, skipped) = sup
+    let fold = sup
         .read_summary(sid, Some(row))
         .expect("readable")
         .expect("complete");
-    assert_eq!(next, start_row(sup, sid));
-    *row = next;
-    skipped
+    assert_eq!(fold.summary, start_row(sup, sid));
+    *row = fold.summary;
+    fold.skipped
 }
 
 /// Turn 1 of a session whose `queued` record 1 holds its input: a tool
@@ -2415,7 +2535,7 @@ fn a_row_read_on_from_its_fold_position_equals_the_start_scan() {
         sup.read_summary(&sid, Some(&row))
             .expect("readable")
             .expect("complete")
-            .1,
+            .skipped,
         [],
         "a read on from the end skips nothing"
     );

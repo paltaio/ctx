@@ -616,7 +616,8 @@ impl Segment {
     /// `after` starts from. No item line before it has an id above `after`;
     /// the first one that does starts within [`NARROW`] bytes of it, or is
     /// the first item line after that point. The search ends at the first
-    /// item line it places with id `after + 1`.
+    /// item line it places with id `after + 1`, and returns the start of the
+    /// last item line at once when that line's id is at most `after + 1`.
     ///
     /// A probe reads no block from `hi` on, and then either moves `lo` to
     /// the line it found or moves `hi` to where it began, so each byte

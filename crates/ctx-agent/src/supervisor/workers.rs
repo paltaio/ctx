@@ -29,7 +29,7 @@ use crate::protocol::{
     SessionStateChanged, TurnFinished, TurnInterrupted, TurnStatus, Usage, WireError, decode_data,
     wire_name,
 };
-use crate::store::{ProviderRef, StoreError, Summary, SupervisorState};
+use crate::store::{Fold, ProviderRef, StoreError, Summary, SupervisorState};
 use crate::tools::group::kill_group;
 
 /// Workers are started from this path, which the kernel resolves to the
@@ -620,7 +620,9 @@ impl Hub {
 
     /// A worker's full report. It releases the worker's slot once it is not
     /// running and covers every grant sent to it, and starts the idle timer
-    /// when it makes the worker idle.
+    /// when it makes the worker idle. At a turn end the row is folded on to
+    /// the end of the transcript, so the reread after the worker exits reads
+    /// only what the worker wrote after its last turn end.
     fn worker_state(&mut self, wid: WorkerId, sid: &str, state: State) {
         let mut freed = false;
         let mut turn_ended = false;
@@ -640,6 +642,7 @@ impl Hub {
             row.entry.summary.touch();
         }
         if turn_ended {
+            self.fold_under_report(sid);
             self.measure(sid);
             self.evict();
         }
@@ -1282,25 +1285,48 @@ impl Hub {
 
     /// Reads a session's row from its transcript again.
     pub(super) fn refresh(&mut self, sid: &str) {
-        let Some(row) = self.sessions.rows.get(sid) else {
+        let Some(fold) = self.read_row(sid) else {
             return;
         };
-        let summary = match self.lock.read_summary(sid, Some(row.summary())) {
-            Ok(Some((summary, skipped))) => {
-                for line in &skipped {
-                    log::warn(line);
-                }
-                summary
-            }
-            Ok(None) => return,
-            Err(e) => {
-                log::warn(format_args!("session {sid}: {e}"));
-                return;
-            }
-        };
         if let Some(row) = self.sessions.rows.get_mut(sid) {
-            row.replace_summary(summary);
+            row.replace_summary(fold.summary);
         }
         self.measure(sid);
+    }
+
+    /// Folds a session's row on to the end of its transcript while its
+    /// worker lives; the worker's report stays what clients see.
+    fn fold_under_report(&mut self, sid: &str) {
+        let Some(fold) = self.read_row(sid) else {
+            return;
+        };
+        if let Some(row) = self.sessions.rows.get_mut(sid) {
+            row.fold_under_report(fold.summary);
+        }
+    }
+
+    /// The session's row read from its transcript, on from the row's fold
+    /// position while the active segment allows it. `None` when the row or
+    /// the transcript cannot be read.
+    fn read_row(&self, sid: &str) -> Option<Fold> {
+        let row = self.sessions.rows.get(sid)?;
+        match self.lock.read_summary(sid, Some(row.summary())) {
+            Ok(Some(fold)) => {
+                for line in &fold.skipped {
+                    log::warn(line);
+                }
+                log::debug(format_args!(
+                    "session {sid}: read bytes {} to {} of the transcript",
+                    fold.from,
+                    fold.end()
+                ));
+                Some(fold)
+            }
+            Ok(None) => None,
+            Err(e) => {
+                log::warn(format_args!("session {sid}: {e}"));
+                None
+            }
+        }
     }
 }

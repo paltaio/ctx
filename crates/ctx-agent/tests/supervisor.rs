@@ -1023,6 +1023,184 @@ fn an_idle_worker_exits_after_worker_idle_s() {
     assert!(wait_exit(&mut child).success());
 }
 
+/// The key variable of the `unset` profile.
+const KEY_VAR: &str = "CTX_AGENT_TEST_PROFILE_KEY";
+
+/// A profile whose key comes from [`KEY_VAR`]. A turn bound to it under a
+/// supervisor started without the variable fails `provider_unavailable`
+/// before its first step.
+const UNSET_PROFILE: &str = "[providers.unset]\ndialect = \"anthropic\"\n\
+                             base_url = \"http://127.0.0.1:9\"\n\
+                             default_model = \"unset-model\"\n\
+                             api_key_env = \"CTX_AGENT_TEST_PROFILE_KEY\"\n";
+
+/// A session bound to the `unset` profile, created under a `stdio` process
+/// that has [`KEY_VAR`]; then a `stdio` process without it, whose log
+/// lines the test reads, and its client, attached to the session.
+fn stdio_unset(env: &Env) -> (Child, Client, Receiver<String>, String) {
+    let mut command = env.command("stdio", Hold::None);
+    command.env(KEY_VAR, "sk-test");
+    let (mut child, mut client) = stdio_from(command);
+    client.hello(None);
+    let created = client.ok(
+        "session.create",
+        &json!({"cwd": env.work(), "provider": "unset"}),
+    );
+    let sid = created["session"].as_str().expect("session id").to_owned();
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+
+    let mut command = env.command("stdio", Hold::None);
+    command.stderr(Stdio::piped()).env_remove(KEY_VAR);
+    let (mut child, mut client) = stdio_from(command);
+    let lines = log_lines(&mut child);
+    client.hello(None);
+    client.ok("session.attach", &json!({"session": sid}));
+    (child, client, lines, sid)
+}
+
+/// The bytes of the transcript of `sid` the supervisor's next row read
+/// covers, from its log line.
+fn row_read(lines: &Receiver<String>, sid: &str) -> (u64, u64) {
+    let needle = format!("session {sid}: read bytes ");
+    let line = log_line(lines, &needle);
+    let (_, range) = line.split_once(&needle).expect("the read");
+    let (from, rest) = range.split_once(" to ").expect("a range");
+    let to = rest.split_whitespace().next().expect("an end");
+    (
+        from.parse().expect("an offset"),
+        to.parse().expect("an offset"),
+    )
+}
+
+fn transcript_len(env: &Env, sid: &str) -> u64 {
+    let path = env
+        .state()
+        .join("sessions")
+        .join(sid)
+        .join("transcript.jsonl");
+    fs::metadata(path).expect("transcript").len()
+}
+
+/// The `session.list` row of `sid` without `updated`, which differs between
+/// a row read on from its fold position and the row of a start scan.
+fn row_without_updated(client: &mut Client, sid: &str) -> Value {
+    let mut row = client.row(sid);
+    row.as_object_mut().expect("a row").remove("updated");
+    row
+}
+
+/// The row a fresh `stdio` process builds for `sid` at its start scan,
+/// without `updated`.
+fn start_scan_row(env: &Env, sid: &str) -> Value {
+    let (mut child, mut client) = stdio(env, Hold::None);
+    let row = row_without_updated(&mut client, sid);
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+    row
+}
+
+#[test]
+fn each_turn_end_folds_the_row_and_the_exit_reread_reads_only_what_follows() {
+    let env = Env::with_tables("", "worker_idle_s = 2", UNSET_PROFILE);
+    let (mut child, mut client, lines, sid) = stdio_unset(&env);
+    let mut end = None;
+    for (turn, size) in [(1u64, 100usize), (2, 50_000), (3, 300_000)] {
+        let mark = client.seen.len();
+        client.ok(
+            "session.send",
+            &json!({"session": sid, "text": "x".repeat(size)}),
+        );
+        let finished = client.since(mark, "the turn end", is_event(&sid, "turn.finished"));
+        assert_eq!(finished["data"]["error"]["kind"], "provider_unavailable");
+        let (from, to) = row_read(&lines, &sid);
+        if let Some(end) = end {
+            assert_eq!(from, end, "turn {turn} reads on from the last turn end");
+        }
+        assert_eq!(to, transcript_len(&env, &sid), "turn {turn}");
+        end = Some(to);
+        let last_item = env
+            .records(&sid)
+            .iter()
+            .filter_map(|r| r["id"].as_u64())
+            .max()
+            .expect("an item");
+        let row = client.row(&sid);
+        assert_eq!(
+            [
+                &row["state"],
+                &row["reason"],
+                &row["turns"],
+                &row["last_item"],
+                &row["queued"]
+            ],
+            [
+                &json!("failed"),
+                &json!("provider_unavailable"),
+                &json!(turn),
+                &json!(last_item),
+                &json!(0)
+            ],
+            "turn {turn}: {row}"
+        );
+    }
+    poll("the idle worker's exit", || {
+        (!has_worker(child.id(), &sid)).then_some(())
+    });
+    let (from, to) = row_read(&lines, &sid);
+    assert_eq!(
+        Some(from),
+        end,
+        "the exit reread reads on from the last turn end"
+    );
+    assert_eq!(to, transcript_len(&env, &sid));
+    let after_exit = row_without_updated(&mut client, &sid);
+    let states: Vec<&Value> = client
+        .seen
+        .iter()
+        .filter(|f| is_event(&sid, "session.state")(f))
+        .map(|f| &f["data"])
+        .collect();
+    assert!(
+        states.windows(2).all(|pair| pair[0] != pair[1]),
+        "one session.state per change: {states:?}"
+    );
+    assert_eq!(
+        states.last(),
+        Some(&&json!({"state": "failed", "reason": "provider_unavailable"}))
+    );
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+    assert_eq!(start_scan_row(&env, &sid), after_exit);
+}
+
+#[test]
+fn the_crash_reread_reads_on_from_the_last_turn_end() {
+    let env = Env::with_tables("", "", UNSET_PROFILE);
+    let (mut child, mut client, lines, sid) = stdio_unset(&env);
+    let mark = client.seen.len();
+    client.ok("session.send", &json!({"session": sid, "text": "go"}));
+    client.since(mark, "the turn end", is_event(&sid, "turn.finished"));
+    let (_, end) = row_read(&lines, &sid);
+    assert_eq!(end, transcript_len(&env, &sid));
+    let worker = worker_pid(child.id(), &sid, None);
+    client.ok(
+        "session.update",
+        &json!({"session": sid, "title": "renamed"}),
+    );
+    signal(worker, Signal::SIGKILL);
+    client.until("engine.died", is_event(&sid, "engine.died"));
+    let (from, to) = row_read(&lines, &sid);
+    assert_eq!(from, end);
+    assert!(to > end, "the update's record follows the turn end");
+    assert_eq!(to, transcript_len(&env, &sid));
+    let after_crash = row_without_updated(&mut client, &sid);
+    assert_eq!(after_crash["title"], "renamed");
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+    assert_eq!(start_scan_row(&env, &sid), after_crash);
+}
+
 /// Waits for a worker of `sid` under `supervisor` without pausing between
 /// looks, and stops it with SIGSTOP as soon as it appears.
 fn stop_new_worker(supervisor: u32, sid: &str) -> u32 {

@@ -3,12 +3,13 @@
 //! under `serve`, removal of session directories a crashed create left
 //! without a header or context item.
 
+use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::evict::tree_size;
 use super::lock::{SessionLock, SupervisorLock, SupervisorMode};
-use super::segment;
+use super::segment::{self, Active, Fold};
 use super::summary::Summary;
 use super::{DELETING, SkippedLine, StoreError, is_session_id, remove_dir_if_present};
 
@@ -37,12 +38,40 @@ pub struct Scan {
     /// Incomplete session directories whose lock another process holds;
     /// left out of the index. Only under `serve`.
     pub locked: Vec<String>,
+    /// Session directories whose first lines cannot be read; left out of
+    /// the index untouched.
+    pub unreadable: Vec<Unreadable>,
 }
 
 impl Scan {
-    /// The sum of every entry's size.
+    /// The sum of the sizes of every entry and every directory left out
+    /// as unreadable.
     pub fn store_bytes(&self) -> u64 {
-        self.entries.iter().map(|e| e.size).sum()
+        let entries: u64 = self.entries.iter().map(|e| e.size).sum();
+        entries + self.unreadable.iter().map(|u| u.size).sum::<u64>()
+    }
+}
+
+/// A session directory whose active segment starts with two or more
+/// complete lines that fold into no row: a damaged file, or a header this
+/// build cannot read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unreadable {
+    pub session: String,
+    pub file: PathBuf,
+    /// Bytes of every regular file in the session directory.
+    pub size: u64,
+}
+
+impl fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "session {}: the first lines of {} cannot be read; the session is left out of the \
+             index",
+            self.session,
+            self.file.display()
+        )
     }
 }
 
@@ -52,7 +81,9 @@ impl SupervisorLock {
     /// whose active segment is missing or incomplete is left out of the
     /// index. Under `serve` it is also repaired under its lock when the
     /// lock is free, and removed when it is still incomplete; under
-    /// `stdio` it is left untouched.
+    /// `stdio` it is left untouched. A segment that starts with two or
+    /// more complete lines and folds into no row is left out of the index
+    /// untouched under both.
     pub fn scan(&self) -> Result<Scan, StoreError> {
         let sessions = self.state().sessions();
         let io = |source| StoreError::io(&sessions, source);
@@ -74,17 +105,21 @@ impl SupervisorLock {
             }
             let sid = name;
             let summary = match segment::scan_active(&dir, sid, None)? {
-                Some((summary, skipped)) => {
-                    scan.skipped.extend(skipped);
-                    summary
+                Active::Folded(fold) => {
+                    scan.skipped.extend(fold.skipped);
+                    fold.summary
                 }
-                None if self.mode() == SupervisorMode::Serve => {
+                Active::Unreadable(file) => {
+                    leave_unreadable(&mut scan, sid, &dir, file)?;
+                    continue;
+                }
+                Active::Incomplete if self.mode() == SupervisorMode::Serve => {
                     match self.complete_or_remove(sid, &dir, &mut scan)? {
                         Some(summary) => summary,
                         None => continue,
                     }
                 }
-                None => continue,
+                Active::Incomplete => continue,
             };
             let size = tree_size(&dir).map_err(|source| StoreError::io(&dir, source))?;
             scan.entries.push(IndexEntry { summary, size });
@@ -101,9 +136,9 @@ impl SupervisorLock {
         &self,
         sid: &str,
         row: Option<&Summary>,
-    ) -> Result<Option<(Summary, Vec<SkippedLine>)>, StoreError> {
+    ) -> Result<Option<Fold>, StoreError> {
         let dir = self.state().session(sid)?;
-        segment::scan_active(&dir, sid, row)
+        segment::scan_active(&dir, sid, row).map(Active::folded)
     }
 
     fn complete_or_remove(
@@ -122,12 +157,32 @@ impl SupervisorLock {
             Err(err) => return Err(err),
         };
         segment::repair(dir)?;
-        if let Some((summary, skipped)) = segment::scan_active(dir, sid, None)? {
-            scan.skipped.extend(skipped);
-            return Ok(Some(summary));
+        match segment::scan_active(dir, sid, None)? {
+            Active::Folded(fold) => {
+                scan.skipped.extend(fold.skipped);
+                return Ok(Some(fold.summary));
+            }
+            Active::Unreadable(file) => leave_unreadable(scan, sid, dir, file)?,
+            Active::Incomplete => {
+                remove_dir_if_present(dir)?;
+                scan.removed.push(sid.to_owned());
+            }
         }
-        remove_dir_if_present(dir)?;
-        scan.removed.push(sid.to_owned());
         Ok(None)
     }
+}
+
+fn leave_unreadable(
+    scan: &mut Scan,
+    sid: &str,
+    dir: &Path,
+    file: PathBuf,
+) -> Result<(), StoreError> {
+    let size = tree_size(dir).map_err(|source| StoreError::io(dir, source))?;
+    scan.unreadable.push(Unreadable {
+        session: sid.to_owned(),
+        file,
+        size,
+    });
+    Ok(())
 }

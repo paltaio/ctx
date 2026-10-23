@@ -32,7 +32,7 @@ use crate::protocol::{ErrorCode, ErrorReason, WireError};
 
 pub use credentials::{CredId, Credentials};
 pub use evict::{Activity, Eviction, RemovedArchive, SpillCaps, StoreCap, store_cap};
-pub use index::{IndexEntry, Scan};
+pub use index::{IndexEntry, Scan, Unreadable};
 pub use lock::{SupervisorLock, SupervisorMode};
 pub use record::{
     AssistantRecord, Clear, CompactionRecord, ConfigRecord, Header, InlineRef, Item, Meta, Native,
@@ -40,7 +40,7 @@ pub use record::{
     StoredSystemMode, ToolResultRecord, Totals, UserRecord,
 };
 pub use segment::{
-    HistoryInfo, TurnBody, TurnEnd, TurnEnds, Turns, Unordered, read_history, read_turn_body,
+    Fold, HistoryInfo, TurnBody, TurnEnd, TurnEnds, Turns, Unordered, read_history, read_turn_body,
     read_turn_ends, read_turns,
 };
 pub use session::{

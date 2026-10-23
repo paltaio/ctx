@@ -932,10 +932,12 @@ impl SupervisorLock {
         let lock = SessionLock::acquire(self.state(), sid)?;
         let dir = self.state().session(sid)?;
         segment::repair(&dir)?;
-        let (summary, _) =
-            segment::scan_active(&dir, sid, row)?.ok_or_else(|| StoreError::Incomplete {
+        let summary = segment::scan_active(&dir, sid, row)?
+            .folded()
+            .ok_or_else(|| StoreError::Incomplete {
                 session: sid.to_owned(),
-            })?;
+            })?
+            .summary;
         let file = append_fd(&dir.join(TRANSCRIPT))?;
         Ok(SupervisorSession {
             w: Writer::new(sid, dir, lock, file, summary),

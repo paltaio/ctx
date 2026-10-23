@@ -182,6 +182,13 @@ impl Row {
         }
     }
 
+    /// Takes a summary folded from the transcript while the worker lives,
+    /// keeping the worker's last report as what clients see.
+    pub(super) fn fold_under_report(&mut self, summary: Summary) {
+        self.entry.summary = summary;
+        self.entry.summary.touch();
+    }
+
     pub(super) fn state(&self) -> SessionState {
         if self.owed.is_some() {
             return SessionState::Failed;

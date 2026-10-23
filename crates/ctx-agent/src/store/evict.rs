@@ -259,8 +259,8 @@ fn settled(
 ) -> Result<bool, StoreError> {
     for sid in sids {
         let row = rows.get(sid.as_str()).copied();
-        if let Some((summary, _)) = segment::scan_active(&state.session(sid)?, sid, row)?
-            && (!summary.pending().is_empty() || summary.state().in_turn())
+        if let Some(fold) = segment::scan_active(&state.session(sid)?, sid, row)?.folded()
+            && (!fold.summary.pending().is_empty() || fold.summary.state().in_turn())
         {
             return Ok(false);
         }
@@ -332,16 +332,19 @@ impl SupervisorLock {
     /// member's active segment has a pending input or is `running` or
     /// `waiting_input`. A held session lock skips that session's archives.
     /// `before_remove` runs for each tree once its locks are held.
+    /// `unindexed` counts the bytes of session directories outside
+    /// `entries`, which are never removed.
     pub fn evict(
         &self,
         entries: &[IndexEntry],
+        unindexed: u64,
         cap: u64,
         activity: impl Fn(&str) -> Activity,
         mut before_remove: impl FnMut(&[String]),
     ) -> Result<Eviction, StoreError> {
         let mut sizes: HashMap<&str, u64> = entries.iter().map(|e| (e.session(), e.size)).collect();
         let mut eviction = Eviction {
-            store_bytes: sizes.values().sum(),
+            store_bytes: sizes.values().sum::<u64>() + unindexed,
             cap,
             ..Eviction::default()
         };

@@ -243,12 +243,7 @@ fn fold_segment(
 /// The row folded on from its fold position, when the open file is still
 /// the segment the row last read: the same header `segment`, at least the
 /// position's bytes, and a `\n` right before the position.
-fn fold_on(
-    file: &File,
-    sid: &str,
-    path: &Path,
-    row: &Summary,
-) -> io::Result<Option<(Summary, Vec<SkippedLine>)>> {
+fn fold_on(file: &File, sid: &str, path: &Path, row: &Summary) -> io::Result<Option<Fold>> {
     let at = row.fold_at();
     let Some(before) = at.offset.checked_sub(1) else {
         return Ok(None);
@@ -270,38 +265,115 @@ fn fold_on(
             skips.push(skipped(sid, path, number));
         }
     })?;
-    Ok(Some((summary, skips)))
+    Ok(Some(Fold {
+        summary,
+        skipped: skips,
+        from: at.offset,
+    }))
+}
+
+/// The complete lines at the start of `file`, counted up to `most`.
+fn leading_lines(file: &File, most: usize) -> io::Result<usize> {
+    let mut buf = vec![0; 8 << 10];
+    let mut offset = 0;
+    let mut lines = 0;
+    loop {
+        let read = match file.read_at(&mut buf, offset) {
+            Ok(0) => return Ok(lines),
+            Ok(read) => read,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        for &byte in &buf[..read] {
+            if byte == b'\n' {
+                lines += 1;
+                if lines == most {
+                    return Ok(lines);
+                }
+            }
+        }
+        offset += read as u64;
+    }
+}
+
+/// The whole segment in `file` folded into a row built from its header.
+fn fold_whole(mut file: &File, sid: &str, path: &Path) -> io::Result<Option<Fold>> {
+    file.seek(SeekFrom::Start(0))?;
+    let (summary, skipped) = fold_segment(BufReader::new(file), sid, path)?;
+    Ok(summary.map(|summary| Fold {
+        summary,
+        skipped,
+        from: 0,
+    }))
+}
+
+/// A row read from a session's active segment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fold {
+    pub summary: Summary,
+    /// Lines to log as warnings.
+    pub skipped: Vec<SkippedLine>,
+    /// The byte the read started at: the earlier row's fold position when
+    /// it read on from there, 0 when it read the whole segment.
+    pub from: u64,
+}
+
+impl Fold {
+    /// The end of the last line the row reflects.
+    pub fn end(&self) -> u64 {
+        self.summary.fold_at().offset
+    }
+}
+
+/// What a read of a session's active segment found.
+#[derive(Debug)]
+pub(super) enum Active {
+    Folded(Box<Fold>),
+    /// No active segment, or fewer than two complete lines at its start:
+    /// what a create cut short leaves.
+    Incomplete,
+    /// Two or more complete lines at the start of the file that fold into
+    /// no row.
+    Unreadable(PathBuf),
+}
+
+impl Active {
+    pub(super) fn folded(self) -> Option<Fold> {
+        match self {
+            Self::Folded(fold) => Some(*fold),
+            Self::Incomplete | Self::Unreadable(_) => None,
+        }
+    }
 }
 
 /// The active segment, or the rewrite's temp file when a rotation left
 /// only that, read with the light scan. With `row`, a summary an earlier
 /// scan of the session returned, the read goes on from the row's fold
 /// position when the file allows it, and reads the whole file otherwise.
-/// `None` when neither file exists, or the file has no complete header
-/// line or no context item.
+/// A file with no complete header line or no context item folds into no
+/// row; its complete lines at the start tell an incomplete one from one
+/// that cannot be read.
 pub(super) fn scan_active(
     dir: &Path,
     sid: &str,
     row: Option<&Summary>,
-) -> Result<Option<(Summary, Vec<SkippedLine>)>, StoreError> {
+) -> Result<Active, StoreError> {
     let Some((path, file)) = open_active(dir)? else {
-        return Ok(None);
+        return Ok(Active::Incomplete);
     };
     let io = |source| StoreError::io(&path, source);
-    let folded = if let Some(row) = row {
-        fold_on(&file, sid, &path, row).map_err(io)?
-    } else {
-        None
+    let mut folded = match row {
+        Some(row) => fold_on(&file, sid, &path, row).map_err(io)?,
+        None => None,
     };
-    let (summary, skips) = if let Some((summary, skips)) = folded {
-        (Some(summary), skips)
-    } else {
-        (&file).seek(SeekFrom::Start(0)).map_err(io)?;
-        fold_segment(BufReader::new(&file), sid, &path).map_err(io)?
-    };
-    Ok(summary
-        .filter(Summary::has_context_item)
-        .map(|summary| (summary, skips)))
+    if folded.is_none() {
+        folded = fold_whole(&file, sid, &path).map_err(io)?;
+    }
+    match folded.filter(|fold| fold.summary.has_context_item()) {
+        Some(fold) => Ok(Active::Folded(Box::new(fold))),
+        None if leading_lines(&file, 2).map_err(io)? < 2 => Ok(Active::Incomplete),
+        None => Ok(Active::Unreadable(path)),
+    }
 }
 
 /// The summary of a segment written whole in `text`, as the index scan
@@ -316,7 +388,8 @@ pub(super) fn fold_text(text: &[u8], sid: &str, path: &Path) -> Option<Summary> 
 
 /// The active segment read in full, for a worker. The `clear` records are
 /// read first, and every tool result one of them lists is loaded without
-/// its content. `None` as for [`scan_active`].
+/// its content. `None` when the file is missing or has no complete header
+/// line or no context item.
 pub(super) fn load_active(dir: &Path, sid: &str) -> Result<Option<LoadedSegment>, StoreError> {
     let path = dir.join(TRANSCRIPT);
     let Some(file) = open_existing(&path)? else {
