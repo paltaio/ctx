@@ -11,21 +11,12 @@ use crate::protocol::{
     CacheMode, Capabilities, Dialect, Effort, InlineProvider, ReasoningEcho, SystemRole,
 };
 use crate::provider::test_support::{
-    LONG_ID, NAME, assistant, call_part, caps, checked, provider, result, text, tools, user,
+    LONG_ID, NAME, assistant, call_part, caps, checked, codec, provider, result, text, tools, user,
 };
-use crate::provider::{
-    Message, Messages, RequestInput, ToolChoice, anthropic, chat, request_fields, responses,
-};
+use crate::provider::{Message, Messages, RequestInput, ToolChoice, request_fields};
 use crate::store::{NeutralPart, StoredPart};
 
 const BASE: &str = "https://example.com/v1";
-
-fn model(dialect: Dialect) -> &'static str {
-    match dialect {
-        Dialect::Anthropic => "claude-sonnet-5-5",
-        Dialect::Responses | Dialect::Chat => "gpt-6-luna",
-    }
-}
 
 fn image() -> StoredPart {
     StoredPart::Image {
@@ -47,7 +38,7 @@ fn native(dialect: Dialect, json: Value, drop_thinking: bool) -> Message {
     let mut message = assistant(
         dialect,
         BASE,
-        model(dialect),
+        codec(dialect).1,
         json,
         vec![
             NeutralPart::Text { text: "t".into() },
@@ -269,12 +260,7 @@ fn request_bodies_are_in_canonical_form() {
     let no_tools = [];
     let all_tools = tools();
     for dialect in [Dialect::Anthropic, Dialect::Responses, Dialect::Chat] {
-        let request = match dialect {
-            Dialect::Anthropic => anthropic::request,
-            Dialect::Responses => responses::request,
-            Dialect::Chat => chat::request,
-        };
-        let model = model(dialect);
+        let (request, model) = codec(dialect);
         for (variant, capabilities) in variants(dialect).into_iter().enumerate() {
             let provider = InlineProvider {
                 capabilities: Some(capabilities),

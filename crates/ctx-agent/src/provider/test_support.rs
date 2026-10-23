@@ -231,12 +231,10 @@ impl<'de> Deserialize<'de> for Entries {
     }
 }
 
-/// Asserts that `body`, sent on `dialect`, is compact JSON whose objects
-/// below the top level have their keys sorted, its top-level keys sorted
-/// for Anthropic and in the dialect's order for Chat and Responses. Each
-/// top-level value, written again from a `serde_json::Value`, has to equal
-/// its bytes in the body.
-pub(crate) fn assert_canonical(dialect: Dialect, body: &[u8]) {
+/// Asserts that `body` is compact JSON and that every object below the top
+/// level has sorted keys. Top-level keys are sorted for Anthropic and follow
+/// `CHAT_KEYS` or `RESPONSES_KEYS` for Chat and Responses.
+fn assert_canonical(dialect: Dialect, body: &[u8]) {
     let Entries(entries) = serde_json::from_slice(body).expect("a JSON object");
     let mut written = b"{".to_vec();
     for (at, (key, value)) in entries.iter().enumerate() {
@@ -258,7 +256,7 @@ pub(crate) fn assert_canonical(dialect: Dialect, body: &[u8]) {
         Dialect::Anthropic => {
             assert!(
                 keys.array_windows().all(|[a, b]| a < b),
-                "Anthropic top-level keys out of order: {keys:?}"
+                "{dialect:?} top-level keys out of order or unknown: {keys:?}"
             );
             return;
         }
@@ -270,7 +268,10 @@ pub(crate) fn assert_canonical(dialect: Dialect, body: &[u8]) {
         .map(|key| order.iter().position(|known| known == key))
         .collect();
     let ordered = places.is_some_and(|places| places.array_windows().all(|[a, b]| a < b));
-    assert!(ordered, "{dialect:?} top-level keys out of order: {keys:?}");
+    assert!(
+        ordered,
+        "{dialect:?} top-level keys out of order or unknown: {keys:?}"
+    );
 }
 
 /// The request `request` makes for `input`, its body checked by
@@ -301,19 +302,24 @@ pub(crate) fn build(
     )
 }
 
-/// The body a step on a `dialect` binding writes for `messages`, with
-/// system text and the two tools.
-pub(crate) fn body(dialect: Dialect, messages: Messages<'_>) -> Vec<u8> {
-    let (request, model): (Request, &str) = match dialect {
+/// The request function of `dialect` and the model its bodies are built for.
+pub(crate) fn codec(dialect: Dialect) -> (Request, &'static str) {
+    match dialect {
         Dialect::Anthropic => (super::anthropic::request, "claude-sonnet-5-5"),
         Dialect::Responses => (super::responses::request, "gpt-6-luna"),
         Dialect::Chat => (super::chat::request, "gpt-6-luna"),
-    };
+    }
+}
+
+/// The body a step on a `dialect` binding writes for `messages`, with
+/// system text and the two tools.
+pub(crate) fn body(dialect: Dialect, messages: Messages<'_>) -> Vec<u8> {
+    let (request, model) = codec(dialect);
     let provider = provider(dialect, "https://example.com/v1");
     send(request, &provider, model, "be brief", messages, None).body
 }
 
-/// [`build`] with `messages` as they are sent.
+/// [`build`] for a [`Messages`] view.
 fn send(
     request: Request,
     provider: &InlineProvider,

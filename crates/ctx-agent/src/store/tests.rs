@@ -2055,9 +2055,51 @@ fn swapped_item_lines_fall_back_to_the_full_scan() {
     assert!(compare_reads(&sup, &sid, swapped) > 0);
 }
 
+const BLOCK: u64 = 4096;
+
+/// The offset of a line in a segment and its length without the newline.
+type Extent = (u64, u64);
+
+/// The first two lines of a segment and each of its item lines by id.
+fn line_index(bytes: &[u8]) -> (Vec<Extent>, HashMap<u64, Extent>) {
+    let mut first_lines = Vec::new();
+    let mut items = HashMap::new();
+    let mut offset = 0;
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        let len = line.len() as u64 - 1;
+        if let Prefix::Item(_, id) = Prefix::read(line) {
+            items.insert(id, (offset, len));
+        }
+        if first_lines.len() < 2 {
+            first_lines.push((offset, len));
+        }
+        offset += len + 1;
+    }
+    (first_lines, items)
+}
+
+/// The bytes of a segment of `size` bytes in the blocks that hold
+/// `first_lines` and the item lines of `ids` and `refused`, each block
+/// counted once.
+fn held_bytes(
+    first_lines: &[Extent],
+    items: &HashMap<u64, Extent>,
+    ids: &[u64],
+    refused: Option<u64>,
+    size: u64,
+) -> u64 {
+    let blocks = |&(offset, len): &Extent| offset / BLOCK..=(offset + len) / BLOCK;
+    let mut held: BTreeSet<u64> = first_lines.iter().flat_map(blocks).collect();
+    for id in ids.iter().copied().chain(refused) {
+        held.extend(blocks(&items[&id]));
+    }
+    held.into_iter()
+        .map(|b| (size - b * BLOCK).min(BLOCK))
+        .sum()
+}
+
 #[test]
 fn a_page_reads_whole_blocks_and_little_besides_its_own_lines() {
-    const BLOCK: u64 = 4096;
     let (_tmp, sup) = serve();
     let sid = create(&sup, None);
     let path = transcript(&sup, &sid);
@@ -2083,20 +2125,7 @@ fn a_page_reads_whole_blocks_and_little_besides_its_own_lines() {
 
     let bytes = fs::read(&path).expect("segment");
     let size = bytes.len() as u64;
-    let mut first_lines = Vec::new();
-    let mut items = HashMap::new();
-    let mut offset = 0;
-    for line in bytes.split_inclusive(|&b| b == b'\n') {
-        let len = line.len() as u64 - 1;
-        if let Prefix::Item(_, id) = Prefix::read(line) {
-            items.insert(id, (offset, len));
-        }
-        if first_lines.len() < 2 {
-            first_lines.push((offset, len));
-        }
-        offset += len + 1;
-    }
-    let blocks = |&(offset, len): &(u64, u64)| offset / BLOCK..=(offset + len) / BLOCK;
+    let (first_lines, items) = line_index(&bytes);
     let last = next - 1;
     for after in [0, last / 2, last - 40, last] {
         segment::reads::start();
@@ -2115,11 +2144,7 @@ fn a_page_reads_whole_blocks_and_little_besides_its_own_lines() {
         assert_eq!(ids, scanned, "after {after}");
         assert!(info.unordered.is_none());
         let refused = info.more.then(|| ids.last().copied().unwrap_or(after) + 1);
-        let mut held: BTreeSet<u64> = first_lines.iter().flat_map(blocks).collect();
-        for id in ids.iter().copied().chain(refused) {
-            held.extend(blocks(&items[&id]));
-        }
-        let held: u64 = held.iter().map(|b| (size - b * BLOCK).min(BLOCK)).sum();
+        let held = held_bytes(&first_lines, &items, &ids, refused, size);
         let read: u64 = reads.iter().map(|&(_, len)| len as u64).sum();
         assert!(
             read <= held + (160 << 10),
@@ -2139,36 +2164,17 @@ fn a_page_reads_whole_blocks_and_little_besides_its_own_lines() {
 }
 
 /// Reads the page of each `after` from the single segment of `sid`, checks
-/// it against the full scan, and checks the bytes it read: at most the
-/// blocks of the first two lines, of the page's items and of the item it
-/// refused, plus once more the blocks of the item line `long` unless it is
-/// the segment's last item line, plus twice the blocks of the last item
-/// line, which the open reads back to its start and then parses, plus
-/// 160 KiB.
+/// it against the full scan, and bounds the bytes it read.
 fn assert_long_line_pages(sup: &SupervisorLock, sid: &str, long: u64, afters: &[u64]) {
-    const BLOCK: u64 = 4096;
     let bytes = fs::read(transcript(sup, sid)).expect("segment");
     let size = bytes.len() as u64;
-    let mut first_lines = Vec::new();
-    let mut items = HashMap::new();
-    let mut last = 0;
-    let mut offset = 0;
-    for line in bytes.split_inclusive(|&b| b == b'\n') {
-        let len = line.len() as u64 - 1;
-        if let Prefix::Item(_, id) = Prefix::read(line) {
-            items.insert(id, (offset, len));
-            last = id;
-        }
-        if first_lines.len() < 2 {
-            first_lines.push((offset, len));
-        }
-        offset += len + 1;
-    }
+    let (first_lines, items) = line_index(&bytes);
+    let last = *items.keys().max().expect("an item line");
     assert!(items[&long].1 >= 4 << 20);
-    let blocks = |&(offset, len): &(u64, u64)| offset / BLOCK..=(offset + len) / BLOCK;
-    let block_bytes = |b: u64| (size - b * BLOCK).min(BLOCK);
-    let line_blocks = |id: u64| -> u64 { blocks(&items[&id]).map(block_bytes).sum() };
+    let line_blocks = |id: u64| held_bytes(&[], &items, &[id], None, size);
+    // The blocks of `long` once more, unless it is the last item line.
     let searched = if long == last { 0 } else { line_blocks(long) };
+    // The open reads the last item line back to its start, then parses it.
     let extra = searched + 2 * line_blocks(last);
     for &after in afters {
         segment::reads::start();
@@ -2198,11 +2204,7 @@ fn assert_long_line_pages(sup: &SupervisorLock, sid: &str, long: u64, afters: &[
         );
         assert!(info.unordered.is_none());
         let refused = info.more.then(|| ids.last().copied().unwrap_or(after) + 1);
-        let mut held: BTreeSet<u64> = first_lines.iter().flat_map(blocks).collect();
-        for id in ids.iter().copied().chain(refused) {
-            held.extend(blocks(&items[&id]));
-        }
-        let bound = held.into_iter().map(block_bytes).sum::<u64>() + extra + (160 << 10);
+        let bound = held_bytes(&first_lines, &items, &ids, refused, size) + extra + (160 << 10);
         let read: u64 = reads.iter().map(|&(_, len)| len as u64).sum();
         assert!(
             read <= bound,

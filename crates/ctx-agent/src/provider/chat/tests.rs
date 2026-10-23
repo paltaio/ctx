@@ -855,7 +855,7 @@ fn chat_cache_control_marks_the_system_text_and_the_last_part() {
 }
 
 #[test]
-fn chat_cache_control_leaves_a_native_message_ending_in_a_part_that_is_not_an_object() {
+fn chat_cache_control_leaves_a_native_message_ending_in_a_scalar_or_array_part() {
     let base = "https://openrouter.ai/api/v1";
     let model = "openai/gpt-4.1-nano";
     let mut provider = provider(base);

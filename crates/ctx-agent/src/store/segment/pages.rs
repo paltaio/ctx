@@ -589,7 +589,7 @@ impl Segment {
     }
 
     /// The start of the first line in the body at or after `pos` and
-    /// before `below`, which no block from `below` on is read to find.
+    /// before `below`; no block from `below` on is read.
     fn next_start(&mut self, pos: u64, below: u64) -> Result<Option<u64>, Halt> {
         if pos <= self.body {
             return Ok((self.body < below).then_some(self.body));
@@ -619,9 +619,10 @@ impl Segment {
     /// item line it places with id `after + 1`.
     ///
     /// A probe reads no block from `hi` on, and then either moves `lo` to
-    /// the line it found or moves `hi` to where it began, so a line of any
-    /// length is read forward by one probe at most. The last item line,
-    /// which the open found, is `hi` from the start, so no probe reads it.
+    /// the line it found or moves `hi` to where it began, so each byte
+    /// before `hi` is read forward by one probe at most, except a line whose
+    /// prefix does not tell, which is read whole. The last item line, which
+    /// the open found, is `hi` from the start, so no probe reads it.
     fn search(&mut self, after: u64) -> Result<u64, Halt> {
         // Every item line that starts before `lo`, and the one at `lo`, has
         // an id at or below `after`; `id_lo` is the id of the one at `lo`,
