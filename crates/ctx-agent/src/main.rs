@@ -5,6 +5,7 @@ mod cli;
 mod start;
 
 use std::ffi::OsString;
+use std::fs::OpenOptions;
 use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 
@@ -50,7 +51,21 @@ fn worker(args: cli::Worker) -> ExitCode {
         report("ctx-agent worker: stdin is a terminal; a supervisor starts workers");
         return ExitCode::from(2);
     }
+    raise_oom_score_adj();
     ctx_agent::worker::run(args.state_dir, args.session)
+}
+
+/// Puts the worker first in line for the OOM killer, ahead of the
+/// supervisor and the host's own services. Forked children inherit the
+/// value and keep it across exec, so tool processes carry it too.
+fn raise_oom_score_adj() {
+    let written = OpenOptions::new()
+        .write(true)
+        .open("/proc/self/oom_score_adj")
+        .and_then(|mut file| file.write_all(b"1000"));
+    if let Err(e) = written {
+        ctx_agent::log::warn(format_args!("cannot set oom_score_adj to 1000: {e}"));
+    }
 }
 
 fn update(args: &cli::Update) -> ExitCode {

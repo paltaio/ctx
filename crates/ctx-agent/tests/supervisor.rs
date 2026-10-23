@@ -880,6 +880,43 @@ fn workers_exit_when_their_supervisor_dies() {
 }
 
 #[test]
+fn workers_and_their_tool_processes_run_at_oom_score_adj_1000() {
+    let env = Env::new("");
+    let tokens = Tokens {
+        input: 10,
+        output: 4,
+        ..Tokens::default()
+    };
+    let shell =
+        json!({"command": "cat /proc/self/oom_score_adj /proc/$PPID/oom_score_adj"}).to_string();
+    let call = Block::call("s1", "shell", &[&shell]);
+    env.fake
+        .push(Reply::sse(anthropic_stream(&[call], "tool_use", tokens)));
+    let (mut child, mut client) = stdio_unready(&env, Hold::None, Stdio::piped());
+    let lines = log_lines(&mut child);
+    client.hello(None);
+    let sid = client.create(&env, Some("go"));
+    let (result, _) = client.until("the shell result", is_event(&sid, "tool.finished"));
+    assert_eq!(
+        result["data"],
+        json!({"call_id": "s1", "ok": true, "result": "1000\n1000\n[exit code: 0]"})
+    );
+    let (finished, _) = client.until("the turn end", is_event(&sid, "turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed");
+    let own = fs::read_to_string("/proc/self/oom_score_adj").expect("the test's value");
+    let supervisor = fs::read_to_string(format!("/proc/{}/oom_score_adj", child.id()))
+        .expect("the supervisor's value");
+    assert_eq!(supervisor, own);
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+    let refused: Vec<String> = lines
+        .iter()
+        .filter(|line| line.contains("cannot set oom_score_adj"))
+        .collect();
+    assert_eq!(refused, Vec::<String>::new());
+}
+
+#[test]
 fn stdin_end_interrupts_running_turns_and_exits_0() {
     let env = Env::new("");
     let (mut child, mut client) = stdio(&env, Hold::Long);
