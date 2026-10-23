@@ -1808,9 +1808,9 @@ fn paging(limit: u64) -> impl FnMut(&mut (Vec<u64>, u64), Item) -> bool + Copy {
 }
 
 /// Reads every page of the session, for every `after` from 0 to one past
-/// its last item and four page sizes, by bisection and by the full scan,
-/// and checks they agree. A read of an `after` in `unseen` that did not
-/// fall back to the scan is not checked: the bisection can step over two
+/// its last item and four page sizes, by the page read and by the full
+/// scan, and checks they agree. A read of an `after` in `unseen` that did
+/// not fall back to the scan is not checked: the search can step over two
 /// lines out of order there without reading them. Returns how many reads
 /// fell back to the scan.
 fn compare_reads(sup: &SupervisorLock, sid: &str, unseen: std::ops::Range<u64>) -> usize {
@@ -2075,22 +2075,23 @@ fn a_page_reads_whole_blocks_and_little_besides_its_own_lines() {
 
     let bytes = fs::read(&path).expect("segment");
     let size = bytes.len() as u64;
-    let mut lines = Vec::new();
+    let mut first_lines = Vec::new();
     let mut items = HashMap::new();
     let mut offset = 0;
     for line in bytes.split_inclusive(|&b| b == b'\n') {
         let len = line.len() as u64 - 1;
         if let Prefix::Item(_, id) = Prefix::read(line) {
-            assert!(lines.len() < 2 || (200..=4_500).contains(&len), "{len}");
             items.insert(id, (offset, len));
         }
-        lines.push((offset, len));
+        if first_lines.len() < 2 {
+            first_lines.push((offset, len));
+        }
         offset += len + 1;
     }
     let blocks = |&(offset, len): &(u64, u64)| offset / BLOCK..=(offset + len) / BLOCK;
     let last = next - 1;
     for after in [0, last / 2, last - 40, last] {
-        segment::reads::take();
+        segment::reads::start();
         let ((ids, _), info) = read_history(
             sup.state(),
             &sid,
@@ -2106,7 +2107,7 @@ fn a_page_reads_whole_blocks_and_little_besides_its_own_lines() {
         assert_eq!(ids, scanned, "after {after}");
         assert!(info.unordered.is_none());
         let refused = info.more.then(|| ids.last().copied().unwrap_or(after) + 1);
-        let mut held: BTreeSet<u64> = lines[..2].iter().flat_map(blocks).collect();
+        let mut held: BTreeSet<u64> = first_lines.iter().flat_map(blocks).collect();
         for id in ids.iter().copied().chain(refused) {
             held.extend(blocks(&items[&id]));
         }

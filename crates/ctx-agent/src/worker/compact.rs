@@ -60,7 +60,7 @@ pub(super) struct Summarize {
     tail: usize,
     /// Groups of `span` the request leaves out, oldest first.
     dropped: usize,
-    /// The estimates the request is planned from.
+    /// What the request is planned from.
     cost: SpanCost,
     halvings: u32,
     tool_choice: ToolChoice,
@@ -75,52 +75,93 @@ impl Summarize {
     }
 }
 
-/// The estimates of a summary span's groups, oldest first, made once per
-/// summarize.
+/// A summary span's cleared results and group estimates, oldest first,
+/// made once per summarize.
 #[derive(Debug)]
 struct SpanCost {
+    /// The span's tool results the request clears.
+    cleared: HashSet<usize>,
     /// Entry `d` sums the estimates of the groups from `d` on; the last
     /// entry is the empty sum.
     from: Vec<Estimate>,
 }
 
+/// The estimate of a summary request without its span groups.
+#[derive(Clone, Copy)]
+struct Rest {
+    /// When the request leaves no group out.
+    whole: Estimate,
+    /// When it leaves some out.
+    partial: Estimate,
+}
+
 impl SpanCost {
-    /// Calls `estimate` once per group of `span`.
-    fn new(span: &[Range<usize>], mut estimate: impl FnMut(&Range<usize>) -> Estimate) -> Self {
-        let mut from = vec![Estimate::default(); span.len() + 1];
-        for (at, group) in span.iter().enumerate().rev() {
-            let mut sum = estimate(group);
-            sum.add(from[at + 1]);
-            from[at] = sum;
-        }
-        Self { from }
+    /// The span's cleared results, every tool result the model has read
+    /// but the newest `keep`, and its groups each estimated once.
+    fn new(conversation: &Conversation, span: &[Range<usize>], keep: usize) -> Self {
+        let range = span.first().map_or(0, |g| g.start)..span.last().map_or(0, |g| g.end);
+        let cleared: HashSet<usize> = clearable(conversation, range, keep).into_iter().collect();
+        let from = sums(span, |group| group_estimate(conversation, group, &cleared));
+        Self { cleared, from }
     }
 
     /// The fewest groups, at least `dropped`, the request leaves out, oldest
     /// first, for its estimate to be `limit` tokens or less, and that
-    /// estimate. `rest` is the estimate of the rest of the request when it
-    /// leaves no group out, then when it leaves some out. `None` when it
-    /// fits only without any group.
-    fn fit(&self, dropped: usize, limit: u64, rest: [Estimate; 2]) -> Option<(usize, u64)> {
+    /// estimate. `None` when it fits only without any group.
+    fn fit(&self, dropped: usize, limit: u64, rest: Rest) -> Option<(usize, u64)> {
         let groups = self.from.len().saturating_sub(1);
         (dropped..groups).find_map(|left_out| {
-            let mut estimate = rest[usize::from(left_out > 0)];
+            let mut estimate = if left_out > 0 {
+                rest.partial
+            } else {
+                rest.whole
+            };
             estimate.add(self.from[left_out]);
             let tokens = estimate.tokens();
             (tokens <= limit).then_some((left_out, tokens))
         })
     }
+
+    /// The summary request that leaves out the fewest groups, at least
+    /// `dropped`, for its estimate to be `limit` tokens or less: the groups
+    /// left out, its messages and its estimate.
+    fn request(
+        &self,
+        conversation: &Conversation,
+        span: &[Range<usize>],
+        dropped: usize,
+        overhead: Estimate,
+        instructions: Option<&str>,
+        limit: u64,
+    ) -> Option<(usize, Vec<Message>, u64)> {
+        let rest = rest_estimate(conversation, overhead, instructions);
+        let (dropped, tokens) = self.fit(dropped, limit, rest)?;
+        let messages = summary_messages(conversation, span, dropped, &self.cleared, instructions);
+        Some((dropped, messages, tokens))
+    }
 }
 
-/// The span's tool results a summary request clears: every one the model
-/// has read but the newest `keep`.
-fn span_cleared(conversation: &Conversation, span: &[Range<usize>], keep: usize) -> HashSet<usize> {
-    let range = span.first().map_or(0, |g| g.start)..span.last().map_or(0, |g| g.end);
-    let candidates = conversation.clear_candidates(range);
-    candidates[..candidates.len().saturating_sub(keep)]
-        .iter()
-        .copied()
-        .collect()
+/// Entry `d` sums the estimates of the groups of `span` from `d` on, the
+/// last entry the empty sum. Calls `estimate` once per group.
+fn sums(
+    span: &[Range<usize>],
+    mut estimate: impl FnMut(&Range<usize>) -> Estimate,
+) -> Vec<Estimate> {
+    let mut from = vec![Estimate::default(); span.len() + 1];
+    for (at, group) in span.iter().enumerate().rev() {
+        let mut sum = estimate(group);
+        sum.add(from[at + 1]);
+        from[at] = sum;
+    }
+    from
+}
+
+/// The tool results within `range` the model has read, all but the newest
+/// `keep`, oldest first.
+fn clearable(conversation: &Conversation, range: Range<usize>, keep: usize) -> Vec<usize> {
+    let mut candidates = conversation.clear_candidates(range);
+    candidates.truncate(candidates.len().saturating_sub(keep));
+    candidates
 }
 
 /// A span group's estimate as a summary request renders it, with the
@@ -142,19 +183,22 @@ fn group_estimate(
 }
 
 /// The estimate of a summary request without its span groups: the
-/// overhead, the context item and the summary prompt, for a request that
-/// leaves no group out, then for one that leaves some out.
-fn rest_estimates(
+/// overhead, the context item and the summary prompt.
+fn rest_estimate(
     conversation: &Conversation,
     overhead: Estimate,
     instructions: Option<&str>,
-) -> [Estimate; 2] {
-    [false, true].map(|dropped| {
+) -> Rest {
+    let estimate = |dropped| {
         let mut estimate = overhead;
         estimate.add(conversation.estimate(0));
         estimate.bytes(summary_prompt(dropped, instructions).len() as u64);
         estimate
-    })
+    };
+    Rest {
+        whole: estimate(false),
+        partial: estimate(true),
+    }
 }
 
 /// The summary request's messages: the context item, the span groups from
@@ -212,13 +256,8 @@ fn plan(
             .position(|g| starts_with(g, false))
             .unwrap_or(groups.len().saturating_sub(1)),
     };
-    let tokens = |g: &Range<usize>| {
-        let mut estimate = Estimate::default();
-        for index in g.clone() {
-            estimate.add(conversation.estimate(index));
-        }
-        estimate.tokens()
-    };
+    let none = HashSet::new();
+    let tokens = |g: &Range<usize>| group_estimate(conversation, g, &none).tokens();
     let mut start = kept;
     if !open_exchange {
         let mut used: u64 = groups[kept..].iter().map(tokens).sum();
@@ -286,8 +325,7 @@ impl Worker {
     ) -> Result<bool, StoreError> {
         let keep = self.keep_tool_results();
         let all = self.conversation.entries().len();
-        let candidates = self.conversation.clear_candidates(0..all);
-        let cleared = &candidates[..candidates.len().saturating_sub(keep)];
+        let cleared = clearable(&self.conversation, 0..all, keep);
         if cleared.is_empty() {
             return Ok(false);
         }
@@ -355,10 +393,7 @@ impl Worker {
             }));
             return self.after_compaction(after);
         };
-        let cleared = span_cleared(&self.conversation, &span, self.keep_tool_results());
-        let cost = SpanCost::new(&span, |group| {
-            group_estimate(&self.conversation, group, &cleared)
-        });
+        let cost = SpanCost::new(&self.conversation, &span, self.keep_tool_results());
         if let Some(turn) = &mut self.turn {
             turn.compaction = Some(Box::new(Summarize {
                 trigger,
@@ -397,23 +432,16 @@ impl Worker {
         let Some(summarize) = self.turn.as_ref().and_then(|t| t.compaction.as_deref()) else {
             return Ok(());
         };
-        let instructions = summarize.instructions.as_deref();
-        let rest = rest_estimates(&self.conversation, overhead, instructions);
-        let Some((dropped, tokens)) = summarize.cost.fit(summarize.dropped, limit, rest) else {
+        let Some((dropped, messages, tokens)) = summarize.cost.request(
+            &self.conversation,
+            &summarize.span,
+            summarize.dropped,
+            overhead,
+            summarize.instructions.as_deref(),
+            limit,
+        ) else {
             return self.complete_summary(TOO_LARGE.to_owned());
         };
-        let cleared = span_cleared(
-            &self.conversation,
-            &summarize.span,
-            self.keep_tool_results(),
-        );
-        let messages = summary_messages(
-            &self.conversation,
-            &summarize.span,
-            dropped,
-            &cleared,
-            instructions,
-        );
         let tool_choice = summarize.tool_choice;
         if let Some(summarize) = self.turn.as_mut().and_then(|t| t.compaction.as_mut()) {
             summarize.dropped = dropped;
@@ -768,9 +796,8 @@ mod tests {
         assert_eq!(tail, 4);
     }
 
-    /// The summary request a loop builds that drops one group at a time
-    /// and estimates and builds the whole request again after each drop:
-    /// the groups left out, the messages and the estimate.
+    /// The summary request found by rebuilding and re-estimating it after
+    /// each dropped group.
     fn rebuilt(
         conversation: &Conversation,
         span: &[Range<usize>],
@@ -816,24 +843,6 @@ mod tests {
             }
             dropped += 1;
         }
-    }
-
-    /// The summary request as `send_summary` plans and builds it.
-    fn planned(
-        conversation: &Conversation,
-        span: &[Range<usize>],
-        dropped: usize,
-        keep: usize,
-        overhead: Estimate,
-        instructions: Option<&str>,
-        limit: u64,
-    ) -> Option<(usize, Vec<Message>, u64)> {
-        let cleared = span_cleared(conversation, span, keep);
-        let cost = SpanCost::new(span, |group| group_estimate(conversation, group, &cleared));
-        let rest = rest_estimates(conversation, overhead, instructions);
-        let (dropped, tokens) = cost.fit(dropped, limit, rest)?;
-        let messages = summary_messages(conversation, span, dropped, &cleared, instructions);
-        Some((dropped, messages, tokens))
     }
 
     /// The context item, `groups` groups of user inputs and assistant items
@@ -883,7 +892,8 @@ mod tests {
             assert_eq!(all.len(), groups + 1);
             let span = &all[..groups];
             let keep = groups % 3;
-            let instructions = (groups % 2 == 0).then_some("Keep the file names.");
+            let instructions = groups.is_multiple_of(2).then_some("Keep the file names.");
+            let cost = SpanCost::new(&conversation, span, keep);
             let request = |dropped, limit| {
                 let rebuilt = rebuilt(
                     &conversation,
@@ -894,15 +904,8 @@ mod tests {
                     instructions,
                     limit,
                 );
-                let planned = planned(
-                    &conversation,
-                    span,
-                    dropped,
-                    keep,
-                    overhead,
-                    instructions,
-                    limit,
-                );
+                let planned =
+                    cost.request(&conversation, span, dropped, overhead, instructions, limit);
                 (rebuilt, planned)
             };
             let limits = (0..groups)
@@ -925,22 +928,27 @@ mod tests {
     fn planning_estimates_each_span_group_once() {
         let span: Vec<Range<usize>> = (1..=10_000).map(|i| i..i + 1).collect();
         let mut calls = 0;
-        let cost = SpanCost::new(&span, |_| {
+        let from = sums(&span, |_| {
             calls += 1;
             let mut estimate = Estimate::default();
             estimate.bytes(400);
             estimate
         });
         assert_eq!(calls, 10_000);
-        let mut rest = Estimate::default();
-        rest.bytes(4_000);
+        let cost = SpanCost {
+            cleared: HashSet::new(),
+            from,
+        };
+        let mut estimate = Estimate::default();
+        estimate.bytes(4_000);
+        let rest = Rest {
+            whole: estimate,
+            partial: estimate,
+        };
         // The rest is 1,000 tokens and each group 100: 1,000 groups fit.
-        assert_eq!(cost.fit(0, 101_000, [rest, rest]), Some((9_000, 101_000)));
-        assert_eq!(
-            cost.fit(9_500, 101_000, [rest, rest]),
-            Some((9_500, 51_000))
-        );
-        assert_eq!(cost.fit(0, 999, [rest, rest]), None);
+        assert_eq!(cost.fit(0, 101_000, rest), Some((9_000, 101_000)));
+        assert_eq!(cost.fit(9_500, 101_000, rest), Some((9_500, 51_000)));
+        assert_eq!(cost.fit(0, 999, rest), None);
     }
 
     #[test]
