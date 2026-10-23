@@ -8,11 +8,11 @@ use serde::ser::{SerializeSeq, Serializer};
 use serde_json::{Map, Value, json};
 
 use super::attachment::Attachments;
-use super::body::{self, Array, Attachment, Prefixed, With};
+use super::body::{self, Array, Attachment, Entry, TextBlock, With};
 use super::http::HttpRequest;
 use super::message::{
     Emit, Endpoint, Messages, Part, Replay, RequestInput, ResultIds, Sent, StepOutput, StepStop,
-    ToolChoice, ToolDef, is_thinking, parse_arguments, wire_tool_id,
+    ToolChoice, ToolDef, ToolResultMessage, parse_arguments, wire_tool_id,
 };
 use super::retry::Failure;
 use super::tokens::normalize_usage;
@@ -126,31 +126,17 @@ struct Conversation<'a> {
     attachments: &'a Attachments<'a>,
 }
 
-/// A message of the `messages` array.
-#[derive(Serialize)]
-struct Entry<C> {
-    content: C,
-    role: &'static str,
-}
-
 impl Serialize for Conversation<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut out = serializer.serialize_seq(None)?;
-        let mut rest = self.messages.iter();
-        let mut results = None;
-        loop {
-            let at = rest.clone();
-            let Some(message) = rest.next() else {
-                break;
-            };
-            if let Sent::ToolResult(..) = message {
-                results.get_or_insert((at, 0)).1 += 1;
-                continue;
-            }
-            if let Some((from, count)) = results.take() {
-                out.serialize_element(&self.results(from, count))?;
+        let mut run: Vec<(&ToolResultMessage, &[StoredPart])> = Vec::new();
+        for message in self.messages.iter() {
+            if !run.is_empty() && !matches!(message, Sent::ToolResult(..)) {
+                out.serialize_element(&self.results(&run))?;
+                run.clear();
             }
             match message {
+                Sent::ToolResult(result, content) => run.push((result, content)),
                 Sent::User(parts) => out.serialize_element(&Entry {
                     content: self.content(parts),
                     role: "user",
@@ -165,36 +151,25 @@ impl Serialize for Conversation<'_> {
                         })?;
                     }
                 }
-                Sent::ToolResult(..) => {}
             }
         }
-        if let Some((from, count)) = results {
-            out.serialize_element(&self.results(from, count))?;
+        if !run.is_empty() {
+            out.serialize_element(&self.results(&run))?;
         }
         out.end()
     }
 }
 
 impl<'a> Conversation<'a> {
-    /// The user message of the `count` tool results that `from` yields
-    /// first.
-    fn results(
-        &self,
-        from: impl Iterator<Item = Sent<'a>> + Clone,
-        count: usize,
-    ) -> Entry<impl Serialize> {
+    /// The user message of a run of tool results and their content.
+    fn results(&self, run: &[(&'a ToolResultMessage, &'a [StoredPart])]) -> Entry<impl Serialize> {
         let blocks = Array(move || {
-            from.clone()
-                .take(count)
-                .filter_map(|message| match message {
-                    Sent::ToolResult(result, content) => Some(ToolResult {
-                        content: self.content(content),
-                        is_error: (!result.ok).then_some(true),
-                        tool_use_id: self.ids.of(&result.call_id),
-                        r#type: "tool_result",
-                    }),
-                    Sent::User(_) | Sent::Assistant(_) => None,
-                })
+            run.iter().map(|&(result, content)| ToolResult {
+                content: self.content(content),
+                is_error: (!result.ok).then_some(true),
+                tool_use_id: self.ids.of(&result.call_id),
+                r#type: "tool_result",
+            })
         });
         Entry {
             content: blocks,
@@ -226,12 +201,18 @@ struct ToolResult<'a, C> {
 /// An assistant message's content: `None` when it has no block.
 fn assistant_content(replay: Replay<'_>) -> Option<AssistantContent<'_>> {
     match replay {
-        Replay::Native { json, thinking } => {
+        Replay::Native {
+            json,
+            keep_thinking,
+        } => {
             let blocks = json.as_array()?;
             blocks
                 .iter()
-                .any(|block| thinking || !is_thinking(block))
-                .then_some(AssistantContent::Native { blocks, thinking })
+                .any(|block| keep_thinking || !is_thinking(block))
+                .then_some(AssistantContent::Native {
+                    blocks,
+                    keep_thinking,
+                })
         }
         Replay::Neutral(parts) => parts
             .iter()
@@ -240,8 +221,19 @@ fn assistant_content(replay: Replay<'_>) -> Option<AssistantContent<'_>> {
     }
 }
 
+/// Whether a content block is a thinking block.
+fn is_thinking(block: &Value) -> bool {
+    matches!(
+        block.get("type").and_then(Value::as_str),
+        Some("thinking" | "redacted_thinking")
+    )
+}
+
 enum AssistantContent<'a> {
-    Native { blocks: &'a [Value], thinking: bool },
+    Native {
+        blocks: &'a [Value],
+        keep_thinking: bool,
+    },
     Neutral(&'a [NeutralPart]),
 }
 
@@ -250,11 +242,11 @@ impl Serialize for AssistantContent<'_> {
         match *self {
             Self::Native {
                 blocks,
-                thinking: true,
+                keep_thinking: true,
             } => blocks.serialize(serializer),
             Self::Native {
                 blocks,
-                thinking: false,
+                keep_thinking: false,
             } => serializer.collect_seq(blocks.iter().filter(|block| !is_thinking(block))),
             Self::Neutral(parts) => serializer.collect_seq(parts.iter().filter_map(neutral_block)),
         }
@@ -264,47 +256,29 @@ impl Serialize for AssistantContent<'_> {
 /// A neutral part's block: text that is not empty, or a tool call.
 fn neutral_block(part: &NeutralPart) -> Option<NeutralBlock<'_>> {
     match part {
-        NeutralPart::Text { text } if !text.is_empty() => Some(NeutralBlock::Text(text)),
+        NeutralPart::Text { text } if !text.is_empty() => {
+            Some(NeutralBlock::Text(TextBlock::new("text", "", text)))
+        }
         NeutralPart::ToolCall {
             call_id,
             name,
             args,
             ..
-        } => Some(NeutralBlock::ToolUse {
-            call_id,
+        } => Some(NeutralBlock::ToolUse(ToolUse {
+            id: wire_tool_id(call_id),
+            input: ToolInput(args),
             name,
-            args,
-        }),
+            r#type: "tool_use",
+        })),
         NeutralPart::Text { .. } | NeutralPart::Reasoning { .. } => None,
     }
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
 enum NeutralBlock<'a> {
-    Text(&'a str),
-    ToolUse {
-        call_id: &'a str,
-        name: &'a str,
-        args: &'a str,
-    },
-}
-
-impl Serialize for NeutralBlock<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match *self {
-            Self::Text(text) => TextBlock::new("", text).serialize(serializer),
-            Self::ToolUse {
-                call_id,
-                name,
-                args,
-            } => ToolUse {
-                id: wire_tool_id(call_id),
-                input: ToolInput(args),
-                name,
-                r#type: "tool_use",
-            }
-            .serialize(serializer),
-        }
-    }
+    Text(TextBlock<'a>),
+    ToolUse(ToolUse<'a>),
 }
 
 #[derive(Serialize)]
@@ -328,21 +302,6 @@ impl Serialize for ToolInput<'_> {
     }
 }
 
-#[derive(Serialize)]
-struct TextBlock<'a> {
-    text: Prefixed<'a>,
-    r#type: &'static str,
-}
-
-impl<'a> TextBlock<'a> {
-    fn new(prefix: &'static str, text: &'a str) -> Self {
-        Self {
-            text: Prefixed { prefix, text },
-            r#type: "text",
-        }
-    }
-}
-
 /// A content block of a user message or tool result; an attachment is
 /// read when the block is written.
 struct ContentBlock<'a> {
@@ -352,20 +311,16 @@ struct ContentBlock<'a> {
 
 impl Serialize for ContentBlock<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let part = match self.part {
-            Part::Text { prefix, text } => {
-                return TextBlock::new(prefix, text).serialize(serializer);
-            }
-            Part::Attachment(part) => part,
-        };
-        match Attachment::of(part, self.attachments) {
+        match Attachment::of(self.part, self.attachments) {
             Attachment::Image { media_type, data } => {
                 Base64Block::new("image", media_type, &data).serialize(serializer)
             }
             Attachment::File {
                 media_type, data, ..
             } => Base64Block::new("document", media_type, &data).serialize(serializer),
-            Attachment::Text(text) => TextBlock::new("", &text).serialize(serializer),
+            Attachment::Text { prefix, text } => {
+                TextBlock::new("text", prefix, &text).serialize(serializer)
+            }
         }
     }
 }

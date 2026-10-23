@@ -206,19 +206,6 @@ fn prompt_content(dropped: usize, instructions: Option<&str>) -> [StoredPart; 1]
     }]
 }
 
-/// The summary request's messages: the context item, the span groups
-/// from `dropped` on with the results in `cleared` cleared, then `prompt`.
-fn summary_messages<'a>(
-    conversation: &'a Conversation,
-    span: &'a [Range<usize>],
-    dropped: usize,
-    cleared: &'a HashSet<usize>,
-    prompt: &'a [StoredPart],
-) -> Messages<'a> {
-    let sent = span.get(dropped..).unwrap_or_default();
-    Messages::summary(conversation.messages(), sent, cleared, prompt)
-}
-
 /// The groups the summary replaces and where the tail starts; `None` when
 /// the span is empty or holds compaction items only. `budget` caps the
 /// tail's estimate beyond the groups it always keeps: every group after
@@ -420,7 +407,7 @@ impl Worker {
         let limit = caps.window.saturating_sub(SUMMARY_RESERVE);
         let system = self.system();
         let overhead = request_overhead(binding.provider.dialect, &system, &self.tools);
-        let Some(summarize) = self.turn.as_ref().and_then(|t| t.compaction.as_deref()) else {
+        let Some(summarize) = self.turn.as_mut().and_then(|t| t.compaction.as_deref_mut()) else {
             return Ok(());
         };
         let Some((dropped, tokens)) = summarize.cost.request(
@@ -432,17 +419,11 @@ impl Worker {
         ) else {
             return self.complete_summary(TOO_LARGE.to_owned());
         };
-        if let Some(summarize) = self.turn.as_mut().and_then(|t| t.compaction.as_mut()) {
-            summarize.dropped = dropped;
-        }
-        let Some(summarize) = self.turn.as_ref().and_then(|t| t.compaction.as_deref()) else {
-            return Ok(());
-        };
+        summarize.dropped = dropped;
         let prompt = prompt_content(dropped, summarize.instructions.as_deref());
-        let messages = summary_messages(
-            &self.conversation,
-            &summarize.span,
-            dropped,
+        let messages = Messages::summary(
+            self.conversation.messages(),
+            summarize.sent(),
             &summarize.cost.cleared,
             &prompt,
         );
@@ -719,8 +700,8 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{Dialect, Origin, Usage};
-    use crate::provider::test_support::assert_body;
+    use crate::protocol::{Origin, Usage};
+    use crate::provider::oracle::owned;
     use crate::provider::{CLEARED_RESULT, Message};
     use crate::store::{Clear, CompactionRecord, Record, UserRecord};
     use crate::worker::conversation::tests::{assistant, conversation, result};
@@ -884,10 +865,6 @@ mod tests {
         records
     }
 
-    /// The planned summary request of each case equals the one rebuilt
-    /// after each drop: the same groups left out, the same estimate, and a
-    /// body byte for byte the body the reference encoder builds from the
-    /// rebuilt messages.
     #[test]
     fn planned_summary_requests_equal_the_ones_rebuilt_after_each_drop() {
         let mut overhead = Estimate::default();
@@ -900,7 +877,6 @@ mod tests {
             let keep = groups % 3;
             let instructions = groups.is_multiple_of(2).then_some("Keep the file names.");
             let cost = SpanCost::new(&conversation, span, keep);
-            let dialects = [Dialect::Anthropic, Dialect::Responses, Dialect::Chat];
             let from_scratch = |dropped, limit| {
                 rebuilt(
                     &conversation,
@@ -916,7 +892,7 @@ mod tests {
                 .filter_map(|dropped| from_scratch(dropped, u64::MAX))
                 .map(|(_, _, tokens)| tokens)
                 .chain([0]);
-            for (case, limit) in limits.enumerate() {
+            for limit in limits {
                 for start in [0, groups / 2, groups] {
                     let rebuilt = from_scratch(start, limit);
                     let planned = cost.request(&conversation, start, overhead, instructions, limit);
@@ -932,9 +908,13 @@ mod tests {
                         continue;
                     };
                     let prompt = prompt_content(dropped, instructions);
-                    let messages =
-                        summary_messages(&conversation, span, dropped, &cost.cleared, &prompt);
-                    assert_body(dialects[(groups + case) % 3], messages, &expected);
+                    let messages = Messages::summary(
+                        conversation.messages(),
+                        &span[dropped..],
+                        &cost.cleared,
+                        &prompt,
+                    );
+                    assert_eq!(owned(messages), expected, "{what}");
                 }
             }
         }

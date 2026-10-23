@@ -2,14 +2,13 @@
 //! event stream.
 
 use std::borrow::Cow;
-use std::fmt;
 
 use serde::Serialize;
 use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Value, json};
 
 use super::attachment::Attachments;
-use super::body::{self, Array, Attachment, DataUrl, Pieces, Prefixed};
+use super::body::{self, Array, Attachment, DataUrl, TextBlock, Texts};
 use super::codec::{bearer_request, content_filter_stop, refusal_stop, tool_choice};
 use super::http::HttpRequest;
 use super::message::{
@@ -228,19 +227,7 @@ impl Serialize for Output<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let parts = flagless(self.ok, self.content);
         if parts.clone().all(|part| matches!(part, Part::Text { .. })) {
-            return Pieces(|f: &mut fmt::Formatter<'_>| {
-                for (at, part) in parts.clone().enumerate() {
-                    if at > 0 {
-                        f.write_str("\n")?;
-                    }
-                    if let Part::Text { prefix, text } = part {
-                        f.write_str(prefix)?;
-                        f.write_str(text)?;
-                    }
-                }
-                Ok(())
-            })
-            .serialize(serializer);
+            return Texts(parts).serialize(serializer);
         }
         let attachments = self.attachments;
         serializer.collect_seq(parts.map(|part| ContentPart { part, attachments }))
@@ -271,21 +258,6 @@ impl Serialize for UserContent<'_> {
 }
 
 #[derive(Serialize)]
-struct InputText<'a> {
-    text: Prefixed<'a>,
-    r#type: &'static str,
-}
-
-impl<'a> InputText<'a> {
-    fn new(prefix: &'static str, text: &'a str) -> Self {
-        Self {
-            text: Prefixed { prefix, text },
-            r#type: "input_text",
-        }
-    }
-}
-
-#[derive(Serialize)]
 struct InputImage<'a> {
     image_url: DataUrl<'a>,
     r#type: &'static str,
@@ -306,13 +278,7 @@ struct ContentPart<'a> {
 
 impl Serialize for ContentPart<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let part = match self.part {
-            Part::Text { prefix, text } => {
-                return InputText::new(prefix, text).serialize(serializer);
-            }
-            Part::Attachment(part) => part,
-        };
-        match Attachment::of(part, self.attachments) {
+        match Attachment::of(self.part, self.attachments) {
             Attachment::Image { media_type, data } => InputImage {
                 image_url: DataUrl {
                     media_type,
@@ -334,7 +300,9 @@ impl Serialize for ContentPart<'_> {
                 r#type: "input_file",
             }
             .serialize(serializer),
-            Attachment::Text(text) => InputText::new("", &text).serialize(serializer),
+            Attachment::Text { prefix, text } => {
+                TextBlock::new("input_text", prefix, &text).serialize(serializer)
+            }
         }
     }
 }

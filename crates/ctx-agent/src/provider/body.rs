@@ -11,12 +11,12 @@ use serde::ser::{SerializeMap, Serializer};
 use serde_json::{Map, Value};
 
 use super::attachment::{Attachments, Rendered};
+use super::message::Part;
 use crate::base64;
-use crate::store::StoredPart;
 
 /// `body` as compact JSON.
 pub(super) fn to_vec(body: &impl Serialize) -> Vec<u8> {
-    serde_json::to_vec(body).expect("a request body has string keys and goes into memory")
+    serde_json::to_vec(body).expect("a request body serializes into a Vec")
 }
 
 /// A JSON array of what `F` yields, made each time it is written.
@@ -31,6 +31,13 @@ where
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_seq((self.0)())
     }
+}
+
+/// A message of the `messages` array.
+#[derive(Serialize)]
+pub(super) struct Entry<C> {
+    pub(super) content: C,
+    pub(super) role: &'static str,
 }
 
 /// A JSON string that `F` writes in pieces.
@@ -61,6 +68,47 @@ impl Serialize for Prefixed<'_> {
             f.write_str(self.text)
         })
         .serialize(serializer)
+    }
+}
+
+/// The text parts of a tool result joined with newlines, as one string.
+pub(super) struct Texts<I>(pub(super) I);
+
+impl<'a, I: Iterator<Item = Part<'a>> + Clone> Serialize for Texts<I> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Pieces(|f: &mut fmt::Formatter<'_>| {
+            let mut texts = self.0.clone().filter_map(|part| match part {
+                Part::Text { prefix, text } => Some((prefix, text)),
+                Part::Image { .. } | Part::File { .. } => None,
+            });
+            if let Some((prefix, text)) = texts.next() {
+                f.write_str(prefix)?;
+                f.write_str(text)?;
+            }
+            for (prefix, text) in texts {
+                f.write_str("\n")?;
+                f.write_str(prefix)?;
+                f.write_str(text)?;
+            }
+            Ok(())
+        })
+        .serialize(serializer)
+    }
+}
+
+/// A text block of type `kind`.
+#[derive(Serialize)]
+pub(super) struct TextBlock<'a> {
+    text: Prefixed<'a>,
+    r#type: &'static str,
+}
+
+impl<'a> TextBlock<'a> {
+    pub(super) fn new(kind: &'static str, prefix: &'static str, text: &'a str) -> Self {
+        Self {
+            text: Prefixed { prefix, text },
+            r#type: kind,
+        }
     }
 }
 
@@ -112,18 +160,8 @@ impl<T: Serialize> Serialize for With<'_, T> {
     }
 }
 
-/// The `{"type": "ephemeral"}` cache breakpoint.
-#[derive(Clone, Copy, Serialize)]
-pub(super) struct Ephemeral {
-    r#type: &'static str,
-}
-
-pub(super) const EPHEMERAL: Ephemeral = Ephemeral {
-    r#type: "ephemeral",
-};
-
-/// An attachment as the dialect's native block, its bytes in base64, or
-/// the text that stands for it.
+/// A content part as it is written: an image or file with its bytes in
+/// base64 for the dialect's native block, or text.
 pub(super) enum Attachment<'a> {
     Image {
         media_type: &'a str,
@@ -134,21 +172,33 @@ pub(super) enum Attachment<'a> {
         media_type: &'a str,
         data: String,
     },
-    Text(Cow<'a, str>),
+    /// `prefix`, then `text`: a text part, or the text that stands for an
+    /// attachment.
+    Text {
+        prefix: &'static str,
+        text: Cow<'a, str>,
+    },
 }
 
 impl<'a> Attachment<'a> {
     /// `part` rendered by `attachments`.
-    pub(super) fn of(part: &'a StoredPart, attachments: &Attachments<'_>) -> Self {
+    pub(super) fn of(part: Part<'a>, attachments: &Attachments<'_>) -> Self {
         match part {
-            StoredPart::Image { media_type, file } => match attachments.image(media_type, file) {
+            Part::Text { prefix, text } => Self::Text {
+                prefix,
+                text: text.into(),
+            },
+            Part::Image { media_type, file } => match attachments.image(media_type, file) {
                 Rendered::Native(bytes) => Self::Image {
                     media_type,
                     data: base64::encode(&bytes),
                 },
-                Rendered::Text(text) => Self::Text(text.into()),
+                Rendered::Text(text) => Self::Text {
+                    prefix: "",
+                    text: text.into(),
+                },
             },
-            StoredPart::File {
+            Part::File {
                 name,
                 media_type,
                 file,
@@ -158,9 +208,11 @@ impl<'a> Attachment<'a> {
                     media_type,
                     data: base64::encode(&bytes),
                 },
-                Rendered::Text(text) => Self::Text(text.into()),
+                Rendered::Text(text) => Self::Text {
+                    prefix: "",
+                    text: text.into(),
+                },
             },
-            StoredPart::Text { text } => Self::Text(text.into()),
         }
     }
 }

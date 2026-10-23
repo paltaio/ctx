@@ -238,7 +238,7 @@ struct Lines {
     base: u64,
     /// The bytes of `buf` before the next line.
     used: usize,
-    /// The bytes of `buf` before this hold no `\n` after `used`.
+    /// `buf[used..scanned]` holds no `\n`.
     scanned: usize,
 }
 

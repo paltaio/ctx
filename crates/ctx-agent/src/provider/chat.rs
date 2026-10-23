@@ -9,7 +9,7 @@ use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Map, Value, json};
 
 use super::attachment::{Attachments, Rendered};
-use super::body::{self, Array, DataUrl, EPHEMERAL, Ephemeral, Pieces, Prefixed, With};
+use super::body::{self, Array, DataUrl, Entry, Pieces, Prefixed, Texts, With};
 use super::codec::{bearer_request, content_filter_stop, refusal_stop, tool_choice};
 use super::http::HttpRequest;
 use super::message::{
@@ -108,13 +108,6 @@ struct Conversation<'a> {
     attachments: &'a Attachments<'a>,
 }
 
-/// A message of the `messages` array.
-#[derive(Serialize)]
-struct Entry<C> {
-    content: C,
-    role: &'static str,
-}
-
 #[derive(Serialize)]
 struct ToolMessage<'a, C> {
     content: C,
@@ -133,21 +126,13 @@ impl Serialize for Conversation<'_> {
                 SystemRole::System => "system",
                 SystemRole::Developer => "developer",
             };
-            if cache_control {
-                let part = TextPart::new(true, "", input.system);
-                out.serialize_element(&Entry {
-                    content: [part],
-                    role,
-                })?;
-            } else {
-                out.serialize_element(&Entry {
-                    content: input.system,
-                    role,
-                })?;
-            }
+            out.serialize_element(&Entry {
+                content: TextContent::new(cache_control, input.system),
+                role,
+            })?;
         }
         let attachments = self.attachments;
-        let mut moved: Vec<&StoredPart> = Vec::new();
+        let mut moved: Vec<Part<'_>> = Vec::new();
         let mut rest = input.messages.iter().peekable();
         while let Some(message) = rest.next() {
             if !matches!(message, Sent::ToolResult(..)) && !moved.is_empty() {
@@ -162,25 +147,16 @@ impl Serialize for Conversation<'_> {
             match message {
                 Sent::ToolResult(result, content) => {
                     let parts = flagless(result.ok, content);
-                    moved.extend(parts.clone().filter_map(|part| match part {
-                        Part::Attachment(part) => Some(part),
-                        Part::Text { .. } => None,
-                    }));
-                    let texts = Texts(parts);
-                    let tool_call_id = self.ids.of(&result.call_id);
-                    if last && moved.is_empty() {
-                        out.serialize_element(&ToolMessage {
-                            content: [TextPart::joined(true, texts)],
-                            role: "tool",
-                            tool_call_id,
-                        })?;
-                    } else {
-                        out.serialize_element(&ToolMessage {
-                            content: texts,
-                            role: "tool",
-                            tool_call_id,
-                        })?;
-                    }
+                    moved.extend(
+                        parts
+                            .clone()
+                            .filter(|part| !matches!(part, Part::Text { .. })),
+                    );
+                    out.serialize_element(&ToolMessage {
+                        content: TextContent::new(last && moved.is_empty(), Texts(parts)),
+                        role: "tool",
+                        tool_call_id: self.ids.of(&result.call_id),
+                    })?;
                 }
                 Sent::User(parts) => out.serialize_element(&Entry {
                     content: UserContent {
@@ -206,34 +182,27 @@ impl Serialize for Conversation<'_> {
     }
 }
 
-/// The text parts of a tool result joined with newlines, as one string.
-struct Texts<I>(I);
+/// Text content: a string, or one text part carrying a cache breakpoint.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum TextContent<T> {
+    Plain(T),
+    Marked([TextPart<T>; 1]),
+}
 
-impl<'a, I: Iterator<Item = Part<'a>> + Clone> Serialize for Texts<I> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        Pieces(|f: &mut fmt::Formatter<'_>| {
-            let mut texts = self.0.clone().filter_map(|part| match part {
-                Part::Text { prefix, text } => Some((prefix, text)),
-                Part::Attachment(_) => None,
-            });
-            if let Some((prefix, text)) = texts.next() {
-                f.write_str(prefix)?;
-                f.write_str(text)?;
-            }
-            for (prefix, text) in texts {
-                f.write_str("\n")?;
-                f.write_str(prefix)?;
-                f.write_str(text)?;
-            }
-            Ok(())
-        })
-        .serialize(serializer)
+impl<T> TextContent<T> {
+    fn new(mark: bool, text: T) -> Self {
+        if mark {
+            Self::Marked([TextPart::with(true, text)])
+        } else {
+            Self::Plain(text)
+        }
     }
 }
 
 /// The user message of the parts a run of tool results moved out.
 struct Moved<'a> {
-    parts: &'a [&'a StoredPart],
+    parts: &'a [Part<'a>],
     /// The last part carries a cache breakpoint.
     mark: bool,
     attachments: &'a Attachments<'a>,
@@ -241,19 +210,8 @@ struct Moved<'a> {
 
 impl Serialize for Moved<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let count = self.parts.len();
-        let content = Array(|| {
-            self.parts
-                .iter()
-                .enumerate()
-                .map(move |(at, part)| ContentPart {
-                    part: Part::of(part),
-                    mark: self.mark && at + 1 == count,
-                    attachments: self.attachments,
-                })
-        });
         Entry {
-            content,
+            content: content_parts(self.parts.iter().copied(), self.mark, self.attachments),
             role: "user",
         }
         .serialize(serializer)
@@ -274,20 +232,40 @@ impl Serialize for UserContent<'_> {
         if let ([StoredPart::Text { text }], false) = (self.parts, self.mark) {
             return serializer.serialize_str(text);
         }
-        let count = self.parts.len();
-        Array(|| {
-            self.parts
-                .iter()
-                .enumerate()
-                .map(move |(at, part)| ContentPart {
-                    part: Part::of(part),
-                    mark: self.mark && at + 1 == count,
-                    attachments: self.attachments,
-                })
-        })
-        .serialize(serializer)
+        content_parts(self.parts.iter().map(Part::of), self.mark, self.attachments)
+            .serialize(serializer)
     }
 }
+
+/// `parts` as a part array; with `mark`, the last part carries a cache
+/// breakpoint.
+fn content_parts<'a>(
+    parts: impl ExactSizeIterator<Item = Part<'a>> + Clone,
+    mark: bool,
+    attachments: &'a Attachments<'a>,
+) -> impl Serialize {
+    let count = parts.len();
+    Array(move || {
+        parts
+            .clone()
+            .enumerate()
+            .map(move |(at, part)| ContentPart {
+                part,
+                mark: mark && at + 1 == count,
+                attachments,
+            })
+    })
+}
+
+/// The `{"type": "ephemeral"}` cache breakpoint.
+#[derive(Clone, Copy, Serialize)]
+struct Ephemeral {
+    r#type: &'static str,
+}
+
+const EPHEMERAL: Ephemeral = Ephemeral {
+    r#type: "ephemeral",
+};
 
 #[derive(Serialize)]
 struct TextPart<T> {
@@ -299,12 +277,12 @@ struct TextPart<T> {
 
 impl<'a> TextPart<Prefixed<'a>> {
     fn new(mark: bool, prefix: &'static str, text: &'a str) -> Self {
-        TextPart::joined(mark, Prefixed { prefix, text })
+        TextPart::with(mark, Prefixed { prefix, text })
     }
 }
 
 impl<T> TextPart<T> {
-    fn joined(mark: bool, text: T) -> Self {
+    fn with(mark: bool, text: T) -> Self {
         Self {
             cache_control: mark.then_some(EPHEMERAL),
             text,
@@ -337,43 +315,35 @@ struct ContentPart<'a> {
 
 impl Serialize for ContentPart<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let cache_control = self.mark.then_some(EPHEMERAL);
         match self.part {
             Part::Text { prefix, text } => {
                 TextPart::new(self.mark, prefix, text).serialize(serializer)
             }
-            Part::Attachment(StoredPart::Image { media_type, file }) => {
-                match self.attachments.image(media_type, file) {
-                    Rendered::Native(bytes) => {
-                        let data = base64::encode(&bytes);
-                        drop(bytes);
-                        ImagePart {
-                            cache_control,
-                            image_url: ImageUrl {
-                                url: DataUrl {
-                                    media_type,
-                                    base64: &data,
-                                },
+            Part::Image { media_type, file } => match self.attachments.image(media_type, file) {
+                Rendered::Native(bytes) => {
+                    let data = base64::encode(&bytes);
+                    drop(bytes);
+                    ImagePart {
+                        cache_control: self.mark.then_some(EPHEMERAL),
+                        image_url: ImageUrl {
+                            url: DataUrl {
+                                media_type,
+                                base64: &data,
                             },
-                            r#type: "image_url",
-                        }
-                        .serialize(serializer)
+                        },
+                        r#type: "image_url",
                     }
-                    Rendered::Text(text) => {
-                        TextPart::new(self.mark, "", &text).serialize(serializer)
-                    }
+                    .serialize(serializer)
                 }
-            }
-            Part::Attachment(StoredPart::File {
+                Rendered::Text(text) => TextPart::new(self.mark, "", &text).serialize(serializer),
+            },
+            Part::File {
                 name,
                 media_type,
                 file,
-            }) => {
+            } => {
                 let text = self.attachments.file_text(name, media_type, file);
                 TextPart::new(self.mark, "", &text).serialize(serializer)
-            }
-            Part::Attachment(StoredPart::Text { text }) => {
-                TextPart::new(self.mark, "", text).serialize(serializer)
             }
         }
     }
@@ -480,12 +450,10 @@ impl Serialize for AssistantView<'_> {
                     Ok(())
                 });
                 let mut message = serializer.serialize_map(None)?;
-                match (has_text, mark) {
-                    (false, _) => message.serialize_entry("content", &())?,
-                    (true, false) => message.serialize_entry("content", &text)?,
-                    (true, true) => {
-                        message.serialize_entry("content", &[TextPart::joined(true, text)])?;
-                    }
+                if has_text {
+                    message.serialize_entry("content", &TextContent::new(mark, text))?;
+                } else {
+                    message.serialize_entry("content", &())?;
                 }
                 if let Some(field) = empty {
                     message.serialize_entry(field, &EmptyEcho(field))?;

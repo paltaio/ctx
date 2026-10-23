@@ -222,7 +222,7 @@ fn fold_segment(
     path: &Path,
 ) -> io::Result<(Option<Summary>, Vec<SkippedLine>)> {
     let mut first = Vec::new();
-    let read = reader.read_until(b'\n', &mut first)?;
+    let end = reader.read_until(b'\n', &mut first)? as u64;
     let header = match first.split_last() {
         Some((b'\n', line)) => match ScanLine::parse(line) {
             Some((ScanLine::Header(header), _)) => header,
@@ -230,8 +230,6 @@ fn fold_segment(
         },
         _ => return Ok((None, Vec::new())),
     };
-    drop(first);
-    let end = read as u64;
     let mut summary = header_summary(*header, 1, end);
     let mut skips = Vec::new();
     each_line(reader, end, 1, |number, offset, line| {

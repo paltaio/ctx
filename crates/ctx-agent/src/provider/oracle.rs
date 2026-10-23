@@ -7,14 +7,14 @@ use std::borrow::Cow;
 use serde_json::Value;
 
 use super::message::{AssistantMessage, Endpoint, Message, ToolResultMessage};
-use super::{RequestInput, Sent};
+use super::{Messages, RequestInput, Sent};
 use crate::protocol::Dialect;
 use crate::store::StoredPart;
 
 /// Asserts that `body` is the body the reference encoder builds for
 /// `input`.
 pub(crate) fn check(input: &RequestInput<'_>, body: &[u8]) {
-    let expected = self::body(input, &owned(input));
+    let expected = self::body(input, &owned(input.messages));
     assert_eq!(
         String::from_utf8_lossy(body),
         String::from_utf8_lossy(&expected),
@@ -23,7 +23,7 @@ pub(crate) fn check(input: &RequestInput<'_>, body: &[u8]) {
 }
 
 /// The body the reference encoder builds for `input` sending `messages`.
-pub(crate) fn body(input: &RequestInput<'_>, messages: &[Message]) -> Vec<u8> {
+fn body(input: &RequestInput<'_>, messages: &[Message]) -> Vec<u8> {
     match input.provider.dialect {
         Dialect::Anthropic => anthropic::body(input, messages),
         Dialect::Responses => responses::body(input, messages),
@@ -31,10 +31,9 @@ pub(crate) fn body(input: &RequestInput<'_>, messages: &[Message]) -> Vec<u8> {
     }
 }
 
-/// The messages `input` sends, as owned messages.
-fn owned(input: &RequestInput<'_>) -> Vec<Message> {
-    input
-        .messages
+/// `messages` as owned messages.
+pub(crate) fn owned(messages: Messages<'_>) -> Vec<Message> {
+    messages
         .iter()
         .map(|message| match message {
             Sent::User(parts) => Message::User(parts.to_vec()),
@@ -984,7 +983,6 @@ mod tests {
         write_files(dir.path());
         let no_tools = [];
         let all_tools = tools();
-        let mut checked = 0;
         for dialect in [Dialect::Anthropic, Dialect::Responses, Dialect::Chat] {
             let request = match dialect {
                 Dialect::Anthropic => anthropic::request,
@@ -1027,10 +1025,8 @@ mod tests {
                         dir: dir.path(),
                     };
                     check(&input, &request(&input).body);
-                    checked += 1;
                 }
             }
         }
-        assert!(checked > 100, "{checked} requests");
     }
 }

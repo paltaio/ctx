@@ -144,19 +144,17 @@ impl<'a> Messages<'a> {
         let last = self.summary.map(|summary| Sent::User(summary.last));
         (0..head)
             .chain(groups.iter().flat_map(Range::clone))
-            .filter_map(move |index| {
-                Some(match all.get(index)? {
-                    Message::User(parts) => Sent::User(parts),
-                    Message::Assistant(assistant) => Sent::Assistant(assistant),
-                    Message::ToolResult(result) => {
-                        let content = if cleared.is_some_and(|cleared| cleared.contains(&index)) {
-                            cleared_content()
-                        } else {
-                            &result.content
-                        };
-                        Sent::ToolResult(result, content)
-                    }
-                })
+            .map(move |index| match &all[index] {
+                Message::User(parts) => Sent::User(parts),
+                Message::Assistant(assistant) => Sent::Assistant(assistant),
+                Message::ToolResult(result) => {
+                    let content = if cleared.is_some_and(|cleared| cleared.contains(&index)) {
+                        cleared_content()
+                    } else {
+                        &result.content
+                    };
+                    Sent::ToolResult(result, content)
+                }
             })
             .chain(last)
     }
@@ -176,16 +174,35 @@ fn cleared_content() -> &'static [StoredPart] {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Part<'a> {
     /// `prefix`, then `text`.
-    Text { prefix: &'static str, text: &'a str },
-    /// An image or file part.
-    Attachment(&'a StoredPart),
+    Text {
+        prefix: &'static str,
+        text: &'a str,
+    },
+    Image {
+        media_type: &'a str,
+        file: &'a str,
+    },
+    File {
+        name: &'a str,
+        media_type: &'a str,
+        file: &'a str,
+    },
 }
 
 impl<'a> Part<'a> {
     pub(super) fn of(part: &'a StoredPart) -> Self {
         match part {
             StoredPart::Text { text } => Self::Text { prefix: "", text },
-            StoredPart::Image { .. } | StoredPart::File { .. } => Self::Attachment(part),
+            StoredPart::Image { media_type, file } => Self::Image { media_type, file },
+            StoredPart::File {
+                name,
+                media_type,
+                file,
+            } => Self::File {
+                name,
+                media_type,
+                file,
+            },
         }
     }
 }
@@ -289,9 +306,11 @@ impl RequestInput<'_> {
 /// How an assistant message is sent back to a provider.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Replay<'a> {
-    /// The native output as received; without its thinking blocks when
-    /// `thinking` is false.
-    Native { json: &'a Value, thinking: bool },
+    /// The native output as received.
+    Native {
+        json: &'a Value,
+        keep_thinking: bool,
+    },
     /// The parts. Codecs send the text and tool call parts, in order, and
     /// render a call from its id, name and arguments, ignoring its
     /// `extras`.
@@ -312,17 +331,9 @@ impl AssistantMessage {
         }
         Replay::Native {
             json: &self.native.json,
-            thinking: !(self.drop_thinking && binding && to.dialect == Dialect::Anthropic),
+            keep_thinking: !(self.drop_thinking && binding && to.dialect == Dialect::Anthropic),
         }
     }
-}
-
-/// Whether an Anthropic content block is a thinking block.
-pub(super) fn is_thinking(block: &Value) -> bool {
-    matches!(
-        block.get("type").and_then(Value::as_str),
-        Some("thinking" | "redacted_thinking")
-    )
 }
 
 impl From<UserRecord> for Message {
@@ -595,7 +606,7 @@ mod tests {
             message.replay(&same, false),
             Replay::Native {
                 json: &message.native.json,
-                thinking: true
+                keep_thinking: true
             }
         );
     }
@@ -656,30 +667,31 @@ mod tests {
     }
 
     #[test]
-    fn dropped_thinking_leaves_the_thinking_blocks_out_on_a_binding_model() {
+    fn dropped_thinking_replays_native_without_thinking_on_a_binding_model() {
         let mut message = message(assistant());
         let same = endpoint(Dialect::Anthropic, "claude-opus-5-5");
-        let native = |thinking| Replay::Native {
-            json: &message.native.json,
-            thinking,
-        };
-        assert_eq!(message.replay(&same, true), native(true));
+        assert_eq!(
+            message.replay(&same, true),
+            Replay::Native {
+                json: &message.native.json,
+                keep_thinking: true
+            }
+        );
         message.drop_thinking = true;
-        let native = |thinking| Replay::Native {
-            json: &message.native.json,
-            thinking,
-        };
-        assert_eq!(message.replay(&same, false), native(true));
-        assert_eq!(message.replay(&same, true), native(false));
-        let kept: Vec<bool> = message
-            .native
-            .json
-            .as_array()
-            .expect("blocks")
-            .iter()
-            .map(is_thinking)
-            .collect();
-        assert_eq!(kept, [true, true, false, false]);
+        assert_eq!(
+            message.replay(&same, false),
+            Replay::Native {
+                json: &message.native.json,
+                keep_thinking: true
+            }
+        );
+        assert_eq!(
+            message.replay(&same, true),
+            Replay::Native {
+                json: &message.native.json,
+                keep_thinking: false
+            }
+        );
     }
 
     #[test]
@@ -818,7 +830,7 @@ mod tests {
             flagless(ok, content)
                 .map(|part| match part {
                     Part::Text { prefix, text } => (prefix, text.to_owned()),
-                    Part::Attachment(_) => ("", "<image>".to_owned()),
+                    Part::Image { .. } | Part::File { .. } => ("", "<image>".to_owned()),
                 })
                 .collect()
         };
@@ -866,7 +878,7 @@ mod tests {
         let Message::Assistant(assistant) = &all[2] else {
             unreachable!("an assistant message");
         };
-        let content = |at: usize| match &all[at] {
+        let result_at = |at: usize| match &all[at] {
             Message::ToolResult(result) => result,
             _ => unreachable!("a tool result"),
         };
@@ -875,8 +887,8 @@ mod tests {
             [
                 Sent::User(&[text("context")]),
                 Sent::Assistant(assistant),
-                Sent::ToolResult(content(3), &[text("r1")]),
-                Sent::ToolResult(content(4), &[text(CLEARED_RESULT)]),
+                Sent::ToolResult(result_at(3), &[text("r1")]),
+                Sent::ToolResult(result_at(4), &[text(CLEARED_RESULT)]),
                 Sent::User(&prompt),
             ]
         );
