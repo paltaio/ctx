@@ -25,7 +25,8 @@ use crate::internal::ShutdownReason;
 use crate::log::{self, Level};
 use crate::protocol::{Event, Log, LogLevel, Request, SessionDeleted};
 use crate::store::{
-    Activity, IndexEntry, StateDir, StoreError, SupervisorLock, SupervisorMode, store_cap,
+    Activity, IndexEntry, StateDir, StoreError, SupervisorLock, SupervisorMode, Unreadable,
+    store_cap,
 };
 use crate::transport::{Settings, serve_stdio};
 
@@ -191,9 +192,7 @@ impl Hub {
                 "removed the incomplete session directory {sid}"
             ));
         }
-        for unreadable in &scan.unreadable {
-            log::warn(unreadable);
-        }
+        warn_unreadable(&scan.unreadable, cap.max_store_bytes);
         let unreadable = scan.unreadable_sizes();
         let readers = reader_count(&boot.limits, stdio);
         let limits = Limits {
@@ -631,6 +630,20 @@ impl Hub {
             }
             Err(e) => log::warn(format_args!("eviction: {e}")),
         }
+    }
+}
+
+/// Warns about each session directory the start scan left out as
+/// unreadable, then about their total bytes, which count against the cap.
+fn warn_unreadable(unreadable: &[Unreadable], cap: u64) {
+    for dir in unreadable {
+        log::warn(dir);
+    }
+    if !unreadable.is_empty() {
+        let bytes: u64 = unreadable.iter().map(|dir| dir.size).sum();
+        log::warn(format_args!(
+            "{bytes} bytes of sessions this build cannot read count against max_store_bytes {cap}"
+        ));
     }
 }
 

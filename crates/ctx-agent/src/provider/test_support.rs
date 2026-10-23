@@ -235,6 +235,12 @@ impl<'de> Deserialize<'de> for Entries {
 /// level has sorted keys. Top-level keys are sorted for Anthropic and follow
 /// `CHAT_KEYS` or `RESPONSES_KEYS` for Chat and Responses.
 fn assert_canonical(dialect: Dialect, body: &[u8]) {
+    let probe: Value = serde_json::from_str(r#"{"b":0,"a":0}"#).expect("a JSON object");
+    assert_eq!(
+        probe.to_string(),
+        r#"{"a":0,"b":0}"#,
+        "serde_json objects keep insertion order: its preserve_order feature is on"
+    );
     let Entries(entries) = serde_json::from_slice(body).expect("a JSON object");
     let mut written = b"{".to_vec();
     for (at, (key, value)) in entries.iter().enumerate() {

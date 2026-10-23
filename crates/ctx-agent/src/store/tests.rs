@@ -1173,7 +1173,10 @@ fn scan_leaves_a_session_whose_first_lines_cannot_be_read_untouched() {
             assert_eq!(left.size, fs::metadata(&path).expect("transcript").len());
             let warning = left.to_string();
             assert!(
-                warning.contains(&left.session) && warning.contains(&path.display().to_string())
+                warning.contains(&left.session)
+                    && warning.contains(&path.display().to_string())
+                    && warning.contains(&format!(" {} bytes", left.size)),
+                "{warning}"
             );
         }
         for (sid, text) in &written[..2] {

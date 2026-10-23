@@ -70,9 +70,10 @@ impl fmt::Display for Unreadable {
         write!(
             f,
             "session {}: the first lines of {} cannot be read; the session is left out of the \
-             index",
+             index and its {} bytes stay on disk",
             self.session,
-            self.file.display()
+            self.file.display(),
+            self.size
         )
     }
 }
