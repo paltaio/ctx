@@ -2040,7 +2040,9 @@ fn swapped_item_lines_fall_back_to_the_full_scan() {
                 .as_u64()
                 .expect("item id")
         };
-        swapped = id(&lines[a])..id(&lines[b]);
+        // The search for `after` ends at the line of `after + 1` without
+        // reading the lines before it.
+        swapped = id(&lines[a]) - 1..id(&lines[b]);
         lines.swap(a, b);
     });
     let unordered = whole_read(&sup, &sid)
@@ -2136,33 +2138,52 @@ fn a_page_reads_whole_blocks_and_little_besides_its_own_lines() {
     }
 }
 
-#[test]
-fn a_page_holding_a_long_item_line_matches_the_full_scan() {
-    let (_tmp, sup) = serve();
-    let sid = create(&sup, None);
-    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
-    write_turns(&mut worker, 1..4);
-    let long = worker
-        .append_item(user(4, &"x".repeat(4 << 20), Vec::new()))
-        .expect("long item")
-        .id();
-    write_turns(&mut worker, 5..8);
-    drop(worker);
-    let bytes = fs::read(transcript(&sup, &sid)).expect("segment");
-    let longest = bytes.split(|&b| b == b'\n').map(<[u8]>::len).max();
-    assert!(longest >= Some(4 << 20));
-    for after in [0, long - 1, long, long + 1] {
+/// Reads the page of each `after` from the single segment of `sid`, checks
+/// it against the full scan, and checks the bytes it read: at most the
+/// blocks of the first two lines, of the page's items and of the item it
+/// refused, plus once more the blocks of the item line `long` unless it is
+/// the segment's last item line, plus twice the blocks of the last item
+/// line, which the open reads back to its start and then parses, plus
+/// 160 KiB.
+fn assert_long_line_pages(sup: &SupervisorLock, sid: &str, long: u64, afters: &[u64]) {
+    const BLOCK: u64 = 4096;
+    let bytes = fs::read(transcript(sup, sid)).expect("segment");
+    let size = bytes.len() as u64;
+    let mut first_lines = Vec::new();
+    let mut items = HashMap::new();
+    let mut last = 0;
+    let mut offset = 0;
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        let len = line.len() as u64 - 1;
+        if let Prefix::Item(_, id) = Prefix::read(line) {
+            items.insert(id, (offset, len));
+            last = id;
+        }
+        if first_lines.len() < 2 {
+            first_lines.push((offset, len));
+        }
+        offset += len + 1;
+    }
+    assert!(items[&long].1 >= 4 << 20);
+    let blocks = |&(offset, len): &(u64, u64)| offset / BLOCK..=(offset + len) / BLOCK;
+    let block_bytes = |b: u64| (size - b * BLOCK).min(BLOCK);
+    let line_blocks = |id: u64| -> u64 { blocks(&items[&id]).map(block_bytes).sum() };
+    let searched = if long == last { 0 } else { line_blocks(long) };
+    let extra = searched + 2 * line_blocks(last);
+    for &after in afters {
+        segment::reads::start();
         let ((ids, _), info) = read_history(
             sup.state(),
-            &sid,
+            sid,
             after,
             || (Vec::new(), 0),
             paging(most_limit_bytes()),
         )
         .expect("page read");
+        let reads = segment::reads::take();
         let ((scanned, _), expected) = segment::scan_history(
             sup.state(),
-            &sid,
+            sid,
             after,
             (Vec::new(), 0),
             paging(most_limit_bytes()),
@@ -2175,7 +2196,48 @@ fn a_page_holding_a_long_item_line_matches_the_full_scan() {
             (expected.more, expected.first_item, expected.last_item),
             "after {after}"
         );
+        assert!(info.unordered.is_none());
+        let refused = info.more.then(|| ids.last().copied().unwrap_or(after) + 1);
+        let mut held: BTreeSet<u64> = first_lines.iter().flat_map(blocks).collect();
+        for id in ids.iter().copied().chain(refused) {
+            held.extend(blocks(&items[&id]));
+        }
+        let bound = held.into_iter().map(block_bytes).sum::<u64>() + extra + (160 << 10);
+        let read: u64 = reads.iter().map(|&(_, len)| len as u64).sum();
+        assert!(
+            read <= bound,
+            "after {after}: {read} bytes read in {} reads, bound {bound}",
+            reads.len()
+        );
     }
+}
+
+#[test]
+fn a_page_holding_a_long_item_line_matches_the_full_scan() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    write_turns(&mut worker, 1..4);
+    let long = worker
+        .append_item(user(4, &"x".repeat(4 << 20), Vec::new()))
+        .expect("long item")
+        .id();
+    write_turns(&mut worker, 5..8);
+    drop(worker);
+    assert_long_line_pages(&sup, &sid, long, &[0, long - 1, long, long + 1]);
+
+    let sid = create(&sup, None);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    write_turns(&mut worker, 1..4);
+    let long = worker
+        .append_item(user(4, &"x".repeat(4 << 20), Vec::new()))
+        .expect("long item")
+        .id();
+    worker
+        .append_state(state(SessionState::Completed, 4))
+        .expect("turn end");
+    drop(worker);
+    assert_long_line_pages(&sup, &sid, long, &[0, long - 1]);
 }
 
 // An unoptimized build needs a larger stack, so this test exists only in release builds.

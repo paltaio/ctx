@@ -175,10 +175,11 @@ impl Readable {
         Ok(None)
     }
 
-    /// The offset of the first `\n` at or after `from`.
-    fn find(&mut self, from: u64) -> io::Result<Option<u64>> {
+    /// The offset of the first `\n` at or after `from` in the blocks that
+    /// start before `limit`; no block from `limit` on is read.
+    fn find(&mut self, from: u64, limit: u64) -> io::Result<Option<u64>> {
         let mut at = from;
-        loop {
+        while at < limit {
             let rest = self.rest(at)?;
             if rest.is_empty() {
                 return Ok(None);
@@ -188,6 +189,7 @@ impl Readable {
             }
             at += rest.len() as u64;
         }
+        Ok(None)
     }
 
     /// Appends the bytes that follow `line` in the line at `at`, a block at
@@ -408,6 +410,8 @@ struct Segment {
     body: u64,
     /// The highest id the probe reads in the segment.
     highest: u64,
+    /// The start and id of the last item line the probe reads.
+    last: Option<(u64, u64)>,
     checks: Checks,
 }
 
@@ -463,11 +467,13 @@ impl Segment {
             compaction,
             body,
             highest: 0,
+            last: None,
             checks: Checks::default(),
         };
+        segment.last = segment.last_item()?;
         segment.highest = segment
-            .last_id()?
-            .unwrap_or(0)
+            .last
+            .map_or(0, |(_, id)| id)
             .max(compaction.map_or(1, |c| c.id));
         Ok(segment)
     }
@@ -480,10 +486,10 @@ impl Segment {
         io_error(&self.path)
     }
 
-    /// The id of the last item line the probe reads, reading back from the
-    /// readable end. A line whose prefix names a kind that is not an item
-    /// is stepped over unread.
-    fn last_id(&mut self) -> Result<Option<u64>, Halt> {
+    /// The start and id of the last item line the probe reads, reading
+    /// back from the readable end. A line whose prefix names a kind that is
+    /// not an item is stepped over unread.
+    fn last_item(&mut self) -> Result<Option<(u64, u64)>, Halt> {
         let mut end = self.src.end;
         while end > self.body {
             let at = self
@@ -492,7 +498,7 @@ impl Segment {
                 .map_err(self.io())?
                 .map_or(self.body, |newline| newline + 1);
             if let Some(id) = self.probe_at(at)? {
-                return Ok(Some(id));
+                return Ok(Some((at, id)));
             }
             end = at;
         }
@@ -507,7 +513,7 @@ impl Segment {
             if let Some(id) = self.probe_at(at)? {
                 return Ok(Some(id));
             }
-            match self.src.find(at).map_err(self.io())? {
+            match self.src.find(at, self.src.end).map_err(self.io())? {
                 Some(newline) => at = newline + 1,
                 None => break,
             }
@@ -563,14 +569,15 @@ impl Segment {
         Ok((id, newline.map_or(LineEnd::After(scanned), LineEnd::At)))
     }
 
-    /// The start of the line after the one ending at `end`.
-    fn next_line(&mut self, end: LineEnd) -> Result<Option<u64>, Halt> {
+    /// The start of the line after the one ending at `end`, when it starts
+    /// before `below`.
+    fn next_line(&mut self, end: LineEnd, below: u64) -> Result<Option<u64>, Halt> {
         let newline = match end {
             LineEnd::At(newline) => Some(newline),
-            LineEnd::After(from) => self.src.find(from).map_err(self.io())?,
+            LineEnd::After(from) => self.src.find(from, below).map_err(self.io())?,
             LineEnd::Past => None,
         };
-        Ok(newline.map(|n| n + 1).filter(|&next| next < self.src.end))
+        Ok(newline.map(|n| n + 1).filter(|&next| next < below))
     }
 
     fn place_line(&mut self, at: u64, line: &[u8]) -> Result<Option<u64>, Halt> {
@@ -581,24 +588,26 @@ impl Segment {
         Ok(placed.map(|(_, id)| id))
     }
 
-    /// The start of the first line at or after `pos` in the body.
-    fn next_start(&mut self, pos: u64) -> Result<Option<u64>, Halt> {
+    /// The start of the first line in the body at or after `pos` and
+    /// before `below`, which no block from `below` on is read to find.
+    fn next_start(&mut self, pos: u64, below: u64) -> Result<Option<u64>, Halt> {
         if pos <= self.body {
-            return Ok((self.body < self.src.end).then_some(self.body));
+            return Ok((self.body < below).then_some(self.body));
         }
-        let newline = self.src.find(pos - 1).map_err(self.io())?;
-        Ok(newline.map(|n| n + 1).filter(|&next| next < self.src.end))
+        let newline = self.src.find(pos - 1, below).map_err(self.io())?;
+        Ok(newline.map(|n| n + 1).filter(|&next| next < below))
     }
 
     /// The first item line starting in `from..below`.
     fn item_from(&mut self, from: u64, below: u64) -> Result<Option<(u64, u64)>, Halt> {
-        let mut at = self.next_start(from)?;
-        while let Some(start) = at.filter(|&start| start < below) {
+        let below = below.min(self.src.end);
+        let mut at = self.next_start(from, below)?;
+        while let Some(start) = at {
             let (id, end) = self.place_at(start)?;
             if let Some(id) = id {
                 return Ok(Some((start, id)));
             }
-            at = self.next_line(end)?;
+            at = self.next_line(end, below)?;
         }
         Ok(None)
     }
@@ -606,7 +615,13 @@ impl Segment {
     /// The line start in the body that the forward read for ids above
     /// `after` starts from. No item line before it has an id above `after`;
     /// the first one that does starts within [`NARROW`] bytes of it, or is
-    /// the first item line after that point.
+    /// the first item line after that point. The search ends at the first
+    /// item line it places with id `after + 1`.
+    ///
+    /// A probe reads no block from `hi` on, and then either moves `lo` to
+    /// the line it found or moves `hi` to where it began, so a line of any
+    /// length is read forward by one probe at most. The last item line,
+    /// which the open found, is `hi` from the start, so no probe reads it.
     fn search(&mut self, after: u64) -> Result<u64, Halt> {
         // Every item line that starts before `lo`, and the one at `lo`, has
         // an id at or below `after`; `id_lo` is the id of the one at `lo`,
@@ -620,7 +635,14 @@ impl Segment {
         if id_lo > after {
             return Ok(lo);
         }
+        let wanted = after.saturating_add(1);
         let mut id_hi = self.highest.saturating_add(1);
+        if let Some((last, id)) = self.last {
+            if id <= wanted {
+                return Ok(last);
+            }
+            (hi, id_hi) = (last, id);
+        }
         let mut interpolate = true;
         while hi - lo > NARROW {
             let width = hi - lo;
@@ -632,6 +654,7 @@ impl Segment {
             let at = at.max(lo + BLOCK).min(hi - BLOCK);
             match self.item_from(at, hi)? {
                 Some((start, id)) if id <= after => (lo, id_lo) = (start, id),
+                Some((start, id)) if id == wanted => return Ok(start),
                 Some((_, id)) => (hi, id_hi) = (at, id),
                 None => hi = at,
             }
