@@ -422,12 +422,16 @@ pub enum TailRecord {
     Clear(Clear),
 }
 
-/// A rewrite's compaction item, and the lines of the new segment's
-/// context item, compaction item and tail items, in that order.
+/// A rewrite's compaction item, and where the new segment holds its items.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rewritten {
     pub item: CompactionRecord,
-    pub lines: Vec<Line>,
+    /// The context item's line.
+    pub context: Line,
+    /// The compaction item's line.
+    pub compaction: Line,
+    /// The lines of the tail items, in the order the rewrite was given them.
+    pub tail: Vec<Line>,
 }
 
 /// The compaction item of a rewrite; the store assigns its id.
@@ -691,16 +695,15 @@ impl WorkerSession {
         };
         let last_state = summary.last_state().cloned().map(Record::State);
         let archive = archive_name(old.segment);
-        let (context, queued) = (&self.context, &self.queued);
-        let lines = self.w.guarded(|w| {
+        let (context_item, queued) = (&self.context, &self.queued);
+        let (context, compaction, tail) = self.w.guarded(|w| {
             let active = w.dir.join(TRANSCRIPT);
             let source = File::open(&active).map_err(|source| StoreError::io(&active, source))?;
             let mut text = Vec::new();
             push_line(&mut text, &Record::Header(header))?;
-            let mut lines = vec![
-                push_line(&mut text, &Record::User(context.clone()))?,
-                push_line(&mut text, &Record::Compaction(item.clone()))?,
-            ];
+            let context = push_line(&mut text, &Record::User(context_item.clone()))?;
+            let compaction = push_line(&mut text, &Record::Compaction(item.clone()))?;
+            let mut lines = Vec::new();
             for record in tail {
                 match record {
                     TailRecord::Item { id, line } => {
@@ -723,9 +726,14 @@ impl WorkerSession {
                     session: w.sid.clone(),
                 }
             })?;
-            Ok(lines)
+            Ok((context, compaction, lines))
         })?;
-        Ok(Rewritten { item, lines })
+        Ok(Rewritten {
+            item,
+            context,
+            compaction,
+            tail,
+        })
     }
 
     /// Points appends at another file, so a test can make them fail.
@@ -765,12 +773,11 @@ fn copy_line(
     line: Line,
 ) -> Result<Line, StoreError> {
     let start = text.len();
-    let len = usize::try_from(line.len).map_err(|e| StoreError::io(path, io::Error::other(e)))?;
-    text.resize(start + len + 1, 0);
+    text.resize(start + line.len + 1, 0);
     source
         .read_exact_at(&mut text[start..], line.at)
         .map_err(|source| StoreError::io(path, source))?;
-    let bytes = &text[start..start + len];
+    let bytes = &text[start..start + line.len];
     let found = match Prefix::read(bytes) {
         Prefix::Item(_, found) => Some(found),
         _ => item_id(bytes),
@@ -784,7 +791,7 @@ fn copy_line(
             ),
         ));
     }
-    Ok(Line::new(start as u64, len))
+    Ok(Line::new(start as u64, line.len))
 }
 
 fn rotate(w: &mut Writer, text: &[u8], archive: &str) -> Result<(), StoreError> {

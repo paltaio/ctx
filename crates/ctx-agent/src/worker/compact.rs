@@ -624,9 +624,9 @@ impl Worker {
             },
             records,
         )?;
-        let item = rewritten.item;
+        let item = rewritten.item.clone();
         self.conversation
-            .rewritten(summarize.tail, item.clone(), &rewritten.lines, clears);
+            .rewritten(summarize.tail, rewritten, clears);
         self.accounting.reset();
         let context = self.context_usage(
             &binding,

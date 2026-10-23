@@ -16,7 +16,7 @@ use serde_json::Value;
 use super::conn::{publish, publish_event};
 use super::hub::{Hub, Timer, Waiting};
 use super::recovery::crash_detail;
-use super::rows::{HeldCompact, Owed, Row};
+use super::rows::{HeldCompact, Owed};
 use super::{ConnId, Msg, WorkerId, cap, gone, internal_error, worker_conn};
 use crate::config::KeySource;
 use crate::internal::{
@@ -1182,7 +1182,7 @@ impl Hub {
         let wake = !self.ends.values().any(|end| end.cancels(sid));
         let written = self
             .lock
-            .open_session(sid, self.sessions.rows.get(sid).map(Row::summary))
+            .open_session(sid, self.sessions.summary(sid))
             .and_then(|mut session| {
                 let in_turn = session.summary().state().in_turn();
                 let turn = session.summary().turn();
@@ -1282,11 +1282,10 @@ impl Hub {
 
     /// Reads a session's row from its transcript again.
     pub(super) fn refresh(&mut self, sid: &str) {
-        if !self.sessions.rows.contains_key(sid) {
+        let Some(row) = self.sessions.rows.get(sid) else {
             return;
-        }
-        let row = self.sessions.rows.get(sid).map(Row::summary);
-        let summary = match self.lock.read_summary(sid, row) {
+        };
+        let summary = match self.lock.read_summary(sid, Some(row.summary())) {
             Ok(Some((summary, skipped))) => {
                 for line in &skipped {
                     log::warn(line);

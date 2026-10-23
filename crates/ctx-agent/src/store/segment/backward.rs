@@ -9,6 +9,7 @@
 //! record of an earlier turn ends what a read needs.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
 use std::io;
 use std::path::Path;
 
@@ -16,73 +17,37 @@ use serde::Deserialize;
 
 use super::super::record::{Kind, Probe, StateRecord};
 use super::super::{LineAt, SkippedLine, StateDir, StoreError};
-use super::pages::{BLOCK, Readable};
-use super::{AssistantText, TurnEnd, active_header, open_active, read_header};
+use super::pages::Readable;
+use super::{AssistantText, TurnEnd, read_stable, turn_end};
 
 /// The complete lines of a segment, last first.
 struct Backward {
     src: Readable,
-    /// The bytes read from `base` on, up to the end of the line returned
-    /// last, then that line.
-    held: Vec<u8>,
-    base: u64,
-    /// Where the line returned last starts in `held`.
-    returned: usize,
+    /// The `\n` that ends the next line back; `None` once the first line
+    /// was returned.
+    newline: Option<u64>,
 }
 
 impl Backward {
-    fn new(src: Readable) -> Self {
-        let base = src.end();
-        Self {
-            src,
-            held: Vec::new(),
-            base,
-            returned: 0,
-        }
+    fn new(mut src: Readable) -> io::Result<Self> {
+        let newline = src.rfind(0, u64::MAX)?;
+        Ok(Self { src, newline })
     }
 
     /// The line before the one returned last: its offset and its bytes
-    /// without the `\n`. Reads one block at a time until it holds the `\n`
-    /// that ends the line before it, or the file's first byte.
-    fn prev(&mut self) -> io::Result<Option<(u64, &[u8])>> {
-        self.held.truncate(self.returned);
-        if self.held.is_empty() {
-            if self.base == 0 {
-                return Ok(None);
-            }
-            self.extend()?;
-        }
-        // The line ends with the last byte held; the bytes before it not
-        // searched yet are the first `unsearched`.
-        let mut unsearched = self.held.len() - 1;
-        let start = loop {
-            if let Some(i) = self.held[..unsearched].iter().rposition(|&b| b == b'\n') {
-                break i + 1;
-            }
-            if self.base == 0 {
-                break 0;
-            }
-            unsearched = self.extend()?;
+    /// without the `\n`. Its start is searched for backward a block at a
+    /// time, then the line is read whole.
+    fn prev(&mut self) -> io::Result<Option<(u64, Vec<u8>)>> {
+        let Some(newline) = self.newline else {
+            return Ok(None);
         };
-        self.returned = start;
-        let end = self.held.len() - 1;
-        Ok(Some((self.base + start as u64, &self.held[start..end])))
-    }
-
-    /// Puts the block before `base` in front of the bytes held and returns
-    /// its length.
-    fn extend(&mut self) -> io::Result<usize> {
-        let index = (self.base - 1) / BLOCK;
-        let start = index * BLOCK;
-        let want = usize::try_from(self.base - start).map_err(io::Error::other)?;
-        let block = self.src.block(index)?;
-        let Some(bytes) = block.get(..want) else {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        };
-        self.held.splice(0..0, bytes.iter().copied());
-        self.returned += want;
-        self.base = start;
-        Ok(want)
+        let start = self.src.rfind(0, newline)?.map_or(0, |n| n + 1);
+        let line = self
+            .src
+            .line(start)?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+        self.newline = start.checked_sub(1);
+        Ok(Some((start, line)))
     }
 }
 
@@ -116,17 +81,6 @@ impl Seen {
     }
 }
 
-fn turn_end(record: &StateRecord) -> Option<TurnEnd> {
-    record.status.map(|status| TurnEnd {
-        turn: record.turn,
-        state: record.state,
-        status,
-        reason: record.reason,
-        compact: false,
-        wake: record.wake,
-    })
-}
-
 /// What a backward read keeps of the records it passes.
 trait Collect {
     /// Takes the next record back; false ends the read.
@@ -143,37 +97,29 @@ fn read_back<C: Collect>(
     make: impl Fn() -> C,
 ) -> Result<(C, Vec<SkippedLine>), StoreError> {
     let dir = state.session(sid)?;
-    let mut collect = make();
-    let (segment, skipped) = read_once(&dir, sid, &mut collect)?;
-    if segment == active_header(&dir)?.map(|h| h.segment) {
-        return Ok((collect, skipped));
-    }
-    let mut collect = make();
-    let (_, skipped) = read_once(&dir, sid, &mut collect)?;
-    Ok((collect, skipped))
+    read_stable(&dir, sid, |path, file| {
+        let mut collect = make();
+        let skipped = read_once(sid, path, file, &mut collect)
+            .map_err(|source| StoreError::io(path, source))?;
+        Ok((collect, skipped))
+    })
 }
 
-/// One backward read; returns the header `segment` of the file it read and
-/// the lines it skipped.
+/// One backward read of the open segment `file`; returns the lines it
+/// skipped.
 fn read_once(
-    dir: &Path,
     sid: &str,
+    path: &Path,
+    file: File,
     collect: &mut impl Collect,
-) -> Result<(Option<u64>, Vec<SkippedLine>), StoreError> {
-    let Some((path, file)) = open_active(dir)? else {
-        return Err(StoreError::NotFound {
-            session: sid.to_owned(),
-        });
-    };
-    let io = |source| StoreError::io(&path, source);
-    let segment = read_header(&file).map_err(io)?.map(|h| h.segment);
-    let mut lines = Backward::new(Readable::open(file).map_err(io)?);
+) -> io::Result<Vec<SkippedLine>> {
+    let mut lines = Backward::new(Readable::open(file)?)?;
     let mut skipped = Vec::new();
-    while let Some((at, line)) = lines.prev().map_err(io)? {
+    while let Some((at, line)) = lines.prev()? {
         if at == 0 {
             break;
         }
-        match Seen::read(line) {
+        match Seen::read(&line) {
             Some(seen) => {
                 if !collect.see(seen) {
                     break;
@@ -181,16 +127,16 @@ fn read_once(
             }
             None => skipped.push(SkippedLine {
                 session: sid.to_owned(),
-                file: path.clone(),
+                file: path.to_owned(),
                 at: LineAt::Offset(at),
             }),
         }
     }
-    Ok((segment, skipped))
+    Ok(skipped)
 }
 
 /// The end of a child's turn and the answer its wake-up carries.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnBody {
     /// The turn's last turn-end record; `None` when the active segment no
     /// longer holds it.
@@ -251,7 +197,7 @@ pub fn read_turn_body(state: &StateDir, sid: &str, turn: u64) -> Result<TurnBody
 
 /// The turn ends of a child above the last turn its parent recorded as
 /// delivered.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnEnds {
     /// Per turn, ascending: its last turn-end record and the text of its
     /// last assistant item with some.

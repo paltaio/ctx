@@ -320,6 +320,11 @@ impl Sessions {
         }
     }
 
+    /// The row summary of session `sid`.
+    pub(super) fn summary(&self, sid: &str) -> Option<&Summary> {
+        self.rows.get(sid).map(Row::summary)
+    }
+
     /// The number of sessions whose parent is each session.
     pub(super) fn children(&self) -> HashMap<&str, u32> {
         let mut counts = HashMap::new();

@@ -28,7 +28,7 @@ use super::super::{LineAt, SkippedLine, StoreError};
 use super::{HistoryInfo, Unordered, active_header, archives, open_active, open_existing};
 
 /// The unit of every read.
-pub(super) const BLOCK: u64 = 4 << 10;
+const BLOCK: u64 = 4 << 10;
 /// The blocks a segment keeps from its latest reads.
 const KEPT: usize = 4;
 /// The bytes read at a line start to place the line when its prefix does
@@ -123,14 +123,9 @@ impl Readable {
         Ok(done)
     }
 
-    /// The end of the last complete line when the file was opened.
-    pub(super) fn end(&self) -> u64 {
-        self.end
-    }
-
     /// Block `index` up to the readable end, read unless it is among the
     /// blocks kept.
-    pub(super) fn block(&mut self, index: u64) -> io::Result<&[u8]> {
+    fn block(&mut self, index: u64) -> io::Result<&[u8]> {
         let at = if let Some(at) = self.kept.iter().position(|&(kept, _)| kept == index) {
             at
         } else {
@@ -159,8 +154,9 @@ impl Readable {
         Ok(block.get(skip..).unwrap_or_default())
     }
 
-    /// The offset of the last `\n` at or after `floor` and before `before`.
-    fn rfind(&mut self, floor: u64, before: u64) -> io::Result<Option<u64>> {
+    /// The offset of the last `\n` at or after `floor`, before `before` and
+    /// the readable end.
+    pub(super) fn rfind(&mut self, floor: u64, before: u64) -> io::Result<Option<u64>> {
         let mut end = before.min(self.end);
         while end > floor {
             let start = (end - 1) / BLOCK * BLOCK;
@@ -229,7 +225,7 @@ impl Readable {
     }
 
     /// The complete line at `at`, without its `\n`.
-    fn line(&mut self, at: u64) -> io::Result<Option<Vec<u8>>> {
+    pub(super) fn line(&mut self, at: u64) -> io::Result<Option<Vec<u8>>> {
         let mut line = Vec::new();
         Ok(self.extend_line(at, &mut line, |_| false)?.map(|_| line))
     }

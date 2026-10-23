@@ -210,6 +210,7 @@ impl Summary {
             self.deliver(child, turn);
         }
         self.preview_from(pending.origin, text);
+        // A fold resumed from its fold position can apply a `queued` record twice.
         if !self.is_pending(pending.q) {
             self.pending.push(pending);
         }

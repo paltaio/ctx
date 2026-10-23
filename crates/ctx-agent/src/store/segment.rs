@@ -10,7 +10,7 @@ pub use backward::{TurnBody, TurnEnds, read_turn_body, read_turn_ends};
 #[cfg(test)]
 pub(super) use pages::reads;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
@@ -21,7 +21,7 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 
 use super::record::{
-    Header, Item, Kind, Probe, Record, ScanLine, StateRecord, StoredPart, item_id,
+    Header, Item, Kind, Prefix, Probe, Record, ScanLine, StateRecord, StoredPart, item_id,
 };
 use super::summary::Summary;
 use super::{
@@ -157,28 +157,59 @@ fn skipped(sid: &str, file: &Path, line: u64) -> SkippedLine {
     }
 }
 
-/// The start of every `clear` record line.
+/// The start of every `clear` record line this build writes.
 const CLEAR_PREFIX: &[u8] = b"{\"k\":\"clear\"";
+
+/// Whether `line` is a `clear` record line: told by its prefix when the
+/// prefix tells, by the probe otherwise.
+fn is_clear(line: &[u8]) -> bool {
+    match Prefix::read(line) {
+        Prefix::Item(..) => false,
+        Prefix::Other => line.starts_with(CLEAR_PREFIX),
+        Prefix::Unknown => Probe::read(line).is_some_and(|probe| probe.kind == Kind::Clear),
+    }
+}
 
 fn is_json(line: &[u8]) -> bool {
     serde_json::from_slice::<IgnoredAny>(line).is_ok()
+}
+
+/// The offset right after line `line`, which starts at `offset`, and its
+/// `\n`.
+fn line_end(offset: u64, line: &[u8]) -> u64 {
+    offset + line.len() as u64 + 1
+}
+
+/// A summary started from the header on line `number`, which ends at
+/// `end`.
+fn header_summary(header: Header, number: u64, end: u64) -> Summary {
+    let mut summary = Summary::new(header);
+    summary.folded(end, number);
+    summary
+}
+
+/// Folds line `number`, which ends at `end` and is not a record this build
+/// reads: an item id the probe reads stays used, and a JSON line moves the
+/// fold position past it.
+fn fold_unread(summary: &mut Summary, number: u64, end: u64, line: &[u8]) {
+    let id = item_id(line);
+    summary.note_item(id);
+    if id.is_some() || is_json(line) {
+        summary.folded(end, number);
+    }
 }
 
 /// Folds line `number`, at byte `offset`, into `summary` the way the index
 /// scan reads it; a JSON line moves the fold position past it. Returns
 /// false for a line that is not a record this build reads.
 fn fold_line(summary: &mut Summary, number: u64, offset: u64, line: &[u8]) -> bool {
-    let end = offset + line.len() as u64 + 1;
+    let end = line_end(offset, line);
     if let Some((scanned, at)) = ScanLine::parse(line) {
         summary.apply_scan(&scanned, &at);
         summary.folded(end, number);
         return true;
     }
-    let id = item_id(line);
-    summary.note_item(id);
-    if id.is_some() || is_json(line) {
-        summary.folded(end, number);
-    }
+    fold_unread(summary, number, end, line);
     false
 }
 
@@ -196,9 +227,7 @@ fn fold_segment(
     each_line(reader, 0, 0, |number, offset, line| {
         match (&mut summary, ScanLine::parse(line)) {
             (None, Some((ScanLine::Header(header), _))) if !bad_header => {
-                let mut first = Summary::new(*header);
-                first.folded(offset + line.len() as u64 + 1, number);
-                summary = Some(first);
+                summary = Some(header_summary(*header, number, line_end(offset, line)));
             }
             (None, _) => bad_header = true,
             (Some(summary), _) => {
@@ -215,7 +244,7 @@ fn fold_segment(
 /// the segment the row last read: the same header `segment`, at least the
 /// position's bytes, and a `\n` right before the position.
 fn fold_on(
-    mut file: &File,
+    file: &File,
     sid: &str,
     path: &Path,
     row: &Summary,
@@ -236,17 +265,11 @@ fn fold_on(
     }
     let mut summary = row.clone();
     let mut skips = Vec::new();
-    file.seek(SeekFrom::Start(at.offset))?;
-    each_line(
-        BufReader::new(file),
-        at.offset,
-        at.line,
-        |number, offset, line| {
-            if !fold_line(&mut summary, number, offset, line) {
-                skips.push(skipped(sid, path, number));
-            }
-        },
-    )?;
+    for_each_line_from(file, at.offset, at.line, |number, offset, line| {
+        if !fold_line(&mut summary, number, offset, line) {
+            skips.push(skipped(sid, path, number));
+        }
+    })?;
     Ok(Some((summary, skips)))
 }
 
@@ -284,6 +307,8 @@ pub(super) fn scan_active(
 /// The summary of a segment written whole in `text`, as the index scan
 /// would fold it.
 pub(super) fn fold_text(text: &[u8], sid: &str, path: &Path) -> Option<Summary> {
+    // A read from memory cannot fail, and a text just written with its
+    // header always folds into a summary.
     fold_segment(text, sid, path)
         .ok()
         .and_then(|(summary, _)| summary)
@@ -300,7 +325,7 @@ pub(super) fn load_active(dir: &Path, sid: &str) -> Result<Option<LoadedSegment>
     let io = |source| StoreError::io(&path, source);
     let mut cleared = HashSet::new();
     for_each_line(&file, |_, _, line| {
-        if line.starts_with(CLEAR_PREFIX)
+        if is_clear(line)
             && let Some(Record::Clear(clear)) = Record::parse(line)
         {
             cleared.extend(clear.items);
@@ -313,12 +338,10 @@ pub(super) fn load_active(dir: &Path, sid: &str) -> Result<Option<LoadedSegment>
     let mut lines = Vec::new();
     let mut skips = Vec::new();
     for_each_line(&file, |number, offset, line| {
-        let end = offset + line.len() as u64 + 1;
+        let end = line_end(offset, line);
         match (&mut summary, Record::parse(line)) {
             (None, Some(Record::Header(header))) if !bad_header => {
-                let mut first = Summary::new(header);
-                first.folded(end, number);
-                summary = Some(first);
+                summary = Some(header_summary(header, number, end));
             }
             (None, _) => bad_header = true,
             (Some(summary), Some(mut record)) => {
@@ -333,11 +356,7 @@ pub(super) fn load_active(dir: &Path, sid: &str) -> Result<Option<LoadedSegment>
                 lines.push(Line::new(offset, line.len()));
             }
             (Some(summary), None) => {
-                let id = item_id(line);
-                summary.note_item(id);
-                if id.is_some() || is_json(line) {
-                    summary.folded(end, number);
-                }
+                fold_unread(summary, number, end, line);
                 skips.push(skipped(sid, &path, number));
             }
         }
@@ -474,41 +493,35 @@ pub struct TurnEnd {
     pub wake: bool,
 }
 
-/// What a session's active segment says about its turns and answers.
+/// The turn end a `state` record holds, `compact` unset; `None` for a
+/// record without a status.
+pub(super) fn turn_end(record: &StateRecord) -> Option<TurnEnd> {
+    record.status.map(|status| TurnEnd {
+        turn: record.turn,
+        state: record.state,
+        status,
+        reason: record.reason,
+        compact: false,
+        wake: record.wake,
+    })
+}
+
+/// The answer a session's active segment holds last.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Turns {
-    /// Turn ends in file order, which is ascending turn order.
-    pub ends: Vec<TurnEnd>,
-    /// The lowest `turn` of any `state` record; earlier turns are only in
-    /// archived segments.
-    pub first: Option<u64>,
-    /// The highest `turn` of any `state` record.
-    pub last: Option<u64>,
-    /// Per turn, the text of its last assistant item that has some.
-    texts: BTreeMap<u64, String>,
     /// The text of the last assistant item that has some, any turn.
     last_text: Option<String>,
     pub skipped: Vec<SkippedLine>,
 }
 
 impl Turns {
-    /// The end of turn `turn`: its last turn-end record.
-    pub fn end(&self, turn: u64) -> Option<TurnEnd> {
-        self.ends.iter().rev().find(|end| end.turn == turn).copied()
-    }
-
-    /// The text of turn `turn`'s last assistant item with non-empty text.
-    pub fn text(&self, turn: u64) -> Option<&str> {
-        self.texts.get(&turn).map(String::as_str)
-    }
-
     /// The text of the last assistant item with non-empty text.
     pub fn last_text(&self) -> Option<&str> {
         self.last_text.as_deref()
     }
 }
 
-/// An assistant item as the turn scan reads it: its turn and the text of
+/// An assistant item as the turn reads read it: its turn and the text of
 /// its parts.
 #[derive(Deserialize)]
 struct AssistantText {
@@ -537,55 +550,52 @@ impl AssistantText {
     }
 }
 
-/// Reads the turn ends and assistant texts of a session's active segment,
-/// complete lines only. When a rotation replaced the active segment
-/// during the read, it is read once more.
-pub fn read_turns(state: &StateDir, sid: &str) -> Result<Turns, StoreError> {
-    let dir = state.session(sid)?;
-    let (segment, turns) = scan_turns(&dir, sid)?;
-    if segment == active_header(&dir)?.map(|h| h.segment) {
-        return Ok(turns);
+/// Runs `read` on the session's active segment. When a rotation replaced
+/// the active segment during the read, `read` runs once more on the new
+/// one.
+fn read_stable<T>(
+    dir: &Path,
+    sid: &str,
+    read: impl Fn(&Path, File) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    let once = || {
+        let Some((path, file)) = open_active(dir)? else {
+            return Err(StoreError::NotFound {
+                session: sid.to_owned(),
+            });
+        };
+        let segment = read_header(&file)
+            .map_err(|source| StoreError::io(&path, source))?
+            .map(|h| h.segment);
+        Ok((segment, read(&path, file)?))
+    };
+    let (segment, read) = once()?;
+    if segment == active_header(dir)?.map(|h| h.segment) {
+        return Ok(read);
     }
-    scan_turns(&dir, sid).map(|(_, turns)| turns)
+    once().map(|(_, read)| read)
 }
 
-fn scan_turns(dir: &Path, sid: &str) -> Result<(Option<u64>, Turns), StoreError> {
-    let Some((path, file)) = open_active(dir)? else {
-        return Err(StoreError::NotFound {
-            session: sid.to_owned(),
-        });
-    };
-    let segment = read_header(&file)
-        .map_err(|source| StoreError::io(&path, source))?
-        .map(|h| h.segment);
+/// Reads the last assistant text of a session's active segment, complete
+/// lines only. When a rotation replaced the active segment during the
+/// read, it is read once more.
+pub fn read_turns(state: &StateDir, sid: &str) -> Result<Turns, StoreError> {
+    let dir = state.session(sid)?;
+    read_stable(&dir, sid, |path, file| {
+        scan_turns(sid, path, &file).map_err(|source| StoreError::io(path, source))
+    })
+}
+
+fn scan_turns(sid: &str, path: &Path, file: &File) -> io::Result<Turns> {
     let mut turns = Turns::default();
-    let mut compact = HashSet::new();
-    for_each_line(&file, |number, _, line| {
+    for_each_line(file, |number, _, line| {
         let read = Probe::read(line).and_then(|probe| match probe.kind {
-            Kind::State => {
-                let record: StateRecord = serde_json::from_slice(line).ok()?;
-                turns.first = Some(turns.first.map_or(record.turn, |t| t.min(record.turn)));
-                turns.last = Some(turns.last.map_or(record.turn, |t| t.max(record.turn)));
-                if record.compact {
-                    compact.insert(record.turn);
-                }
-                if let Some(status) = record.status {
-                    turns.ends.push(TurnEnd {
-                        turn: record.turn,
-                        state: record.state,
-                        status,
-                        reason: record.reason,
-                        compact: compact.contains(&record.turn),
-                        wake: record.wake,
-                    });
-                }
-                Some(())
-            }
+            // A `state` record that does not parse is skipped, as the
+            // other readers of the segment skip it.
+            Kind::State => serde_json::from_slice::<StateRecord>(line).ok().map(drop),
             Kind::Assistant => {
                 let item: AssistantText = serde_json::from_slice(line).ok()?;
-                let turn = item.turn;
                 if let Some(text) = item.text() {
-                    turns.texts.insert(turn, text.clone());
                     turns.last_text = Some(text);
                 }
                 Some(())
@@ -593,11 +603,10 @@ fn scan_turns(dir: &Path, sid: &str) -> Result<(Option<u64>, Turns), StoreError>
             _ => Some(()),
         });
         if read.is_none() {
-            turns.skipped.push(skipped(sid, &path, number));
+            turns.skipped.push(skipped(sid, path, number));
         }
-    })
-    .map_err(|source| StoreError::io(&path, source))?;
-    Ok((segment, turns))
+    })?;
+    Ok(turns)
 }
 
 /// What `session.history` reads besides the items.

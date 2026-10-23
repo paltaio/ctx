@@ -12,7 +12,6 @@
 use super::WorkerId;
 use super::conn::publish_event;
 use super::hub::Hub;
-use super::rows::Row;
 use super::workers::{ForwardKind, Worker};
 use crate::internal::{Forwarded, Payload, ShutdownReason, Wake};
 use crate::log;
@@ -324,7 +323,7 @@ impl Hub {
         let mut wrote = false;
         let opened = self.settle_owed(parent).and_then(|()| {
             self.lock
-                .open_session(parent, self.sessions.rows.get(parent).map(Row::summary))
+                .open_session(parent, self.sessions.summary(parent))
         });
         let summary = match opened {
             Err(e) => {

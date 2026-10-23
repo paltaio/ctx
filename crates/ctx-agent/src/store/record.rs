@@ -511,7 +511,7 @@ impl Record {
         Some(record)
     }
 
-    pub(super) fn into_item(self) -> Option<Item> {
+    pub(crate) fn into_item(self) -> Option<Item> {
         match self {
             Self::User(r) => Some(Item::User(r)),
             Self::Assistant(r) => Some(Item::Assistant(r)),

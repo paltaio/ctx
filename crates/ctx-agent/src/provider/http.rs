@@ -113,7 +113,7 @@ pub fn start(
     let socket = Arc::new(Mutex::new(Socket::Connecting));
     let connector = ProviderConnector {
         socket: Arc::clone(&socket),
-        body: Some(request.body.len()),
+        body_len: Some(request.body.len()),
     };
     thread::Builder::new()
         .name("provider".to_owned())
@@ -139,7 +139,7 @@ pub(crate) fn agent(
 ) -> Agent {
     let connector = ProviderConnector {
         socket: Arc::new(Mutex::new(Socket::Connecting)),
-        body: None,
+        body_len: None,
     };
     Agent::with_parts(
         timeouts(config()).build(),
@@ -212,19 +212,18 @@ fn run(
 
 /// Connects over TCP, keeps a handle on the socket for [`Attempt::abandon`],
 /// and runs the TLS handshake on the process's client configuration for
-/// `https`. Each connection logs one `debug` line.
+/// `https`.
 #[derive(Debug)]
 struct ProviderConnector {
     socket: Arc<Mutex<Socket>>,
-    /// The request body's length in bytes, for a provider attempt.
-    body: Option<usize>,
+    body_len: Option<usize>,
 }
 
 impl ProviderConnector {
     /// Logs how the connection to `host` went: `how`, then the request
     /// body's length for a provider attempt.
     fn log(&self, host: &str, how: fmt::Arguments<'_>) {
-        match self.body {
+        match self.body_len {
             Some(bytes) => log::debug(format_args!(
                 "provider request to {host}: {how}; request body {bytes} bytes"
             )),

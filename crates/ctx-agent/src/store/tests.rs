@@ -239,6 +239,12 @@ fn compaction(turn: u64, from: u64, to: u64) -> NewCompaction {
     }
 }
 
+/// The bytes of `line` in `text`, without the `\n`.
+fn line_bytes(text: &[u8], line: Line) -> &[u8] {
+    let at = usize::try_from(line.at).expect("small");
+    &text[at..at + line.len]
+}
+
 /// The tail record that copies item `id` from the session's active
 /// segment.
 fn tail_of(sup: &SupervisorLock, sid: &str, id: u64) -> TailRecord {
@@ -2375,26 +2381,89 @@ fn a_row_read_on_from_its_fold_position_equals_the_start_scan() {
     );
 }
 
-/// The ends and bodies a reconciliation recovers above turn `after`, from
-/// the full read of the active segment.
-fn full_ends(turns: &Turns, after: u64) -> Vec<(TurnEnd, Option<String>)> {
-    let mut seen = after;
-    let mut ends = Vec::new();
-    for end in &turns.ends {
-        if end.turn <= seen {
-            continue;
+/// What a full read of a session's active segment says about its turns.
+#[derive(Default)]
+struct FullTurns {
+    /// Turn ends in file order.
+    ends: Vec<TurnEnd>,
+    /// The lowest `turn` of any `state` record.
+    first: Option<u64>,
+    /// The highest `turn` of any `state` record.
+    last: Option<u64>,
+    /// Per turn, the text of its last assistant item that has some.
+    texts: HashMap<u64, String>,
+}
+
+impl FullTurns {
+    fn read(sup: &SupervisorLock, sid: &str) -> Self {
+        let mut full = Self::default();
+        let mut compact = HashSet::new();
+        let text = fs::read(transcript(sup, sid)).expect("transcript");
+        for line in text.split_inclusive(|&b| b == b'\n') {
+            let Some(line) = line.strip_suffix(b"\n") else {
+                break;
+            };
+            match Record::parse(line) {
+                Some(Record::State(record)) => {
+                    full.first = Some(full.first.map_or(record.turn, |t| t.min(record.turn)));
+                    full.last = Some(full.last.map_or(record.turn, |t| t.max(record.turn)));
+                    if record.compact {
+                        compact.insert(record.turn);
+                    }
+                    if let Some(end) = segment::turn_end(&record) {
+                        let compact = compact.contains(&end.turn);
+                        full.ends.push(TurnEnd { compact, ..end });
+                    }
+                }
+                Some(Record::Assistant(item)) => {
+                    let text: String = item
+                        .parts
+                        .iter()
+                        .filter_map(|part| match part {
+                            NeutralPart::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    if !text.is_empty() {
+                        full.texts.insert(item.turn, text);
+                    }
+                }
+                _ => {}
+            }
         }
-        seen = end.turn;
-        let last = turns.end(end.turn).expect("the turn has an end");
-        ends.push((last, turns.text(end.turn).map(str::to_owned)));
+        full
     }
-    ends
+
+    /// The end of turn `turn`: its last turn-end record.
+    fn end(&self, turn: u64) -> Option<TurnEnd> {
+        self.ends.iter().rev().find(|end| end.turn == turn).copied()
+    }
+
+    /// The text of turn `turn`'s last assistant item with non-empty text.
+    fn text(&self, turn: u64) -> Option<&str> {
+        self.texts.get(&turn).map(String::as_str)
+    }
+
+    /// The ends and bodies a reconciliation recovers above turn `after`.
+    fn ends_after(&self, after: u64) -> Vec<(TurnEnd, Option<String>)> {
+        let mut seen = after;
+        let mut ends = Vec::new();
+        for end in &self.ends {
+            if end.turn <= seen {
+                continue;
+            }
+            seen = end.turn;
+            let last = self.end(end.turn).expect("the turn has an end");
+            ends.push((last, self.text(end.turn).map(str::to_owned)));
+        }
+        ends
+    }
 }
 
 /// Checks the backward reads of `sid` against the full read, for every
 /// turn and every last delivered turn.
 fn compare_turn_reads(sup: &SupervisorLock, sid: &str) {
-    let full = read_turns(sup.state(), sid).expect("full read");
+    let full = FullTurns::read(sup, sid);
     let last = full.last.expect("the session has turns");
     for turn in 0..=last + 1 {
         let back = read_turn_body(sup.state(), sid, turn).expect("body read");
@@ -2407,7 +2476,7 @@ fn compare_turn_reads(sup: &SupervisorLock, sid: &str) {
     }
     for after in 0..=last + 1 {
         let back = read_turn_ends(sup.state(), sid, after).expect("ends read");
-        assert_eq!(back.ends, full_ends(&full, after), "ends after {after}");
+        assert_eq!(back.ends, full.ends_after(after), "ends after {after}");
         let above = |turn: Option<u64>| turn.filter(|&t| t > after);
         assert_eq!(above(back.last), above(full.last), "last after {after}");
         let archived = |first: Option<u64>| first.is_some_and(|f| f > after + 1);
@@ -2508,10 +2577,10 @@ fn backward_turn_reads_match_the_full_read_across_a_rotation_at_a_turn_end() {
             .collect::<Vec<_>>(),
         [(4, true, true), (5, false, true), (6, false, false)]
     );
-    let broken = fs::read_to_string(&path)
-        .expect("transcript")
+    let text = fs::read_to_string(&path).expect("transcript");
+    let broken = text
         .find("\"turn\":\"five\"")
-        .and_then(|at| fs::read_to_string(&path).expect("transcript")[..at].rfind('\n'))
+        .and_then(|at| text[..at].rfind('\n'))
         .expect("the broken line");
     assert_eq!(back.skipped.len(), 1);
     assert_eq!(back.skipped[0].at, LineAt::Offset(broken as u64 + 1));
@@ -2562,6 +2631,45 @@ fn backward_turn_reads_match_the_full_read_across_a_rotation_mid_turn() {
 }
 
 #[test]
+fn backward_turn_reads_pass_a_long_line_reading_each_byte_at_most_twice() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    tool_turn(&mut worker, 1, Some("one"));
+    completed(&mut worker, 1);
+    worker
+        .append_state(state(SessionState::Running, 2))
+        .expect("running");
+    worker
+        .append_item(assistant(2, &["call-long"]))
+        .expect("assistant");
+    let Item::ToolResult(mut long) = tool_result(2, "call-long") else {
+        unreachable!("a tool result");
+    };
+    long.content = vec![StoredPart::Text {
+        text: "x".repeat(1 << 20),
+    }];
+    worker
+        .append_item(Item::ToolResult(long))
+        .expect("long result");
+    worker.append_item(answer(2, "two")).expect("answer");
+    completed(&mut worker, 2);
+    drop(worker);
+    compare_turn_reads(&sup, &sid);
+    let size = fs::metadata(transcript(&sup, &sid))
+        .expect("transcript")
+        .len();
+    segment::reads::start();
+    let back = read_turn_body(sup.state(), &sid, 1).expect("body read");
+    let read: u64 = segment::reads::take()
+        .iter()
+        .map(|&(_, len)| len as u64)
+        .sum();
+    assert_eq!(back.body.as_deref(), Some("one"));
+    assert!(read <= 2 * size, "{read} bytes read of {size}");
+}
+
+#[test]
 fn the_load_reads_clears_first_and_drops_cleared_content() {
     let (_tmp, sup) = serve();
     let sid = create(&sup, None);
@@ -2592,16 +2700,54 @@ fn the_load_reads_clears_first_and_drops_cleared_content() {
     );
     let text = fs::read(transcript(&sup, &sid)).expect("transcript");
     assert_eq!(loaded.lines.len(), loaded.records.len());
-    for (record, line) in loaded.records.iter().zip(&loaded.lines) {
-        let bytes = &text[usize::try_from(line.at).expect("small")..]
-            [..usize::try_from(line.len).expect("small")];
+    for (record, &line) in loaded.records.iter().zip(&loaded.lines) {
         let id = record.clone().into_item().map(|item| item.id());
-        assert_eq!(record::item_id(bytes), id);
+        assert_eq!(record::item_id(line_bytes(&text, line)), id);
         assert_eq!(
-            text[usize::try_from(line.at + line.len).expect("small")],
+            text[usize::try_from(line.at).expect("small") + line.len],
             b'\n'
         );
     }
+}
+
+#[test]
+fn the_load_reads_a_clear_line_in_any_json_layout() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    worker
+        .append_item(assistant(1, &["call_a", "call_b"]))
+        .expect("assistant");
+    let a = worker
+        .append_item(tool_result(1, "call_a"))
+        .expect("result a");
+    let b = worker
+        .append_item(tool_result(1, "call_b"))
+        .expect("result b");
+    drop(worker);
+    append_raw(
+        &transcript(&sup, &sid),
+        &format!(
+            "{{\"k\": \"clear\", \"at\": \"2026-10-22T10:00:00.000Z\", \"rewrite\": {}, \
+             \"first\": {}, \"items\": [{}]}}\n",
+            b.id() + 1,
+            a.id(),
+            a.id()
+        ),
+    );
+    let (_worker, loaded) = WorkerSession::open(sup.state(), &sid).expect("worker reopens");
+    assert_eq!(loaded.cleared, HashSet::from([a.id()]));
+    let content = |id: u64| {
+        loaded.records.iter().find_map(|r| match r {
+            Record::ToolResult(r) if r.id == id => Some(r.content.clone()),
+            _ => None,
+        })
+    };
+    assert_eq!(content(a.id()), Some(Vec::new()));
+    assert_eq!(
+        content(b.id()),
+        Some(vec![StoredPart::Text { text: "ok".into() }])
+    );
 }
 
 #[test]
@@ -2628,17 +2774,14 @@ fn a_rewrite_copies_tail_lines_byte_for_byte_and_refuses_a_wrong_line() {
     let tail = vec![tail_of(&sup, &sid, 2), tail_of(&sup, &sid, 3)];
     let rewritten = worker.rewrite(compaction(1, 1, 1), tail).expect("rewrite");
     let text = fs::read(&path).expect("transcript");
-    let line_text = |line: Line| {
-        let at = usize::try_from(line.at).expect("small");
-        String::from_utf8(text[at..at + usize::try_from(line.len).expect("small")].to_vec())
-            .expect("UTF-8")
-    };
-    let copied: Vec<String> = rewritten.lines[2..].iter().map(|&l| line_text(l)).collect();
+    let line_text =
+        |line: Line| String::from_utf8(line_bytes(&text, line).to_vec()).expect("UTF-8");
+    let copied: Vec<String> = rewritten.tail.iter().map(|&l| line_text(l)).collect();
     let old = fs::read_to_string(dir(&sup, &sid).join("transcript.1.jsonl")).expect("archive");
     let old: Vec<&str> = old.lines().collect();
     assert_eq!(copied, [raw, old[old.len() - 1]]);
     assert_eq!(
-        line_text(rewritten.lines[1]),
+        line_text(rewritten.compaction),
         serde_json::to_string(&Record::Compaction(rewritten.item.clone())).expect("encodes")
     );
     assert_eq!(worker.summary(), &start_row(&sup, &sid));

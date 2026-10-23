@@ -218,15 +218,12 @@ fn remove_dir_if_present(path: &Path) -> Result<(), StoreError> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Line {
     at: u64,
-    len: u64,
+    len: usize,
 }
 
 impl Line {
     fn new(at: u64, len: usize) -> Self {
-        Self {
-            at,
-            len: len as u64,
-        }
+        Self { at, len }
     }
 }
 

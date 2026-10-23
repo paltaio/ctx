@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::provider::{CLEARED_RESULT, Estimate, Message, compaction_text, item_estimate};
-use crate::store::{Clear, CompactionRecord, Item, Line, Loaded, NeutralPart, Record, StoredPart};
+use crate::store::{Clear, Item, Line, Loaded, NeutralPart, Record, Rewritten, StoredPart};
 
 /// The kind of an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,20 +77,17 @@ impl Conversation {
             rewrites: Vec::new(),
         };
         for (record, line) in records.into_iter().zip(lines) {
-            match record {
-                Record::User(r) => conversation.push(Item::User(r), line),
-                Record::Assistant(r) => conversation.push(Item::Assistant(r), line),
-                Record::ToolResult(r) => conversation.push(Item::ToolResult(r), line),
-                Record::Compaction(r) => {
-                    conversation.rewrites.push((r.replaces.from, r.id));
-                    conversation.push(Item::Compaction(r), line);
-                }
-                Record::Clear(clear) => {
-                    conversation.rewrites.push((clear.first, clear.rewrite));
-                    conversation.clears.push(clear);
-                }
-                _ => {}
+            if let Record::Clear(clear) = record {
+                conversation.note_clear(clear);
+                continue;
             }
+            let Some(item) = record.into_item() else {
+                continue;
+            };
+            if let Item::Compaction(r) = &item {
+                conversation.rewrites.push((r.replaces.from, r.id));
+            }
+            conversation.push(item, line);
         }
         conversation.mark_rewritten();
         conversation
@@ -218,43 +215,43 @@ impl Conversation {
                 }
             }
         }
-        self.cleared.extend(ids);
-        self.rewrites.push((clear.first, clear.rewrite));
-        self.clears.push(clear);
+        self.note_clear(clear);
         self.mark_rewritten();
     }
 
+    /// Records a `clear` record's results as cleared and the rewrite it
+    /// makes.
+    fn note_clear(&mut self, clear: Clear) {
+        self.cleared.extend(clear.items.iter().copied());
+        self.rewrites.push((clear.first, clear.rewrite));
+        self.clears.push(clear);
+    }
+
     /// The conversation after a rewrite: the context item, the compaction
-    /// item, then the items from index `tail` on, at `lines` in the new
-    /// segment in that order, with `clears`, the clear records the rewrite
-    /// carried.
-    pub(super) fn rewritten(
-        &mut self,
-        tail: usize,
-        compaction: CompactionRecord,
-        lines: &[Line],
-        clears: Vec<Clear>,
-    ) {
+    /// item, then the items from index `tail` on, at the lines `rewritten`
+    /// gives in the new segment, with `clears`, the clear records the
+    /// rewrite carried.
+    pub(super) fn rewritten(&mut self, tail: usize, rewritten: Rewritten, clears: Vec<Clear>) {
+        let Rewritten {
+            item: compaction,
+            context: context_line,
+            compaction: compaction_line,
+            tail: lines,
+        } = rewritten;
         let entries = self.entries.split_off(tail);
         let messages = self.messages.split_off(tail);
         self.entries.truncate(1);
         self.messages.truncate(1);
-        let mut lines = lines.iter().copied();
-        if let (Some(context), Some(line)) = (self.entries.first_mut(), lines.next()) {
-            context.line = line;
+        if let Some(context) = self.entries.first_mut() {
+            context.line = context_line;
         }
-        self.cleared = clears
-            .iter()
-            .flat_map(|c| c.items.iter().copied())
-            .collect();
+        self.cleared.clear();
         self.rewrites = vec![(compaction.replaces.from, compaction.id)];
-        self.rewrites
-            .extend(clears.iter().map(|c| (c.first, c.rewrite)));
-        self.clears = clears;
-        self.push(
-            Item::Compaction(compaction),
-            lines.next().unwrap_or_default(),
-        );
+        self.clears.clear();
+        for clear in clears {
+            self.note_clear(clear);
+        }
+        self.push(Item::Compaction(compaction), compaction_line);
         for ((mut entry, message), line) in entries.into_iter().zip(messages).zip(lines) {
             entry.line = line;
             self.entries.push(entry);
@@ -266,8 +263,10 @@ impl Conversation {
     fn mark_rewritten(&mut self) {
         for (entry, message) in self.entries.iter().zip(&mut self.messages) {
             if let Message::Assistant(assistant) = message {
-                let id = entry.id;
-                assistant.drop_thinking = self.rewrites.iter().any(|&(a, r)| a <= id && id < r);
+                assistant.drop_thinking = self
+                    .rewrites
+                    .iter()
+                    .any(|&(a, r)| a <= entry.id && entry.id < r);
             }
         }
     }
@@ -563,13 +562,7 @@ pub(super) mod tests {
     }
 
     fn item(record: Record) -> Item {
-        match record {
-            Record::User(r) => Item::User(r),
-            Record::Assistant(r) => Item::Assistant(r),
-            Record::ToolResult(r) => Item::ToolResult(r),
-            Record::Compaction(r) => Item::Compaction(r),
-            other => unreachable!("an item: {other:?}"),
-        }
+        record.into_item().expect("an item record")
     }
 
     /// A new session with no input.
@@ -665,7 +658,7 @@ pub(super) mod tests {
                 records,
             )
             .expect("rewrite");
-        conversation.rewritten(tail, rewritten.item, &rewritten.lines, clears);
+        conversation.rewritten(tail, rewritten, clears);
         append(&mut session, &mut conversation, user(11, "after"));
         drop(session);
 

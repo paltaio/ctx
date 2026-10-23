@@ -583,7 +583,7 @@ impl Hub {
         self.append_wakes(sid);
         let queued = self
             .lock
-            .open_session(sid, self.sessions.rows.get(sid).map(Row::summary))
+            .open_session(sid, self.sessions.summary(sid))
             .and_then(|mut session| {
                 let at = session.queue_input(ClientInput {
                     parts,
@@ -763,7 +763,7 @@ impl Hub {
                 }
                 let updated = self
                     .lock
-                    .open_session(&sid, self.sessions.rows.get(&sid).map(Row::summary))
+                    .open_session(&sid, self.sessions.summary(&sid))
                     .and_then(|mut session| {
                         session.update(update.title, update.compaction)?;
                         Ok(session.summary().clone())

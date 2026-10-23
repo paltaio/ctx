@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::conn::publish_event;
 use super::hub::{Hub, Timer, Waiting};
-use super::rows::{Owed, Restart, Row};
+use super::rows::{Owed, Restart};
 use super::workers::KillRecord;
 use crate::log;
 use crate::protocol::{
@@ -163,7 +163,7 @@ impl Hub {
     pub(super) fn record_end(&mut self, sid: &str, owed: Owed) -> Result<Option<u64>, StoreError> {
         let written = self
             .lock
-            .open_session(sid, self.sessions.rows.get(sid).map(Row::summary))
+            .open_session(sid, self.sessions.summary(sid))
             .and_then(|mut session| {
                 let summary = session.summary();
                 let turn = summary.state().in_turn().then(|| summary.turn());
