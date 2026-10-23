@@ -16,7 +16,7 @@ use crate::provider::test_support::{
     DOTTED_WIRE, LONG_WIRE, NAME, NATIVE_ID, call_part, caps, failed, foreign_ids, output, result,
     sent_json, text, tools, user,
 };
-use crate::provider::{FailureKind, Outcome, ToolDef, request_fields, test_support};
+use crate::provider::{FailureKind, Message, Outcome, ToolDef, request_fields, test_support};
 
 fn provider(base_url: &str) -> InlineProvider {
     test_support::provider(Dialect::Anthropic, base_url)
@@ -36,7 +36,7 @@ fn step_request(base_url: &str, messages: &[Message]) -> HttpRequest {
         model: "claude-sonnet-5-5",
         session: "s1",
         system: "be brief",
-        messages,
+        messages: Messages::new(messages),
         tools: &[],
         tool_choice: crate::provider::ToolChoice::Auto,
         caps: &caps,
@@ -601,7 +601,7 @@ fn the_request_carries_auth_cache_breakpoints_and_the_conversation() {
         model,
         session: "s1",
         system: "be brief",
-        messages: &messages,
+        messages: Messages::new(&messages),
         tools: &tools(),
         tool_choice: crate::provider::ToolChoice::Auto,
         caps: &caps,
@@ -752,7 +752,7 @@ fn auth_follows_the_profile_and_no_cache_mode_sends_no_breakpoints() {
             model,
             session: "s1",
             system: "",
-            messages: &[user("hi")],
+            messages: Messages::new(&[user("hi")]),
             tools: &tools(),
             tool_choice: crate::provider::ToolChoice::Auto,
             caps: &caps,
@@ -801,7 +801,7 @@ fn without_system_text_the_prefix_breakpoint_goes_on_the_last_tool() {
             model,
             session: "s1",
             system,
-            messages: &[user("hi")],
+            messages: Messages::new(&[user("hi")]),
             tools,
             tool_choice: crate::provider::ToolChoice::Auto,
             caps: &caps,
@@ -824,6 +824,16 @@ fn without_system_text_the_prefix_breakpoint_goes_on_the_last_tool() {
     let body = build("be brief", &tools());
     assert!(body["tools"][1].get("cache_control").is_none());
     assert!(build("", &[]).get("tools").is_none());
+}
+
+/// The content blocks of `parts`.
+fn user_content(parts: &[StoredPart], attachments: &Attachments<'_>) -> Value {
+    body::to_value(&Array(|| {
+        parts.iter().map(|part| ContentBlock {
+            part: Part::of(part),
+            attachments,
+        })
+    }))
 }
 
 #[test]
@@ -855,7 +865,12 @@ fn attachments_render_by_capability() {
     let messages = [Message::User(parts.clone())];
     let content = user_content(
         &parts,
-        &Attachments::new(&messages, dir.path(), &with, Dialect::Anthropic),
+        &Attachments::new(
+            Messages::new(&messages),
+            dir.path(),
+            &with,
+            Dialect::Anthropic,
+        ),
     );
     assert_eq!(
         content[0],
@@ -879,7 +894,12 @@ fn attachments_render_by_capability() {
     let without = caps(&provider, "some-local-model");
     let content = user_content(
         &parts[..1],
-        &Attachments::new(&messages, dir.path(), &without, Dialect::Anthropic),
+        &Attachments::new(
+            Messages::new(&messages),
+            dir.path(),
+            &without,
+            Dialect::Anthropic,
+        ),
     );
     assert_eq!(
         content[0]["text"],

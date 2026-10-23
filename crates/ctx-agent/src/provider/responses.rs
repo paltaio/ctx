@@ -1,19 +1,24 @@
 //! The Responses dialect: the request a step sends and the decoder of its
 //! event stream.
 
+use std::borrow::Cow;
+use std::fmt;
+
+use serde::Serialize;
+use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Value, json};
 
-use super::attachment::{Attachments, Rendered};
+use super::attachment::Attachments;
+use super::body::{self, Array, Attachment, DataUrl, Pieces, Prefixed};
 use super::codec::{bearer_request, content_filter_stop, refusal_stop, tool_choice};
 use super::http::HttpRequest;
 use super::message::{
-    Emit, Endpoint, Message, Replay, RequestInput, ResultIds, StepId, StepOutput, StepStop,
-    ToolDef, ToolResultMessage, parse_arguments, wire_tool_id,
+    Emit, Endpoint, Messages, Part, Replay, RequestInput, ResultIds, Sent, StepId, StepOutput,
+    StepStop, ToolDef, flagless, parse_arguments, wire_tool_id,
 };
 use super::response::Outcome;
 use super::retry::Failure;
 use super::tokens::normalize_usage;
-use crate::base64;
 use crate::protocol::{CacheMode, Dialect};
 use crate::store::{Native, NeutralPart, StoredPart};
 
@@ -27,34 +32,58 @@ const ENTRY_SEPARATOR: &str = "\n\n";
 /// The `POST /responses` request of a step. Body keys go out in a fixed
 /// order.
 pub fn request(input: &RequestInput<'_>) -> HttpRequest {
-    let provider = input.provider;
     let endpoint = input.endpoint();
-    let mut body = vec![("model", Value::from(input.model))];
-    if !input.system.is_empty() {
-        body.push(("instructions", input.system.into()));
-    }
     let attachments = Attachments::new(input.messages, input.dir, input.caps, Dialect::Responses);
-    let items = render(input.messages, &endpoint, &attachments);
-    body.push(("input", Value::Array(items)));
-    if !input.tools.is_empty() {
-        body.push(("tools", Value::Array(tools(input.tools))));
-        body.push(("tool_choice", tool_choice(input.tool_choice)));
-    }
-    body.push(("store", false.into()));
-    body.push(("stream", true.into()));
-    // A model that takes no effort has no reasoning and refuses `include`.
-    if !input.caps.efforts.is_empty() {
-        body.push(("include", json!([INCLUDE])));
-    }
-    for name in ["reasoning", "max_output_tokens"] {
-        if let Some(value) = input.fields.get(name) {
-            body.push((name, value.clone()));
+    let body = body::to_vec(&Body {
+        input,
+        items: Items {
+            messages: input.messages,
+            to: &endpoint,
+            ids: ResultIds::new(input.messages, &endpoint),
+            attachments: &attachments,
+        },
+        tools: (!input.tools.is_empty()).then(|| tools(input.tools)),
+    });
+    #[cfg(test)]
+    super::oracle::check(input, &body);
+    bearer_request(input.provider, "/responses", body)
+}
+
+struct Body<'a> {
+    input: &'a RequestInput<'a>,
+    items: Items<'a>,
+    tools: Option<Vec<Value>>,
+}
+
+impl Serialize for Body<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let input = self.input;
+        let mut body = serializer.serialize_map(None)?;
+        body.serialize_entry("model", input.model)?;
+        if !input.system.is_empty() {
+            body.serialize_entry("instructions", input.system)?;
         }
+        body.serialize_entry("input", &self.items)?;
+        if let Some(tools) = &self.tools {
+            body.serialize_entry("tools", tools)?;
+            body.serialize_entry("tool_choice", tool_choice(input.tool_choice))?;
+        }
+        body.serialize_entry("store", &false)?;
+        body.serialize_entry("stream", &true)?;
+        // A model that takes no effort has no reasoning and refuses `include`.
+        if !input.caps.efforts.is_empty() {
+            body.serialize_entry("include", &[INCLUDE])?;
+        }
+        for name in ["reasoning", "max_output_tokens"] {
+            if let Some(value) = input.fields.get(name) {
+                body.serialize_entry(name, value)?;
+            }
+        }
+        if input.caps.cache == CacheMode::OpenaiKey {
+            body.serialize_entry("prompt_cache_key", input.session)?;
+        }
+        body.end()
     }
-    if input.caps.cache == CacheMode::OpenaiKey {
-        body.push(("prompt_cache_key", input.session.into()));
-    }
-    bearer_request(provider, "/responses", &body)
 }
 
 /// The `tools` array of a request offering `tools`.
@@ -77,31 +106,55 @@ pub(super) fn tools(tools: &[ToolDef]) -> Vec<Value> {
 /// endpoint sends its stored output items back; a reasoning item without
 /// encrypted content is left out, since a server that stores nothing
 /// cannot use it.
-fn render(messages: &[Message], to: &Endpoint, attachments: &Attachments<'_>) -> Vec<Value> {
-    let ids = ResultIds::new(messages, to);
-    let mut items = Vec::new();
-    for message in messages {
-        match message {
-            Message::User(parts) => items.push(json!({
-                "type": "message",
-                "role": "user",
-                "content": user_content(parts, attachments),
-            })),
-            Message::Assistant(assistant) => match assistant.replay(to, false) {
-                Replay::Native(native) => items.extend(
-                    native
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|item| replayable(item))
-                        .cloned(),
-                ),
-                Replay::Neutral(parts) => items.extend(parts.into_iter().filter_map(neutral)),
-            },
-            Message::ToolResult(result) => items.push(tool_output(result, &ids, attachments)),
+struct Items<'a> {
+    messages: Messages<'a>,
+    to: &'a Endpoint,
+    ids: ResultIds<'a>,
+    attachments: &'a Attachments<'a>,
+}
+
+impl Serialize for Items<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = serializer.serialize_seq(None)?;
+        for message in self.messages.iter() {
+            match message {
+                Sent::User(parts) => out.serialize_element(&UserItem {
+                    content: UserContent {
+                        parts,
+                        attachments: self.attachments,
+                    },
+                    role: "user",
+                    r#type: "message",
+                })?,
+                Sent::Assistant(assistant) => match assistant.replay(self.to, false) {
+                    Replay::Native { json, .. } => {
+                        for item in json.as_array().into_iter().flatten() {
+                            if replayable(item) {
+                                out.serialize_element(item)?;
+                            }
+                        }
+                    }
+                    Replay::Neutral(parts) => {
+                        for part in parts {
+                            neutral(part, &mut out)?;
+                        }
+                    }
+                },
+                Sent::ToolResult(result, content) => {
+                    out.serialize_element(&FunctionCallOutput {
+                        call_id: self.ids.of(&result.call_id),
+                        output: Output {
+                            ok: result.ok,
+                            content,
+                            attachments: self.attachments,
+                        },
+                        r#type: "function_call_output",
+                    })?;
+                }
+            }
         }
+        out.end()
     }
-    items
 }
 
 fn replayable(item: &Value) -> bool {
@@ -112,91 +165,177 @@ fn replayable(item: &Value) -> bool {
             .is_some_and(|content| !content.is_empty())
 }
 
+#[derive(Serialize)]
+struct UserItem<'a> {
+    content: UserContent<'a>,
+    role: &'static str,
+    r#type: &'static str,
+}
+
+#[derive(Serialize)]
+struct AssistantText<'a> {
+    content: &'a str,
+    role: &'static str,
+}
+
+#[derive(Serialize)]
+struct FunctionCall<'a> {
+    arguments: &'a str,
+    call_id: Cow<'a, str>,
+    name: &'a str,
+    r#type: &'static str,
+}
+
+#[derive(Serialize)]
+struct FunctionCallOutput<'a> {
+    call_id: Cow<'a, str>,
+    output: Output<'a>,
+    r#type: &'static str,
+}
+
 /// A neutral part as an input item; reasoning and empty text send
 /// nothing.
-fn neutral(part: &NeutralPart) -> Option<Value> {
+fn neutral<S: SerializeSeq>(part: &NeutralPart, out: &mut S) -> Result<(), S::Error> {
     match part {
-        NeutralPart::Text { text } if !text.is_empty() => {
-            Some(json!({"role": "assistant", "content": text}))
-        }
+        NeutralPart::Text { text } if !text.is_empty() => out.serialize_element(&AssistantText {
+            content: text,
+            role: "assistant",
+        }),
         NeutralPart::ToolCall {
             call_id,
             name,
             args,
             ..
-        } => Some(json!({
-            "type": "function_call",
-            "call_id": wire_tool_id(call_id),
-            "name": name,
-            "arguments": args,
-        })),
-        NeutralPart::Text { .. } | NeutralPart::Reasoning { .. } => None,
+        } => out.serialize_element(&FunctionCall {
+            arguments: args,
+            call_id: wire_tool_id(call_id),
+            name,
+            r#type: "function_call",
+        }),
+        NeutralPart::Text { .. } | NeutralPart::Reasoning { .. } => Ok(()),
     }
 }
 
-/// A tool result: its text joined with newlines when it is all text,
-/// else its parts as a user item renders them.
-fn tool_output(
-    result: &ToolResultMessage,
-    ids: &ResultIds<'_>,
-    attachments: &Attachments<'_>,
-) -> Value {
-    let content = result.flagless_content();
-    let texts: Option<Vec<&str>> = content
-        .iter()
-        .map(|part| match part {
-            StoredPart::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    let output: Value = match texts {
-        Some(texts) => texts.join("\n").into(),
-        None => content
-            .iter()
-            .map(|part| content_part(part, attachments))
-            .collect(),
-    };
-    json!({"type": "function_call_output", "call_id": ids.of(&result.call_id), "output": output})
+/// A tool result's output: its text joined with newlines when it is all
+/// text, else its parts as a user item renders them.
+struct Output<'a> {
+    ok: bool,
+    content: &'a [StoredPart],
+    attachments: &'a Attachments<'a>,
+}
+
+impl Serialize for Output<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let parts = flagless(self.ok, self.content);
+        if parts.clone().all(|part| matches!(part, Part::Text { .. })) {
+            return Pieces(|f: &mut fmt::Formatter<'_>| {
+                for (at, part) in parts.clone().enumerate() {
+                    if at > 0 {
+                        f.write_str("\n")?;
+                    }
+                    if let Part::Text { prefix, text } = part {
+                        f.write_str(prefix)?;
+                        f.write_str(text)?;
+                    }
+                }
+                Ok(())
+            })
+            .serialize(serializer);
+        }
+        let attachments = self.attachments;
+        serializer.collect_seq(parts.map(|part| ContentPart { part, attachments }))
+    }
 }
 
 /// A user item's content: a string for a single text part, else a part
 /// array.
-fn user_content(parts: &[StoredPart], attachments: &Attachments<'_>) -> Value {
-    if let [StoredPart::Text { text }] = parts {
-        return text.as_str().into();
+struct UserContent<'a> {
+    parts: &'a [StoredPart],
+    attachments: &'a Attachments<'a>,
+}
+
+impl Serialize for UserContent<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let [StoredPart::Text { text }] = self.parts {
+            return serializer.serialize_str(text);
+        }
+        let attachments = self.attachments;
+        Array(|| {
+            self.parts.iter().map(|part| ContentPart {
+                part: Part::of(part),
+                attachments,
+            })
+        })
+        .serialize(serializer)
     }
-    parts
-        .iter()
-        .map(|part| content_part(part, attachments))
-        .collect()
 }
 
-fn input_text(text: &str) -> Value {
-    json!({"type": "input_text", "text": text})
+#[derive(Serialize)]
+struct InputText<'a> {
+    text: Prefixed<'a>,
+    r#type: &'static str,
 }
 
-fn content_part(part: &StoredPart, attachments: &Attachments<'_>) -> Value {
-    match part {
-        StoredPart::Text { text } => input_text(text),
-        StoredPart::Image { media_type, file } => match attachments.image(media_type, file) {
-            Rendered::Native(bytes) => json!({
-                "type": "input_image",
-                "image_url": format!("data:{media_type};base64,{}", base64::encode(&bytes)),
-            }),
-            Rendered::Text(text) => input_text(&text),
-        },
-        StoredPart::File {
-            name,
-            media_type,
-            file,
-        } => match attachments.file(name, media_type, file) {
-            Rendered::Native(bytes) => json!({
-                "type": "input_file",
-                "filename": name,
-                "file_data": format!("data:{media_type};base64,{}", base64::encode(&bytes)),
-            }),
-            Rendered::Text(text) => input_text(&text),
-        },
+impl<'a> InputText<'a> {
+    fn new(prefix: &'static str, text: &'a str) -> Self {
+        Self {
+            text: Prefixed { prefix, text },
+            r#type: "input_text",
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct InputImage<'a> {
+    image_url: DataUrl<'a>,
+    r#type: &'static str,
+}
+
+#[derive(Serialize)]
+struct InputFile<'a> {
+    file_data: DataUrl<'a>,
+    filename: &'a str,
+    r#type: &'static str,
+}
+
+/// An input part; an attachment is read when the part is written.
+struct ContentPart<'a> {
+    part: Part<'a>,
+    attachments: &'a Attachments<'a>,
+}
+
+impl Serialize for ContentPart<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let part = match self.part {
+            Part::Text { prefix, text } => {
+                return InputText::new(prefix, text).serialize(serializer);
+            }
+            Part::Attachment(part) => part,
+        };
+        match Attachment::of(part, self.attachments) {
+            Attachment::Image { media_type, data } => InputImage {
+                image_url: DataUrl {
+                    media_type,
+                    base64: &data,
+                },
+                r#type: "input_image",
+            }
+            .serialize(serializer),
+            Attachment::File {
+                name,
+                media_type,
+                data,
+            } => InputFile {
+                file_data: DataUrl {
+                    media_type,
+                    base64: &data,
+                },
+                filename: name,
+                r#type: "input_file",
+            }
+            .serialize(serializer),
+            Attachment::Text(text) => InputText::new("", &text).serialize(serializer),
+        }
     }
 }
 

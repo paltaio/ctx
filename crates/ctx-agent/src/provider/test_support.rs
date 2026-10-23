@@ -12,8 +12,9 @@ use serde_json::{Value, json};
 use super::fake::{FakeProvider, Frame, Reply};
 use super::http::{self, AttemptEvent, HttpRequest};
 use super::{
-    CapabilitySet, CapabilitySource, Emit, Failure, Message, Outcome, RequestInput, Response,
-    StepId, StepOutput, ToolDef, ToolResultMessage, request_fields,
+    CapabilitySet, CapabilitySource, Emit, Failure, Message, Messages, Outcome, RequestInput,
+    Response, StepId, StepOutput, ToolDef, ToolResultMessage, anthropic, chat, oracle,
+    request_fields, responses,
 };
 use crate::config::CacheTtl;
 use crate::protocol::{Dialect, Effort, InlineProvider, Secret, Stop, Usage};
@@ -192,7 +193,7 @@ pub(crate) fn build(
         model,
         session: "s1",
         system,
-        messages,
+        messages: Messages::new(messages),
         tools: &tools(),
         tool_choice: crate::provider::ToolChoice::Auto,
         caps: &caps,
@@ -200,6 +201,40 @@ pub(crate) fn build(
         cache_ttl: CacheTtl::FiveMinutes,
         dir: Path::new("/nonexistent"),
     })
+}
+
+/// Asserts that the request of a step on `dialect` that sends `messages`
+/// has the body the reference encoder builds for `expected`.
+pub(crate) fn assert_body(dialect: Dialect, messages: Messages<'_>, expected: &[Message]) {
+    let (model, request): (&str, Request) = match dialect {
+        Dialect::Anthropic => ("claude-sonnet-5-5", anthropic::request),
+        Dialect::Responses => ("gpt-6-luna", responses::request),
+        Dialect::Chat => ("gpt-6-luna", chat::request),
+    };
+    let provider = provider(dialect, "https://example.com/v1");
+    let caps = caps(&provider, model);
+    let fields = request_fields(dialect, model, &caps, None, true).expect("the binding runs");
+    let input = RequestInput {
+        provider: &provider,
+        name: NAME,
+        cred: None,
+        model,
+        session: "s1",
+        system: "be brief",
+        messages,
+        tools: &tools(),
+        tool_choice: crate::provider::ToolChoice::Auto,
+        caps: &caps,
+        fields: &fields.fields,
+        cache_ttl: CacheTtl::FiveMinutes,
+        dir: Path::new("/nonexistent"),
+    };
+    let sent = request(&input);
+    assert_eq!(
+        String::from_utf8_lossy(&sent.body),
+        String::from_utf8_lossy(&oracle::body(&input, expected)),
+        "{dialect:?}"
+    );
 }
 
 /// Sends a `hi` step on `dialect`, made by `request`, to a fake with

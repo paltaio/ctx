@@ -9,7 +9,9 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::ops::Range;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use serde_json::{Map, Value, json};
 
@@ -77,28 +79,139 @@ pub struct ToolResultMessage {
     pub content: Vec<StoredPart>,
 }
 
-impl ToolResultMessage {
-    /// The content as a dialect without an error flag sends it: a failed
-    /// result starts with `Error: `.
-    pub fn flagless_content(&self) -> Cow<'_, [StoredPart]> {
-        if self.ok {
-            return Cow::Borrowed(&self.content);
-        }
-        let mut content = self.content.clone();
-        match content.iter_mut().find_map(|part| match part {
-            StoredPart::Text { text } => Some(text),
-            _ => None,
-        }) {
-            Some(text) => text.insert_str(0, ERROR_PREFIX),
-            None => content.insert(
-                0,
-                StoredPart::Text {
-                    text: ERROR_PREFIX.to_owned(),
-                },
-            ),
-        }
-        Cow::Owned(content)
+/// One message as a request sends it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Sent<'a> {
+    User(&'a [StoredPart]),
+    Assistant(&'a AssistantMessage),
+    /// A tool result and the content it is sent with.
+    ToolResult(&'a ToolResultMessage, &'a [StoredPart]),
+}
+
+/// The messages a request sends, borrowed from the conversation.
+#[derive(Debug, Clone, Copy)]
+pub struct Messages<'a> {
+    all: &'a [Message],
+    /// `None` sends every message of `all`.
+    summary: Option<Summary<'a>>,
+}
+
+/// The messages of a summary request.
+#[derive(Debug, Clone, Copy)]
+struct Summary<'a> {
+    /// Indices into `all` sent after its first message.
+    groups: &'a [Range<usize>],
+    /// Indices of the tool results sent with [`CLEARED_RESULT`] as their
+    /// content.
+    cleared: &'a HashSet<usize>,
+    /// The content of the last message, a user message.
+    last: &'a [StoredPart],
+}
+
+impl<'a> Messages<'a> {
+    /// Every message of `all`, in order.
+    pub fn new(all: &'a [Message]) -> Self {
+        Self { all, summary: None }
     }
+
+    /// The first message of `all`, then the messages at the indices of
+    /// `groups`, a tool result whose index is in `cleared` sent with
+    /// [`CLEARED_RESULT`] as its content, then a user message of `last`.
+    pub fn summary(
+        all: &'a [Message],
+        groups: &'a [Range<usize>],
+        cleared: &'a HashSet<usize>,
+        last: &'a [StoredPart],
+    ) -> Self {
+        Self {
+            all,
+            summary: Some(Summary {
+                groups,
+                cleared,
+                last,
+            }),
+        }
+    }
+
+    /// The messages in the order they are sent.
+    pub fn iter(self) -> impl Iterator<Item = Sent<'a>> + Clone + 'a {
+        let all = self.all;
+        let (head, groups) = match self.summary {
+            None => (all.len(), &[][..]),
+            Some(summary) => (all.len().min(1), summary.groups),
+        };
+        let cleared = self.summary.map(|summary| summary.cleared);
+        let last = self.summary.map(|summary| Sent::User(summary.last));
+        (0..head)
+            .chain(groups.iter().flat_map(Range::clone))
+            .filter_map(move |index| {
+                Some(match all.get(index)? {
+                    Message::User(parts) => Sent::User(parts),
+                    Message::Assistant(assistant) => Sent::Assistant(assistant),
+                    Message::ToolResult(result) => {
+                        let content = if cleared.is_some_and(|cleared| cleared.contains(&index)) {
+                            cleared_content()
+                        } else {
+                            &result.content
+                        };
+                        Sent::ToolResult(result, content)
+                    }
+                })
+            })
+            .chain(last)
+    }
+}
+
+/// The content of a tool result a request sends cleared.
+fn cleared_content() -> &'static [StoredPart] {
+    static CONTENT: OnceLock<[StoredPart; 1]> = OnceLock::new();
+    CONTENT.get_or_init(|| {
+        [StoredPart::Text {
+            text: CLEARED_RESULT.to_owned(),
+        }]
+    })
+}
+
+/// A part of a message's content as a request sends it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Part<'a> {
+    /// `prefix`, then `text`.
+    Text { prefix: &'static str, text: &'a str },
+    /// An image or file part.
+    Attachment(&'a StoredPart),
+}
+
+impl<'a> Part<'a> {
+    pub(super) fn of(part: &'a StoredPart) -> Self {
+        match part {
+            StoredPart::Text { text } => Self::Text { prefix: "", text },
+            StoredPart::Image { .. } | StoredPart::File { .. } => Self::Attachment(part),
+        }
+    }
+}
+
+/// A tool result's content as a dialect without an error flag sends it:
+/// a failed result starts with `Error: `.
+pub(super) fn flagless(ok: bool, content: &[StoredPart]) -> impl Iterator<Item = Part<'_>> + Clone {
+    let first_text = content
+        .iter()
+        .position(|part| matches!(part, StoredPart::Text { .. }))
+        .filter(|_| !ok);
+    let lead = (!ok && first_text.is_none()).then_some(Part::Text {
+        prefix: ERROR_PREFIX,
+        text: "",
+    });
+    let parts = content
+        .iter()
+        .enumerate()
+        .map(move |(at, part)| match part {
+            StoredPart::Text { text } if Some(at) == first_text => Part::Text {
+                prefix: ERROR_PREFIX,
+                text,
+            },
+            _ => Part::of(part),
+        });
+    lead.into_iter().chain(parts)
 }
 
 /// Starts a failed tool result on dialects without an error flag.
@@ -148,7 +261,7 @@ pub struct RequestInput<'a> {
     pub session: &'a str,
     /// Empty sends no system prompt.
     pub system: &'a str,
-    pub messages: &'a [Message],
+    pub messages: Messages<'a>,
     /// The tools the model may call, in the order they are sent.
     pub tools: &'a [ToolDef],
     pub tool_choice: ToolChoice,
@@ -174,13 +287,15 @@ impl RequestInput<'_> {
 }
 
 /// How an assistant message is sent back to a provider.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Replay<'a> {
-    /// The native output as received.
-    Native(Cow<'a, Value>),
-    /// The text and tool call parts, in order. Codecs render a call from
-    /// its id, name and arguments and ignore its `extras`.
-    Neutral(Vec<&'a NeutralPart>),
+    /// The native output as received; without its thinking blocks when
+    /// `thinking` is false.
+    Native { json: &'a Value, thinking: bool },
+    /// The parts. Codecs send the text and tool call parts, in order, and
+    /// render a call from its id, name and arguments, ignoring its
+    /// `extras`.
+    Neutral(&'a [NeutralPart]),
 }
 
 impl AssistantMessage {
@@ -193,33 +308,21 @@ impl AssistantMessage {
     /// thinking blocks to the unchanged prefix.
     pub fn replay(&self, to: &Endpoint, binding: bool) -> Replay<'_> {
         if !self.replays_native(to) {
-            let parts = self
-                .parts
-                .iter()
-                .filter(|part| !matches!(part, NeutralPart::Reasoning { .. }))
-                .collect();
-            return Replay::Neutral(parts);
+            return Replay::Neutral(&self.parts);
         }
-        let native = &self.native.json;
-        if self.drop_thinking
-            && binding
-            && to.dialect == Dialect::Anthropic
-            && let Some(blocks) = native.as_array()
-        {
-            let kept = blocks
-                .iter()
-                .filter(|block| {
-                    !matches!(
-                        block.get("type").and_then(Value::as_str),
-                        Some("thinking" | "redacted_thinking")
-                    )
-                })
-                .cloned()
-                .collect();
-            return Replay::Native(Cow::Owned(Value::Array(kept)));
+        Replay::Native {
+            json: &self.native.json,
+            thinking: !(self.drop_thinking && binding && to.dialect == Dialect::Anthropic),
         }
-        Replay::Native(Cow::Borrowed(native))
     }
+}
+
+/// Whether an Anthropic content block is a thinking block.
+pub(super) fn is_thinking(block: &Value) -> bool {
+    matches!(
+        block.get("type").and_then(Value::as_str),
+        Some("thinking" | "redacted_thinking")
+    )
 }
 
 impl From<UserRecord> for Message {
@@ -373,11 +476,11 @@ pub struct ResultIds<'a> {
 }
 
 impl<'a> ResultIds<'a> {
-    pub fn new(messages: &'a [Message], to: &Endpoint) -> Self {
+    pub fn new(messages: Messages<'a>, to: &Endpoint) -> Self {
         let native = messages
             .iter()
             .filter_map(|message| match message {
-                Message::Assistant(assistant) if assistant.replays_native(to) => {
+                Sent::Assistant(assistant) if assistant.replays_native(to) => {
                     Some(&assistant.parts)
                 }
                 _ => None,
@@ -490,12 +593,15 @@ mod tests {
         let same = endpoint(Dialect::Anthropic, "claude-opus-5-5");
         assert_eq!(
             message.replay(&same, false),
-            Replay::Native(Cow::Borrowed(&message.native.json))
+            Replay::Native {
+                json: &message.native.json,
+                thinking: true
+            }
         );
     }
 
     #[test]
-    fn another_endpoint_replays_text_and_tool_calls() {
+    fn another_endpoint_replays_the_parts() {
         let message = message(assistant());
         for to in [
             endpoint(Dialect::Anthropic, "claude-sonnet-5-5"),
@@ -514,10 +620,11 @@ mod tests {
                 ..endpoint(Dialect::Anthropic, "claude-opus-5-5")
             },
         ] {
-            let Replay::Neutral(parts) = message.replay(&to, false) else {
-                unreachable!("{to:?} replays neutral parts");
-            };
-            assert_eq!(parts, [&message.parts[1], &message.parts[2]], "{to:?}");
+            assert_eq!(
+                message.replay(&to, false),
+                Replay::Neutral(&message.parts),
+                "{to:?}"
+            );
         }
     }
 
@@ -533,7 +640,7 @@ mod tests {
             cred: Some(CredId::new(cred)),
             ..endpoint(Dialect::Anthropic, "claude-opus-5-5")
         };
-        assert_matches!(message.replay(&inline(2), false), Replay::Native(_));
+        assert_matches!(message.replay(&inline(2), false), Replay::Native { .. });
         assert_matches!(message.replay(&inline(3), false), Replay::Neutral(_));
         let profile = Endpoint {
             provider: "inline".into(),
@@ -549,24 +656,30 @@ mod tests {
     }
 
     #[test]
-    fn dropped_thinking_leaves_the_other_native_blocks_on_a_binding_model() {
+    fn dropped_thinking_leaves_the_thinking_blocks_out_on_a_binding_model() {
         let mut message = message(assistant());
-        message.drop_thinking = true;
         let same = endpoint(Dialect::Anthropic, "claude-opus-5-5");
-        assert_eq!(
-            message.replay(&same, false),
-            Replay::Native(Cow::Borrowed(&message.native.json))
-        );
-        let Replay::Native(native) = message.replay(&same, true) else {
-            unreachable!("the same endpoint replays native output");
+        let native = |thinking| Replay::Native {
+            json: &message.native.json,
+            thinking,
         };
-        assert_eq!(
-            native.into_owned(),
-            json!([
-                {"type": "text", "text": "ok"},
-                {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {"path": "a"}}
-            ])
-        );
+        assert_eq!(message.replay(&same, true), native(true));
+        message.drop_thinking = true;
+        let native = |thinking| Replay::Native {
+            json: &message.native.json,
+            thinking,
+        };
+        assert_eq!(message.replay(&same, false), native(true));
+        assert_eq!(message.replay(&same, true), native(false));
+        let kept: Vec<bool> = message
+            .native
+            .json
+            .as_array()
+            .expect("blocks")
+            .iter()
+            .map(is_thinking)
+            .collect();
+        assert_eq!(kept, [true, true, false, false]);
     }
 
     #[test]
@@ -671,10 +784,11 @@ mod tests {
         };
         let messages = [Message::from(record)];
         let same = endpoint(Dialect::Anthropic, "claude-opus-5-5");
-        assert_eq!(ResultIds::new(&messages, &same).of(&long), long.as_str());
+        let ids = |to| ResultIds::new(Messages::new(&messages), to);
+        assert_eq!(ids(&same).of(&long), long.as_str());
         let other = endpoint(Dialect::Anthropic, "claude-sonnet-5-5");
-        assert!(is_digest_id(&ResultIds::new(&messages, &other).of(&long)));
-        assert!(is_digest_id(&ResultIds::new(&messages, &same).of("a.b")));
+        assert!(is_digest_id(&ids(&other).of(&long)));
+        assert!(is_digest_id(&ids(&same).of("a.b")));
     }
 
     #[test]
@@ -695,28 +809,83 @@ mod tests {
 
     #[test]
     fn failed_results_start_with_error_where_no_flag_carries_it() {
-        let result = |ok, content| ToolResultMessage {
-            call_id: "c".into(),
-            name: "read".into(),
-            ok,
-            content,
-        };
         let text = |t: &str| StoredPart::Text { text: t.into() };
         let image = StoredPart::Image {
             media_type: "image/png".into(),
             file: "files/1-1-a.png".into(),
         };
-        let ok = result(true, vec![text("fine")]);
-        assert_eq!(ok.flagless_content().as_ref(), [text("fine")]);
-        let failed = result(false, vec![image.clone(), text("file not found: a")]);
+        let sent = |ok, content: &[StoredPart]| -> Vec<(&'static str, String)> {
+            flagless(ok, content)
+                .map(|part| match part {
+                    Part::Text { prefix, text } => (prefix, text.to_owned()),
+                    Part::Attachment(_) => ("", "<image>".to_owned()),
+                })
+                .collect()
+        };
+        assert_eq!(sent(true, &[text("fine")]), [("", "fine".into())]);
+        let failed = [image.clone(), text("file not found: a"), text("b")];
         assert_eq!(
-            failed.flagless_content().as_ref(),
-            [image.clone(), text("Error: file not found: a")]
+            sent(false, &failed),
+            [
+                ("", "<image>".into()),
+                ("Error: ", "file not found: a".into()),
+                ("", "b".into())
+            ]
         );
-        let no_text = result(false, vec![image.clone()]);
         assert_eq!(
-            no_text.flagless_content().as_ref(),
-            [text("Error: "), image]
+            sent(false, &[image]),
+            [("Error: ", String::new()), ("", "<image>".into())]
+        );
+        assert_eq!(sent(false, &[]), [("Error: ", String::new())]);
+    }
+
+    #[test]
+    fn a_summary_sends_the_context_item_the_groups_cleared_and_the_prompt() {
+        let text = |t: &str| StoredPart::Text { text: t.into() };
+        let result = |id: &str, ok| {
+            Message::ToolResult(ToolResultMessage {
+                call_id: id.into(),
+                name: "read".into(),
+                ok,
+                content: vec![text(id)],
+            })
+        };
+        let all = [
+            Message::User(vec![text("context")]),
+            Message::User(vec![text("dropped")]),
+            Message::from(assistant()),
+            result("r1", true),
+            result("r2", false),
+        ];
+        let prompt = [text("summarize")];
+        let cleared = HashSet::from([4]);
+        let groups = [2..4, 4..5];
+        let sent: Vec<Sent<'_>> = Messages::summary(&all, &groups, &cleared, &prompt)
+            .iter()
+            .collect();
+        let Message::Assistant(assistant) = &all[2] else {
+            unreachable!("an assistant message");
+        };
+        let content = |at: usize| match &all[at] {
+            Message::ToolResult(result) => result,
+            _ => unreachable!("a tool result"),
+        };
+        assert_eq!(
+            sent,
+            [
+                Sent::User(&[text("context")]),
+                Sent::Assistant(assistant),
+                Sent::ToolResult(content(3), &[text("r1")]),
+                Sent::ToolResult(content(4), &[text(CLEARED_RESULT)]),
+                Sent::User(&prompt),
+            ]
+        );
+        assert_eq!(Messages::new(&all).iter().count(), 5);
+        assert_eq!(
+            Messages::summary(&[], &[], &cleared, &prompt)
+                .iter()
+                .count(),
+            1
         );
     }
 

@@ -1,8 +1,5 @@
 //! What the Responses and Chat Completions codecs share: the bearer
-//! request with its body keys in a fixed order, and the stops of a
-//! refusal.
-
-use serde_json::Value;
+//! request, the tool choice and the stops of a refusal.
 
 use super::http::HttpRequest;
 use super::message::{StepStop, ToolChoice};
@@ -14,15 +11,11 @@ const REFUSAL_BYTES: usize = 2048;
 
 /// The request that sends `body` to `path` under the binding's base URL
 /// with [`bearer_headers`].
-pub(super) fn bearer_request(
-    provider: &InlineProvider,
-    path: &str,
-    body: &[(&str, Value)],
-) -> HttpRequest {
+pub(super) fn bearer_request(provider: &InlineProvider, path: &str, body: Vec<u8>) -> HttpRequest {
     HttpRequest {
         url: format!("{}{path}", provider.base_url.trim_end_matches('/')),
         headers: bearer_headers(provider),
-        body: object(body).into_bytes(),
+        body,
     }
 }
 
@@ -44,20 +37,11 @@ fn bearer_headers(provider: &InlineProvider) -> Vec<(String, String)> {
     headers
 }
 
-/// A JSON object with its keys in the given order.
-fn object(fields: &[(&str, Value)]) -> String {
-    let fields: Vec<String> = fields
-        .iter()
-        .map(|(name, value)| format!("{}:{value}", Value::from(*name)))
-        .collect();
-    format!("{{{}}}", fields.join(","))
-}
-
 /// The `tool_choice` of a request that offers tools.
-pub(super) fn tool_choice(choice: ToolChoice) -> Value {
+pub(super) fn tool_choice(choice: ToolChoice) -> &'static str {
     match choice {
-        ToolChoice::Auto => "auto".into(),
-        ToolChoice::None => "none".into(),
+        ToolChoice::Auto => "auto",
+        ToolChoice::None => "none",
     }
 }
 

@@ -18,7 +18,7 @@ use std::path::Path;
 
 use self::dimensions::dimensions;
 use super::capability::CapabilitySet;
-use super::message::Message;
+use super::message::{Messages, Sent};
 use crate::log;
 use crate::protocol::Dialect;
 use crate::store::StoredPart;
@@ -76,7 +76,7 @@ impl<'a> Attachments<'a> {
     /// The attachments of a request in `dialect` that sends `messages`, on
     /// a model with `caps`.
     pub(crate) fn new(
-        messages: &'a [Message],
+        messages: Messages<'a>,
         dir: &'a Path,
         caps: &CapabilitySet,
         dialect: Dialect,
@@ -93,9 +93,8 @@ impl<'a> Attachments<'a> {
         let candidates: Vec<(&'a str, u64)> = messages
             .iter()
             .flat_map(|message| match message {
-                Message::User(parts) => parts.as_slice(),
-                Message::ToolResult(result) => result.content.as_slice(),
-                Message::Assistant(_) => &[],
+                Sent::User(parts) | Sent::ToolResult(_, parts) => parts,
+                Sent::Assistant(_) => &[],
             })
             .filter_map(|part| attachments.candidate(part))
             .collect();

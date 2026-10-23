@@ -22,8 +22,8 @@ use crate::protocol::{
 };
 use crate::provider::http::{self, Attempt, AttemptEvent, HttpRequest};
 use crate::provider::{
-    CapabilitySet, Emit, Estimate, Failure, FailureKind, Projection, RequestFields, RequestInput,
-    Response, StepId, StepOutput, StepStop, ToolChoice, anthropic, chat, random_draw,
+    CapabilitySet, Emit, Estimate, Failure, FailureKind, Messages, Projection, RequestFields,
+    RequestInput, Response, StepId, StepOutput, StepStop, ToolChoice, anthropic, chat, random_draw,
     request_fields, request_overhead, responses, retry_delay,
 };
 use crate::store::{
@@ -521,7 +521,7 @@ impl Worker {
             model: &binding.model,
             session: &self.sid,
             system: &system,
-            messages: self.conversation.messages(),
+            messages: Messages::new(self.conversation.messages()),
             tools: &self.tools,
             tool_choice: ToolChoice::Auto,
             caps: &caps,

@@ -11,7 +11,7 @@ use super::*;
 use crate::protocol::Dialect;
 use crate::provider::message::ToolResultMessage;
 use crate::provider::test_support::{self, caps, sent_json, text};
-use crate::provider::{CapabilitySet, anthropic};
+use crate::provider::{CapabilitySet, Message, anthropic};
 
 const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
@@ -80,7 +80,12 @@ fn the_newest_twenty_images_stay_native_and_older_ones_become_notes() {
         ok: true,
         content: vec![text("shot"), image(&files[20])],
     }));
-    let attachments = Attachments::new(&messages, dir.path(), &viewing(), Dialect::Anthropic);
+    let attachments = Attachments::new(
+        Messages::new(&messages),
+        dir.path(),
+        &viewing(),
+        Dialect::Anthropic,
+    );
     assert_eq!(
         attachments.image("image/png", &files[0]),
         Rendered::Text(format!(
@@ -128,7 +133,12 @@ fn the_byte_bound_leaves_out_the_image_that_breaks_it_and_every_older_one() {
         })
         .collect();
     let messages = [Message::User(files.iter().map(|f| image(f)).collect())];
-    let attachments = Attachments::new(&messages, dir.path(), &viewing(), Dialect::Anthropic);
+    let attachments = Attachments::new(
+        Messages::new(&messages),
+        dir.path(),
+        &viewing(),
+        Dialect::Anthropic,
+    );
     let native: HashSet<&str> = files[2..].iter().map(String::as_str).collect();
     assert_eq!(attachments.native, native);
     assert_eq!(
@@ -153,7 +163,12 @@ fn a_pdf_is_native_only_when_its_bytes_start_like_one() {
     let real = stored(dir.path(), "2-1-doc.pdf", b"%PDF-1.7\n");
     let fake = stored(dir.path(), "2-2-doc.pdf", b"%PDF\xff");
     let messages = [Message::User(vec![pdf(&real), pdf(&fake)])];
-    let attachments = Attachments::new(&messages, dir.path(), &viewing(), Dialect::Anthropic);
+    let attachments = Attachments::new(
+        Messages::new(&messages),
+        dir.path(),
+        &viewing(),
+        Dialect::Anthropic,
+    );
     assert_eq!(
         attachments.file("doc.pdf", PDF, &real),
         Rendered::Native(b"%PDF-1.7\n".to_vec())
@@ -165,7 +180,12 @@ fn a_pdf_is_native_only_when_its_bytes_start_like_one() {
             absolute(dir.path(), &fake)
         ))
     );
-    let chat = Attachments::new(&messages, dir.path(), &viewing(), Dialect::Chat);
+    let chat = Attachments::new(
+        Messages::new(&messages),
+        dir.path(),
+        &viewing(),
+        Dialect::Chat,
+    );
     assert_eq!(
         chat.file("doc.pdf", PDF, &real),
         Rendered::Text(format!(
@@ -184,7 +204,12 @@ fn a_pdf_past_the_bounds_gets_the_file_note() {
         let file = stored(dir.path(), &format!("{n}-1-image.png"), PNG);
         messages.push(Message::User(vec![image(&file)]));
     }
-    let attachments = Attachments::new(&messages, dir.path(), &viewing(), Dialect::Anthropic);
+    let attachments = Attachments::new(
+        Messages::new(&messages),
+        dir.path(),
+        &viewing(),
+        Dialect::Anthropic,
+    );
     assert_eq!(
         attachments.file("doc.pdf", PDF, &old),
         Rendered::Text(format!(
@@ -200,7 +225,12 @@ fn notes_name_the_absolute_path_and_why_the_model_does_not_see_the_file() {
     let shot = stored(dir.path(), "2-1-image.png", PNG);
     let gone = "files/2-2-image.png";
     let messages = [Message::User(vec![image(&shot), image(gone)])];
-    let without = Attachments::new(&messages, dir.path(), &blind(), Dialect::Anthropic);
+    let without = Attachments::new(
+        Messages::new(&messages),
+        dir.path(),
+        &blind(),
+        Dialect::Anthropic,
+    );
     assert_eq!(
         without.image("image/png", &shot),
         Rendered::Text(format!(
@@ -213,7 +243,12 @@ fn notes_name_the_absolute_path_and_why_the_model_does_not_see_the_file() {
         absolute(dir.path(), gone)
     ));
     assert_eq!(without.image("image/png", gone), unreadable_image);
-    let with = Attachments::new(&messages, dir.path(), &viewing(), Dialect::Anthropic);
+    let with = Attachments::new(
+        Messages::new(&messages),
+        dir.path(),
+        &viewing(),
+        Dialect::Anthropic,
+    );
     assert_eq!(with.image("image/png", gone), unreadable_image);
     assert_eq!(
         with.file("notes.txt", "text/plain", "files/2-3-notes.txt"),
@@ -263,7 +298,7 @@ fn rendered(dialect: Dialect, dir: &Path, messages: &[Message]) -> Value {
         model,
         session: "s1",
         system: "",
-        messages,
+        messages: crate::provider::Messages::new(messages),
         tools: &[],
         tool_choice: crate::provider::ToolChoice::Auto,
         caps: &caps,
@@ -320,7 +355,8 @@ fn an_image_too_large_for_one_block_is_a_note_on_every_dialect_and_outside_the_b
         absolute(dir.path(), &heavy)
     );
     for dialect in [Dialect::Anthropic, Dialect::Responses, Dialect::Chat] {
-        let attachments = Attachments::new(&messages, dir.path(), &viewing(), dialect);
+        let attachments =
+            Attachments::new(Messages::new(&messages), dir.path(), &viewing(), dialect);
         assert_eq!(attachments.native.len(), 20, "{dialect:?}");
         assert!(attachments.left_out.is_empty(), "{dialect:?}");
         let body = rendered(dialect, dir.path(), &messages);
@@ -354,7 +390,12 @@ fn an_image_at_the_limits_or_without_readable_dimensions_stays_native() {
         image(&cut),
         image(&jpeg),
     ])];
-    let attachments = Attachments::new(&messages, dir.path(), &viewing(), Dialect::Anthropic);
+    let attachments = Attachments::new(
+        Messages::new(&messages),
+        dir.path(),
+        &viewing(),
+        Dialect::Anthropic,
+    );
     let native: HashSet<&str> = [limit.as_str(), cut.as_str()].into();
     assert_eq!(attachments.native, native);
     assert_eq!(
@@ -365,7 +406,12 @@ fn an_image_at_the_limits_or_without_readable_dimensions_stays_native() {
             absolute(dir.path(), &jpeg)
         ))
     );
-    let without = Attachments::new(&messages, dir.path(), &blind(), Dialect::Anthropic);
+    let without = Attachments::new(
+        Messages::new(&messages),
+        dir.path(),
+        &blind(),
+        Dialect::Anthropic,
+    );
     assert_eq!(
         without.image("image/jpeg", &jpeg),
         Rendered::Text(format!(

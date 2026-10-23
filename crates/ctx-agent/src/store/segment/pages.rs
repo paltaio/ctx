@@ -238,6 +238,8 @@ struct Lines {
     base: u64,
     /// The bytes of `buf` before the next line.
     used: usize,
+    /// The bytes of `buf` before this hold no `\n` after `used`.
+    scanned: usize,
 }
 
 impl Lines {
@@ -247,19 +249,25 @@ impl Lines {
             buf: Vec::new(),
             base,
             used: usize::try_from(from - base).map_err(io::Error::other)?,
+            scanned: 0,
         })
     }
 
     /// The next complete line of `src`: its offset and its bytes without
-    /// the `\n`. Reads only when the bytes read hold no further `\n`.
+    /// the `\n`. Reads only when the bytes read hold no further `\n`, and
+    /// searches each byte for it once.
     fn next(&mut self, src: &Readable) -> io::Result<Option<(u64, &[u8])>> {
         loop {
-            let rest = self.buf.get(self.used..).unwrap_or_default();
+            let start = self.scanned.max(self.used);
+            let rest = self.buf.get(start..).unwrap_or_default();
             if let Some(i) = rest.iter().position(|&b| b == b'\n') {
                 let from = self.used;
-                self.used += i + 1;
-                return Ok(Some((self.base + from as u64, &self.buf[from..from + i])));
+                let end = start + i;
+                self.used = end + 1;
+                self.scanned = self.used;
+                return Ok(Some((self.base + from as u64, &self.buf[from..end])));
             }
+            self.scanned = self.buf.len();
             let next = self.base + self.buf.len() as u64;
             if next >= src.end {
                 return Ok(None);
@@ -268,6 +276,7 @@ impl Lines {
             self.buf.drain(..done);
             self.base += done as u64;
             self.used -= done;
+            self.scanned -= done;
             let want = usize::try_from((src.end - next).min(FORWARD)).map_err(io::Error::other)?;
             let old = self.buf.len();
             self.buf.resize(old + want, 0);

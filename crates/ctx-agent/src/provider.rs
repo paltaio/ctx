@@ -5,6 +5,7 @@
 
 pub mod anthropic;
 mod attachment;
+mod body;
 mod capability;
 pub mod chat;
 mod codec;
@@ -22,14 +23,16 @@ pub(crate) mod fake;
 #[cfg(test)]
 mod fake_tests;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod oracle;
+#[cfg(test)]
+pub(crate) mod test_support;
 
 pub use capability::{BindingError, CapabilitySet, CapabilitySource, WINDOW_MARGIN, check_binding};
 pub use effort::{RequestFields, request_fields, sent_max_tokens};
 pub use message::{
-    AssistantMessage, CLEARED_RESULT, Emit, Endpoint, Message, Replay, RequestInput, ResultIds,
-    StepId, StepOutput, StepStop, ToolChoice, ToolDef, ToolResultMessage, compaction_text,
-    parse_arguments, wire_tool_id,
+    AssistantMessage, CLEARED_RESULT, Emit, Endpoint, Message, Messages, Replay, RequestInput,
+    ResultIds, Sent, StepId, StepOutput, StepStop, ToolChoice, ToolDef, ToolResultMessage,
+    compaction_text, parse_arguments, wire_tool_id,
 };
 pub use response::{Outcome, Response};
 pub(crate) use retry::cut;

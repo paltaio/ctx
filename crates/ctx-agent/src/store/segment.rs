@@ -215,29 +215,31 @@ fn fold_line(summary: &mut Summary, number: u64, offset: u64, line: &[u8]) -> bo
 
 /// Folds every complete line of `reader`, which holds a segment from its
 /// first byte, into a summary built from its header. `None` when the first
-/// line is not a header.
+/// line is not a complete header.
 fn fold_segment(
-    reader: impl BufRead,
+    mut reader: impl BufRead,
     sid: &str,
     path: &Path,
 ) -> io::Result<(Option<Summary>, Vec<SkippedLine>)> {
-    let mut summary: Option<Summary> = None;
-    let mut bad_header = false;
+    let mut first = Vec::new();
+    let read = reader.read_until(b'\n', &mut first)?;
+    let header = match first.split_last() {
+        Some((b'\n', line)) => match ScanLine::parse(line) {
+            Some((ScanLine::Header(header), _)) => header,
+            _ => return Ok((None, Vec::new())),
+        },
+        _ => return Ok((None, Vec::new())),
+    };
+    drop(first);
+    let end = read as u64;
+    let mut summary = header_summary(*header, 1, end);
     let mut skips = Vec::new();
-    each_line(reader, 0, 0, |number, offset, line| {
-        match (&mut summary, ScanLine::parse(line)) {
-            (None, Some((ScanLine::Header(header), _))) if !bad_header => {
-                summary = Some(header_summary(*header, number, line_end(offset, line)));
-            }
-            (None, _) => bad_header = true,
-            (Some(summary), _) => {
-                if !fold_line(summary, number, offset, line) {
-                    skips.push(skipped(sid, path, number));
-                }
-            }
+    each_line(reader, end, 1, |number, offset, line| {
+        if !fold_line(&mut summary, number, offset, line) {
+            skips.push(skipped(sid, path, number));
         }
     })?;
-    Ok((summary, skips))
+    Ok((Some(summary), skips))
 }
 
 /// The row folded on from its fold position, when the open file is still

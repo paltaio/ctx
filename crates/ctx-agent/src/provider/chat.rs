@@ -1,15 +1,20 @@
 //! The Chat Completions dialect: the request a step sends and the
 //! decoder of its chunk stream.
 
+use std::borrow::Cow;
+use std::fmt;
+
+use serde::Serialize;
+use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Map, Value, json};
 
 use super::attachment::{Attachments, Rendered};
-use super::capability::CapabilitySet;
+use super::body::{self, Array, DataUrl, EPHEMERAL, Ephemeral, Pieces, Prefixed, With};
 use super::codec::{bearer_request, content_filter_stop, refusal_stop, tool_choice};
 use super::http::HttpRequest;
 use super::message::{
-    AssistantMessage, Emit, Endpoint, Message, Replay, RequestInput, ResultIds, StepId, StepOutput,
-    StepStop, ToolDef, ToolResultMessage, parse_arguments, wire_tool_id,
+    AssistantMessage, Emit, Endpoint, Part, Replay, RequestInput, ResultIds, Sent, StepId,
+    StepOutput, StepStop, ToolDef, flagless, parse_arguments, wire_tool_id,
 };
 use super::response::Outcome;
 use super::retry::{Failure, FailureKind};
@@ -27,51 +32,53 @@ const CALL_KEYS: [&str; 4] = ["index", "id", "type", "function"];
 /// The `POST /chat/completions` request of a step. Body keys go out in a
 /// fixed order.
 pub fn request(input: &RequestInput<'_>) -> HttpRequest {
-    let provider = input.provider;
-    let caps = input.caps;
     let endpoint = input.endpoint();
-    let cache_control = caps.cache == CacheMode::ChatCacheControl;
-    let mut messages = Vec::new();
-    if !input.system.is_empty() {
-        let role = match caps.system_role {
-            SystemRole::System => "system",
-            SystemRole::Developer => "developer",
-        };
-        let content = if cache_control {
-            json!([{"type": "text", "text": input.system, "cache_control": ephemeral()}])
-        } else {
-            input.system.into()
-        };
-        messages.push(json!({"role": role, "content": content}));
-    }
-    let attachments = Attachments::new(input.messages, input.dir, caps, Dialect::Chat);
-    render(input.messages, &endpoint, &attachments, caps, &mut messages);
-    if cache_control && let Some(last) = messages.last_mut() {
-        mark_last_part(last);
-    }
+    let attachments = Attachments::new(input.messages, input.dir, input.caps, Dialect::Chat);
+    let body = body::to_vec(&Body {
+        input,
+        conversation: Conversation {
+            input,
+            to: &endpoint,
+            ids: ResultIds::new(input.messages, &endpoint),
+            attachments: &attachments,
+        },
+        tools: (!input.tools.is_empty()).then(|| tools(input.tools)),
+    });
+    #[cfg(test)]
+    super::oracle::check(input, &body);
+    bearer_request(input.provider, "/chat/completions", body)
+}
 
-    let mut body = vec![
-        ("model", Value::from(input.model)),
-        ("messages", Value::Array(messages)),
-    ];
-    if !input.tools.is_empty() {
-        body.push(("tools", Value::Array(tools(input.tools))));
-        body.push(("tool_choice", tool_choice(input.tool_choice)));
-    }
-    body.push(("stream", true.into()));
-    if caps.stream_usage {
-        body.push(("stream_options", json!({"include_usage": true})));
-    }
-    for name in ["max_tokens", "max_completion_tokens", "reasoning_effort"] {
-        if let Some(value) = input.fields.get(name) {
-            body.push((name, value.clone()));
+struct Body<'a> {
+    input: &'a RequestInput<'a>,
+    conversation: Conversation<'a>,
+    tools: Option<Vec<Value>>,
+}
+
+impl Serialize for Body<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let input = self.input;
+        let mut body = serializer.serialize_map(None)?;
+        body.serialize_entry("model", input.model)?;
+        body.serialize_entry("messages", &self.conversation)?;
+        if let Some(tools) = &self.tools {
+            body.serialize_entry("tools", tools)?;
+            body.serialize_entry("tool_choice", tool_choice(input.tool_choice))?;
         }
+        body.serialize_entry("stream", &true)?;
+        if input.caps.stream_usage {
+            body.serialize_entry("stream_options", &json!({"include_usage": true}))?;
+        }
+        for name in ["max_tokens", "max_completion_tokens", "reasoning_effort"] {
+            if let Some(value) = input.fields.get(name) {
+                body.serialize_entry(name, value)?;
+            }
+        }
+        if input.caps.cache == CacheMode::OpenaiKey {
+            body.serialize_entry("prompt_cache_key", input.session)?;
+        }
+        body.end()
     }
-    if caps.cache == CacheMode::OpenaiKey {
-        body.push(("prompt_cache_key", input.session.into()));
-    }
-
-    bearer_request(provider, "/chat/completions", &body)
 }
 
 /// The `tools` array of a request offering `tools`.
@@ -88,104 +95,287 @@ pub(super) fn tools(tools: &[ToolDef]) -> Vec<Value> {
         .collect()
 }
 
-fn ephemeral() -> Value {
-    json!({"type": "ephemeral"})
+/// The system message, then the conversation as Chat messages. Tool
+/// results follow their assistant message as `tool` messages; the parts of
+/// a run of results that a `tool` message cannot carry go into one user
+/// message after the run. With cache control, the last content part of
+/// the last message carries a cache breakpoint, its string content made a
+/// part array first.
+struct Conversation<'a> {
+    input: &'a RequestInput<'a>,
+    to: &'a Endpoint,
+    ids: ResultIds<'a>,
+    attachments: &'a Attachments<'a>,
 }
 
-/// Puts a cache breakpoint on the last content part of `message`, its
-/// string content made a part array first.
-fn mark_last_part(message: &mut Value) {
-    if let Some(text) = message.get("content").and_then(Value::as_str) {
-        message["content"] = json!([text_part(text)]);
-    }
-    if let Some(last) = message
-        .get_mut("content")
-        .and_then(Value::as_array_mut)
-        .and_then(|parts| parts.last_mut())
-    {
-        last["cache_control"] = ephemeral();
-    }
+/// A message of the `messages` array.
+#[derive(Serialize)]
+struct Entry<C> {
+    content: C,
+    role: &'static str,
 }
 
-/// The conversation as Chat messages. Tool results follow their assistant
-/// message as `tool` messages; the parts of a run of results that a
-/// `tool` message cannot carry go into one user message after the run.
-fn render(
-    messages: &[Message],
-    to: &Endpoint,
-    attachments: &Attachments<'_>,
-    caps: &CapabilitySet,
-    out: &mut Vec<Value>,
-) {
-    let ids = ResultIds::new(messages, to);
-    let mut moved = Vec::new();
-    for message in messages {
-        if !matches!(message, Message::ToolResult(_)) && !moved.is_empty() {
-            out.push(json!({"role": "user", "content": std::mem::take(&mut moved)}));
-        }
-        match message {
-            Message::ToolResult(result) => {
-                out.push(tool_message(result, &ids, attachments, &mut moved));
+#[derive(Serialize)]
+struct ToolMessage<'a, C> {
+    content: C,
+    role: &'static str,
+    tool_call_id: Cow<'a, str>,
+}
+
+impl Serialize for Conversation<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let input = self.input;
+        let caps = input.caps;
+        let cache_control = caps.cache == CacheMode::ChatCacheControl;
+        let mut out = serializer.serialize_seq(None)?;
+        if !input.system.is_empty() {
+            let role = match caps.system_role {
+                SystemRole::System => "system",
+                SystemRole::Developer => "developer",
+            };
+            if cache_control {
+                let part = TextPart::new(true, "", input.system);
+                out.serialize_element(&Entry {
+                    content: [part],
+                    role,
+                })?;
+            } else {
+                out.serialize_element(&Entry {
+                    content: input.system,
+                    role,
+                })?;
             }
-            Message::User(parts) => {
-                out.push(json!({"role": "user", "content": user_content(parts, attachments)}));
+        }
+        let attachments = self.attachments;
+        let mut moved: Vec<&StoredPart> = Vec::new();
+        let mut rest = input.messages.iter().peekable();
+        while let Some(message) = rest.next() {
+            if !matches!(message, Sent::ToolResult(..)) && !moved.is_empty() {
+                out.serialize_element(&Moved {
+                    parts: &moved,
+                    mark: false,
+                    attachments,
+                })?;
+                moved.clear();
             }
-            Message::Assistant(assistant) => out.push(assistant_message(assistant, to, caps)),
+            let last = cache_control && rest.peek().is_none();
+            match message {
+                Sent::ToolResult(result, content) => {
+                    let parts = flagless(result.ok, content);
+                    moved.extend(parts.clone().filter_map(|part| match part {
+                        Part::Attachment(part) => Some(part),
+                        Part::Text { .. } => None,
+                    }));
+                    let texts = Texts(parts);
+                    let tool_call_id = self.ids.of(&result.call_id);
+                    if last && moved.is_empty() {
+                        out.serialize_element(&ToolMessage {
+                            content: [TextPart::joined(true, texts)],
+                            role: "tool",
+                            tool_call_id,
+                        })?;
+                    } else {
+                        out.serialize_element(&ToolMessage {
+                            content: texts,
+                            role: "tool",
+                            tool_call_id,
+                        })?;
+                    }
+                }
+                Sent::User(parts) => out.serialize_element(&Entry {
+                    content: UserContent {
+                        parts,
+                        mark: last,
+                        attachments,
+                    },
+                    role: "user",
+                })?,
+                Sent::Assistant(assistant) => {
+                    out.serialize_element(&self.assistant(assistant, last))?;
+                }
+            }
         }
-    }
-    if !moved.is_empty() {
-        out.push(json!({"role": "user", "content": moved}));
+        if !moved.is_empty() {
+            out.serialize_element(&Moved {
+                parts: &moved,
+                mark: cache_control,
+                attachments,
+            })?;
+        }
+        out.end()
     }
 }
 
-fn tool_message(
-    result: &ToolResultMessage,
-    ids: &ResultIds<'_>,
-    attachments: &Attachments<'_>,
-    moved: &mut Vec<Value>,
-) -> Value {
-    let content = result.flagless_content();
-    let mut texts = Vec::new();
-    for part in content.iter() {
-        match part {
-            StoredPart::Text { text } => texts.push(text.as_str()),
-            other => moved.push(content_part(other, attachments)),
-        }
+/// The text parts of a tool result joined with newlines, as one string.
+struct Texts<I>(I);
+
+impl<'a, I: Iterator<Item = Part<'a>> + Clone> Serialize for Texts<I> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Pieces(|f: &mut fmt::Formatter<'_>| {
+            let mut texts = self.0.clone().filter_map(|part| match part {
+                Part::Text { prefix, text } => Some((prefix, text)),
+                Part::Attachment(_) => None,
+            });
+            if let Some((prefix, text)) = texts.next() {
+                f.write_str(prefix)?;
+                f.write_str(text)?;
+            }
+            for (prefix, text) in texts {
+                f.write_str("\n")?;
+                f.write_str(prefix)?;
+                f.write_str(text)?;
+            }
+            Ok(())
+        })
+        .serialize(serializer)
     }
-    json!({"role": "tool", "tool_call_id": ids.of(&result.call_id), "content": texts.join("\n")})
 }
 
-/// A user item's content: a string for a single text part, else a part
+/// The user message of the parts a run of tool results moved out.
+struct Moved<'a> {
+    parts: &'a [&'a StoredPart],
+    /// The last part carries a cache breakpoint.
+    mark: bool,
+    attachments: &'a Attachments<'a>,
+}
+
+impl Serialize for Moved<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let count = self.parts.len();
+        let content = Array(|| {
+            self.parts
+                .iter()
+                .enumerate()
+                .map(move |(at, part)| ContentPart {
+                    part: Part::of(part),
+                    mark: self.mark && at + 1 == count,
+                    attachments: self.attachments,
+                })
+        });
+        Entry {
+            content,
+            role: "user",
+        }
+        .serialize(serializer)
+    }
+}
+
+/// A user message's content: a string for a single text part, else a part
 /// array.
-fn user_content(parts: &[StoredPart], attachments: &Attachments<'_>) -> Value {
-    if let [StoredPart::Text { text }] = parts {
-        return text.as_str().into();
+struct UserContent<'a> {
+    parts: &'a [StoredPart],
+    /// The last part carries a cache breakpoint.
+    mark: bool,
+    attachments: &'a Attachments<'a>,
+}
+
+impl Serialize for UserContent<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let ([StoredPart::Text { text }], false) = (self.parts, self.mark) {
+            return serializer.serialize_str(text);
+        }
+        let count = self.parts.len();
+        Array(|| {
+            self.parts
+                .iter()
+                .enumerate()
+                .map(move |(at, part)| ContentPart {
+                    part: Part::of(part),
+                    mark: self.mark && at + 1 == count,
+                    attachments: self.attachments,
+                })
+        })
+        .serialize(serializer)
     }
-    parts
-        .iter()
-        .map(|part| content_part(part, attachments))
-        .collect()
 }
 
-fn text_part(text: &str) -> Value {
-    json!({"type": "text", "text": text})
+#[derive(Serialize)]
+struct TextPart<T> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<Ephemeral>,
+    text: T,
+    r#type: &'static str,
 }
 
-/// A content part. Chat has no PDF block: a file is always text.
-fn content_part(part: &StoredPart, attachments: &Attachments<'_>) -> Value {
-    match part {
-        StoredPart::Text { text } => text_part(text),
-        StoredPart::Image { media_type, file } => match attachments.image(media_type, file) {
-            Rendered::Native(bytes) => json!({"type": "image_url", "image_url": {
-                "url": format!("data:{media_type};base64,{}", base64::encode(&bytes))
-            }}),
-            Rendered::Text(text) => text_part(&text),
-        },
-        StoredPart::File {
-            name,
-            media_type,
-            file,
-        } => text_part(&attachments.file_text(name, media_type, file)),
+impl<'a> TextPart<Prefixed<'a>> {
+    fn new(mark: bool, prefix: &'static str, text: &'a str) -> Self {
+        TextPart::joined(mark, Prefixed { prefix, text })
+    }
+}
+
+impl<T> TextPart<T> {
+    fn joined(mark: bool, text: T) -> Self {
+        Self {
+            cache_control: mark.then_some(EPHEMERAL),
+            text,
+            r#type: "text",
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ImagePart<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<Ephemeral>,
+    image_url: ImageUrl<'a>,
+    r#type: &'static str,
+}
+
+#[derive(Serialize)]
+struct ImageUrl<'a> {
+    url: DataUrl<'a>,
+}
+
+/// A content part; an attachment is read when the part is written. Chat
+/// has no PDF block: a file is always text.
+struct ContentPart<'a> {
+    part: Part<'a>,
+    /// The part carries a cache breakpoint.
+    mark: bool,
+    attachments: &'a Attachments<'a>,
+}
+
+impl Serialize for ContentPart<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let cache_control = self.mark.then_some(EPHEMERAL);
+        match self.part {
+            Part::Text { prefix, text } => {
+                TextPart::new(self.mark, prefix, text).serialize(serializer)
+            }
+            Part::Attachment(StoredPart::Image { media_type, file }) => {
+                match self.attachments.image(media_type, file) {
+                    Rendered::Native(bytes) => {
+                        let data = base64::encode(&bytes);
+                        drop(bytes);
+                        ImagePart {
+                            cache_control,
+                            image_url: ImageUrl {
+                                url: DataUrl {
+                                    media_type,
+                                    base64: &data,
+                                },
+                            },
+                            r#type: "image_url",
+                        }
+                        .serialize(serializer)
+                    }
+                    Rendered::Text(text) => {
+                        TextPart::new(self.mark, "", &text).serialize(serializer)
+                    }
+                }
+            }
+            Part::Attachment(StoredPart::File {
+                name,
+                media_type,
+                file,
+            }) => {
+                let text = self.attachments.file_text(name, media_type, file);
+                TextPart::new(self.mark, "", &text).serialize(serializer)
+            }
+            Part::Attachment(StoredPart::Text { text }) => {
+                TextPart::new(self.mark, "", text).serialize(serializer)
+            }
+        }
     }
 }
 
@@ -199,64 +389,198 @@ fn echo_field(echo: ReasoningEcho) -> Option<&'static str> {
     }
 }
 
-/// An assistant message: its native message with only the echoed
-/// reasoning field kept, or its text and tool calls. A model that
-/// requires the echoed field gets it empty when the message has none.
-fn assistant_message(message: &AssistantMessage, to: &Endpoint, caps: &CapabilitySet) -> Value {
-    let echo = echo_field(caps.reasoning_echo);
-    let mut rendered = match message.replay(to, false) {
-        Replay::Native(native) => {
-            let mut native = native.into_owned();
-            if let Some(fields) = native.as_object_mut() {
-                for name in REASONING_FIELDS {
-                    if echo != Some(name) {
-                        fields.remove(name);
-                    }
-                }
-            }
-            native
+impl<'a> Conversation<'a> {
+    /// An assistant message: its native message with only the echoed
+    /// reasoning field kept, or its text and tool calls. A model that
+    /// requires the echoed field gets it empty when the message has none.
+    /// `mark`: its content carries a cache breakpoint.
+    fn assistant(&self, message: &'a AssistantMessage, mark: bool) -> AssistantView<'a> {
+        let caps = self.input.caps;
+        let echo = echo_field(caps.reasoning_echo);
+        let required = echo.filter(|_| caps.reasoning_required);
+        match message.replay(self.to, false) {
+            Replay::Native { json, .. } => match json.as_object() {
+                Some(fields) => AssistantView::Native {
+                    fields,
+                    echo,
+                    empty: required.filter(|name| !fields.contains_key(*name)),
+                    mark,
+                },
+                None => AssistantView::Other(json),
+            },
+            Replay::Neutral(parts) => AssistantView::Neutral {
+                parts,
+                empty: required,
+                mark,
+            },
         }
-        Replay::Neutral(parts) => neutral(&parts),
-    };
-    if caps.reasoning_required
-        && let Some(name) = echo
-        && let Some(fields) = rendered.as_object_mut()
-        && !fields.contains_key(name)
-    {
-        let empty = if name == "reasoning_details" {
-            json!([])
-        } else {
-            json!("")
-        };
-        fields.insert(name.to_owned(), empty);
     }
-    rendered
 }
 
-fn neutral(parts: &[&NeutralPart]) -> Value {
-    let mut text = String::new();
-    let mut calls = Vec::new();
-    for part in parts {
-        match part {
-            NeutralPart::Text { text: part } => text.push_str(part),
-            NeutralPart::ToolCall {
-                call_id,
-                name,
-                args,
-                ..
-            } => calls.push(json!({
-                "id": wire_tool_id(call_id),
-                "type": "function",
-                "function": {"name": name, "arguments": args},
-            })),
-            NeutralPart::Reasoning { .. } => {}
+/// An assistant message as it is written.
+enum AssistantView<'a> {
+    /// A native message: its fields without the reasoning fields other
+    /// than `echo`, with `empty` added as an empty field.
+    Native {
+        fields: &'a Map<String, Value>,
+        echo: Option<&'static str>,
+        empty: Option<&'static str>,
+        mark: bool,
+    },
+    /// A native message that is not an object, as stored.
+    Other(&'a Value),
+    Neutral {
+        parts: &'a [NeutralPart],
+        empty: Option<&'static str>,
+        mark: bool,
+    },
+}
+
+impl Serialize for AssistantView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            Self::Native {
+                fields,
+                echo,
+                empty,
+                mark,
+            } => {
+                let mut message = serializer.serialize_map(None)?;
+                let mut empty = empty;
+                for (name, value) in fields {
+                    if REASONING_FIELDS.contains(&name.as_str()) && echo != Some(name.as_str()) {
+                        continue;
+                    }
+                    if let Some(field) = empty.filter(|field| *field < name.as_str()) {
+                        message.serialize_entry(field, &EmptyEcho(field))?;
+                        empty = None;
+                    }
+                    if mark && name == "content" {
+                        message.serialize_entry(name, &MarkedContent(value))?;
+                    } else {
+                        message.serialize_entry(name, value)?;
+                    }
+                }
+                if let Some(field) = empty {
+                    message.serialize_entry(field, &EmptyEcho(field))?;
+                }
+                message.end()
+            }
+            Self::Other(value) => value.serialize(serializer),
+            Self::Neutral { parts, empty, mark } => {
+                let has_text = parts
+                    .iter()
+                    .any(|part| matches!(part, NeutralPart::Text { text } if !text.is_empty()));
+                let text = Pieces(|f: &mut fmt::Formatter<'_>| {
+                    for part in parts {
+                        if let NeutralPart::Text { text } = part {
+                            f.write_str(text)?;
+                        }
+                    }
+                    Ok(())
+                });
+                let mut message = serializer.serialize_map(None)?;
+                match (has_text, mark) {
+                    (false, _) => message.serialize_entry("content", &())?,
+                    (true, false) => message.serialize_entry("content", &text)?,
+                    (true, true) => {
+                        message.serialize_entry("content", &[TextPart::joined(true, text)])?;
+                    }
+                }
+                if let Some(field) = empty {
+                    message.serialize_entry(field, &EmptyEcho(field))?;
+                }
+                message.serialize_entry("role", "assistant")?;
+                let calls = parts.iter().filter_map(|part| match part {
+                    NeutralPart::ToolCall {
+                        call_id,
+                        name,
+                        args,
+                        ..
+                    } => Some(ToolCall {
+                        function: Function {
+                            arguments: args,
+                            name,
+                        },
+                        id: wire_tool_id(call_id),
+                        r#type: "function",
+                    }),
+                    NeutralPart::Text { .. } | NeutralPart::Reasoning { .. } => None,
+                });
+                if calls.clone().next().is_some() {
+                    message.serialize_entry("tool_calls", &Array(|| calls.clone()))?;
+                }
+                message.end()
+            }
         }
     }
-    let mut message = json!({"role": "assistant", "content": text_or_null(text)});
-    if !calls.is_empty() {
-        message["tool_calls"] = Value::Array(calls);
+}
+
+#[derive(Serialize)]
+struct ToolCall<'a> {
+    function: Function<'a>,
+    id: Cow<'a, str>,
+    r#type: &'static str,
+}
+
+#[derive(Serialize)]
+struct Function<'a> {
+    arguments: &'a str,
+    name: &'a str,
+}
+
+/// An object of a cache breakpoint alone.
+#[derive(Serialize)]
+struct Breakpoint {
+    cache_control: Ephemeral,
+}
+
+/// The empty value of a required reasoning field.
+struct EmptyEcho(&'static str);
+
+impl Serialize for EmptyEcho {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.0 == "reasoning_details" {
+            serializer.collect_seq(std::iter::empty::<()>())
+        } else {
+            serializer.serialize_str("")
+        }
     }
-    message
+}
+
+/// A native message's content with a cache breakpoint on its last part:
+/// string content becomes one text part, and the last part of an array
+/// gets the breakpoint.
+struct MarkedContent<'a>(&'a Value);
+
+impl Serialize for MarkedContent<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Value::String(text) => [TextPart::new(true, "", text)].serialize(serializer),
+            Value::Array(parts) => {
+                let Some((last, before)) = parts.split_last() else {
+                    return self.0.serialize(serializer);
+                };
+                let mut out = serializer.serialize_seq(None)?;
+                for part in before {
+                    out.serialize_element(part)?;
+                }
+                match last {
+                    Value::Object(map) => out.serialize_element(&With {
+                        map,
+                        key: "cache_control",
+                        value: EPHEMERAL,
+                    })?,
+                    Value::Null => out.serialize_element(&Breakpoint {
+                        cache_control: EPHEMERAL,
+                    })?,
+                    other => out.serialize_element(other)?,
+                }
+                out.end()
+            }
+            other => other.serialize(serializer),
+        }
+    }
 }
 
 fn text_or_null(text: String) -> Value {

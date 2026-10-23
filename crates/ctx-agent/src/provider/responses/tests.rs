@@ -14,7 +14,7 @@ use crate::provider::test_support::{
     DOTTED_WIRE, LONG_WIRE, NAME, NATIVE_ID, anthropic_item, assistant, call_part, caps, failed,
     foreign_ids, output, result, sent_json, text, user,
 };
-use crate::provider::{FailureKind, request_fields, test_support};
+use crate::provider::{FailureKind, Message, ToolResultMessage, request_fields, test_support};
 
 fn provider(base_url: &str) -> InlineProvider {
     test_support::provider(Dialect::Responses, base_url)
@@ -949,7 +949,7 @@ fn a_keyless_binding_without_tools_or_effort_sends_only_what_its_rules_send() {
         model: "qwen",
         session: "s1",
         system: "",
-        messages: &[user("hi")],
+        messages: Messages::new(&[user("hi")]),
         tools: &[],
         tool_choice: crate::provider::ToolChoice::Auto,
         caps: &caps,
@@ -1061,7 +1061,15 @@ fn attachments_go_out_as_input_parts_by_capability() {
         Message::ToolResult(result.clone()),
     ];
     let with = caps(&provider, "gpt-6-luna");
-    let attachments = Attachments::new(&messages, dir.path(), &with, Dialect::Responses);
+    let attachments = Attachments::new(
+        Messages::new(&messages),
+        dir.path(),
+        &with,
+        Dialect::Responses,
+    );
+    let user_content = |parts: &[StoredPart], attachments: &Attachments<'_>| {
+        body::to_value(&UserContent { parts, attachments })
+    };
     assert_eq!(
         user_content(&parts, &attachments),
         json!([
@@ -1075,7 +1083,12 @@ fn attachments_go_out_as_input_parts_by_capability() {
     assert_eq!(
         user_content(
             &parts,
-            &Attachments::new(&messages, dir.path(), &without, Dialect::Responses)
+            &Attachments::new(
+                Messages::new(&messages),
+                dir.path(),
+                &without,
+                Dialect::Responses
+            )
         ),
         json!([
             {"type": "input_text", "text": format!(
@@ -1085,16 +1098,13 @@ fn attachments_go_out_as_input_parts_by_capability() {
                 "[file attached: {} (application/pdf, 6 bytes)]", path("2-2-doc.pdf"))}
         ])
     );
-    let to = Endpoint {
-        dialect: Dialect::Responses,
-        base_url: provider.base_url.clone(),
-        model: "gpt-6-luna".into(),
-        provider: NAME.into(),
-        cred: None,
-    };
-    let output = tool_output(&result, &ResultIds::new(&messages, &to), &attachments);
+    let output = body::to_value(&Output {
+        ok: result.ok,
+        content: &result.content,
+        attachments: &attachments,
+    });
     assert_eq!(
-        output["output"],
+        output,
         json!([
             {"type": "input_text", "text": "see"},
             {"type": "input_image", "image_url": "data:image/png;base64,iVBORw=="}

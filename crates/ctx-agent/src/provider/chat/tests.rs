@@ -16,7 +16,7 @@ use crate::provider::test_support::{
     DOTTED_WIRE, LONG_WIRE, NAME, NATIVE_ID, anthropic_item, assistant, call_part, caps, failed,
     foreign_ids, output, result, sent_json, text, user,
 };
-use crate::provider::{FailureKind, request_fields, test_support};
+use crate::provider::{FailureKind, Message, Messages, request_fields, test_support};
 
 const TOKENS: Tokens = Tokens {
     input: 120,
@@ -779,7 +779,7 @@ fn a_keyless_binding_sends_only_the_fields_its_capabilities_enable() {
         model: "qwen",
         session: "s1",
         system: "",
-        messages: &[user("hi")],
+        messages: Messages::new(&[user("hi")]),
         tools: &[],
         tool_choice: crate::provider::ToolChoice::Auto,
         caps: &caps,

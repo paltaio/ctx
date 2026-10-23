@@ -2136,6 +2136,48 @@ fn a_page_reads_whole_blocks_and_little_besides_its_own_lines() {
     }
 }
 
+#[test]
+fn a_page_holding_a_long_item_line_matches_the_full_scan() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    write_turns(&mut worker, 1..4);
+    let long = worker
+        .append_item(user(4, &"x".repeat(4 << 20), Vec::new()))
+        .expect("long item")
+        .id();
+    write_turns(&mut worker, 5..8);
+    drop(worker);
+    let bytes = fs::read(transcript(&sup, &sid)).expect("segment");
+    let longest = bytes.split(|&b| b == b'\n').map(<[u8]>::len).max();
+    assert!(longest >= Some(4 << 20));
+    for after in [0, long - 1, long, long + 1] {
+        let ((ids, _), info) = read_history(
+            sup.state(),
+            &sid,
+            after,
+            || (Vec::new(), 0),
+            paging(most_limit_bytes()),
+        )
+        .expect("page read");
+        let ((scanned, _), expected) = segment::scan_history(
+            sup.state(),
+            &sid,
+            after,
+            (Vec::new(), 0),
+            paging(most_limit_bytes()),
+        )
+        .expect("full scan");
+        assert_eq!(ids, scanned, "after {after}");
+        assert_eq!(ids.contains(&long), after < long, "after {after}");
+        assert_eq!(
+            (info.more, info.first_item, info.last_item),
+            (expected.more, expected.first_item, expected.last_item),
+            "after {after}"
+        );
+    }
+}
+
 // An unoptimized build needs a larger stack, so this test exists only in release builds.
 #[cfg(not(debug_assertions))]
 #[test]
