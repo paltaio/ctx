@@ -4053,10 +4053,13 @@ async fn set_profile_while_running_applies_at_the_turn_boundary() {
         !d.driver.destroyed_ids().is_empty(),
         "the container was not recycled at the boundary"
     );
-    assert_eq!(
-        d.ctx.store().read_meta(&sid).unwrap().config.profiles["fake"],
-        "acct2"
-    );
+    // The event goes ahead of the write.
+    let stored = || d.ctx.store().read_meta(&sid).unwrap().config.profiles;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while stored()["fake"] != "acct2" {
+        assert!(tokio::time::Instant::now() < deadline, "never stored");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 #[tokio::test]

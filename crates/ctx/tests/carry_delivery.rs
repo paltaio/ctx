@@ -22,15 +22,18 @@
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use ctx::carry::{CarryFraming, CarryOutput};
-use ctx::engine::{InputCap, SteerAdvert, SteerClass};
+use ctx::engine::{Engine, InputCap, SteerAdvert, SteerClass};
 use ctx::harness::HarnessConfig;
-use ctx::session::ManagerConfig;
+use ctx::server::EventHub;
+use ctx::session::{ManagerConfig, SessionManager};
 use ctx::store::{AgentMeta, SessionMeta, Store};
 use ctx::wire::{
-    AgentCarry, AgentInput, AgentText, CarryDelivery, CarryElision, Delivery, Event, EventFrame,
-    Log, Policies, SessionCreate, SessionState, ToolFinished, ToolStarted, TurnStarted,
+    AgentCarry, AgentEngine, AgentInput, AgentSource, AgentStarted, AgentText, CarryDelivery,
+    CarryElision, Delivery, Event, EventFrame, Log, Policies, SessionCreate, SessionState,
+    ToolFinished, ToolStarted, TurnStarted,
 };
 use serde_json::json;
 
@@ -42,9 +45,9 @@ mod common_events;
 mod common_fake;
 use common_events::{assert_carry_follows_turn_started, completions};
 use common_fake::{
-    ALPHA_WINDOW, BETA_WINDOW, EXIT_OK, Rig, ScriptEngine, counting_two_engine_rig, decode,
-    final_line, lines, session_line, sleep_line, text_line, two_engine_rig, two_engine_spec,
-    wait_state, wait_until,
+    ALPHA_WINDOW, BETA_WINDOW, EXIT_OK, RecordingRunner, Rig, ScriptEngine,
+    counting_two_engine_rig, decode, final_line, gate_line, lines, session_line, sleep_line,
+    text_line, two_engine_rig, two_engine_spec, wait_root_row, wait_state, wait_text, wait_until,
 };
 
 /// Script lines emitting a bash `tool.started` and its `tool.finished`;
@@ -157,6 +160,16 @@ fn input_seq(frames: &[EventFrame], text: &str) -> u64 {
             matches!(event, Event::AgentInput(ref i) if i.text == text).then_some(frame.seq)
         })
         .unwrap()
+}
+
+/// The row a switch of the root to `engine` leaves ahead of its turn.
+fn switched_to(engine: &str) -> Event {
+    Event::AgentEngine(AgentEngine {
+        agent_id: "a1".to_owned(),
+        engine: engine.to_owned(),
+        model: "fake-1".to_owned(),
+        effort: None,
+    })
 }
 
 const BRIDGE_BEGIN: &str = "=== begin interim context ===";
@@ -1294,6 +1307,7 @@ async fn adoption_restores_engine_marks_and_the_bridge_slices_from_them() {
             text: "alpha era task".to_owned(),
             ..AgentInput::default()
         }),
+        switched_to("alpha"),
         Event::TurnStarted(TurnStarted {
             agent_id: "a1".to_owned(),
             nudge: false,
@@ -1310,7 +1324,7 @@ async fn adoption_restores_engine_marks_and_the_bridge_slices_from_them() {
         .map(|e| rig.store.append_event("s-marks", e).unwrap().seq)
         .collect();
     meta.agents.get_mut("a1").unwrap().engine_marks =
-        BTreeMap::from([("beta".to_owned(), seqs[2]), ("alpha".to_owned(), seqs[5])]);
+        BTreeMap::from([("beta".to_owned(), seqs[2]), ("alpha".to_owned(), seqs[6])]);
     rig.store.write_meta("s-marks", &meta).unwrap();
 
     rig.manager.adopt_session("s-marks").await.unwrap();
@@ -1398,6 +1412,7 @@ async fn an_adopted_agent_starts_dirty_so_a_due_bridge_still_delivers() {
             text: "beta era task".to_owned(),
             ..AgentInput::default()
         }),
+        switched_to("beta"),
         Event::TurnStarted(TurnStarted {
             agent_id: "a1".to_owned(),
             nudge: false,
@@ -1414,7 +1429,7 @@ async fn an_adopted_agent_starts_dirty_so_a_due_bridge_still_delivers() {
         .map(|e| rig.store.append_event("s-dirty", e).unwrap().seq)
         .collect();
     meta.agents.get_mut("a1").unwrap().engine_marks =
-        BTreeMap::from([("alpha".to_owned(), seqs[2]), ("beta".to_owned(), seqs[5])]);
+        BTreeMap::from([("alpha".to_owned(), seqs[2]), ("beta".to_owned(), seqs[6])]);
     rig.store.write_meta("s-dirty", &meta).unwrap();
 
     rig.manager.adopt_session("s-dirty").await.unwrap();
@@ -1441,6 +1456,316 @@ async fn an_adopted_agent_starts_dirty_so_a_due_bridge_still_delivers() {
     );
     assert!(rest.ends_with("carry on"), "got {rest}");
     assert!(beta.specs().is_empty(), "no turn runs on beta");
+}
+
+/// Drops the rig's session manager in the middle of a turn, as a daemon
+/// that dies does, and has another one adopt the session.
+async fn restart(rig: Rig, engines: [&Arc<ScriptEngine>; 2], sid: &str) -> Rig {
+    let manager = SessionManager::new(
+        Arc::clone(&rig.store) as Arc<dyn Store>,
+        Arc::new(EventHub::default()),
+        RecordingRunner::new(),
+        ManagerConfig {
+            state_dir: rig.state_dir().to_owned(),
+            ..ManagerConfig::default()
+        },
+    );
+    for engine in engines {
+        manager.register_engine(Arc::clone(engine) as Arc<dyn Engine>);
+    }
+    let rig = rig.with_manager(Arc::new(manager));
+    rig.manager.adopt_session(sid).await.unwrap();
+    rig
+}
+
+async fn send_to(rig: &Rig, sid: &str, text: &str, engine: Option<&str>) {
+    let model = engine.map(|_| "fake-1");
+    let sent = rig
+        .manager
+        .send(sid, None, text, model, None, engine, true, false);
+    sent.await.unwrap();
+}
+
+/// Starts on alpha and switches to beta, whose turn plays `cut` and then
+/// hangs. Beta runs the `before` turns ahead of that one, and its later
+/// turns say "beta next".
+async fn hanging_on_beta(
+    before: &[String],
+    cut: &[String],
+) -> (Rig, [Arc<ScriptEngine>; 2], String) {
+    let turn = |session: &str, text: &str| {
+        lines(&[session_line(session), text_line(text), EXIT_OK.to_owned()])
+    };
+    let mut scripts = before.to_vec();
+    let mut hanging = vec![session_line("beta-s1")];
+    hanging.extend_from_slice(cut);
+    hanging.push(sleep_line(30_000));
+    scripts.push(lines(&hanging));
+    scripts.extend(vec![turn("beta-s1", "beta next"); 3]);
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[
+            turn("alpha-s1", "alpha work"),
+            turn("alpha-s1", "alpha more"),
+        ],
+    );
+    let beta = ScriptEngine::configured_windowed("beta", BETA_WINDOW, &scripts).with_steer_advert(
+        SteerAdvert {
+            main: Some(SteerClass::Injected),
+            native: None,
+        },
+    );
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let spec = two_engine_spec("kick off", "beta");
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    send_to(&rig, &sid, "over to beta", Some("beta")).await;
+    for turn in 0..before.len() {
+        wait_until(&rig.store, &sid, |events| completions(events) == turn + 2).await;
+        send_to(&rig, &sid, "beta again", None).await;
+    }
+    wait_root_row(&rig.store, &sid, |row| {
+        row.engine_sessions.contains_key("beta")
+    })
+    .await;
+    (rig, [alpha, beta], sid)
+}
+
+/// Restarts the daemon during a beta turn, which has said `answer` if there
+/// is one.
+async fn restarted_on_beta(
+    before: &[String],
+    answer: Option<&str>,
+) -> (Rig, [Arc<ScriptEngine>; 2], String) {
+    let cut: Vec<String> = answer.into_iter().map(text_line).collect();
+    let (rig, engines, sid) = hanging_on_beta(before, &cut).await;
+    if let Some(answer) = answer {
+        wait_text(&rig.store, &sid, answer).await;
+    }
+    let rig = restart(rig, engines.each_ref(), &sid).await;
+    (rig, engines, sid)
+}
+
+/// An engine can run a call and finish its answer before it looks at a steer,
+/// so nothing it says afterwards shows that it has. The steer is given
+/// again, without what the engine said around it.
+#[tokio::test]
+async fn a_restart_gives_the_steers_of_the_cut_turn_again_whatever_followed_them() {
+    let [started, finished] = tool_lines("c1", "make");
+    let gate = gate_line("steered");
+    let late = text_line("late");
+    let cuts = [
+        ("nothing", vec![]),
+        ("text", vec![gate.clone(), late.clone()]),
+        ("a call", vec![gate.clone(), started.clone(), late.clone()]),
+        (
+            "the end of a call",
+            vec![
+                started.clone(),
+                gate.clone(),
+                finished.clone(),
+                started.clone(),
+            ],
+        ),
+        (
+            "the end of a call and text",
+            vec![started, gate, finished, late],
+        ),
+    ];
+    for (case, rest) in cuts {
+        let mut cut = vec![text_line("the answer")];
+        cut.extend(rest.iter().cloned());
+        let (rig, engines, sid) = hanging_on_beta(&[], &cut).await;
+        let first = usize::from(
+            rest.first()
+                .is_some_and(|line| line.contains("tool.started")),
+        );
+        let calls = |events: &[Event]| {
+            let calls = events.iter().filter(|e| matches!(e, Event::ToolStarted(_)));
+            calls.count()
+        };
+        wait_text(&rig.store, &sid, "the answer").await;
+        wait_until(&rig.store, &sid, |events| calls(events) == first).await;
+        let steered = rig.manager.steer(&sid, None, "mind the tests", false);
+        assert_eq!(steered.await.unwrap().delivery, Delivery::Injected);
+        rig.runner.open_gate("steered");
+        let whole = rest
+            .iter()
+            .filter(|line| line.contains("tool.started"))
+            .count();
+        wait_until(&rig.store, &sid, |events| calls(events) == whole).await;
+        if rest.last().is_some_and(|line| line.contains("late")) {
+            wait_text(&rig.store, &sid, "late").await;
+        }
+        let rig = restart(rig, engines.each_ref(), &sid).await;
+        send_to(&rig, &sid, "go on", None).await;
+        wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+
+        let spec = engines[1].specs()[1].clone();
+        assert_eq!(spec.engine_session.as_deref(), Some("beta-s1"), "{case}");
+        let prompt = spec.prompt;
+        assert!(prompt.starts_with(BRIDGE_BEGIN), "{case}: {prompt}");
+        assert_eq!(prompt.matches("mind the tests").count(), 1, "{case}");
+        for own in ["over to beta", "the answer", "late", "make"] {
+            assert!(!prompt.contains(own), "{case}: {own} is in {prompt}");
+        }
+    }
+}
+
+/// The mark of an engine that an agent left without a session is zero,
+/// whatever ran before it.
+#[tokio::test]
+async fn a_first_turn_on_another_engine_is_not_taken_for_the_engines_own() {
+    let alpha = ScriptEngine::configured_windowed("alpha", ALPHA_WINDOW, &[lines(&[EXIT_OK])]);
+    let beta = ScriptEngine::configured_windowed("beta", BETA_WINDOW, &[]);
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let mut meta = stored_meta(
+        two_engine_spec("adopt me", "beta"),
+        &[("alpha", "alpha-s1")],
+    );
+    rig.store
+        .create_session("s-zero", &meta, &BTreeMap::new())
+        .unwrap();
+    let input = |text: &str| {
+        Event::AgentInput(AgentInput {
+            agent_id: "a1".to_owned(),
+            text: text.to_owned(),
+            ..AgentInput::default()
+        })
+    };
+    let turn = |input: u64| {
+        Event::TurnStarted(TurnStarted {
+            agent_id: "a1".to_owned(),
+            nudge: false,
+            inputs: Some(vec![input]),
+        })
+    };
+    let said = |text: &str| {
+        Event::AgentText(AgentText {
+            agent_id: "a1".to_owned(),
+            text: text.to_owned(),
+            r#final: Some(true),
+        })
+    };
+    let history = [
+        Event::AgentStarted(AgentStarted {
+            agent_id: "a1".to_owned(),
+            parent_id: None,
+            engine: "beta".to_owned(),
+            source: AgentSource::Ctx,
+            model: None,
+            effort: None,
+            name: None,
+            depth: 0,
+            definition: None,
+            phase_index: None,
+            phase_title: None,
+        }),
+        input("beta task"),
+        turn(2),
+        said("beta work"),
+        switched_to("alpha"),
+        input("alpha task"),
+        turn(6),
+        said("alpha work"),
+    ];
+    for event in &history {
+        rig.store.append_event("s-zero", event).unwrap();
+    }
+    meta.agents.get_mut("a1").unwrap().engine_marks =
+        BTreeMap::from([("alpha".to_owned(), 0), ("beta".to_owned(), 4)]);
+    rig.store.write_meta("s-zero", &meta).unwrap();
+    rig.manager.adopt_session("s-zero").await.unwrap();
+    send_to(&rig, "s-zero", "go on", None).await;
+    wait_state(&rig.store, "s-zero", SessionState::Completed).await;
+    let prompt = alpha.specs()[0].prompt.clone();
+    for text in ["beta task", "beta work"] {
+        assert!(prompt.contains(text), "{text} is missing from {prompt}");
+    }
+}
+
+#[tokio::test]
+async fn a_restart_during_a_turn_does_not_hand_the_engine_its_own_work() {
+    let first = lines(&[
+        session_line("beta-s1"),
+        text_line("beta first"),
+        EXIT_OK.to_owned(),
+    ]);
+    // The cut turn is the one that got the carry, or one after it.
+    for before in [vec![], vec![first]] {
+        let turns = before.len() + 1;
+        let (rig, [alpha, beta], sid) = restarted_on_beta(&before, Some("the answer")).await;
+        send_to(&rig, &sid, "go on", None).await;
+        wait_until(&rig.store, &sid, |events| completions(events) == turns + 1).await;
+        let spec = beta.specs()[turns].clone();
+        assert_eq!(spec.engine_session.as_deref(), Some("beta-s1"));
+        assert_eq!(spec.prompt, "go on");
+
+        // The other engine never saw that turn.
+        send_to(&rig, &sid, "back to alpha", Some("alpha")).await;
+        wait_until(&rig.store, &sid, |events| completions(events) == turns + 2).await;
+        let bridge = alpha.specs()[1].prompt.clone();
+        assert!(bridge.starts_with(BRIDGE_BEGIN), "got {bridge}");
+        for text in ["over to beta", "the answer", "go on", "beta next"] {
+            assert!(bridge.contains(text), "{text} is missing from {bridge}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn after_a_restart_only_the_other_engines_work_is_carried_back() {
+    let (rig, [_alpha, beta], sid) = restarted_on_beta(&[], Some("the answer")).await;
+    send_to(&rig, &sid, "back to alpha", Some("alpha")).await;
+    wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+    send_to(&rig, &sid, "beta once more", Some("beta")).await;
+    let events = wait_until(&rig.store, &sid, |events| completions(events) == 3).await;
+
+    let spec = beta.specs()[1].clone();
+    assert_eq!(spec.engine_session.as_deref(), Some("beta-s1"));
+    let (bridge, rest) = spec.prompt.split_once(BRIDGE_END).unwrap();
+    assert!(bridge.starts_with(BRIDGE_BEGIN), "got {bridge}");
+    for text in ["back to alpha", "alpha more"] {
+        assert!(bridge.contains(text), "{text} is missing from {bridge}");
+    }
+    for text in ["over to beta", "the answer", "alpha work"] {
+        assert!(!bridge.contains(text), "{text} is in {bridge}");
+    }
+    assert_eq!(rest, "\n\nbeta once more");
+    // The recorded range starts past the engine's own turn.
+    let carried = carries(&events);
+    let answer = rig.store.events_after(&sid, 0).unwrap();
+    let answer = decode(&answer)
+        .into_iter()
+        .zip(&answer)
+        .find_map(|(e, frame)| {
+            matches!(e, Event::AgentText(t) if t.text == "the answer").then_some(frame.seq)
+        })
+        .unwrap();
+    assert!(carried.last().unwrap().after.unwrap() >= answer);
+}
+
+/// Nothing shows that the turn's prompt arrived, so the input is not taken
+/// for known.
+#[tokio::test]
+async fn a_restart_during_a_turn_without_output_carries_its_input() {
+    let (rig, [_alpha, beta], sid) = restarted_on_beta(&[], None).await;
+    send_to(&rig, &sid, "go on", None).await;
+    wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+    let prompt = beta.specs()[1].prompt.clone();
+    assert!(prompt.starts_with(BRIDGE_BEGIN), "got {prompt}");
+    assert_eq!(prompt.matches("over to beta").count(), 1, "got {prompt}");
+    assert!(!prompt.contains("alpha work"), "got {prompt}");
 }
 
 #[tokio::test]

@@ -69,9 +69,14 @@ pub trait ProcessRunner: Send + Sync {
     /// environment do nothing; the sandbox runner destroys the bound
     /// container, and the next turn reprovisions from fresh session
     /// meta. Returns whether an environment was torn down.
-    async fn recycle(&self, sid: &str) -> bool {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the environment may still be there: the next
+    /// spawn would run in it.
+    async fn recycle(&self, sid: &str) -> io::Result<bool> {
         let _ = sid;
-        false
+        Ok(false)
     }
 }
 
@@ -436,8 +441,9 @@ impl ProcessRunner for SessionSandboxRunner {
         Ok(Box::new(SandboxProcess::new(handle)))
     }
 
-    async fn recycle(&self, sid: &str) -> bool {
-        self.registry.destroy_session(sid).await.unwrap_or(false)
+    async fn recycle(&self, sid: &str) -> io::Result<bool> {
+        let destroyed = self.registry.destroy_session(sid).await;
+        destroyed.map_err(io::Error::other)
     }
 }
 

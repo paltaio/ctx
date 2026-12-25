@@ -960,8 +960,10 @@ async fn an_input_the_log_could_not_give_back_is_read_again() {
         done("worked"),
     ]);
     let daemon = world.daemon(&[&engine]);
-    world.fault.fail_next_scan();
     daemon.manager.adopt_session(&sid).await.unwrap();
+    // The adoption scans the log too, and is through once this is answered.
+    daemon.manager.session_state(&sid).await.unwrap();
+    world.fault.fail_next_scan();
     daemon.manager.arm_retries(&sid).await.unwrap();
     world.completed(&sid, 1).await;
     assert_eq!(daemon.prompts(), [NUDGE, NUDGE, WORK]);

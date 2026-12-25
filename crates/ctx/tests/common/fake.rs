@@ -1169,6 +1169,7 @@ pub(crate) struct FaultStore {
     /// How many more turn starts have their queue write fail.
     failing_drains: AtomicUsize,
     fail_next_meta: AtomicBool,
+    fail_metas: AtomicBool,
 }
 
 /// Where the daemon dies.
@@ -1194,6 +1195,7 @@ impl FaultStore {
             fail_next_scan: AtomicBool::new(false),
             failing_drains: AtomicUsize::new(0),
             fail_next_meta: AtomicBool::new(false),
+            fail_metas: AtomicBool::new(false),
         })
     }
 
@@ -1210,6 +1212,11 @@ impl FaultStore {
     /// daemon was killed right after it.
     pub(crate) fn crash_after(&self, pick: fn(&Event) -> bool) {
         *self.crash_at.lock().unwrap() = Some(Crash { pick, stored: true });
+    }
+
+    /// Stores nothing from now on, as if the daemon was killed here.
+    pub(crate) fn crash(&self) {
+        self.crashed.store(true, Ordering::SeqCst);
     }
 
     pub(crate) fn crashed(&self) -> bool {
@@ -1230,6 +1237,11 @@ impl FaultStore {
     /// `turn.started` events fail; zero ends it.
     pub(crate) fn fail_drain_writes(&self, turns: usize) {
         self.failing_drains.store(turns, Ordering::SeqCst);
+    }
+
+    /// Makes [`Store::write_meta`] fail from now on, or work again.
+    pub(crate) fn fail_metas(&self, fail: bool) {
+        self.fail_metas.store(fail, Ordering::SeqCst);
     }
 
     /// Makes every later [`Store::append_event`] fail.
@@ -1278,7 +1290,10 @@ impl Store for FaultStore {
     }
 
     fn write_meta(&self, sid: &str, meta: &SessionMeta) -> Result<(), StoreError> {
-        if self.crashed() || self.fail_next_meta.swap(false, Ordering::SeqCst) {
+        if self.crashed()
+            || self.fail_metas.load(Ordering::SeqCst)
+            || self.fail_next_meta.swap(false, Ordering::SeqCst)
+        {
             return Err(injected_fault());
         }
         self.inner.write_meta(sid, meta)

@@ -356,6 +356,8 @@ async fn list_by_label_sees_the_sandbox_until_it_is_destroyed() {
         std::panic::resume_unwind(panic);
     }
     destroyed.expect("the sandbox should be destroyed");
+    let again = driver.destroy(&id).await;
+    again.expect("a sandbox that is gone counts as destroyed");
 
     let infos = driver
         .list(std::slice::from_ref(&filter))

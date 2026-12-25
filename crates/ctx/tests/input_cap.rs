@@ -48,6 +48,7 @@ use common_helper::{call, request};
 const LIMIT: u64 = 4096;
 const CAPS: [InputCap; 2] = [InputCap::Bytes(LIMIT), InputCap::Chars(LIMIT)];
 const REPLAY_BEGIN: &str = "=== begin inherited context ===";
+const REPLAY_END: &str = "=== end inherited context ===\n\n";
 const UNDELIVERED: &str = r#"{"input_undelivered":true}"#;
 const INJECTED: SteerAdvert = SteerAdvert {
     main: Some(SteerClass::Injected),
@@ -154,6 +155,11 @@ fn refused<T: std::fmt::Debug>(result: Result<T, SessionError>, cap: InputCap) {
 /// then the note with its size and its log row. Returns the command in the
 /// note.
 fn assert_cut(cap: InputCap, prompt: &str, whole: &str, seq: u64) -> String {
+    assert_cut_to(cap, LIMIT, prompt, whole, seq)
+}
+
+/// Does what [`assert_cut`] does for an input that had `limit` units.
+fn assert_cut_to(cap: InputCap, limit: u64, prompt: &str, whole: &str, seq: u64) -> String {
     let command = format!(
         "ctx history --after {} --through {seq} --max-bytes 262144",
         seq - 1
@@ -170,7 +176,7 @@ fn assert_cut(cap: InputCap, prompt: &str, whole: &str, seq: u64) -> String {
     };
     assert!(whole.starts_with(head));
     let size = cap.measure(prompt);
-    assert!((LIMIT - 1..=LIMIT).contains(&size), "{size}");
+    assert!((limit - 1..=limit).contains(&size), "{size}");
     command
 }
 
@@ -273,6 +279,84 @@ async fn a_carry_and_a_long_send_stay_under_the_codex_cap() {
     assert!(cap.holds(&input), "{} characters", cap.measure(&input));
     assert!(input.starts_with(REPLAY_BEGIN));
     assert!(input.ends_with(&text));
+}
+
+/// Checks that `prompt` is a replay and then an input cut to what the
+/// replay's reserve, a quarter of the limit, leaves.
+fn assert_cut_behind_a_carry(cap: InputCap, prompt: &str, whole: &str, seq: u64) {
+    assert!(cap.holds(prompt), "{}", cap.measure(prompt));
+    assert!(prompt.starts_with(REPLAY_BEGIN));
+    let (_, input) = prompt.split_once(REPLAY_END).unwrap();
+    assert_cut_to(cap, LIMIT - LIMIT / 4, input, whole, seq);
+}
+
+/// Has an agent with history on alpha take `text`, above the cap, with a
+/// switch to beta, and returns beta's first prompt, the seq of the text's
+/// row, and how many carries were skipped.
+async fn cut_after_a_switch(
+    cap: InputCap,
+    window: Option<u64>,
+    text: &str,
+) -> (String, u64, usize) {
+    let alpha = fake("alpha", &[gated("alpha-1")]);
+    let scripts = [done("beta-1"), done("beta-1")];
+    let beta = match window {
+        Some(window) => ScriptEngine::configured_windowed("beta", window, &scripts),
+        None => fake("beta", &scripts),
+    };
+    let beta = beta.with_input_cap(cap);
+    let rig = pair(&alpha, &beta);
+    let spec = two_engine_spec("the early history", "beta");
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_text(&rig.store, &sid, "up").await;
+    send(&rig, &sid, None, text, None).await.unwrap();
+    send(&rig, &sid, None, "then this", Some("beta"))
+        .await
+        .unwrap();
+    rig.runner.open_gate("go");
+    until("the second turn", || beta.specs().len() == 2).await;
+
+    let sent = prompts(&beta);
+    assert!(cap.holds(&sent[0]), "{}", cap.measure(&sent[0]));
+    assert_eq!(sent[1], "then this", "it follows alone, with no carry");
+    let log = seq_log(&rig.store, &sid);
+    let skips = log
+        .iter()
+        .filter(|(_, e)| matches!(e, Event::Log(log) if log.message.contains("carry skipped")));
+    let input = sent[0]
+        .split_once(REPLAY_END)
+        .map_or(&*sent[0], |cut| cut.1);
+    let seq = input_seq(&log, text);
+    assert_eq!(cuts(&log), [cut_line(cap, "beta", seq, text, input)]);
+    (sent[0].clone(), seq, skips.count())
+}
+
+#[tokio::test]
+async fn a_cut_input_leaves_room_for_the_carry_its_turn_owes() {
+    for cap in CAPS {
+        let text = sized(cap, "long", 9004);
+        // A quarter of the limit, or less when the budget is smaller: 300
+        // tokens of 3 bytes and the separator.
+        for (window, reserve) in [(None, LIMIT / 4), (Some(1200), 902)] {
+            let (prompt, seq, skips) = cut_after_a_switch(cap, window, &text).await;
+            assert_eq!(skips, 0);
+            assert!(prompt.starts_with(REPLAY_BEGIN), "{prompt}");
+            let (carry, input) = prompt.split_once(REPLAY_END).unwrap();
+            assert!(carry.contains("the early history"), "{carry}");
+            assert_cut_to(cap, LIMIT - reserve, input, &text, seq);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_cut_input_keeps_the_whole_limit_when_the_carry_cannot_fit() {
+    // The budget is below what the frame of a carry takes.
+    for cap in CAPS {
+        let text = sized(cap, "long", 9004);
+        let (prompt, seq, skips) = cut_after_a_switch(cap, Some(100), &text).await;
+        assert_eq!(skips, 1);
+        assert_cut(cap, &prompt, &text, seq);
+    }
 }
 
 #[tokio::test]
@@ -522,7 +606,7 @@ async fn a_send_has_the_limit_of_the_engine_it_is_bound_to() {
         let log = seq_log(&rig.store, &sid);
         let sent = prompts(&beta);
         assert_eq!(sent.len(), 2);
-        assert_cut(cap, &sent[0], &over, input_seq(&log, &over));
+        assert_cut_behind_a_carry(cap, &sent[0], &over, input_seq(&log, &over));
         assert_eq!(sent[1], "over to beta");
     }
 }
@@ -1120,8 +1204,8 @@ async fn a_joined_notice_in_the_rest_of_a_split_batch_does_not_end_the_hold() {
     assert!(prompts(&rig.engine)[3..] == [first, format!("{second}\n\nnext")]);
 }
 
-/// Checks that the log reports these inputs as cut, and no others.
-fn cuts(log: &[(u64, Event)], cap: InputCap, engine: &str, inputs: &[(u64, &str)]) {
+/// The reports of cut inputs on the log.
+fn cuts(log: &[(u64, Event)]) -> Vec<String> {
     let reported = log.iter().filter_map(|(_, e)| match e {
         Event::Log(log) if log.message.contains(" cut for engine ") => {
             assert_eq!(log.level, "warn");
@@ -1129,11 +1213,13 @@ fn cuts(log: &[(u64, Event)], cap: InputCap, engine: &str, inputs: &[(u64, &str)
         }
         _ => None,
     });
-    let expected = inputs.iter().map(|(seq, whole)| {
-        let (size, unit) = (cap.measure(whole), cap.unit());
-        format!("agent a1: input {seq} cut for engine {engine}: it has {size} {unit}, the limit is {LIMIT}")
-    });
-    assert_eq!(reported.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
+    reported.collect()
+}
+
+/// The report of an input of the root that went out as `sent`.
+fn cut_line(cap: InputCap, engine: &str, seq: u64, whole: &str, sent: &str) -> String {
+    let (size, left, unit) = (cap.measure(whole), cap.measure(sent), cap.unit());
+    format!("agent a1: input {seq} cut for engine {engine} from {size} to {left} {unit}")
 }
 
 /// Runs a command from a cut note as the agent would, and returns the text
@@ -1209,12 +1295,11 @@ async fn injected_text_above_the_limit_is_cut_with_a_call_that_shows_it() {
             format!("[ctx] Answer to question q1: {answered}"),
             format!("[ctx] Answer to approval p1: {answered}"),
         ];
-        let seqs = wholes.each_ref().map(|whole| input_seq(&log, whole));
-        let inputs: Vec<(u64, &str)> = seqs
-            .into_iter()
-            .zip(wholes.each_ref().map(String::as_str))
-            .collect();
-        cuts(&log, cap, "fake", &inputs);
+        let reports = wholes.iter().zip(&sent).map(|(whole, sent)| {
+            let seq = input_seq(&log, whole);
+            cut_line(cap, "fake", seq, whole, sent)
+        });
+        assert_eq!(cuts(&log), reports.collect::<Vec<_>>());
         for (prompt, whole) in sent.iter().zip(&wholes) {
             let seq = input_seq(&log, whole);
             let command = assert_cut(cap, prompt, whole, seq);
@@ -1280,7 +1365,7 @@ async fn a_text_injected_into_a_running_turn_is_cut_and_a_refused_one_is_kept_wh
                 rig.runner.open_gate("go");
                 until("the turn on beta", || beta.specs().len() == 1).await;
                 assert!(beta.specs()[0].prompt.ends_with(&format!("\n\n{whole}")));
-                cuts(&seq_log(&rig.store, &sid), cap, "alpha", &[]);
+                assert!(cuts(&seq_log(&rig.store, &sid)).is_empty());
             } else {
                 until("the answer", || !alpha.steered_texts().is_empty()).await;
                 let seq = input_seq(&seq_log(&rig.store, &sid), &whole);
@@ -1289,7 +1374,8 @@ async fn a_text_injected_into_a_running_turn_is_cut_and_a_refused_one_is_kept_wh
                     events.iter().any(|e| matches!(e, Event::Log(_)))
                 })
                 .await;
-                cuts(&seq_log(&rig.store, &sid), cap, "alpha", &[(seq, &whole)]);
+                let report = cut_line(cap, "alpha", seq, &whole, &alpha.steered_texts()[0]);
+                assert_eq!(cuts(&seq_log(&rig.store, &sid)), [report]);
             }
         }
     }
@@ -1354,7 +1440,7 @@ async fn an_undelivered_retry_gets_the_same_fit() {
         let seq = input_seq(&seq_log(&rig.store, &sid), &texts[0]);
         let sent = prompts(&beta);
         assert_eq!(sent.len(), 2);
-        assert_cut(cap, &sent[0], &texts[0], seq);
+        assert_cut_behind_a_carry(cap, &sent[0], &texts[0], seq);
         assert!(sent[1] == format!("{}\n\ngo on", texts[1]));
     }
 }

@@ -4,6 +4,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -45,13 +46,14 @@ use ctx_wire::egress::{EnvAdmission, admission_from_url};
 use ctx_wire::waits::{Question, QuestionOutcome, Waits};
 use ctx_wire::wire::{
     AgentCarry, AgentCompacted, AgentDefinition, AgentEngine, AgentFinished, AgentInput,
-    AgentModel, AgentSource, AgentStarted, AgentStatus, AgentSteered, ApprovalRequested, Caps,
-    CarryDelivery, CarryElision, ContextBudget, ContextBudgetPolicy, ContextStep, ContextUsage,
-    Delivery, DenialKind, EgressSpec, EngineAttempt, Event, EventFrame, KitSurface, LockConflict,
-    Log, Notify, Policies, QuestionAsked, QuestionExpired, RateLimitAction, RateLimitPolicy,
-    RateLimited, RateLimitedAction, SessionBroken, SessionCreate, SessionKit, SessionProfile,
-    SessionResult, SessionState, SessionStateChange, SessionSteerOk, TaskUpdate, ToolCallback,
-    ToolDenied, ToolFinished, ToolSpec, ToolStarted, TurnInterrupted, TurnStarted, Usage,
+    AgentModel, AgentReasoning, AgentSource, AgentStarted, AgentStatus, AgentSteered, AgentText,
+    ApprovalRequested, Caps, CarryDelivery, CarryElision, ContextBudget, ContextBudgetPolicy,
+    ContextStep, ContextUsage, Delivery, DenialKind, EgressSpec, EngineAttempt, Event, EventFrame,
+    KitSurface, LockConflict, Log, Notify, Policies, QuestionAsked, QuestionExpired,
+    RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction, SessionBroken, SessionCreate,
+    SessionKit, SessionProfile, SessionResult, SessionState, SessionStateChange, SessionSteerOk,
+    TaskUpdate, ToolCallback, ToolDenied, ToolFinished, ToolSpec, ToolStarted, TurnInterrupted,
+    TurnStarted, Usage, error_chain,
 };
 
 /// The root agent's id; agents are numbered in spawn order.
@@ -109,6 +111,10 @@ const PERMISSION_HOOK_MARGIN_S: u64 = 30;
 fn backoff_wait_s(n: u32) -> u64 {
     (60_u64 << n.min(6)).min(3600)
 }
+
+/// The longest wait before a failed profile switch is tried again, in
+/// policy seconds; the first is one second, and each later one doubles.
+const SWITCH_WAIT_MAX_S: u32 = 60;
 
 /// The first capacity wait, in policy seconds; each later one doubles.
 const OVERLOAD_FIRST_S: u64 = 30;
@@ -547,6 +553,8 @@ enum TurnMsg {
     /// sleeper is not a turn task, so it carries no turn number; the
     /// retry slot settles its cancel races.
     RetryDue { agent: String },
+    /// A profile switch that failed is due for another try.
+    SwitchDue,
 }
 
 impl TurnMsg {
@@ -566,7 +574,7 @@ impl TurnMsg {
             | Self::QuestionAnswered { agent, turn, .. }
             | Self::Spent { agent, turn, .. }
             | Self::Ended { agent, turn, .. } => Some((agent, *turn)),
-            Self::RetryDue { .. } | Self::QuestionDeadline { .. } => None,
+            Self::RetryDue { .. } | Self::SwitchDue | Self::QuestionDeadline { .. } => None,
         }
     }
 }
@@ -869,6 +877,12 @@ impl Agent {
         self.queue.iter().skip(self.held).any(QueuedInput::is_work)
     }
 
+    /// Whether the agent goes on by itself although no turn of it runs: it
+    /// has input to start one with, or waits for a retry.
+    fn outstanding(&self) -> bool {
+        self.live() && (self.queued_work() || self.retry.is_some())
+    }
+
     /// The engine, model, and effort the agent runs now.
     fn binding(&self) -> Binding {
         Binding {
@@ -951,7 +965,7 @@ impl Agent {
         let retry = self.retry.take()?;
         retry.token.cancel();
         let counter = match retry.kind {
-            RetryKind::RateLimit => &mut self.rate_waited_s,
+            RetryKind::RateLimit | RetryKind::Failover => &mut self.rate_waited_s,
             RetryKind::Overload => &mut self.overload_waited_s,
         };
         *counter = counter.saturating_sub(retry.charged_s);
@@ -968,19 +982,27 @@ impl Agent {
         input::limit(self.engine.as_ref(), self.system_prompt_extra.as_deref())
     }
 
-    /// The report of an input that goes out cut; `None` for one that goes
-    /// out whole.
-    fn cut_report(&self, id: &str, text: &str, seq: Option<u64>) -> Option<Event> {
+    /// The entry that goes out cut among the first `len` of the queue, a
+    /// batch: only its first text can be over the limit.
+    fn cut_entry(&self, len: usize) -> Option<&QueuedInput> {
+        let limit = self.input_limit()?;
+        let first = self.queue.iter().take(len).find(|entry| entry.is_work())?;
+        (!limit.holds(&first.text)).then_some(first)
+    }
+
+    /// The report of an input that goes out cut, as `sent`; `None` for one
+    /// that goes out whole.
+    fn cut_report(&self, id: &str, text: &str, seq: Option<u64>, sent: &str) -> Option<Event> {
         let limit = self.input_limit().filter(|limit| !limit.holds(text))?;
         let input = seq.map_or("queued input".to_owned(), |seq| format!("input {seq}"));
         Some(Event::Log(Log {
             level: "warn".to_owned(),
             message: format!(
-                "agent {id}: {input} cut for engine {}: it has {} {}, the limit is {}",
+                "agent {id}: {input} cut for engine {} from {} to {} {}",
                 self.engine_name,
                 limit.measure(text),
-                limit.unit(),
-                limit.limit()
+                limit.measure(sent),
+                limit.unit()
             ),
         }))
     }
@@ -996,7 +1018,7 @@ impl Agent {
 
     /// The turn that drains the first `len` queue entries, or as many of
     /// them as the agent's limit holds; `None` when they hold no queued
-    /// work. An entry above the limit on its own goes out cut, so the
+    /// work. An entry above the limit goes out cut and on its own, so the
     /// queue always moves on; the queue keeps its whole text. The input that
     /// is left is marked as the rest of a split batch and holds the binding
     /// the batch runs on, whatever is bound behind it.
@@ -1018,9 +1040,8 @@ impl Agent {
                     prompt.push_str(SEPARATOR);
                     prompt.push_str(&entry.text);
                 } else {
-                    let prompt = self.fit(&entry.text, entry.seq);
-                    size = limit.map_or(0, |limit| limit.measure(&prompt));
-                    batched = Some(prompt);
+                    size = limit.map_or(0, |limit| limit.measure(&entry.text));
+                    batched = Some(self.fit(&entry.text, entry.seq));
                 }
             }
             taken += 1;
@@ -1090,7 +1111,7 @@ impl Agent {
     /// turn stops being current, so everything still in flight from
     /// it, end report included, drops at the loop head; it stamps no
     /// mark, so the inputs its start consumed stay bridgeable should
-    /// the agent revive. A replay the turn never delivered also drops
+    /// the agent revive, unless the turn showed output. A replay the turn never delivered also drops
     /// the engine session the turn opened, returned for the caller to
     /// report: that conversation holds no history.
     fn abandon_turn(&mut self) -> Option<String> {
@@ -1295,6 +1316,10 @@ enum RetryKind {
     RateLimit,
     /// The model or provider was at capacity.
     Overload,
+    /// A credential-profile switch that waits for the session's other
+    /// turns. It has no due time of its own: the switch turns it into a
+    /// rate-limit retry that is due at once.
+    Failover,
 }
 
 impl RetryKind {
@@ -1302,6 +1327,7 @@ impl RetryKind {
         match self {
             Self::RateLimit => "rate_limit",
             Self::Overload => "overload",
+            Self::Failover => "failover",
         }
     }
 
@@ -1309,13 +1335,14 @@ impl RetryKind {
         match name {
             "rate_limit" => Some(Self::RateLimit),
             "overload" => Some(Self::Overload),
+            "failover" => Some(Self::Failover),
             _ => None,
         }
     }
 
     fn nudge(self) -> Nudge {
         match self {
-            Self::RateLimit | Self::Overload => Nudge::Continuation,
+            Self::RateLimit | Self::Overload | Self::Failover => Nudge::Continuation,
         }
     }
 }
@@ -1333,7 +1360,8 @@ struct PendingRetry {
     charged_s: u64,
     /// When the retry fires, as wall-clock unix milliseconds.
     due_ms: i64,
-    /// Whether a sleeper counts down to `due_ms`.
+    /// Whether a sleeper counts down to `due_ms`, or starts once the switch
+    /// of a [`RetryKind::Failover`] is in.
     armed: bool,
 }
 
@@ -1545,9 +1573,18 @@ struct SessionTask {
     last_seq: u64,
     /// Agents to consider for a new turn; drained by [`Self::pump`].
     kick: Vec<String>,
-    /// A requested credential-profile switch (engine, profile name)
+    /// The requested credential-profile switches, engine to profile name,
     /// awaiting a turn boundary; applied the moment no turn runs.
-    pending_profile: Option<(String, String)>,
+    pending_profiles: BTreeMap<String, String>,
+    /// The profile the log names last for an engine, engine to profile name,
+    /// while the store does not hold it.
+    logged_profiles: BTreeMap<String, String>,
+    /// How often in a row the pending switches could not be applied.
+    switch_failures: u32,
+    /// Counts down to the next try of a switch that failed, due at that
+    /// wall-clock time in unix milliseconds; the timer stands down when this
+    /// is dropped.
+    switch_timer: Option<(DropGuard, i64)>,
     /// Egress admissions derived from base-URL env values in the
     /// profile and session env layers, kept apart from the config allow
     /// entries and rebuilt whole when a profile switch applies, so no
@@ -1656,7 +1693,10 @@ pub(super) async fn run(seed: SessionSeed) {
         next_turn,
         last_seq,
         kick: Vec::new(),
-        pending_profile: None,
+        pending_profiles: BTreeMap::new(),
+        logged_profiles: BTreeMap::new(),
+        switch_failures: 0,
+        switch_timer: None,
         env_admissions: Vec::new(),
         egress_refresh,
         bridge,
@@ -1683,6 +1723,12 @@ pub(super) async fn run(seed: SessionSeed) {
         }
     }
     loop {
+        // The last running turn can end without an end report, when its
+        // agent is stopped, so every message may have freed the way for a
+        // switch. One that failed waits for its timer.
+        if task.switch_timer.is_none() {
+            task.maybe_switch_profile().await;
+        }
         if let Some(msg) = task.deferred.pop_front() {
             task.handle_turn_msg(msg).await;
             continue;
@@ -1870,28 +1916,93 @@ fn listed_before(events: &[(u64, Event)], agent: &str, after: u64) -> Option<u64
         .min()
 }
 
-/// Narrows a bridge slice read from before its mark back to the events
-/// past `after`, keeping the agent's earlier `agent.input` rows that a
-/// turn past `after` consumes.
-fn bridge_slice(events: Vec<(u64, Event)>, agent: &str, after: u64) -> Vec<(u64, Event)> {
+/// Narrows the events of a bridge to those past `after`, keeping two kinds
+/// of the agent's earlier `agent.input` rows: those that a turn past `after`
+/// consumes, and those past `mark` that were handed to a running turn. That
+/// turn's end would have moved the mark, so it was cut, and nothing it put
+/// out shows that the engine had looked at the input by then.
+fn bridge_slice(
+    events: Vec<(u64, Event)>,
+    agent: &str,
+    mark: u64,
+    after: u64,
+) -> Vec<(u64, Event)> {
     let consumers = consume::consumers(&events, agent);
     let keep: Vec<bool> = events
         .iter()
-        .enumerate()
-        .map(|(index, (seq, event))| {
+        .zip(&consumers)
+        .map(|((seq, _), consumer)| {
             *seq > after
-                || matches!(
-                    (event, consumers[index]),
-                    (Event::AgentInput(input), Some(Consumer::Turn(turn)))
-                        if input.agent_id == agent && events[turn].0 > after
-                )
+                || match consumer {
+                    Some(Consumer::Turn(turn)) => events[*turn].0 > after,
+                    Some(Consumer::Injected) => *seq > mark,
+                    Some(Consumer::Queued) | None => false,
+                }
         })
         .collect();
     events
         .into_iter()
+        .zip(consumers)
         .zip(keep)
-        .filter_map(|(event, keep)| keep.then_some(event))
+        .filter_map(|(((seq, mut event), consumer), keep)| {
+            // Without its turn, an older row does not tell that it was
+            // handed to one.
+            if let Event::AgentInput(input) = &mut event {
+                input.injected |= consumer == Some(Consumer::Injected);
+            }
+            keep.then_some((seq, event))
+        })
         .collect()
+}
+
+/// The seq through which the events past an engine's mark are the work of
+/// the engine's own session: the last output of the last turn that ran on
+/// `engine` and shows any. `None` when there is no such turn. Another
+/// engine's work ends the search, and so does an input that only turns
+/// without output have taken: the session may lack both.
+fn own_through(events: &[(u64, Event)], agent: &str, engine: &str) -> Option<u64> {
+    let mut own = None;
+    // The engine's mark was made while the agent ran on it, or is the zero
+    // of an engine it left without a session, ahead of the agent's start.
+    let mut on_engine = true;
+    let mut turn: Option<&TurnStarted> = None;
+    let mut shown = false;
+    let mut missed: HashSet<u64> = HashSet::new();
+    for (seq, event) in events {
+        match event {
+            Event::AgentStarted(e) if e.agent_id == agent => on_engine = e.engine == engine,
+            Event::AgentEngine(e) if e.agent_id == agent => on_engine = e.engine == engine,
+            Event::TurnStarted(next) if next.agent_id == agent => {
+                if let Some(turn) = turn.filter(|_| !shown) {
+                    if turn.inputs.is_none() && !turn.nudge {
+                        // An older log does not say what the turn took.
+                        break;
+                    }
+                    missed.extend(turn.inputs.iter().flatten());
+                }
+                turn = Some(next);
+                shown = false;
+            }
+            Event::AgentText(AgentText { agent_id, .. })
+            | Event::AgentReasoning(AgentReasoning { agent_id, .. })
+            | Event::ToolStarted(ToolStarted { agent_id, .. })
+                if agent_id == agent =>
+            {
+                let Some(turn) = turn else {
+                    continue;
+                };
+                let taken = turn.inputs.as_deref().unwrap_or_default();
+                missed.retain(|seq| !taken.contains(seq));
+                shown = true;
+                if !on_engine || !missed.is_empty() {
+                    break;
+                }
+                own = Some(*seq);
+            }
+            _ => {}
+        }
+    }
+    own
 }
 
 /// Whether a carry slice holds anything the renderer would show for the
@@ -3242,6 +3353,7 @@ impl SessionTask {
             self.finish_agent(&id, AgentStatus::Orphaned, None, false)
                 .await;
         }
+        self.correct_logged_profiles().await;
     }
 
     #[expect(
@@ -4078,7 +4190,8 @@ impl SessionTask {
     /// settings surface. A binding that escapes the pending retry (see
     /// [`Agent::escapes_retry`]) fires it at once: the sleeper is
     /// cancelled, the charged wait refunded, and the continuation nudge
-    /// rides a zero-wait retry of the same kind. Undelivered input needs
+    /// rides a zero-wait retry of the same kind, or a rate-limit retry when
+    /// the wait was for a profile switch. Undelivered input needs
     /// none: it sits at the head of the batch about to drain. The agent
     /// row persists, and the next turn resolves its engine session from
     /// the current engine's slot - a stored session resumes, none starts
@@ -4130,7 +4243,11 @@ impl SessionTask {
                 .take(agent.undelivered)
                 .any(QueuedInput::is_work);
             let escaped = escape.then(|| agent.cancel_retry()).flatten();
-            let escaped = escaped.filter(|_| !resends);
+            // The profile switch a wait was for is not the new engine's.
+            let escaped = escaped.filter(|_| !resends).map(|kind| match kind {
+                RetryKind::Failover => RetryKind::RateLimit,
+                kind => kind,
+            });
             let rescale = switched || agent.model != binding.model;
             agent.model.clone_from(&binding.model);
             agent.effort.clone_from(&binding.effort);
@@ -4761,46 +4878,211 @@ impl SessionTask {
             return Err(SessionError::EngineNotInSession { engine });
         }
         // A switch to the mounted profile is a no-op; still record it so
-        // a pending switch to that profile is superseded.
-        self.pending_profile = Some((engine, profile));
+        // a pending switch of the engine is superseded.
+        self.pending_profiles.insert(engine, profile);
         self.maybe_switch_profile().await;
         Ok(())
     }
 
-    /// Applies a pending profile switch once no turn is running: persists
-    /// the new mount into the session meta, discards the live container
-    /// so the next turn reprovisions with the new credential mount, and
-    /// records the switch on the timeline. A no-op while a turn runs or
-    /// when the mounted profile already matches.
-    async fn maybe_switch_profile(&mut self) {
-        if self.agents.values().any(|a| a.running.is_some()) {
-            return;
+    /// Applies the pending profile switches once no turn is running, one
+    /// engine after the other. When one is due and could not be applied it
+    /// stays pending, and so do the agents that wait for it. No turn may
+    /// start then, since the container that is left can have the old mount.
+    /// A timer tries again at the returned time, in wall-clock unix
+    /// milliseconds.
+    async fn maybe_switch_profile(&mut self) -> Option<i64> {
+        if self.broken
+            || self.state == SessionState::Killed
+            || self.agents.values().any(|a| a.running.is_some())
+        {
+            return None;
         }
-        let Some((engine, profile)) = self.pending_profile.take() else {
-            return;
-        };
-        if self.meta.config.profiles.get(&engine) == Some(&profile) {
-            return;
+        while let Some((engine, profile)) = self.pending_profiles.pop_first() {
+            if let Err(error) = self.switch_profile(&engine, &profile).await {
+                self.pending_profiles.insert(engine.clone(), profile);
+                return Some(self.put_off_switch(&engine, &error).await);
+            }
+            self.switch_failures = 0;
+            self.switch_timer = None;
         }
-        self.meta
-            .config
-            .profiles
-            .insert(engine.clone(), profile.clone());
-        // Persist the new mount before dropping the container, so a
-        // reprovision (even after a crash) reads the switched profile.
-        self.sync_meta().await;
-        // The new profile's env may carry different base-URL values, so
-        // the admissions rebuild and live enforcement is told to re-read
-        // the policy.
-        self.env_admissions = self.derive_env_admissions();
-        self.notify_egress_refresh();
-        // Session files can carry per-profile provider selection, so the
-        // switch re-authors them here; the next turn, watched or not,
-        // must read the new profile's routing.
-        self.write_session_files().await;
-        self.runner.recycle(&self.sid).await;
-        self.emit(Event::SessionProfile(SessionProfile { engine, profile }))
+        None
+    }
+
+    /// Applies one profile switch: discards the live container, records the
+    /// switch on the timeline, and stores the new mount. The next turn
+    /// provisions a container with that mount. When the profile is already
+    /// mounted there is nothing to switch. Either way the agents that wait
+    /// for the switch get their retry.
+    ///
+    /// The container goes first. A daemon that dies before the new profile
+    /// is stored leaves the old one and the held agents, so the switch is
+    /// done again; from then on no container is left. No turn starts in
+    /// between. The timeline goes ahead of the store, so a daemon that dies
+    /// in between leaves a record too many and never misses one.
+    async fn switch_profile(&mut self, engine: &str, profile: &str) -> io::Result<()> {
+        let mounted = self.meta.config.profiles.get(engine).cloned();
+        let switched = mounted.as_deref() != Some(profile);
+        if switched {
+            self.runner.recycle(&self.sid).await?;
+        }
+        self.log_profile(engine, profile, switched).await;
+        if self.broken {
+            // The log misses the switch, so the store does not get it.
+            return Ok(());
+        }
+        if switched {
+            let profiles = &mut self.meta.config.profiles;
+            profiles.insert(engine.to_owned(), profile.to_owned());
+        }
+        let mut held: Vec<String> = self
+            .agents
+            .iter()
+            .filter(|(_, a)| a.engine_name == engine)
+            .filter(|(_, a)| matches!(&a.retry, Some(r) if r.kind == RetryKind::Failover))
+            .map(|(id, _)| id.clone())
+            .collect();
+        held.sort_by_key(|id| agent_number(id));
+        self.set_retry_kind(&held, RetryKind::RateLimit);
+        if (switched || !held.is_empty())
+            && !self.sync_meta().await
+            && let Some(mounted) = mounted.filter(|_| switched)
+        {
+            // A container is provisioned from the stored profile.
+            let profiles = &mut self.meta.config.profiles;
+            profiles.insert(engine.to_owned(), mounted);
+            self.set_retry_kind(&held, RetryKind::Failover);
+            return Err(io::Error::other("the new profile could not be stored"));
+        }
+        self.logged_profiles.remove(engine);
+        if switched {
+            // The new profile's env may carry different base-URL values, so
+            // the admissions rebuild and live enforcement is told to re-read
+            // the policy.
+            self.env_admissions = self.derive_env_admissions();
+            self.notify_egress_refresh();
+            // Session files can carry per-profile provider selection, so the
+            // switch re-authors them here; the next turn, watched or not,
+            // must read the new profile's routing.
+            self.write_session_files().await;
+        }
+        for id in held {
+            // A retry restored at adoption stays unarmed.
+            let retry = self.agents.get_mut(&id).and_then(|a| a.retry.as_mut());
+            if !retry.is_some_and(|retry| std::mem::take(&mut retry.armed)) {
+                continue;
+            }
+            self.emit(Event::EngineResumed(EngineAttempt {
+                agent_id: id.clone(),
+                attempt: 1,
+                detail: format!("resuming under profile {profile}"),
+                retry_at: None,
+            }))
             .await;
+            self.arm_retry(&id);
+        }
+        Ok(())
+    }
+
+    /// Records on the timeline that `engine` runs under `profile`, unless the
+    /// log says so already: a switch that is tried again is named once.
+    async fn log_profile(&mut self, engine: &str, profile: &str, switched: bool) {
+        let logged = self.logged_profiles.get(engine);
+        let names_it = logged.map_or(!switched, |logged| logged == profile);
+        if names_it {
+            return;
+        }
+        self.emit(Event::SessionProfile(SessionProfile {
+            engine: engine.to_owned(),
+            profile: profile.to_owned(),
+        }))
+        .await;
+        let logged = &mut self.logged_profiles;
+        logged.insert(engine.to_owned(), profile.to_owned());
+    }
+
+    /// Records the stored profile of each engine for which the log names
+    /// another one last: the daemon died before it stored that switch.
+    async fn correct_logged_profiles(&mut self) {
+        let store = Arc::clone(&self.store);
+        let sid = self.sid.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            let mut logged = BTreeMap::new();
+            store.scan_events(&sid, &mut |frame| {
+                if frame.r#type == "session.profile"
+                    && let Ok(Event::SessionProfile(switch)) =
+                        Event::decode(&frame.r#type, &frame.data)
+                {
+                    logged.insert(switch.engine, switch.profile);
+                }
+                true
+            })?;
+            Ok::<_, StoreError>(logged)
+        });
+        let read = read.await.map_err(|e| e.to_string());
+        let logged = match read.and_then(|logged| logged.map_err(|e| e.to_string())) {
+            Ok(logged) => logged,
+            Err(error) => {
+                tracing::warn!(sid = %self.sid, error, "logged profiles unreadable");
+                return;
+            }
+        };
+        for (engine, logged) in logged {
+            let Some(stored) = self.meta.config.profiles.get(&engine).cloned() else {
+                continue;
+            };
+            if stored != logged {
+                self.emit(Event::SessionProfile(SessionProfile {
+                    engine,
+                    profile: stored,
+                }))
+                .await;
+            }
+        }
+    }
+
+    /// Turns the pending retries of `agents` into ones of `kind`, due now.
+    fn set_retry_kind(&mut self, agents: &[String], kind: RetryKind) {
+        for id in agents {
+            if let Some(retry) = self.agents.get_mut(id).and_then(|a| a.retry.as_mut()) {
+                retry.kind = kind;
+                retry.due_ms = now_unix_ms();
+            }
+        }
+    }
+
+    /// Schedules another try of the switches that could not be applied and
+    /// returns when it is due. The session's log tells of the first failure
+    /// in a row.
+    async fn put_off_switch(&mut self, engine: &str, error: &io::Error) -> i64 {
+        let wait_s = (1_u32 << self.switch_failures.min(6)).min(SWITCH_WAIT_MAX_S);
+        self.switch_failures = self.switch_failures.saturating_add(1);
+        let detail = error_chain(error);
+        tracing::warn!(sid = %self.sid, engine, error = detail, wait_s, "profile switch failed");
+        let token = CancellationToken::new();
+        let unit = self.manager.rate_limit_unit;
+        let due_ms = due_after(now_unix_ms(), unit, u64::from(wait_s));
+        self.switch_timer = Some((token.clone().drop_guard(), due_ms));
+        let sleep = unit.saturating_mul(wait_s);
+        let tx = self.turn_tx.clone();
+        self.turns.spawn(async move {
+            tokio::select! {
+                () = token.cancelled() => {}
+                () = tokio::time::sleep(sleep) => {
+                    let _ = tx.send(TurnMsg::SwitchDue).await;
+                }
+            }
+        });
+        if self.switch_failures == 1 {
+            self.emit(Event::Log(Log {
+                level: "warn".to_owned(),
+                message: format!(
+                    "engine {engine}: the profile switch could not be applied and is tried \
+                     again; no turn runs until then: {detail}"
+                ),
+            }))
+            .await;
+        }
+        due_ms
     }
 
     /// Derives the egress admissions the current profile and session
@@ -5401,10 +5683,12 @@ impl SessionTask {
         let Some(agent) = self.agents.get(id) else {
             return;
         };
+        let fitted = agent.fit(&text, Some(seq));
+        let report = agent.cut_report(id, &text, Some(seq), &fitted);
         let sent = ctl.try_send(TurnCtl::Inject {
-            text: agent.fit(&text, Some(seq)),
+            text: fitted,
             seq,
-            report: agent.cut_report(id, &text, Some(seq)),
+            report,
         });
         if sent.is_ok() {
             self.note_injected(id, text, seq);
@@ -6140,6 +6424,8 @@ impl SessionTask {
             TurnMsg::RetryDue { agent } => {
                 self.on_retry_due(&agent).await;
             }
+            // The run loop tries again ahead of the next message.
+            TurnMsg::SwitchDue => self.switch_timer = None,
         }
     }
 
@@ -6251,20 +6537,28 @@ impl SessionTask {
 
     /// A scheduled retry came due: resume the engine session with its
     /// kind's nudge, or send again what never reached the engine, unless
-    /// the agent is gone or busy. A due message with no pending
-    /// retry lost the race against a cancel that landed after its timer
-    /// fired; the stop order stands. The taken record leaves the meta
-    /// either way.
+    /// the agent is gone or busy. One with a spent cap finishes instead. A
+    /// due message with no pending retry lost the race against a cancel
+    /// that landed after its timer fired; the stop order stands. The taken
+    /// record leaves the meta either way.
     async fn on_retry_due(&mut self, id: &str) {
         let Some(agent) = self.agents.get_mut(id) else {
             return;
         };
-        let Some(retry) = agent.retry.take() else {
+        // A due message of an earlier wait does not end a wait for a switch.
+        let waits = |retry: &mut PendingRetry| retry.kind != RetryKind::Failover;
+        let Some(retry) = agent.retry.take_if(waits) else {
             return;
         };
         if agent.live() && agent.running.is_none() && self.state != SessionState::Killed {
-            let input = self.retry_input(id, retry.kind.nudge());
-            self.start_turn(id, input).await;
+            if let Some(what) = self.exhausted_cap(id) {
+                self.finish_cap(id, what).await;
+                self.pump().await;
+                self.recompute("retry due").await;
+            } else {
+                let input = self.retry_input(id, retry.kind.nudge());
+                self.start_turn(id, input).await;
+            }
         }
         self.sync_meta().await;
     }
@@ -7154,10 +7448,6 @@ impl SessionTask {
             self.kick.push(id.to_owned());
         }
         self.pump().await;
-        // A switch requested mid-turn applies now the turn has ended, so
-        // a session that goes quiet without more queued work still lands
-        // it; a next turn instead lands it as it provisions.
-        self.maybe_switch_profile().await;
         self.sync_meta().await;
     }
 
@@ -7264,7 +7554,7 @@ impl SessionTask {
         if self.state == SessionState::Running
             && !self.agents.values().any(|a| a.running.is_some())
             && self.pendings.values().all(Pending::is_async)
-            && self.agents.values().all(|a| !a.live() || !a.queued_work())
+            && !self.agents.values().any(Agent::outstanding)
         {
             self.set_state(SessionState::WaitingInput, "turn interrupted")
                 .await;
@@ -7724,9 +8014,10 @@ impl SessionTask {
     /// backoff step when no usable reset was reported, bounded by the
     /// session's `rate_limit_wait_max_s`; `fail` fails the turn
     /// immediately; `failover` records the fallback profile as a pending
-    /// switch and resumes the agent, so the next turn recreates the
-    /// sandbox under the fallback credential mount on the same engine
-    /// session.
+    /// switch and holds the agent until it has applied, so the retry runs
+    /// in a sandbox recreated under the fallback credential mount, on the
+    /// same engine session. A turn limited under the fallback profile itself
+    /// waits. An agent that would retry on a spent cap finishes instead.
     async fn on_rate_limited(&mut self, id: &str, signal: RateLimitSignal) {
         let Some(agent) = self.agents.get(id) else {
             return;
@@ -7751,7 +8042,24 @@ impl SessionTask {
                 action,
             })
         };
-        match self.rate_limit_action(&engine) {
+        let action = match self.rate_limit_action(&engine) {
+            RateLimitAction::Failover(fallback) if fallback == profile => RateLimitAction::Wait,
+            action => action,
+        };
+        if action != RateLimitAction::Fail
+            && let Some(what) = self.exhausted_cap(id)
+        {
+            self.finish_cap(id, what).await;
+            self.recompute("rate limited").await;
+            return;
+        }
+        // A retry already pending is superseded by this signal: its sleeper
+        // is cancelled and its up-front charge refunded before a new wait is
+        // charged, so the budget never counts a wait that will not happen.
+        if let Some(agent) = self.agents.get_mut(id) {
+            agent.cancel_retry();
+        }
+        match action {
             RateLimitAction::Fail => {
                 self.emit(limited(RateLimitedAction::Failing, None)).await;
                 let detail = format!("rate limited: {}", signal.detail);
@@ -7759,29 +8067,15 @@ impl SessionTask {
             }
             RateLimitAction::Failover(fallback) => {
                 self.emit(limited(RateLimitedAction::Failover, None)).await;
-                // Recreate the sandbox under the fallback credential
-                // mount at the turn boundary, then retry on the same engine
-                // session: a continuation nudge, or what never reached the
-                // engine.
-                self.pending_profile = Some((engine.clone(), fallback.clone()));
-                self.emit(Event::EngineResumed(EngineAttempt {
-                    agent_id: id.to_owned(),
-                    attempt: 1,
-                    detail: format!("failover to profile {fallback}"),
-                    retry_at: None,
-                }))
-                .await;
-                let input = self.retry_input(id, Nudge::Continuation);
-                self.start_turn(id, input).await;
+                // A switch to a third profile that already waits stays.
+                let pending = self.pending_profiles.get(&engine);
+                if pending.is_none_or(|pending| *pending == profile) {
+                    self.pending_profiles.insert(engine, fallback);
+                }
+                self.schedule_retry(id, RetryKind::Failover, 0, now_unix_ms());
+                self.sync_meta().await;
             }
             RateLimitAction::Wait => {
-                // A retry already pending is superseded by this signal's
-                // reset: its sleeper is cancelled and its up-front charge
-                // refunded before the new wait is charged, so the budget
-                // never counts a wait that will not happen.
-                if let Some(agent) = self.agents.get_mut(id) {
-                    agent.cancel_retry();
-                }
                 let budget = self.rate_limit_wait_max_s();
                 let now_ms = now_unix_ms();
                 let now_secs = now_ms.div_euclid(1000);
@@ -7892,7 +8186,9 @@ impl SessionTask {
 
     /// Starts the sleeper of the agent's pending retry if it has none
     /// yet: it sleeps until the wall-clock `due_ms`, or fires at once
-    /// when that is already past. Returns whether a sleeper started.
+    /// when that is already past. One that waits for a profile switch gets
+    /// its sleeper once the switch is in. Returns whether the retry was
+    /// unarmed.
     fn arm_retry(&mut self, id: &str) -> bool {
         let Some(retry) = self.agents.get_mut(id).and_then(|a| a.retry.as_mut()) else {
             return false;
@@ -7901,6 +8197,9 @@ impl SessionTask {
             return false;
         }
         retry.armed = true;
+        if retry.kind == RetryKind::Failover {
+            return true;
+        }
         let token = retry.token.clone();
         let left_ms = retry.due_ms.saturating_sub(now_unix_ms());
         let sleep = Duration::from_millis(u64::try_from(left_ms).unwrap_or(0));
@@ -7918,9 +8217,11 @@ impl SessionTask {
     }
 
     /// Arms every retry adoption restored, once the session's sockets
-    /// are bound; adoptions that only kill never call this. A session
-    /// read as `orphaned` that re-arms one goes back to `running`, the
-    /// state of a session sitting out a wait.
+    /// are bound; adoptions that only kill never call this. The profile
+    /// switch such a retry waits for is requested again. A session read as
+    /// `orphaned` that re-arms one goes back to `running`, the state of a
+    /// session sitting out a wait, and so does one that an earlier release
+    /// stored as `completed` during the wait.
     async fn arm_restored_retries(&mut self) {
         let mut waiting: Vec<String> = self
             .agents
@@ -7931,11 +8232,29 @@ impl SessionTask {
         waiting.sort_by_key(|id| agent_number(id));
         let mut armed = false;
         for id in waiting {
+            self.restore_switch(&id);
             armed |= self.arm_retry(&id);
         }
-        if armed && self.state == SessionState::Orphaned {
+        if armed && matches!(self.state, SessionState::Orphaned | SessionState::Completed) {
             self.set_state(SessionState::Running, "retry re-armed after daemon restart")
                 .await;
+        }
+    }
+
+    /// Requests the profile switch again that an agent's restored retry
+    /// waits for, unless one is pending.
+    fn restore_switch(&mut self, id: &str) {
+        let Some(agent) = self.agents.get(id) else {
+            return;
+        };
+        if !matches!(&agent.retry, Some(retry) if retry.kind == RetryKind::Failover) {
+            return;
+        }
+        let engine = agent.engine_name.clone();
+        if let RateLimitAction::Failover(fallback) = self.rate_limit_action(&engine) {
+            self.pending_profiles.entry(engine).or_insert(fallback);
+        } else {
+            self.set_retry_kind(&[id.to_owned()], RetryKind::RateLimit);
         }
     }
 
@@ -8136,17 +8455,45 @@ impl SessionTask {
         }
     }
 
-    /// Runs one engine invocation for an agent: builds the spec with the
-    /// remaining allowances, opens the raw log, and spawns the turn task.
+    /// Starts an agent's next turn, once a profile switch that can apply now
+    /// has. While that fails the turn is held as a pending retry.
     async fn start_turn(&mut self, id: &str, input: TurnInput) {
         if self.broken {
             // A broken session makes nothing durable; it must not run a
             // turn it could never record.
             return;
         }
-        // No turn is running at this boundary, so a pending profile
-        // switch lands before this turn provisions its sandbox.
-        self.maybe_switch_profile().await;
+        // Agents that are held until the same time make one try, not one each.
+        let next_try = self.switch_timer.as_ref().map(|(_, due_ms)| *due_ms);
+        let held = match next_try.filter(|due_ms| *due_ms > now_unix_ms()) {
+            None => self.maybe_switch_profile().await,
+            due_ms => due_ms,
+        };
+        match held {
+            None => self.launch_turn(id, input).await,
+            Some(due_ms) => self.hold_turn(id, &input, due_ms).await,
+        }
+    }
+
+    /// Holds a turn that may not start before `due_ms`, with what it was to
+    /// send, as a retry that costs the wait budget nothing.
+    async fn hold_turn(&mut self, id: &str, input: &TurnInput, due_ms: i64) {
+        if let Some(agent) = self.agents.get_mut(id) {
+            match input {
+                TurnInput::Queued { len, .. } => {
+                    agent.undelivered = *len;
+                    agent.held = 0;
+                }
+                TurnInput::Nudge(nudge) => agent.repeat = Some(*nudge),
+            }
+        }
+        self.schedule_retry(id, RetryKind::RateLimit, 0, due_ms);
+        self.sync_meta().await;
+    }
+
+    /// Runs one engine invocation for an agent: builds the spec with the
+    /// remaining allowances, opens the raw log, and spawns the turn task.
+    async fn launch_turn(&mut self, id: &str, input: TurnInput) {
         let (prompt, drained, inputs, nudge) = match input {
             TurnInput::Queued {
                 prompt,
@@ -8158,15 +8505,16 @@ impl SessionTask {
                 (sent.text().to_owned(), 0, None, Some(sent))
             }
         };
-        self.report_cut(id, drained).await;
         // The engine-switch carry: the first turn on an engine that has
         // history to inherit gets it as a prompt prefix, sized here at
         // the boundary where the binding applied.
-        let carry = self.prepare_carry(id, &prompt).await;
+        let carry = self.prepare_carry(id, &prompt, drained).await;
+        let sent = carry.as_ref().map_or(&prompt, |(carry, _)| &carry.send);
+        self.report_cut(id, drained, sent).await;
         let (prompt, carry, held) = match carry {
-            Some((text, record)) => (
-                format!("{text}{SEPARATOR}{prompt}"),
-                Some(TurnCarry { text, send: prompt }),
+            Some((carry, record)) => (
+                format!("{}{SEPARATOR}{}", carry.text, carry.send),
+                Some(carry),
                 Some(record),
             ),
             None => (prompt, None, None),
@@ -8251,12 +8599,12 @@ impl SessionTask {
         self.recompute("turn started").await;
     }
 
-    /// Reports an input that goes out cut among the first `len` queue
-    /// entries, a batch: only its first text can be over the limit.
-    async fn report_cut(&mut self, id: &str, len: usize) {
+    /// Reports the input that goes out cut, as `sent`, among the first `len`
+    /// queue entries.
+    async fn report_cut(&mut self, id: &str, len: usize, sent: &str) {
         let report = self.agents.get(id).and_then(|agent| {
-            let first = agent.queue.iter().take(len).find(|q| q.is_work())?;
-            agent.cut_report(id, &first.text, first.seq)
+            let entry = agent.cut_entry(len)?;
+            agent.cut_report(id, &entry.text, entry.seq, sent)
         });
         if let Some(report) = report {
             self.emit(report).await;
@@ -8289,7 +8637,10 @@ impl SessionTask {
     /// without reading the log on a resume when the agent's dirty bit is
     /// clean), when the log cannot be read, and when `prompt`, the rest of
     /// the turn's input, leaves no room for it: delivery degrades, the
-    /// turn never fails.
+    /// turn never fails. An input that went into `prompt` cut, the first of
+    /// the `drained` queue entries, is cut shorter for a carry: the reserve
+    /// is a quarter of the agent's input limit, or what the budget can use
+    /// when that is less.
     /// The fork root is never "only ever run on this engine": its
     /// inherited history lives in the prefix snapshot staged at fork
     /// time, so its full replays render the snapshot followed by its
@@ -8302,7 +8653,12 @@ impl SessionTask {
         clippy::too_many_lines,
         reason = "one decision chain from the gates to the record; splitting it scatters its early returns"
     )]
-    async fn prepare_carry(&mut self, id: &str, prompt: &str) -> Option<(String, AgentCarry)> {
+    async fn prepare_carry(
+        &mut self,
+        id: &str,
+        prompt: &str,
+        drained: usize,
+    ) -> Option<(TurnCarry, AgentCarry)> {
         // The fork root holds a prefix snapshot: the fork boundary is
         // history that exists outside this session's log.
         let fork_root = id == ROOT_AGENT && self.meta.lineage.is_some();
@@ -8363,23 +8719,29 @@ impl SessionTask {
                 .collect()
         };
         let mut events = decode(&frames);
-        // A bridge also carries the inputs accepted before its mark that
-        // a turn past the mark consumed: their rows sit below `after`, so
-        // the slice is re-read from the earliest one. The range stays at
-        // the mark; a log whose turns list no inputs past it is read as
-        // is.
-        if framing == CarryFraming::Bridge
-            && let Some(first) = listed_before(&events, id, after)
-        {
-            let store = Arc::clone(&self.store);
-            let sid = self.sid.clone();
-            let wider = tokio::task::spawn_blocking(move || {
-                store.events_after(&sid, first.saturating_sub(1))
-            })
-            .await;
-            if let Ok(Ok(wider)) = wider {
-                events = bridge_slice(decode(&wider), id, after);
+        let mark = after;
+        let mut after = after;
+        if framing == CarryFraming::Bridge {
+            // A daemon that died during a turn stamped no mark for it,
+            // though the resumed session holds that turn.
+            after = own_through(&events, id, &engine_name).unwrap_or(mark);
+            // A bridge also carries the inputs accepted before its mark
+            // that a turn past `after` consumed: their rows were not read,
+            // so the read is done again from the earliest one. The range
+            // stays; a log whose turns list no such input is read once.
+            let past = events.partition_point(|(seq, _)| *seq <= after);
+            if let Some(first) = listed_before(&events[past..], id, mark) {
+                let store = Arc::clone(&self.store);
+                let sid = self.sid.clone();
+                let wider = tokio::task::spawn_blocking(move || {
+                    store.events_after(&sid, first.saturating_sub(1))
+                })
+                .await;
+                if let Ok(Ok(wider)) = wider {
+                    events = decode(&wider);
+                }
             }
+            events = bridge_slice(events, id, mark, after);
         }
         // The queue's undrained messages are the input of this very turn
         // and of the ones after it, each delivered after the replay rather
@@ -8440,11 +8802,18 @@ impl SessionTask {
             None => None,
         };
         let budget = carry::budget(self.carry_fraction(), usable);
-        let room = self
-            .agents
-            .get(id)?
-            .input_limit()
-            .map(|limit| limit.less(limit.measure(prompt) + limit.measure(SEPARATOR)));
+        let agent = self.agents.get(id)?;
+        let limit = agent.input_limit();
+        let send = match (limit, agent.cut_entry(drained)) {
+            (Some(limit), Some(entry)) => {
+                let usable = budget.budget_tokens.saturating_mul(carry::BYTES_PER_TOKEN);
+                let usable = usable.saturating_add(limit.measure(SEPARATOR));
+                let reserve = usable.min(limit.limit() / 4);
+                input::cut(limit.less(reserve), &entry.text, entry.seq)
+            }
+            _ => prompt.to_owned(),
+        };
+        let room = limit.map(|limit| limit.less(limit.measure(&send) + limit.measure(SEPARATOR)));
         // A render fitting floor(room / BYTES_PER_TOKEN) tokens charges
         // at most room bytes, and UTF-8 bytes bound characters, so the
         // room holds it in either unit.
@@ -8479,7 +8848,10 @@ impl SessionTask {
             return None;
         }
         Some((
-            rendered.text,
+            TurnCarry {
+                text: rendered.text,
+                send,
+            },
             AgentCarry {
                 agent_id: id.to_owned(),
                 engine: engine_name,
@@ -8958,10 +9330,11 @@ impl SessionTask {
         self.sync_meta().await;
     }
 
-    /// Stops every turn, retry sleeper, and async question timer in
-    /// memory. It writes no meta, so a pending retry stays recorded
+    /// Stops every turn, retry sleeper, switch timer, and async question
+    /// timer in memory. It writes no meta, so a pending retry stays recorded
     /// across a daemon shutdown.
     fn cancel_all_turns(&mut self) {
+        self.switch_timer = None;
         for form in self
             .pendings
             .values_mut()
@@ -8997,7 +9370,7 @@ impl SessionTask {
                     Some(SessionState::Running)
                 } else if self.pendings.values().any(|p| !p.is_async()) {
                     Some(SessionState::Suspended)
-                } else if self.agents.values().any(|a| a.live() && a.queued_work()) {
+                } else if self.agents.values().any(Agent::outstanding) {
                     None
                 } else {
                     match self.agents.get(ROOT_AGENT).and_then(|a| a.finished) {

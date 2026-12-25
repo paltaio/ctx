@@ -170,10 +170,16 @@ impl SandboxDriver for DockerDriver {
     }
 
     async fn destroy(&self, id: &SandboxId) -> Result<(), SandboxError> {
-        self.docker
+        let removed = self
+            .docker
             .remove_container(id.as_str(), Some(force_remove()))
-            .await?;
-        Ok(())
+            .await;
+        match removed {
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => Ok(()),
+            removed => Ok(removed?),
+        }
     }
 
     async fn list(&self, label_filters: &[String]) -> Result<Vec<SandboxInfo>, SandboxError> {
@@ -570,8 +576,49 @@ impl ExecHandle for DockerExec {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{container_body, exec_config, names_container};
-    use crate::{BindMount, ExecSpec, MountMode, SandboxError, SandboxSpec};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    use super::{DockerDriver, container_body, exec_config, names_container};
+    use crate::{
+        BindMount, ExecSpec, MountMode, SandboxDriver, SandboxError, SandboxId, SandboxSpec,
+    };
+
+    /// What a removal comes to when Docker answers it with that status.
+    async fn removal_answered(status: &str) -> Result<(), SandboxError> {
+        let dir = tempfile::tempdir().expect("the socket dir should create");
+        let socket = dir.path().join("docker.sock");
+        let listener = UnixListener::bind(&socket).expect("the socket should bind");
+        let driver = DockerDriver::connect_host(&format!("unix://{}", socket.display()))
+            .expect("the endpoint should parse");
+        let answer = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\
+             Connection: close\r\n\r\n{{\"message\":\"m\"}}"
+        );
+        let docker = async {
+            let (mut client, _) = listener.accept().await.expect("the driver should connect");
+            let mut request = [0; 4096];
+            let read = client.read(&mut request).await.expect("a request");
+            assert!(request[..read].starts_with(b"DELETE "));
+            client
+                .write_all(answer.as_bytes())
+                .await
+                .expect("the answer should go out");
+        };
+        let id = SandboxId::new("c1");
+        let (removed, ()) = tokio::join!(driver.destroy(&id), docker);
+        removed
+    }
+
+    #[tokio::test]
+    async fn a_container_that_is_gone_counts_as_removed() {
+        removal_answered("404 Not Found")
+            .await
+            .expect("nothing is left to remove");
+        removal_answered("500 Internal Server Error")
+            .await
+            .expect_err("the container may still be there");
+    }
 
     fn spec() -> SandboxSpec {
         SandboxSpec::new("ctx-sandbox:latest", "s-42", "hash-7")

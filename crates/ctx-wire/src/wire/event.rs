@@ -346,7 +346,8 @@ pub struct AgentCarry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub framing: Option<CarryFraming>,
     /// The exclusive lower bound of the rendered session log slice: 0
-    /// for a replay, the engine's mark for a bridge.
+    /// for a replay; for a bridge, the seq through which the engine's
+    /// session holds the history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<u64>,
     /// The inclusive upper bound of the slice: the seq of the last log

@@ -224,9 +224,11 @@ pub struct InputTurnMeta {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetryMeta {
     /// What the retry waits out: `rate_limit` for a rate-limit wait,
-    /// `overload` for a capacity wait.
+    /// `overload` for a capacity wait, `failover` for a switch to the
+    /// fallback profile once the session's other turns have ended.
     pub kind: String,
-    /// When the retry fires, as wall-clock unix milliseconds.
+    /// When the retry fires, as wall-clock unix milliseconds. For
+    /// `failover`, when the wait began.
     pub due_ms: i64,
     /// The seconds the wait charged to its kind's counter,
     /// `rate_waited_s` or `overload_waited_s`, refunded when an

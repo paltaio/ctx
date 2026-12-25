@@ -7,6 +7,9 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use tokio::time::timeout;
 
 use super::{
     DeploymentScope, ExecSpec, SESSION_LABEL, SESSIONS_DIR, SandboxDriver, SandboxError, SandboxId,
@@ -21,6 +24,10 @@ pub type SandboxProvisioner = Box<
         + Send
         + Sync,
 >;
+
+/// How long a container's removal may take. A session's task or the reaper
+/// of all sessions waits for it.
+pub(crate) const REMOVAL_WAIT: Duration = Duration::from_secs(15);
 
 /// Kills every process in the container except pid 1 and itself:
 /// SIGTERM, then SIGKILL after the 2 s grace. Pid 1 is the shim (reaper
@@ -238,13 +245,15 @@ impl SandboxRegistry {
     ///
     /// # Errors
     ///
-    /// Returns an error when removal fails; the binding is kept so the
-    /// destroy can be retried.
+    /// Returns an error when removal fails or takes over 15 s; the binding
+    /// is kept so the destroy can be retried.
     pub async fn destroy_session(&self, sid: &str) -> Result<bool, SandboxError> {
         let Some(id) = self.binding(sid) else {
             return Ok(false);
         };
-        self.driver.destroy(&id).await?;
+        timeout(REMOVAL_WAIT, self.driver.destroy(&id))
+            .await
+            .map_err(|_| SandboxError::RemovalTimeout)??;
         tracing::info!(sid, sandbox = id.as_str(), "sandbox destroyed");
         self.lock().remove(sid);
         // Best-effort prune so the gates map does not grow one entry per

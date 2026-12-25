@@ -1008,6 +1008,58 @@ async fn adoption_restores_a_retry_unarmed_and_an_overdue_one_fires_once_armed()
     assert_eq!((row.rate_waited_s, row.rate_backoff), (0, 0));
 }
 
+/// An earlier release reported such a session as completed.
+#[tokio::test]
+async fn a_completed_session_with_a_stored_retry_runs_until_the_retry_is_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+    let mut meta = waiting_meta(SessionState::Completed, now_unix_ms() - 5_000);
+    let mut child = meta.agents["a1"].clone();
+    child.parent_id = Some("a1".to_owned());
+    child.depth = 1;
+    meta.agents.insert("a2".to_owned(), child);
+    let root = meta.agents.get_mut("a1").unwrap();
+    root.retry = None;
+    root.status = Some(AgentStatus::Completed);
+    store.create_bare("s-early", &meta).unwrap();
+    let done = lines(&[final_line("done"), EXIT_OK.to_owned()]);
+    let engine = ScriptEngine::new(&[done.clone(), done]);
+    let manager = manager_with(&store, dir.path(), &engine);
+    manager.adopt_session("s-early").await.unwrap();
+    manager.arm_retries("s-early").await.unwrap();
+    let events = wait_state(&store, "s-early", SessionState::Completed).await;
+    let running = events
+        .iter()
+        .position(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Running));
+    let turn = events
+        .iter()
+        .position(|e| matches!(e, Event::TurnStarted(_)));
+    assert!(running.unwrap() < turn.unwrap());
+    assert_eq!(engine.specs().len(), 2, "the child and its notice");
+}
+
+#[tokio::test]
+async fn a_restored_retry_on_a_spent_cap_finishes_the_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+    let mut meta = waiting_meta(SessionState::Running, now_unix_ms() - 5_000);
+    meta.config.caps = Some(Caps {
+        max_turns_per_agent: Some(1),
+        ..Caps::default()
+    });
+    meta.agents.get_mut("a1").unwrap().turns_used = 1;
+    store.create_bare("s-spent", &meta).unwrap();
+    let engine = ScriptEngine::new(&[]);
+    let manager = manager_with(&store, dir.path(), &engine);
+    manager.adopt_session("s-spent").await.unwrap();
+    manager.arm_retries("s-spent").await.unwrap();
+    wait_state(&store, "s-spent", SessionState::Failed).await;
+    let row = store.read_meta("s-spent").unwrap().agents["a1"].clone();
+    assert_eq!(row.status, Some(AgentStatus::CapExceeded));
+    assert_eq!(row.retry, None);
+    assert!(engine.specs().is_empty());
+}
+
 #[tokio::test]
 async fn an_interrupt_refunds_a_cut_wait_to_the_counter_its_kind_charged() {
     let dir = tempfile::tempdir().unwrap();

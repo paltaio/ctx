@@ -1871,8 +1871,9 @@ impl SessionManager {
     /// Switches the credential profile an engine of the session runs
     /// under. The change is validated and recorded now and applied at
     /// the next turn boundary: an idle session recreates its sandbox at
-    /// once, a running one after its turns finish. The engine session,
-    /// transcript, and per-agent counters carry over.
+    /// once, a running one after its turns finish. While the old sandbox
+    /// cannot be removed the switch is tried again and no turn starts. The
+    /// engine session, transcript, and per-agent counters carry over.
     ///
     /// # Errors
     ///

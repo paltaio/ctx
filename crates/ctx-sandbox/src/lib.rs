@@ -119,6 +119,8 @@ pub enum SandboxError {
     NoStdin,
     #[error("no sandbox for session {sid}")]
     NoSandbox { sid: String },
+    #[error("sandbox not removed within {} s", registry::REMOVAL_WAIT.as_secs())]
+    RemovalTimeout,
     #[error("sandbox provisioning failed: {detail}")]
     Provision { detail: String },
     #[error("docker engine api error")]
@@ -233,7 +235,8 @@ pub trait SandboxDriver: Send + Sync {
     -> Result<Box<dyn ExecHandle>, SandboxError>;
 
     /// Force-removes the container. Containers are disposable: durable
-    /// state lives on host mounts.
+    /// state lives on host mounts. One that is already gone counts as
+    /// removed.
     ///
     /// # Errors
     ///
