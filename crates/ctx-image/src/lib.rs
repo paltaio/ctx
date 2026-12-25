@@ -28,7 +28,7 @@ pub const VERSION_LABEL: &str = "ctx.image.version";
 
 /// The environment version this binary expects; a present image whose
 /// label differs is stale and should be rebuilt.
-pub const EXPECTED_VERSION: &str = "7";
+pub const EXPECTED_VERSION: &str = "8";
 
 /// The name the injected shim binary gets inside the build context.
 pub const SHIM_ENTRY: &str = "ctx-shim";
@@ -38,11 +38,13 @@ pub const SANDBOX_PATH: &str =
     "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/ctx/bin";
 
 /// The image directory holding the command-guard `rm`, a symlink to the
-/// shim; a guarded exec puts it first on `PATH`.
+/// shim; a guarded exec puts it first on `PATH`, and the image's
+/// `/etc/profile.d/ctx-guard.sh` puts it back first in a login shell.
 pub const GUARD_DIR: &str = "/usr/local/lib/ctx/guard";
 
-/// The first image label whose image ships the command-guard `rm`.
-pub const GUARD_SINCE_VERSION: u32 = 7;
+/// The first image label whose login shells keep the command-guard `rm`
+/// first on `PATH`.
+pub const GUARD_SINCE_VERSION: u32 = 8;
 
 /// The engine-binary cache directory inside a state-dir build context,
 /// excluded from context assembly.
@@ -104,7 +106,8 @@ pub struct StatusReport {
 
 impl StatusReport {
     /// Whether the image is present but unlabeled or labeled older than
-    /// [`GUARD_SINCE_VERSION`]: its sandboxes have no command-guard `rm`.
+    /// [`GUARD_SINCE_VERSION`]: its sandboxes have no command-guard `rm`,
+    /// or one that a login shell misses.
     pub fn lacks_guard(&self) -> bool {
         let guarded = self
             .label
@@ -367,8 +370,9 @@ mod tests {
         assert!(status(true, Some("6")).lacks_guard());
         assert!(status(true, None).lacks_guard());
         assert!(status(true, Some("dev")).lacks_guard());
-        assert!(!status(true, Some("7")).lacks_guard());
+        assert!(status(true, Some("7")).lacks_guard());
         assert!(!status(true, Some("8")).lacks_guard());
+        assert!(!status(true, Some("9")).lacks_guard());
         assert!(!status(false, None).lacks_guard());
     }
 
@@ -377,6 +381,53 @@ mod tests {
         let dockerfile = include_str!("../../../image/Dockerfile");
         let link = format!("ln -s /usr/local/bin/ctx-shim {GUARD_DIR}/rm");
         assert!(dockerfile.contains(&link), "missing `{link}`");
+    }
+
+    #[test]
+    fn the_dockerfile_installs_the_guard_profile_script() {
+        let dockerfile = include_str!("../../../image/Dockerfile");
+        let copy = "COPY ctx-guard.sh /etc/profile.d/ctx-guard.sh";
+        assert!(dockerfile.lines().any(|line| line == copy));
+    }
+
+    /// Sources the profile script under `set -eu` with the given
+    /// `CTX_GUARD` and `PATH`, and returns the `PATH` it leaves.
+    fn path_after_profile_script(guard: Option<&str>, path: &str) -> String {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../image/ctx-guard.sh");
+        let mut shell = std::process::Command::new("/bin/sh");
+        shell
+            .args(["-euc", ". \"$0\"; printf %s \"$PATH\"", script])
+            .env_clear()
+            .env("PATH", path);
+        if let Some(guard) = guard {
+            shell.env("CTX_GUARD", guard);
+        }
+        let output = shell.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[test]
+    fn the_profile_script_puts_the_guard_dir_first_once() {
+        let guarded = format!("{GUARD_DIR}:/usr/bin:/bin");
+        for path in ["/usr/bin:/bin", &guarded] {
+            assert_eq!(path_after_profile_script(Some("1"), path), guarded);
+        }
+        for path in ["", GUARD_DIR] {
+            assert_eq!(path_after_profile_script(Some("1"), path), GUARD_DIR);
+        }
+    }
+
+    #[test]
+    fn the_profile_script_leaves_an_unguarded_path_alone() {
+        for guard in [None, Some(""), Some("0"), Some("11"), Some("1 ")] {
+            assert_eq!(
+                path_after_profile_script(guard, "/usr/bin:/bin"),
+                "/usr/bin:/bin",
+                "CTX_GUARD {guard:?}"
+            );
+        }
     }
 
     #[test]

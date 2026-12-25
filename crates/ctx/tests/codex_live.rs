@@ -396,8 +396,7 @@ async fn models_answer_the_live_catalog_query() {
 }
 
 #[tokio::test]
-#[ignore = "fails at build until the codex adapter declares the guard verified: codex runs \
-            commands through `bash -lc`, which sources /etc/profile, which resets PATH"]
+#[ignore = "fails at build until the codex adapter declares the guard verified"]
 async fn the_guard_refuses_a_protected_rm_live() {
     common_guard::assert_guard_refuses_live(&LiveEngine::codex(), Some("low")).await;
 }

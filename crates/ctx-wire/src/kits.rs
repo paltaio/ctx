@@ -13,7 +13,7 @@ pub struct KitManifest {
     pub kit: KitSection,
     /// Literal env values, the lowest-precedence turn-env layer: every
     /// other layer, ctx-owned keys included, outranks it by merge
-    /// order, so a reserved key here is simply overridden, never an
+    /// order, so a reserved key here is overridden or dropped, never an
     /// error.
     #[serde(default)]
     pub env: BTreeMap<String, String>,

@@ -12,7 +12,7 @@ use ctx::engine::codex::CodexEngine;
 use ctx::engine::fake::SCRIPT_ENV;
 use ctx::engine::grok::GrokEngine;
 use ctx::engine::opencode::OpencodeEngine;
-use ctx::engine::{Engine, ExecSpec};
+use ctx::engine::{Engine, ExecSpec, GUARD_ENV};
 use ctx::harness::HarnessConfig;
 use ctx::profiles::{self, ProfileEnv};
 use ctx::session::{AGENT_TOKEN_ENV, ManagerConfig};
@@ -339,6 +339,7 @@ async fn a_guarded_exec_puts_the_guard_ahead_of_the_image_path() {
         env["PATH"],
         "/usr/local/lib/ctx/guard:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/ctx/bin"
     );
+    assert_eq!(env[GUARD_ENV], "1");
 }
 
 #[tokio::test]
@@ -354,10 +355,69 @@ async fn a_guarded_exec_puts_the_guard_ahead_of_an_embedder_path() {
         env["PATH"],
         "/usr/local/lib/ctx/guard:/opt/tools/bin:/usr/bin"
     );
+    assert_eq!(env[GUARD_ENV], "1");
+}
+
+/// Writes a kit and a hand-edited profile that both set `CTX_GUARD` to
+/// the given value, runs a turn on them, and returns the exec's env.
+async fn env_with_embedder_guard(rig: common_fake::Rig, value: &str) -> BTreeMap<String, String> {
+    write_kit(
+        rig.state_dir(),
+        "tools",
+        &format!("[env]\n{GUARD_ENV} = \"{value}\"\n"),
+    );
+    write_profile_env(
+        &rig,
+        "fake",
+        BTreeMap::from([(GUARD_ENV.to_owned(), value.to_owned())]),
+    );
+    let mut spec = create_spec("do it");
+    spec.kit = Some("tools".to_owned());
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    env_of(&rig.runner.specs()[0])
 }
 
 #[tokio::test]
-async fn an_unguarded_exec_carries_no_path_of_its_own() {
+async fn a_kit_or_profile_cannot_switch_the_guard_flag() {
+    let script = lines(&[final_line("done"), EXIT_OK.to_owned()]);
+    let guarded = env_with_embedder_guard(guarded_rig(&script), "0").await;
+    assert_eq!(guarded[GUARD_ENV], "1");
+    let unguarded = env_with_embedder_guard(rig(&[script]), "1").await;
+    assert!(!unguarded.contains_key(GUARD_ENV));
+}
+
+#[tokio::test]
+async fn a_guarded_exec_env_brings_the_guard_back_after_a_path_reset() {
+    let rig = guarded_rig(&lines(&[final_line("done"), EXIT_OK.to_owned()]));
+    let sid = rig
+        .manager
+        .create_session(create_spec("do it"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    // The image's `/etc/profile` sets `PATH` anew before it sources the
+    // profile script.
+    let output = std::process::Command::new("/bin/sh")
+        .args(["-c", "PATH=/usr/bin:/bin; . \"$0\"; printf %s \"$PATH\""])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../image/ctx-guard.sh"
+        ))
+        .env_clear()
+        .envs(env_of(&rig.runner.specs()[0]))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "/usr/local/lib/ctx/guard:/usr/bin:/bin"
+    );
+}
+
+#[tokio::test]
+async fn an_unguarded_exec_carries_no_path_or_guard_flag() {
     let rig = rig(&[lines(&[final_line("done"), EXIT_OK.to_owned()])]);
     let sid = rig
         .manager
@@ -365,5 +425,7 @@ async fn an_unguarded_exec_carries_no_path_of_its_own() {
         .await
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Completed).await;
-    assert!(!env_of(&rig.runner.specs()[0]).contains_key("PATH"));
+    let env = env_of(&rig.runner.specs()[0]);
+    assert!(!env.contains_key("PATH"));
+    assert!(!env.contains_key(GUARD_ENV));
 }

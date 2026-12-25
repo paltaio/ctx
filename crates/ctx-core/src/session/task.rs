@@ -32,7 +32,7 @@ use crate::store::{
     SESSIONS_DIR, SessionMeta, Store, StoreError, UsageBaseline,
 };
 use ctx_engine::{
-    Compaction, Engine, ExecSpec, InputCap, NativeEnd, NativeOp, NativeQuestion,
+    Compaction, Engine, ExecSpec, GUARD_ENV, InputCap, NativeEnd, NativeOp, NativeQuestion,
     OWN_TRANSCRIPT_KEY, OverloadSignal, PermissionHook, ProfileAuth, RateLimitSignal, SessionFile,
     SteerAdvert, SteerClass, TurnCarry, TurnEnd, TurnOutcome, TurnParser, TurnSpec, now_unix_ms,
     rfc3339_utc,
@@ -1180,7 +1180,16 @@ fn merge_embedder_env(env: &mut Vec<(String, String)>, layers: [&BTreeMap<String
     *env = merged.into_iter().collect();
 }
 
-fn prepend_guard_dir(env: &mut Vec<(String, String)>) {
+/// Puts the guard directory first on a guarded exec's `PATH` and sets
+/// [`GUARD_ENV`], which keeps it first in a login shell. An unguarded
+/// exec carries no [`GUARD_ENV`], even when a kit or a hand-edited
+/// profile names it.
+fn apply_guard(env: &mut Vec<(String, String)>, guarded: bool) {
+    env.retain(|(key, _)| key != GUARD_ENV);
+    if !guarded {
+        return;
+    }
+    env.push((GUARD_ENV.to_owned(), "1".to_owned()));
     match env.iter_mut().find(|(key, _)| key == "PATH") {
         Some((_, path)) => *path = format!("{GUARD_DIR}:{path}"),
         None => env.push(("PATH".to_owned(), format!("{GUARD_DIR}:{SANDBOX_PATH}"))),
@@ -8463,9 +8472,7 @@ impl SessionTask {
                     &self.meta.config.env,
                 ],
             );
-            if guarded {
-                prepend_guard_dir(env);
-            }
+            apply_guard(env, guarded);
         }
         Some((exec, parser, turn_steer, files))
     }

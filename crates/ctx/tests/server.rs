@@ -2580,11 +2580,13 @@ async fn profile_set_env_rejects_reserved_and_unparseable_base_url_keys_by_name(
         "rejection must name the key: {res:?}"
     );
 
-    // A core reserved key, same shape.
-    send_req(&mut client, "c3", &set_env("keys", "HTTP_PROXY", "x")).await;
-    let res = next_res(&mut client).await;
-    assert_eq!(error_code(&res), ErrorCode::Invalid);
-    assert!(res.error.as_ref().unwrap().message.contains("HTTP_PROXY"));
+    // The core's reserved keys, same shape.
+    for key in ["HTTP_PROXY", "CTX_GUARD"] {
+        send_req(&mut client, "c3", &set_env("keys", key, "1")).await;
+        let res = next_res(&mut client).await;
+        assert_eq!(error_code(&res), ErrorCode::Invalid);
+        assert!(res.error.as_ref().unwrap().message.contains(key));
+    }
 
     // An unparseable value in a declared base-URL key, refused by name.
     send_req(

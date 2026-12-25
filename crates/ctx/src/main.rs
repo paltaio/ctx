@@ -13,6 +13,7 @@ use ctx::image::{
     BuildRequest, DEFAULT_CONTEXT, DEFAULT_SHIM, DEFAULT_TAG, EXPECTED_VERSION,
     GUARD_SINCE_VERSION, ImageBuilder,
 };
+use ctx::sandbox::{DeploymentScope, STATE_DIR_LABEL};
 use ctx::server::{Server, WsConfig};
 use ctx::session::{IdleReaper, ReaperConfig};
 use ctx::wire::{
@@ -883,8 +884,8 @@ async fn serve(
 }
 
 /// Warns at daemon start when an engine runs under the command guard but
-/// the configured sandbox image predates the guard `rm`. An unreachable
-/// Docker endpoint or image lookup failure warns nothing.
+/// the configured sandbox image is older than [`GUARD_SINCE_VERSION`]. An
+/// unreachable Docker endpoint or image lookup failure warns nothing.
 async fn warn_on_guardless_image(config: &Config) {
     if !config
         .engines
@@ -905,11 +906,20 @@ async fn warn_on_guardless_image(config: &Config) {
         return;
     };
     if status.lacks_guard() {
+        let state_dir = config.state_dir.clone();
+        let resolved = tokio::task::spawn_blocking(move || DeploymentScope::resolve(&state_dir));
+        let Ok(scope) = resolved.await else {
+            return;
+        };
         tracing::warn!(
             image = %config.sandbox.image,
             label = status.label.as_deref().unwrap_or("none"),
-            "a sandbox on an image older than label {GUARD_SINCE_VERSION} has no guard; \
-             rebuild the image"
+            "a sandbox on an image older than label {GUARD_SINCE_VERSION} has no guard, or \
+             one that login shells miss, and a session keeps its sandbox when ctx restarts; \
+             rebuild the image, stop ctx, remove the containers labeled \
+             {STATE_DIR_LABEL}={}, and start ctx: each session gets a new sandbox at its \
+             next turn",
+            scope.digest
         );
     }
 }

@@ -177,6 +177,7 @@ fn the_reserved_union_joins_adapter_and_core_keys() {
         "HTTPS_PROXY",
         "NO_PROXY",
         "CTX_AGENT",
+        "CTX_GUARD",
     ]
     .map(str::to_owned)
     .into_iter()

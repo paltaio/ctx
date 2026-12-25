@@ -1592,7 +1592,8 @@ async fn kill_routed(core: &Ctx, sid: &str, reason: Option<&str>) -> Result<(), 
 }
 
 /// The build-context directory under the state dir the wire `image.build`
-/// reads, holding the Dockerfile and the shim binary.
+/// reads, holding the files of the repository's `image/` directory and
+/// the shim binary.
 const IMAGE_CONTEXT_DIR: &str = "image";
 
 /// Connects an image builder to the core's configured Docker endpoint.

@@ -1552,11 +1552,22 @@ pub fn proxy_env() -> [(String, String); 3] {
 /// engine execs.
 pub const AGENT_TOKEN_ENV: &str = "CTX_AGENT";
 
-/// The env keys the core itself sets on every exec: the proxy triple
-/// ([`proxy_env`]) and the agent token, reserved from embedder env
-/// maps alongside each adapter's declared keys.
-pub const CORE_RESERVED_ENV_KEYS: &[&str] =
-    &["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", AGENT_TOKEN_ENV];
+/// The environment variable that is `1` in an exec under the command
+/// guard; the image's login shells read it to keep the guard directory
+/// first on `PATH`.
+pub const GUARD_ENV: &str = "CTX_GUARD";
+
+/// The env keys the core itself owns: the proxy triple ([`proxy_env`])
+/// and the agent token, set on every exec, and [`GUARD_ENV`], set on a
+/// guarded one. Session and profile env maps may not name them, nor each
+/// adapter's declared keys; a kit's value is overridden or dropped.
+pub const CORE_RESERVED_ENV_KEYS: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    AGENT_TOKEN_ENV,
+    GUARD_ENV,
+];
 
 /// One engine's contribution to the reserved env-key set: the union of
 /// the adapter's declared keys ([`Engine::reserved_env_keys`]) and

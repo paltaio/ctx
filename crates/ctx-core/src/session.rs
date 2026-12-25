@@ -305,8 +305,8 @@ pub struct ManagerConfig {
     pub state_dir: PathBuf,
     /// The engines running under the experimental command guard
     /// (`dangerous_commands = "guard"`): their turn execs get the guard
-    /// directory first on `PATH`, and only their agents may report a
-    /// guard refusal.
+    /// directory first on `PATH` and `CTX_GUARD=1`, and only their
+    /// agents may report a guard refusal.
     pub guarded_engines: BTreeSet<String>,
     /// The engines running under the ask mode (`dangerous_commands =
     /// "ask"`). An agent on one of them holds the mode from its settings

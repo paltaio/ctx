@@ -392,14 +392,16 @@ async fn a_benign_session_env_persists_in_the_meta() {
 async fn a_reserved_env_key_is_refused_at_create_naming_it() {
     let rig = rig(&[]);
 
-    let mut core = create_spec("do it");
-    core.env = BTreeMap::from([("HTTP_PROXY".to_owned(), "http://proxy".to_owned())]);
-    let err = rig.manager.create_session(core).await.unwrap_err();
-    assert!(
-        matches!(err, SessionError::ReservedEnvKey { .. }),
-        "got {err:?}"
-    );
-    assert_eq!(err.to_string(), "invalid env: HTTP_PROXY is reserved");
+    for key in ["HTTP_PROXY", "CTX_GUARD"] {
+        let mut core = create_spec("do it");
+        core.env = BTreeMap::from([(key.to_owned(), "1".to_owned())]);
+        let err = rig.manager.create_session(core).await.unwrap_err();
+        assert!(
+            matches!(err, SessionError::ReservedEnvKey { .. }),
+            "got {err:?}"
+        );
+        assert_eq!(err.to_string(), format!("invalid env: {key} is reserved"));
+    }
 
     let mut declared = create_spec("do it");
     declared.env = BTreeMap::from([(SCRIPT_ENV.to_owned(), "x".to_owned())]);
