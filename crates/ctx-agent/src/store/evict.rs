@@ -16,8 +16,8 @@ use super::record::Header;
 use super::segment::{self, archives};
 use super::summary::Summary;
 use super::{
-    DELETING, FILES, SPILL, StateDir, StoreError, is_session_id, remove_dir_if_present,
-    remove_if_present,
+    DELETING, FILES, SPILL, StateDir, StoreError, StoreErrorKind, io_error, is_session_id,
+    not_found, remove_dir_if_present, remove_if_present,
 };
 
 const MIB: u64 = 1 << 20;
@@ -60,7 +60,7 @@ pub struct StoreCap {
 /// on tmpfs.
 pub fn store_cap(state: &StateDir, configured: Option<u64>) -> Result<StoreCap, StoreError> {
     let path = state.path();
-    let errno = |e: nix::Error| StoreError::io(path, io::Error::from(e));
+    let errno = |e: nix::Error| io_error(path)(e.into());
     let tmpfs = statfs(path).map_err(errno)?.filesystem_type() == TMPFS_MAGIC;
     let max_store_bytes = if let Some(bytes) = configured {
         bytes
@@ -153,7 +153,7 @@ struct ArchiveQueue<'a> {
 /// The header of every session directory whose active segment has one.
 fn headers(state: &StateDir) -> Result<Vec<(String, Header)>, StoreError> {
     let sessions = state.sessions();
-    let io = |source| StoreError::io(&sessions, source);
+    let io = io_error(&sessions);
     let mut found = Vec::new();
     for entry in fs::read_dir(&sessions).map_err(io)? {
         let entry = entry.map_err(io)?;
@@ -181,10 +181,10 @@ fn remove_unreferenced(dir: &Path) -> Result<u64, StoreError> {
         let entries = match fs::read_dir(&path) {
             Ok(entries) => entries,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(StoreError::io(&path, e)),
+            Err(e) => return Err(io_error(&path)(e)),
         };
         for entry in entries {
-            let entry = entry.map_err(|source| StoreError::io(&path, source))?;
+            let entry = entry.map_err(io_error(&path))?;
             let Some(name) = entry.file_name().to_str().map(|n| format!("{sub}/{n}")) else {
                 continue;
             };
@@ -192,7 +192,7 @@ fn remove_unreferenced(dir: &Path) -> Result<u64, StoreError> {
             let meta = match fs::symlink_metadata(&file) {
                 Ok(meta) => meta,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(StoreError::io(&file, e)),
+                Err(e) => return Err(io_error(&file)(e)),
             };
             if meta.is_file() && !referenced.contains(&name) {
                 remove_if_present(&file)?;
@@ -227,9 +227,11 @@ fn lock_all(state: &StateDir, sids: Vec<String>) -> Result<Result<Locked, String
                 held.push(sid);
                 locks.push(lock);
             }
-            Err(StoreError::NotFound { .. }) => {}
-            Err(StoreError::OwnedElsewhere { session }) => return Ok(Err(session)),
-            Err(err) => return Err(err),
+            Err(e) => match *e {
+                StoreErrorKind::NotFound { .. } => {}
+                StoreErrorKind::OwnedElsewhere { session } => return Ok(Err(session)),
+                other => return Err(other.into()),
+            },
         }
     }
     Ok(Ok(Locked {
@@ -246,7 +248,7 @@ fn remove_dirs(state: &StateDir, sids: &[String]) -> Result<(), StoreError> {
         match fs::rename(&dir, &doomed) {
             Ok(()) => remove_dir_if_present(&doomed)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(StoreError::io(&dir, e)),
+            Err(e) => return Err(io_error(&dir)(e)),
         }
     }
     Ok(())
@@ -305,25 +307,22 @@ impl SupervisorLock {
     /// taken without waiting. Sessions in `unreadable` are left untouched.
     /// `before_remove` runs once all locks are held. Returns the removed
     /// sessions, descendants first. A held lock fails with
-    /// [`StoreError::OwnedElsewhere`] and removes nothing.
+    /// [`StoreErrorKind::OwnedElsewhere`] and removes nothing.
     pub fn delete_session(
         &self,
         sid: &str,
         unreadable: &HashMap<String, u64>,
         before_remove: impl FnOnce(&[String]),
     ) -> Result<Vec<String>, StoreError> {
-        let not_found = || StoreError::NotFound {
-            session: sid.to_owned(),
-        };
         if !segment::exists(&self.state().session(sid)?)? {
-            return Err(not_found());
+            return Err(not_found(sid).into());
         }
         let mut sids = self.descendants(sid, unreadable)?;
         sids.push(sid.to_owned());
         let locked = lock_all(self.state(), sids)?
-            .map_err(|session| StoreError::OwnedElsewhere { session })?;
+            .map_err(|session| StoreErrorKind::OwnedElsewhere { session })?;
         if locked.sids.last().is_none_or(|last| last != sid) {
-            return Err(not_found());
+            return Err(not_found(sid).into());
         }
         before_remove(&locked.sids);
         remove_dirs(self.state(), &locked.sids)?;
@@ -386,12 +385,10 @@ impl SupervisorLock {
         for entry in entries.iter().filter(|e| !activity(e.session()).worker) {
             let dir = self.state().session(entry.session())?;
             let mut queue = VecDeque::new();
-            for (segment, path) in archives(&dir).map_err(|source| StoreError::io(&dir, source))? {
+            for (segment, path) in archives(&dir).map_err(io_error(&dir))? {
                 match fs::symlink_metadata(&path) {
                     Ok(meta) => {
-                        let mtime = meta
-                            .modified()
-                            .map_err(|source| StoreError::io(&path, source))?;
+                        let mtime = meta.modified().map_err(io_error(&path))?;
                         queue.push_back(Archive {
                             segment,
                             path,
@@ -400,7 +397,7 @@ impl SupervisorLock {
                         });
                     }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(StoreError::io(&path, e)),
+                    Err(e) => return Err(io_error(&path)(e)),
                 }
             }
             if !queue.is_empty() {
@@ -420,7 +417,12 @@ impl SupervisorLock {
             };
             let _lock = match SessionLock::try_acquire(self.state(), queue.session) {
                 Ok(lock) => lock,
-                Err(StoreError::OwnedElsewhere { .. } | StoreError::NotFound { .. }) => {
+                Err(e)
+                    if matches!(
+                        *e,
+                        StoreErrorKind::OwnedElsewhere { .. } | StoreErrorKind::NotFound { .. }
+                    ) =>
+                {
                     queue.archives.clear();
                     continue;
                 }

@@ -324,7 +324,10 @@ fn failed_create_removes_the_session_directory() {
     let (_tmp, sup) = serve();
     let mut new = new_session(None);
     new.cwd = PathBuf::from(OsStr::from_bytes(b"/root/\xff"));
-    assert_matches!(sup.create_session(new), Err(StoreError::Encode(_)));
+    assert_matches!(
+        sup.create_session(new).map_err(|e| *e),
+        Err(StoreErrorKind::Encode(_))
+    );
     let left: Vec<_> = fs::read_dir(sup.state().sessions())
         .expect("sessions dir")
         .collect();
@@ -615,12 +618,12 @@ fn killed_record_cancels_earlier_queued_inputs() {
             .expect("no-op")
     );
     assert_matches!(
-        session.queue_input(client("third")),
-        Err(StoreError::Ended { .. })
+        session.queue_input(client("third")).map_err(|e| *e),
+        Err(StoreErrorKind::Ended { .. })
     );
     assert_matches!(
-        session.update(None, Some(false)),
-        Err(StoreError::Ended { .. })
+        session.update(None, Some(false)).map_err(|e| *e),
+        Err(StoreErrorKind::Ended { .. })
     );
     drop(session);
 
@@ -724,22 +727,26 @@ fn failed_append_stops_the_worker_handle() {
     let err = worker
         .append_state(state(SessionState::Running, 1))
         .expect_err("a full device refuses the append");
-    let StoreError::Io { source, .. } = &err else {
+    let StoreErrorKind::Io { source, .. } = &*err else {
         unreachable!("a write failure is an I/O error: {err}");
     };
     assert_eq!(source.raw_os_error(), Some(28), "{source}");
     assert!(worker.is_stopped());
     assert_matches!(
-        worker.append_meta(Meta::default()),
-        Err(StoreError::Stopped)
+        worker.append_meta(Meta::default()).map_err(|e| *e),
+        Err(StoreErrorKind::Stopped)
     );
     assert_matches!(
-        worker.queue_input(queued_text(Origin::Client, "x")),
-        Err(StoreError::Stopped)
+        worker
+            .queue_input(queued_text(Origin::Client, "x"))
+            .map_err(|e| *e),
+        Err(StoreErrorKind::Stopped)
     );
     assert_matches!(
-        worker.rewrite(compaction(1, 2, 2), Vec::new()),
-        Err(StoreError::Stopped)
+        worker
+            .rewrite(compaction(1, 2, 2), Vec::new())
+            .map_err(|e| *e),
+        Err(StoreErrorKind::Stopped)
     );
     assert_eq!(worker.summary().state(), SessionState::Created);
     drop(worker);
@@ -979,8 +986,10 @@ fn rewrite_is_refused_on_a_killed_session() {
         .append_state(state(SessionState::Killed, 0))
         .expect("killed");
     assert_matches!(
-        worker.rewrite(compaction(0, 1, 1), Vec::new()),
-        Err(StoreError::Ended { .. })
+        worker
+            .rewrite(compaction(0, 1, 1), Vec::new())
+            .map_err(|e| *e),
+        Err(StoreErrorKind::Ended { .. })
     );
 }
 
@@ -1298,12 +1307,12 @@ fn eviction_skips_a_session_whose_lock_is_held() {
     assert!(dir(&sup, &held).exists());
     assert!(!dir(&sup, &free).exists());
     assert_matches!(
-        sup.delete_session(&held, &HashMap::new(), |_| {}),
-        Err(StoreError::OwnedElsewhere { session }) if session == held
+        sup.delete_session(&held, &HashMap::new(), |_| {}).map_err(|e| *e),
+        Err(StoreErrorKind::OwnedElsewhere { session }) if session == held
     );
     assert_matches!(
-        sup.open_session(&held, None),
-        Err(StoreError::OwnedElsewhere { .. })
+        sup.open_session(&held, None).map_err(|e| *e),
+        Err(StoreErrorKind::OwnedElsewhere { .. })
     );
     assert!(sup.state().is_locked(&held).expect("probe"));
     drop(worker);
@@ -1340,8 +1349,9 @@ fn delete_removes_descendants_created_after_the_index() {
         .collect();
     assert_eq!(left, [other]);
     assert_matches!(
-        sup.delete_session(&removed[2], &HashMap::new(), |_| {}),
-        Err(StoreError::NotFound { .. })
+        sup.delete_session(&removed[2], &HashMap::new(), |_| {})
+            .map_err(|e| *e),
+        Err(StoreErrorKind::NotFound { .. })
     );
 }
 
@@ -1575,12 +1585,12 @@ fn second_session_lock_attempt_fails() {
     let sid = create(&sup, None);
     let (_worker, _) = WorkerSession::open(sup.state(), &sid).expect("first holder");
     assert_matches!(
-        WorkerSession::open(sup.state(), &sid),
-        Err(StoreError::OwnedElsewhere { session }) if session == sid
+        WorkerSession::open(sup.state(), &sid).map_err(|e| *e),
+        Err(StoreErrorKind::OwnedElsewhere { session }) if session == sid
     );
     assert_matches!(
-        WorkerSession::open(sup.state(), "../escape"),
-        Err(StoreError::NotFound { .. })
+        WorkerSession::open(sup.state(), "../escape").map_err(|e| *e),
+        Err(StoreErrorKind::NotFound { .. })
     );
 }
 
@@ -1591,8 +1601,8 @@ fn stdio_cannot_share_the_state_directory_with_serve() {
     let err = SupervisorLock::acquire(state.clone(), SupervisorMode::Stdio)
         .expect_err("serve holds the lock");
     assert_matches!(
-        &err,
-        StoreError::StateDirLocked {
+        &*err,
+        StoreErrorKind::StateDirLocked {
             wanted: SupervisorMode::Stdio,
             ..
         }
@@ -1607,8 +1617,8 @@ fn stdio_cannot_share_the_state_directory_with_serve() {
     let one = SupervisorLock::acquire(state.clone(), SupervisorMode::Stdio).expect("shared");
     let two = SupervisorLock::acquire(state.clone(), SupervisorMode::Stdio).expect("shared");
     assert_matches!(
-        SupervisorLock::acquire(state.clone(), SupervisorMode::Serve),
-        Err(StoreError::StateDirLocked {
+        SupervisorLock::acquire(state.clone(), SupervisorMode::Serve).map_err(|e| *e),
+        Err(StoreErrorKind::StateDirLocked {
             wanted: SupervisorMode::Serve,
             ..
         })
@@ -1638,8 +1648,8 @@ fn attachment_names_cannot_leave_the_files_directory() {
             effort: None,
         };
         assert_matches!(
-            session.queue_input(input),
-            Err(StoreError::BadFileName { .. })
+            session.queue_input(input).map_err(|e| *e),
+            Err(StoreErrorKind::BadFileName { .. })
         );
     }
     assert!(!dir(&sup, &sid).join(FILES).exists());
@@ -1650,35 +1660,36 @@ fn store_errors_map_to_wire_codes() {
     let session = || "s0123456789ab".to_owned();
     for (error, code, reason) in [
         (
-            StoreError::OwnedElsewhere { session: session() },
+            StoreErrorKind::OwnedElsewhere { session: session() },
             ErrorCode::Conflict,
             Some(ErrorReason::OwnedElsewhere),
         ),
         (
-            StoreError::NotFound { session: session() },
+            StoreErrorKind::NotFound { session: session() },
             ErrorCode::NotFound,
             None,
         ),
         (
-            StoreError::Incomplete { session: session() },
+            StoreErrorKind::Incomplete { session: session() },
             ErrorCode::NotFound,
             None,
         ),
         (
-            StoreError::Ended { session: session() },
+            StoreErrorKind::Ended { session: session() },
             ErrorCode::Conflict,
             Some(ErrorReason::Ended),
         ),
         (
-            StoreError::BadFileName { name: "a/b".into() },
+            StoreErrorKind::BadFileName { name: "a/b".into() },
             ErrorCode::Invalid,
             None,
         ),
-        (StoreError::Stopped, ErrorCode::Internal, None),
+        (StoreErrorKind::Stopped, ErrorCode::Internal, None),
     ] {
+        let message = error.to_string();
         assert_eq!(
-            WireError::from(&error),
-            WireError::new(code, reason, error.to_string())
+            WireError::from(&StoreError::from(error)),
+            WireError::new(code, reason, message)
         );
     }
 }
@@ -3054,7 +3065,7 @@ fn a_rewrite_copies_tail_lines_byte_for_byte_and_refuses_a_wrong_line() {
     let line = worker.last_line();
     let before = fs::read(&path).expect("transcript");
     let wrong = worker.rewrite(compaction(1, 2, 2), vec![TailRecord::Item { id: 2, line }]);
-    assert_matches!(wrong, Err(StoreError::Io { .. }));
+    assert_matches!(wrong.map_err(|e| *e), Err(StoreErrorKind::Io { .. }));
     assert_eq!(fs::read(&path).expect("transcript"), before);
     assert!(!dir(&sup, &sid).join("transcript.1.jsonl").exists());
     drop(worker);

@@ -27,8 +27,8 @@ use crate::protocol::{
     Event, Log, LogLevel, Reason, Request, SessionDeleted, SessionState, SessionStateChanged,
 };
 use crate::store::{
-    Activity, IndexEntry, StateDir, StoreError, SupervisorLock, SupervisorMode, Unreadable,
-    store_cap,
+    Activity, IndexEntry, StateDir, StoreError, StoreErrorKind, SupervisorLock, SupervisorMode,
+    Unreadable, store_cap,
 };
 use crate::transport::{Settings, serve_stdio};
 
@@ -171,7 +171,7 @@ impl Hub {
         };
         let fatal = |e: StoreError| {
             log::error(&e);
-            if matches!(e, StoreError::StateDirLocked { .. }) {
+            if matches!(*e, StoreErrorKind::StateDirLocked { .. }) {
                 ExitCode::from(2)
             } else {
                 ExitCode::FAILURE

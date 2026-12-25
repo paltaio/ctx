@@ -16,7 +16,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use super::super::record::{Kind, Probe, StateRecord};
-use super::super::{LineAt, SkippedLine, StateDir, StoreError};
+use super::super::{LineAt, SkippedLine, StateDir, StoreError, io_error};
 use super::pages::Readable;
 use super::{AssistantText, TurnEnd, read_stable, turn_end};
 
@@ -99,8 +99,7 @@ fn read_back<C: Collect>(
     let dir = state.session(sid)?;
     read_stable(&dir, sid, |path, file| {
         let mut collect = make();
-        let skipped = read_once(sid, path, file, &mut collect)
-            .map_err(|source| StoreError::io(path, source))?;
+        let skipped = read_once(sid, path, file, &mut collect).map_err(io_error(path))?;
         Ok((collect, skipped))
     })
 }

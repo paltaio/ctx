@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::config::{ConfigFile, Live, Start};
 use crate::log::Level;
 use crate::protocol::{ErrorCode, ErrorReason, Frame, ReqFrame, WireError};
-use crate::store::StoreError;
+use crate::store::StoreErrorKind;
 use crate::token::Token;
 use crate::transport::Outbound;
 
@@ -199,7 +199,6 @@ fn ended(sid: &str) -> WireError {
 
 /// Another process holds the session's lock.
 fn owned_elsewhere(sid: &str) -> WireError {
-    WireError::from(&StoreError::OwnedElsewhere {
-        session: sid.to_owned(),
-    })
+    let session = sid.to_owned();
+    WireError::from(&StoreErrorKind::OwnedElsewhere { session }.into())
 }

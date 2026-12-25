@@ -8,7 +8,7 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-use super::{LOCK, StateDir, StoreError};
+use super::{LOCK, StateDir, StoreError, StoreErrorKind, io_error, not_found};
 
 /// Opens a lock file, creating it with mode 0600 when absent.
 fn open_lock(path: &Path) -> io::Result<File> {
@@ -45,7 +45,7 @@ impl SupervisorLock {
     pub fn acquire(state: StateDir, mode: SupervisorMode) -> Result<Self, StoreError> {
         state.create_dirs()?;
         let path = state.supervisor_lock();
-        let file = open_lock(&path).map_err(|source| StoreError::io(&path, source))?;
+        let file = open_lock(&path).map_err(io_error(&path))?;
         let locked = match mode {
             SupervisorMode::Serve => file.try_lock(),
             SupervisorMode::Stdio => file.try_lock_shared(),
@@ -56,8 +56,10 @@ impl SupervisorLock {
                 mode,
                 state,
             }),
-            Err(TryLockError::WouldBlock) => Err(StoreError::StateDirLocked { path, wanted: mode }),
-            Err(TryLockError::Error(source)) => Err(StoreError::io(&path, source)),
+            Err(TryLockError::WouldBlock) => {
+                Err(StoreErrorKind::StateDirLocked { path, wanted: mode }.into())
+            }
+            Err(TryLockError::Error(source)) => Err(io_error(&path)(source)),
         }
     }
 
@@ -78,8 +80,8 @@ pub(super) struct SessionLock {
 
 impl SessionLock {
     /// Takes the session's lock without waiting. A missing session
-    /// directory is [`StoreError::NotFound`]; a held lock is
-    /// [`StoreError::OwnedElsewhere`].
+    /// directory is [`StoreErrorKind::NotFound`]; a held lock is
+    /// [`StoreErrorKind::OwnedElsewhere`].
     pub(super) fn try_acquire(state: &StateDir, sid: &str) -> Result<Self, StoreError> {
         Self::take(state, sid, 0)
     }
@@ -95,11 +97,9 @@ impl SessionLock {
         let file = match open_lock(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Err(StoreError::NotFound {
-                    session: sid.to_owned(),
-                });
+                return Err(not_found(sid).into());
             }
-            Err(e) => return Err(StoreError::io(&path, e)),
+            Err(e) => return Err(io_error(&path)(e)),
         };
         loop {
             match file.try_lock() {
@@ -109,11 +109,10 @@ impl SessionLock {
                     thread::sleep(Duration::from_millis(10));
                 }
                 Err(TryLockError::WouldBlock) => {
-                    return Err(StoreError::OwnedElsewhere {
-                        session: sid.to_owned(),
-                    });
+                    let session = sid.to_owned();
+                    return Err(StoreErrorKind::OwnedElsewhere { session }.into());
                 }
-                Err(TryLockError::Error(source)) => return Err(StoreError::io(&path, source)),
+                Err(TryLockError::Error(source)) => return Err(io_error(&path)(source)),
             }
         }
     }

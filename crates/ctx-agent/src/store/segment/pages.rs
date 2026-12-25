@@ -24,7 +24,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use super::super::record::{Item, Kind, Prefix, Probe, Record, item_id};
-use super::super::{LineAt, SkippedLine, StoreError};
+use super::super::{LineAt, SkippedLine, StoreError, not_found};
 use super::{HistoryInfo, Unordered, active_header, archives, open_active, open_existing};
 
 /// The unit of every read.
@@ -59,8 +59,8 @@ impl From<StoreError> for Halt {
     }
 }
 
-fn io_error(path: &Path) -> impl FnOnce(io::Error) -> Halt + '_ {
-    move |source| Halt::Store(StoreError::io(path, source))
+fn io_error(path: &Path) -> impl Fn(io::Error) -> Halt + '_ {
+    move |source| Halt::Store(super::super::io_error(path)(source))
 }
 
 fn unordered(path: &Path) -> impl Fn(u64) -> Halt + Copy + '_ {
@@ -817,10 +817,7 @@ fn open_all(dir: &Path, sid: &str) -> Result<Vec<Segment>, Halt> {
 
 fn open_once(dir: &Path, sid: &str) -> Result<Vec<Segment>, Halt> {
     let Some((path, file)) = open_active(dir)? else {
-        return Err(StoreError::NotFound {
-            session: sid.to_owned(),
-        }
-        .into());
+        return Err(Halt::Store(not_found(sid).into()));
     };
     let active = Segment::open(path, file, None)?;
     let listed = match archives(dir) {

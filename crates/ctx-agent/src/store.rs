@@ -97,16 +97,14 @@ impl StateDir {
         if is_session_id(sid) {
             Ok(self.sessions().join(sid))
         } else {
-            Err(StoreError::NotFound {
-                session: sid.to_owned(),
-            })
+            Err(not_found(sid).into())
         }
     }
 
     /// The bytes of every regular file under the session's directory.
     pub fn session_size(&self, sid: &str) -> Result<u64, StoreError> {
         let dir = self.session(sid)?;
-        evict::tree_size(&dir).map_err(|source| StoreError::io(&dir, source))
+        evict::tree_size(&dir).map_err(io_error(&dir))
     }
 
     /// A session's inline providers; `None` when it has none.
@@ -118,7 +116,7 @@ impl StateDir {
     pub fn is_locked(&self, sid: &str) -> Result<bool, StoreError> {
         match lock::SessionLock::try_acquire(self, sid) {
             Ok(_) => Ok(false),
-            Err(StoreError::OwnedElsewhere { .. }) => Ok(true),
+            Err(e) if matches!(*e, StoreErrorKind::OwnedElsewhere { .. }) => Ok(true),
             Err(err) => Err(err),
         }
     }
@@ -129,7 +127,7 @@ impl StateDir {
             .recursive(true)
             .mode(0o700)
             .create(&sessions)
-            .map_err(|source| StoreError::io(&sessions, source))
+            .map_err(io_error(&sessions))
     }
 }
 
@@ -148,7 +146,7 @@ fn new_session_id() -> Result<String, StoreError> {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     let mut random = [0u8; 4];
-    getrandom::fill(&mut random).map_err(StoreError::Random)?;
+    getrandom::fill(&mut random).map_err(StoreErrorKind::Random)?;
     Ok(format!(
         "s{:012x}{:08x}",
         millis & 0xffff_ffff_ffff,
@@ -195,13 +193,13 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
 fn sync_dir(dir: &Path) -> Result<(), StoreError> {
     File::open(dir)
         .and_then(|d| d.sync_all())
-        .map_err(|source| StoreError::io(dir, source))
+        .map_err(io_error(dir))
 }
 
 /// Removes a file, treating an absent one as removed.
 fn remove_if_present(path: &Path) -> Result<(), StoreError> {
     match fs::remove_file(path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(StoreError::io(path, e)),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io_error(path)(e)),
         _ => Ok(()),
     }
 }
@@ -209,7 +207,7 @@ fn remove_if_present(path: &Path) -> Result<(), StoreError> {
 /// Removes a directory tree, treating an absent one as removed.
 fn remove_dir_if_present(path: &Path) -> Result<(), StoreError> {
     match fs::remove_dir_all(path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(StoreError::io(path, e)),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io_error(path)(e)),
         _ => Ok(()),
     }
 }
@@ -263,8 +261,11 @@ impl fmt::Display for SkippedLine {
     }
 }
 
+/// Why a store operation failed, boxed so results stay small.
+pub type StoreError = Box<StoreErrorKind>;
+
 #[derive(Debug)]
-pub enum StoreError {
+pub enum StoreErrorKind {
     /// No session directory with that id, or the id is malformed.
     NotFound {
         session: String,
@@ -302,16 +303,25 @@ pub enum StoreError {
     Random(getrandom::Error),
 }
 
-impl StoreError {
-    fn io(path: &Path, source: io::Error) -> Self {
-        Self::Io {
-            path: path.to_owned(),
-            source,
-        }
+/// Makes the error of a failed operation on `path`.
+fn io_error(path: &Path) -> impl Fn(io::Error) -> StoreError + Copy + '_ {
+    move |source| {
+        let path = path.to_owned();
+        StoreErrorKind::Io { path, source }.into()
     }
 }
 
-impl fmt::Display for StoreError {
+fn not_found(sid: &str) -> StoreErrorKind {
+    let session = sid.to_owned();
+    StoreErrorKind::NotFound { session }
+}
+
+fn incomplete(sid: &str) -> StoreErrorKind {
+    let session = sid.to_owned();
+    StoreErrorKind::Incomplete { session }
+}
+
+impl fmt::Display for StoreErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotFound { session } => write!(f, "no session {session}"),
@@ -347,19 +357,19 @@ impl fmt::Display for StoreError {
     }
 }
 
-impl std::error::Error for StoreError {}
+impl std::error::Error for StoreErrorKind {}
 
 impl From<&StoreError> for WireError {
     fn from(e: &StoreError) -> Self {
-        let (code, reason) = match e {
-            StoreError::OwnedElsewhere { .. } => {
+        let (code, reason) = match **e {
+            StoreErrorKind::OwnedElsewhere { .. } => {
                 (ErrorCode::Conflict, Some(ErrorReason::OwnedElsewhere))
             }
-            StoreError::NotFound { .. } | StoreError::Incomplete { .. } => {
+            StoreErrorKind::NotFound { .. } | StoreErrorKind::Incomplete { .. } => {
                 (ErrorCode::NotFound, None)
             }
-            StoreError::Ended { .. } => (ErrorCode::Conflict, Some(ErrorReason::Ended)),
-            StoreError::BadFileName { .. } => (ErrorCode::Invalid, None),
+            StoreErrorKind::Ended { .. } => (ErrorCode::Conflict, Some(ErrorReason::Ended)),
+            StoreErrorKind::BadFileName { .. } => (ErrorCode::Invalid, None),
             _ => (ErrorCode::Internal, None),
         };
         Self::new(code, reason, e.to_string())

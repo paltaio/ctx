@@ -12,7 +12,10 @@ use super::evict::tree_size;
 use super::lock::{SessionLock, SupervisorLock, SupervisorMode};
 use super::segment::{self, Active, Fold};
 use super::summary::Summary;
-use super::{DELETING, SkippedLine, StoreError, is_session_id, remove_dir_if_present};
+use super::{
+    DELETING, SkippedLine, StoreError, StoreErrorKind, io_error, is_session_id,
+    remove_dir_if_present,
+};
 
 /// A session as the index keeps it.
 #[derive(Debug, Clone, PartialEq)]
@@ -89,7 +92,7 @@ impl SupervisorLock {
     /// untouched under both.
     pub fn scan(&self) -> Result<Scan, StoreError> {
         let sessions = self.state().sessions();
-        let io = |source| StoreError::io(&sessions, source);
+        let io = io_error(&sessions);
         let mut scan = Scan::default();
         for entry in fs::read_dir(&sessions).map_err(io)? {
             let entry = entry.map_err(io)?;
@@ -124,7 +127,7 @@ impl SupervisorLock {
                 }
                 Active::Incomplete => continue,
             };
-            let size = tree_size(&dir).map_err(|source| StoreError::io(&dir, source))?;
+            let size = tree_size(&dir).map_err(io_error(&dir))?;
             scan.entries.push(IndexEntry { summary, size });
         }
         Ok(scan)
@@ -152,12 +155,14 @@ impl SupervisorLock {
     ) -> Result<Option<Summary>, StoreError> {
         let _lock = match SessionLock::try_acquire(self.state(), sid) {
             Ok(lock) => lock,
-            Err(StoreError::OwnedElsewhere { .. }) => {
-                scan.locked.push(sid.to_owned());
+            Err(e) => {
+                match *e {
+                    StoreErrorKind::OwnedElsewhere { session } => scan.locked.push(session),
+                    StoreErrorKind::NotFound { .. } => {}
+                    other => return Err(other.into()),
+                }
                 return Ok(None);
             }
-            Err(StoreError::NotFound { .. }) => return Ok(None),
-            Err(err) => return Err(err),
         };
         segment::repair(dir)?;
         match segment::scan_active(dir, sid, None)? {
@@ -181,7 +186,7 @@ fn leave_unreadable(
     dir: &Path,
     file: PathBuf,
 ) -> Result<(), StoreError> {
-    let size = tree_size(dir).map_err(|source| StoreError::io(dir, source))?;
+    let size = tree_size(dir).map_err(io_error(dir))?;
     scan.unreadable.push(Unreadable {
         session: sid.to_owned(),
         file,

@@ -26,7 +26,7 @@ use super::record::{
 use super::summary::Summary;
 use super::{
     CREDENTIALS_TMP, Line, LineAt, SkippedLine, StateDir, StoreError, TRANSCRIPT, TRANSCRIPT_TMP,
-    remove_if_present, sync_dir,
+    io_error, not_found, remove_if_present, sync_dir,
 };
 use crate::protocol::{Reason, SessionState, TurnStatus};
 
@@ -75,7 +75,7 @@ pub(super) fn exists(path: &Path) -> Result<bool, StoreError> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(StoreError::io(path, e)),
+        Err(e) => Err(io_error(path)(e)),
     }
 }
 
@@ -89,12 +89,12 @@ pub(super) fn repair(dir: &Path) -> Result<(), StoreError> {
         if exists(&active)? {
             remove_if_present(&tmp)?;
         } else {
-            fs::rename(&tmp, &active).map_err(|source| StoreError::io(&active, source))?;
+            fs::rename(&tmp, &active).map_err(io_error(&active))?;
             sync_dir(dir)?;
         }
     }
     remove_if_present(&dir.join(CREDENTIALS_TMP))?;
-    truncate_tail(&active).map_err(|source| StoreError::io(&active, source))
+    truncate_tail(&active).map_err(io_error(&active))
 }
 
 fn truncate_tail(path: &Path) -> io::Result<()> {
@@ -145,7 +145,7 @@ fn open_existing(path: &Path) -> Result<Option<File>, StoreError> {
     match File::open(path) {
         Ok(file) => Ok(Some(file)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(StoreError::io(path, e)),
+        Err(e) => Err(io_error(path)(e)),
     }
 }
 
@@ -357,7 +357,7 @@ pub(super) fn scan_active(
     let Some((path, file)) = open_active(dir)? else {
         return Ok(Active::Incomplete);
     };
-    let io = |source| StoreError::io(&path, source);
+    let io = io_error(&path);
     let mut folded = match row {
         Some(row) => fold_on(&file, sid, &path, row).map_err(io)?,
         None => None,
@@ -391,7 +391,7 @@ pub(super) fn load_active(dir: &Path, sid: &str) -> Result<Option<LoadedSegment>
     let Some(file) = open_existing(&path)? else {
         return Ok(None);
     };
-    let io = |source| StoreError::io(&path, source);
+    let io = io_error(&path);
     let mut cleared = HashSet::new();
     for_each_line(&file, |_, _, line| {
         if is_clear(line)
@@ -483,7 +483,7 @@ pub(super) fn archives(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
 /// active segment and a rewrite's temp file.
 pub(super) fn referenced_files(dir: &Path) -> Result<HashSet<String>, StoreError> {
     let mut paths: Vec<PathBuf> = archives(dir)
-        .map_err(|source| StoreError::io(dir, source))?
+        .map_err(io_error(dir))?
         .into_iter()
         .map(|(_, path)| path)
         .collect();
@@ -502,7 +502,7 @@ pub(super) fn referenced_files(dir: &Path) -> Result<HashSet<String>, StoreError
             }
             _ => {}
         })
-        .map_err(|source| StoreError::io(&path, source))?;
+        .map_err(io_error(&path))?;
     }
     Ok(found)
 }
@@ -544,7 +544,7 @@ fn open_active(dir: &Path) -> Result<Option<(PathBuf, File)>, StoreError> {
 /// The header of the session's active segment.
 pub(super) fn active_header(dir: &Path) -> Result<Option<Header>, StoreError> {
     match open_active(dir)? {
-        Some((path, file)) => read_header(&file).map_err(|source| StoreError::io(&path, source)),
+        Some((path, file)) => read_header(&file).map_err(io_error(&path)),
         None => Ok(None),
     }
 }
@@ -614,12 +614,10 @@ fn read_stable<T>(
 ) -> Result<T, StoreError> {
     let once = || {
         let Some((path, file)) = open_active(dir)? else {
-            return Err(StoreError::NotFound {
-                session: sid.to_owned(),
-            });
+            return Err(not_found(sid).into());
         };
         let segment = read_header(&file)
-            .map_err(|source| StoreError::io(&path, source))?
+            .map_err(io_error(&path))?
             .map(|h| h.segment);
         Ok((segment, read(&path, file)?))
     };
@@ -693,16 +691,14 @@ struct SegmentIndex {
 impl SegmentIndex {
     fn build(dir: &Path, sid: &str) -> Result<Self, StoreError> {
         let Some(active) = open_active(dir)? else {
-            return Err(StoreError::NotFound {
-                session: sid.to_owned(),
-            });
+            return Err(not_found(sid).into());
         };
         let active_number = read_header(&active.1)
-            .map_err(|source| StoreError::io(&active.0, source))?
+            .map_err(io_error(&active.0))?
             .map(|h| h.segment);
         let mut from_first = active_number == Some(1);
         let mut files = Vec::new();
-        for (number, path) in archives(dir).map_err(|source| StoreError::io(dir, source))? {
+        for (number, path) in archives(dir).map_err(io_error(dir))? {
             if let Some(file) = open_existing(&path)? {
                 from_first |= number == 1;
                 files.push((path, file));
@@ -726,7 +722,7 @@ impl SegmentIndex {
                 Some(_) => {}
                 None => skips.push(skipped(sid, path, line)),
             })
-            .map_err(|source| StoreError::io(path, source))?;
+            .map_err(io_error(path))?;
         }
         entries.sort_by_key(|e| e.id);
         entries.dedup_by_key(|e| e.id);
@@ -761,7 +757,7 @@ impl SegmentIndex {
             let (path, file) = &self.files[entry.segment];
             let mut line = vec![0; entry.len];
             file.read_exact_at(&mut line, entry.offset)
-                .map_err(|source| StoreError::io(path, source))?;
+                .map_err(io_error(path))?;
             let Some(item) = Record::parse_kind(entry.kind, &line).and_then(Record::into_item)
             else {
                 info.skipped.push(skipped(sid, path, entry.line));

@@ -10,7 +10,7 @@ use super::{ConnId, conflict, ended, gone, not_found};
 use crate::internal::{EndForward, ShutdownReason};
 use crate::log;
 use crate::protocol::{ErrorReason, Request, ResFrame, SessionTarget, WireError};
-use crate::store::StoreError;
+use crate::store::{StoreError, StoreErrorKind};
 
 /// One `session.end` in progress.
 #[derive(Debug)]
@@ -132,7 +132,7 @@ impl Hub {
                 }
                 true
             }
-            Err(StoreError::OwnedElsewhere { .. }) if !target => {
+            Err(e) if !target && matches!(*e, StoreErrorKind::OwnedElsewhere { .. }) => {
                 log::warn(format_args!(
                     "session {sid}: not ended, its lock is held by another process"
                 ));
@@ -142,7 +142,7 @@ impl Hub {
                 true
             }
             Err(e) => {
-                let held_elsewhere = matches!(e, StoreError::OwnedElsewhere { .. });
+                let held_elsewhere = matches!(*e, StoreErrorKind::OwnedElsewhere { .. });
                 if let Some(end) = self.ends.get_mut(&op) {
                     end.error.get_or_insert_with(|| WireError::from(&e));
                 }

@@ -11,7 +11,9 @@ use std::path::Path;
 use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
 
-use super::{CREDENTIALS, CREDENTIALS_TMP, StoreError, remove_if_present, sync_dir};
+use super::{
+    CREDENTIALS, CREDENTIALS_TMP, StoreError, StoreErrorKind, io_error, remove_if_present, sync_dir,
+};
 use crate::protocol::InlineProvider;
 
 /// A per-session credentials entry id: a decimal string from 1, in the
@@ -75,11 +77,11 @@ pub(super) fn read(dir: &Path) -> Result<Option<Credentials>, StoreError> {
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(StoreError::io(&path, e)),
+        Err(e) => return Err(io_error(&path)(e)),
     };
     serde_json::from_slice(&bytes)
         .map(Some)
-        .map_err(|e| StoreError::io(&path, io::Error::new(io::ErrorKind::InvalidData, e)))
+        .map_err(|e| io_error(&path)(io::Error::new(io::ErrorKind::InvalidData, e)))
 }
 
 /// Replaces the file: a new temp file with mode 0600, written and synced,
@@ -87,7 +89,7 @@ pub(super) fn read(dir: &Path) -> Result<Option<Credentials>, StoreError> {
 pub(super) fn write(dir: &Path, entries: &Credentials) -> Result<(), StoreError> {
     let tmp = dir.join(CREDENTIALS_TMP);
     let path = dir.join(CREDENTIALS);
-    let mut text = serde_json::to_vec(entries).map_err(StoreError::Encode)?;
+    let mut text = serde_json::to_vec(entries).map_err(StoreErrorKind::Encode)?;
     text.push(b'\n');
     let written = OpenOptions::new()
         .write(true)
@@ -98,8 +100,8 @@ pub(super) fn write(dir: &Path, entries: &Credentials) -> Result<(), StoreError>
             file.write_all(&text)?;
             file.sync_all()
         })
-        .map_err(|source| StoreError::io(&tmp, source))
-        .and_then(|()| fs::rename(&tmp, &path).map_err(|source| StoreError::io(&path, source)));
+        .map_err(io_error(&tmp))
+        .and_then(|()| fs::rename(&tmp, &path).map_err(io_error(&path)));
     if let Err(err) = written {
         let _ = remove_if_present(&tmp);
         return Err(err);

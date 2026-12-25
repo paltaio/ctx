@@ -15,7 +15,7 @@ use super::workers::{ForwardKind, Worker};
 use crate::internal::{Forwarded, Payload, ShutdownReason, Wake};
 use crate::log;
 use crate::protocol::{self, ChildFinished, Event, Reason, SessionState, TurnFinished, TurnStatus};
-use crate::store::{StoreError, TurnEnd, read_turn_body, read_turn_ends};
+use crate::store::{StoreErrorKind, TurnEnd, read_turn_body, read_turn_ends};
 
 /// The child's answer in a wake-up keeps this many characters.
 const BODY_CHARS: usize = 8000;
@@ -335,7 +335,7 @@ impl Hub {
                 while let Some(wake) = left.next() {
                     match session.queue_wake(&wake.child, wake.child_turn, wake.text.clone()) {
                         Ok(written) => wrote |= written,
-                        Err(StoreError::Ended { .. }) => break,
+                        Err(e) if matches!(*e, StoreErrorKind::Ended { .. }) => break,
                         Err(e) => {
                             log::error(format_args!(
                                 "session {parent}: cannot append a wake-up: {e}"

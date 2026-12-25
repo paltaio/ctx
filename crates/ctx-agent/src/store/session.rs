@@ -21,8 +21,8 @@ use super::record::{
 use super::segment::{self, archive_name};
 use super::summary::{self, Summary};
 use super::{
-    FILES, INTERRUPTED_CALL, Line, SkippedLine, StateDir, StoreError, TRANSCRIPT, TRANSCRIPT_TMP,
-    new_session_id, now, sync_dir,
+    FILES, INTERRUPTED_CALL, Line, SkippedLine, StateDir, StoreError, StoreErrorKind, TRANSCRIPT,
+    TRANSCRIPT_TMP, incomplete, io_error, new_session_id, now, sync_dir,
 };
 use crate::protocol::{
     CallbackTool, CompactionTrigger, Effort, InlineProvider, ItemRange, Origin, Reason,
@@ -106,7 +106,7 @@ fn append_fd(path: &Path) -> Result<File, StoreError> {
     OpenOptions::new()
         .append(true)
         .open(path)
-        .map_err(|source| StoreError::io(path, source))
+        .map_err(io_error(path))
 }
 
 /// Writes the whole buffer with one `write(2)`; a short write is a failure.
@@ -176,7 +176,7 @@ fn write_attachment(
         *created = Some(match DirBuilder::new().mode(0o700).create(files) {
             Ok(()) => true,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
-            Err(e) => return Err(StoreError::io(files, e)),
+            Err(e) => return Err(io_error(files)(e)),
         });
     }
     let name = file_name(prefix, attachment);
@@ -191,7 +191,7 @@ fn write_attachment(
             file.write_all(&attachment.data)?;
             file.sync_data()
         })
-        .map_err(|source| StoreError::io(&path, source))?;
+        .map_err(io_error(&path))?;
     Ok(format!("{FILES}/{name}"))
 }
 
@@ -215,7 +215,7 @@ impl Writer {
         op: impl FnOnce(&mut Self) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         if self.stopped {
-            return Err(StoreError::Stopped);
+            return Err(StoreErrorKind::Stopped.into());
         }
         let result = op(self);
         if result.is_err() {
@@ -229,7 +229,7 @@ impl Writer {
     /// before it.
     fn write(&mut self, record: &Record) -> Result<(), StoreError> {
         self.guarded(|w| {
-            let mut line = serde_json::to_vec(record).map_err(StoreError::Encode)?;
+            let mut line = serde_json::to_vec(record).map_err(StoreErrorKind::Encode)?;
             line.push(b'\n');
             let end = write_once(&mut w.file, &line)
                 .and_then(|()| {
@@ -238,7 +238,7 @@ impl Writer {
                     }
                     w.file.stream_position()
                 })
-                .map_err(|source| StoreError::io(&w.dir.join(TRANSCRIPT), source))?;
+                .map_err(io_error(&w.dir.join(TRANSCRIPT)))?;
             let at = end - line.len() as u64;
             w.summary.apply(record);
             let fold = w.summary.fold_at();
@@ -261,9 +261,8 @@ impl Writer {
 
     fn refuse_ended(&self) -> Result<(), StoreError> {
         if self.summary.state() == SessionState::Killed {
-            return Err(StoreError::Ended {
-                session: self.sid.clone(),
-            });
+            let session = self.sid.clone();
+            return Err(StoreErrorKind::Ended { session }.into());
         }
         Ok(())
     }
@@ -320,9 +319,8 @@ impl Writer {
             .filter_map(attachment)
             .find(|a| !file_name_ok(prefix, a))
         {
-            return Err(StoreError::BadFileName {
-                name: bad.name.clone(),
-            });
+            let name = bad.name.clone();
+            return Err(StoreErrorKind::BadFileName { name }.into());
         }
         self.guarded(|w| {
             let files = w.dir.join(FILES);
@@ -457,10 +455,7 @@ impl WorkerSession {
         let lock = SessionLock::acquire(state, sid)?;
         let dir = state.session(sid)?;
         segment::repair(&dir)?;
-        let incomplete = || StoreError::Incomplete {
-            session: sid.to_owned(),
-        };
-        let loaded = segment::load_active(&dir, sid)?.ok_or_else(incomplete)?;
+        let loaded = segment::load_active(&dir, sid)?.ok_or_else(|| incomplete(sid))?;
         let context = loaded
             .records
             .iter()
@@ -468,7 +463,7 @@ impl WorkerSession {
                 Record::User(user) if user.id == 1 => Some(user.clone()),
                 _ => None,
             })
-            .ok_or_else(incomplete)?;
+            .ok_or_else(|| incomplete(sid))?;
         let queued = loaded
             .records
             .iter()
@@ -697,7 +692,7 @@ impl WorkerSession {
         let (context_item, queued) = (&self.context, &self.queued);
         let (context, compaction, tail) = self.w.guarded(|w| {
             let active = w.dir.join(TRANSCRIPT);
-            let source = File::open(&active).map_err(|source| StoreError::io(&active, source))?;
+            let source = File::open(&active).map_err(io_error(&active))?;
             let mut text = Vec::new();
             push_line(&mut text, &Record::Header(header))?;
             let context = push_line(&mut text, &Record::User(context_item.clone()))?;
@@ -720,11 +715,8 @@ impl WorkerSession {
                 push_line(&mut text, &Record::Queued(input.clone()))?;
             }
             rotate(w, &text, &archive)?;
-            w.summary = segment::fold_text(&text, &w.sid, &active).ok_or_else(|| {
-                StoreError::Incomplete {
-                    session: w.sid.clone(),
-                }
-            })?;
+            w.summary =
+                segment::fold_text(&text, &w.sid, &active).ok_or_else(|| incomplete(&w.sid))?;
             Ok((context, compaction, lines))
         })?;
         Ok(Rewritten {
@@ -749,7 +741,7 @@ const TEST_ROTATE_PAUSE_VAR: &str = "CTX_AGENT_TEST_ROTATE_PAUSE_MS";
 /// Appends `record` as a line to `text` and returns where the line is.
 fn push_line(text: &mut Vec<u8>, record: &Record) -> Result<Line, StoreError> {
     let at = text.len();
-    serde_json::to_writer(&mut *text, record).map_err(StoreError::Encode)?;
+    serde_json::to_writer(&mut *text, record).map_err(StoreErrorKind::Encode)?;
     let line = Line::new(at as u64, text.len() - at);
     text.push(b'\n');
     Ok(line)
@@ -768,20 +760,17 @@ fn copy_line(
     text.resize(start + line.len + 1, 0);
     source
         .read_exact_at(&mut text[start..], line.at)
-        .map_err(|source| StoreError::io(path, source))?;
+        .map_err(io_error(path))?;
     let bytes = &text[start..start + line.len];
     let found = match Prefix::read(bytes) {
         Prefix::Item(_, found) => Some(found),
         _ => item_id(bytes),
     };
     if text.last() != Some(&b'\n') || found != Some(id) {
-        return Err(StoreError::io(
-            path,
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("the line at byte {} is not item {id}", line.at),
-            ),
-        ));
+        return Err(io_error(path)(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the line at byte {} is not item {id}", line.at),
+        )));
     }
     Ok(Line::new(start as u64, line.len))
 }
@@ -790,9 +779,7 @@ fn rotate(w: &mut Writer, text: &[u8], archive: &str) -> Result<(), StoreError> 
     let active = w.dir.join(TRANSCRIPT);
     let tmp = w.dir.join(TRANSCRIPT_TMP);
     let archive = w.dir.join(archive);
-    w.file
-        .sync_data()
-        .map_err(|source| StoreError::io(&active, source))?;
+    w.file.sync_data().map_err(io_error(&active))?;
     OpenOptions::new()
         .write(true)
         .create(true)
@@ -803,18 +790,15 @@ fn rotate(w: &mut Writer, text: &[u8], archive: &str) -> Result<(), StoreError> 
             file.write_all(text)?;
             file.sync_all()
         })
-        .map_err(|source| StoreError::io(&tmp, source))?;
+        .map_err(io_error(&tmp))?;
     if segment::exists(&archive)? {
-        return Err(StoreError::io(
-            &archive,
-            io::Error::from(io::ErrorKind::AlreadyExists),
-        ));
+        return Err(io_error(&archive)(io::ErrorKind::AlreadyExists.into()));
     }
     let pause = crate::test_ms(TEST_ROTATE_PAUSE_VAR).unwrap_or_default();
     std::thread::sleep(pause);
-    fs::rename(&active, &archive).map_err(|source| StoreError::io(&archive, source))?;
+    fs::rename(&active, &archive).map_err(io_error(&archive))?;
     std::thread::sleep(pause);
-    fs::rename(&tmp, &active).map_err(|source| StoreError::io(&active, source))?;
+    fs::rename(&tmp, &active).map_err(io_error(&active))?;
     sync_dir(&w.dir)?;
     w.file = append_fd(&active)?;
     Ok(())
@@ -926,9 +910,7 @@ impl SupervisorLock {
         segment::repair(&dir)?;
         let summary = segment::scan_active(&dir, sid, row)?
             .folded()
-            .ok_or_else(|| StoreError::Incomplete {
-                session: sid.to_owned(),
-            })?
+            .ok_or_else(|| incomplete(sid))?
             .summary;
         let file = append_fd(&dir.join(TRANSCRIPT))?;
         Ok(SupervisorSession {
@@ -948,7 +930,7 @@ impl SupervisorLock {
         DirBuilder::new()
             .mode(0o700)
             .create(&dir)
-            .map_err(|source| StoreError::io(&dir, source))?;
+            .map_err(io_error(&dir))?;
         let created = self.write_new(&sid, &dir, new);
         if created.is_err() {
             let _ = fs::remove_dir_all(&dir);
@@ -1010,7 +992,7 @@ impl SupervisorLock {
             .create_new(true)
             .mode(0o600)
             .open(&path)
-            .map_err(|source| StoreError::io(&path, source))?;
+            .map_err(io_error(&path))?;
         let mut w = Writer::new(
             sid,
             dir.to_owned(),
@@ -1044,9 +1026,7 @@ impl SupervisorLock {
             })
             .transpose()?;
         if queued.is_none() {
-            w.file
-                .sync_data()
-                .map_err(|source| StoreError::io(&path, source))?;
+            w.file.sync_data().map_err(io_error(&path))?;
         }
         sync_dir(dir)?;
         sync_dir(&self.state().sessions())?;

@@ -391,7 +391,7 @@ mod tests {
 
     use super::*;
     use crate::protocol::{Dialect, InlineProvider, Reason, SessionState};
-    use crate::store::CredId;
+    use crate::store::{CredId, StoreErrorKind};
 
     fn resolved(cred: Option<CredId>) -> Resolved {
         Resolved {
@@ -553,9 +553,9 @@ mod tests {
             status_one(&child, Ok(None)),
             "s1  completed  turns=2  queued=1  fast/m1\n\n[no assistant text yet]"
         );
-        let gone = StoreError::NotFound {
+        let gone = StoreError::from(StoreErrorKind::NotFound {
             session: "s1".into(),
-        };
+        });
         let text = status_one(&child, Err(&gone));
         assert!(
             text.ends_with(&format!(
