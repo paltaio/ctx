@@ -78,6 +78,14 @@ pub trait Engine: Send + Sync {
     /// The engine this adapter drives.
     fn id(&self) -> EngineId;
 
+    /// The oldest engine version the adapter runs, as dot-separated
+    /// numbers. A session pinned to an older one can still be read,
+    /// forked, killed, and deleted, but starts no turn. `None`, the
+    /// default, runs every version.
+    fn min_version(&self) -> Option<&'static str> {
+        None
+    }
+
     /// The best steer delivery class the adapter can achieve per target
     /// kind, not a per-call guarantee. The default advertises neither
     /// kind: steers of the engine's ctx-driven agents degrade to the
@@ -397,6 +405,44 @@ pub trait Engine: Send + Sync {
     /// Returns an error when the check itself cannot run; a completed
     /// check that found problems reports them in the [`HealthReport`].
     async fn health(&self, s: &dyn Sandbox) -> Result<HealthReport, EngineError>;
+}
+
+/// The engine's pin and the adapter's [`Engine::min_version`], when that
+/// pin is not supported. A missing pin reads as `unknown`, which no minimum
+/// supports.
+pub fn outdated_pin<'a>(
+    engine: &dyn Engine,
+    pins: &'a BTreeMap<String, String>,
+) -> Option<(&'a str, &'static str)> {
+    let min = engine.min_version()?;
+    let version = pins
+        .get(engine.id().as_str())
+        .map_or("unknown", String::as_str);
+    (!supports_version(min, version)).then_some((version, min))
+}
+
+/// Whether `version` is `min` or later, both read as dot-separated
+/// numbers; a part one of them lacks counts as zero. A version with any
+/// other part, such as `2.0.0-rc1`, is not supported.
+fn supports_version(min: &str, version: &str) -> bool {
+    let (min, version) = (version_numbers(min), version_numbers(version));
+    min.is_some() && version >= min
+}
+
+fn version_numbers(version: &str) -> Option<Vec<u64>> {
+    let number = |part: &str| {
+        // `parse` takes a leading `+`.
+        let digits = part.bytes().all(|b| b.is_ascii_digit());
+        digits.then(|| part.parse().ok()).flatten()
+    };
+    let mut numbers = version
+        .split('.')
+        .map(number)
+        .collect::<Option<Vec<u64>>>()?;
+    while numbers.last() == Some(&0) {
+        numbers.pop();
+    }
+    Some(numbers)
 }
 
 /// One engine's steer advertisement: the best delivery class the
@@ -1679,7 +1725,54 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{InputCap, line_echoes_value};
+    use super::{InputCap, line_echoes_value, supports_version};
+
+    #[test]
+    fn versions_compare_as_dot_separated_numbers() {
+        for (min, version) in [
+            ("1.9.9", "1.9.9"),
+            ("1.9.9", "1.10.0"),
+            ("1.9.9", "2"),
+            ("1.9", "1.9.0"),
+            ("1.9.0", "1.9"),
+            ("1.9", "1.9.0.1"),
+            ("1.9.9", "01.09.009"),
+            ("0", "0.0"),
+        ] {
+            assert!(supports_version(min, version), "{version} from {min}");
+        }
+        for (min, version) in [
+            ("1.10.0", "1.9.9"),
+            ("1.9.1", "1.9"),
+            ("2", "1.99.99"),
+            ("1.9.0.1", "1.9"),
+        ] {
+            assert!(!supports_version(min, version), "{version} from {min}");
+        }
+    }
+
+    #[test]
+    fn a_version_that_does_not_parse_is_unsupported() {
+        for version in [
+            "",
+            ".",
+            "2.",
+            ".2",
+            "2..0",
+            "2.0.0-rc1",
+            "v2.0.0",
+            "+2.0.0",
+            "-2",
+            " 2.0.0",
+            "2,0",
+            "unknown",
+            "\u{0662}.0",
+            "99999999999999999999.0",
+        ] {
+            assert!(!supports_version("0", version), "{version:?}");
+            assert!(!supports_version(version, "9.9.9"), "from {version:?}");
+        }
+    }
 
     #[test]
     fn an_input_cap_counts_and_cuts_in_its_own_unit() {

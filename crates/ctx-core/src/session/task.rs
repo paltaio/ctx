@@ -19,7 +19,7 @@ use super::runner::{OutputLine, ProcessError, ProcessRunner, RunningProcess};
 use super::transcript::TranscriptTails;
 use super::{
     AGENT_TOKEN_ENV, AgentInfo, AgentJoin, AgentTokens, AskSpec, EgressRefresher, ManagerConfig,
-    PendingKind, PendingResolution, ResolvedSpawn, SessionError, locks, prologue,
+    PendingKind, PendingResolution, ResolvedSpawn, SessionError, check_pins, locks, prologue,
 };
 use crate::bridge::BridgeClients;
 use crate::fork::{self, FORK_PREFIX_FILE};
@@ -3149,13 +3149,15 @@ impl SessionTask {
         reason = "flat dispatch match over every command"
     )]
     async fn handle_cmd(&mut self, cmd: Cmd) {
-        let cmd = if self.broken {
-            match Self::reject_when_broken(cmd) {
+        let refusal = check_pins(&self.sid, &self.meta, &self.profile_engines)
+            .err()
+            .or_else(|| self.broken.then(broken_error));
+        let cmd = match refusal {
+            Some(refusal) => match Self::reject(cmd, refusal) {
                 Some(cmd) => cmd,
                 None => return,
-            }
-        } else {
-            cmd
+            },
+            None => cmd,
         };
         match cmd {
             Cmd::Send {
@@ -3441,19 +3443,24 @@ impl SessionTask {
         }
     }
 
-    /// The broken-session request gate. A broken session's log can make
-    /// nothing further durable, so every mutating or wire request is
-    /// refused with an internal error; only kill, the pre-delete close,
-    /// and the internal liveness and read-only queries the manager's
-    /// list and reaper rely on pass through. Returns the command to run
-    /// for the allowed set, or `None` once a refused command's reply has
-    /// been answered.
-    fn reject_when_broken(cmd: Cmd) -> Option<Cmd> {
-        fn deny<T>(reply: Reply<T>) -> Option<Cmd> {
-            let _ = reply.send(Err(broken_error()));
+    /// The request gate of a session that takes no more work: a broken
+    /// one, whose log can make nothing further durable, and one with an
+    /// outdated engine, adopted only to be killed. Every mutating or wire
+    /// request is answered with `refusal`; only kill, the pre-delete
+    /// close, and the internal liveness and read-only queries the
+    /// manager's list and reaper rely on pass through. Returns the
+    /// command to run for the allowed set, or `None` once a refused
+    /// command's reply has been answered.
+    fn reject(cmd: Cmd, refusal: SessionError) -> Option<Cmd> {
+        fn deny<T>(reply: Reply<T>, refusal: SessionError) -> Option<Cmd> {
+            let _ = reply.send(Err(refusal));
             None
         }
         match cmd {
+            // Unlike a break, an outdated engine cancels no stored retry.
+            Cmd::ArmRetries { reply } if matches!(refusal, SessionError::EngineOutdated { .. }) => {
+                deny(reply, refusal)
+            }
             // Kill records the terminal state and lets the caller free the
             // sandbox; close is the atomic pre-delete step; state and idle
             // are the manager's out-of-band liveness reads; the remaining
@@ -3486,14 +3493,16 @@ impl SessionTask {
             | Cmd::RegisterPending { reply, .. }
             | Cmd::DetachPending { reply, .. }
             | Cmd::ConsumeNotice { reply, .. }
-            | Cmd::SetTools { reply, .. } => deny(reply),
-            Cmd::Send { reply, .. } => deny(reply),
-            Cmd::Steer { reply, .. } => deny(reply),
-            Cmd::Spawn { reply, .. } => deny(reply),
-            Cmd::Join { reply, .. } => deny(reply),
-            Cmd::Ask { reply, .. } => deny(reply),
-            Cmd::RequestNativeApproval { reply, .. } => deny(reply),
-            Cmd::ExpireQuestion { reply, .. } | Cmd::ResolvePending { reply, .. } => deny(reply),
+            | Cmd::SetTools { reply, .. } => deny(reply, refusal),
+            Cmd::Send { reply, .. } => deny(reply, refusal),
+            Cmd::Steer { reply, .. } => deny(reply, refusal),
+            Cmd::Spawn { reply, .. } => deny(reply, refusal),
+            Cmd::Join { reply, .. } => deny(reply, refusal),
+            Cmd::Ask { reply, .. } => deny(reply, refusal),
+            Cmd::RequestNativeApproval { reply, .. } => deny(reply, refusal),
+            Cmd::ExpireQuestion { reply, .. } | Cmd::ResolvePending { reply, .. } => {
+                deny(reply, refusal)
+            }
         }
     }
 

@@ -30,7 +30,9 @@ use crate::store::{
     AgentMeta, ForkAnchor, SESSIONS_DIR, SessionMeta, Store, StoreError, UsageBaseline,
     WORKSPACE_DIR,
 };
-use ctx_engine::{CORE_RESERVED_ENV_KEYS, Engine, ForkPrefix, SteerClass, reserved_env_union};
+use ctx_engine::{
+    CORE_RESERVED_ENV_KEYS, Engine, ForkPrefix, SteerClass, outdated_pin, reserved_env_union,
+};
 use ctx_image::cache::FetchError;
 use ctx_sandbox::{SandboxError, SandboxRegistry};
 use ctx_wire::carry::CarryOutput;
@@ -162,6 +164,16 @@ pub enum SessionError {
     NotOrphaned { sid: String },
     #[error("session {sid} is not finished")]
     NotFinished { sid: String },
+    #[error(
+        "session {sid} uses {engine} {version}; this ctx supports {min} and later; \
+         fork the session to continue"
+    )]
+    EngineOutdated {
+        sid: String,
+        engine: String,
+        version: String,
+        min: &'static str,
+    },
     #[error("engine binary fetch failed")]
     BinaryFetch(#[source] FetchError),
     #[error("store failed")]
@@ -223,12 +235,34 @@ impl SessionError {
             | Self::EngineNotInSession { .. }
             | Self::InvalidKit { .. }
             | Self::Store(StoreError::InvalidName { .. }) => ErrorCode::Invalid,
-            Self::SteerUnsupported { .. } => ErrorCode::Unsupported,
+            Self::SteerUnsupported { .. } | Self::EngineOutdated { .. } => ErrorCode::Unsupported,
             Self::ResultSubmitted => ErrorCode::Stale,
             Self::BinaryFetch(e) => e.wire_code(),
             Self::Store(_) | Self::Internal { .. } => ErrorCode::Internal,
         }
     }
+}
+
+/// Refuses a session that profiles an engine whose stored pin the adapter
+/// no longer supports, whether or not an agent ever ran on it.
+fn check_pins(
+    sid: &str,
+    meta: &SessionMeta,
+    engines: &HashMap<String, Arc<dyn Engine>>,
+) -> Result<(), SessionError> {
+    for name in meta.config.profiles.keys() {
+        if let Some(engine) = engines.get(name)
+            && let Some((version, min)) = outdated_pin(engine.as_ref(), &meta.pins)
+        {
+            return Err(SessionError::EngineOutdated {
+                sid: sid.to_owned(),
+                engine: name.clone(),
+                version: version.to_owned(),
+                min,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Manager-level tuning; per-session behavior comes from each session's
@@ -1041,7 +1075,9 @@ impl SessionManager {
     /// alike without touching the parent's task or sandbox. Cap and
     /// budget counters start fresh. Returns the fork's sid with the
     /// mechanism it actually took: a native fork whose anchored prefix
-    /// cannot be verified degrades to carry during staging.
+    /// cannot be verified degrades to carry during staging. A parent with
+    /// an outdated engine is carried whatever the seed says, onto the
+    /// version pinned here now.
     ///
     /// # Errors
     ///
@@ -1061,7 +1097,7 @@ impl SessionManager {
             engine,
             model,
             effort,
-            mechanism,
+            mut mechanism,
             workspace,
             profiles,
             owner,
@@ -1080,15 +1116,23 @@ impl SessionManager {
         // The fork always owns its workspace directory; a parent's
         // external workspace is cloned, never mounted.
         config.workspace = None;
-        // The parent's resolved pins carry over; an engine the parent
-        // never profiled pins the version current here, as a create
-        // would.
+        // The parent's pins carry over, except that a profiled engine with
+        // no pin or an unsupported one pins the version current here, as a
+        // create would.
         let mut pins = parent_meta.pins.clone();
         for name in config.profiles.keys() {
-            if !pins.contains_key(name)
+            let outdated = self
+                .engine(name)
+                .is_some_and(|engine| outdated_pin(engine.as_ref(), &pins).is_some());
+            if (outdated || !pins.contains_key(name))
                 && let Some(version) = self.config.pins.get(name)
             {
                 pins.insert(name.clone(), version.clone());
+                // The new version may not read what the old one wrote. An
+                // engine the parent never profiled wrote nothing.
+                if outdated && parent_meta.config.profiles.contains_key(name) {
+                    mechanism = ForkMechanism::Carry;
+                }
             }
         }
         let meta = SessionMeta {
@@ -1325,10 +1369,43 @@ impl SessionManager {
     ///
     /// # Errors
     ///
+    /// Returns an error for a missing or killed session, one
+    /// [`Self::check_supported`] refuses, or when an engine its agent
+    /// table names is not registered.
+    pub async fn adopt_session(&self, sid: &str) -> Result<bool, SessionError> {
+        self.check_supported(sid).await?;
+        self.spawn_adopted(sid).await
+    }
+
+    /// Adopts a stored session as [`Self::adopt_session`] does, one with
+    /// an outdated engine too, for a caller that kills it. The task of
+    /// such a session refuses every request that could start a turn.
+    ///
+    /// # Errors
+    ///
     /// Returns an error for a missing or killed session, or when an
     /// engine its agent table names is not registered.
-    pub async fn adopt_session(&self, sid: &str) -> Result<bool, SessionError> {
+    pub async fn adopt_unchecked(&self, sid: &str) -> Result<bool, SessionError> {
         self.spawn_adopted(sid).await
+    }
+
+    /// Refuses a stored session that can never run again: one of its
+    /// profiled engines is pinned below the adapter's
+    /// [`Engine::min_version`], or has a minimum and no pin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::EngineOutdated`] for such a session, and
+    /// an error for a missing one.
+    pub async fn check_supported(&self, sid: &str) -> Result<(), SessionError> {
+        let store = Arc::clone(&self.store);
+        let owned = sid.to_owned();
+        let meta = run_store(move || store.read_meta(&owned)).await?;
+        check_pins(
+            sid,
+            &meta,
+            &self.profile_engines(meta.config.profiles.keys()),
+        )
     }
 
     /// Arms the retries an adoption restored from `meta.json`: each fires
@@ -1339,7 +1416,8 @@ impl SessionManager {
     ///
     /// # Errors
     ///
-    /// Returns an error for a session without a live task.
+    /// Returns an error for a session without a live task, or one
+    /// [`Self::check_supported`] refuses.
     pub async fn arm_retries(&self, sid: &str) -> Result<(), SessionError> {
         self.command(sid, |reply| Cmd::ArmRetries { reply }).await
     }
@@ -1543,14 +1621,16 @@ impl SessionManager {
     ///
     /// # Errors
     ///
-    /// Returns an error for a missing session, a session that is not
-    /// orphaned, a failed quiesce, or a send the session refuses.
+    /// Returns an error for a missing session, one
+    /// [`Self::check_supported`] refuses, a session that is not orphaned,
+    /// a failed quiesce, or a send the session refuses.
     pub async fn resume_orphaned(
         &self,
         registry: &SandboxRegistry,
         sid: &str,
         text: &str,
     ) -> Result<(), SessionError> {
+        self.check_supported(sid).await?;
         let store = Arc::clone(&self.store);
         let meta = {
             let sid = sid.to_owned();

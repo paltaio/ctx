@@ -1354,14 +1354,15 @@ impl Store for FaultStore {
 }
 
 /// A [`Store`] decorator that parks the first append of a marked
-/// `agent.text` event until released, holding the session task inside
-/// that emit. The park happens on a blocking-pool thread, so the
-/// runtime keeps running: turn drivers feed on, timers fire, and the
-/// messages the session task would consume queue behind the park. Every
-/// other call delegates to the inner filesystem store.
+/// `agent.text` or `agent.finished` event until released, holding the
+/// session task inside that emit. The park happens on a blocking-pool
+/// thread, so the runtime keeps running: turn drivers feed on, timers
+/// fire, and the messages the session task would consume queue behind the
+/// park. Every other call delegates to the inner filesystem store.
 pub(crate) struct GateStore {
     inner: Arc<FsStore>,
-    /// The `agent.text` content whose append parks.
+    /// The `agent.text` content or `agent.finished` message whose append
+    /// parks.
     gate_text: String,
     armed: AtomicBool,
     parked: AtomicBool,
@@ -1411,9 +1412,12 @@ impl Store for GateStore {
     }
 
     fn append_event(&self, sid: &str, event: &Event) -> Result<EventFrame, StoreError> {
-        if matches!(event, Event::AgentText(t) if t.text == self.gate_text)
-            && self.armed.swap(false, Ordering::SeqCst)
-        {
+        let text = match event {
+            Event::AgentText(text) => Some(&text.text),
+            Event::AgentFinished(end) => end.message.as_ref(),
+            _ => None,
+        };
+        if text == Some(&self.gate_text) && self.armed.swap(false, Ordering::SeqCst) {
             self.parked.store(true, Ordering::SeqCst);
             let (open, cvar) = &self.release;
             let mut open = open.lock().unwrap();

@@ -1332,12 +1332,14 @@ struct StreamStart {
 /// Runs a request against a stored session without a live task: the
 /// session is adopted with any restored retry left unarmed, the request
 /// runs, and the retry arms afterwards whatever the request returned, so
-/// a request that cancels the retry lands before it can fire.
+/// a request that cancels the retry lands before it can fire. A session
+/// with an outdated engine is refused before anything touches it.
 async fn adopted<T>(
     core: &Ctx,
     sid: &str,
     request: impl Future<Output = Result<T, CtxError>>,
 ) -> Result<T, CtxError> {
+    core.manager().check_supported(sid).await?;
     core.adopt_unarmed(sid).await?;
     let result = request.await;
     if let Err(e) = core.manager().arm_retries(sid).await {
@@ -1451,7 +1453,8 @@ async fn run_routed(core: &Ctx, run: SessionRun) -> Result<bool, CtxError> {
 
 /// Routes a wire interrupt to the session task, adopting a stored
 /// session without a live task first so a known session answers ok
-/// (nothing runs to interrupt) rather than `not_found`.
+/// (nothing runs to interrupt) rather than `not_found`. A session with an
+/// outdated engine is refused instead.
 async fn interrupt_routed(core: &Ctx, sid: &str, agent: Option<&str>) -> Result<(), CtxError> {
     let manager = core.manager();
     match manager.interrupt(sid, agent).await {
@@ -1515,6 +1518,9 @@ async fn set_profile_res(core: &Ctx, id: &str, switch: SessionSetProfile) -> Res
             Err(failure) => return failure.into_res(id),
         }
     };
+    if let Err(e) = core.manager().check_supported(&session).await {
+        return ctx_res(id, &e.into());
+    }
     if meta.state == SessionState::Killed {
         return ResFrame::error(
             id,
@@ -2399,7 +2405,12 @@ fn ctx_res(id: &str, e: &CtxError) -> ResFrame {
             ErrorCode::Internal
         }
     };
-    ResFrame::error(id, code, error_chain(e))
+    let message = match e {
+        // The text tells the caller what to do; it goes out as it is.
+        CtxError::Session(refusal @ SessionError::EngineOutdated { .. }) => refusal.to_string(),
+        e => error_chain(e),
+    };
+    ResFrame::error(id, code, message)
 }
 
 fn profile_code(e: &ProfileError) -> ErrorCode {

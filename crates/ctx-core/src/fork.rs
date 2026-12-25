@@ -23,12 +23,15 @@ use crate::store::{ForkAnchor, SessionMeta};
 /// break the fork. Internal state, never on the wire.
 pub const FORK_PREFIX_FILE: &str = "fork-prefix.jsonl";
 
-/// A fork-resolution failure; every variant is a create-style `invalid`
-/// naming the offending request field.
+/// A fork-resolution failure. Every variant is a create-style `invalid`,
+/// and all but [`ForkError::NoFinishedTurn`] name the offending request
+/// field.
 #[derive(Debug, thiserror::Error)]
 pub enum ForkError {
     #[error("invalid seq: {detail}")]
     InvalidSeq { detail: String },
+    #[error("the session has no finished turn to fork from; create a new session")]
+    NoFinishedTurn,
     #[error("invalid engine: no registered adapter {engine}")]
     UnknownEngine { engine: String },
     #[error("invalid profiles: no profile for engine {engine}")]
@@ -52,7 +55,9 @@ pub enum ForkError {
 /// # Errors
 ///
 /// Returns [`ForkError::InvalidSeq`] for a seq of 0, one past the log
-/// tail, or one with no conversation boundary at or before it.
+/// tail, or one with no conversation boundary at or before it, and
+/// [`ForkError::NoFinishedTurn`] when no seq is requested and the log
+/// holds no boundary.
 pub fn resolve(
     meta: &SessionMeta,
     frames: &[EventFrame],
@@ -96,11 +101,11 @@ pub fn resolve(
         .filter(|anchor| anchor.seq <= target)
         .max_by_key(|anchor| anchor.seq)
         .cloned()
-        .ok_or_else(|| ForkError::InvalidSeq {
-            detail: match requested {
-                Some(seq) => format!("no conversation boundary at or before {seq}"),
-                None => "the log holds no conversation boundary".to_owned(),
+        .ok_or_else(|| match requested {
+            Some(seq) => ForkError::InvalidSeq {
+                detail: format!("no conversation boundary at or before {seq}"),
             },
+            None => ForkError::NoFinishedTurn,
         })
 }
 

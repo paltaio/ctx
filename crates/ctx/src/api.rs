@@ -19,7 +19,7 @@ use crate::engine::claude::{ClaudeEngine, ClaudeSettings, USAGE_WINDOW};
 use crate::engine::codex::{CodexEngine, CodexSettings};
 use crate::engine::grok::GrokEngine;
 use crate::engine::opencode::{OpencodeEngine, OpencodeSettings};
-use crate::engine::{Engine, EngineError, LoginEnv, ModelInfo, UsageInfo};
+use crate::engine::{Engine, EngineError, LoginEnv, ModelInfo, UsageInfo, outdated_pin};
 use crate::fork::{self, ForkError};
 use crate::harness::{AnswerError, HarnessConfig, HarnessError, HarnessServer};
 use crate::image::cache::{BinaryCache, FetchError, resolved_pins};
@@ -156,7 +156,8 @@ impl CtxBuilder {
     /// Returns an error for an empty `state_dir`, an invalid
     /// `egress.extra_allow` entry, an invalid
     /// `[engines.<id>.settings]` entry, a `dangerous_commands` mode the
-    /// engine does not support, an unusable Docker endpoint, or a state
+    /// engine does not support, an engine version below the adapter's
+    /// [`Engine::min_version`], an unusable Docker endpoint, or a state
     /// directory that cannot be opened.
     #[expect(
         clippy::too_many_lines,
@@ -221,6 +222,7 @@ impl CtxBuilder {
             )?,
         ];
         engines.extend(self.engines);
+        validate_versions(&pins, &engines)?;
         let DangerousModes {
             guarded: guarded_engines,
             ask: ask_engines,
@@ -360,6 +362,28 @@ fn validate_dangerous_commands(
         }
     }
     Ok(modes)
+}
+
+/// Refuses an engine pinned below what its adapter, the last one
+/// registered under its id, supports: no session could run on it.
+fn validate_versions(
+    pins: &BTreeMap<String, String>,
+    engines: &[Arc<dyn Engine>],
+) -> Result<(), CtxError> {
+    let adapters: BTreeMap<String, &Arc<dyn Engine>> = engines
+        .iter()
+        .map(|engine| (engine.id().as_str().to_owned(), engine))
+        .collect();
+    for (id, engine) in adapters {
+        if let Some((version, min)) = outdated_pin(engine.as_ref(), pins) {
+            return Err(CtxError::Config {
+                detail: format!(
+                    "[engines.{id}] version is {version}; this ctx supports {min} and later"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Builds one engine's login wiring when its binary is pinned; an
@@ -1045,10 +1069,11 @@ impl Ctx {
     /// # Errors
     ///
     /// Returns an error for an unknown parent, an unreadable parent
-    /// log, a seq that resolves no boundary, an engine override naming
-    /// no registered adapter, an effective engine with neither an
-    /// inherited nor a supplied profile, or a host-side provisioning
-    /// failure, which leaves no partial session behind.
+    /// log, a parent with no finished turn, a seq that resolves no
+    /// boundary, an engine override naming no registered adapter, an
+    /// effective engine with neither an inherited nor a supplied
+    /// profile, or a host-side provisioning failure, which leaves no
+    /// partial session behind.
     pub async fn fork_session(&self, spec: ForkSpec) -> Result<Fork, CtxError> {
         self.fork_session_owned(spec, None).await
     }
@@ -1198,10 +1223,12 @@ impl Ctx {
     ///
     /// # Errors
     ///
-    /// Returns an error for a missing or killed session, an unregistered
+    /// Returns an error for a missing or killed session, one with an
+    /// engine version the adapter no longer supports, an unregistered
     /// engine in its agent table, a failed discovery or quiesce, or
     /// sockets that cannot be bound.
     pub async fn adopt_session(&self, sid: &str) -> Result<(), CtxError> {
+        self.inner.manager.check_supported(sid).await?;
         self.adopt_unarmed(sid).await?;
         self.inner.manager.arm_retries(sid).await?;
         Ok(())
@@ -1236,7 +1263,9 @@ impl Ctx {
             }
             match self.adopt_session(&sid).await {
                 Ok(()) => adopted.push(sid),
-                Err(e) => tracing::warn!(sid, error = %e, "pending retry adoption failed"),
+                Err(e) => {
+                    tracing::warn!(sid, error = %error_chain(&e), "pending retry adoption failed");
+                }
             }
         }
         Ok(adopted)
@@ -1244,9 +1273,11 @@ impl Ctx {
 
     /// Adopts a stored session as [`Ctx::adopt_session`] does but leaves
     /// a restored retry unarmed, for a caller that arms it after its own
-    /// request or kills the session. A task this call created is dropped
-    /// again when its sockets cannot be bound, so the record stays on
-    /// disk for the next adoption.
+    /// request or kills the session. It takes a session with an outdated
+    /// engine too: only a kill may call it without
+    /// [`SessionManager::check_supported`] first. A task this call
+    /// created is dropped again when its sockets cannot be bound, so the
+    /// record stays on disk for the next adoption.
     pub(crate) async fn adopt_unarmed(&self, sid: &str) -> Result<(), CtxError> {
         if self.inner.manager.has_session(sid) {
             return self.serve_sockets(sid).await;
@@ -1279,7 +1310,7 @@ impl Ctx {
             }
         }
         self.inner.registry.quiesce(sid).await?;
-        let created = self.inner.manager.adopt_session(sid).await?;
+        let created = self.inner.manager.adopt_unchecked(sid).await?;
         let served = self.serve_sockets(sid).await;
         if served.is_err() && created {
             self.inner.manager.forget_session(sid);

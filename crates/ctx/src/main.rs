@@ -857,7 +857,7 @@ async fn serve(
                 Ok(()) => eprintln!("ctx: session {sid} adopted"),
                 // The failed orphan stays orphaned and remains
                 // resolvable later; the daemon still starts.
-                Err(e) => tracing::warn!(sid, error = %e, "reattach failed"),
+                Err(e) => tracing::warn!(sid, error = %error_chain(&e), "reattach failed"),
             }
         }
     }
